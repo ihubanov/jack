@@ -670,6 +670,53 @@ pub(crate) struct SageSurface {
     sage: HookedSage<CliTransport>,
 }
 
+/// The ONE line [`SageSurface::enroll`] prints for a registration outcome, or `None` to stay
+/// silent. Pure so the rule is a test rather than something only a live node can exercise.
+///
+/// #523: a pending enrollment is surfaced once and plainly — the node accepted the request but
+/// the principal still awaits approval, so the first memory write would fail
+/// `principal_pending_review`. The one exception is our OWN node's one-time pre-activation
+/// window: the companion is deliberately not admitted until app-v24 activates, so a refusal
+/// there is the expected wait, not an approval problem. `grace_active` is false for any node
+/// this install did not initialize (no `bootstrap_at`), so a pending state there is never
+/// swallowed by the grace arm.
+fn enrollment_warning(
+    outcome: &Result<jack_sage::Enrollment, SageError>,
+    grace_active: bool,
+    id: &str,
+) -> Option<String> {
+    match outcome {
+        Ok(jack_sage::Enrollment::Registered) => None,
+        // #335: while OUR OWN freshly-initialized node climbs to app-v24 the companion is not
+        // admitted yet. Report the one-time wait instead of an approval/Root remedy (which is a
+        // different, wrong fix).
+        _ if grace_active => Some(format!(
+            "warning: {}",
+            crate::sage_node::startup_grace_message()
+        )),
+        Ok(jack_sage::Enrollment::PendingReview { detail }) => Some(format!(
+            "warning: SAGE identity {id} is enrolled but PENDING APPROVAL ({}). Until it is \
+             approved the node refuses memory writes (`principal_pending_review`). Remedy: \
+             approve the agent's enrollment and assign its role and named profile.",
+            detail.trim()
+        )),
+        Ok(jack_sage::Enrollment::RootIdentity) => Some(format!(
+            "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
+             The node refuses agent enrollment for Root, so SAGE recall and \
+             `sage_reflect`/`sage_turn` will be refused; the task board is local and \
+             keeps working. Remedy: a node created with its own identity file, leaving \
+             this key an ordinary agent."
+        )),
+        Ok(jack_sage::Enrollment::Rejected { status, detail }) => Some(format!(
+            "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
+            detail.trim()
+        )),
+        Err(err) => Some(format!(
+            "warning: SAGE enrollment for identity {id} did not complete: {err}"
+        )),
+    }
+}
+
 impl SageSurface {
     /// Build the surface over the **offline** staging transport. `recall_response` is the optional
     /// canned `sage_recall` node response (`--sage-response`), used only to make the
@@ -881,44 +928,28 @@ impl SageSurface {
     /// **classify** the outcome. Best effort — enrollment decides whether the BOARD is usable and
     /// must never take the recall/write path down with it.
     ///
-    /// Four states stay distinguishable on purpose, because "the board does not work" has four
+    /// Five states stay distinguishable on purpose, because "the board does not work" has
     /// different remedies:
     /// - **registered** (or already enrolled) → silent;
+    /// - **pending review** (#523) → the node accepted the request but the principal still awaits
+    ///   approval; the approval + role/profile remedy is stated once, plainly;
     /// - **Root** → this identity is the node's genesis admin; the remedy is identity separation
     ///   at node creation, never a retry;
-    /// - **explicit rejection** (e.g. pending review) → the node's status and body, quoted;
+    /// - **explicit rejection** → the node's status and body, quoted;
     /// - **unreachable** never reaches here — the transport is already `Broken` and names the
     ///   address, which is why it cannot be confused with the Root case.
+    ///
+    /// The one-time pre-activation wait (#335) subsumes every non-registered answer while OUR
+    /// node climbs to app-v24 — see [`enrollment_warning`].
     fn enroll(live: &jack_sage::HttpSageTransport) {
         static ENROLLED: std::sync::Once = std::sync::Once::new();
         ENROLLED.call_once(|| {
             let id = agent_id_prefix(live.agent_id());
             let outcome = live.register_agent("jack", None);
-            // #335: on a brand-new node the first-party companion is only admitted after app-v24
-            // activates (~13 min after genesis). Until then enrollment refuses it — report the
-            // one-time wait instead of a Root/authorisation failure (which is a different remedy).
-            if crate::sage_node::startup_grace_active()
-                && !matches!(&outcome, Ok(jack_sage::Enrollment::Registered))
+            if let Some(line) =
+                enrollment_warning(&outcome, crate::sage_node::startup_grace_active(), &id)
             {
-                eprintln!("warning: {}", crate::sage_node::startup_grace_message());
-                return;
-            }
-            match outcome {
-                Ok(jack_sage::Enrollment::Registered) => {}
-                Ok(jack_sage::Enrollment::RootIdentity) => eprintln!(
-                    "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
-                     The node refuses agent enrollment for Root, so SAGE recall and \
-                     `sage_reflect`/`sage_turn` will be refused; the task board is local and \
-                     keeps working. Remedy: a node created with its own identity file, leaving \
-                     this key an ordinary agent."
-                ),
-                Ok(jack_sage::Enrollment::Rejected { status, detail }) => eprintln!(
-                    "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
-                    detail.trim()
-                ),
-                Err(err) => {
-                    eprintln!("warning: SAGE enrollment for identity {id} did not complete: {err}");
-                }
+                eprintln!("{line}");
             }
         });
     }
@@ -2382,6 +2413,52 @@ fn rerank_evidence_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #523: the node's 201 `pending_review` answer must be surfaced once, plainly, on a node
+    /// this install did not initialize — the defect was that it read as success and stayed
+    /// silent. On our OWN freshly-initialized node the pre-activation wait is the honest line
+    /// (approval would be the wrong remedy), and a registered identity is silent in both windows.
+    #[test]
+    fn a_pending_enrollment_is_surfaced_and_grace_never_swallows_it_on_a_foreign_node() {
+        let pending = Ok(jack_sage::Enrollment::PendingReview {
+            detail: r#"{"status":"pending_review","approval_required":true}"#.to_string(),
+        });
+        let line = enrollment_warning(&pending, false, "1adbefc9")
+            .expect("a pending enrollment must NOT stay silent");
+        assert!(line.contains("PENDING APPROVAL"), "got {line}");
+        assert!(
+            line.contains("principal_pending_review"),
+            "the failure the user will hit must be named: {line}"
+        );
+        assert!(
+            line.starts_with("warning: "),
+            "it must be exactly one warning line: {line}"
+        );
+        assert_eq!(
+            line.lines().count(),
+            1,
+            "the pending state is ONE plain line, got: {line:?}"
+        );
+
+        // On the node THIS install seeded, the pending answer is the expected pre-activation
+        // wait, so the grace line replaces the approval remedy.
+        assert_eq!(
+            enrollment_warning(&pending, true, "1adbefc9"),
+            Some(format!(
+                "warning: {}",
+                crate::sage_node::startup_grace_message()
+            ))
+        );
+
+        // Controls: registered is silent whether or not the grace window is open.
+        for grace in [false, true] {
+            assert_eq!(
+                enrollment_warning(&Ok(jack_sage::Enrollment::Registered), grace, "id"),
+                None,
+                "an enrolled identity stays silent (grace={grace})"
+            );
+        }
+    }
 
     /// A JSON HTTP response with the body's own `Content-Length`.
     fn http_json(body: &str) -> String {

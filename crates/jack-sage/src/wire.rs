@@ -3256,6 +3256,15 @@ pub const REGISTER_PATH: &str = "/v1/agent/register";
 pub enum Enrollment {
     /// The node accepted the registration, or reported the identity already enrolled.
     Registered,
+    /// #523: the node accepted the *request* but the principal is still awaiting a human
+    /// approval. The pinned handler answers **201 Created** with
+    /// `{"status":"pending_review","approval_required":true,…}`
+    /// (`api/rest/agent_handler.go:217-246`), so a 2xx is NOT proof of admission. Until the
+    /// enrollment is approved the node refuses memory writes with `principal_pending_review`.
+    PendingReview {
+        /// The node's own body, verbatim, so the required step is quoted rather than guessed.
+        detail: String,
+    },
     /// The node refused because this identity is its genesis admin / CEREBRUM Root. Root is
     /// structurally barred from the ordinary agent surface, so this is a distinct outcome — the
     /// remedy is identity separation at node creation, never a retry.
@@ -3267,6 +3276,46 @@ pub enum Enrollment {
         /// The node's own body, verbatim, so the cause is quoted rather than guessed.
         detail: String,
     },
+}
+
+/// Classify a `POST /v1/agent/register` answer. Pure, so the body-reading rule (#523) is a
+/// test rather than something only a live node can exercise.
+///
+/// A 2xx whose body reports `approval_required: true` or `status: "pending_review"` is
+/// [`Enrollment::PendingReview`], never `Registered`. The node's `403 root-not-agent` body stays
+/// its own [`Enrollment::RootIdentity`], and any *other* answer keeps its status + body.
+fn classify_register(status: u16, detail: &str) -> Enrollment {
+    match status {
+        200..=202 if pending_review_body(detail) => Enrollment::PendingReview {
+            detail: detail.to_string(),
+        },
+        // 202 Accepted is the observed register success; 200/201 mean the node converged on an
+        // already-enrolled identity. 409 is the same convergence reported as a conflict.
+        200..=202 | 409 => Enrollment::Registered,
+        // The node's own refusal for the genesis-admin identity. Matched on its documented
+        // error body so a *different* 403 (e.g. pending review) is never miscalled Root.
+        403 if detail.contains("root-not-agent")
+            || detail.contains("Root cannot register")
+            || detail.contains("Root is not an agent") =>
+        {
+            Enrollment::RootIdentity
+        }
+        other => Enrollment::Rejected {
+            status: other,
+            detail: detail.to_string(),
+        },
+    }
+}
+
+/// Does a register answer say the principal is awaiting approval? The pinned node answers
+/// **201** with `{"status":"pending_review","approval_required":true}`. A body that is not JSON,
+/// or names neither field, is not a pending verdict (so the 202 success shape is unaffected).
+fn pending_review_body(detail: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(detail) else {
+        return false;
+    };
+    value.get("approval_required").and_then(Value::as_bool) == Some(true)
+        || value.get("status").and_then(Value::as_str) == Some("pending_review")
 }
 
 impl HttpSageTransport {
@@ -3306,28 +3355,81 @@ impl HttpSageTransport {
             ))
         })?;
         let detail = response.body_text();
-        match response.status {
-            // 202 Accepted is the observed register success; 200/201 mean the node converged on
-            // an already-enrolled identity rather than rejecting it.
-            200..=202 => Ok(Enrollment::Registered),
-            // A repeat registration may be reported as a conflict. That is still "enrolled".
-            409 => Ok(Enrollment::Registered),
-            // The node's own refusal for the genesis-admin identity. Matched on its documented
-            // error body so a *different* 403 (e.g. pending review) is never miscalled Root.
-            403 if detail.contains("root-not-agent")
-                || detail.contains("Root cannot register")
-                || detail.contains("Root is not an agent") =>
-            {
-                Ok(Enrollment::RootIdentity)
-            }
-            status => Ok(Enrollment::Rejected { status, detail }),
-        }
+        // #523: read the body before calling a 2xx "registered" — the node answers a newly
+        // registered principal with 201 + `{"status":"pending_review","approval_required":true}`.
+        Ok(classify_register(response.status, &detail))
     }
 }
 
 #[cfg(test)]
 mod egress_tests {
     use super::*;
+
+    /// #523: a 2xx register answer is NOT proof of admission. The pinned node answers a newly
+    /// registered principal with 201 and a pending body; that must parse to `PendingReview`, or
+    /// `enroll` stays silent and the first memory write fails with `principal_pending_review`.
+    /// The already-observed success and Root shapes are the controls, so this cannot pass by
+    /// classifying everything as pending.
+    #[test]
+    fn a_201_pending_body_is_pending_review_not_registered() {
+        let pending = r#"{"status":"pending_review","approval_required":true,"agent_id":"ab"}"#;
+        assert_eq!(
+            classify_register(201, pending),
+            Enrollment::PendingReview {
+                detail: pending.to_string()
+            },
+            "the pinned 201 pending body must read as PendingReview"
+        );
+        // Either field alone names the same posture.
+        assert_eq!(
+            classify_register(200, r#"{"approval_required":true}"#),
+            Enrollment::PendingReview {
+                detail: r#"{"approval_required":true}"#.to_string()
+            }
+        );
+        assert_eq!(
+            classify_register(201, r#"{"status":"pending_review"}"#),
+            Enrollment::PendingReview {
+                detail: r#"{"status":"pending_review"}"#.to_string()
+            }
+        );
+        // Controls: the observed success shapes stay Registered, and a body naming neither field
+        // (including a non-JSON one) is not a pending verdict.
+        for status in [200, 201, 202, 409] {
+            assert_eq!(
+                classify_register(status, r#"{"message":"ok","committed":true}"#),
+                Enrollment::Registered,
+                "HTTP {status} with a non-pending body is enrolled"
+            );
+        }
+        assert_eq!(classify_register(202, ""), Enrollment::Registered);
+        // A pending body on a NON-2xx answer is a refusal, never quietly softened to pending.
+        assert_eq!(
+            classify_register(403, pending),
+            Enrollment::Rejected {
+                status: 403,
+                detail: pending.to_string()
+            }
+        );
+    }
+
+    /// #322 control, kept beside the #523 rule: the Root refusal is still its own outcome, and a
+    /// non-Root 403 still carries its status + body verbatim.
+    #[test]
+    fn the_root_refusal_and_other_refusals_keep_their_classes() {
+        assert_eq!(
+            classify_register(403, r#"{"type":"https://sage.dev/errors/root-not-agent"}"#),
+            Enrollment::RootIdentity
+        );
+        let other = r#"{"detail":"agent enrollment is pending local review","status":403}"#;
+        assert_eq!(
+            classify_register(403, other),
+            Enrollment::Rejected {
+                status: 403,
+                detail: other.to_string()
+            }
+        );
+    }
 
     /// #364: the lane decision is the NODE's own stamp on the embed it just produced. A body
     /// without the stamp is an older node and keeps the semantic lane rather than have a hash

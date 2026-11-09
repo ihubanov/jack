@@ -1809,10 +1809,29 @@ fn prepare_data_root(home: &Path) -> Result<(), String> {
     ensure_companion_key(home).map(|_| ())
 }
 
-/// Is this a genuinely fresh chain? Only then may the genesis-only companion bootstrap be sent:
-/// the node has not written `config.yaml` yet AND there is no legacy Root key at the root.
-fn first_init(home: &Path) -> bool {
-    !home.join("config.yaml").exists() && !legacy_layout(home)
+/// The node's CometBFT genesis file. SAGE's default `data_dir` is `<SAGE_HOME>/data`
+/// (`cmd/sage-gui/config.go` `DefaultConfig`: `DataDir = filepath.Join(home, "data")`), and a
+/// chain is born at `<data_dir>/cometbft/config/genesis.json`.
+fn node_genesis_path(home: &Path) -> PathBuf {
+    home.join("data")
+        .join("cometbft")
+        .join("config")
+        .join("genesis.json")
+}
+
+/// Will THIS serve perform the node's one-time chain initialization? Only then may the
+/// genesis-only companion bootstrap be sent: SAGE creates the chain only while its genesis is
+/// absent (`initCometBFTConfigWithGenesisVersion` returns early when `config/genesis.json`
+/// exists), and it consumes `SAGE_VENDORED_AGENT_*` on that same serve.
+///
+/// `config.yaml` is the WRONG marker (#523). SAGE persists it *after* genesis on a chain Jack
+/// created, but an installer can write it earlier (or prepare it as an input) while the genesis
+/// does not exist yet — so gating on `config.yaml` skipped the bootstrap on exactly the serve
+/// that would create the chain, leaving the companion in the restricted review posture forever.
+/// Gate on the genesis itself, whichever path prepared `config.yaml`, and keep leaving a
+/// pre-#335 legacy home alone.
+fn performs_first_init(home: &Path) -> bool {
+    !node_genesis_path(home).exists() && !legacy_layout(home)
 }
 
 /// The ownership sentinel: written when Jack starts the node, recording its pid + address.
@@ -5495,13 +5514,15 @@ fn spawn_command(
     // node's own Root key) clears it after boot, and the node's report decides the outcome.
     // `SAGE_RERANK_MAX_CANDIDATES` is a size cap, not a placement switch.
     apply_rerank_env(&mut cmd, rerank);
-    // #335: on a genuinely fresh chain, send the genesis-only companion bootstrap. The node mints
-    // its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never places its key there), and this
-    // enrols Jack's separate companion key as an ordinary Member with an owned home domain in one
-    // step. `SAGE_IDENTITY_PATH` is a CLIENT knob the node ignores at init, so the pre-#335
-    // approach (!768) is gone. The node only honours this on a fresh chain, so an initialized home
-    // never gets it again.
-    if first_init(home) {
+    // #335/#523: send the genesis-only companion bootstrap on the serve that CREATES the chain,
+    // whoever prepared `config.yaml` (Jack's own first start, a retry, or an installer that only
+    // wrote the config). The node mints its OWN Root key at `<SAGE_HOME>/agent.key` (Jack never
+    // places its key there), and this enrols Jack's separate companion key as an ordinary Member
+    // with an owned home domain in one step. `SAGE_IDENTITY_PATH` is a CLIENT knob the node
+    // ignores at init, so the pre-#335 approach (!768) is gone. `performs_first_init` reads the
+    // node's genesis, not `config.yaml`: the node only honours this while the chain has no
+    // genesis, and a node that already has one never gets it again.
+    if performs_first_init(home) {
         cmd.env("SAGE_VENDORED_AGENT_KEY_FILE", companion_key_path(home))
             .env(
                 "SAGE_VENDORED_AGENT_HOME_DOMAIN",
@@ -5600,7 +5621,7 @@ fn spawn_and_wait(
     }
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
-    let bootstrap_at = first_init(home).then(unix_now);
+    let bootstrap_at = performs_first_init(home).then(unix_now);
     let mut node_cmd = spawn_command(
         bin,
         home,
@@ -6514,6 +6535,63 @@ mod tests {
             "an initialized legacy node must not be re-bootstrapped"
         );
         assert!(!cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #523: the bootstrap decision follows the node's GENESIS, not `config.yaml`. A config file
+    /// alone is not an initialized chain — an installer (or a prepared input) can write it while
+    /// the genesis does not exist yet — so the serve that creates the genesis must still carry the
+    /// companion bootstrap. Once the genesis exists, the node ignores it and Jack must not send it.
+    #[test]
+    fn the_bootstrap_follows_the_genesis_not_the_config_file() {
+        let dir = temp_home("523-genesis");
+        let home = dir.join("sage");
+        private_dir(&home).unwrap();
+
+        // A prepared `config.yaml` with no genesis: the node is still uninitialized, so THIS
+        // serve is the one that initializes it and must send the bootstrap.
+        std::fs::write(home.join("config.yaml"), "data_dir: data\n").unwrap();
+        assert!(
+            performs_first_init(&home),
+            "config.yaml without a genesis is not an initialized chain"
+        );
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
+            None,
+            judge_server::JUDGE_MODEL,
+            None,
+        );
+        assert!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_some(),
+            "the genesis-creating serve must carry the companion bootstrap even when config.yaml \
+             was prepared earlier"
+        );
+
+        // Once the genesis exists the chain is initialized, whatever wrote config.yaml.
+        let genesis = node_genesis_path(&home);
+        std::fs::create_dir_all(genesis.parent().unwrap()).unwrap();
+        std::fs::write(&genesis, "{}").unwrap();
+        assert!(
+            !performs_first_init(&home),
+            "an existing genesis must never be re-bootstrapped"
+        );
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            &home,
+            test_ports(),
+            RERANK_MAX_CANDIDATES_CPU,
+            None,
+            judge_server::JUDGE_MODEL,
+            None,
+        );
+        assert!(
+            env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
+            "an initialized chain must not be re-bootstrapped"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
