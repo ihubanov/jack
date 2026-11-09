@@ -1480,9 +1480,14 @@ if [ -n "$HUNCH_SRC" ]; then
     HUNCH_PY=""
     if [ -n "$PYTHON_RUNTIME_SRC" ]; then
         # Verify the pin BEFORE extracting, so a moved asset cannot become a runnable interpreter.
+        # The shipped tarball may be the PRUNED tree the release built (#516), whose digest differs
+        # from the upstream asset pin; release.sh records it as PYTHON_RUNTIME_STAGED_SHA256 in the
+        # artifact's own lock. Prefer that (the bytes actually being installed); fall back to the
+        # upstream pin for a non-pruned or legacy bundle. Either way the check is mandatory.
         PY_WANT=""
         if [ -n "$BUNDLE_LOCK" ]; then
-            PY_WANT="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$BUNDLE_LOCK" | head -1)"
+            PY_WANT="$(sed -n 's/^PYTHON_RUNTIME_STAGED_SHA256=//p' "$BUNDLE_LOCK" | head -1)"
+            [ -n "$PY_WANT" ] || PY_WANT="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$BUNDLE_LOCK" | head -1)"
         fi
         [ -n "$PY_WANT" ] ||
             die "the bundle carries a python runtime but names no PYTHON_RUNTIME_SHA256 — refusing an unverifiable interpreter (#516)"

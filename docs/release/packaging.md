@@ -30,11 +30,16 @@ jack-<version>-linux-x64.tar.gz.sha256 # its digest (sha256sum format)
 | `LICENSE`, `NOTICE` | included when present at the repo root |
 | `sage-gui` | the pinned SAGE node |
 | `hunch.pyz` | the Hunch dynmem judge (a Python zipapp) |
-| `python-runtime.tar.gz` | the judge's own pinned CPython (`python-build-standalone` `install_only`, #516) |
+| `python-runtime.tar.gz` | the judge's own pinned CPython (`python-build-standalone` `install_only`, #516), pruned of unneeded development trees |
+| `THIRD-PARTY-LICENSES/python.LICENSE` | the bundled CPython's PSF-2.0 text, extracted from `python/lib/python3.12/LICENSE.txt` |
 | `bundle.lock`, `sage-version.lock`, `ops/*` | the shipped pins and their check scripts |
 
 The judge's interpreter is a release asset pinned by full URL + sha256 in `bundle.lock`
-(`PYTHON_RUNTIME_*`); `install.sh` verifies the digest, extracts it to
+(`PYTHON_RUNTIME_*`). The `build` job verifies that upstream download; `ops/release.sh`
+re-verifies it, prunes the tree (see `docs/provenance/ci/516-bundled-python.md` for the set),
+re-packs it deterministically, and records the derived digest in the artifact's `bundle.lock`
+as `PYTHON_RUNTIME_STAGED_SHA256`. `install.sh` verifies the shipped bytes against that key
+(falling back to `PYTHON_RUNTIME_SHA256` for a non-pruned bundle), extracts it to
 `<prefix>/lib/jack/python`, and `jack-hunch` prefers it. The **host's** `python3` is only a
 fallback for legacy artifacts — the linux-x64 bundle neither needs nor touches it (#516).
 

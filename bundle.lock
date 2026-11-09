@@ -50,10 +50,22 @@ HUNCH_REQUIRED=1
 # fail loudly rather than degrade memory silently.
 #
 # The asset is staged as a gzipped tarball at `<artifact>/python-runtime.tar.gz`; its top-level
-# member is `python/` (hence `python/bin/python3` after extraction). Its own `python/LICENSE`
-# carries the PSF-2.0 text, so it travels inside the shipped runtime. Re-pin = new release asset,
-# new full sha256, re-build. macOS is deliberately unchanged: its artifact is built `--no-hunch`,
-# so it ships neither the judge nor this interpreter.
+# member is `python/` (hence `python/bin/python3` after extraction). The PSF-2.0 text travels at
+# `python/lib/python3.12/LICENSE.txt` INSIDE that tree (verified against the extracted asset — NOT
+# `python/LICENSE`, which does not exist). `ops/release.sh` extracts it to
+# `THIRD-PARTY-LICENSES/python.LICENSE`, so the licence obligation travels with the bytes. Re-pin =
+# new release asset, new full sha256, re-build. macOS is deliberately unchanged: its artifact is
+# built `--no-hunch`, so it ships neither the judge nor this interpreter.
+#
+# PRUNE (#516): the install_only asset is a full development tree. The judge is a pure-stdlib
+# zipapp, so `ops/release.sh` extracts the VERIFIED tarball, removes the set below, and re-packs a
+# deterministic tarball (`PYTHON_RUNTIME_PRUNE=1`). The set is recorded in
+# docs/provenance/ci/516-bundled-python.md; keep the two in sync. The shipped tarball is therefore
+# DERIVED (its digest differs from the upstream pin), so release.sh writes the derived digest into
+# the ARTIFACT's bundle.lock as `PYTHON_RUNTIME_STAGED_SHA256`; `install.sh` verifies the shipped
+# bytes against that key and falls back to `PYTHON_RUNTIME_SHA256` for a non-pruned/legacy bundle.
+# `PYTHON_RUNTIME_SHA256` above remains the pin of record for the UPSTREAM asset and is what the
+# CI `build` job checks the download against.
 PYTHON_RUNTIME_RELEASE=20261026
 PYTHON_RUNTIME_VERSION=3.12.16
 PYTHON_RUNTIME_TRIPLE=x86_64-unknown-linux-gnu
@@ -61,6 +73,8 @@ PYTHON_RUNTIME_URL=https://github.com/astral-sh/python-build-standalone/releases
 PYTHON_RUNTIME_SHA256=6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de
 PYTHON_RUNTIME_BYTES=67921566
 PYTHON_RUNTIME_LICENCE=PSF-2.0
+PYTHON_RUNTIME_LICENCE_PATH=python/lib/python3.12/LICENSE.txt
+PYTHON_RUNTIME_PRUNE=1
 
 # Squire — the built-in MCP server (#157). OPTIONAL in the first cut (#269 S2).
 SQUIRE_REPO=https://github.com/ihubanov/appium-mcp
