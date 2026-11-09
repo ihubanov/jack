@@ -52,6 +52,10 @@ host, _, port = addr.rpartition(":")
 routes = os.environ["JUDGE_TEST_ROUTES"]
 adopt = os.path.exists(os.path.join(os.path.dirname(routes), "adopt-mode"))
 ollama_addr = os.environ.get("JUDGE_TEST_OLLAMA_ADDR", "")
+# #521: the node reports the managed endpoint on BOTH routes, so a fresh isolated install can
+# decide ownership (does anything answer?) BEFORE it asks for a start.
+ollama_url = ("http://%s" % ollama_addr) if ollama_addr \
+    else os.environ.get("JUDGE_TEST_OLLAMA_URL", "")
 ollama_pidfile = os.environ.get("JUDGE_TEST_OLLAMA_PIDFILE", "")
 owner_pid = os.environ.get("JUDGE_TEST_OWNER_PID", "")
 gate_on = os.environ.get("JUDGE_TEST_GATE_ON", "0") == "1"
@@ -206,6 +210,8 @@ def handle(c):
             "ollama_engine_installed": asked("install") or adopt,
             "ollama_running": adopt or asked("start"),
             "ollama_install_supported": True,
+            # #521: the endpoint the ownership liveness probe must consult.
+            "url": ollama_url,
         }).encode()
         respond(c, body)
     elif path == "/v1/dashboard/embeddings/install-ollama":
@@ -221,8 +227,7 @@ def handle(c):
             # TEST process (alive for the whole test) rather than to this node.
             with open(ollama_pidfile, "w") as f:
                 f.write(owner_pid)
-        url = ("http://%s" % ollama_addr) if ollama_addr else os.environ["JUDGE_TEST_OLLAMA_URL"]
-        respond(c, json.dumps({"ok": True, "url": url}).encode())
+        respond(c, json.dumps({"ok": True, "url": ollama_url}).encode())
     elif path == "/v1/dashboard/health":
         record("health")
         body = json.dumps({
@@ -323,6 +328,38 @@ while True:
     c.close()
 "#;
 
+/// A managed-Ollama stand-in that **ANSWERS** its `/api/tags` liveness probe (#521). It binds a
+/// scratch loopback port, publishes the address, and returns a complete HTTP response — the
+/// ownership question is "does anything answer", not "is it a healthy Ollama" — then keeps serving
+/// so every probe sees an answer. It is NOT Jack's: it models another instance's engine occupying
+/// the shared port.
+const FAKE_ANSWERING_OLLAMA: &str = r#"#!/usr/bin/env python3
+import os, socket, threading
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(16)
+with open(os.environ["JUDGE_TEST_OLLAMA_PORTFILE"], "w") as f:
+    f.write(str(s.getsockname()[1]))
+
+def handle(c):
+    try:
+        c.settimeout(2.0)
+        c.recv(4096)
+        body = b'{"models":[]}'
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+    except OSError:
+        pass
+    finally:
+        c.close()
+
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"#;
+
 /// A loopback port the OS says is free right now (the same probe-then-drop rule the node's own
 /// port selection uses).
 fn free_port() -> u16 {
@@ -356,6 +393,31 @@ fn start_remote_embedder(dir: &Path) -> (Child, String) {
     }
     reap(&mut child);
     panic!("the remote embedder stand-in never published its port");
+}
+
+/// Start [`FAKE_ANSWERING_OLLAMA`] and return `(child, "127.0.0.1:<port>")` once it publishes the
+/// address. The stand-in ANSWERS `/api/tags`, so the #509 refusal sees another instance's engine.
+fn start_answering_ollama(dir: &Path) -> (Child, String) {
+    let bin = write_executable(&dir.join("answering-ollama"), FAKE_ANSWERING_OLLAMA);
+    let port_file = dir.join("answering-ollama.port");
+    let mut child = Command::new(&bin)
+        .env("JUDGE_TEST_OLLAMA_PORTFILE", &port_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the answering Ollama stand-in");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(port) = std::fs::read_to_string(&port_file) {
+            if let Ok(port) = port.trim().parse::<u16>() {
+                return (child, format!("127.0.0.1:{port}"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    reap(&mut child);
+    panic!("the answering Ollama stand-in never published its port");
 }
 
 fn scratch(tag: &str) -> PathBuf {
@@ -778,11 +840,15 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
 
 /// #509 J1: the node's `ollama_running` is its probe of the DEVICE-WIDE port, so a fresh isolated
 /// install sees the HOST's Ollama and used to adopt it as its judge. With no live `ollamad.pid`
-/// under THIS SAGE home the engine is ignored LOUDLY: no install/start route, no health probe of
-/// 11434, no gate-ON banner — only the node's own report, now marked unverified.
+/// under THIS SAGE home and a port that ANSWERS, the engine is ignored LOUDLY: no install/start
+/// route, no health probe of that engine, no gate-ON banner — only the node's own report, now
+/// marked unverified.
 ///
-/// `adopt-mode` makes the stand-in report an engine that was ALREADY running before this boot. The
-/// test deliberately leaves the pid record absent: that is exactly another instance's engine.
+/// `adopt-mode` makes the stand-in report an engine that was ALREADY running before this boot, and
+/// [`FAKE_ANSWERING_OLLAMA`] makes the scratch address really answer. The test deliberately leaves
+/// the pid record absent: that is exactly another instance's engine. #521 added the liveness half
+/// this test pins: WITHOUT an answer the same shape is this install's own absent engine and must be
+/// started.
 #[test]
 fn an_engine_owned_by_another_instance_is_not_adopted() {
     let dir = scratch("foreign-judge");
@@ -793,6 +859,9 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
     // The port answers, but it was started before this install: no record under this home.
     std::fs::write(dir.join("adopt-mode"), b"").expect("adopt mode");
     let unreachable_embed = "http://127.0.0.1:1/v1/embeddings";
+    // #521: the #509 refusal now requires the port to ANSWER. This stand-in occupies a scratch
+    // address and answers `/api/tags`; the pid record stays absent, so it is another instance's.
+    let (mut foreign_engine, ollama_addr) = start_answering_ollama(&dir);
 
     let mut jack = {
         let mut cmd = base_command(
@@ -802,6 +871,7 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
             &env_record,
             unreachable_embed,
         );
+        cmd.env("JUDGE_TEST_OLLAMA_ADDR", &ollama_addr);
         // The node still builds a gate (it may even reach the foreign engine) — Jack must not
         // dress that up as this install's healthy judge.
         cmd.env("JUDGE_TEST_GATE_ON", "1");
@@ -856,10 +926,102 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
     signal(u64::from(jack.id()), libc::SIGTERM);
     if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
         reap(&mut jack);
+        reap(&mut foreign_engine);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
             std::fs::read_to_string(dir.join("jack-foreign.err")).unwrap_or_default()
         );
+    }
+    reap(&mut foreign_engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #521 (regression from !1228/#509): a FRESH isolated install has no `ollamad.pid` before its
+/// first start, and the #509 rule treated "no record" ALONE as "another instance's". With the port
+/// free, that refused the install's own absent engine: no start, no engine, no judge. Ownership
+/// now includes liveness, so no record + nothing answering means this install owns the (absent)
+/// service and must start it through SAGE's own route.
+///
+/// Hermetic: the node reports the scratch free port on its status route, so the liveness probe
+/// never touches the host's 11434. `adopt-mode` makes `status` report installed+running (the shape
+/// a fresh boot has when SAGE believes the runtime is available); nothing listens until Jack asks
+/// `start`, which then spawns the stand-in engine and publishes the pid record.
+#[test]
+fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
+    let dir = scratch("fresh-ollama");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let ollama_bin = write_executable(&dir.join("fake-ollama"), FAKE_OLLAMA);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let pidfile = dir.join("sage").join("ollamad.pid");
+    let record = dir.join("ollama-env.txt");
+    // The fresh-install shape #521 got wrong: status says installed+running, but there is NO pid
+    // record and nothing listens on the scratch port.
+    std::fs::write(dir.join("adopt-mode"), b"").expect("adopt mode");
+    let unreachable_embed = "http://127.0.0.1:1/v1/embeddings";
+
+    let mut jack = {
+        let mut cmd = base_command(
+            &dir,
+            "jack-fresh.err",
+            &routes,
+            &env_record,
+            unreachable_embed,
+        );
+        // The node's OWN start route spawns this stand-in when Jack asks (SAGE's `childEnv`).
+        cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
+            .env("JUDGE_TEST_OLLAMA_RECORD", &record)
+            .env("JUDGE_TEST_GATE_ON", "1");
+        cmd.spawn().expect("spawn jack")
+    };
+
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh.err"]);
+    let log = std::fs::read_to_string(dir.join("jack-fresh.err")).unwrap_or_default();
+    let seen = lines(&routes);
+
+    // THE ASSERTIONS THIS TEST EXISTS FOR: the free port belongs to this install, so it starts
+    // the engine instead of refusing it as another instance's.
+    assert_eq!(
+        count(&routes, "start"),
+        1,
+        "a free port with no pid record must be started by this install exactly once; routes:\n{}",
+        seen.join("\n")
+    );
+    assert!(
+        !log.contains("owned by another instance"),
+        "a FREE port owned by nobody must never be reported as another instance's; jack stderr:\n{log}"
+    );
+    // The engine came up through SAGE's route and published the ownership record.
+    let engine_pid = std::fs::read_to_string(&pidfile)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    assert!(
+        engine_pid.is_some_and(pid_alive),
+        "the start route must leave a live managed engine recorded at {}; pid={engine_pid:?}",
+        pidfile.display()
+    );
+    let judge = snap.get("judge").expect("judge report");
+    assert_eq!(
+        judge.get("enabled").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the node's report is still the witness; got:\n{snap:#}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        if let Some(pid) = engine_pid {
+            signal(pid, libc::SIGKILL);
+        }
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-fresh.err")).unwrap_or_default()
+        );
+    }
+    // Jack never signals SAGE's managed engine; the test owns this stand-in.
+    if let Some(pid) = engine_pid {
+        signal(pid, libc::SIGKILL);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
