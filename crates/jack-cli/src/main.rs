@@ -529,7 +529,8 @@ struct Cli {
     #[arg(long = "sage-response", value_name = "json", hide = true)]
     sage_response: Option<String>,
 
-    // #436 S2: the same held-memory review surface the TUI's `/review` command drives, exposed
+    // #436 S2: the same held-memory review surface the TUI's `/review-queue` command drives (the
+    // name `/review` belongs to the bundled diff-review skill, #519), exposed
     // for scripts and for a headless check — `list`, `accept <id> [note]`, `reject <id> [note]`.
     // One string so the note's own spaces survive; it is split at the first word.
     /// List, accept, or reject memories the SAGE gate holds for review.

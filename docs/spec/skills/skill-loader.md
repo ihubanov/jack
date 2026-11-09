@@ -157,6 +157,13 @@ reference's own board/team/peers/review commands, and no reference source was re
 `review` and `security-review` were added by #302 as the backing of the `/review` and
 `/security-review` slash commands, whose bodies are the same skill text delivered to the model.
 
+**The `/review` name is the skill's, not a built-in's (#519).** Until #519 the interactive
+surface also had a built-in `/review` (the SAGE memory-review queue), and because the resolver
+consults built-ins before skills, that built-in silently shadowed this skill. The built-in was
+renamed `/review-queue`; `/review` now resolves only to the bundled `review` skill, so the row in
+§7.2 is true. `crates/jack-cli/src/slash.rs::no_interactive_builtin_shadows_a_bundled_skill` keeps
+the two name sets disjoint.
+
 ### 7.1 Where they ship (observed)
 
 | Skill | Tracked body | Registration |
