@@ -1519,13 +1519,3 @@ case ":$PATH:" in
     *":$DESTDIR:"*) ;;
     *) say "$PROG install: add $DESTDIR to your PATH, e.g. export PATH=\"$DESTDIR:\$PATH\"" ;;
 esac
-
-# #518: the first session in a directory only starts once that directory is trusted. Trust is
-# recorded per config home, so a fresh HOME starts empty — name the one-line fix at install time
-# rather than letting the first turn meet the refusal. This is a trust decision about a directory,
-# never a shell-profile default that would trust every future directory unreviewed.
-TRUST_RECORD="${JACK_CONFIG_DIR:-${HOME:-/root}/.jack}/trusted-workspaces.json"
-if [ ! -s "$TRUST_RECORD" ]; then
-    say "$PROG install: the first session in a directory must trust it: cd <dir> && $PROG --trust-workspace"
-    say "$PROG install: trust is recorded per config home ($TRUST_RECORD), so a fresh HOME starts empty; treat it as a trust decision, not a shell-profile default"
-fi
