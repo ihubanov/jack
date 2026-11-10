@@ -6480,14 +6480,15 @@ mod tests {
     // Test-only: production reaches the label through `LocalRerankServer::model()`.
     use jack_sage::rerank_server::JACK_MODEL;
 
-    /// Generous loopback bound for the two socket tests (#532).
+    /// Deadlock guard for the two socket tests (#532).
     ///
-    /// The bound is the `http_get_json` deadline for connect + read + write. It does NOT measure
-    /// Jack's behaviour — the peer is a thread this test spawned on `127.0.0.1` — so a tight 2 s
-    /// reads the RUNNER's load, not the code: on the throttled KAI runner the scheduler could miss
-    /// the response and the probe returned `None` (#532 jobs 187324/194155, `left: None`). This is
-    /// the upper bound only; a healthy run returns as soon as the peer answers, and a genuine hang
-    /// still fails here.
+    /// It is NOT a speed assertion: the peer (`serve_one`) runs on the test thread, so a healthy
+    /// exchange returns as soon as the peer answers and only a wedged one reaches this bound. The
+    /// old design spawned the PEER and gave the client a 2 s read window; on the throttled KAI
+    /// runner the scheduler could starve that sibling past the window and the probe returned
+    /// `None` (#532 job 187324, `left: None`/`right: Some(...)`). A sibling can be starved at any
+    /// width, so the fix is the role split, not a larger number. A genuine hang still fails here,
+    /// naming the stage the peer reached.
     const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[test]
@@ -7681,26 +7682,19 @@ mod tests {
     /// `http_get_json` that never sent a request.
     #[test]
     fn http_get_json_reads_a_loopback_json_body() {
-        // Only write here: the read side is `read_full_http_request`, which owns its own import.
-        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            // Wait for the COMPLETE request (the header terminator), not one partial read: TCP may
-            // segment the client's write, and a single read could answer before every byte lands.
-            let request = read_full_http_request(&mut stream);
-            assert!(request.starts_with("GET /ready "), "got {request:?}");
-            let body = r#"{"status":"not_ready"}"#;
-            let response = format!(
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
+        // The PRODUCT call is the spawned side; the peer runs on the test thread (`serve_one`).
+        let client = std::thread::spawn(move || {
+            http_get_json(&addr.to_string(), "/ready", LOOPBACK_TIMEOUT)
         });
-        let got = http_get_json(&addr.to_string(), "/ready", LOOPBACK_TIMEOUT);
-        server.join().unwrap();
+        let request = serve_one(
+            &listener,
+            "503 Service Unavailable",
+            r#"{"status":"not_ready"}"#,
+        );
+        assert!(request.starts_with("GET /ready "), "got {request:?}");
+        let got = client.join().unwrap();
         assert_eq!(
             got,
             Some(serde_json::json!({"status": "not_ready"})),
@@ -7723,26 +7717,13 @@ mod tests {
     /// pay for them.
     #[test]
     fn a_dashboard_get_carries_the_same_origin_headers() {
-        // Only write here: the read side is `read_full_http_request`, which owns its own import.
-        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            // Wait for the COMPLETE request before answering, so the Origin/Sec-Fetch-Site
-            // assertions see every header however TCP segmented the client's write.
-            let request = read_full_http_request(&mut stream);
-            let body = r#"{"memory_gate":{"enabled":true}}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-            request
+        let client = std::thread::spawn(move || {
+            http_get_json(&addr.to_string(), "/v1/dashboard/health", LOOPBACK_TIMEOUT)
         });
-        let got = http_get_json(&addr.to_string(), "/v1/dashboard/health", LOOPBACK_TIMEOUT);
-        let request = server.join().unwrap();
+        let request = serve_one(&listener, "200 OK", r#"{"memory_gate":{"enabled":true}}"#);
+        let got = client.join().unwrap();
         assert_eq!(
             got,
             Some(serde_json::json!({"memory_gate": {"enabled": true}}))
@@ -7755,6 +7736,51 @@ mod tests {
             request.contains("Sec-Fetch-Site: same-origin"),
             "the dashboard call must present Sec-Fetch-Site: {request:?}"
         );
+    }
+
+    /// Run the PEER side of one loopback exchange ON THE TEST THREAD, returning the request.
+    ///
+    /// #532: the peer must not be a sibling thread. On a loaded runner the harness can starve a
+    /// spawned peer past any client deadline, so the old `thread::spawn(server)` design read load,
+    /// not the product (job 187324: `left: None`/`right: Some(...)`). The thread the harness runs
+    /// THIS test on is by construction scheduled, so the peer lives here and only the product call
+    /// (`http_get_json`) is spawned. Every stage is bounded by [`LOOPBACK_TIMEOUT`], which is
+    /// therefore a deadlock guard for a wedged exchange — not a speed assertion — and a failure
+    /// names the stage the peer actually reached.
+    fn serve_one(listener: &std::net::TcpListener, status: &str, body: &str) -> String {
+        use std::io::Write;
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + LOOPBACK_TIMEOUT;
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        panic!("the client never connected within {LOOPBACK_TIMEOUT:?}");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        // Linux does not inherit O_NONBLOCK on an accepted socket, but pin it: a partial request
+        // must surface as it is, never as an indefinite block on the test thread.
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(LOOPBACK_TIMEOUT)).unwrap();
+        // Wait for the COMPLETE request (the header terminator) before answering, so the
+        // assertions see every header however TCP segmented the client's write.
+        let request = read_full_http_request(&mut stream);
+        if !request.contains("\r\n\r\n") {
+            panic!("the client's request never completed; got {request:?}");
+        }
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        request
     }
 
     /// Read one HTTP/1.1 request in FULL — the head plus its `Content-Length` body — so the
