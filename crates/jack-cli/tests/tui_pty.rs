@@ -1271,6 +1271,19 @@ impl Session {
         self.grid.lock().unwrap().text()
     }
 
+    /// Feed bytes from a writer OUTSIDE the renderer into the harness grid and report whether
+    /// `token` landed — under ONE lock acquisition.
+    ///
+    /// The pty reader thread applies every real frame under this same lock, so taking it twice
+    /// (feed, then read) leaves a window in which the next frame repaints the row and erases the
+    /// stray before the check: the stray DID land, the read just missed it. On a loaded runner
+    /// that window is hit routinely and the #440 gates fail at their precondition (#532).
+    fn inject_stray(&self, bytes: &[u8], token: &str) -> bool {
+        let mut grid = self.grid.lock().unwrap();
+        grid.feed(bytes);
+        grid.text().contains(token)
+    }
+
     /// The bottom STATUS row (the frame's last line), trailing blanks trimmed.
     fn status_row(&self) -> String {
         self.grid_text()
@@ -11441,10 +11454,9 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
         .expect("a rule row above the composer");
     // The foreign writer: move to the rule row (1-based CUP) and print a token there — exactly
     // where the operator's fragment sat.
-    let stray = format!("\x1b[{};1HGARBLE440TOKEN", rule_row + 1);
-    sess.grid.lock().unwrap().feed(stray.as_bytes());
+    let stray = stray_cup(rule_row, "GARBLE440TOKEN");
     assert!(
-        sess.grid_text().contains("GARBLE440TOKEN"),
+        sess.inject_stray(&stray, "GARBLE440TOKEN"),
         "the simulated stray write did not land on the rule row, so this gate cannot measure the \
          repaint:\n{}",
         sess.grid_text()
@@ -11573,9 +11585,8 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
         .expect("the composer row")
         .checked_sub(1)
         .expect("a rule row above the composer");
-    sess.grid.lock().unwrap().feed(&stray_cup(rule_row, STRAY));
     assert!(
-        sess.grid_text().contains(STRAY),
+        sess.inject_stray(&stray_cup(rule_row, STRAY), STRAY),
         "the simulated stray write did not land on the rule row, so this gate cannot measure the \
          repaint:\n{}",
         sess.grid_text()
