@@ -87,13 +87,31 @@ check() {  # check <prefix>
         fi
     fi
 
+    # The judge's interpreter (#516): the bundled CPython is the one hunch.pyz runs under, so it is
+    # the one to check. Its version is a pin (PYTHON_RUNTIME_VERSION); a present-but-drifting
+    # interpreter is a FAILURE, not a warning.
+    local py_path py_out py_want
+    py_path="$prefix/lib/jack/python/bin/python3"
+    if [ -x "$py_path" ]; then
+        py_out="$("$py_path" --version 2>&1 || true)"
+        py_want="$(read_pin "$BUNDLE_LOCK" PYTHON_RUNTIME_VERSION)"
+        case "$py_out" in
+            *"$py_want"*) echo "ok:   python runtime $py_out" ;;
+            *) echo "FAIL: bundled python runtime reports '$py_out'; pinned is $py_want" >&2; rc=1 ;;
+        esac
+    fi
+
     # Hunch — the judge. Requiredness is declared in the lock (HUNCH_REQUIRED), so the lock owns
     # the flip from "not built yet" to "must be present", not this script.
-    local h_tag h_sha h_req h_path h_out
+    local h_tag h_sha h_req h_path h_out h_py
     h_tag="$(read_pin "$BUNDLE_LOCK" HUNCH_TAG)"
     h_sha="$(read_pin "$BUNDLE_LOCK" HUNCH_SHA)"
     h_req="$(read_pin "$BUNDLE_LOCK" HUNCH_REQUIRED)"
     h_path="$prefix/lib/jack/hunch.pyz"
+    h_py="python3"
+    if [ -x "$py_path" ]; then
+        h_py="$py_path"
+    fi
     if [ ! -f "$h_path" ]; then
         if [ "${h_req:-0}" = "1" ]; then
             echo "FAIL: required component hunch is missing ($h_path)" >&2
@@ -103,7 +121,7 @@ check() {  # check <prefix>
             echo "               (flip HUNCH_REQUIRED=1 in bundle.lock when the build emits it)"
         fi
     else
-        h_out="$(python3 "$h_path" --version 2>&1 || true)"
+        h_out="$("$h_py" "$h_path" --version 2>&1 || true)"
         if check_version hunch "$h_out" "$h_tag" "$h_sha" "${h_sha:0:12}"; then
             echo "ok:   hunch $h_out"
         else

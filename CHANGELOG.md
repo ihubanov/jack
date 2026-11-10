@@ -7,6 +7,17 @@ user-visible change, the patch carries fixes, and a **tag** cuts the release
 This file starts at `0.2.0` rather than backfilling the ~947 commits behind it — a changelog
 reconstructed after the fact is fiction; this one is written at the moment of change.
 
+## Unreleased
+
+### Fixed
+
+- **The linux-x64 bundle no longer needs the host's `python3` (#516).** `hunch.pyz` now runs under
+  a pinned `python-build-standalone` CPython that ships inside the tarball
+  (`<prefix>/lib/jack/python`); the host interpreter is only a fallback for legacy artifacts. This
+  is what lets the M8 clean-container install complete a turn on `debian:bookworm-slim`, which has
+  no `python3` at all. The #272 fail-closed rule is unchanged: no interpreter means a loud failure,
+  never a silently-absent judge. macOS is unchanged (it ships `--no-hunch`).
+
 ## [0.2.0] — 2026-10-12
 
 **Release cut 2026-11-07: tag `v0.2.0`** — the first tagged release; ships main at the `v0.2.0` tag.

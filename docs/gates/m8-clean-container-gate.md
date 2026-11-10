@@ -389,10 +389,16 @@ Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact d
 - **A5 — one real turn.** `out/ran` contains `OK` **and** `out/turn.txt` contains the fresh nonce.
   Only a real model call to the asserted endpoint can produce it. A **missing nonce is a hard
   FAIL, never a skip** — if the turn never executed, the gate fails here.
-- **A6 — provenance of the run.** The base image's resolved **digest** and the engine version are
+- **A6 — the judge is AVAILABLE, with no host interpreter (#516).** `out/host_python.txt` is
+  `ABSENT` (the image is python-free, and a host python3 is a FAIL here so the run keeps proving
+  self-containedness), the installed `lib/jack/python/bin/python3` runs and prints a version, and
+  `jack-hunch --selftest` exits 0 **and prints an answer**. "Installer exit 0" alone is not this
+  assertion: before #516 the image had no python3, so the installer died at the judge step and no
+  turn was reached.
+- **A7 — provenance of the run.** The base image's resolved **digest** and the engine version are
   printed in the verdict; both are recorded so the architect can reproduce.
 
-PASS = A0–A6. Failure prints the first miss plus the offending recorded line and the scratch
+PASS = A0–A7. Failure prints the first miss plus the offending recorded line and the scratch
 paths (kept on failure) so the architect can cite the observation.
 
 ### 5.1 Negative control — proving the FAILURE branch

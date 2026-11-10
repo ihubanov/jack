@@ -22,6 +22,7 @@
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
 #                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
 #                  [--hunch PATH] [--no-hunch] [--require-bundle]
+#                  [--python-runtime PATH] [--no-python-runtime]
 #   SAGE node bundling (#147): the artifact carries the pinned sage-gui, sourced by ops/sage-vendor.sh
 #   (build from the pinned source) or --sage-gui <verified binary>. --no-sage omits it (dev only);
 #   --require-sage-bundle makes a missing node a FAILURE (the shipping path sets this). The
@@ -31,6 +32,14 @@
 #   verify itself on a clean machine. --require-bundle makes an incomplete bundle a FAILURE (the
 #   shipping path sets it). bundle.lock is emitted ONLY when every member is staged — its presence
 #   is install.sh's switch, and a half-built artifact carrying it would refuse to install.
+#   The judge's INTERPRETER (#516): --python-runtime <pinned install_only tarball> stages it as
+#   `python-runtime.tar.gz` so the bundle runs hunch.pyz with its OWN CPython instead of the host's.
+#   Its sha256 is verified HERE against bundle.lock (PYTHON_RUNTIME_SHA256), and on a linux-x64
+#   --require-bundle build a missing runtime is a FAILURE. With PYTHON_RUNTIME_PRUNE=1 the verified
+#   tree is pruned and re-packed (the set lives in docs/provenance/ci/516-bundled-python.md), its
+#   PSF-2.0 text is staged to THIRD-PARTY-LICENSES/python.LICENSE, and the derived digest is written
+#   to the artifact's bundle.lock as PYTHON_RUNTIME_STAGED_SHA256. The asset is fetched by the CI
+#   `build` job (runner egress), never built here.
 #
 # Version resolution: --version, else $CI_COMMIT_TAG, else `v<workspace.version>-g<short-sha>`,
 # where <workspace.version> is read from `[workspace.package]` in the root Cargo.toml — NEVER a
@@ -68,6 +77,11 @@ REQUIRE_SAGE="${JACK_REQUIRE_SAGE_BUNDLE:-0}"
 HUNCH_PYZ="${JACK_HUNCH_PYZ:-}"
 NO_HUNCH=0
 REQUIRE_BUNDLE="${JACK_REQUIRE_BUNDLE:-0}"
+# The judge's interpreter (#516): a pinned python-build-standalone `install_only` tarball, staged
+# as-is and extracted by install.sh. Never "latest"; the pin is PYTHON_RUNTIME_URL/SHA256 in
+# bundle.lock and the digest is verified below, so a wrong or moved asset never reaches a user.
+PYTHON_RUNTIME="${JACK_PYTHON_RUNTIME:-}"
+NO_PYTHON_RUNTIME=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -85,9 +99,12 @@ while [ $# -gt 0 ]; do
         --hunch)     HUNCH_PYZ=$2; shift 2 ;;
         --hunch=*)   HUNCH_PYZ=${1#*=}; shift ;;
         --no-hunch)  NO_HUNCH=1; shift ;;
+        --python-runtime) PYTHON_RUNTIME=$2; shift 2 ;;
+        --python-runtime=*) PYTHON_RUNTIME=${1#*=}; shift ;;
+        --no-python-runtime) NO_PYTHON_RUNTIME=1; shift ;;
         --require-bundle) REQUIRE_BUNDLE=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
-        -h|--help)  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -333,20 +350,132 @@ else
     echo "$H_WARN" >&2
 fi
 
+# --- bundle the Hunch JUDGE'S INTERPRETER (#516) ---------------------------------------
+# `hunch.pyz` is a Python zipapp. Requiring the host's python3 made the M8 clean-container install
+# impossible (debian:bookworm-slim has none), so the linux-x64 bundle now carries its own pinned
+# CPython. The UPSTREAM asset is verified HERE against bundle.lock, so a moved or wrong download
+# never ships. With PYTHON_RUNTIME_PRUNE=1 the verified tree is then pruned, re-packed
+# deterministically and staged as `python-runtime.tar.gz`; its PSF-2.0 text is staged to
+# `THIRD-PARTY-LICENSES/python.LICENSE` from the SAME tree. The shipped bytes are derived, so the
+# derived digest is recorded in the ARTIFACT's bundle.lock as PYTHON_RUNTIME_STAGED_SHA256 (below)
+# and install.sh verifies against it. The prune set is recorded in
+# docs/provenance/ci/516-bundled-python.md — keep the two in sync.
+sha256_hex() {  # sha256_hex <file> — hex digest to stdout; 1 when no digest tool exists
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        return 1
+    fi
+}
+PY_URL="$(sed -n 's/^PYTHON_RUNTIME_URL=//p' "$ROOT/bundle.lock" | head -1)"
+PY_SHA="$(sed -n 's/^PYTHON_RUNTIME_SHA256=//p' "$ROOT/bundle.lock" | head -1)"
+PY_VER="$(sed -n 's/^PYTHON_RUNTIME_VERSION=//p' "$ROOT/bundle.lock" | head -1)"
+PY_LIC_PATH="$(sed -n 's/^PYTHON_RUNTIME_LICENCE_PATH=//p' "$ROOT/bundle.lock" | head -1)"
+PY_PRUNE="$(sed -n 's/^PYTHON_RUNTIME_PRUNE=//p' "$ROOT/bundle.lock" | head -1)"
+# The digest of the bytes actually staged. Equal to the upstream pin unless the tree was pruned;
+# the bundle.lock stamp reads this so a dev build and the shipping build share one code path.
+PY_STAGED_SHA=""
+if [ "$NO_PYTHON_RUNTIME" = 1 ]; then
+    echo "release: --no-python-runtime: the artifact will NOT contain the judge's interpreter (dev build only)" >&2
+elif [ -n "$PYTHON_RUNTIME" ]; then
+    [ -f "$PYTHON_RUNTIME" ] || { echo "release: ERROR: --python-runtime $PYTHON_RUNTIME does not exist" >&2; exit 1; }
+    [ -n "$PY_SHA" ] || { echo "release: ERROR: bundle.lock names no PYTHON_RUNTIME_SHA256" >&2; exit 1; }
+    [ -n "$PY_LIC_PATH" ] || PY_LIC_PATH="python/lib/python3.12/LICENSE.txt"
+    PY_GOT="$(sha256_hex "$PYTHON_RUNTIME")" ||
+        { echo "release: ERROR: neither sha256sum nor shasum is on PATH — cannot verify the python runtime" >&2; exit 1; }
+    [ "$PY_GOT" = "$PY_SHA" ] ||
+        { echo "release: ERROR: python runtime sha256 mismatch — bundle.lock pins $PY_SHA, got $PY_GOT from $PYTHON_RUNTIME" >&2; exit 1; }
+    PY_BYTES="$(wc -c <"$PYTHON_RUNTIME" | tr -d ' ')"
+    if [ "$PY_PRUNE" = 1 ]; then
+        PY_WORK="$(mktemp -d "${TMPDIR:-/tmp}/jack-pyprune.XXXXXX")"
+        trap 'rm -rf "$STAGE" "$PY_WORK"' EXIT
+        tar -xzf "$PYTHON_RUNTIME" -C "$PY_WORK" ||
+            { echo "release: ERROR: cannot extract $PYTHON_RUNTIME for pruning" >&2; exit 1; }
+        [ -x "$PY_WORK/python/bin/python3" ] ||
+            { echo "release: ERROR: $PYTHON_RUNTIME has no python/bin/python3 — refusing to prune an unexpected tree" >&2; exit 1; }
+        [ -f "$PY_WORK/$PY_LIC_PATH" ] ||
+            { echo "release: ERROR: the bundled runtime has no $PY_LIC_PATH — refusing to ship without its PSF-2.0 text (#516)" >&2; exit 1; }
+        PY_KB_BEFORE="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
+        # PRUNE SET (#516). `test` is ABSENT in this asset (verified by listing the extracted
+        # tarball); the rm -rf is a no-op for it and is kept so a future asset that DOES carry it
+        # is pruned too. Nothing here is imported by the pure-stdlib Hunch zipapp or needed to run
+        # it: interpreter (`bin/python3.12`, `libpython3.12.so*`) and the stdlib stay intact.
+        ( cd "$PY_WORK/python" && rm -rf \
+            lib/python3.12/test \
+            lib/python3.12/idlelib \
+            lib/python3.12/tkinter \
+            lib/python3.12/turtledemo \
+            lib/python3.12/ensurepip \
+            lib/python3.12/lib2to3 \
+            include ) ||
+            { echo "release: ERROR: pruning the python runtime failed" >&2; exit 1; }
+        find "$PY_WORK/python" -type f -name '*.a' -delete ||
+            { echo "release: ERROR: removing bundled static libs failed" >&2; exit 1; }
+        # Deterministic re-pack: sorted names, fixed mtime/owner, and `gzip -n` (no name/time),
+        # so the same pinned input yields the same digest for a given tar/gzip.
+        ( cd "$PY_WORK" && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+              -cf - python | gzip -n ) > "$STAGE/python-runtime.tar.gz" ||
+            { echo "release: ERROR: re-packing the pruned python runtime failed" >&2; exit 1; }
+        install -m 0644 "$PY_WORK/$PY_LIC_PATH" "$STAGE/THIRD-PARTY-LICENSES/python.LICENSE"
+        PY_KB_AFTER="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
+        PY_STAGED_SHA="$(sha256_hex "$STAGE/python-runtime.tar.gz")" ||
+            { echo "release: ERROR: cannot digest the staged python runtime" >&2; exit 1; }
+        PY_STAGED_BYTES="$(wc -c <"$STAGE/python-runtime.tar.gz" | tr -d ' ')"
+        echo "release: pruned python runtime $PY_VER ($PY_BYTES B download -> $PY_STAGED_BYTES B staged; $PY_KB_BEFORE KiB -> $PY_KB_AFTER KiB unpacked)"
+        echo "release: python runtime upstream sha256=$PY_SHA staged sha256=$PY_STAGED_SHA"
+    else
+        install -m 0644 "$PYTHON_RUNTIME" "$STAGE/python-runtime.tar.gz"
+        PY_STAGED_SHA="$PY_SHA"
+        if ! tar -xOf "$PYTHON_RUNTIME" "$PY_LIC_PATH" > "$STAGE/THIRD-PARTY-LICENSES/python.LICENSE" 2>/dev/null; then
+            echo "release: ERROR: the bundled runtime has no $PY_LIC_PATH — refusing to ship without its PSF-2.0 text (#516)" >&2
+            exit 1
+        fi
+        chmod 0644 "$STAGE/THIRD-PARTY-LICENSES/python.LICENSE"
+        echo "release: bundled python runtime $PY_VER ($PY_BYTES bytes download) sha256=$PY_SHA"
+    fi
+elif [ "$REQUIRE_BUNDLE" = 1 ] && [ "$ARTIFACT_SLUG" = linux-x64 ] && [ "$NO_HUNCH" != 1 ]; then
+    echo "release: ERROR: --require-bundle: no python runtime bundled, but the linux-x64 bundle" >&2
+    echo "         carries hunch.pyz and must run it without the host's python3 (#516)." >&2
+    echo "         Pass --python-runtime <pinned install_only tarball>." >&2
+    exit 1
+else
+    echo "release: WARNING: no python runtime bundled — hunch.pyz will run under the host python3" >&2
+fi
+
 # --- bundle.lock: all-or-nothing -------------------------------------------------------
 # See the note at the top of the stage: its presence is install.sh's switch. Emit it only when
 # EVERY member is staged, so an incomplete artifact stays a valid legacy one instead of one that
 # refuses to install. --require-bundle turns "incomplete" into a FAILURE (the shipping path).
 BUNDLE_COMPLETE=0
-if [ "$BUNDLE_OPS_OK" = 1 ] && [ -f "$STAGE/hunch.pyz" ] && [ -f "$STAGE/sage-gui" ]; then
+# On linux-x64 the judge AND its interpreter are one member-set (#516): a bundle.lock emitted
+# without python-runtime.tar.gz would make install.sh refuse to install — the half-built shape
+# this all-or-nothing rule exists to prevent.
+if [ "$BUNDLE_OPS_OK" = 1 ] && [ -f "$STAGE/hunch.pyz" ] && [ -f "$STAGE/sage-gui" ] &&
+   { [ "$ARTIFACT_SLUG" != linux-x64 ] || [ -f "$STAGE/python-runtime.tar.gz" ]; }; then
     BUNDLE_COMPLETE=1
 fi
 if [ "$BUNDLE_COMPLETE" = 1 ]; then
-    install -m 0644 "$ROOT/bundle.lock" "$STAGE/bundle.lock"
+    if [ -n "$PY_STAGED_SHA" ] && [ "$PY_STAGED_SHA" != "$PY_SHA" ]; then
+        # The shipped python-runtime.tar.gz is a DERIVED (pruned) tree, so its digest differs from
+        # the upstream asset pin. Record it in the ARTIFACT's lock — the copy install.sh reads —
+        # while leaving the upstream PYTHON_RUNTIME_SHA256 untouched as the pin of record (#516).
+        {
+            cat "$ROOT/bundle.lock"
+            printf '\n# Generated by ops/release.sh (#516): sha256 of the PRUNED python-runtime.tar.gz\n'
+            printf '# actually shipped in this artifact. PYTHON_RUNTIME_SHA256 above pins the upstream asset.\n'
+            printf 'PYTHON_RUNTIME_STAGED_SHA256=%s\n' "$PY_STAGED_SHA"
+        } > "$STAGE/bundle.lock"
+        chmod 0644 "$STAGE/bundle.lock"
+    else
+        install -m 0644 "$ROOT/bundle.lock" "$STAGE/bundle.lock"
+    fi
     echo "release: bundle complete — bundle.lock staged (install.sh will require every member)"
 elif [ "$REQUIRE_BUNDLE" = 1 ]; then
     echo "release: ERROR: --require-bundle: the bundle is incomplete" >&2
-    echo "         (hunch.pyz / sage-gui / ops trio must all be staged)" >&2
+    echo "         (hunch.pyz / sage-gui / ops trio must all be staged, plus python-runtime.tar.gz" >&2
+    echo "          on linux-x64 — the judge's interpreter, #516)" >&2
     exit 1
 else
     echo "release: bundle INCOMPLETE — no bundle.lock in the artifact; it stays a legacy" >&2

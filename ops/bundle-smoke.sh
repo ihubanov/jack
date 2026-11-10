@@ -55,8 +55,8 @@ TMPDIR_SB="$SB/tmp"
 UNPACK="$SB/artifact"
 mkdir -p "$HOME_DIR" "$TMPDIR_SB" "$UNPACK"
 
-# A minimal PATH, stated rather than inherited. sh/tar/install/mktemp live in these; python3 is
-# the bundle's stated host prerequisite (#269 A2) and must be visible HERE, not from the caller.
+# A minimal PATH, stated rather than inherited. sh/tar/install/mktemp live in these. python3 is
+# NOT needed from the caller since #516: the bundle carries its own pinned interpreter.
 MIN_PATH="/usr/local/bin:/usr/bin:/bin"
 
 say "artifact  $ART"
@@ -65,10 +65,10 @@ say "sandbox   $SB"
 # --- 1. unpack ------------------------------------------------------------------------------
 tar -xzf "$ART" -C "$UNPACK" || die "unpack failed: $ART"
 [ -f "$UNPACK/install.sh" ] || die "artifact carries no install.sh — not a bundle artifact"
-for f in jack sage-gui hunch.pyz bundle.lock sage-version.lock; do
-    [ -e "$UNPACK/$f" ] || die "artifact is missing $f — not a full bundle (see #269 A1)"
+for f in jack sage-gui hunch.pyz python-runtime.tar.gz bundle.lock sage-version.lock; do
+    [ -e "$UNPACK/$f" ] || die "artifact is missing $f — not a full bundle (see #269 A1 / #516)"
 done
-say "unpacked  jack, sage-gui, hunch.pyz, bundle.lock, sage-version.lock"
+say "unpacked  jack, sage-gui, hunch.pyz, python-runtime.tar.gz, bundle.lock, sage-version.lock"
 
 # --- 2. install from the artifact, with an empty environment --------------------------------
 if ! env -i HOME="$HOME_DIR" PATH="$MIN_PATH" TMPDIR="$TMPDIR_SB" \
@@ -82,7 +82,17 @@ say "installed via the artifact's own install.sh"
 [ -x "$PREFIX/bin/sage-gui" ]  || die "missing component: $PREFIX/bin/sage-gui"
 [ -f "$PREFIX/lib/jack/hunch.pyz" ] || die "missing component: $PREFIX/lib/jack/hunch.pyz"
 [ -x "$PREFIX/bin/jack-hunch" ] || die "missing component: $PREFIX/bin/jack-hunch (judge shim)"
-say "tree      jack + sage-gui + hunch.pyz + jack-hunch all present"
+[ -x "$PREFIX/lib/jack/python/bin/python3" ] ||
+    die "missing component: $PREFIX/lib/jack/python/bin/python3 (the judge's bundled interpreter, #516)"
+say "tree      jack + sage-gui + hunch.pyz + jack-hunch + bundled python all present"
+
+# #516: prove the judge needs NO host interpreter. PATH carries the shim ONLY, so `command -v
+# python3` inside it cannot find one; the bundled absolute path is the only way this can work.
+if ! env -i HOME="$HOME_DIR" PATH="$PREFIX/bin" TMPDIR="$TMPDIR_SB" \
+        "$PREFIX/bin/jack-hunch" --version; then
+    die "jack-hunch failed with no python3 on PATH — the judge is still host-interpreter dependent (#516)"
+fi
+say "judge     jack-hunch runs with no host python3 on PATH (bundled interpreter only)"
 
 # --- 4. the SHIPPED health check, against the installed prefix ------------------------------
 [ -f "$UNPACK/ops/bundle-health-check.sh" ] || die "artifact ships no ops/bundle-health-check.sh — the check is unreachable (the #269 defect)"

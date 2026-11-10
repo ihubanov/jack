@@ -33,6 +33,17 @@ The pin of record for every component is `bundle.lock` (SAGE's own pin stays in
 - **Squire** — a built-in MCP server (optional in the first bundle cut). Source:
   https://github.com/ihubanov/appium-mcp. Apache License 2.0. Copyright its
   author.
+- **CPython** (`python-runtime.tar.gz`) — the Hunch judge's own interpreter.
+  Source: https://github.com/astral-sh/python-build-standalone (release
+  `20261026`, CPython `3.12.16`, `x86_64-unknown-linux-gnu` `install_only`).
+  Python Software Foundation License 2.0 (`PSF-2.0`), Copyright the Python
+  Software Foundation. Pinned by full URL + sha256 in `bundle.lock`. Installed
+  under `<prefix>/lib/jack/python`; the licence text travels with the artifact as
+  `THIRD-PARTY-LICENSES/python.LICENSE`, extracted from the runtime's own
+  `python/lib/python3.12/LICENSE.txt`. The runtime is pruned before shipping of
+  the development trees the pure-stdlib Hunch zipapp never imports (test,
+  idlelib, tkinter, turtledemo, ensurepip, lib2to3, headers and `.a` static
+  libs).
 
 Interoperability note
 ---------------------
