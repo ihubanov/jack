@@ -1168,12 +1168,12 @@ const SETUP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// The first-time-setup state of Jack's node, as the node itself reports it.
 ///
-/// The pinned node (v11.23.23) exposes exactly two observables, both read in its own source rather
+/// The pinned node (v11.25.4) exposes exactly two observables, both read in its own source rather
 /// than invented here:
-/// * `GET /ready` on the REST listener — `api/rest/server.go:731`, unauthenticated (it is in the
-///   auth allowlist, `api/rest/middleware/auth.go:88`). Its `vendored_agent` block reports
+/// * `GET /ready` on the REST listener — `api/rest/server.go:765`, unauthenticated (it is in the
+///   auth allowlist, `api/rest/middleware/auth.go:89`). Its `vendored_agent` block reports
 ///   `state: "waiting_for_app_v24"` until app-v24 activates, then `state: "ready"`
-///   (`cmd/sage-gui/node.go:938`, `cmd/sage-gui/vendored_appv24_readiness.go:9`).
+///   (`cmd/sage-gui/node.go:950,955`, `cmd/sage-gui/vendored_appv24_readiness.go:9`).
 /// * `GET /status` on the CometBFT RPC listener — the standard
 ///   `result.sync_info.latest_block_height` (a string), the number the live report read as
 ///   "height 8".

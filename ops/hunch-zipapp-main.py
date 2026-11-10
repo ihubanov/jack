@@ -37,7 +37,8 @@ Shipped modes (all offline; every dependency is vendored under ``_vendor/``):
       The HTTP API (``POST /v1/judge``, ``GET /v1/models``, ``GET /health``) on
       ``HUNCH_HOST``/``HUNCH_PORT`` (default 127.0.0.1:8791). The ASGI stack is not bundled
       (#269/A3), so this falls back to a pure-stdlib server over the same ``hunch`` library and
-      the same ``HUNCH_CONFIG`` file. SAGE's memory gate points ``SAGE_HUNCH_URL`` here (#436 S3).
+      the same ``HUNCH_CONFIG`` file. SAGE's managed gate (route (a)) does not use
+      ``SAGE_HUNCH_URL``.
 """
 from __future__ import annotations
 

@@ -2,8 +2,9 @@
 //!
 //! # Where the routes come from
 //!
-//! Confirmed against the **pinned** node source (`l33tdawg/sage@96c29752`, the `v11.23.23` the
-//! bundle ships), not invented: the node registers these three routes in its dashboard router
+//! Confirmed against the node source at `l33tdawg/sage@96c29752` (v11.23.23, the pin when these
+//! routes were wired; the bundle now ships v11.25.4), not invented: the node registers these three
+//! routes in its dashboard router
 //! next to the dashboard's other memory reads —
 //!
 //! * `GET  /v1/dashboard/memory/review-queue?limit=N[&cursor=…]` — held rows, each with the
