@@ -27,6 +27,21 @@ default: tasks never reach the judge and lifecycle noise is filtered before writ
 The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
 disables it per device. When it is on, Jack:
 
+0. **seeds the pinned judge model into this install's store before the first boot** (#522). SAGE's
+   `EnsureJudgeModel` runs at node boot and starts a network pull when the tag is absent — on a
+   fresh install that pull is redundant when a local store already holds the same
+   content-addressed blobs, and it does not finish inside one turn: the node's shutdown cancels it
+   and the gate is lost. Jack therefore checks `<SAGE_HOME>/ollama-models` first (a complete
+   canonical manifest plus every referenced blob by declared size is a no-op), then tries the local
+   source stores in order: the default config home of `$HOME` and of the OS account home (the
+   operator's/shared store, including the J1 shape where `$HOME` itself is the scratch isolation
+   root). The first source whose manifest and blobs are complete AND whose blobs hash to their
+   digest is used: blobs are placed before the manifest (never a tag pointing at a missing blob),
+   by **hardlink** on one filesystem and otherwise by a **copy** whose size is re-checked. Only the
+   pinned `model` entry is written; source stores are read only, and `OLLAMA_MODELS` is never
+   repointed at another instance's store (#509). A corrupt source is refused loudly and never
+   linked. With no local source, SAGE's own download remains the fallback — a genuinely cold first
+   install can still be interrupted by a shutdown, which is a known remaining gap, not a seed path;
 1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL` naming the tag the
    #505 placement chose (§2.2), the placement's runner pin `OLLAMA_LLM_LIBRARY` (a CUDA runner by
    compute capability for a GPU placement, `cpu` when the judge does not fit, or absent when the

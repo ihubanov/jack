@@ -2067,6 +2067,17 @@ pub(crate) fn ensure() -> Result<String, String> {
             model: judge_server::JudgeModel::Stock,
             reason: judge_intent.reason.clone(),
         };
+        // #522: SAGE's `EnsureJudgeModel` runs at node boot, and on a fresh install its redundant
+        // 833 MB pull is cancelled when the first turn ends and the node shuts down. Place the
+        // pinned model in THIS install's managed store from a local source BEFORE the first boot
+        // (hardlink when one filesystem, digest-verified copy otherwise). With no local source the
+        // existing SAGE download remains the fallback; a genuinely cold install can still be
+        // interrupted, which is stated in the MR rather than hidden.
+        if judge_server::gate_enabled()
+            && may_provision_judge(embed_up, judge_server::gate_requested())
+        {
+            seed_managed_judge_model(&home);
+        }
         if let Err(e) = start_locked(
             &home,
             rerank_max_candidates,
@@ -2672,6 +2683,71 @@ fn judge_prep(status: judge_server::OllamaStatus) -> JudgePrep {
         JudgePrep::Install
     } else {
         JudgePrep::Unsupported
+    }
+}
+
+/// The local Ollama model stores that may already hold the pinned judge model (#522).
+///
+/// The install's OWN store is handled by the seeder and is never a source. The candidates are the
+/// default config home of `$HOME` (the operator's store beside a `JACK_CONFIG_DIR`-isolated
+/// install) and of the OS account home (the shared store even when `$HOME` itself is the scratch
+/// isolation root, the J1 shape). Both are read-only to the seeder; an ordinary install's store is
+/// the same path and is filtered out, so it never "seeds from itself".
+fn judge_model_source_stores(home: &Path) -> Vec<PathBuf> {
+    let install = judge_server::judge_model_store(home);
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut push = |config_home: PathBuf| {
+        let store = config_home
+            .join("sage")
+            .join(judge_server::MANAGED_MODEL_DIR);
+        if store != install && !sources.contains(&store) {
+            sources.push(store);
+        }
+    };
+    if let Some(home) = home_dir() {
+        push(jack_config::resolve_config_home(None, &home));
+    }
+    if let Some(real) = real_user_home() {
+        push(jack_config::resolve_config_home(None, &real));
+    }
+    sources
+}
+
+/// Seed the pinned judge model into this install's managed-Ollama store before the node boots
+/// (#522), reporting what happened without ever failing session start.
+///
+/// The fallback is SAGE's own download (a genuinely cold install with no local source), so a seed
+/// failure is a loud line, not an error. A `Present` store is silent on screen: it is the normal
+/// second run.
+fn seed_managed_judge_model(home: &Path) {
+    let sources = judge_model_source_stores(home);
+    match judge_server::seed_judge_model_store(home, &sources, judge_server::JUDGE_MODEL) {
+        judge_server::JudgeSeed::Present => judge_debug(&format!(
+            "the pinned judge model {} is already in this install's managed-Ollama store",
+            judge_server::JUDGE_MODEL
+        )),
+        judge_server::JudgeSeed::Seeded {
+            source,
+            linked,
+            copied,
+        } => judge_line(format!(
+            "jack: seeded SAGE's managed judge model {} into {} from {} ({linked} hardlinked, \
+             {copied} copied, digest-verified); the first boot needs no network pull",
+            judge_server::JUDGE_MODEL,
+            judge_server::judge_model_store(home).display(),
+            source.display()
+        )),
+        judge_server::JudgeSeed::NoSource => judge_debug(&format!(
+            "no local store holds the pinned judge model {}; SAGE's own download is the fallback \
+             if this install's store is empty",
+            judge_server::JUDGE_MODEL
+        )),
+        judge_server::JudgeSeed::Unusable { source, reason } => judge_line(format!(
+            "jack: could not seed the pinned judge model {} from {} ({reason}); refusing to link \
+             it, so SAGE's own download remains the fallback",
+            judge_server::JUDGE_MODEL,
+            source.display()
+        )),
     }
 }
 
