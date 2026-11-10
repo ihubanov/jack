@@ -93,6 +93,15 @@ impl PendingMonitors {
     /// Decrement, saturating: a terminal event for a job whose `started` was never seen (a sink
     /// constructed mid-flight, as every test below does) must not wrap to `usize::MAX` and hold the
     /// driver open forever.
+    ///
+    /// `fetch_update` is deprecated in favour of `Atomic::try_update`, but that spelling is still
+    /// UNSTABLE on this workspace's declared floor — rustc 1.86 rejects it with E0658
+    /// (`atomic_try_update`) — and this module compiles unconditionally, so `msrv-floor` builds it
+    /// there. `fetch_update` is the only spelling that compiles at BOTH ends, so the deprecation is
+    /// expected here and suppressed at this item rather than followed into an unstable API, which
+    /// would trade a lint for a broken MSRV promise. Revisit when the declared floor passes the
+    /// rename.
+    #[allow(deprecated)]
     fn finished(&self) {
         let _ = self
             .0

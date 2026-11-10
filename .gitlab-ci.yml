@@ -1127,6 +1127,19 @@ fmt-clippy:
     # `msrv-floor`. The remaining jack-cli findings under `live-transport,tui` are follow-ups on
     # #497, not silenced here.
     - cargo clippy --workspace --all-targets --features jack-tui/tui -- -D warnings
+    # #497, the third and last blind spot: `jack-cli` ITSELF. The two lines above lint jack-cli only
+    # with its DEFAULT feature set, so the two errors in this crate's gated code — a deprecated
+    # `fetch_update` in `monitor_relay.rs` and a `Display`-to-`to_string` in `worktree_tools.rs` —
+    # were invisible to a green badge, the same class the two commits before this learned.
+    #
+    # `--features tui`, not `live-transport`: jack-cli's `tui` implies `live-transport`, so this one
+    # line enables the whole shipped set (both features plus the ratatui stack). Built WITHOUT
+    # `--all-targets` on purpose. `--all-targets` would add `tests/tui_pty.rs`, which carries seven
+    # test-only findings (six loop counters, one needless `mut`, one redundant `clone`, one
+    # needless borrow) that are NOT what this line is for and would have to be fixed or silenced to
+    # gate anything. Those stay follow-ups on #497 rather than being hidden behind an allow here.
+    # The scope is `bin`+`lib`, which is exactly where both findings were and where this crate ships.
+    - cargo clippy -p jack-cli --features tui -- -D warnings
   artifacts:
     # on_failure: the patch exists only when fmt failed, and a green job has nothing to send.
     when: on_failure
