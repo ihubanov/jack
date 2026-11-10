@@ -1018,3 +1018,18 @@ success, and it gated the bootstrap on `config.yaml` rather than the chain's gen
 The first-wire-write path is unchanged and was re-read for reference only: turn-end
 `commit_staged` → `POST /v1/memory/submit`.
 
+# Provenance — sage — #524: reuse the pinned managed-Ollama runtime
+
+A fresh install of `main` re-downloaded `ollama-linux-amd64.tar.zst` (451 MB → 1408 MB over ~4
+minutes, issue #524's J1 run of `53b76ad6`) although an identical managed runtime already existed
+under `~/.jack/sage/ollama`. The fix reuses a local runtime only when the SAGE binary's own
+`engineRelease` pin says it is the same version, mirroring #522's model seed (hardlink on one
+filesystem, digest-verified copy otherwise). These rows record what established the rule.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-10 | **The managed runtime is a plain extracted tree with no version marker.** `<SAGE_HOME>/ollama/` holds `bin/ollama` and `lib/ollama/{llama-server,cuda_v12,cuda_v13,vulkan,*.so*}`, 34 regular files (2.1 GB) and 17 RELATIVE symlinks; there is no version/digest file inside the tree, and `<SAGE_HOME>/version.txt` is the SAGE tag (`v11.25.2`), not the engine version. | Read-only `find`/`du`/`ls` of `~/.jack/sage/ollama` on the operator's host. File counts and the symlink set are the layout the seeder must reproduce (including relative-link text). | `docs/spec/sage/sage-memory-gate.md` §2 | `crates/jack-cli/tests/judge_single_instance.rs` (#524 seed/no-source/mismatch tests) |
+| 2026-11-10 | **The engine pin is SAGE's, and it is readable from the pinned binary.** `sage-gui` embeds `https://github.com/ollama/ollama/releases/download/v0.31.1/` together with the archive names `ollama-linux-amd64.tar.zst` / `ollama-linux-arm64.tar.zst`; this is the `engineRelease` value recorded by the #474 row (`v0.31.1`). The installed `bin/ollama` reports client 0.31.1 and carries the raw `0.31.1` token exactly once. | Read-only `strings` of `~/.local/bin/sage-gui` and `~/.jack/sage/ollama/bin/ollama`; the #474 provenance row records the same `engineRelease v0.31.1`. No engine or node was started. | `docs/spec/sage/sage-memory-gate.md` §2 | `crates/jack-sage/src/judge_server.rs` unit tests (`the_engine_pin_is_read_from_the_sage_binarys_release_url`, `the_source_binary_version_token_must_stand_alone`) |
+| 2026-11-10 | **The local runtime predates the new install but is the same engine.** The operator's runtime came from SAGE `v11.25.2` while the pinned build is `v11.25.4`; both pin engine `v0.31.1`, so identity must be the Ollama release — not the SAGE tag. A SAGE-version rule would have refused the exact reuse #524 asks for. | `<SAGE_HOME>/version.txt` (`v11.25.2`) beside the runtime's client 0.31.1; `sage-version.lock` pins SAGE `v11.25.4`, and the #474 row records that `v11.25.1` pins the same engine. | `docs/spec/sage/sage-memory-gate.md` §2 | `docs/provenance/sage/474-managed-judge-cost.md`; `sage-version.lock` |
+| 2026-11-10 | **A complete install tree is authoritative (no re-seed).** SAGE's `ollama_engine_installed` is a presence check; a tree with `bin/ollama` + `lib/ollama/llama-server` is what the node reports installed. The seeder therefore no-ops on such a tree and only version-checks a SOURCE when the install's tree is absent — otherwise it would fight SAGE's own download. | The status fields (`ollama_engine_installed`, `ollama_binary_found`) and the dashboard's presence branches in the pinned `sage-gui` strings; the layout above. | `docs/spec/sage/sage-memory-gate.md` §2 steps 2–3 | `crates/jack-sage/src/judge_server.rs` unit test `a_runtime_requires_both_the_client_binary_and_the_runner` |
+

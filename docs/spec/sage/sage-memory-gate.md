@@ -326,3 +326,29 @@ make visible.
   small machine.
 - The default-on flip is made by this change, but no real Ollama, bundle or write mix has been
   exercised with it; the first real-install run is the measurement.
+
+## 8. Reusing the managed runtime (#524)
+
+The runtime that `install-ollama` downloads is the 1.4 GB extracted engine, not the model. A fresh
+install on a machine that already holds the SAME pinned engine must reuse it exactly the way §2
+step 0 reuses the model, and only download when no local tree is the pinned version.
+
+* **Where.** This install's tree is `<SAGE_HOME>/ollama` (`bin/ollama` + `lib/ollama/llama-server`).
+  A tree that already has both is authoritative — it is what SAGE's `ollama_engine_installed`
+  reports — so it is a no-op. Nothing is ever written outside this install's SAGE home; the source
+  trees (`$HOME`'s and the OS account home's `<config home>/sage/ollama`) are read only, and
+  `OLLAMA_HOME`/`OLLAMA_MODELS` are never repointed (#509).
+* **Which version.** The pin of record is SAGE's own `engineRelease`, read from the release URL
+  embedded in the SAGE binary Jack is about to run
+  (`…/ollama/releases/download/v<version>/`), never a second constant. A source is eligible only
+  when its `bin/ollama` carries that exact standalone version token; the binary is read, never
+  executed. A complete source of another version is refused loudly, so a stale runtime cannot
+  survive a SAGE pin bump (the SAGE tag is not the engine version: different SAGE builds pin the
+  same engine).
+* **How.** Regular files are hardlinked when the two trees share a filesystem and copied otherwise;
+  a copy is re-hashed against its source after writing. Symlinks (the runtime's `lib*.so.N` links
+  are relative) are recreated, never followed. The source tree gains no byte.
+* **Report.** The seed names the source, the version and the byte count on the NORMAL stream; the
+  download fallback says so on the same stream rather than leaving "nothing was logged" as the
+  report. A seed failure is a loud line — SAGE's own `install-ollama` remains the fallback, exactly
+  as #522's model seed leaves the model download.

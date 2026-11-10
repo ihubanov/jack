@@ -20,7 +20,11 @@
 //! * the first-start **model seed** (#522): when a local Ollama store already holds the pinned
 //!   judge manifest and its blobs, [`seed_judge_model_store`] places them in THIS install's store
 //!   (hardlink on one filesystem, verified copy otherwise) before the node's first boot, so
-//!   `EnsureJudgeModel` does not start a redundant 833 MB download that a turn's end can cancel.
+//!   `EnsureJudgeModel` does not start a redundant 833 MB download that a turn's end can cancel;
+//! * the first-start **runtime seed** (#524): when a local SAGE home already holds the managed
+//!   Ollama runtime of the SAME pinned engine (SAGE's `engineRelease`, read from its own binary),
+//!   [`seed_managed_ollama_runtime`] places `<SAGE_HOME>/ollama` in THIS install's SAGE home the
+//!   same way, so `install-ollama` never re-downloads the 1.4 GB archive.
 //!
 //! The gate's decision behaviour is SAGE's own: accept, hold for review, or reject. There is no
 //! intervening shim: a held memory is surfaced by the review/recall path; a rejected one is
@@ -84,6 +88,36 @@ const DEFAULT_NAMESPACE: &str = "library";
 /// `manifests/<registry>/<namespace>/<name>/<tag>`; only the pinned `<name>/<tag>` tail is fixed,
 /// because the registry/namespace prefix is the runtime's.
 const MANIFEST_SCAN_DEPTH: usize = 8;
+
+/// The directory, under the SAGE home, where SAGE extracts its pinned managed-Ollama runtime
+/// (#524): `<SAGE_HOME>/ollama`, holding `bin/ollama` and `lib/ollama/*`. It is this install's OWN
+/// runtime (#509); seeding writes here and nowhere else, and never repoints `OLLAMA_HOME`/
+/// `OLLAMA_MODELS` at another instance's tree.
+pub const MANAGED_ENGINE_DIR: &str = "ollama";
+
+/// The engine's client/server binary inside a runtime tree. It is what SAGE's status probe reads
+/// as `ollama_engine_installed`, and it is the version-bearing file the seeder verifies.
+#[cfg(windows)]
+const ENGINE_BIN_REL: &str = "bin/ollama.exe";
+#[cfg(not(windows))]
+const ENGINE_BIN_REL: &str = "bin/ollama";
+
+/// The runner SAGE's managed engine spawns inside a runtime tree. `device_probe_bins` also probes
+/// this path, so a tree missing it is not a runtime either half of Jack can use.
+#[cfg(windows)]
+const ENGINE_RUNNER_REL: &str = "lib/ollama/llama-server.exe";
+#[cfg(not(windows))]
+const ENGINE_RUNNER_REL: &str = "lib/ollama/llama-server";
+
+/// The prefix of the release URL SAGE's own binary embeds for its pinned engine. `internal/
+/// ollamad/install.go`'s `engineRelease` (v0.31.1 at the time of writing) is compiled into
+/// `sage-gui` as `https://github.com/ollama/ollama/releases/download/v<version>/`, so the pin of
+/// record is readable from the binary Jack is about to run — never a second, drifting constant.
+const ENGINE_RELEASE_URL_PREFIX: &[u8] = b"https://github.com/ollama/ollama/releases/download/v";
+
+/// How deep the runtime-tree walk may recurse. `bin/` + `lib/ollama/` is three levels; this is a
+/// runaway bound against a cyclic/hostile source, not an expected depth.
+const ENGINE_TREE_SCAN_DEPTH: usize = 8;
 
 /// Jack's GPU-first derivative of [`JUDGE_MODEL`] (#505).
 ///
@@ -1152,6 +1186,433 @@ fn seed_from_source(
     Ok((linked, copied))
 }
 
+// -------------------------------------------------------------------------------------------
+// #524: seeding the pinned managed-Ollama RUNTIME into this install's SAGE home
+// -------------------------------------------------------------------------------------------
+
+/// This install's managed-Ollama runtime root (`<SAGE_HOME>/ollama`).
+#[must_use]
+pub fn managed_engine_root(home: &Path) -> PathBuf {
+    home.join(MANAGED_ENGINE_DIR)
+}
+
+/// Whether `root` holds a complete managed runtime: the client binary and the runner SAGE spawns.
+///
+/// This is a layout check, not a version check. A complete install runtime is authoritative — it is
+/// what SAGE's own `ollama_engine_installed` reports — so the seeder never replaces it.
+#[must_use]
+pub fn engine_runtime_complete(root: &Path) -> bool {
+    let complete = |rel: &str| {
+        std::fs::metadata(root.join(rel)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    };
+    complete(ENGINE_BIN_REL) && complete(ENGINE_RUNNER_REL)
+}
+
+/// The engine version SAGE pins, read from the release URL embedded in its own binary (#524).
+///
+/// The pin of record is SAGE's (`internal/ollamad/install.go`'s `engineRelease`); Jack must not
+/// keep a second copy. `Some("0.31.1")` is the version that binary would install; `None` means the
+/// binary records no readable pin, and the caller must NOT seed on a guess.
+#[must_use]
+pub fn pinned_engine_version(sage_bin_bytes: &[u8]) -> Option<String> {
+    let start =
+        find_bytes(sage_bin_bytes, ENGINE_RELEASE_URL_PREFIX)? + ENGINE_RELEASE_URL_PREFIX.len();
+    let rest = &sage_bin_bytes[start..];
+    let end = rest.iter().position(|byte| *byte == b'/')?;
+    let version = std::str::from_utf8(&rest[..end]).ok()?;
+    is_version_token(version).then(|| version.to_string())
+}
+
+/// The version-bearing binary of a runtime carries `version` as a standalone token.
+///
+/// The Ollama binary embeds its release version as a raw Go string (`0.31.1`). Requiring a
+/// standalone token (no adjacent digit or dot) refuses `10.31.1` and `0.31.10`; a binary of another
+/// release does not carry the pinned token at all. Nothing is executed: this is a read of the bytes
+/// on disk, so a source can be verified without starting an engine.
+#[must_use]
+pub fn engine_binary_is_version(bin_bytes: &[u8], version: &str) -> bool {
+    let needle = version.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0usize;
+    while from + needle.len() <= bin_bytes.len() {
+        let Some(rel) = find_bytes(&bin_bytes[from..], needle) else {
+            return false;
+        };
+        let at = from + rel;
+        let before = at == 0 || !is_version_byte(bin_bytes[at - 1]);
+        let after_index = at + needle.len();
+        let after = after_index == bin_bytes.len() || !is_version_byte(bin_bytes[after_index]);
+        if before && after {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn is_version_byte(byte: u8) -> bool {
+    byte.is_ascii_digit() || byte == b'.'
+}
+
+fn is_version_token(text: &str) -> bool {
+    let mut parts = text.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// One local runtime candidate and what the pure selection rule may consider about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSource {
+    /// The candidate runtime root.
+    pub path: PathBuf,
+    /// `bin/ollama` + `lib/ollama/llama-server` are both present.
+    pub complete: bool,
+    /// The version-bearing binary carries the SAGE-pinned release version.
+    pub carries_version: bool,
+}
+
+/// The pure rule's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineSourceChoice {
+    /// This candidate has the complete layout at the pinned version.
+    Use(PathBuf),
+    /// Some candidate was found but none was both complete and the pinned version; the value names
+    /// the first refusal and why.
+    Unusable {
+        /// The first candidate refused.
+        source: PathBuf,
+        /// Why it was refused.
+        reason: String,
+    },
+    /// No candidate was offered.
+    None,
+}
+
+/// Decide which local runtime, if any, may be reused (#524). PURE: the caller does the file reads,
+/// so the rule is a unit test rather than an assumption about a live filesystem.
+///
+/// Only a COMPLETE candidate that carries the SAGE-pinned engine version is reused. A complete
+/// candidate of another version is refused loudly (never silently preferred), so a stale runtime
+/// cannot survive a SAGE pin bump.
+#[must_use]
+pub fn choose_engine_source(sources: &[EngineSource], expected: &str) -> EngineSourceChoice {
+    let mut unusable: Option<(PathBuf, String)> = None;
+    for source in sources {
+        if source.complete && source.carries_version {
+            return EngineSourceChoice::Use(source.path.clone());
+        }
+        if unusable.is_none() {
+            let reason = if source.complete {
+                format!(
+                    "{} does not carry the pinned engine version {expected}",
+                    source.path.display()
+                )
+            } else {
+                format!(
+                    "{} has no complete managed-Ollama runtime ({ENGINE_BIN_REL} + \
+                     {ENGINE_RUNNER_REL})",
+                    source.path.display()
+                )
+            };
+            unusable = Some((source.path.clone(), reason));
+        }
+    }
+    unusable.map_or(EngineSourceChoice::None, |(source, reason)| {
+        EngineSourceChoice::Unusable { source, reason }
+    })
+}
+
+/// What [`seed_managed_ollama_runtime`] found or did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineSeed {
+    /// This install already holds a complete runtime; nothing was read or written.
+    Present,
+    /// The pinned runtime was placed from `source`.
+    Seeded {
+        /// The source runtime root it was placed from.
+        source: PathBuf,
+        /// Regular files hardlinked into this install's tree.
+        linked: usize,
+        /// Regular files copied (the cross-filesystem fallback), digest-verified after writing.
+        copied: usize,
+        /// Symlinks recreated in this install's tree.
+        symlinked: usize,
+        /// Bytes of the regular files in the placed tree.
+        bytes: u64,
+        /// The engine version both trees carry (SAGE's pin).
+        version: String,
+    },
+    /// No local source runtime exists at all.
+    NoSource,
+    /// A local source exists, but the SAGE binary's engine pin could not be read, so nothing was
+    /// reused. The download remains the fallback.
+    Unverifiable {
+        /// Why the pin could not be established.
+        reason: String,
+    },
+    /// A local source exists but is incomplete or is a different pinned version; it was NOT
+    /// reused. The download remains the fallback.
+    Unusable {
+        /// The refused source.
+        source: PathBuf,
+        /// Why it was refused.
+        reason: String,
+    },
+}
+
+/// Seed the pinned managed-Ollama runtime into THIS install's SAGE home before the node can ask its
+/// `install-ollama` route to download it (#524).
+///
+/// * `Present` means this install already has `bin/ollama` + `lib/ollama/llama-server`; SAGE's own
+///   status will read installed, and nothing is touched.
+/// * Otherwise the SAGE binary's own embedded release URL names the pinned version. Every existing
+///   source runtime is checked for the complete layout and for that version token in its
+///   `bin/ollama`; the first that passes is placed into this install's tree.
+/// * Files are hardlinked when the two trees are on one filesystem and copied otherwise; a copy is
+///   re-hashed against its source after writing. Symlinks are recreated. Source trees are READ
+///   ONLY: a hardlink adds a name here, never content there, and no source file is opened for write.
+/// * A source is never this install's own tree, and `OLLAMA_HOME`/`OLLAMA_MODELS` are never
+///   repointed (#509).
+#[must_use]
+pub fn seed_managed_ollama_runtime(
+    install_home: &Path,
+    sources: &[PathBuf],
+    sage_bin: Option<&Path>,
+) -> EngineSeed {
+    let install_root = managed_engine_root(install_home);
+    if engine_runtime_complete(&install_root) {
+        return EngineSeed::Present;
+    }
+    let candidates: Vec<&PathBuf> = sources
+        .iter()
+        .filter(|source| **source != install_root && source.exists())
+        .collect();
+    if candidates.is_empty() {
+        return EngineSeed::NoSource;
+    }
+    // Read the pin only once a candidate exists: a complete install is the normal second run, and
+    // no local source is the cold install, so neither pays for the SAGE binary read.
+    let Some(sage_bin) = sage_bin else {
+        return EngineSeed::Unverifiable {
+            reason: "the SAGE binary (which carries the engine pin) could not be located"
+                .to_string(),
+        };
+    };
+    let bytes = match std::fs::read(sage_bin) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return EngineSeed::Unverifiable {
+                reason: format!("read {}: {error}", sage_bin.display()),
+            }
+        }
+    };
+    let Some(expected) = pinned_engine_version(&bytes) else {
+        return EngineSeed::Unverifiable {
+            reason: format!(
+                "{} carries no readable ollama release pin",
+                sage_bin.display()
+            ),
+        };
+    };
+    let mut infos: Vec<EngineSource> = Vec::with_capacity(candidates.len());
+    for source in candidates {
+        let complete = engine_runtime_complete(source);
+        let carries_version = complete
+            && std::fs::read(source.join(ENGINE_BIN_REL))
+                .is_ok_and(|bin| engine_binary_is_version(&bin, &expected));
+        infos.push(EngineSource {
+            path: source.clone(),
+            complete,
+            carries_version,
+        });
+    }
+    match choose_engine_source(&infos, &expected) {
+        EngineSourceChoice::Use(source) => match place_engine_runtime(&source, &install_root) {
+            Ok((linked, copied, symlinked, bytes)) => EngineSeed::Seeded {
+                source,
+                linked,
+                copied,
+                symlinked,
+                bytes,
+                version: expected,
+            },
+            Err(reason) => EngineSeed::Unusable { source, reason },
+        },
+        EngineSourceChoice::Unusable { source, reason } => EngineSeed::Unusable { source, reason },
+        EngineSourceChoice::None => EngineSeed::NoSource,
+    }
+}
+
+/// One entry in a runtime tree, relative to its root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineEntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+/// Walk `rel` under `root`, collecting every entry (files, symlinks and directories).
+fn collect_engine_entries(
+    root: &Path,
+    rel: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, EngineEntryKind)>,
+) -> Result<(), String> {
+    if depth > ENGINE_TREE_SCAN_DEPTH {
+        return Err(format!(
+            "runtime tree is deeper than {ENGINE_TREE_SCAN_DEPTH} levels at {}",
+            root.join(rel).display()
+        ));
+    }
+    let dir = root.join(rel);
+    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&dir)
+        .map_err(|error| format!("read {}: {error}", dir.display()))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let child = rel.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("inspect {}: {error}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            out.push((child, EngineEntryKind::Symlink));
+        } else if file_type.is_dir() {
+            out.push((child.clone(), EngineEntryKind::Dir));
+            collect_engine_entries(root, &child, depth + 1, out)?;
+        } else if file_type.is_file() {
+            out.push((child, EngineEntryKind::File));
+        }
+        // A FIFO/socket/device has no place in a runtime archive and is skipped, never copied.
+    }
+    Ok(())
+}
+
+/// Remove whatever is at `path` (file, symlink or directory), tolerating absence.
+fn remove_any(path: &Path) -> Result<(), String> {
+    let result = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+    };
+    result.map_err(|error| format!("remove {}: {error}", path.display()))
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+/// Place one runtime tree under this install's SAGE home, returning `(linked, copied, symlinked,
+/// bytes)`. The source tree is only ever read.
+fn place_engine_runtime(
+    source_root: &Path,
+    install_root: &Path,
+) -> Result<(usize, usize, usize, u64), String> {
+    let mut entries = Vec::new();
+    collect_engine_entries(source_root, Path::new(""), 0, &mut entries)?;
+    let mut linked = 0usize;
+    let mut copied = 0usize;
+    let mut symlinked = 0usize;
+    let mut bytes = 0u64;
+    for (rel, kind) in entries {
+        let source = source_root.join(&rel);
+        let dest = install_root.join(&rel);
+        match kind {
+            EngineEntryKind::Dir => {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|error| format!("create {}: {error}", dest.display()))?;
+            }
+            EngineEntryKind::Symlink => {
+                let target = std::fs::read_link(&source)
+                    .map_err(|error| format!("read link {}: {error}", source.display()))?;
+                let already = std::fs::symlink_metadata(&dest)
+                    .ok()
+                    .filter(|meta| meta.file_type().is_symlink())
+                    .and_then(|_| std::fs::read_link(&dest).ok())
+                    .is_some_and(|existing| existing == target);
+                if already {
+                    continue;
+                }
+                remove_any(&dest)?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+                }
+                create_symlink(&target, &dest).map_err(|error| {
+                    format!(
+                        "symlink {} -> {}: {error}",
+                        dest.display(),
+                        target.display()
+                    )
+                })?;
+                symlinked += 1;
+            }
+            EngineEntryKind::File => {
+                let source_meta = std::fs::metadata(&source)
+                    .map_err(|error| format!("stat {}: {error}", source.display()))?;
+                bytes += source_meta.len();
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && meta.len() == source_meta.len()
+                    {
+                        continue;
+                    }
+                    remove_any(&dest)?;
+                }
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|error| format!("create {}: {error}", parent.display()))?;
+                }
+                match std::fs::hard_link(&source, &dest) {
+                    Ok(()) => linked += 1,
+                    Err(_) => {
+                        std::fs::copy(&source, &dest).map_err(|error| {
+                            format!("copy {} -> {}: {error}", source.display(), dest.display())
+                        })?;
+                        // A copy is the one placement whose bytes travel through user space, so it
+                        // is digest-verified against the source (a hardlink is the same inode).
+                        let want = sha256_file(&source)?;
+                        let got = sha256_file(&dest)?;
+                        if !want.eq_ignore_ascii_case(&got) {
+                            return Err(format!(
+                                "copied {} has sha256 {got}, the source is {want}",
+                                dest.display()
+                            ));
+                        }
+                        copied += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok((linked, copied, symlinked, bytes))
+}
+
 /// The managed-Ollama endpoint a status body names, if it names one (#521).
 ///
 /// `start-ollama`'s reply has always carried `url`; a node that also names it on the status route
@@ -2100,5 +2561,252 @@ mod tests {
             JudgeSeed::NoSource
         );
         assert!(!judge_model_store(&home).join(MANIFESTS_DIR).exists());
+    }
+
+    // --- #524: seeding the pinned managed-Ollama runtime ---------------------------------------
+
+    fn engine_source(path: &str, complete: bool, carries_version: bool) -> EngineSource {
+        EngineSource {
+            path: PathBuf::from(path),
+            complete,
+            carries_version,
+        }
+    }
+
+    /// #524: only a complete candidate that carries the SAGE-pinned version may be reused; a
+    /// same-named-but-stale tree is refused rather than preferred, and an empty candidate list is
+    /// `None` (the download fallback).
+    #[test]
+    fn the_engine_source_rule_reuses_only_a_complete_same_version_runtime() {
+        let expected = "0.31.1";
+        let good = engine_source("/good", true, true);
+        let stale = engine_source("/stale", true, false);
+        let partial = engine_source("/partial", false, false);
+
+        assert_eq!(
+            choose_engine_source(&[stale.clone(), good.clone()], expected),
+            EngineSourceChoice::Use(good.path.clone()),
+            "a later complete, pinned source wins over an earlier stale one"
+        );
+        match choose_engine_source(std::slice::from_ref(&stale), expected) {
+            EngineSourceChoice::Unusable { source, reason } => {
+                assert_eq!(source, stale.path);
+                assert!(
+                    reason.contains(expected),
+                    "the refusal must name the pin: {reason}"
+                );
+            }
+            other => panic!("a complete but stale source must be refused, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                choose_engine_source(std::slice::from_ref(&partial), expected),
+                EngineSourceChoice::Unusable { .. }
+            ),
+            "an incomplete tree is not a runtime"
+        );
+        assert_eq!(
+            choose_engine_source(&[], expected),
+            EngineSourceChoice::None
+        );
+    }
+
+    /// #524: the pin of record is read from the SAGE binary's embedded release URL — never a
+    /// second constant Jack maintains. A non-version or absent segment yields `None`, so the
+    /// caller refuses to seed on a guess.
+    #[test]
+    fn the_engine_pin_is_read_from_the_sage_binarys_release_url() {
+        let pinned = b"prefixhttps://github.com/ollama/ollama/releases/download/v0.31.1/\
+                       ollama-linux-amd64.tar.zst"
+            .as_slice();
+        assert_eq!(pinned_engine_version(pinned).as_deref(), Some("0.31.1"));
+        assert_eq!(pinned_engine_version(b"no pin in this binary"), None);
+        assert_eq!(
+            pinned_engine_version(b"https://github.com/ollama/ollama/releases/download/vnext/"),
+            None,
+            "a non-numeric release segment is not a version"
+        );
+        assert_eq!(
+            pinned_engine_version(b"https://github.com/ollama/ollama/releases/download/v0.31/"),
+            None,
+            "a two-component segment is not this pin's version"
+        );
+    }
+
+    /// #524: the version token must stand alone, so `10.31.1` and `0.31.10` cannot masquerade as
+    /// the pinned `0.31.1`, and another release's binary does not carry it at all.
+    #[test]
+    fn the_source_binary_version_token_must_stand_alone() {
+        assert!(engine_binary_is_version(b"\x00\x060.31.1\x00", "0.31.1"));
+        assert!(engine_binary_is_version(
+            b"ollama version is 0.31.1\n",
+            "0.31.1"
+        ));
+        assert!(!engine_binary_is_version(b"10.31.1", "0.31.1"));
+        assert!(!engine_binary_is_version(b"0.31.10", "0.31.1"));
+        assert!(!engine_binary_is_version(b"0.34.4", "0.31.1"));
+        assert!(!engine_binary_is_version(b"", "0.31.1"));
+    }
+
+    /// #524: a runtime is complete only when BOTH the client binary and the runner are present —
+    /// a lone `llama-server` (a partial/aborted install) is not a reusable runtime.
+    #[test]
+    fn a_runtime_requires_both_the_client_binary_and_the_runner() {
+        let home = scratch_seed("engine-complete");
+        let root = managed_engine_root(&home);
+        assert!(
+            !engine_runtime_complete(&root),
+            "an absent tree is not complete"
+        );
+        let runner = root.join(ENGINE_RUNNER_REL);
+        std::fs::create_dir_all(runner.parent().expect("runner parent")).expect("dirs");
+        std::fs::write(&runner, b"runner").expect("runner");
+        assert!(
+            !engine_runtime_complete(&root),
+            "the runner alone is a partial install, not a runtime"
+        );
+        let bin = root.join(ENGINE_BIN_REL);
+        std::fs::create_dir_all(bin.parent().expect("bin parent")).expect("dirs");
+        std::fs::write(&bin, b"client").expect("client");
+        assert!(engine_runtime_complete(&root));
+    }
+
+    /// #524: the seeder writes only into this install's SAGE home, leaves the source tree intact,
+    /// and the placed tree verifies file-for-file (the source here is on one filesystem, so the
+    /// regular files are hardlinked — a content change in either name would show in both).
+    #[test]
+    fn a_complete_source_runtime_is_placed_into_this_installs_sage_home() {
+        let source_home = scratch_seed("engine-source");
+        let source_root = managed_engine_root(&source_home);
+        let bin = source_root.join(ENGINE_BIN_REL);
+        std::fs::create_dir_all(bin.parent().expect("bin parent")).expect("bin dir");
+        std::fs::write(&bin, b"\x000.31.1\x00client").expect("source binary");
+        let runner = source_root.join(ENGINE_RUNNER_REL);
+        std::fs::create_dir_all(runner.parent().expect("runner parent")).expect("runner dir");
+        std::fs::write(&runner, b"runner").expect("source runner");
+        let lib = runner
+            .parent()
+            .expect("runner parent")
+            .join("libggml.so.1.0");
+        std::fs::write(&lib, b"library bytes").expect("source library");
+        #[cfg(unix)]
+        {
+            let link = runner.parent().expect("runner parent").join("libggml.so.1");
+            std::os::unix::fs::symlink("libggml.so.1.0", &link).expect("source symlink");
+        }
+
+        // A SAGE binary that records the same release pin the source carries.
+        let sage_bin = source_home.join("sage-gui");
+        std::fs::write(
+            &sage_bin,
+            b"https://github.com/ollama/ollama/releases/download/v0.31.1/",
+        )
+        .expect("sage bin");
+
+        let install_home = scratch_seed("engine-install");
+        let outcome = seed_managed_ollama_runtime(
+            &install_home,
+            std::slice::from_ref(&source_root),
+            Some(&sage_bin),
+        );
+        let install_root = managed_engine_root(&install_home);
+        match outcome {
+            EngineSeed::Seeded {
+                source,
+                linked,
+                copied,
+                bytes,
+                version,
+                ..
+            } => {
+                assert_eq!(source, source_root);
+                assert_eq!(version, "0.31.1");
+                assert!(bytes > 0);
+                #[cfg(unix)]
+                assert_eq!(copied, 0, "one filesystem must hardlink, not copy");
+                let _ = (linked, copied);
+            }
+            other => panic!("a complete pinned source must seed, got {other:?}"),
+        }
+        assert!(engine_runtime_complete(&install_root));
+        assert_eq!(
+            std::fs::read(install_root.join(ENGINE_BIN_REL)).expect("installed binary"),
+            b"\x000.31.1\x00client"
+        );
+        assert_eq!(
+            std::fs::read(install_root.join(ENGINE_RUNNER_REL)).expect("installed runner"),
+            b"runner"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(
+                install_root
+                    .join(ENGINE_RUNNER_REL)
+                    .parent()
+                    .expect("runner parent")
+                    .join("libggml.so.1")
+            )
+            .expect("installed symlink"),
+            PathBuf::from("libggml.so.1.0"),
+            "the relative symlink is recreated, not followed"
+        );
+        // The source tree is untouched and the second start is a no-op.
+        assert_eq!(
+            std::fs::read(&bin).expect("source binary after"),
+            b"\x000.31.1\x00client"
+        );
+        assert_eq!(
+            seed_managed_ollama_runtime(&install_home, &[source_root], Some(&sage_bin)),
+            EngineSeed::Present
+        );
+    }
+
+    /// #524: a complete source of a DIFFERENT pinned version is never reused; with no other source
+    /// the result is `Unusable` (the download fallback), and nothing is placed.
+    #[test]
+    fn a_different_pinned_version_is_not_reused() {
+        let source_home = scratch_seed("engine-stale");
+        let source_root = managed_engine_root(&source_home);
+        let bin = source_root.join(ENGINE_BIN_REL);
+        std::fs::create_dir_all(bin.parent().expect("bin parent")).expect("bin dir");
+        std::fs::write(&bin, b"client version is 0.34.4").expect("stale binary");
+        let runner = source_root.join(ENGINE_RUNNER_REL);
+        std::fs::create_dir_all(runner.parent().expect("runner parent")).expect("runner dir");
+        std::fs::write(&runner, b"runner").expect("stale runner");
+        let sage_bin = source_home.join("sage-gui");
+        std::fs::write(
+            &sage_bin,
+            b"https://github.com/ollama/ollama/releases/download/v0.31.1/",
+        )
+        .expect("sage bin");
+
+        let install_home = scratch_seed("engine-stale-install");
+        let outcome = seed_managed_ollama_runtime(
+            &install_home,
+            std::slice::from_ref(&source_root),
+            Some(&sage_bin),
+        );
+        assert!(
+            matches!(outcome, EngineSeed::Unusable { .. }),
+            "a different engine version must be refused, got {outcome:?}"
+        );
+        assert!(
+            !engine_runtime_complete(&managed_engine_root(&install_home)),
+            "a refused source leaves no runtime behind"
+        );
+    }
+
+    /// #524: with no local source, no read of the SAGE binary is needed and the answer is the
+    /// download fallback.
+    #[test]
+    fn no_local_runtime_is_the_download_fallback() {
+        let install_home = scratch_seed("engine-nosource");
+        assert_eq!(
+            seed_managed_ollama_runtime(&install_home, &[], None),
+            EngineSeed::NoSource
+        );
+        assert!(!engine_runtime_complete(&managed_engine_root(
+            &install_home
+        )));
     }
 }

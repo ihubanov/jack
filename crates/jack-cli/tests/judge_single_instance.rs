@@ -63,6 +63,21 @@ ollama_url = ("http://%s" % ollama_addr) if ollama_addr \
 ollama_pidfile = os.environ.get("JUDGE_TEST_OLLAMA_PIDFILE", "")
 owner_pid = os.environ.get("JUDGE_TEST_OWNER_PID", "")
 gate_on = os.environ.get("JUDGE_TEST_GATE_ON", "0") == "1"
+# #524: the managed-runtime tree THIS install's SAGE home holds. SAGE's status reads that tree; the
+# stand-in mirrors the layout check (`bin/ollama` + `lib/ollama/llama-server`), so a seeded runtime
+# flips `ollama_engine_installed` without an install call.
+managed_runtime = os.environ.get("JUDGE_TEST_MANAGED_RUNTIME", "")
+
+# #524: SAGE embeds its `engineRelease` pin as this release URL. Jack reads it to prove a local
+# runtime is the SAME pinned version. 0.0.0 is the stand-in's default so no test can seed from a
+# developer machine's real ~/.jack runtime; the seed test rewrites it to 0.31.1.
+ENGINE_RELEASE_PIN = "https://github.com/ollama/ollama/releases/download/v0.0.0/"
+
+def managed_runtime_installed():
+    if not managed_runtime:
+        return False
+    return (os.path.isfile(os.path.join(managed_runtime, "bin", "ollama"))
+            and os.path.isfile(os.path.join(managed_runtime, "lib", "ollama", "llama-server")))
 
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
     for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
@@ -211,7 +226,7 @@ def handle(c):
     if path == "/v1/dashboard/embeddings/status":
         record("status")
         body = json.dumps({
-            "ollama_engine_installed": asked("install") or adopt,
+            "ollama_engine_installed": asked("install") or adopt or managed_runtime_installed(),
             "ollama_running": adopt or asked("start"),
             "ollama_install_supported": True,
             # #521: the endpoint the ownership liveness probe must consult.
@@ -1892,6 +1907,246 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
             std::fs::read_to_string(dir.join("jack-seed-noop.err")).unwrap_or_default()
+        );
+    }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- #524: the pinned managed-Ollama RUNTIME is seeded before the first boot ---------------------
+
+/// The fake node's embedded `engineRelease` pin, rewritten to the version a scratch source carries
+/// (#524). The default (`0.0.0`) is deliberately a version no real runtime carries, so a test can
+/// never seed from a developer machine's `~/.jack` runtime.
+fn fake_node_pinned(version: &str) -> String {
+    FAKE_NODE.replace(
+        "releases/download/v0.0.0/",
+        &format!("releases/download/v{version}/"),
+    )
+}
+
+/// Write a minimal but COMPLETE managed-Ollama runtime tree that carries `version` (#524): the
+/// client binary and the runner SAGE spawns, plus a library and a relative symlink so placement
+/// exercises every entry kind.
+fn write_managed_runtime(root: &Path, version: &str) {
+    let bin = root.join("bin").join("ollama");
+    write_executable(
+        &bin,
+        &format!("#!/bin/sh\n# ollama client version {version}\nexit 0\n"),
+    );
+    write_executable(
+        &root.join("lib").join("ollama").join("llama-server"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let library = root.join("lib").join("ollama").join("libggml.so.1.0.0");
+    std::fs::write(&library, b"fake runner library").expect("runtime library");
+    std::os::unix::fs::symlink(
+        "libggml.so.1.0.0",
+        root.join("lib").join("ollama").join("libggml.so.1"),
+    )
+    .expect("runtime symlink");
+}
+
+/// #524: a fresh install whose machine already holds the SAME pinned runtime must place it in THIS
+/// install's SAGE home BEFORE the node boots, so SAGE's status reads `ollama_engine_installed` and
+/// its `install-ollama` route never starts the 1.4 GB download.
+#[test]
+fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
+    let dir = scratch("seed-ollama-runtime");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    // The SAGE binary pins 0.31.1; the scratch source carries the same version.
+    write_executable(&dir.join("sage-gui"), &fake_node_pinned("0.31.1"));
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    // `<dir>/.jack/sage/ollama` is a SOURCE (the config home under the scratch $HOME);
+    // `<dir>/sage/ollama` is this install's own tree.
+    let source = dir.join(".jack").join("sage").join("ollama");
+    write_managed_runtime(&source, "0.31.1");
+    let source_bin = std::fs::read(source.join("bin").join("ollama")).expect("source binary");
+    let install = dir.join("sage").join("ollama");
+
+    let mut jack = base_command(
+        &dir,
+        "jack-seed-runtime.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+    .spawn()
+    .expect("spawn jack");
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-runtime.err"]);
+
+    assert_eq!(
+        std::fs::read(install.join("bin").join("ollama")).expect("seeded binary"),
+        source_bin,
+        "the pinned runtime binary must be in THIS install's SAGE home"
+    );
+    assert!(
+        install
+            .join("lib")
+            .join("ollama")
+            .join("llama-server")
+            .is_file(),
+        "the runner must be seeded too"
+    );
+    assert_eq!(
+        std::fs::read_link(install.join("lib").join("ollama").join("libggml.so.1"))
+            .expect("seeded symlink"),
+        PathBuf::from("libggml.so.1.0.0"),
+        "the relative symlink must be recreated, not followed"
+    );
+    // The source is READ ONLY.
+    assert_eq!(
+        std::fs::read(source.join("bin").join("ollama")).expect("source after"),
+        source_bin
+    );
+
+    // THE ASSERTIONS THIS TEST EXISTS FOR: the install route never ran, so no download happened.
+    assert_eq!(
+        count(&routes, "install"),
+        0,
+        "a seeded pinned runtime must not be downloaded again; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    assert_eq!(
+        count(&routes, "start"),
+        1,
+        "the seeded runtime is started through SAGE's own route; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-seed-runtime.err")).unwrap_or_default();
+    assert!(
+        log.contains("seeded SAGE's managed Ollama runtime 0.31.1"),
+        "the seed must be named with the version on the normal stream; stderr:\n{log}"
+    );
+    assert!(
+        log.contains(&source.display().to_string()),
+        "the line must name the source it was reused from; stderr:\n{log}"
+    );
+    assert!(
+        log.contains(&install.display().to_string()),
+        "the line must name THIS install's SAGE home; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-seed-runtime.err")).unwrap_or_default()
+        );
+    }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #524: with no local runtime at all, the download route is the fallback and the normal line says
+/// so. The fake pin is the stand-in default (0.0.0), which no real runtime carries, so the result is
+/// independent of a developer machine's `~/.jack`.
+#[test]
+fn a_fresh_install_without_a_local_runtime_downloads_it() {
+    let dir = scratch("seed-ollama-nosource");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+    let install = dir.join("sage").join("ollama");
+
+    let mut jack = base_command(
+        &dir,
+        "jack-seed-nosource.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+    .spawn()
+    .expect("spawn jack");
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-nosource.err"]);
+
+    assert_eq!(
+        count(&routes, "install"),
+        1,
+        "no reusable runtime means the download route runs; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-seed-nosource.err")).unwrap_or_default();
+    // The fallback line is shared by both refusal arms (`NoSource` and `Unusable`); the strict
+    // `NoSource` wording is the unit test `no_local_runtime_is_the_download_fallback`, which cannot
+    // see a developer machine's real `~/.jack`. Here the route log is the witness that the download
+    // fallback ran.
+    assert!(
+        log.contains("downloading:"),
+        "the normal line must say the download is the fallback; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-seed-nosource.err")).unwrap_or_default()
+        );
+    }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #524: a COMPLETE local runtime of another version must never be reused — the mismatch is named
+/// and the download fallback runs. This is the "do not reuse a mismatched runtime" arm; the fake pin
+/// (0.0.0) cannot match any real runtime, so the arm is deterministic on any host.
+#[test]
+fn a_complete_local_runtime_of_another_version_is_not_reused() {
+    let dir = scratch("seed-ollama-mismatch");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+    let install = dir.join("sage").join("ollama");
+
+    // A complete runtime of a DIFFERENT release under the scratch source store.
+    let source = dir.join(".jack").join("sage").join("ollama");
+    write_managed_runtime(&source, "0.34.4");
+
+    let mut jack = base_command(
+        &dir,
+        "jack-seed-mismatch.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .env("JUDGE_TEST_MANAGED_RUNTIME", &install)
+    .spawn()
+    .expect("spawn jack");
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-seed-mismatch.err"]);
+
+    assert!(
+        !install.join("bin").join("ollama").exists(),
+        "a runtime of another pinned version must not be placed"
+    );
+    assert_eq!(
+        count(&routes, "install"),
+        1,
+        "the download route is the fallback for a mismatched runtime; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-seed-mismatch.err")).unwrap_or_default();
+    assert!(
+        log.contains("is not reusable") && log.contains(&source.display().to_string()),
+        "the refusal must name the source on the normal stream; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-seed-mismatch.err")).unwrap_or_default()
         );
     }
     reap(&mut embedder);
