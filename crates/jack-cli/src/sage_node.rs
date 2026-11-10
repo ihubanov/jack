@@ -7681,14 +7681,15 @@ mod tests {
     /// `http_get_json` that never sent a request.
     #[test]
     fn http_get_json_reads_a_loopback_json_body() {
-        use std::io::{Read, Write};
+        // Only write here: the read side is `read_full_http_request`, which owns its own import.
+        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 512];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Wait for the COMPLETE request (the header terminator), not one partial read: TCP may
+            // segment the client's write, and a single read could answer before every byte lands.
+            let request = read_full_http_request(&mut stream);
             assert!(request.starts_with("GET /ready "), "got {request:?}");
             let body = r#"{"status":"not_ready"}"#;
             let response = format!(
@@ -7722,14 +7723,15 @@ mod tests {
     /// pay for them.
     #[test]
     fn a_dashboard_get_carries_the_same_origin_headers() {
-        use std::io::{Read, Write};
+        // Only write here: the read side is `read_full_http_request`, which owns its own import.
+        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Wait for the COMPLETE request before answering, so the Origin/Sec-Fetch-Site
+            // assertions see every header however TCP segmented the client's write.
+            let request = read_full_http_request(&mut stream);
             let body = r#"{"memory_gate":{"enabled":true}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
