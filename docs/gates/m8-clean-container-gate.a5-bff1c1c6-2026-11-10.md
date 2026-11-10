@@ -11,10 +11,10 @@ modify `docs/gates/m8-clean-container-gate.evidence`.
 
 ## Verdict
 
-**Committed M8 gate — PASS** on the committed runner. This is the first clean-gate PASS this lane has
-recorded: the previous A5 re-run (`a5-91505c97-2026-11-10.md`) failed the gate at the live turn
-because the committed runner (a) never issued `jack --trust-workspace` (#188) and (b) defaulted to the
-binary's anthropic wire, which 401s against this OpenAI-only vLLM.
+**Committed M8 gate — PASS** on the committed runner. The previous A5 re-run
+(`a5-91505c97-2026-11-10.md`) failed the gate at the live turn because the committed runner then
+(a) never issued `jack --trust-workspace` (#188) and (b) defaulted to the binary's anthropic wire,
+which 401s against this OpenAI-only vLLM.
 
 Both gaps are now closed by the committed runner itself, proven with no hand-adding of steps:
 
@@ -45,10 +45,12 @@ M  ops/m8-clean-container-gate.sh
 M  ops/m8_clean_container_gate.py
 ```
 
-No `crates/`, `Cargo.*`, `install.sh`, `bundle.lock` or `.gitlab-ci.yml`. Therefore the binary CI built
-at `90224596` is byte-for-byte what bff1c1c6 would build, and the A5 subject is **job 189919's binary +
-the `ops/m8-*` runner at bff1c1c6** — the runner change is the thing under test, which is exactly the
-irreducible case the evidence-drift design exists for. No tag was created and no release action taken.
+No `crates/`, `Cargo.*`, `install.sh`, `bundle.lock` or `.gitlab-ci.yml`. Therefore job 189919's
+binary was compiled from the same crate source that bff1c1c6 carries (the five changed files are
+docs/ops, none of them compiled), so it is the artifact for bff1c1c6's source tree: the A5 subject is
+**job 189919's binary + the `ops/m8-*` runner at bff1c1c6** — the runner change is the thing under
+test, which is exactly the irreducible case the evidence-drift design exists for. No tag was created
+and no release action taken.
 
 ## Environment
 
