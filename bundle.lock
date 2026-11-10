@@ -57,9 +57,14 @@ HUNCH_REQUIRED=1
 # new release asset, new full sha256, re-build. macOS is deliberately unchanged: its artifact is
 # built `--no-hunch`, so it ships neither the judge nor this interpreter.
 #
-# PRUNE (#516): the install_only asset is a full development tree. The judge is a pure-stdlib
-# zipapp, so `ops/release.sh` extracts the VERIFIED tarball, removes the set below, and re-packs a
-# deterministic tarball (`PYTHON_RUNTIME_PRUNE=1`). The set is recorded in
+# PRUNE (#516): the install_only asset is a full, UNSTRIPPED development tree (debug_info on both
+# `bin/python3.12` and `lib/libpython3.12.so.1.0`). The judge is a pure-stdlib zipapp, so
+# `ops/release.sh` extracts the VERIFIED tarball, runs `hunch.pyz --selftest` under the bundled
+# interpreter through `ops/python-import-trace.py` to record every `sys.modules[...].__file__`, and
+# deletes a path ONLY when the trace proves nothing under it is loaded (`PYTHON_RUNTIME_PRUNE=1`).
+# The trace, the 15 largest paths and each candidate's before/after `du -sk` are printed in the CI
+# `build` trace; the pruned tree must then pass the same `--selftest`, and `install-smoke` asserts
+# the installed runtime is under 100 MiB. The set is recorded in
 # docs/provenance/ci/516-bundled-python.md; keep the two in sync. The shipped tarball is therefore
 # DERIVED (its digest differs from the upstream pin), so release.sh writes the derived digest into
 # the ARTIFACT's bundle.lock as `PYTHON_RUNTIME_STAGED_SHA256`; `install.sh` verifies the shipped
