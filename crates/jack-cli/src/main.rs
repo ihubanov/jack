@@ -1615,6 +1615,10 @@ async fn run(cli: Cli) -> ExitCode {
     // pane, and never a reason to refuse a launch. The handle lives until `run` returns, which is
     // what removes the socket.
     let _herdr = herdr_launch::attach(&plan.id);
+    // #531: the lifecycle handle. Read here, unconditionally, so the accessor is live on every
+    // build; the leading underscore keeps a build without the interactive/held paths warning-free.
+    // `None` outside a herdr pane. Dropping `_herdr` reports the final `unknown`.
+    let _herdr_state = _herdr.as_ref().map(herdr_launch::Advertisement::state);
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
@@ -1647,6 +1651,7 @@ async fn run(cli: Cli) -> ExitCode {
                     resident_stats: cli.resident_stats,
                     max_turns: cli.max_turns,
                     plugin_dirs: &cli.plugin_dir,
+                    herdr: _herdr_state,
                 },
             )
             .await;
@@ -1698,6 +1703,7 @@ async fn run(cli: Cli) -> ExitCode {
                 cli.resident_stats,
                 &cli.plugin_dir,
                 cli.worktree.as_deref(),
+                _herdr_state,
             )
             .await;
         }
@@ -1785,6 +1791,7 @@ async fn run(cli: Cli) -> ExitCode {
                 resident_stats: cli.resident_stats,
                 max_turns: cli.max_turns,
                 plugin_dirs: &cli.plugin_dir,
+                herdr: _herdr_state,
             },
         )
         .await

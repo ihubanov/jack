@@ -37,6 +37,7 @@
 pub mod hub;
 pub mod registration;
 pub mod server;
+pub mod state;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

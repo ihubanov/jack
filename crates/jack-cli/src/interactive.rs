@@ -361,6 +361,8 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
 /// resolved session (new / resume / fork) from `main`. `worktree` is `-w, --worktree [name]`:
 /// `None` is an ordinary launch in the process cwd, `Some(name)` grows a checkout first (#431).
+/// `herdr` is the lifecycle reporter when the session runs inside a herdr pane (#531): `None`
+/// outside one, and every report through it is best effort.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive(
     model: Option<&str>,
@@ -380,6 +382,7 @@ pub async fn run_interactive(
     resident_stats: Option<usize>,
     plugin_dirs: &[PathBuf],
     worktree: Option<&str>,
+    herdr: Option<&jack_herdr::state::StateHandle>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -2038,6 +2041,9 @@ pub async fn run_interactive(
                 let mut pending_question: Option<
                     tokio::sync::oneshot::Sender<jack_tui::QuestionOutcome>,
                 > = None;
+                // #531: the turn reports `working` now and `idle` when the guard drops at the end
+                // of this arm — on every outcome, including a cancel or a provider failure.
+                let _herdr_turn = herdr.map(|state| state.turn());
                 turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
                 // #437: the in-turn clock. A foreground command emits NOTHING between
                 // `ToolCallStarted` and `ToolCallFinished` — the renderer is event-driven and owns
@@ -2096,6 +2102,13 @@ pub async fn run_interactive(
                         // The refutable pattern keeps a closed ask channel from spinning the loop.
                         Some(ask) = ask_rx.recv(), if pending_ask.is_none() => {
                             ui.render_permission(&ask.request);
+                            // #531: the red dot fires when the dialog appears, naming the tool.
+                            if let Some(state) = herdr {
+                                state.waiting(format!(
+                                    "permission requested: {}",
+                                    ask.request.tool
+                                ));
+                            }
                             pending_ask = Some(ask.reply);
                         }
                         // #431: the model asked the human a question. Same park-and-answer shape
@@ -2120,6 +2133,14 @@ pub async fn run_interactive(
                                 })
                                 .collect();
                             ui.render_question(dialogs);
+                            // #531: `blocked` names the pending question, not just "waiting".
+                            if let Some(state) = herdr {
+                                let message = question.questions.first().map_or_else(
+                                    || "question pending".to_string(),
+                                    |q| format!("question: {}", q.question),
+                                );
+                                state.waiting(message);
+                            }
                             pending_question = Some(question.reply);
                         }
                         ev = rx.recv() => match ev {
@@ -2140,13 +2161,21 @@ pub async fn run_interactive(
                                 }
                                 // Fail CLOSED if the session ends with a prompt unanswered, so the
                                 // blocked turn thread is released instead of leaked.
+                                let mut dialog_cleared = false;
                                 if let Some(reply) = pending_ask.take() {
                                     ui.clear_dialog();
                                     let _ = reply.send(PermissionDecision::Deny { feedback: None });
+                                    dialog_cleared = true;
                                 }
                                 if let Some(reply) = pending_question.take() {
                                     ui.clear_question();
                                     let _ = reply.send(jack_tui::QuestionOutcome::Declined);
+                                    dialog_cleared = true;
+                                }
+                                // #531: the unanswered dialog is gone; the guard reports idle at
+                                // the end of this turn.
+                                if let Some(state) = herdr.filter(|_| dialog_cleared) {
+                                    state.waiting_cleared();
                                 }
                                 // #371: Esc/Ctrl-C ends the lead's turn AND reaches every
                                 // foreground child it started and every tool call those children
@@ -2190,6 +2219,10 @@ pub async fn run_interactive(
                                 if let Some(reply) = pending_ask.take() {
                                     ui.clear_dialog();
                                     let _ = reply.send(decision);
+                                    // #531: the answer clears the red dot; the turn continues.
+                                    if let Some(state) = herdr {
+                                        state.waiting_cleared();
+                                    }
                                 }
                             }
                             // #431: the question dialog was answered — release the asking tool.
@@ -2197,6 +2230,10 @@ pub async fn run_interactive(
                                 if let Some(reply) = pending_question.take() {
                                     ui.clear_question();
                                     let _ = reply.send(outcome);
+                                    // #531: the answer clears the red dot; the turn continues.
+                                    if let Some(state) = herdr {
+                                        state.waiting_cleared();
+                                    }
                                 }
                             }
                             // #252: a prompt submitted while the turn runs is QUEUED, not ignored.

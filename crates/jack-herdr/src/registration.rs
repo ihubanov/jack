@@ -258,13 +258,15 @@ impl PaneRegistration {
     }
 }
 
-/// Why a registration could not be built or sent.
+/// Why a herdr pane report could not be built or sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The pane id is blank.
     EmptyPane,
     /// The `--source` agent id is blank.
     EmptySource,
+    /// The `--agent` label is blank.
+    EmptyAgent,
     /// `ttl_ms` was `0`; the advertisement would expire before it was read.
     TtlZero,
     /// `ttl_ms` exceeded the spec ceiling (`pane-protocol.md:53`).
@@ -295,6 +297,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::EmptyPane => write!(f, "a pane id is required to register"),
             Self::EmptySource => write!(f, "an agent id (`--source`) is required to register"),
+            Self::EmptyAgent => write!(f, "an agent label (`--agent`) is required to report"),
             Self::TtlZero => write!(f, "`ttl_ms` must be greater than zero"),
             Self::TtlTooLarge { ttl_ms, max } => {
                 write!(f, "`ttl_ms` {ttl_ms} exceeds the {max} ms ceiling")
@@ -333,6 +336,37 @@ pub enum Outcome {
     /// `pane get` did not find the pane; stop refreshing (the spec's detached-agent failure mode,
     /// `pane-protocol.md:54-55`).
     PaneGone,
+}
+
+/// Run ONE fully-built herdr CLI invocation, classifying a spawn failure apart from a refusal.
+///
+/// Shared by the metadata refresh and the lifecycle reporter (#531) so both keep the
+/// spawn-versus-refused distinction a post-mortem reads (#299). The herdr subcommand is taken
+/// from `argv`, so a refusal names the call that failed.
+pub(crate) fn run_argv(argv: &[OsString]) -> Result<(), Error> {
+    let (bin, args) = argv
+        .split_first()
+        .ok_or_else(|| Error::Herdr("empty command".to_string()))?;
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| Error::Spawn(format!("cannot run {}: {e}", Path::new(bin).display())))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let call = argv
+        .iter()
+        .skip(1)
+        .take(2)
+        .map(|word| word.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(Error::Herdr(format!(
+        "{call} exited {}: {}",
+        out.status,
+        stderr.trim()
+    )))
 }
 
 /// Drives the registration: check the pane, then send **one** `pane report-metadata` call.
@@ -390,23 +424,7 @@ impl Registrar {
     /// the message).
     pub fn report_once(&self) -> Result<(), Error> {
         let argv = self.registration.argv(&self.bin)?;
-        let (bin, args) = argv
-            .split_first()
-            .ok_or_else(|| Error::Herdr("empty command".to_string()))?;
-        let out = Command::new(bin)
-            .args(args)
-            .output()
-            .map_err(|e| Error::Spawn(format!("cannot run {}: {e}", Path::new(bin).display())))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(Error::Herdr(format!(
-                "pane report-metadata exited {}: {}",
-                out.status,
-                stderr.trim()
-            )))
-        }
+        run_argv(&argv)
     }
 
     /// One refresh cycle: confirm the pane, then report **once**.
