@@ -133,10 +133,12 @@ p50 11.9 s / max 26 s. The split is flipped.
 - **The gate off removes the pin**, so a launch environment cannot leave a CPU judge behind Jack's
   back.
 - **Truthfulness:** when the gate is ON and the judge answered, startup prints the judge's placement
-  (`… runs on the CPU (OLLAMA_LLM_LIBRARY=cpu), verdicts via the managed Ollama …`), the embedder's
-  tier is on the usual `embedding tier …` line, and the node sentinel's `judge` record carries
-  `device: "cpu"` and the `placement` string. The turn's held verdict still quotes the node's own
-  `reason` (with its real `p=…`).
+  (the backend the fit chose — a GPU runner, `cpu` when the judge does not fit, or the engine's own
+  autodetect when the inventory is unprobeable), the embedder's tier is on the usual
+  `embedding tier …` line, and the node sentinel's `judge` record carries the SAME effective
+  placement (`device` + `placement` + the fit's `reason`, #526) — `device: "cpu"` only when the
+  runner really is pinned to the CPU. The turn's held verdict still quotes the node's own `reason`
+  (with its real `p=…`).
 - **No GPU at all:** unchanged — the GPU tier fails and the CPU tier wins, as it always did.
 
 Pinned by `embed_server::tests::the_embedder_still_tries_the_gpu_tier_first`,

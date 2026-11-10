@@ -2729,6 +2729,10 @@ fn adopt_embed(home: &Path) {
 /// The sentinel key recording what the node's OWN report says about its memory gate (#436 S3).
 const JUDGE_KEY: &str = "judge";
 
+/// The sentinel's `device` value when Jack pinned no runner (#526): the engine's own GPU-first
+/// autodetect decides, so recording `cpu` here would assert a placement nothing made.
+const JUDGE_AUTODETECT: &str = "autodetect";
+
 /// How long one managed-Ollama status/report read may take. The node is already up; a wedged
 /// listener is reported unverified rather than stalling the session on it.
 const JUDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3824,7 +3828,8 @@ fn reconcile_judge(
         outcome.active,
         outcome.notice.as_deref(),
         outcome.runtime.as_deref(),
-        judge_model,
+        judge_choice,
+        judge_library,
     );
 }
 
@@ -3876,43 +3881,77 @@ fn managed_judge_health(
 /// `runtime` is the full provisioning/health outcome, kept even when the report is ON, so a
 /// silent 403 on install/start (#447) or an unloadable judge (#448) cannot disappear behind a
 /// later green read. `None` is the healthy `prepare ok`.
+///
+/// `judge_library` is the runner library the node was ACTUALLY launched with — the plan's pin, or,
+/// on a fresh install, the re-probed one (`JudgeSetup::library`) — so the record names the real
+/// placement instead of an assumed CPU pin (#526).
 fn write_judge_report(
     home: &Path,
     enabled: bool,
     notice: Option<&str>,
     runtime: Option<&str>,
-    judge_model: judge_server::JudgeModel,
+    judge_choice: &judge_server::JudgeModelChoice,
+    judge_library: Option<&str>,
 ) {
     let Some(v) = read_sentinel_json(home) else {
         return;
     };
     let mut object = into_object(v);
+    let record = judge_report_record(
+        enabled,
+        notice,
+        runtime,
+        judge_choice,
+        judge_library,
+        &managed_judge_url(home),
+    );
+    object.insert(JUDGE_KEY.into(), record);
+    let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
+}
+
+/// The sentinel's `judge` record (#436 S3, #505, #526). Pure so the placement fields are a unit
+/// test rather than a claim about the host.
+///
+/// `model` is the tag the node was actually booted with and `reason` is the fit's own story, so a
+/// later reader sees the derived GPU tag or the stock fallback plus WHY. `device`/`placement` name
+/// the runner the placement actually applied:
+///
+/// * `Some("cpu")` — the fit's CPU fallback: `device: "cpu"` and the pin really is on the node;
+/// * `Some(<a GPU runner>)` — a GPU pin such as `cuda_v12`: `device: "gpu"`;
+/// * `None` — Jack pinned nothing (an unprobeable inventory), so the engine's own GPU-first
+///   autodetect is authoritative and `device: "autodetect"`, never a fabricated CPU claim.
+fn judge_report_record(
+    enabled: bool,
+    notice: Option<&str>,
+    runtime: Option<&str>,
+    judge_choice: &judge_server::JudgeModelChoice,
+    judge_library: Option<&str>,
+    url: &str,
+) -> serde_json::Value {
     let mut record = serde_json::json!({
         "mode": "managed-ollama",
         // #505: the tag the node was ACTUALLY booted with, so an attacher's health probe asks for
         // the model being served and a later reader never sees a hardcoded stock tag.
-        "model": judge_model.name(),
+        "model": judge_choice.name(),
         "enabled": enabled,
     });
     if let Some(map) = record.as_object_mut() {
-        // #452: which tier the judge is on, and the one knob that put it there. Only a running
-        // gate has a placement; with no judge the fields are absent rather than a stale claim.
+        // #526: the placement the node is ACTUALLY running and the fit's reason for it. Only a
+        // running gate has a placement; with no judge the fields are absent rather than a stale
+        // claim.
         if enabled {
             map.insert(
                 "device".into(),
-                serde_json::json!(judge_server::OLLAMA_CPU_LIBRARY),
+                serde_json::json!(judge_device_class(judge_library)),
             );
             map.insert(
                 "placement".into(),
-                serde_json::json!(format!(
-                    "{}={} on the SAGE node; inherited by the managed Ollama",
-                    judge_server::OLLAMA_LLM_LIBRARY_ENV,
-                    judge_server::OLLAMA_CPU_LIBRARY
-                )),
+                serde_json::json!(judge_record_placement(judge_library)),
             );
+            map.insert("reason".into(), serde_json::json!(judge_choice.reason));
             // #509: the endpoint the owner measured, so an attacher probes the same engine instead
             // of falling back to a Jack-side constant that another instance may be serving.
-            map.insert("url".into(), serde_json::json!(managed_judge_url(home)));
+            map.insert("url".into(), serde_json::json!(url));
         }
         if let Some(note) = notice {
             map.insert("report".into(), serde_json::json!(note));
@@ -3922,8 +3961,31 @@ fn write_judge_report(
             serde_json::json!(runtime.unwrap_or("prepare ok")),
         );
     }
-    object.insert(JUDGE_KEY.into(), record);
-    let _ = write_sentinel_json(home, &serde_json::Value::Object(object));
+    record
+}
+
+/// The sentinel's `device` class (#526): what the runner library the node carries actually says.
+fn judge_device_class(judge_library: Option<&str>) -> &'static str {
+    match judge_library {
+        Some(judge_server::OLLAMA_CPU_LIBRARY) => "cpu",
+        Some(_) => "gpu",
+        None => JUDGE_AUTODETECT,
+    }
+}
+
+/// The sentinel's `placement` sentence (#526): the runner pin the SAGE node actually carries, or
+/// the engine's own autodetect when Jack pinned none.
+fn judge_record_placement(judge_library: Option<&str>) -> String {
+    match judge_library {
+        Some(library) => format!(
+            "{}={library} on the SAGE node; inherited by the managed Ollama",
+            judge_server::OLLAMA_LLM_LIBRARY_ENV
+        ),
+        None => format!(
+            "{} unset on the SAGE node; the engine's own GPU-first autodetect decides",
+            judge_server::OLLAMA_LLM_LIBRARY_ENV
+        ),
+    }
 }
 
 /// The sentinel key recording the reranker this node serves (#436).
@@ -6602,6 +6664,106 @@ mod tests {
         assert!(
             off.get_envs().all(|(k, value)| k != pin || value.is_none()),
             "with the gate off the placement is removed, not inherited"
+        );
+    }
+
+    /// #526: the sentinel's judge record names the placement the node is ACTUALLY running — the
+    /// re-probed runner after a fresh install included — not a hardcoded CPU pin. A judge that
+    /// really is on the CPU still reads `cpu`; an unprobeable inventory reads `autodetect`, never
+    /// `cpu`, and the record carries the fit's reason beside the tag it chose.
+    #[test]
+    fn the_sentinel_records_the_placement_actually_used() {
+        use serde_json::Value;
+
+        let gpu = judge_server::JudgeModelChoice {
+            model: judge_server::JudgeModel::Derived,
+            reason: "the #505 fit places the judge on the GPU (fits)".to_string(),
+        };
+        let judge = judge_report_record(true, None, None, &gpu, Some("cuda_v12"), "u");
+        assert_eq!(
+            judge.get("device").and_then(Value::as_str),
+            Some("gpu"),
+            "a GPU runner must not read as cpu: {judge}"
+        );
+        assert_eq!(
+            judge.get("model").and_then(Value::as_str),
+            Some(judge_server::JUDGE_GPU_MODEL),
+            "the record pairs the placement with the derived tag"
+        );
+        let placement = judge.get("placement").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            placement.contains("OLLAMA_LLM_LIBRARY=cuda_v12"),
+            "{placement}"
+        );
+        assert!(!placement.contains("=cpu"), "{placement}");
+        assert_eq!(
+            judge.get("reason").and_then(Value::as_str),
+            Some(gpu.reason.as_str()),
+            "the fit's own reason must ride the record"
+        );
+
+        let cpu = judge_server::JudgeModelChoice {
+            model: judge_server::JudgeModel::Stock,
+            reason: "the #505 fit keeps the judge off the GPU (does not fit)".to_string(),
+        };
+        let judge = judge_report_record(
+            true,
+            None,
+            None,
+            &cpu,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            "u",
+        );
+        assert_eq!(judge.get("device").and_then(Value::as_str), Some("cpu"));
+        assert!(
+            judge
+                .get("placement")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("OLLAMA_LLM_LIBRARY=cpu"),
+            "a real CPU placement stays honest: {judge}"
+        );
+        assert!(
+            judge
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains("does not fit"),
+            "a real CPU placement says why: {judge}"
+        );
+
+        // The J1 defect arm: the plan-time inventory was unprobeable, so Jack pinned nothing and
+        // the engine autodetected (GPU-first, fully in VRAM). The old record claimed `cpu`.
+        let auto = judge_server::JudgeModelChoice {
+            model: judge_server::JudgeModel::Stock,
+            reason: "the GPU inventory could not be probed, so the engine's own autodetect decides"
+                .to_string(),
+        };
+        let judge = judge_report_record(true, None, None, &auto, None, "u");
+        assert_eq!(
+            judge.get("device").and_then(Value::as_str),
+            Some(JUDGE_AUTODETECT),
+            "an unpinned runner is autodetect, not a CPU claim: {judge}"
+        );
+        let placement = judge.get("placement").and_then(Value::as_str).unwrap_or("");
+        assert!(placement.contains("autodetect"), "{placement}");
+        assert!(!placement.contains("=cpu"), "{placement}");
+
+        // Only a running gate carries a placement; the gate-off record must not claim one.
+        let judge = judge_report_record(
+            false,
+            None,
+            None,
+            &cpu,
+            Some(judge_server::OLLAMA_CPU_LIBRARY),
+            "u",
+        );
+        assert!(
+            judge.get("device").is_none()
+                && judge.get("placement").is_none()
+                && judge.get("reason").is_none()
+                && judge.get("url").is_none(),
+            "a gate with no judge must not carry a stale placement: {judge}"
         );
     }
 

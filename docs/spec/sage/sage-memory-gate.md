@@ -98,8 +98,11 @@ disables it per device. When it is on, Jack:
    for the gate, an `Absent` block (an older build), or an unreadable report each produce a loud
    pre-screen line saying facts are being stored **without** judging. Jack never probes the model
    itself and never assumes the env it supplied took effect. The node's verdict is merged into the
-   sentinel under `judge` as `{mode: "managed-ollama", model, enabled, runtime}` — a report, never
-   a pid.
+   sentinel under `judge` as `{mode: "managed-ollama", model, enabled, device, placement, reason,
+   url, runtime}` — a report, never a pid. When the gate is on, `device`/`placement` name the
+   runner library the node was ACTUALLY launched with (`cpu`, a GPU runner such as `cuda_v12`, or
+   `autodetect` when Jack pinned none), `model` is the tag it was booted with, and `reason` is the
+   fit's own story (#526) — never a hardcoded CPU claim.
 
 ### 2.1 The managed judge's cost (#474)
 
@@ -187,6 +190,18 @@ the endpoint answers. A still-missing or non-answering engine leaves the stock t
 the decision on the NORMAL line without `--debug`: derived vs stock, the effective tag
 (`v17b-gpu` / `v17b`), and the reason (fit, unprobeable inventory, create/verify failure, or
 provisioning skipped).
+
+**The sentinel records the placement the node is ACTUALLY running (#526).** After the gate report
+is read, the `judge` block carries the plan's kind of record — `model` (the tag the node was booted
+with), `enabled`, `url`, `runtime` — plus the runner placement itself: `device` (`cpu`, `gpu`, or
+`autodetect` when Jack pinned nothing and the engine's own GPU-first detection decides),
+`placement` (the runner library sentence, e.g. `OLLAMA_LLM_LIBRARY=cuda_v12 on the SAGE node;
+inherited by the managed Ollama`, or that the variable is unset and the engine autodetects), and
+`reason` (the fit's own story). The library is the EFFECTIVE one — on a fresh install that is the
+post-install re-probe's answer, not the plan-time `Unverified` that pinned nothing — so a judge
+running fully in VRAM can never be recorded as `device: "cpu"` while its process carries no
+`OLLAMA_LLM_LIBRARY` at all. A judge that really is on the CPU still records `cpu`. The fields are
+written only when the gate is on: with no judge there is no placement to claim.
 
 **The placement need is COMPUTED from measured buffers, not a table.** `placement::judge_vram_mib`
 sums the derived model's GPU-resident terms measured on the MX130 and rounds up:
