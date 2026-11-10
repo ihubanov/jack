@@ -147,6 +147,16 @@ pub struct AgentConfig {
     /// (`crate::dynmem::context_window_from_env`); a deployment whose model is narrower than the
     /// assumption should set that variable.
     pub context_window: Option<usize>,
+    /// The one-line `# Language` anchor (#515 recurrence), **re-asserted as the last system bytes
+    /// on every model call**. The assembled prompt already carries the section, but in a long
+    /// session it sits above the whole dynamic tail (MEMORY, Environment, MCP instructions, the
+    /// skills section) and thousands of tokens from the generation point — a model drifted out of
+    /// its stated language mid-turn with the anchor present but buried. The system block is
+    /// rebuilt per call ([`Agent::system_for_request`]), so appending the same line here puts it
+    /// adjacent to the conversation at ~35 B of fresh prefill per call, without touching the
+    /// transcript (no `#434`/`#470` message-tail cost). `None` (the default, and every sub-agent)
+    /// appends nothing.
+    pub language_anchor: Option<String>,
 }
 
 impl AgentConfig {
@@ -177,6 +187,7 @@ impl Default for AgentConfig {
             dispatch: DispatchSettings::default(),
             verify: crate::verify::VerificationSettings::default(),
             context_window: None,
+            language_anchor: None,
         }
     }
 }
@@ -3357,6 +3368,13 @@ impl Agent {
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
             parts.push(directive.to_string());
+        }
+        // #515 recurrence: the language anchor rides LAST, after every per-call block, so it is
+        // the final system bytes the model reads immediately before the conversation. Buried
+        // above the dynamic tail it stopped holding in a long agentic session; here it is a
+        // constant ~35 B, so it does not disturb the cacheable prefix.
+        if let Some(anchor) = self.config.language_anchor.as_deref() {
+            parts.push(anchor.to_string());
         }
         if parts.is_empty() {
             None
@@ -16458,6 +16476,102 @@ mod tests {
         assert!(system.contains("<available-deferred-tools>"), "{system}");
         assert!(system.contains("- web_search"), "{system}");
         assert_eq!(*selector.ends.lock_ok(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_language_anchor_is_reasserted_as_the_last_system_bytes_on_every_call() {
+        // #515 recurrence: the assembled prompt carries `# Language` in its dynamic middle, where
+        // the MEMORY block, `# Environment`, the MCP instructions and the skills section bury it.
+        // The re-assert repeats the identical line at the END of the system block on EVERY model
+        // call of the turn — including the second call after a tool round, which is the one that
+        // drifted mid-turn in the observed session.
+        let anchor = "# Language\n\nRespond in English.";
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // The assembled shape: the anchor sits in the middle of a much longer prompt.
+                system: Some(format!("head\n\n{anchor}\n\nenvironment\n\nmcp\n\nskills")),
+                language_anchor: Some(anchor.to_string()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(RecordingRunner {
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a tool round: the call and the follow-up"
+        );
+        for request in &requests {
+            let system = request.system.as_deref().unwrap_or_default();
+            assert!(
+                system.ends_with(anchor),
+                "the anchor must be the final system bytes: {system}"
+            );
+            assert_eq!(
+                system.matches(anchor).count(),
+                2,
+                "once in place, once re-asserted at the tail: {system}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_opt_in_the_system_block_is_sent_unchanged() {
+        // The control: `language_anchor: None` (every sub-agent, and any caller that does not
+        // opt in) appends nothing — the base bytes are what goes on the wire.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let base = "head\n\n# Language\n\nRespond in English.\n\ntail";
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some(base.to_string()),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent.run(vec![]).await;
+
+        let requests = provider.requests();
+        assert_eq!(requests[0].system.as_deref(), Some(base));
     }
 
     #[tokio::test]

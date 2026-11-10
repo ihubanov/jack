@@ -1,0 +1,14 @@
+# Provenance — core — #515 the language anchor holds because it is re-asserted at the system tail
+
+The always-on `# Language` anchor (P-14, !1237 `24b95d83`) did not hold in a long agentic session:
+the Jack dev lane on `9b83505e` wrote several consecutive turn updates in Chinese (~12:03–12:06Z),
+then corrected itself. The anchor was **present on every request and never folded out** — the fold
+runs over messages only, and the system block is rebuilt per model call. The failure is
+**position**: the section renders above the whole dynamic tail (MEMORY, `# Environment`, MCP
+instructions, the appended skills section), so in a long session it sits thousands of tokens from
+the generation point, buried under the blocks below it. The correction arrived only after the user
+pushed back, inside one long turn.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-10 | **The `# Language` anchor is re-asserted as the LAST system bytes of every model call (#515 recurrence).** `AgentConfig::language_anchor` carries the anchor string; `Agent::system_for_request` appends it **after** the memory nudge, the deferred-tools stub, the teammates block and the armed directive, so every request ends with the same one line. The assembled section is unchanged — the tail copy is a positional duplicate of the same `language::render` bytes, so the two cannot drift. It rides the per-call system block, not the transcript: the fold is untouched and no message is mutated (the `#434`/`#470` tail properties are not disturbed). The CLI sets it from the same `Facts` the assembler used (`session_facts::language_anchor`), and only when the session runs the **assembled** prompt — `--system-prompt` replaces the prompt wholesale and gets no re-assert. Cost: a constant ~35 B of fresh prefill per call; the cacheable prefix ahead of it is unchanged. | The live incident: `9b83505e` dev-lane transcript around 12:03:27–12:08:32Z (Chinese turn updates in one long turn; every request `unfolded-midturn`, messages 48→82; the one `jack-fold: folded` came after the correction). The request-shape property is graded with no model by `the_language_anchor_is_reasserted_as_the_last_system_bytes_on_every_call` (a tool round: both requests end with the anchor, each carries it exactly twice), `without_the_opt_in_the_system_block_is_sent_unchanged` (the control: no opt-in, base bytes verbatim) and `the_tail_anchor_matches_the_assembled_section_and_yields_to_an_override`. **Non-coverage:** whether any given model now honours the closer anchor, and the live session after the fix, are UNMEASURED here — the evidence is the request shape. | `docs/prompt-assembly-plan.md` §2 P-14; `docs/spec/core/system-prompt.md` §5 | `crates/jack-core/src/agent.rs` (tests module) |
