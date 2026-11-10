@@ -1,6 +1,6 @@
 //! Offline contract tests for the **review surface** wire (#436 S2).
 //!
-//! The routes and shapes are the pinned node's own (`l33tdawg/sage@96c29752`): the dashboard
+//! The routes and shapes are the node's own (`l33tdawg/sage@96c29752`, the pin then): the dashboard
 //! review queue and decision endpoints. A std-only TCP mock stands in for the node, so the
 //! request the surface really sends — method, path, body, and the operator headers — is asserted
 //! on the test thread rather than inferred.

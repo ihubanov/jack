@@ -327,7 +327,7 @@ GGUF_BYTES=1893576384
 EMBED_DIM=1536
 
 # #436 S3: the memory gate's judge is SAGE's OWN (route (a), operator ruling 23955) — the node
-# installs and starts its managed Ollama and serves `sage-memory-judge:v16` from it. The installer
+# installs and starts its managed Ollama and serves `sage-memory-judge:v17b` from it. The installer
 # therefore fetches NO judge model and writes NO judge record; `hunch.pyz` below is Jack's own
 # dynamic-memory judge (#224/#271), not SAGE's write gate.
 

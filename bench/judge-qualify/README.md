@@ -1,9 +1,9 @@
 # Judge qualification bench
 
-Jack's memory gate (#436 S3) points SAGE's write gate at a **bundled, local Hunch service**
-serving `sage-memory-judge:v16` from `llama-server`. This directory qualifies *that exact
-stack* before it ships: the runner starts the pinned `llama-server`, the bundled `hunch.pyz`
-HTTP service, and scores the labelled seed set through `POST /v1/judge`.
+This directory is **model evidence, not a ship gate**. It qualifies a local `llama-server`
+serving a judge model through the bundled `hunch.pyz` HTTP service, scoring the labelled seed
+set through `POST /v1/judge`. SAGE's memory gate is now its own managed route (a)
+(`sage-memory-judge:v17b`); Jack no longer bundles or ships this stack.
 
 ## Provenance
 
