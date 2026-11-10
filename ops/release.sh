@@ -36,9 +36,10 @@
 #   `python-runtime.tar.gz` so the bundle runs hunch.pyz with its OWN CPython instead of the host's.
 #   Its sha256 is verified HERE against bundle.lock (PYTHON_RUNTIME_SHA256), and on a linux-x64
 #   --require-bundle build a missing runtime is a FAILURE. With PYTHON_RUNTIME_PRUNE=1 the verified
-#   tree is pruned and re-packed (the set lives in docs/provenance/ci/516-bundled-python.md), its
-#   PSF-2.0 text is staged to THIRD-PARTY-LICENSES/python.LICENSE, and the derived digest is written
-#   to the artifact's bundle.lock as PYTHON_RUNTIME_STAGED_SHA256. The asset is fetched by the CI
+#   tree is pruned, its interpreter's debug info is stripped, and it is re-packed (the prune set and
+#   the strip live in docs/provenance/ci/516-bundled-python.md); its PSF-2.0 text is staged to
+#   THIRD-PARTY-LICENSES/python.LICENSE, and the derived digest is written to the artifact's
+#   bundle.lock as PYTHON_RUNTIME_STAGED_SHA256. The asset is fetched by the CI
 #   `build` job (runner egress), never built here.
 #
 # Version resolution: --version, else $CI_COMMIT_TAG, else `v<workspace.version>-g<short-sha>`,
@@ -521,17 +522,79 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
             echo "release: python prune candidate $rel: $(py_kb_label "$rel") after"
         done
 
-        # The pruned tree must still run the judge. This is the second direction of the guard: the
-        # trace proved the paths unloaded BEFORE deletion; this proves the deletion did not break
-        # the interpreter or the stdlib it actually uses.
-        PY_SELFTEST_RC=0
-        "$PY_WORK/python/bin/python3" -I -B "$STAGE/hunch.pyz" --selftest \
-            > "$PY_WORK/.selftest.out" 2>&1 || PY_SELFTEST_RC=$?
-        [ "$PY_SELFTEST_RC" -eq 0 ] || {
-            echo "release: ERROR: hunch --selftest FAILED on the PRUNED runtime — the prune removed a needed path (#516)" >&2
-            sed -n '1,40p' "$PY_WORK/.selftest.out" >&2
-            exit 1
+        # STRIP THE INTERPRETER'S DEBUG INFO (#516 follow-up). After the trace-driven prune,
+        # `bin/python3.12` is the single largest remaining path (measured 66,584 KiB; `file` says
+        # "with debug_info, not stripped"). `--strip-debug` removes only the `.debug_*` sections,
+        # so the interpreter and the stdlib it actually uses are untouched.
+        #
+        # WHY `rust-objcopy`, NOT BINUTILS: this asset is BOLT-optimized, and every GNU binutils
+        # rewrite (strip/objcopy 2.40 in the CI build image, 2.46 locally) relocates `.dynstr` out
+        # of its PT_LOAD, leaving a zeroed hole; the stripped interpreter then dies with
+        # `undefined symbol: , version `. The Rust toolchain shipped by the SAME build image also
+        # carries LLVM's objcopy, which preserves the layout. `LD_LIBRARY_PATH` points at that
+        # toolchain's lib dir so `rust-objcopy` finds its `libLLVM`.
+        PY_BIN="$PY_WORK/python/bin/python3.12"
+        [ -f "$PY_BIN" ] ||
+            { echo "release: ERROR: the bundled runtime has no bin/python3.12 — refusing to ship an unmeasured interpreter (#516)" >&2; exit 1; }
+        PY_RUSTC="$(command -v rustc || true)"
+        [ -n "$PY_RUSTC" ] ||
+            { echo "release: ERROR: rustc is not on PATH — cannot locate rust-objcopy to strip bin/python3.12 (#516)" >&2; exit 1; }
+        PY_SYSROOT="$("$PY_RUSTC" --print sysroot)" ||
+            { echo "release: ERROR: 'rustc --print sysroot' failed — cannot locate rust-objcopy (#516)" >&2; exit 1; }
+        PY_HOST="$("$PY_RUSTC" -vV | sed -n 's/^host: //p')" ||
+            { echo "release: ERROR: 'rustc -vV' failed — cannot locate rust-objcopy (#516)" >&2; exit 1; }
+        [ -n "$PY_HOST" ] ||
+            { echo "release: ERROR: rustc reported no host triple — cannot locate rust-objcopy (#516)" >&2; exit 1; }
+        PY_OBJCOPY="$PY_SYSROOT/lib/rustlib/$PY_HOST/bin/rust-objcopy"
+        [ -x "$PY_OBJCOPY" ] ||
+            { echo "release: ERROR: $PY_OBJCOPY is missing — the Rust toolchain ships no rust-objcopy, so bin/python3.12 cannot be stripped (#516)" >&2; exit 1; }
+
+        cp -p "$PY_BIN" "$PY_WORK/.python3.12.pre-strip" ||
+            { echo "release: ERROR: cannot back up bin/python3.12 before stripping (#516)" >&2; exit 1; }
+        PY_BIN_KB_BEFORE="$(du -sk "$PY_BIN" | awk '{print $1}')"
+        PY_KB_PRESTRIP="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
+        LD_LIBRARY_PATH="$PY_SYSROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$PY_OBJCOPY" --strip-debug "$PY_BIN" ||
+            { echo "release: ERROR: $PY_OBJCOPY --strip-debug bin/python3.12 failed (#516)" >&2; exit 1; }
+        # Rust's objcopy writes 0755; pin it so the deterministic re-pack does not depend on the
+        # source asset's group-writable 0775 mode.
+        chmod 0755 "$PY_BIN"
+        PY_STRIPPED=1
+
+        # RUN-PROBE (#516). A smaller interpreter that cannot start or answer the judge is worse
+        # than a large one, so a stripped run must pass BOTH a bare start and the SAME
+        # `hunch --selftest` witness the install path uses (`-B`: no bytecode writes into the tree).
+        # If the stripped run fails, restore the byte-identical unstripped binary and WARN — a size
+        # regression is not a build failure. Only a runtime that cannot run even UNSTRIPPED is a
+        # FAILURE, because then nothing shippable remains.
+        py_probe() {  # py_probe <python> <out> — 0 iff it starts AND the judge's selftest passes
+            : > "$2"  # never let a failed start leave a stale selftest log behind
+            "$1" -I -B -c pass > /dev/null 2>&1 || return 1
+            "$1" -I -B "$STAGE/hunch.pyz" --selftest > "$2" 2>&1
         }
+        if py_probe "$PY_BIN" "$PY_WORK/.selftest.out"; then
+            echo "release: stripped bin/python3.12 debug info with rust-objcopy --strip-debug"
+        else
+            echo "release: WARNING: the STRIPPED interpreter failed its run-probe — restoring the unstripped bin/python3.12 (a size regression is accepted over a broken judge) (#516)" >&2
+            sed -n '1,20p' "$PY_WORK/.selftest.out" >&2 || true
+            cp -p "$PY_WORK/.python3.12.pre-strip" "$PY_BIN" ||
+                { echo "release: ERROR: cannot restore the unstripped bin/python3.12 (#516)" >&2; exit 1; }
+            PY_STRIPPED=0
+            py_probe "$PY_BIN" "$PY_WORK/.selftest.out" || {
+                echo "release: ERROR: bin/python3.12 does not run even UNSTRIPPED — refusing to ship a broken interpreter (#516)" >&2
+                sed -n '1,40p' "$PY_WORK/.selftest.out" >&2 || true
+                exit 1
+            }
+            echo "release: WARNING: shipping the UNSTRIPPED bin/python3.12 — the unstripped run-probe (start + hunch --selftest) passes (#516)" >&2
+        fi
+        rm -f "$PY_WORK/.python3.12.pre-strip"
+        PY_BIN_KB_AFTER="$(du -sk "$PY_BIN" | awk '{print $1}')"
+        PY_KB_AFTER_STRIP="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
+        echo "release: bin/python3.12 $PY_BIN_KB_BEFORE KiB -> $PY_BIN_KB_AFTER KiB (stripped=$PY_STRIPPED)"
+        echo "release: python runtime total unpacked before/after strip: $PY_KB_PRESTRIP KiB -> $PY_KB_AFTER_STRIP KiB (stripped=$PY_STRIPPED)"
+
+        # The pruned (and, when it was runnable, stripped) tree must still run the judge. The probe
+        # above ran this exact selftest; this prints the accepted witness line for the build trace.
         grep -m1 '^SELFTEST ' "$PY_WORK/.selftest.out" | sed 's/^/release: pruned runtime: /' || true
         PY_PYC_AFTER="$(find "$PY_WORK/python" -type f -name '*.pyc' | wc -l | tr -d ' ')"
         [ "$PY_PYC_AFTER" = "$PY_PYC_BEFORE" ] || {
