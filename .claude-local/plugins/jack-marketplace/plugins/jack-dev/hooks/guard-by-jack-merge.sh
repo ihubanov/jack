@@ -76,6 +76,32 @@
 #      longer a write signal on its own: arming always sends it with a write verb or
 #      a body flag, both of which remain write signals.
 #
+# #496 — A HEREDOC OR JSON PAYLOAD THAT MERELY QUOTED THE SPELLING WAS REFUSED.
+# The guard split the command into shell commands but recorded nothing about WHICH
+# characters were quoted, and then deleted every quote; both steps threw away the one
+# distinction that matters here — whether a run of characters is a COMMAND the shell
+# will execute or DATA it will only copy. `glab mr merge`, a merge URL and
+# `merge_when_pipeline_succeeds` therefore matched inside a JSON body, inside an `echo`
+# argument, and inside a documentation heredoc, so a lane could not write a payload or a
+# doc page that named its own guard's words. `segments()` now classifies as it splits:
+#
+#   * DATA, never analysed — the body of a heredoc whose delimiter is QUOTED (`<<'EOF'`,
+#     `<<"EOF"`, `<<\EOF`), which the shell expands nothing inside; and a quoted argument
+#     of a writer that does not execute its input (echo, printf, cat, tee, logger, grep,
+#     rg), except its `$( … )` and backtick spans, which run whatever the quoting.
+#   * COMMAND, still analysed — an UNQUOTED heredoc body (`<<EOF`, which the shell does
+#     expand), and the whole of any segment whose command word is an executor (bash, sh,
+#     zsh, dash, ksh, eval, xargs, source, `.`), so a writer piped into a shell is that
+#     shell's input rather than data.
+#
+# HONEST LIMITS, stated rather than hidden: an unquoted heredoc still denies (quoting the
+# delimiter costs one character and is a pinned test case); a quoted mention in a
+# NON-writer argument (`git commit -m '… glab mr merge …'`, `awk '…'`) still denies,
+# because deciding whether a program executes its argument needs per-tool knowledge this
+# guard does not carry — the writer set above is exactly that boundary; and only COMMAND
+# POSITION is recognised, so a real invocation buried inside a writer's argument is not
+# re-analysed.
+#
 # `--self-test` proves the guard still DENIES (plan §6.4.1: a check that has only
 # ever been seen to pass is a claim, not a gate). It runs the REAL script with a
 # stubbed `curl` and a throwaway HOME, so no network and no real token are used.
@@ -648,6 +674,59 @@ STUB
   check "curl -K inside bash -c"  deny "$BYJACK" "bash -c 'curl -K /tmp/jack-merge.cfg'"
   check "grep for the -K words"   allow "$BYJACK" "grep -c 'curl -K /tmp/c.cfg' docs/notes.md"
 
+  # --- #496: text that is DATA, not a command ---------------------------------
+  # A heredoc body under a QUOTED delimiter is bytes the shell never expands — a file's
+  # content, not a program. These four are the spellings a lane must be able to write into
+  # a JSON payload or a spec page; before this round each was denied as if it were a merge,
+  # which forced lanes to route around the guard or omit the words from documentation.
+  # A quoted argument of a non-executing writer (echo/printf/grep) is data for the same
+  # reason: nothing in it runs.
+  H496="$(printf '%s\n' "cat > /tmp/n495.json <<'EOF'" '{"body":"probes still deny merges chained with &&, a pipe, and glab mr merge."}' 'EOF')"
+  check "heredoc quoting glab merge" allow "$BYJACK" "$H496"
+  H496U="$(printf '%s\n' "cat > /tmp/n495.json <<'EOF'" "{\"body\":\"curl -X PUT $API/projects/13/merge_requests/1152/merge\"}" 'EOF')"
+  check "heredoc quoting merge URL"  allow "$BYJACK" "$H496U"
+  H496D="$(printf '%s\n' "cat > docs/spec/hooks/x.md <<'EOF'" "The guard denies \`glab mr merge 1152\` and \`curl -X PUT $API/projects/13/merge_requests/1152/merge\`," 'EOF')"
+  check "doc heredoc, both spells"   allow "$BYJACK" "$H496D"
+  H496M="$(printf '%s\n' "cat > /tmp/m.json <<'EOF'" '{"merge_when_pipeline_succeeds":true}' 'EOF')"
+  check "heredoc quoting mwps word"  allow "$BYJACK" "$H496M"
+  check "echo quoting glab merge"    allow "$BYJACK" "echo 'glab mr merge 1152 --yes'"
+  check "printf quoting merge URL"   allow "$BYJACK" "printf '%s\n' '{\"body\":\"curl -X PUT $API/projects/13/merge_requests/1152/merge\"}'"
+  check "grep for the glab words"    allow "$BYJACK" "grep -rn 'glab mr merge' docs/spec/"
+  # ...and the paired controls: the SAME spellings stay denied the moment something can
+  # actually execute them. Each pair is what makes the allows above a real test rather than
+  # a widened guard: revert the #496 classification and these must still refuse.
+  H496C="$(printf '%s\n' "curl -X PUT $API/projects/13/merge_requests/1152/merge -d @- <<'EOF'" '{"x":1}' 'EOF')"
+  check "heredoc fed to a real curl" deny "$BYJACK" "$H496C"
+  H496B="$(printf '%s\n' "bash <<'EOF'" 'glab mr merge 1152 --yes' 'EOF')"
+  check "heredoc read by bash"       deny "$BYJACK" "$H496B"
+  check "bash -c quoting glab merge" deny "$BYJACK" "bash -c 'glab mr merge 1152 --yes'"
+  check "eval quoting glab merge"    deny "$BYJACK" "eval 'glab mr merge 1152 --yes'"
+  check "echo quoted, piped to bash" deny "$BYJACK" "echo 'glab mr merge 1152 --yes' | bash"
+  # #496: a quoted mention that IS an expansion still runs whatever the quoting.
+  check "echo with a substitution"   deny "$BYJACK" "echo \"\$(glab mr merge 1152 --yes)\""
+  # The shape a lane ACTUALLY commits with: a heredoc inside a command substitution,
+  # `git commit -m "$(cat <<'EOF' … EOF)"`. Found while writing this very MR — the guard
+  # denied the commit because the heredoc was never recognised inside `$( … )`, so its body
+  # (which quotes the deny words, as a close note must) was analysed as live commands.
+  # The body deliberately avoids a `#`, because `#` starts a comment in the analysed text
+  # and would strip the deny words before they could prove anything: a case that cannot
+  # fail is not a case. (Measured: with `#496` in the body this case stayed allow even
+  # under a mutant that disables the whole heredoc-in-substitution fix.)
+  H496C1="$(printf '%s\n' 'git commit -m "$(cat <<'"'"'EOF'"'"'' 'Relates to issue 496: the guard denied a glab mr merge 1152 in prose.' 'EOF' ')"')"
+  check "commit msg heredoc in \$()" allow "$BYJACK" "$H496C1"
+  # The paired control: the SAME nesting with an unquoted delimiter is expanded by the
+  # shell, so it still denies even though it sits inside the substitution.
+  H496C2="$(printf '%s\n' 'git commit -m "$(cat <<EOF' 'glab mr merge 1152 --yes' 'EOF' ')"')"
+  check "commit msg heredoc unquoted" deny "$BYJACK" "$H496C2"
+  # The heredoc body must be read to its delimiter and no further: a real merge on the line
+  # AFTER the terminator is outside the data and is still denied.
+  H496N="$(printf '%s\n' "cat > /tmp/f <<'EOF'" 'harmless' 'EOF' "glab mr merge 1152 --yes")"
+  check "merge after the heredoc"    deny "$BYJACK" "$H496N"
+  # HONEST LIMIT (a): an UNQUOTED delimiter is expanded by the shell, so its body cannot be
+  # classified as data here and still denies. Quoting the delimiter is the documented way.
+  H496Q="$(printf '%s\n' 'cat > /tmp/n.json <<EOF' '{"body":"glab mr merge"}' 'EOF')"
+  check "unquoted heredoc still denies" deny "$BYJACK" "$H496Q"
+
   # --- nothing else is widened ----------------------------------------------
   check "other project, merge"  allow "$PLAIN"  "curl -X PUT $API/projects/99/merge_requests/7/merge"
   check "other project, enc"    allow "$PLAIN"  "curl -X PUT $API/projects/other%2Fthing/merge_requests/7/merge"
@@ -683,62 +762,228 @@ except Exception:
 # word, and what folded a `$(mktemp)` from another segment into a literal `projects/13`
 # ref. Split first — quote-aware — so a separator INSIDE a quoted value never splits a
 # command that really is one (`curl -d '{"a":"x;y"}' …`, a body containing `;`).
+#
+# #496 — THE SPLIT NOW ALSO CLASSIFIES, because "is this command text or data?" is the
+# question the guard was answering wrongly. It printed the same string for both, so a JSON
+# heredoc body quoting `glab mr merge` was judged as a `glab mr merge`. The output is now
+# one record per segment — `F<TAB><full><TAB><command-only>` — and the caller judges the
+# command-only view.
+#
+# DATA, never judged:
+#   * the body of a QUOTED heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`). The shell expands
+#     nothing inside it — it is a file's bytes, not a program.
+#   * a quoted argument of a writer that does not execute its input (echo, printf, cat,
+#     tee, logger, grep, rg). Its `$( … )` and backtick spans are kept, because those DO
+#     run regardless of the quoting around them.
+# COMMAND, still judged:
+#   * an unquoted heredoc body (`<<EOF`): the shell expands it, and it may be fed to a
+#     shell (see the executor rule below), so it is not decidable as data here.
+#   * the whole of any segment whose command word is an executor (`bash`, `sh`, `eval`,
+#     `xargs`, …) — a writer whose text is piped into one is that one's input.
+# HONEST LIMIT, stated rather than hidden: this is a static read of quoting, not a shell.
+# (a) An unquoted heredoc still denies, because its body is expanded; quoting the delimiter
+#     costs a lane one character and is what the issue's own shape already does.
+# (b) A quoted mention in a NON-writer argument (`git commit -m '… glab mr merge …'`,
+#     `awk '…'`) still denies: deciding whether a program EXECUTES its argument needs
+#     per-tool knowledge the guard does not carry, so the writer set above is exactly that
+#     boundary. `grep`/`rg` are included because a pattern is never executed.
+# (c) Only COMMAND POSITION is recognised (a segment's first word, after `VAR=…` and
+#     `sudo`/`env`-style prefixes). A real invocation buried elsewhere in a writer's
+#     argument (`git commit -m 'run glab mr merge'`) is not re-analysed.
 segments() {
   python3 - "$1" <<'PY'
-import sys
+import re, sys
 s = sys.argv[1]
-segs, buf = [], []
+EXEC = {'bash', 'sh', 'zsh', 'dash', 'ksh', 'eval', 'xargs', 'source', '.'}
+WRITER = {'echo', 'printf', 'cat', 'tee', 'logger', 'grep', 'egrep', 'fgrep', 'rg'}
+PREFIX = {'sudo', 'env', 'command', 'time', 'nohup', 'nice', 'then', 'do', 'else'}
+
+def cmdword(t):
+    for w in t.split():
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', w):
+            continue
+        if w.rsplit('/', 1)[-1] in PREFIX:
+            continue
+        return w.rsplit('/', 1)[-1]
+    return ''
+
+segs = []            # {'text', 'spans', 'group'}
+buf, spans = [], []
+span_open = None
+mode, pdepth, bt = None, 0, False
+mode_stack = []      # the quote mode a `$( … )` interrupted (a substitution resumes it)
+pending = []         # (delim, quoted, strip_tabs) opened on the current line
+bodies = []          # (seg_index, quoted, text, group)
+group = 0
 i, n = 0, len(s)
-mode = None            # None | sq | dq | ansi
-pdepth = 0             # $( … ) nesting
-bt = False             # inside `backticks`
+
+def close_sep(is_pipe):
+    global buf, spans, span_open
+    segs.append({'text': ''.join(buf), 'spans': spans, 'group': group})
+    buf, spans, span_open = [], [], None
+
+def read_bodies(idx, grp, pos):
+    """Consume every pending heredoc body starting at `pos` (just past the newline that
+    ended the command line) — the shell reads them in the order they were opened. The body
+    belongs to the command that carried the `<<`, so its index and pipeline group are the
+    caller's, not a fresh segment's."""
+    for delim, quoted, strip_tabs in pending:
+        body = []
+        while True:
+            nl = s.find('\n', pos)
+            line = s[pos:] if nl == -1 else s[pos:nl]
+            nxt = n if nl == -1 else nl + 1
+            # `<<-` strips LEADING TABS only, and the delimiter line must equal the word.
+            cmp = line.lstrip('\t') if strip_tabs else line
+            if cmp == delim:
+                pos = nxt
+                break
+            body.append(line)
+            pos = nxt
+            if nl == -1:
+                break
+        bodies.append((idx, quoted, '\n'.join(body), grp))
+    del pending[:]
+    return pos
+
 while i < n:
     c = s[i]
     if mode == 'sq':
         buf.append(c)
         if c == "'":
-            mode = None
+            spans.append((span_open, len(buf))); mode = None
         i += 1; continue
-    if mode == 'dq':
+    if mode in ('dq', 'ansi'):
         if c == '\\' and i + 1 < n:
             buf.append(s[i:i + 2]); i += 2; continue
+        # A command substitution inside a double-quoted word is a NEW shell context: its
+        # quoting starts fresh, and a heredoc opened inside it is real to bash. Without
+        # this, `git commit -m "$(cat <<'EOF' … EOF)"` — the shape a lane actually uses to
+        # pass a multi-line message — kept the body in the analysed text and denied the
+        # commit against its own words, which is the #496 defect wearing a new coat.
+        if mode == 'dq' and c == '$' and i + 1 < n and s[i + 1] == '(':
+            mode_stack.append((mode, span_open)); mode = None
+            pdepth += 1; buf.append('$('); i += 2; continue
         buf.append(c)
-        if c == '"':
-            mode = None
+        if (mode == 'dq' and c == '"') or (mode == 'ansi' and c == "'"):
+            spans.append((span_open, len(buf))); mode = None
         i += 1; continue
-    if mode == 'ansi':
-        if c == '\\' and i + 1 < n:
-            buf.append(s[i:i + 2]); i += 2; continue
-        buf.append(c)
-        if c == "'":
-            mode = None
-        i += 1; continue
-    # unquoted
+    # --- unquoted ---
     if c == '\\' and i + 1 < n:          # keeps a line continuation inside one command
         buf.append(s[i:i + 2]); i += 2; continue
     if c == "'" and i > 0 and s[i - 1] == '$':
-        mode = 'ansi'; buf.append(c); i += 1; continue
-    if c == "'":
-        mode = 'sq'; buf.append(c); i += 1; continue
-    if c == '"':
-        mode = 'dq'; buf.append(c); i += 1; continue
+        mode = 'ansi'; buf.append(c); span_open = len(buf) - 1; i += 1; continue
+    if c in '"\'':
+        mode = 'sq' if c == "'" else 'dq'
+        buf.append(c); span_open = len(buf) - 1; i += 1; continue
     if c == '`':
         bt = not bt; buf.append(c); i += 1; continue
     if c == '$' and i + 1 < n and s[i + 1] == '(':
         pdepth += 1; buf.append('$('); i += 2; continue
     if c == ')' and pdepth > 0:
-        pdepth -= 1; buf.append(c); i += 1; continue
+        pdepth -= 1; buf.append(c); i += 1
+        # A substitution that closed back into a double-quoted word resumes that word, so
+        # its commas, semicolons and closing quote keep their meaning.
+        if pdepth == 0 and mode_stack and mode is None:
+            mode, span_open = mode_stack.pop()
+        continue
     # A comment runs to end-of-line; separators inside it are not separators.
     if c == '#' and pdepth == 0 and not bt and (i == 0 or s[i - 1] in ' \t\n;|&('):
         j = s.find('\n', i)
         if j == -1:
             buf.append(s[i:]); i = n; continue
         buf.append(s[i:j]); i = j; continue
+    # A heredoc: `<<WORD`, `<<-WORD`, and the delimiter may be quoted (then unexpanded).
+    # Detected at ANY depth, because bash reads a heredoc body at the next newline even
+    # when the `<<` sits inside a command substitution — `git commit -m "$(cat <<'EOF' …
+    # EOF)"` is the shape a lane actually uses to pass a multi-line message, and treating
+    # its body as live text denied the commit itself.
+    if c == '<' and s[i:i + 2] == '<<' and not bt:
+        j = i + 2
+        strip_tabs = False
+        if j < n and s[j] == '-':
+            strip_tabs = True; j += 1
+        while j < n and s[j] in ' \t':
+            j += 1
+        quoted, delim = False, ''
+        if j < n and s[j] in '"\'':
+            q = s[j]; j += 1
+            while j < n and s[j] != q:
+                if q == '"' and s[j] == '\\' and j + 1 < n:
+                    j += 1
+                delim += s[j]; j += 1
+            quoted = True; j += 1
+        elif j < n and s[j] == '\\':
+            j += 1
+            while j < n and re.match(r'[A-Za-z0-9_]', s[j]):
+                delim += s[j]; j += 1
+            quoted = True
+        else:
+            while j < n and re.match(r'[A-Za-z0-9_]', s[j]):
+                delim += s[j]; j += 1
+        buf.append(s[i:j]); i = j
+        if delim:                        # `<<<` is a herestring, not a heredoc
+            pending.append((delim, quoted, strip_tabs))
+        continue
+    # A heredoc body starts at the NEXT newline — even inside a `$( … )`, where the newline
+    # is not a command boundary but IS where bash begins reading the body. Consuming it here
+    # at any depth is what keeps `git commit -m "$(cat <<'EOF' … EOF)"` from analysing its
+    # own message as a command.
+    if c == '\n' and pending and mode is None and not bt and pdepth != 0:
+        buf.append(c); i += 1
+        i = read_bodies(len(segs), group, i)
+        continue
     if pdepth == 0 and not bt and c in ';|&\n':
-        segs.append(''.join(buf)); buf = []; i += 1; continue
+        seg_index = len(segs)
+        grp = group                      # the group the segment being closed belongs to
+        close_sep(c == '|')
+        if c != '|':                     # a pipeline is ONE group: it shares an executor
+            group += 1
+        i += 1
+        if c == '\n' and pending:
+            i = read_bodies(seg_index, grp, i)
+        continue
     buf.append(c); i += 1
-segs.append(''.join(buf))
-sys.stdout.write('\x1e'.join(segs) + '\x1e')
+close_sep(False)
+if pending:
+    read_bodies(len(segs) - 1, group, i)
+
+groups_exec = {}
+for sg in segs:
+    groups_exec.setdefault(sg['group'], False)
+    if cmdword(sg['text']) in EXEC:
+        groups_exec[sg['group']] = True
+
+body_at = {}
+for seg_index, quoted, text, g in bodies:
+    # A QUOTED heredoc body is the bytes of a file the shell never expands, so it is data —
+    # unless a shell in the same pipeline reads it (`bash <<'EOF'`, `… <<'EOF' | bash`).
+    if quoted and not groups_exec.get(g, False):
+        continue
+    body_at.setdefault(seg_index, []).append(text)
+
+out = []
+for idx, sg in enumerate(segs):
+    full = sg['text']
+    text = full
+    if cmdword(full) in WRITER and not groups_exec.get(sg['group'], False):
+        chars = list(full)
+        for a, b in sg['spans']:
+            inner = full[a:b]
+            if '$(' in inner or '`' in inner:
+                continue                 # an expansion runs whatever the quoting around it
+            for k in range(a, b):
+                chars[k] = ' '
+        text = ''.join(chars)
+    extra = body_at.get(idx, [])
+    if not full.strip() and not extra:
+        continue
+    # A data-carrying heredoc body is attached to the full view only: it is an ARGUMENT of
+    # the command (`curl -d @- <<'EOF'`), never a command word of its own. Record layout is
+    # `<full>\x1f<command-only>\x1f<body>\x1d<body>` — no leading tag, because the caller
+    # splits on the separator and a tag would become the first field.
+    out.append(full + '\x1f' + text + '\x1f' + '\x1d'.join(extra))
+sys.stdout.write('\x1e'.join(out) + '\x1e')
 PY
 }
 
@@ -806,6 +1051,16 @@ PY
 
 # One shell command, judged exactly as the pre-#495 guard judged a one-command call.
 # `deny` exits the hook; an allow returns so the next segment is judged.
+#
+# #496: `$1` is the COMMAND VIEW — the segment with every quoted argument of a data-only
+# writer and every quoted-heredoc body removed (see segments()). Command-position words are
+# always kept, so a real `curl`/`glab` invocation is analysed in full along with its data:
+# `curl -d '{"mutation":"mergeRequestAccept"}'` still reaches the GraphQL arm, and a create
+# carrying `merge_when_pipeline_succeeds` in its JSON body still reaches the mwps veto. What
+# is never analysed is text no shell can execute: `echo 'glab mr merge'`, or a heredoc body
+# the shell does not expand. Analysing the FULL text here instead would deny exactly the
+# false positives #496 is about, because a quoted URL in a payload would still resolve a
+# project and an MR and be handed to the label arm.
 judge_segment() {
   local iid ref enc dynamic is_merge jack_any jack_iids glab_merge gql_merge gql_deny \
         cfg_hidden mr_create mwps body_file
@@ -937,11 +1192,27 @@ except Exception:
 # Every match runs on SHELL-NORMALISED text, per segment: the shell removes quotes,
 # resolves $'...' escapes and consumes backslashes before curl sees a command, so a guard
 # that matched raw text would be walked around by `-X"PUT"` or `dreamteam%2F\jack`.
+#
+# #496: each segment arrives as `full<TAB>command-only` (see segments()). The FULL view is
+# kept for `cross_var_url` below, which looks for an assigned Jack merge URL and so must see
+# text a data-only writer merely quotes — narrowing it there would be a bypass, not a fix.
+# WHAT IS JUDGED is the command-only view, plus any heredoc body that is an argument of a
+# real command (attached to the full view). Both views pass through the same normalisation
+# the shell applies, so a quoted `-X"PUT"` is still `-X PUT` in either.
 segs=()
 while IFS= read -r -d $'\x1e' seg; do
   case "$seg" in *[![:space:]]*) ;; *) continue ;; esac
-  norm="$(normalize "$seg")"
-  segs+=("$norm")
+  full="${seg%%$'\x1f'*}"
+  rest="${seg#*$'\x1f'}"
+  cmdonly="${rest%%$'\x1f'*}"
+  bodies="${rest#*$'\x1f'}"
+  judged="$cmdonly"
+  if [ "$bodies" != "$rest" ] && [ -n "$bodies" ]; then
+    judged="$cmdonly"$'\x1d'"$bodies"
+  fi
+  case "$judged" in *[![:space:]]*) ;; *) continue ;; esac
+  norm="$(normalize "$judged")"
+  segs+=("$(normalize "$full")")
   judge_segment "$norm"
 done <<< "$(segments "$cmd")"
 
