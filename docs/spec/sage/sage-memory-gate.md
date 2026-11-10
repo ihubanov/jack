@@ -176,8 +176,8 @@ exists in SAGE's managed Ollama:
   request.
 
 **`use_mmap true` is a host-memory requirement (#527).** The pinned runtime's `use_mmap` default is
-false: with no `use_mmap` its server starts the runner with `--no-mmap`, which reads the ~830 MiB of
-weights into anonymous host memory even when every layer is offloaded, and the host copy stays
+false: with no `use_mmap` its server starts the runner with `--no-mmap`, which reads the ~795 MiB blob
+(784 MiB mapped) into anonymous host memory even when every layer is offloaded, and the host copy stays
 resident (the defect's runner showed RSS 2,327,100 KB for a 1000 MiB VRAM judge). With the explicit
 PARAMETER the same runtime omits `--no-mmap` and maps the blob, so the host-side weights are
 file-backed and reclaimable. `--no-mmap` is a server decision, not a runner default: the same

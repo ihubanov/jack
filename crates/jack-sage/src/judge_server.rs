@@ -642,7 +642,7 @@ pub fn judge_model_choice(plan: &crate::placement::Plan) -> JudgeModelChoice {
 ///
 /// `use_mmap true` is part of the definition because the pinned runtime's default is the other way
 /// round (#527): a tag with no `use_mmap` launched its runner with `--no-mmap` (observed on Ollama
-/// 0.31.1), which reads the ~830 MiB of weights into anonymous host memory even when every layer is
+/// 0.31.1), which reads the ~795 MiB blob (784 MiB mapped) into anonymous host memory even when every layer is
 /// offloaded, so that host copy stays resident for a judge that lives in VRAM. With the explicit
 /// PARAMETER the same runtime omits `--no-mmap` and maps the blob instead: the host-side weights are
 /// file-backed and reclaimable. `num_gpu 99` and `num_ctx 4096` are unchanged.
