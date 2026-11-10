@@ -388,6 +388,12 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
     [ "$PY_GOT" = "$PY_SHA" ] ||
         { echo "release: ERROR: python runtime sha256 mismatch — bundle.lock pins $PY_SHA, got $PY_GOT from $PYTHON_RUNTIME" >&2; exit 1; }
     PY_BYTES="$(wc -c <"$PYTHON_RUNTIME" | tr -d ' ')"
+    # The trace needs the zipapp. With no hunch there is nothing to trace, and deleting paths
+    # without a trace is exactly what the block below forbids: stage the verified tree UNPRUNED.
+    if [ "$PY_PRUNE" = 1 ] && [ ! -f "$STAGE/hunch.pyz" ]; then
+        echo "release: WARNING: PYTHON_RUNTIME_PRUNE=1 but no hunch.pyz was staged — no import trace is possible, so the verified runtime is staged UNPRUNED (nothing is deleted unproven)" >&2
+        PY_PRUNE=0
+    fi
     if [ "$PY_PRUNE" = 1 ]; then
         PY_WORK="$(mktemp -d "${TMPDIR:-/tmp}/jack-pyprune.XXXXXX")"
         trap 'rm -rf "$STAGE" "$PY_WORK"' EXIT
@@ -398,21 +404,140 @@ elif [ -n "$PYTHON_RUNTIME" ]; then
         [ -f "$PY_WORK/$PY_LIC_PATH" ] ||
             { echo "release: ERROR: the bundled runtime has no $PY_LIC_PATH — refusing to ship without its PSF-2.0 text (#516)" >&2; exit 1; }
         PY_KB_BEFORE="$(du -sk "$PY_WORK/python" | awk '{print $1}')"
-        # PRUNE SET (#516). `test` is ABSENT in this asset (verified by listing the extracted
-        # tarball); the rm -rf is a no-op for it and is kept so a future asset that DOES carry it
-        # is pruned too. Nothing here is imported by the pure-stdlib Hunch zipapp or needed to run
-        # it: interpreter (`bin/python3.12`, `libpython3.12.so*`) and the stdlib stay intact.
-        ( cd "$PY_WORK/python" && rm -rf \
-            lib/python3.12/test \
-            lib/python3.12/idlelib \
-            lib/python3.12/tkinter \
-            lib/python3.12/turtledemo \
-            lib/python3.12/ensurepip \
-            lib/python3.12/lib2to3 \
-            include ) ||
+        # SHOW THE ARTIFACT'S REAL SHAPE (#516 follow-up): the total alone hid that this asset is
+        # the UNSTRIPPED `install_only` build. The 15 largest paths make the next reviewer see what
+        # dominates it (measured: a 113.5 MiB `lib/libpython3.12.so.1.0` and a 65 MiB
+        # `bin/python3.12`, both carrying debug_info) instead of guessing from one number.
+        echo "release: python runtime — $PY_KB_BEFORE KiB unpacked; 15 largest paths (KiB):"
+        PY_DU="$(du -ak "$PY_WORK/python" | sort -rn)"
+        printf '%s\n' "$PY_DU" |
+            awk -v root="$PY_WORK/python" '$2 != root' |
+            sed -n '1,15p' |
+            while read -r kb path; do
+                printf 'release:   %8s KiB  %s\n' "$kb" "${path#"$PY_WORK/python/"}"
+            done
+
+        # TRACE-DRIVEN PRUNE (#516 follow-up). The previous hard-coded set under-matched this
+        # layout (it removed 5,888 KiB of 226,664 KiB). The set below is deleted ONLY when the
+        # Hunch self-test import trace proves nothing under it is loaded: the bundled interpreter
+        # runs `hunch.pyz --selftest` in-process (ops/python-import-trace.py) and dumps every
+        # `sys.modules[...].__file__`. `-I` keeps the trace hermetic (no host user site-packages)
+        # and `-B` stops bytecode writes into the tree, which the deterministic re-pack forbids.
+        #
+        # Why the biggest entry is a SHARED lib: this asset statically links libpython into
+        # `bin/python3.12` (its DT_NEEDED has no libpython) and ships the same library again as
+        # `lib/libpython3.12.so.1.0`. No module in the trace resolves under `lib/`, and the
+        # post-prune `--selftest` below is what proves the interpreter never loads it. There is NO
+        # `libpython*.a` under `config-*` in this asset (measured: config-* carries only
+        # python.o/Makefile/Setup); the `*.a` sweep is kept for a future asset that does.
+        #
+        # `test` is ABSENT in this asset (kept as a no-op for a future one). The tcl/tk runtime
+        # (`libtcl*`, `libtk*`, `tcl9*`, `itcl`, `thread3.0.6`, `_tkinter.so`) is reachable only
+        # through the pruned `tkinter` package; `_dbm`/`_crypt` are left so `lib-dynload` stays
+        # non-empty (an absent platform lib dir makes the interpreter print a startup warning).
+        PY_PRUNE_PATHS=(
+            lib/python3.12/test
+            lib/python3.12/idlelib
+            lib/python3.12/tkinter
+            lib/python3.12/turtledemo
+            lib/python3.12/ensurepip
+            lib/python3.12/lib2to3
+            lib/python3.12/site-packages
+            include
+            share
+            lib/libpython3.12.so.1.0
+            lib/libpython3.12.so
+            lib/libtcl9.0.so
+            lib/libtcl9tk9.0.so
+            lib/tcl9
+            lib/tcl9.0
+            lib/tk9.0
+            lib/itcl4.3.8
+            lib/thread3.0.6
+            lib/pkgconfig
+        )
+        PY_PRUNE_GLOBS=( 'lib/python3.12/lib-dynload/_tkinter*.so' )
+
+        PY_PYC_BEFORE="$(find "$PY_WORK/python" -type f -name '*.pyc' | wc -l | tr -d ' ')"
+        PY_TRACE="$PY_WORK/.import-trace.txt"
+        PY_TRACE_ERR="$PY_WORK/.import-trace.err"
+        PY_TRACE_RC=0
+        TRACE_ROOT="$PY_WORK/python" "$PY_WORK/python/bin/python3" -I -B \
+            "$ROOT/ops/python-import-trace.py" "$STAGE/hunch.pyz" --selftest \
+            > "$PY_TRACE" 2> "$PY_TRACE_ERR" || PY_TRACE_RC=$?
+        [ "$PY_TRACE_RC" -eq 0 ] || {
+            echo "release: ERROR: hunch --selftest failed under the bundled interpreter (rc=$PY_TRACE_RC) — refusing to prune a runtime that cannot run the judge (#516)" >&2
+            sed -n '1,40p' "$PY_TRACE_ERR" >&2
+            exit 1
+        }
+        PY_TRACE_N="$(awk '!/^#/ { n++ } END { print n+0 }' "$PY_TRACE")"
+        echo "release: python import trace — $PY_TRACE_N module paths from hunch --selftest under the bundled interpreter"
+        grep -m1 '^SELFTEST ' "$PY_TRACE_ERR" | sed 's/^/release: bundled interpreter: /' || true
+
+        # FAIL BOTH WAYS: a candidate the trace shows loaded is never deleted (below), and the
+        # pruned tree must still pass the SAME --selftest after deletion. Either failure aborts
+        # the build.
+        trace_has() {  # trace_has <rel> — true when a load path is <rel> or under it
+            awk -v p="$1" '$0 == p || index($0, p "/") == 1 { found = 1 } END { exit !found }' "$PY_TRACE"
+        }
+        for rel in "${PY_PRUNE_PATHS[@]}"; do
+            if trace_has "$rel"; then
+                echo "release: ERROR: prune candidate '$rel' appears in the hunch import trace — refusing to prune a path the judge loads (#516)" >&2
+                awk -v p="$rel" '$0 == p || index($0, p "/") == 1' "$PY_TRACE" | sed -n '1,5p' >&2
+                exit 1
+            fi
+        done
+        for pat in "${PY_PRUNE_GLOBS[@]}"; do
+            for f in "$PY_WORK/python"/$pat; do
+                [ -e "$f" ] || continue
+                rel="${f#"$PY_WORK/python/"}"
+                if trace_has "$rel"; then
+                    echo "release: ERROR: prune candidate '$rel' (matched by '$pat') appears in the hunch import trace — refusing (#516)" >&2
+                    exit 1
+                fi
+            done
+        done
+
+        py_kb_label() {  # py_kb_label <rel> — "<n> KiB" under the runtime, or ABSENT
+            if [ -e "$PY_WORK/python/$1" ]; then
+                printf '%s KiB' "$(du -sk "$PY_WORK/python/$1" | awk '{print $1}')"
+            else
+                printf 'ABSENT'
+            fi
+        }
+        for rel in "${PY_PRUNE_PATHS[@]}"; do
+            echo "release: python prune candidate $rel: $(py_kb_label "$rel") before"
+        done
+
+        ( cd "$PY_WORK/python" && rm -rf "${PY_PRUNE_PATHS[@]}" ) ||
             { echo "release: ERROR: pruning the python runtime failed" >&2; exit 1; }
+        for pat in "${PY_PRUNE_GLOBS[@]}"; do
+            rm -f "$PY_WORK/python"/$pat ||
+                { echo "release: ERROR: pruning the python runtime failed ($pat)" >&2; exit 1; }
+        done
         find "$PY_WORK/python" -type f -name '*.a' -delete ||
             { echo "release: ERROR: removing bundled static libs failed" >&2; exit 1; }
+        for rel in "${PY_PRUNE_PATHS[@]}"; do
+            echo "release: python prune candidate $rel: $(py_kb_label "$rel") after"
+        done
+
+        # The pruned tree must still run the judge. This is the second direction of the guard: the
+        # trace proved the paths unloaded BEFORE deletion; this proves the deletion did not break
+        # the interpreter or the stdlib it actually uses.
+        PY_SELFTEST_RC=0
+        "$PY_WORK/python/bin/python3" -I -B "$STAGE/hunch.pyz" --selftest \
+            > "$PY_WORK/.selftest.out" 2>&1 || PY_SELFTEST_RC=$?
+        [ "$PY_SELFTEST_RC" -eq 0 ] || {
+            echo "release: ERROR: hunch --selftest FAILED on the PRUNED runtime — the prune removed a needed path (#516)" >&2
+            sed -n '1,40p' "$PY_WORK/.selftest.out" >&2
+            exit 1
+        }
+        grep -m1 '^SELFTEST ' "$PY_WORK/.selftest.out" | sed 's/^/release: pruned runtime: /' || true
+        PY_PYC_AFTER="$(find "$PY_WORK/python" -type f -name '*.pyc' | wc -l | tr -d ' ')"
+        [ "$PY_PYC_AFTER" = "$PY_PYC_BEFORE" ] || {
+            echo "release: ERROR: the tracing runs wrote bytecode into the runtime ($PY_PYC_BEFORE -> $PY_PYC_AFTER .pyc) — the deterministic re-pack would not be reproducible (#516)" >&2
+            exit 1
+        }
         # Deterministic re-pack: sorted names, fixed mtime/owner, and `gzip -n` (no name/time),
         # so the same pinned input yields the same digest for a given tar/gzip.
         ( cd "$PY_WORK" && tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \

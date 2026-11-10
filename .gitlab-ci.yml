@@ -2047,7 +2047,7 @@ tui-parity:
   - &release-inputs-rule-tag
     if: '$CI_COMMIT_TAG'
   - &release-inputs-rule-changes
-    changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
+    changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/fresh-node-activation-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-sandbox-gate.sh", "ops/bundle-session-smoke.sh", "ops/classify-smoke-token.sh", "ops/bundle-smoke-darwin.sh", "ops/bundle-darwin-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-http-selftest.py", "ops/hunch-zipapp-main.py", "ops/python-import-trace.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", "bench/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -2755,6 +2755,15 @@ install-smoke:
     # #516: the judge runs on the bundle's interpreter, with NO python3 on PATH — so a regression
     # that silently leaned on the host cannot pass this job.
     - 'test -x /tmp/jack-smoke/lib/jack/python/bin/python3'
+    # #516 follow-up: the pruned runtime must stay under 100 MiB INSTALLED (supervisor's target).
+    # Print the measured KiB beside the bound so the number is evidence, not just a red step.
+    - |
+      KB=$(du -sk /tmp/jack-smoke/lib/jack/python | awk '{print $1}')
+      echo "install-smoke: bundled python runtime ${KB} KiB installed (bound: < 102400 KiB = 100 MiB)"
+      [ "$KB" -lt 102400 ] || {
+        echo "install-smoke FAIL: bundled python runtime is ${KB} KiB — not under 100 MiB (#516)"
+        exit 1
+      }
     - env -i PATH=/tmp/jack-smoke/bin HOME=/tmp /tmp/jack-smoke/bin/jack-hunch --version
     # `ldd` exits non-zero for a static binary and prints "not a dynamic executable"; any
     # other outcome (a real dynamic executable) fails the job.
