@@ -987,6 +987,59 @@ fn install_is_isolated_from(config_home: &Path, real_home: &Path) -> bool {
     config_home != jack_config::resolve_config_home(None, real_home)
 }
 
+/// #523/#509: is an inherited `SAGE_AGENT_KEY` ANOTHER install's signing identity?
+///
+/// The signing key is the same ownership problem as the shared loopback services (#509): an
+/// exported environment follows the shell, not `$HOME`, so `env -i HOME=…` isolation does not
+/// remove it. When a scratch-`HOME` install inherited the operator's
+/// `~/.jack/sage/agents/jack/agent.key`, Jack signed its requests as the operator's agent; the
+/// fresh node had never admitted that principal, so `POST /v1/agent/register` created it
+/// `pending_review` and the first memory write was refused `principal_pending_review`. The
+/// companion its OWN genesis admitted was a different key and was never used.
+///
+/// Only an isolated install applies the rule; a normal install keeps the shipped env precedence
+/// (the spec allows `SAGE_AGENT_KEY` to name the key). A key under this install's SAGE data root
+/// is always honoured — it belongs to this brain.
+pub(crate) fn inherited_client_key_is_foreign(key: &Path) -> bool {
+    let Some(home) = sage_home() else {
+        return false;
+    };
+    inherited_client_key_is_foreign_from(install_is_isolated(), key, &home)
+}
+
+/// The pure half of [`inherited_client_key_is_foreign`].
+fn inherited_client_key_is_foreign_from(isolated: bool, key: &Path, home: &Path) -> bool {
+    isolated && !path_is_under(key, home)
+}
+
+/// Is `path` inside `root`? Symlinks and a relative spelling are resolved first so `..` cannot
+/// smuggle an outside key past the prefix test; an unresolvable path is compared as written.
+fn path_is_under(path: &Path, root: &Path) -> bool {
+    fn resolved(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(p))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            }
+        })
+    }
+    resolved(path).starts_with(resolved(root))
+}
+
+/// #523: the one line an isolated install prints when it declines to sign as another install's
+/// identity. It names both paths, so the operator can see the leak and remove the export.
+pub(crate) fn foreign_client_key_reason(inherited: &Path, own: &Path) -> String {
+    format!(
+        "warning: ignoring inherited SAGE_AGENT_KEY={} — it is another install's SAGE identity; \
+         signing as this install's own {}",
+        inherited.display(),
+        own.display()
+    )
+}
+
 /// The operating-system user's home from its own account record, independent of `$HOME`.
 #[cfg(unix)]
 fn real_user_home() -> Option<PathBuf> {
@@ -7308,6 +7361,47 @@ mod tests {
             "isolated + a live record for THIS install is ours"
         );
         assert!(!service_is_foreign(false, Some(4242)));
+    }
+
+    /// #523: the signing identity follows the same ownership rule as the shared services. An
+    /// isolated install must not sign as a key inherited from the operator's export — the fresh
+    /// node admitted a DIFFERENT companion at genesis, so that inherited principal registered as a
+    /// `pending_review` stranger and the first memory write was refused. A normal install keeps
+    /// the shipped `SAGE_AGENT_KEY` precedence, and any key under this install's own root is ours.
+    #[test]
+    fn an_isolated_install_ignores_an_inherited_key_from_another_sage_home() {
+        let home = Path::new("scratch-home/.jack/sage");
+        let own = home.join("agents/jack/agent.key");
+        let operator = Path::new("home-u/.jack/sage/agents/jack/agent.key");
+
+        assert!(
+            !inherited_client_key_is_foreign_from(false, operator, home),
+            "a normal install keeps the shipped SAGE_AGENT_KEY precedence"
+        );
+        assert!(
+            inherited_client_key_is_foreign_from(true, operator, home),
+            "an isolated install must not sign as another install's identity"
+        );
+        assert!(
+            !inherited_client_key_is_foreign_from(true, &own, home),
+            "a key under THIS install's SAGE root belongs to this brain"
+        );
+        assert!(
+            !inherited_client_key_is_foreign_from(
+                true,
+                Path::new("scratch-home/.jack/sage/../sage/agents/jack/agent.key"),
+                home
+            ),
+            "a `..` spelling that stays under the root is still ours"
+        );
+        assert!(
+            inherited_client_key_is_foreign_from(
+                true,
+                Path::new("scratch-home/.jack/sage-other/agent.key"),
+                home
+            ),
+            "a sibling with a shared name prefix is NOT under the root"
+        );
     }
 
     /// #521: the managed-Ollama ownership arm adds liveness to #509. A live pid record or a normal

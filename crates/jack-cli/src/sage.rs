@@ -910,17 +910,39 @@ impl SageSurface {
     /// #335: on the new layout that key is `<data root>/agents/jack/agent.key`; `<data root>/agent.key`
     /// is now the NODE's Root credential and must never be used by the client. A pre-#335 home is
     /// left untouched and keeps signing with its Root key (the operator migrates it by hand).
+    ///
+    /// #523/#509: an inherited `SAGE_AGENT_KEY` is only honoured when this install is NORMAL or
+    /// the file is under THIS install's SAGE data root. An isolated install (a scratch `$HOME` —
+    /// the J1 reproduction — or an explicit `JACK_CONFIG_DIR`) otherwise inherits the operator's
+    /// export and signs as the operator's identity: the fresh node never admitted that principal,
+    /// so its own genesis-seeded companion sat unused and `register` created a `pending_review`
+    /// stranger. The key is replaced with this install's companion and both paths are named once.
     fn ensure_key() {
-        let key_unset = std::env::var("SAGE_AGENT_KEY")
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if key_unset {
-            match crate::sage_node::ensure_client_key() {
-                Ok(key) => std::env::set_var("SAGE_AGENT_KEY", key),
-                // The wire will refuse an absent identity loudly; name WHY the key could not be
-                // prepared so the user can fix the filesystem instead of hunting a config knob.
-                Err(err) => eprintln!("warning: could not prepare the SAGE agent key: {err}"),
+        let inherited = std::env::var("SAGE_AGENT_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(existing) = inherited.as_deref() {
+            if !crate::sage_node::inherited_client_key_is_foreign(std::path::Path::new(existing)) {
+                return;
             }
+        }
+        match crate::sage_node::ensure_client_key() {
+            Ok(key) => {
+                if let Some(existing) = inherited {
+                    eprintln!(
+                        "{}",
+                        crate::sage_node::foreign_client_key_reason(
+                            std::path::Path::new(&existing),
+                            &key
+                        )
+                    );
+                }
+                std::env::set_var("SAGE_AGENT_KEY", key);
+            }
+            // The wire will refuse an absent identity loudly; name WHY the key could not be
+            // prepared so the user can fix the filesystem instead of hunting a config knob.
+            Err(err) => eprintln!("warning: could not prepare the SAGE agent key: {err}"),
         }
     }
 
