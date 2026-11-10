@@ -2115,6 +2115,12 @@ const JUDGE_FAKE_MODEL_SHA: &str =
 /// the shipped layout (`manifests/registry.ollama.ai/library/<name>/<tag>` + `blobs/sha256-<hex>`).
 /// `note` makes the manifest bytes differ while every referenced blob stays valid and identical.
 fn write_judge_store(store: &Path, note: Option<&str>) -> PathBuf {
+    write_judge_store_tag(store, "v17b", note)
+}
+
+/// [`write_judge_store`] for an arbitrary tag: an in-place upgrade test needs the PREVIOUS pin's
+/// entry (a tag this binary no longer builds) beside the new one.
+fn write_judge_store_tag(store: &Path, tag: &str, note: Option<&str>) -> PathBuf {
     let blobs = store.join("blobs");
     std::fs::create_dir_all(&blobs).expect("blobs dir");
     std::fs::write(
@@ -2149,7 +2155,7 @@ fn write_judge_store(store: &Path, note: Option<&str>) -> PathBuf {
         .join("registry.ollama.ai")
         .join("library")
         .join("sage-memory-judge")
-        .join("v17b");
+        .join(tag);
     std::fs::create_dir_all(path.parent().expect("manifest parent")).expect("manifest dir");
     std::fs::write(&path, serde_json::to_vec(&manifest).expect("serialise")).expect("manifest");
     path
@@ -2284,6 +2290,165 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
             std::fs::read_to_string(dir.join("jack-seed-noop.err")).unwrap_or_default()
         );
     }
+    reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #503: an IN-PLACE UPGRADE attaches to the node the previous release left running. The new
+/// binary's pin must be seeded into THIS install's store on that attach — before the replacement
+/// node boots — so the upgrade's first start on the new pin finds it already present instead of
+/// holding every gated write behind a network fetch. A second upgrade with the SAME pin is a no-op:
+/// a different valid source must not replace the seeded bytes.
+#[test]
+fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots() {
+    let dir = scratch("upgrade-seed-judge-model");
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    // The PREVIOUS release's store: a complete entry for the old pin (`v16`). This binary's pin
+    // (`v17b`) is absent — exactly the upgrade shape.
+    let install = dir.join("sage").join("ollama-models");
+    let old = write_judge_store_tag(&install, "v16", None);
+    let old_bytes = std::fs::read(&old).expect("old manifest");
+
+    // 1. The old release's node is up (its process runs with the gate off, so it seeded nothing).
+    let mut old_jack = base_command(
+        &dir,
+        "jack-upgrade-old.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .env("JACK_SAGE_MEMORY_GATE", "off")
+    .spawn()
+    .expect("spawn the pre-upgrade jack");
+    let _ = wait_attached(&dir, &mut [&mut old_jack], 1, &["jack-upgrade-old.err"]);
+    let downloads_before = count(&routes, "judge-download");
+
+    // 2. The upgrade is visible: a local store now holds the NEW pin (the operator's shared store,
+    //    or another install that already fetched it). The upgraded binary attaches to the old node.
+    let source = dir.join(".jack").join("sage").join("ollama-models");
+    let source_manifest = write_judge_store(&source, None);
+    let new_bytes = std::fs::read(&source_manifest).expect("source manifest");
+
+    let mut new_jack = base_command(
+        &dir,
+        "jack-upgrade-new.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .spawn()
+    .expect("spawn the upgraded jack");
+    let snap = wait_attached(
+        &dir,
+        &mut [&mut old_jack, &mut new_jack],
+        2,
+        &["jack-upgrade-old.err", "jack-upgrade-new.err"],
+    );
+    let node_pid = snap
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .expect("the running node's pid");
+
+    // THE ORDERING WITNESS: the attach seeded the new pin into this install's store. Step 3 is
+    // graded from the store itself at boot, so a seed that had not landed first would fetch there.
+    let installed = install
+        .join("manifests")
+        .join("registry.ollama.ai")
+        .join("library")
+        .join("sage-memory-judge")
+        .join("v17b");
+    assert_eq!(
+        std::fs::read(&installed).expect("seeded manifest"),
+        new_bytes,
+        "the attach must seed the new pinned entry before the replacement boots"
+    );
+    assert_eq!(
+        std::fs::read(&old).expect("old manifest after"),
+        old_bytes,
+        "the previous release's entry is not this pin's business"
+    );
+    for (sha, bytes) in [
+        (JUDGE_FAKE_CONFIG_SHA, JUDGE_FAKE_CONFIG),
+        (JUDGE_FAKE_MODEL_SHA, JUDGE_FAKE_MODEL),
+    ] {
+        assert_eq!(
+            std::fs::read(install.join("blobs").join(format!("sha256-{sha}")))
+                .expect("seeded blob"),
+            bytes,
+            "every referenced blob must be seeded by the upgrade attach"
+        );
+    }
+    let log = std::fs::read_to_string(dir.join("jack-upgrade-new.err")).unwrap_or_default();
+    assert!(
+        log.contains("seeded SAGE's managed judge model sage-memory-judge:v17b"),
+        "the upgrade's seed must be named on the normal stream; stderr:\n{log}"
+    );
+
+    // 3. The old node goes; the upgraded binary cold-starts the replacement. Its boot must find the
+    //    seeded entry (no new fetch), and a DIFFERENT valid source for the same pin must not
+    //    replace the seeded bytes — the second-upgrade, unchanged-pin no-op arm.
+    for (jack, name) in [
+        (&mut old_jack, "jack-upgrade-old.err"),
+        (&mut new_jack, "jack-upgrade-new.err"),
+    ] {
+        signal(u64::from(jack.id()), libc::SIGTERM);
+        if !wait_child_exit(jack, SIGTERM_EXIT_BOUND.as_secs()) {
+            reap(jack);
+            panic!(
+                "{name} did not exit on SIGTERM; stderr:\n{}",
+                std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+            );
+        }
+    }
+    assert!(
+        wait_gone(node_pid, 8),
+        "the old node outlived its last attacher"
+    );
+
+    write_judge_store(
+        &source,
+        Some("a second upgrade with an unchanged pin must not reseed"),
+    );
+    let mut replacement = base_command(
+        &dir,
+        "jack-upgrade-replacement.err",
+        &routes,
+        &env_record,
+        &embed_url,
+    )
+    .spawn()
+    .expect("spawn the replacement jack");
+    let _ = wait_attached_with_judge(
+        &dir,
+        &mut [&mut replacement],
+        1,
+        &["jack-upgrade-replacement.err"],
+    );
+
+    assert_eq!(
+        count(&routes, "judge-download"),
+        downloads_before,
+        "the replacement's boot must find the seeded model and fetch nothing; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    assert_eq!(
+        std::fs::read(&installed).expect("manifest after the second upgrade"),
+        new_bytes,
+        "an unchanged pin is a no-op: a different source must not replace the seeded bytes"
+    );
+    let log = std::fs::read_to_string(dir.join("jack-upgrade-replacement.err")).unwrap_or_default();
+    assert!(
+        !log.contains("seeded SAGE's managed judge model"),
+        "the second upgrade must not reseed; stderr:\n{log}"
+    );
+
+    signal(u64::from(replacement.id()), libc::SIGTERM);
+    let _ = wait_child_exit(&mut replacement, SIGTERM_EXIT_BOUND.as_secs());
     reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }

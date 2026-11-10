@@ -2136,19 +2136,25 @@ pub(crate) fn ensure() -> Result<String, String> {
             model: judge_server::JudgeModel::Stock,
             reason: judge_intent.reason.clone(),
         };
-        // #522: SAGE's `EnsureJudgeModel` runs at node boot, and on a fresh install its redundant
-        // 833 MB pull is cancelled when the first turn ends and the node shuts down. Place the
-        // pinned model in THIS install's managed store from a local source BEFORE the first boot
-        // (hardlink when one filesystem, digest-verified copy otherwise). With no local source the
-        // existing SAGE download remains the fallback; a genuinely cold install can still be
-        // interrupted, which is stated in the MR rather than hidden.
+        // #522/#524: SAGE's `EnsureJudgeModel` runs at node boot, and on a fresh install its
+        // redundant 833 MB pull is cancelled when the first turn ends and the node shuts down.
+        // Place the pinned runtime and model in THIS install's managed store from a local source
+        // BEFORE the first boot (hardlink when one filesystem, digest-verified copy otherwise).
+        // With no local source SAGE's own fetch remains the fallback, named on the normal stream.
         if judge_server::gate_enabled()
             && may_provision_judge(embed_up, judge_server::gate_requested())
         {
             // #524: the runtime is the larger artifact and the node's status reads it at boot, so
-            // place it FIRST; #522's model seed follows. Both are before the first `start_locked`,
-            // so the node never sees a missing runtime/model and never starts a network pull.
+            // place it FIRST; the model seed follows. Both are before the first `start_locked`, so
+            // the node never sees a missing runtime/model and never starts a network pull.
             seed_managed_judge_runtime(&home);
+        }
+        // #503: the pinned MODEL is not one of the #448 long install/start routes — the node builds
+        // the gate whenever Jack enables it (`apply_judge_env`), a keyword-only install included —
+        // so seed it on every gate-on run, before the first boot, regardless of the #448 opt-in.
+        // Skipping it there left exactly the issue's shape: the node fetches the model at boot and
+        // holds every gated write while it downloads.
+        if judge_server::gate_enabled() && find_bin(&home).is_some() {
             seed_managed_judge_model(&home);
         }
         if let Err(e) = start_locked(
@@ -2263,6 +2269,16 @@ pub(crate) fn ensure() -> Result<String, String> {
             write_embed_record(&home, record);
         }
     } else {
+        // #503: an IN-PLACE UPGRADE attaches to the node the previous release left running. The
+        // new pin is applied when that node is next replaced, so seed it NOW — before this
+        // process warms the attached node and long before the replacement boots — using the same
+        // local-only primitive as the owner path. The managed store is content-addressed and the
+        // manifest is written last, so writing beside a running engine is safe. With no local copy
+        // of the new pin the seed's fallback line states that SAGE fetches it at the next boot and
+        // that the gate holds writes until it loads.
+        if judge_server::gate_enabled() {
+            seed_managed_judge_model(&home);
+        }
         // Joining an existing node: adopt the tier it is serving, never spawn a second server.
         adopt_embed(&home);
         let adopted = read_sentinel_json(&home);
@@ -2831,15 +2847,22 @@ fn judge_model_source_stores(home: &Path) -> Vec<PathBuf> {
     sources
 }
 
-/// Seed the pinned judge model into this install's managed-Ollama store before the node boots
+/// Seed the pinned judge model into this install's managed-Ollama store before a node boots
 /// (#522), reporting what happened without ever failing session start.
 ///
-/// The fallback is SAGE's own download (a genuinely cold install with no local source), so a seed
-/// failure is a loud line, not an error. A `Present` store is silent on screen: it is the normal
-/// second run.
+/// Called on BOTH `ensure` paths since #503: the owner path (before the first boot) and the
+/// attacher path (an in-place upgrade attaches to the node the previous release left running, so
+/// the new pin is seeded now rather than at the replacement's boot). The sources are local stores
+/// only; the bundle ships no judge model (`bundle.lock`).
+///
+/// The fallback is SAGE's own registry fetch (a genuinely cold install, or a new pin no local
+/// store holds), so a seed failure is a NORMAL line, not an error — it states what will be fetched
+/// and that the gate holds writes until it loads. A `Present` store is silent on screen: it is the
+/// normal second run.
 fn seed_managed_judge_model(home: &Path) {
     let sources = judge_model_source_stores(home);
-    match judge_server::seed_judge_model_store(home, &sources, judge_server::JUDGE_MODEL) {
+    let seed = judge_server::seed_judge_model_store(home, &sources, judge_server::JUDGE_MODEL);
+    match &seed {
         judge_server::JudgeSeed::Present => judge_debug(&format!(
             "the pinned judge model {} is already in this install's managed-Ollama store",
             judge_server::JUDGE_MODEL
@@ -2850,22 +2873,42 @@ fn seed_managed_judge_model(home: &Path) {
             copied,
         } => judge_line(format!(
             "jack: seeded SAGE's managed judge model {} into {} from {} ({linked} hardlinked, \
-             {copied} copied, digest-verified); the first boot needs no network pull",
+             {copied} copied, digest-verified); the next boot needs no network pull",
             judge_server::JUDGE_MODEL,
             judge_server::judge_model_store(home).display(),
             source.display()
         )),
-        judge_server::JudgeSeed::NoSource => judge_debug(&format!(
-            "no local store holds the pinned judge model {}; SAGE's own download is the fallback \
-             if this install's store is empty",
+        judge_server::JudgeSeed::NoSource | judge_server::JudgeSeed::Unusable { .. } => {
+            if let Some(line) = judge_seed_fallback_line(&seed) {
+                judge_line(line);
+            }
+        }
+    }
+}
+
+/// The NORMAL-stream line for a seed outcome that leaves SAGE's own registry fetch as the fallback
+/// (#503), or `None` when nothing is at risk.
+///
+/// This is the only remaining window after #522/#525: when no local store holds the NEW pin, the
+/// fetch happens at node boot while the gate holds writes unjudged. The line states the fetch, its
+/// source, and the hold, so the operator can tell "loading the new judge" from "the judge is
+/// broken"; it never weakens or silences the gate.
+fn judge_seed_fallback_line(seed: &judge_server::JudgeSeed) -> Option<String> {
+    match seed {
+        judge_server::JudgeSeed::NoSource => Some(format!(
+            "jack: no local store holds the pinned judge model {} and the bundle ships no judge \
+             model, so SAGE fetches it from its own registry at node boot; the memory gate holds \
+             writes (unjudged, not rejected) until that fetch and load finish",
             judge_server::JUDGE_MODEL
         )),
-        judge_server::JudgeSeed::Unusable { source, reason } => judge_line(format!(
+        judge_server::JudgeSeed::Unusable { source, reason } => Some(format!(
             "jack: could not seed the pinned judge model {} from {} ({reason}); refusing to link \
-             it, so SAGE's own download remains the fallback",
+             it — SAGE's own registry fetch remains the fallback and the memory gate holds writes \
+             until it loads",
             judge_server::JUDGE_MODEL,
             source.display()
         )),
+        judge_server::JudgeSeed::Present | judge_server::JudgeSeed::Seeded { .. } => None,
     }
 }
 
@@ -6978,6 +7021,40 @@ mod tests {
         assert!(may_provision_judge(Some(false), true));
         assert!(!may_provision_judge(Some(false), false));
         assert!(may_provision_judge(None, false));
+    }
+
+    /// #503: when no local store holds the new pin, the seed's fallback is stated on the NORMAL
+    /// stream — what is fetched, from where, and that the gate holds writes (unjudged) until it
+    /// loads. A present or seeded entry is not a fallback and stays off that stream.
+    #[test]
+    fn a_seed_fallback_names_the_registry_fetch_and_the_unjudged_hold() {
+        let none = judge_seed_fallback_line(&judge_server::JudgeSeed::NoSource)
+            .expect("no local source is the fallback arm");
+        assert!(none.contains("sage-memory-judge:v17b"), "{none}");
+        assert!(
+            none.contains("bundle ships no judge model"),
+            "the missing bundle blob must be stated plainly: {none}"
+        );
+        assert!(none.contains("registry"), "{none}");
+        assert!(none.contains("holds writes"), "{none}");
+        assert!(none.contains("unjudged"), "{none}");
+
+        let unusable = judge_seed_fallback_line(&judge_server::JudgeSeed::Unusable {
+            source: PathBuf::from("/source/store"),
+            reason: "blob is 3 bytes, the manifest declares 7".to_string(),
+        })
+        .expect("an unusable source is the fallback arm");
+        assert!(unusable.contains("/source/store"), "{unusable}");
+        assert!(unusable.contains("blob is 3 bytes"), "{unusable}");
+        assert!(unusable.contains("registry fetch"), "{unusable}");
+
+        assert!(judge_seed_fallback_line(&judge_server::JudgeSeed::Present).is_none());
+        assert!(judge_seed_fallback_line(&judge_server::JudgeSeed::Seeded {
+            source: PathBuf::from("/source/store"),
+            linked: 1,
+            copied: 0,
+        })
+        .is_none());
     }
 
     /// #386 runtime half, shape B: a skipped local tier becomes a pre-screen line that NAMES the
