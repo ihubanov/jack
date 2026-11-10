@@ -1165,6 +1165,12 @@ fn spawn_fresh_install_jack(
         .env("JUDGE_TEST_MANAGED_ENGINE", &engine)
         .env("JUDGE_TEST_ENGINE_SOURCE", &engine_source)
         .env("JUDGE_TEST_DEVICE_MIB", device_mib);
+    // The plan-time probe must run before the engine exists. Checked HERE, before the child that
+    // installs it starts, so the assertion cannot race the node's install route.
+    assert!(
+        !engine.exists(),
+        "the plan-time device probe must see no managed engine"
+    );
     let child = cmd.spawn().expect("spawn jack");
     (child, engine)
 }
@@ -1218,11 +1224,6 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
         &env_record,
         &embed_url,
         "2048",
-    );
-    // THE DEFECT'S PRECONDITION: at plan time there is no engine to probe.
-    assert!(
-        !engine.exists(),
-        "the plan-time probe must run before the managed engine exists"
     );
 
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-derive.err"]);
@@ -1307,10 +1308,6 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
         &env_record,
         &embed_url,
         "128",
-    );
-    assert!(
-        !engine.exists(),
-        "the plan-time probe must run before the managed engine exists"
     );
 
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-cpu.err"]);
