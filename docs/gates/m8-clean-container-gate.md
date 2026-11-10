@@ -245,18 +245,20 @@ bash ops/m8-clean-container-gate.sh
 From a clean checkout of the jack repo. The architect re-runs exactly this and nothing else. It:
 
 1. resolves a container engine (`docker`, else `podman`), a stock base image, the **#99 release
-   artifact** (§3), and the **model endpoint**;
-2. **pre-flights the endpoint (A0):** `M8_GATEWAY_URL`/`ANTHROPIC_BASE_URL` must be **set** and
-   **reachable** (TCP connect). An unset or dead endpoint is a hard `FAIL` **before any container
-   run** — the gate never runs a turn that cannot have happened (the #106 lesson);
+   artifact** (§3), the **model endpoint**, the **model**, and the **provider wire adapter**;
+2. **pre-flights the turn's inputs (A0):** `M8_GATEWAY_URL`/`JACK_BASE_URL` must be **set** and
+   **reachable** (TCP connect), `JACK_MODEL` must be set, and `M8_PROVIDER`/`JACK_PROVIDER` must
+   name a known adapter. An unset or dead input is a hard `FAIL` **before any container run** —
+   the gate never runs a turn that cannot have happened (the #106/#193 lessons);
 3. records the artifact's SHA-256 and the base image's **resolved digest**;
 4. runs ONE container built from that image, with **no host filesystem mounted except a scratch
    directory holding the artifact** — no toolchain, no cargo cache, no bind of the host's
    `$HOME`/`PATH`;
 5. inside that container: **proves cargo/rustc/rustup are absent** (§2), extracts the tarball,
-   runs the artifact's own installer, then runs the **installed** `jack` by PATH — `jack --version`
-   plus one real `-p` turn that must echo a fresh nonce minted by the runner (the container also
-   refuses a blank endpoint var: it exits 31 rather than run a silent no-op);
+   runs the artifact's own installer, then runs the **installed** `jack` by PATH — `jack --version`,
+   `jack --trust-workspace` for the fresh HOME (#188/#518), then one real `-p` turn that must echo
+   a fresh nonce minted by the runner (the container also refuses a blank endpoint or provider var:
+   it exits 31/32 rather than run a silent no-op);
 6. on the host, evaluates the recorded probe + outputs against the assert set (§5) and prints
    `M8 CLEAN-CONTAINER GATE: PASS` or `FAIL: <first failing assertion>`. Exit 0 = PASS.
 
@@ -266,16 +268,20 @@ From a clean checkout of the jack repo. The architect re-runs exactly this and n
 | `JACK_ARTIFACT_URL` | — | if set and `JACK_ARTIFACT` unset, `curl` the tarball to scratch |
 | `M8_IMAGE` | `debian:bookworm-slim` | stock base image; its **resolved digest** is recorded and judged against |
 | `CONTAINER_ENGINE` | auto (`docker`, else `podman`) | the engine the architect re-runs with |
-| `M8_GATEWAY_URL` | `$ANTHROPIC_BASE_URL` | model endpoint for the one real `-p` turn; **must be set AND reachable** (A0) |
-| `ANTHROPIC_BASE_URL` | *(required if `M8_GATEWAY_URL` unset)* | model endpoint; **must be set AND reachable** (A0) |
-| `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | inherited | passed into the container for the turn |
+| `M8_GATEWAY_URL` | — | model endpoint for the one real `-p` turn; the gate's own override (A0) |
+| `JACK_BASE_URL` | *(required if `M8_GATEWAY_URL` unset)* | model endpoint; **must be set AND reachable** (A0) |
+| `JACK_MODEL` | *(required)* | model the gateway serves; **must be set** (A0, the #193 lesson) |
+| `M8_PROVIDER` | — | wire adapter the gateway speaks; gate's own override (A0b) |
+| `JACK_PROVIDER` | *(required if `M8_PROVIDER` unset)* | `anthropic-wire` or `openai-compat`; **must be selected explicitly** — the binary's default wire 401s against an OpenAI-only gateway (A0b) |
+| `JACK_API_KEY` | inherited | passed into the container for the turn |
 | `M8_GATE_TIMEOUT` | `240` | seconds for the container run |
 | `M8_PREFIX` | `/work/prefix` | install prefix handed to the artifact's installer |
 
 `bash ops/m8-clean-container-gate.sh --self-test` is the CI-safe mode: it executes the runner's
 ELF reader, probe parser, artifact validator and assert engine against **positive AND negative**
 samples and exits non-zero if the gate could be satisfied vacuously. It needs no container, no
-gateway, and no artifact. The negatives include the **0-byte / absent artifact** (§5 non-vacuity)
+gateway, and no artifact. The negatives include the unset/unknown **provider** (A0b), a **trust
+refusal** with no marker (A4b), the **0-byte / absent artifact** (§5 non-vacuity)
 and the **needs-cargo** failure branch — a cargo-needing artifact leaves no completion sentinel
 and echoes no nonce (§5.1), and both are rejected.
 
@@ -284,20 +290,25 @@ container engine; no gateway): it crafts an artifact whose `jack` passes the sta
 whose run shells out to `cargo`, runs the full gate against it, and exits 0 **iff the gate FAILS
 it for the right reason** (§5.1).
 
-**Endpoint pre-flight (A0, the #106 lesson).** A redaction that moves an endpoint into an env var
+**Input pre-flight (A0, the #106/#193 lessons).** A redaction that moves an endpoint into an env var
 nothing supplies can leave a gate reporting PASS over a run that did nothing. The gate therefore
-refuses to run at all unless the endpoint is **set** and **reachable**:
+refuses to run at all unless the endpoint is **set** and **reachable**, the model is set, and the
+**provider** is explicitly selected and known (A0b — the binary's default anthropic wire 401s
+against an OpenAI-only gateway, and a 401 read as an A5 nonce failure blames the artifact):
 
 ```
-FAIL: no model endpoint: set M8_GATEWAY_URL or ANTHROPIC_BASE_URL to the gateway base URL.
+FAIL: no model endpoint: set M8_GATEWAY_URL or JACK_BASE_URL to the gateway base URL.
       Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a PASS
 FAIL: model endpoint gw.internal:9510 (from 'http://gw.internal:9510') is SET but UNREACHABLE:
       [Errno 111] Connection refused. Refusing to run a turn that cannot have happened
+FAIL: no provider: set M8_PROVIDER (or JACK_PROVIDER) to the wire adapter the gateway speaks. ...
+FAIL: unknown provider 'openai' (from M8_PROVIDER); expected one of ['anthropic-wire', 'openai-compat']
 ```
 
-The container independently refuses a blank `ANTHROPIC_BASE_URL` (exit 31) rather than run the
-turn, and **A5 makes a missing nonce a hard FAIL** — a turn that never executed cannot pass. All
-three are exercised by `--self-test`.
+The container independently refuses a blank `JACK_BASE_URL` (exit 31) or `JACK_PROVIDER` (exit 32)
+rather than run the turn, records the provider it actually ran (`out/provider.txt`), and **A5 makes
+a missing nonce a hard FAIL** — a turn that never executed cannot pass. All are exercised by
+`--self-test`.
 
 ---
 
@@ -362,7 +373,9 @@ violation is a **FAIL, never a skip** (this is where the gate and #99 are couple
 | install | `PREFIX=<prefix> sh <install.sh>` | `out/install.txt` |
 | resolve | `command -v jack` (PATH, after install) | `out/jack.path` |
 | version | `jack --version` | `out/version.txt` |
-| endpoint guard | `[ -n "$ANTHROPIC_BASE_URL" ]` else `exit 31` | `out/endpoint.txt` |
+| trust | `jack --trust-workspace`; marker only after exit 0 (#188/#518) | `out/trust.txt` |
+| endpoint guard | `[ -n "$JACK_BASE_URL" ]` else `exit 31` | `out/endpoint.txt` |
+| provider guard | `[ -n "$JACK_PROVIDER" ]` else `exit 32`; records it | `out/provider.txt` |
 | turn | `jack -p "<prompt with fresh nonce>"` | `out/turn.txt`, `out/turn.err` |
 | sentinel | `echo OK` | `out/ran` |
 
@@ -372,10 +385,16 @@ violation is a **FAIL, never a skip** (this is where the gate and #99 are couple
 
 Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact digest.
 
-- **A0 — endpoint set and reachable.** Exactly one of `M8_GATEWAY_URL`/`ANTHROPIC_BASE_URL` is
+- **A0 — endpoint set and reachable.** Exactly one of `M8_GATEWAY_URL`/`JACK_BASE_URL` is
   non-empty, and a TCP connection to its host:port succeeds **before any container run**. Unset or
   unreachable is a hard FAIL (no silent no-op); the container's own blank-var guard (exit 31) is a
   second line of defence.
+- **A0b — provider selected and forwarded.** `M8_PROVIDER` (gate override) or `JACK_PROVIDER`
+  must name a known adapter — `anthropic-wire` or `openai-compat` — before any container run; the
+  gate forwards that value as `JACK_PROVIDER` and `out/provider.txt` must record the same one.
+  Selection is explicit, never sniffed from the URL (the binary's own contract). The binary's
+  default wire 401s against an OpenAI-only gateway, and that 401 used to surface as an A5 nonce
+  failure against a good artifact (!1249).
 - **A1 — artifact.** `JACK_ARTIFACT` exists, is non-zero bytes, is a readable tar, and contains
   a `jack` file and an install script; its SHA-256 `sha256` is recorded. **A 0-byte or absent
   artifact FAILS.** (This is the M5 zero-byte-capture lesson made an assertion.)
@@ -386,6 +405,10 @@ Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact d
 - **A4 — installed.** `out/install.txt` exists (the installer ran), `out/jack.path` resolves to a
   path, and `out/version.txt` matches `^jack .+`. The runner runs the **installed** binary via
   PATH, never the extracted path.
+- **A4b — workspace trusted.** `out/trust.txt` carries `trust=OK`, written only after
+  `jack --trust-workspace` exits 0 in the turn directory. A fresh HOME starts with an empty trust
+  list by design (#188), so without this step the first `-p` turn is refused and A5 can never be
+  reached (#518, !1249). A trust refusal is a RUNNER defect, not an artifact one.
 - **A5 — one real turn.** `out/ran` contains `OK` **and** `out/turn.txt` contains the fresh nonce.
   Only a real model call to the asserted endpoint can produce it. A **missing nonce is a hard
   FAIL, never a skip** — if the turn never executed, the gate fails here.
@@ -398,8 +421,8 @@ Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact d
 - **A7 — provenance of the run.** The base image's resolved **digest** and the engine version are
   printed in the verdict; both are recorded so the architect can reproduce.
 
-PASS = A0–A7. Failure prints the first miss plus the offending recorded line and the scratch
-paths (kept on failure) so the architect can cite the observation.
+PASS = A0, A0b, A1–A4, A4b, A5, A6, A7. Failure prints the first miss plus the offending recorded
+line and the scratch paths (kept on failure) so the architect can cite the observation.
 
 ### 5.1 Negative control — proving the FAILURE branch
 
@@ -466,7 +489,8 @@ mirrored in CI via `--self-test` (no container needed).
   every possible compiler name.
 - **Single artifact form only.** The `.tar.gz` path only — no `.deb`, `.rpm`, npm/pip,
   cargo-binstall, or container-image distribution.
-- **Gateway-dependent.** A5 needs a reachable model gateway (`ANTHROPIC_BASE_URL`); offline
+- **Gateway-dependent.** A5 needs a reachable model gateway (`JACK_BASE_URL`) speaking the
+  selected provider wire (`JACK_PROVIDER`); offline
   install/run is not exercised.
 - **Not a supply-chain check.** No signature/checksum/attestation of the artifact beyond its
   recorded SHA-256; no provenance of the base image beyond its digest.

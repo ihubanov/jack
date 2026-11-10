@@ -209,6 +209,32 @@ def assert_judge_available(exit_text: str, output: str) -> None:
         raise GateFail("jack-hunch --selftest printed nothing: an available judge answers")
 
 
+def assert_trusted(trust_output: str) -> None:
+    """A4b: the workspace was trusted before the turn (#188/#518).
+
+    A fresh HOME starts with an empty `trusted-workspaces.json`, so the very first `-p` turn in a
+    clean container is refused unless the gate records trust first. The container writes `trust=OK`
+    only after `jack --trust-workspace` exits 0; a refusal message without that marker is a FAIL.
+    """
+    if "trust=OK" not in trust_output:
+        raise GateFail(
+            "workspace was not trusted before the live turn: `jack --trust-workspace` did not "
+            "complete in /work (#188/#518). A fresh HOME refuses the first turn by design, so the "
+            "gate must record trust first — a refusal here is a runner defect, not an artifact one"
+        )
+
+
+def assert_provider(provider_output: str, provider: str) -> None:
+    """A0b: the container ran the provider adapter the gate selected, not the binary's default."""
+    want = f"provider={provider}"
+    if want not in provider_output.splitlines():
+        raise GateFail(
+            f"container did not run the selected provider {provider!r} (recorded: "
+            f"{provider_output.strip()!r}). The anthropic wire 401s against an OpenAI-only "
+            "gateway, so the gate must forward the provider it pre-flighted"
+        )
+
+
 # --------------------------------------------------------------------------------------
 # Artifact validation (A1) -- the M5 zero-byte lesson
 # --------------------------------------------------------------------------------------
@@ -393,6 +419,32 @@ def run_self_test() -> int:
     check(mvar == "JACK_MODEL" and mname == "glm-4.5",
           "the model resolves from JACK_MODEL (the name the binary reads)")
 
+    # 3e. Provider pre-flight (A0b, the !1249 lesson): the binary's default wire is the anthropic
+    # one, which 401s against an OpenAI-only gateway. The provider must be selected EXPLICITLY (the
+    # binary never sniffs it from the URL), and the container must run the one the gate selected.
+    expect_fail(lambda: resolve_provider({}), "an UNSET provider is rejected (A0b)")
+    expect_fail(lambda: resolve_provider({"M8_PROVIDER": "openai"}),
+                "an UNKNOWN provider is rejected, naming the adapters")
+    pvar, pname = resolve_provider({"JACK_PROVIDER": "openai-compat"})
+    check(pvar == "JACK_PROVIDER" and pname == "openai-compat",
+          "the provider resolves from JACK_PROVIDER (the name the binary reads)")
+    pvar2, _ = resolve_provider({"M8_PROVIDER": "openai-compat",
+                                 "JACK_PROVIDER": "anthropic-wire"})
+    check(pvar2 == "M8_PROVIDER", "M8_PROVIDER takes precedence over JACK_PROVIDER")
+    assert_provider("provider=openai-compat\n", "openai-compat")
+    expect_fail(lambda: assert_provider("provider=anthropic-wire\n", "openai-compat"),
+                "a container that ran a DIFFERENT provider than the gate selected is rejected")
+    expect_fail(lambda: assert_provider("", "openai-compat"),
+                "a container with no provider record is rejected")
+
+    # 3f. Workspace trust (#188/#518): the marker is written only after `--trust-workspace` exits 0.
+    assert_trusted("jack: trusted /work\ntrust=OK\n")
+    expect_fail(lambda: assert_trusted(
+        "jack: this directory is not recorded as trusted: /work\n"),
+        "negative: a trust REFUSAL is rejected (#188/#518)")
+    expect_fail(lambda: assert_trusted(""),
+                "negative: an absent trust record is rejected (#188/#518)")
+
     # 4. Artifact validation: the non-vacuity core -- empty/absent MUST fail.
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -517,6 +569,35 @@ def resolve_endpoint(env: dict | None = None) -> tuple[str, str]:
 MODEL_VARS = ("JACK_MODEL",)
 
 
+# JACK_PROVIDER is the name the BINARY reads (#206 MR2); M8_PROVIDER is the gate's own override,
+# mirroring M8_GATEWAY_URL. Selection is EXPLICIT, never sniffed from the URL (the binary's own
+# contract), so the gate demands it too: the binary's default is the anthropic wire, which 401s
+# against an OpenAI-only gateway like the one the A5 re-run used (!1249). A 401 read as an A5
+# failure points at the ARTIFACT instead of at the caller — the same shape as the #193 model
+# pre-flight, fixed the same way.
+PROVIDER_VARS = ("M8_PROVIDER", "JACK_PROVIDER")
+PROVIDERS = ("anthropic-wire", "openai-compat")
+
+
+def resolve_provider(env: dict | None = None) -> tuple[str, str]:
+    """Return (var_name, provider) for the turn's wire adapter, or FAIL if none is resolvable."""
+    env = os.environ if env is None else env
+    for var in PROVIDER_VARS:
+        val = str(env.get(var, "")).strip()
+        if val:
+            if val not in PROVIDERS:
+                raise GateFail(
+                    f"unknown provider {val!r} (from {var}); expected one of {list(PROVIDERS)}"
+                )
+            return var, val
+    raise GateFail(
+        "no provider: set M8_PROVIDER (or JACK_PROVIDER) to the wire adapter the gateway speaks. "
+        f"The binary defaults to {PROVIDERS[0]!r}, which 401s against an OpenAI-only gateway; "
+        "refusing to run a turn whose provider was never selected would blame the artifact for a "
+        "caller defect (the #193 lesson)"
+    )
+
+
 def resolve_model(env: dict | None = None) -> tuple[str, str]:
     """Return (var_name, model) for the turn's model, or FAIL if none is resolvable."""
     env = os.environ if env is None else env
@@ -638,15 +719,24 @@ else
   printf '%s\n' "$?" > out/judge.exit
 fi
 
-# --- the turn needs a model endpoint; refuse a blank var (would be a silent no-op) -------
+# --- trust THIS directory before the turn (#188/#518) ----------------------------------
+# A fresh HOME has an empty trusted-workspaces list, so the first -p turn is refused by
+# design. The marker is written only after the command exits 0; `set -e` aborts otherwise.
+jack --trust-workspace > out/trust.txt 2>&1
+echo "trust=OK" >> out/trust.txt
+
+# --- the turn needs an endpoint and an explicitly selected provider ----------------------
 [ -n "${JACK_BASE_URL:-}" ] || { echo "ENDPOINT_UNSET" >&2; exit 31; }
+[ -n "${JACK_PROVIDER:-}" ] || { echo "PROVIDER_UNSET" >&2; exit 32; }
 echo "endpoint_set=yes" > out/endpoint.txt
+echo "provider=$JACK_PROVIDER" > out/provider.txt
 jack -p "$PROMPT" > out/turn.txt 2> out/turn.err
 echo OK > out/ran
 """
 
 
-def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratch: Path) -> dict:
+def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, provider: str,
+                  scratch: Path) -> dict:
     """Run the container gate in `scratch`. On PASS return the recorded info; else raise GateFail."""
     engine = pick_engine()
     image = os.environ.get("M8_IMAGE", DEFAULT_IMAGE)
@@ -656,6 +746,7 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     print(f"engine:   {engine} {engine_version(engine)}")
     print(f"image:    {image} digest={digest}")
     print(f"gateway:  {gateway}")
+    print(f"provider: {provider}")
     print(f"scratch:  {scratch}")
 
     nonce = NONCE_PREFIX + secrets.token_hex(6)
@@ -674,6 +765,8 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     # ambient env -- the turn must talk to the endpoint this gate asserted (A0). The name MUST be
     # the one `config::BASE_URL_KEYS` reads, or the turn inside the container finds no endpoint.
     env_args += ["-e", f"JACK_BASE_URL={gateway}"]
+    # Same for the wire adapter (A0b): explicitly selected, never the binary's anthropic default.
+    env_args += ["-e", f"JACK_PROVIDER={provider}"]
 
     cmd = [
         engine, "run", "--rm", "--network", "host",
@@ -722,6 +815,7 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
         )
     assert_installed(read("jack.path"))                      # A4
     assert_version(read("version.txt"))                     # A4
+    assert_trusted(read("trust.txt"))                       # A4b (#188/#518)
 
     # The turn stage only runs with a set endpoint; its absence means the container refused the
     # blank var (exit 31) -- a precise FAIL, not a silent skip.
@@ -730,6 +824,10 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
             "container did not reach the turn with a set model endpoint "
             "(JACK_BASE_URL unset or blank inside the container)"
         )
+    assert_provider(read("provider.txt"), provider)          # A0b
+    if "PROVIDER_UNSET" in read("turn.err"):
+        raise GateFail("container refused the turn with no provider "
+                       "(JACK_PROVIDER unset or blank inside the container)")
 
     ran = read("ran")
     if "OK" not in ran:
@@ -761,12 +859,14 @@ def run_live(args: argparse.Namespace) -> int:
     endpoint_var, gateway = resolve_endpoint()
     host, port = assert_endpoint_reachable(gateway)
     model_var, model = resolve_model()
+    provider_var, provider = resolve_provider()
     print(f"endpoint: {gateway} (from {endpoint_var}) reachable at {host}:{port}")
     print(f"model:    {model} (from {model_var})")
+    print(f"provider: {provider} (from {provider_var})")
     scratch = Path(tempfile.mkdtemp(prefix="m8-gate-"))
     try:
         artifact = resolve_artifact(args, scratch)
-        info = _execute_gate(args, artifact, gateway, scratch)
+        info = _execute_gate(args, artifact, gateway, provider, scratch)
         print(f"image digest (recorded): {info['image_digest']}")
         print(f"artifact sha256 (recorded): {info['sha256']}")
         print(f"nonce echoed: {info['nonce']}")
@@ -862,8 +962,11 @@ def run_negative_control(args: argparse.Namespace) -> int:
     # The fake never contacts a gateway; use a dead one so the live gateway requirement is moot.
     gateway = (os.environ.get("M8_GATEWAY_URL") or os.environ.get("JACK_BASE_URL")
                or "http://127.0.0.1:1")
+    # The fake fails at the run stage, before any wire is spoken; use the binary's default name so
+    # the container's provider guard is satisfiable and the rejection is for the cargo reason only.
+    provider = os.environ.get("M8_PROVIDER") or os.environ.get("JACK_PROVIDER") or PROVIDERS[0]
     try:
-        _execute_gate(args, artifact, gateway, scratch)
+        _execute_gate(args, artifact, gateway, provider, scratch)
     except GateFail as exc:
         msg = str(exc)
         if not any(marker in msg for marker in ("sentinel", "nonce", "ELF", "PT_INTERP")):
