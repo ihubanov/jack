@@ -1,7 +1,7 @@
 //! Report Jack's **agent lifecycle state** to herdr (#531).
 //!
-//! Claude panes have their state *detected* by herdr's own screen rules; an agent that knows its
-//! own lifecycle reports it instead. The supported interface is
+//! Some agents' panes have their state *detected* by herdr's own screen rules; an agent that knows
+//! its own lifecycle reports it instead. The supported interface is
 //!
 //! ```text
 //! herdr pane report-agent <pane> --source jack --agent jack --state idle|working|blocked|unknown
