@@ -352,8 +352,20 @@ a held memory), and **appends** those rows, marked `[HELD FOR REVIEW: proposed]`
 in `filter_note`. They are never presented as committed knowledge. If the second query fails, the
 recall says so; it is never a silent zero.
 
-The review surface (!1043, merged 2026-11-01) lists held rows with the judge's **raw** `p_yes`
-(never clamped or hidden) and accepts/rejects them. It is the only recovery for a held memory.
+**The held lane is a ranking, so it is not the list (#498).** That second query is a similarity
+read with a top-K window; a `proposed` row that does not rank for *this* query is not returned even
+though it is still in the store. So the recall also asks the node's own review queue
+(`GET /v1/dashboard/memory/review-queue`, an enumeration, not a query) and states plainly
+`N held rows exist, see /review-queue` whenever any row is held. That count does not depend on the
+window, so it appears when no held row ranked, including on a zero-result recall. A queue that
+cannot be read is reported as such and is never shown as zero held rows.
+
+`/review-queue` lists every held row the node enumerates, following its continuation cursor: each
+row's id, type, domain and a human age computed from the node's RFC 3339 `held_at` (an unreadable
+time is shown raw, never guessed). The command shows the judge's **raw** `p_yes` (never clamped or
+hidden) and accepts/rejects rows (`/review-queue accept <id>` / `reject <id>`). It is the only
+recovery for a held memory. A queue body that is not the node's shape is a loud error, never an
+empty queue: every field is defaultable, so a foreign `{}` would otherwise read as "nothing held".
 
 **The turn's own receipt reads that surface (#448 follow-up).** At a verified turn end, after the
 staged writes are submitted, Jack asks the node's review queue which of **this turn's** submitted

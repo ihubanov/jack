@@ -256,6 +256,13 @@ impl RecallOutcome {
                 let mut out =
                     "SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n"
                         .to_string();
+                // #498: a zero-result committed recall says nothing about rows the gate is
+                // holding. The queue count (or its read failure) is on the envelope, and it must
+                // be read here — otherwise a held row is invisible exactly when nothing ranked.
+                if let Some(note) = &env.filter_note {
+                    out.push_str(note);
+                    out.push('\n');
+                }
                 if let Some(note) = &env.rerank_note {
                     out.push_str(note);
                     out.push('\n');
@@ -384,6 +391,29 @@ mod tests {
         assert!(text.contains("a fact the gate held"), "{text}");
         assert!(!text.contains("HELD FOR REVIEW"), "{text}");
         assert!(!text.contains("held for review"), "{text}");
+    }
+
+    /// #498: a zero-result committed recall must still carry the held-queue count. The window in
+    /// which a held row ranks can be empty; the held rows are not. `Empty` therefore renders the
+    /// envelope's note, so "no memories matched" never reads as "nothing is held".
+    #[test]
+    fn an_empty_recall_still_renders_the_held_queue_note() {
+        let envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.7,
+            hidden_by_confidence_floor: 0,
+            filter_note: Some("2 held rows exist, see /review-queue".into()),
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        let text = RecallOutcome::from_envelope(envelope).render();
+        assert!(text.contains("no memories matched this query"), "{text}");
+        assert!(
+            text.contains("2 held rows exist, see /review-queue"),
+            "{text}"
+        );
     }
 
     /// #451: an RRF fallback must be READ in the rendered result, not only in `--debug`. The
