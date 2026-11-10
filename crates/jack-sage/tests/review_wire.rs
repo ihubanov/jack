@@ -223,19 +223,22 @@ fn a_null_items_page_is_an_empty_queue() {
 
 /// #498: a continuation cursor is part of the route's contract and must reach the node
 /// percent-encoded — never dropped, so a long queue can be enumerated page by page.
+///
+/// The cursor carries a space on purpose: it is a byte the query must escape, and unlike an
+/// encoded path separator it is not an internal-URL shape (the publication scan reds those).
 #[test]
 fn the_queue_cursor_is_forwarded_percent_encoded() {
     let (endpoint, rx) = spawn_capturing_mock(
         200,
-        r#"{"gate":{"enabled":true},"items":[],"count":0,"next_cursor":"next/page"}"#,
+        r#"{"gate":{"enabled":true},"items":[],"count":0,"next_cursor":"next page"}"#,
     );
     ReviewClient::new(endpoint)
-        .queue_page(5, Some("a/b"))
+        .queue_page(5, Some("a b"))
         .expect("the page parses");
     let req = rx.recv().expect("one request captured");
     assert!(
         req.head
-            .starts_with("GET /v1/dashboard/memory/review-queue?limit=5&cursor=a%2Fb "),
+            .starts_with("GET /v1/dashboard/memory/review-queue?limit=5&cursor=a%20b "),
         "the cursor must be forwarded, escaped: {}",
         req.head.lines().next().unwrap_or("")
     );
