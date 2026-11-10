@@ -98,6 +98,14 @@ impl RuntimeDispatcher {
 impl BackgroundDispatcher for RuntimeDispatcher {
     fn dispatch(&self, job: BackgroundJob) {
         let tree = job.tree.clone();
+        // #501 A: the START half of the background-child lifecycle line, emitted HERE (at dispatch,
+        // before the task is spawned) rather than inside it. A child whose task is dropped before
+        // it ever runs — a runtime shutdown, an abort — still has a dispatch to its name, and the
+        // pair only reads as a lifecycle if the start is on the record the moment the lead was told
+        // it had been dispatched. The id is the job's own spawn handle, the same one the
+        // completion notification and `SubagentStop` carry, so start, end and report all name one
+        // spawn.
+        log_background_line("start", &job.handle, &job.agent_type, "");
         self.0.spawn(async move {
             // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
             // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
@@ -194,6 +202,24 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             if let Some(hooks) = &job.hooks {
                 hooks.stop(&job.handle.id, &job.agent_type, None, &report);
             }
+            // #501 A: the END half, on the path a background child actually finishes through —
+            // `spawn_background` hands the job here, so `run_child_for_report`'s foreground
+            // `subagent-end` never sees it. Emitted before the deposit and closing the same spawn
+            // the start named, so a report that arrived is a row rather than an inference. `ok` vs
+            // `error` is this run's own `is_error`, and `cancelled` is separate on purpose: a
+            // cancelled child delivered a real (partial) report, which `is_error=false` alone
+            // cannot distinguish from an ordinary finish.
+            log_background_line(
+                "end",
+                &job.handle,
+                &job.agent_type,
+                &format!(
+                    "outcome={} cancelled={} report_chars={}",
+                    if is_error { "error" } else { "ok" },
+                    cancelled,
+                    report.chars().count(),
+                ),
+            );
             // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
             // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
             // reversing these two would let the driver wake, find nothing, and sleep past the
@@ -224,6 +250,37 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             }
         });
     }
+}
+
+/// #501 A: one `--debug` line per background-spawn lifecycle event, so a `run_in_background`
+/// child is provable from the log alone.
+///
+/// Why a separate helper rather than the foreground `subagent-end` in
+/// `crates/jack-core/src/agents.rs::log_child_end`: this path never runs
+/// `run_child_for_report`, so that line cannot fire here, and borrowing its shape would leave two
+/// different events under one prefix. The field set is deliberately narrower than the foreground
+/// line — the dispatcher has no `RunResult` (no rounds, no stop reason, no pass) and inventing
+/// placeholders would put `rounds=0` on a child that ran sixty. `spawn_id` is the job handle's own
+/// id, the field the completion notification, `SubagentStop` and the `…reports.ndjson` record all
+/// key on: one name for one spawn, in the log and in the record.
+///
+/// The line names the spawn, never the child's prompt or its report: a task prompt can carry a
+/// credential and a report can carry a whole file (#501's own constraint on the tool-call line).
+fn log_background_line(event: &str, handle: &jack_core::SpawnHandle, agent_type: &str, detail: &str) {
+    let mut line = format!(
+        "subagent-bg-{event} spawn_id={} label={:?} kind={} agent_type={agent_type}",
+        handle.id,
+        handle.description,
+        match handle.kind {
+            jack_core::SpawnKind::Subagent => "subagent",
+            jack_core::SpawnKind::Shell => "shell",
+        },
+    );
+    if !detail.is_empty() {
+        line.push(' ');
+        line.push_str(detail);
+    }
+    jack_provider::debug::log(&line);
 }
 
 /// Builds a fresh child [`Agent`] for a spawn: the lead's shared provider, the child's own config,
