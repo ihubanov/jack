@@ -519,11 +519,11 @@ pub fn warm_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeWarm {
 pub fn judge_warm_line(model: &str, outcome: &JudgeWarm) -> String {
     match outcome {
         JudgeWarm::Warmed(elapsed) => format!(
-            "jack: SAGE's memory judge {model} warmed in {} ms",
+            "jack: SAGE's memory judge warmed in {} ms ({model})",
             elapsed.as_millis()
         ),
         JudgeWarm::TimedOut(elapsed) => format!(
-            "jack: SAGE's memory judge {model} is still loading after {} ms — the first judged \
+            "jack: SAGE's memory judge is still loading after {} ms ({model}) — the first judged \
              write may be slow; the load continues in the background",
             elapsed.as_millis()
         ),
