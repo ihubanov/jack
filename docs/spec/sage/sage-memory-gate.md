@@ -158,18 +158,38 @@ When the #505 placement's effective target for the judge is **GPU**, Jack ensure
 exists in SAGE's managed Ollama:
 
 * tag `sage-memory-judge:v17b-gpu`, from SAGE's stock `sage-memory-judge:v17b`;
-* Modelfile `FROM sage-memory-judge:v17b`, `PARAMETER num_gpu 99`, `PARAMETER num_ctx 4096`;
-* created through the managed Ollama's own `POST /api/create`. The bundled 0.34.4 runtime's client
-  sends `{"model": "<new tag>", "from": "<source>", "parameters": {"num_gpu": 99, "num_ctx":
-  4096}}` (captured from that client against a loopback mock), and the same server requires `from`
-  or `files`; Jack sends that structured body, not the deprecated whole-Modelfile string form.
+* Modelfile `FROM sage-memory-judge:v17b`, `PARAMETER num_gpu 99`, `PARAMETER num_ctx 4096`,
+  `PARAMETER use_mmap true`;
+* created through the managed Ollama's own `POST /api/create`. The structured
+  `{"model": "<new tag>", "from": "<source>", "parameters": {...}}` shape was captured from the
+  bundled client against a loopback mock in #505, and the same server requires `from` or `files`;
+  Jack sends that structured body, not the deprecated whole-Modelfile string form. `use_mmap` is a
+  boolean in that same `parameters` object; both the pinned 0.31.1 server and the 0.34.4 server
+  accepted it and reported it back from `/api/show`.
 * existence is checked with `GET /api/tags`. A tag whose **name** matches is not trusted on its
   name: Jack then `POST`s the runtime's own `/api/show` (the bundled client sends the tag in `name`;
   `parameters` comes back as the Modelfile's PARAMETER lines in one string, e.g.
-  `num_gpu 99\nnum_ctx 4096`), and recreates the tag only when `num_gpu`/`num_ctx` differ or cannot
-  be read. An up-to-date tag costs two reads and no model load; a stale derivative cannot survive
-  behind a matching name. The first boot always carries the stock tag, so applying the derivative is
-  the single node restart this step may request.
+  `num_gpu 99\nnum_ctx 4096\nuse_mmap true`), and recreates the tag when `num_gpu`/`num_ctx` differ,
+  when `use_mmap` is absent or false, or when the body cannot be read. An up-to-date tag costs two
+  reads and no model load; a stale derivative cannot survive behind a matching name. The first boot
+  always carries the stock tag, so applying the derivative is the single node restart this step may
+  request.
+
+**`use_mmap true` is a host-memory requirement (#527).** The pinned runtime's `use_mmap` default is
+false: with no `use_mmap` its server starts the runner with `--no-mmap`, which reads the ~795 MiB blob
+(784 MiB mapped) into anonymous host memory even when every layer is offloaded, and the host copy stays
+resident (the defect's runner showed RSS 2,327,100 KB for a 1000 MiB VRAM judge). With the explicit
+PARAMETER the same runtime omits `--no-mmap` and maps the blob, so the host-side weights are
+file-backed and reclaimable. `--no-mmap` is a server decision, not a runner default: the same
+runtime's runner documents mmap as enabled by default. There is no `OLLAMA_*` override for it; the
+model PARAMETER is the lever. A pre-#527 derivative reads back the matching `num_gpu`/`num_ctx` and
+is recreated once, so a matching name cannot hide the old `--no-mmap` definition. Measured on the
+Jetson AGX Orin with the pinned Ollama 0.31.1 runtime (CPU runner; its bundled CUDA libraries
+discover no device on this JetPack 6 host, and the operator's laptop is never used): the
+`--no-mmap` arm held 1,267,244-1,267,308 kB in anonymous pages; the `use_mmap true` arm dropped that
+to 1,001,488-1,001,508 kB and mapped 803,352 kB of the blob as file-backed pages (RssFile
+813,980-813,992 kB). The fully-offloaded discrete-GPU delta is unmeasured; the numbers and the exact
+commands are in `docs/provenance/sage/527-judge-mmap.md`.
 
 The ordering is fixed: the first boot keeps `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b`; once
 the managed Ollama answers, Jack checks/creates the derivative and restarts the node once with

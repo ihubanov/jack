@@ -447,7 +447,7 @@ def handle(c):
             f.write("1")
         respond(c, {"status": "success"})
     elif path == "/api/show":
-        respond(c, {"parameters": "num_gpu 99\nnum_ctx 4096\n"})
+        respond(c, {"parameters": "num_gpu 99\nnum_ctx 4096\nuse_mmap true\n"})
     elif path == "/v1/chat/completions":
         try:
             request = json.loads(body.decode("utf-8", "replace") or "{}")

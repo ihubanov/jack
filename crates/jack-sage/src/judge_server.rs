@@ -635,14 +635,22 @@ pub fn judge_model_choice(plan: &crate::placement::Plan) -> JudgeModelChoice {
     }
 }
 
-/// The Modelfile that defines [`JUDGE_GPU_MODEL`] (#505).
+/// The Modelfile that defines [`JUDGE_GPU_MODEL`] (#505, #527).
 ///
 /// This is the product definition, kept beside the tag and the create body so the three cannot
 /// drift; the wire body below is the same definition in the shape the runtime accepts.
+///
+/// `use_mmap true` is part of the definition because the pinned runtime's default is the other way
+/// round (#527): a tag with no `use_mmap` launched its runner with `--no-mmap` (observed on Ollama
+/// 0.31.1), which reads the ~795 MiB blob (784 MiB mapped) into anonymous host memory even when every layer is
+/// offloaded, so that host copy stays resident for a judge that lives in VRAM. With the explicit
+/// PARAMETER the same runtime omits `--no-mmap` and maps the blob instead: the host-side weights are
+/// file-backed and reclaimable. `num_gpu 99` and `num_ctx 4096` are unchanged.
 #[must_use]
 pub fn gpu_judge_modelfile() -> String {
     format!(
-        "FROM {JUDGE_MODEL}\nPARAMETER num_gpu {JUDGE_GPU_LAYERS}\nPARAMETER num_ctx {JUDGE_GPU_NUM_CTX}\n"
+        "FROM {JUDGE_MODEL}\nPARAMETER num_gpu {JUDGE_GPU_LAYERS}\n\
+         PARAMETER num_ctx {JUDGE_GPU_NUM_CTX}\nPARAMETER use_mmap true\n"
     )
 }
 
@@ -659,7 +667,11 @@ pub fn gpu_judge_create_body() -> Value {
     serde_json::json!({
         "model": JUDGE_GPU_MODEL,
         "from": JUDGE_MODEL,
-        "parameters": { "num_gpu": JUDGE_GPU_LAYERS, "num_ctx": JUDGE_GPU_NUM_CTX },
+        "parameters": {
+            "num_gpu": JUDGE_GPU_LAYERS,
+            "num_ctx": JUDGE_GPU_NUM_CTX,
+            "use_mmap": true,
+        },
         "stream": false,
     })
 }
@@ -745,7 +757,9 @@ pub fn show_parameters(body: &Value) -> Option<std::collections::BTreeMap<String
 /// Whether a `/api/show` body's parameters match the derived definition.
 ///
 /// A body with no readable parameters does **not** match: the name alone is not the definition, and
-/// the caller recreates the tag so a stale derivative cannot survive behind a matching name.
+/// the caller recreates the tag so a stale derivative cannot survive behind a matching name. The
+/// `use_mmap` flag is compared too (#527): a derivative created before this parameter existed reads
+/// back `num_gpu`/`num_ctx` exactly while still launching `--no-mmap`, so it must be recreated once.
 #[must_use]
 pub fn show_parameters_match(body: &Value) -> bool {
     let Some(parameters) = show_parameters(body) else {
@@ -757,7 +771,14 @@ pub fn show_parameters_match(body: &Value) -> bool {
             .and_then(|value| value.trim().parse::<u32>().ok())
             == Some(expected)
     };
-    matches("num_gpu", JUDGE_GPU_LAYERS) && matches("num_ctx", JUDGE_GPU_NUM_CTX)
+    let flag = |name: &str| {
+        parameters
+            .get(name)
+            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+    };
+    matches("num_gpu", JUDGE_GPU_LAYERS)
+        && matches("num_ctx", JUDGE_GPU_NUM_CTX)
+        && flag("use_mmap")
 }
 
 /// Ensure the derived GPU judge tag exists in the managed Ollama at `base_url`, a
@@ -2187,19 +2208,42 @@ mod tests {
         );
         assert_eq!(
             gpu_judge_modelfile(),
-            "FROM sage-memory-judge:v17b\nPARAMETER num_gpu 99\nPARAMETER num_ctx 4096\n"
+            "FROM sage-memory-judge:v17b\nPARAMETER num_gpu 99\nPARAMETER num_ctx 4096\n\
+             PARAMETER use_mmap true\n"
         );
         assert_eq!(
             gpu_judge_create_body(),
             json!({
                 "model": "sage-memory-judge:v17b-gpu",
                 "from": "sage-memory-judge:v17b",
-                "parameters": { "num_gpu": 99, "num_ctx": 4096 },
+                "parameters": { "num_gpu": 99, "num_ctx": 4096, "use_mmap": true },
                 "stream": false,
             })
         );
         assert_eq!(JUDGE_GPU_LAYERS, 99);
         assert_eq!(JUDGE_GPU_NUM_CTX, 4096);
+    }
+
+    /// #527: the parameter the pinned runtime reads. A tag with the same `num_gpu`/`num_ctx` but
+    /// no `use_mmap` still launches `--no-mmap`, so it is NOT the current definition.
+    #[test]
+    fn a_gpu_judge_tag_without_use_mmap_is_not_the_current_definition() {
+        assert!(show_parameters_match(&json!({
+            "parameters": "num_gpu 99\nnum_ctx 4096\nuse_mmap true\n"
+        })));
+        assert!(!show_parameters_match(&json!({
+            "parameters": "num_gpu 99\nnum_ctx 4096\n"
+        })));
+        assert!(!show_parameters_match(&json!({
+            "parameters": "num_gpu 99\nnum_ctx 4096\nuse_mmap false\n"
+        })));
+        // A newer body may report the parameters as an object; a JSON bool reads as "true".
+        assert!(show_parameters_match(&json!({
+            "parameters": { "num_gpu": 99, "num_ctx": 4096, "use_mmap": true }
+        })));
+        assert!(!show_parameters_match(&json!({
+            "parameters": { "num_gpu": 99, "num_ctx": 4096, "use_mmap": false }
+        })));
     }
 
     #[test]
@@ -2407,10 +2451,11 @@ mod tests {
         assert_eq!(params.get("num_ctx").map(String::as_str), Some("4096"));
 
         let params = show_parameters(&json!({
-            "parameters": { "num_gpu": 99, "num_ctx": 4096 }
+            "parameters": { "num_gpu": 99, "num_ctx": 4096, "use_mmap": true }
         }))
         .expect("an object shape");
         assert_eq!(params.get("num_gpu").map(String::as_str), Some("99"));
+        assert_eq!(params.get("use_mmap").map(String::as_str), Some("true"));
 
         let params = show_parameters(&json!({
             "modelfile": "FROM sage-memory-judge:v17b\nPARAMETER num_gpu 99\nPARAMETER num_ctx 4096\n"
@@ -2421,14 +2466,20 @@ mod tests {
         assert!(show_parameters(&json!({})).is_none());
         assert!(!show_parameters_match(&json!({})));
         assert!(show_parameters_match(&json!({
-            "parameters": "num_gpu 99\nnum_ctx 4096\n"
+            "parameters": "num_gpu 99\nnum_ctx 4096\nuse_mmap true\n"
         })));
         assert!(!show_parameters_match(&json!({
-            "parameters": "num_gpu 8\nnum_ctx 4096\n"
+            "parameters": "num_gpu 8\nnum_ctx 4096\nuse_mmap true\n"
         })));
         assert!(!show_parameters_match(&json!({
-            "parameters": "num_gpu 99\n"
+            "parameters": "num_gpu 99\nuse_mmap true\n"
         })));
+        assert!(
+            !show_parameters_match(&json!({
+                "parameters": "num_gpu 99\nnum_ctx 4096\n"
+            })),
+            "a pre-#527 derivative must be recreated, not trusted on its matching name"
+        );
     }
 
     /// #505 review fix 2: an existing tag with the CURRENT parameters costs one tags read and one
@@ -2440,7 +2491,10 @@ mod tests {
                 "200 OK",
                 r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
             ),
-            http_response("200 OK", r#"{"parameters":"num_gpu 99\nnum_ctx 4096\n"}"#),
+            http_response(
+                "200 OK",
+                r#"{"parameters":"num_gpu 99\nnum_ctx 4096\nuse_mmap true\n"}"#,
+            ),
         ]);
         assert_eq!(
             ensure_gpu_judge_model(&url, Duration::from_secs(5)),
@@ -2490,6 +2544,30 @@ mod tests {
             requests[2].starts_with("POST /api/create "),
             "{:?}",
             requests[2]
+        );
+    }
+
+    /// #527: a derivative created before `use_mmap true` existed still carries the matching
+    /// `num_gpu`/`num_ctx`; it launches `--no-mmap`, so a matching NAME and those two values are not
+    /// enough. The tag is recreated so the new parameter takes effect.
+    #[test]
+    fn a_gpu_judge_tag_without_use_mmap_is_recreated() {
+        let (url, seen) = serve_many(vec![
+            http_response(
+                "200 OK",
+                r#"{"models":[{"name":"sage-memory-judge:v17b-gpu"}]}"#,
+            ),
+            http_response("200 OK", r#"{"parameters":"num_gpu 99\nnum_ctx 4096\n"}"#),
+            http_response("200 OK", r#"{"status":"success"}"#),
+        ]);
+        assert_eq!(
+            ensure_gpu_judge_model(&url, Duration::from_secs(5)),
+            Ok(true)
+        );
+        assert_eq!(
+            seen.lock().expect("request log").len(),
+            3,
+            "tags, show, then a create for the missing use_mmap"
         );
     }
 
@@ -2560,6 +2638,11 @@ mod tests {
             body.get("parameters").and_then(|p| p.get("num_gpu")),
             Some(&json!(99)),
             "the explicit PARAMETER is the point of the derivative"
+        );
+        assert_eq!(
+            body.get("parameters").and_then(|p| p.get("use_mmap")),
+            Some(&json!(true)),
+            "#527: the derived tag maps the weights instead of copying them into host RAM"
         );
     }
 

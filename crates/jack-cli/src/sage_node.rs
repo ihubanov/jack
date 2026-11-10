@@ -3390,7 +3390,7 @@ fn managed_judge_url(home: &Path) -> String {
 /// NORMAL stream (`judge_line`), because "stock vs derived and why" is a supervisor-visible
 /// decision, not a `--debug` detail. When the derivative is wanted, the tag is checked against the
 /// managed Ollama's own `/api/tags`, then its `/api/show` parameters; an existing tag is recreated
-/// only when its `num_gpu`/`num_ctx` differ. A create/verify FAILURE is never fatal to the session:
+/// only when its `num_gpu`/`num_ctx`/`use_mmap` differ. A create/verify FAILURE is never fatal:
 /// it falls back to the stock tag with a loud line, because a stock judge that runs beats a derived
 /// judge that stops the turn from starting.
 ///
@@ -3415,7 +3415,7 @@ fn ensure_judge_model(
             if created {
                 judge_line(format!(
                     "jack: created the GPU-first judge model {} in SAGE's managed Ollama ({}); it \
-                     forces num_gpu={} and num_ctx={} — {}",
+                     forces num_gpu={}, num_ctx={} and use_mmap=true — {}",
                     judge_server::JUDGE_GPU_MODEL,
                     url,
                     judge_server::JUDGE_GPU_LAYERS,
@@ -3425,7 +3425,7 @@ fn ensure_judge_model(
             } else {
                 judge_line(format!(
                     "jack: SAGE's memory judge uses the derived GPU-first tag {} (num_gpu={}, \
-                     num_ctx={}; already present in SAGE's managed Ollama) — {}",
+                     num_ctx={}, use_mmap=true; already present in SAGE's managed Ollama) — {}",
                     judge_server::JUDGE_GPU_MODEL,
                     judge_server::JUDGE_GPU_LAYERS,
                     judge_server::JUDGE_GPU_NUM_CTX,
