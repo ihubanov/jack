@@ -202,6 +202,13 @@ assistant/result frames rather than invented.
 (#28/#29/#33, jack-core) drives this renderer end-to-end; the emit shape is covered meanwhile by
 `crates/jack-tui` unit tests (`stream_json_emits_vocabulary`).
 
+**#529 — the plain `-p` path now emits the group.** Before, `jack -p --output-format
+stream-json --verbose …` printed ONE line, the `result` record (identical to `--output-format
+json`); the two earlier frames were emitted only by the held-session loop. The plain path now runs
+the same `emit_turn` (`crates/jack-cli/src/turn.rs`), so it emits `system`/`init` → `assistant` →
+`result` in that order. Pinned by `crates/jack-cli/tests/print_stream_json_529.rs` against §2/§3
+and `conformance/fixtures/tui/stream-json.jsonl`.
+
 **Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
 Jack's own design and owes no fixture; this page pins the **observable output contract** the
 headless renderer must satisfy, which is a different thing.

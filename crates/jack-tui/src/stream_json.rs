@@ -299,6 +299,18 @@ impl ResultEvent {
             uuid: uuid.into(),
         }
     }
+
+    /// Override the terminal `subtype`, keeping `is_error` consistent with it.
+    ///
+    /// `from_run` builds the observed success record; a caller that KNOWS the turn was not an
+    /// answer (jack-core's `TurnVerdict`, #193) must not report `"success"` for an empty turn.
+    #[must_use]
+    pub fn with_subtype(mut self, subtype: impl Into<String>) -> Self {
+        let subtype = subtype.into();
+        self.is_error = subtype != "success";
+        self.subtype = subtype;
+        self
+    }
 }
 
 /// Serialize a `system`/`init` line to a JSON object (no trailing newline).
