@@ -1152,6 +1152,45 @@ fn seed_from_source(
     Ok((linked, copied))
 }
 
+/// The managed-Ollama endpoint a status body names, if it names one (#521).
+///
+/// `start-ollama`'s reply has always carried `url`; a node that also names it on the status route
+/// lets the OWNER decide ownership against the endpoint the node itself is talking about, before
+/// any start is requested. A body without the field returns `None`, and the caller keeps the #509
+/// fallback chain (the sentinel's recorded `judge.url`, then [`DEFAULT_OLLAMA_URL`]), so an older
+/// node is unaffected.
+#[must_use]
+pub fn ollama_status_url(body: &Value) -> Option<&str> {
+    body.get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
+/// Whether ANYTHING answers the managed-Ollama endpoint's `/api/tags` route (#521).
+///
+/// This is the liveness half of the #509 ownership discriminator. "Something answers" is not
+/// proof an engine is ours; "nothing answers" **is** proof an absent engine cannot be another
+/// instance's, so an isolated install with no pid record may start it. Any complete HTTP answer
+/// counts — including a non-2xx from a non-Ollama listener occupying the port — because the
+/// question is whether the port is taken, not whether the occupant is healthy. A transport error
+/// (no listener, refused connection, timeout) answers `false`.
+#[must_use]
+pub fn managed_ollama_answers(base_url: &str, timeout: Duration) -> bool {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
+    crate::http::request_timeout(
+        &format!("{base}{OLLAMA_TAGS_PATH}"),
+        "GET",
+        &[],
+        b"",
+        timeout,
+    )
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1247,6 +1286,41 @@ mod tests {
         );
         let empty = ollama_status(&json!({}));
         assert!(!empty.engine_installed && !empty.running && !empty.install_supported);
+    }
+
+    /// #521: "something answers" is a complete HTTP answer, even a non-2xx; "nothing answers" is
+    /// a refused connection. The liveness probe is the HTTP half of the ownership discriminator,
+    /// so both directions are asserted against real scratch listeners.
+    #[test]
+    fn the_ownership_liveness_probe_reads_an_answer_not_a_health_verdict() {
+        let url = serve_once(http_response("200 OK", r#"{"models":[]}"#));
+        assert!(managed_ollama_answers(&url, Duration::from_secs(2)));
+
+        // A non-Ollama occupant still occupies the port: a non-2xx answer is an ANSWER.
+        let url = serve_once(http_response("404 Not Found", "{}"));
+        assert!(managed_ollama_answers(&url, Duration::from_secs(2)));
+
+        // Nothing listens: bind then drop, so the port is provably free at probe time.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let addr = listener.local_addr().expect("free address");
+        drop(listener);
+        assert!(!managed_ollama_answers(
+            &format!("http://{addr}"),
+            Duration::from_millis(500)
+        ));
+        assert!(!managed_ollama_answers("", Duration::from_millis(50)));
+    }
+
+    /// #521: the status route's endpoint is used only when the node names one; a body without it
+    /// keeps the #509 fallback chain.
+    #[test]
+    fn the_status_url_is_read_when_the_node_names_one() {
+        assert_eq!(
+            ollama_status_url(&json!({ "url": " http://127.0.0.1:11555 " })),
+            Some("http://127.0.0.1:11555")
+        );
+        assert_eq!(ollama_status_url(&json!({ "url": "" })), None);
+        assert_eq!(ollama_status_url(&json!({ "ollama_running": true })), None);
     }
 
     /// The model string is SAGE's own tag, not a label Jack can drift.

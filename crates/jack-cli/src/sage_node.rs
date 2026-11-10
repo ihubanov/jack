@@ -2631,6 +2631,12 @@ const JUDGE_KEY: &str = "judge";
 /// listener is reported unverified rather than stalling the session on it.
 const JUDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the #521 ownership liveness probe (`GET /api/tags`) may take. The endpoint is loopback
+/// and answers in milliseconds; this short bound cannot stall a fresh-install turn on a wedged
+/// listener, and a timeout reads as "nothing answers" — which for an isolated install with no pid
+/// record means "ours to start" (the #509 refusal still covers a port something ANSWERS on).
+const JUDGE_LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long the managed judge gets to load and answer the startup probe. This is a truth check,
 /// not a latency budget: a model that cannot answer within it is reported UNAVAILABLE (the safe
 /// direction — the gate holds writes rather than accepting them unjudged), never assumed healthy.
@@ -2802,6 +2808,16 @@ fn prepare_managed_judge(
     let body: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| format!("{} was not JSON: {e}", judge_server::EMBEDDINGS_STATUS_PATH))?;
     let status = judge_server::ollama_status(&body);
+    // #521: a status body that names the managed endpoint seeds the URL the ownership liveness
+    // probe (and the later health probe) uses, so an isolated install decides against the engine
+    // the node is talking about instead of a Jack-side constant. An older node without the field
+    // keeps the #509 chain: `start-ollama`'s reply, then the sentinel's `judge.url`, then the
+    // pinned default.
+    if let Some(url) = judge_server::ollama_status_url(&body) {
+        if let Ok(mut slot) = MANAGED_OLLAMA_URL.lock() {
+            *slot = Some(url.to_string());
+        }
+    }
     judge_debug(&format!(
         "managed Ollama status on {}: engine_installed={}, running={}, install_supported={}",
         judge_server::EMBEDDINGS_STATUS_PATH,
@@ -2811,61 +2827,83 @@ fn prepare_managed_judge(
     ));
     let mut runtime_changed = false;
     match judge_prep(status) {
-        JudgePrep::Nothing => {
-            // #509: `ollama_running` is the node's probe of the DEVICE-WIDE loopback port, so it
-            // answers true for an engine another install started. SAGE's `Manager.Start` writes
-            // `<SAGE_HOME>/ollamad.pid` only for an engine it SPAWNED; for an ISOLATED install no
-            // live record here means the engine belongs to another instance. Never adopt it, and
-            // never restart it — it is not ours to signal. Report and fall back to the node's own
-            // gate report. A NORMAL install keeps the shipped shared-service adoption.
-            if service_is_foreign(install_is_isolated(), managed_ollama_pid(home)) {
+        JudgePrep::Nothing => match managed_ollama_ownership(home) {
+            ServiceOwnership::Foreign => {
+                // #509: `ollama_running` is the node's probe of the DEVICE-WIDE loopback port, so
+                // it answers true for an engine another install started. SAGE's `Manager.Start`
+                // writes `<SAGE_HOME>/ollamad.pid` only for an engine it SPAWNED; for an ISOLATED
+                // install with no live record and a port something ANSWERS on, the engine belongs
+                // to another instance. Never adopt it, and never restart it — it is not ours to
+                // signal. Report and fall back to the node's own gate report.
                 let reason = foreign_managed_ollama_reason(home);
                 judge_debug(&reason);
                 return Err(reason);
             }
-            // #452/#505: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy
-            // loopback API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned by
-            // an earlier node survives this boot with the environment it was launched under.
-            // Jack plans a backend from the fit calculation; an engine restarted towards a
-            // backend that does not match can take VRAM the plan reserved elsewhere, and the
-            // judge's first load fails (`cudaMalloc failed: out of memory`). Verify the ADOPTED
-            // process against the PLAN, not against a fixed CPU pin: a GPU engine under a GPU
-            // plan is correct and must be left alone (#505).
-            match adopted_ollama_backend(home, judge_library) {
-                (judge_server::AdoptedBackend::MatchesPlan, _) => {
-                    judge_debug(&format!(
-                        "managed Ollama is already installed and running with the planned backend \
-                         ({}); no install/start",
-                        planned_library_name(judge_library)
-                    ));
-                }
-                (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
-                    judge_debug(&format!(
-                        "the running managed Ollama (pid {pid}) was not launched with the planned \
-                         backend ({}) and cost knobs ({}={}, {}={}); restarting it through {}",
-                        planned_library_name(judge_library),
-                        judge_server::OLLAMA_KEEP_ALIVE_ENV,
-                        judge_server::OLLAMA_KEEP_ALIVE,
-                        judge_server::LLAMA_ARG_THREADS_ENV,
-                        judge_server::JUDGE_THREADS,
-                        judge_server::OLLAMA_START_PATH
-                    ));
-                    restart_adopted_ollama(addr, pid, starttime)?;
-                    judge_debug(
-                        "managed Ollama restarted with the planned backend and cost knobs; the \
-                         node will be restarted once so SAGE builds its judge",
-                    );
-                    runtime_changed = true;
-                }
-                (judge_server::AdoptedBackend::Unknown, _)
-                | (judge_server::AdoptedBackend::Mismatch, None) => {
-                    judge_debug(
-                        "could not verify the adopted managed Ollama's backend (an unreadable \
-                         environment); leaving it running",
-                    );
+            ServiceOwnership::Start => {
+                // #521: an ISOLATED install with no pid record and a port NOTHING answers on owns
+                // the (absent) engine — a fresh install can never have a record before its first
+                // start. SAGE's own `start-ollama` route spawns it and persists the record, the
+                // same route the first-run Install path uses. There is nothing to adopt here, so
+                // the backend verification below cannot apply.
+                judge_debug(&format!(
+                    "no managed Ollama answers at {} and this isolated install holds no pid record; \
+                     starting SAGE's managed Ollama through {}",
+                    managed_judge_url(home),
+                    judge_server::OLLAMA_START_PATH
+                ));
+                start_managed_ollama(addr)?;
+                judge_debug(
+                    "managed Ollama started; the node will be restarted once so SAGE builds its \
+                     judge",
+                );
+                runtime_changed = true;
+            }
+            ServiceOwnership::Ours => {
+                // #452/#505: the engine answers, but SAGE's `Manager.Start` ADOPTS any healthy
+                // loopback API (`if m.Probe(ctx) { return m.URL(), nil }`), so an engine orphaned
+                // by an earlier node survives this boot with the environment it was launched
+                // under. Jack plans a backend from the fit calculation; an engine restarted
+                // towards a backend that does not match can take VRAM the plan reserved
+                // elsewhere, and the judge's first load fails (`cudaMalloc failed: out of
+                // memory`). Verify the ADOPTED process against the PLAN, not against a fixed CPU
+                // pin: a GPU engine under a GPU plan is correct and must be left alone (#505).
+                match adopted_ollama_backend(home, judge_library) {
+                    (judge_server::AdoptedBackend::MatchesPlan, _) => {
+                        judge_debug(&format!(
+                            "managed Ollama is already installed and running with the planned \
+                             backend ({}); no install/start",
+                            planned_library_name(judge_library)
+                        ));
+                    }
+                    (judge_server::AdoptedBackend::Mismatch, Some((pid, starttime))) => {
+                        judge_debug(&format!(
+                            "the running managed Ollama (pid {pid}) was not launched with the \
+                             planned backend ({}) and cost knobs ({}={}, {}={}); restarting it \
+                             through {}",
+                            planned_library_name(judge_library),
+                            judge_server::OLLAMA_KEEP_ALIVE_ENV,
+                            judge_server::OLLAMA_KEEP_ALIVE,
+                            judge_server::LLAMA_ARG_THREADS_ENV,
+                            judge_server::JUDGE_THREADS,
+                            judge_server::OLLAMA_START_PATH
+                        ));
+                        restart_adopted_ollama(addr, pid, starttime)?;
+                        judge_debug(
+                            "managed Ollama restarted with the planned backend and cost knobs; \
+                             the node will be restarted once so SAGE builds its judge",
+                        );
+                        runtime_changed = true;
+                    }
+                    (judge_server::AdoptedBackend::Unknown, _)
+                    | (judge_server::AdoptedBackend::Mismatch, None) => {
+                        judge_debug(
+                            "could not verify the adopted managed Ollama's backend (an unreadable \
+                             environment); leaving it running",
+                        );
+                    }
                 }
             }
-        }
+        },
         JudgePrep::Unsupported => {
             return Err("this node build does not support a managed Ollama runtime".to_string())
         }
@@ -3117,8 +3155,54 @@ fn live_pid_record(path: &Path) -> Option<u64> {
 /// Only an **isolated** install requires an ownership record. A normal install keeps the shipped
 /// shared-service adoption even when the record lives under the operator's SAGE home rather than
 /// Jack's (the spec intends the device's sidecar/engine to be shared with the operator's node).
+///
+/// This remains the managed **reranker**'s rule. The managed Ollama uses
+/// [`service_ownership`], which adds the #521 liveness half; bringing the same discriminator to
+/// the reranker is the separate follow-up (#522), not this change.
 fn service_is_foreign(isolated: bool, recorded_pid: Option<u64>) -> bool {
     isolated && recorded_pid.is_none()
+}
+
+/// #521: the managed-Ollama ownership decision, pure so every arm is a test.
+///
+/// #509 refused an isolated install's adoption of an engine another instance started, but its
+/// witness was the pid record alone — and a FRESH isolated install can never have one before its
+/// first start, so it refused its own absent engine (#521). Liveness supplies the missing half: a
+/// record still proves ownership; with no record, whether the port ANSWERS decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceOwnership {
+    /// Provably this install's: a live pid record, or a normal (non-isolated) install.
+    Ours,
+    /// An isolated install with no record and a port something answers on: another instance's.
+    Foreign,
+    /// An isolated install with no record and a port nothing answers on: ours-absent; start it.
+    Start,
+}
+
+/// The pure decision: a normal install or a live record is always ours; otherwise the port's own
+/// answer decides between another instance's engine and an absent one this install must start.
+fn service_ownership(isolated: bool, recorded_pid: Option<u64>, answers: bool) -> ServiceOwnership {
+    if !isolated || recorded_pid.is_some() {
+        ServiceOwnership::Ours
+    } else if answers {
+        ServiceOwnership::Foreign
+    } else {
+        ServiceOwnership::Start
+    }
+}
+
+/// Whether anything answers the managed-Ollama endpoint this install would probe (#521).
+fn managed_ollama_answers(home: &Path) -> bool {
+    judge_server::managed_ollama_answers(&managed_judge_url(home), JUDGE_LIVENESS_TIMEOUT)
+}
+
+/// #521: the ownership decision, probing the port ONLY when the answer can change it — an isolated
+/// install with no pid record. An owned or normal install pays no extra round-trip.
+fn managed_ollama_ownership(home: &Path) -> ServiceOwnership {
+    let isolated = install_is_isolated();
+    let recorded_pid = managed_ollama_pid(home);
+    let answers = isolated && recorded_pid.is_none() && managed_ollama_answers(home);
+    service_ownership(isolated, recorded_pid, answers)
 }
 
 /// #509: the loud reason an ISOLATED install ignores a service because the record under THIS
@@ -3139,10 +3223,13 @@ fn foreign_service_reason(service: &str, url: &str, pid_file: &Path, home: &Path
 }
 
 /// #509: the managed Ollama answers on the shared loopback port but has no live record here.
+///
+/// #521: the address is the one the ownership probe actually consulted (a node-reported status
+/// URL when there is one), so the loud line names the engine that was refused.
 fn foreign_managed_ollama_reason(home: &Path) -> String {
     foreign_service_reason(
         "SAGE's managed Ollama",
-        judge_server::DEFAULT_OLLAMA_URL,
+        &managed_judge_url(home),
         &home.join(judge_server::OLLAMA_PID_FILE),
         home,
     )
@@ -3360,30 +3447,45 @@ fn reconcile_judge(
 }
 
 /// Ask the managed judge to prove it can load — but only an engine this install can prove is its
-/// own (#509).
+/// own (#509), with the #521 liveness half.
 ///
 /// SAGE's managed Ollama is pinned to its one loopback port (`internal/ollamad`, `DefaultPort`),
-/// so "something answers on 11434" is not ownership: an isolated install would probe the HOST's
-/// engine and report its answer as this install's judge. For an ISOLATED install the ownership
-/// witness is the live pid record SAGE writes under THIS SAGE home when it starts the engine;
-/// without one the engine is another instance's and is reported ignored, never probed (#509). A
-/// NORMAL install keeps the shipped shared-service behaviour and probes the managed engine. With a
-/// record, the probe follows the endpoint the node's own `start-ollama` route reported, else the
-/// pinned default.
+/// so "something answers" is not ownership: an isolated install would probe the HOST's engine and
+/// report its answer as this install's judge. An ISOLATED install therefore still refuses a port
+/// something ANSWERS on when THIS SAGE home holds no live pid record (#509). But a fresh isolated
+/// install can never have a record before its first start, and nothing answering means no other
+/// instance owns the port either — so that arm is reported as "not up yet", never as another
+/// instance's, and the owner's `prepare_managed_judge` has already asked the node to start it
+/// (#521). A NORMAL install keeps the shipped shared-service behaviour and probes the managed
+/// engine. With a record, the probe follows the endpoint the node reported, else the sentinel's
+/// `judge.url`, else the pinned default.
 fn managed_judge_health(
     home: &Path,
     judge_model: judge_server::JudgeModel,
 ) -> judge_server::JudgeHealth {
-    if service_is_foreign(install_is_isolated(), managed_ollama_pid(home)) {
-        let reason = foreign_managed_ollama_reason(home);
-        judge_debug(&reason);
-        return judge_server::JudgeHealth::Unavailable(reason);
+    match managed_ollama_ownership(home) {
+        ServiceOwnership::Foreign => {
+            let reason = foreign_managed_ollama_reason(home);
+            judge_debug(&reason);
+            judge_server::JudgeHealth::Unavailable(reason)
+        }
+        ServiceOwnership::Start => {
+            // Nothing answers and no record proves ownership. The owner already asked the node to
+            // start the engine in `prepare_managed_judge`; an attacher joins whatever the owner
+            // started. This is "not up yet", never "owned by another instance" (#521).
+            let reason = format!(
+                "the managed Ollama at {} is not answering yet; Jack asked the node to start it",
+                managed_judge_url(home)
+            );
+            judge_debug(&reason);
+            judge_server::JudgeHealth::Unavailable(reason)
+        }
+        ServiceOwnership::Ours => judge_server::probe_judge(
+            &managed_judge_url(home),
+            judge_model.name(),
+            JUDGE_HEALTH_TIMEOUT,
+        ),
     }
-    judge_server::probe_judge(
-        &managed_judge_url(home),
-        judge_model.name(),
-        JUDGE_HEALTH_TIMEOUT,
-    )
 }
 
 /// Merge the node's gate verdict into the sentinel so a later `--debug`/attacher reads the same
@@ -7206,6 +7308,30 @@ mod tests {
             "isolated + a live record for THIS install is ours"
         );
         assert!(!service_is_foreign(false, Some(4242)));
+    }
+
+    /// #521: the managed-Ollama ownership arm adds liveness to #509. A live pid record or a normal
+    /// install is ours; with no record, "something answers" is another instance's (the #509
+    /// refusal) and "nothing answers" is an absent engine this fresh install owns and must start.
+    /// Every arm is asserted, including the two that must keep the shipped behaviour.
+    #[test]
+    fn a_free_port_with_no_record_is_this_installs_engine_to_start() {
+        use ServiceOwnership::{Foreign, Ours, Start};
+
+        // A NORMAL install keeps the shipped shared-service behaviour whatever the port says.
+        assert_eq!(service_ownership(false, None, false), Ours);
+        assert_eq!(service_ownership(false, None, true), Ours);
+        assert_eq!(service_ownership(false, Some(4242), false), Ours);
+
+        // An ISOLATED install with a live record is ours (adopt/probe/restart as planned).
+        assert_eq!(service_ownership(true, Some(4242), false), Ours);
+        assert_eq!(service_ownership(true, Some(4242), true), Ours);
+
+        // #509 protection, unchanged: no record but something ANSWERS -> another instance's.
+        assert_eq!(service_ownership(true, None, true), Foreign);
+
+        // #521: no record and NOTHING answers -> the absent engine is this install's to start.
+        assert_eq!(service_ownership(true, None, false), Start);
     }
 
     /// #377: an explicit `JACK_CONFIG_DIR` must survive an **unset** `$HOME`. The pre-fix rule
