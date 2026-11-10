@@ -4,7 +4,7 @@
   "guard": ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh",
   "protocol": "PreToolUse/Bash",
   "decision_key": "hookSpecificOutput.permissionDecision",
-  "note": "One hundred twenty cases: 69 deny, 51 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm - the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, `glab mr merge/approve`, a GraphQL merge, or a hidden curl config target - never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. #485 added the three routes that never spell a REST merge URL: `curl -K/--config` with the target off-argv, the GraphQL `mergeRequestAccept` mutation, and a fully percent-encoded segment (`%70rojects`). Reasoning: docs/spec/hooks/guard-by-jack-merge.md. #486 adds the create-vs-merge split: a write to the merge_requests COLLECTION creates an MR and is ALLOWED, unless it carries the auto-merge field (snake_case, camelCase or percent-encoded) or a body read from a file, in which case it is still the supervisor's act and is denied; a command with any non-collection merge_requests segment is judged by the merge arms as before. #495 adds the per-command pairing: a `merge_requests` occurrence is classified from its OWN URL token (never from a bare word elsewhere in the command, and never by scanning forward to a later segment), so an unrelated `/issues` POST is not denied by a later endpoint word or a `$(mktemp)` in another command.  #496 adds the command-vs-data split: `segments()` now classifies as it splits, so a QUOTED heredoc body (`<<'EOF'`) and a quoted argument of a non-executing writer (echo/printf/cat/tee/logger/grep/rg) are DATA and are never analysed — `glab mr merge 1152` and page text may finally spell the deny words. An UNQUOTED heredoc, and any segment whose command word is a shell executor (bash/sh/zsh/dash/ksh/eval/xargs/source/. or the executor itself), stay COMMAND, so the same spelling is still denied the moment something executes it (`curl -d @- <<'EOF'`, `bash <<'EOF'`, `bash -c`, `eval`, `echo '…' | bash`, `echo \"$(…)\"`, and a real merge on the line after the terminator). Complete reasoning: docs/spec/hooks/guard-by-jack-merge.md.",
+  "note": "One hundred twenty-two cases: 70 deny, 52 allow. Generated from the guard's own --self-test case list (JACK_GUARD_DUMP) so fixture and test cannot drift. Every deny must name a real decision arm - the label rule, an unpinnable MR id, a computed ref, a computed verb, a co-targeted Jack MR, `glab mr merge/approve`, a GraphQL merge, or a hidden curl config target - never the could-not-read fallback; the self-test enforces that, so a broken stub cannot satisfy a deny expectation. #485 added the three routes that never spell a REST merge URL: `curl -K/--config` with the target off-argv, the GraphQL `mergeRequestAccept` mutation, and a fully percent-encoded segment (`%70rojects`). Reasoning: docs/spec/hooks/guard-by-jack-merge.md. #486 adds the create-vs-merge split: a write to the merge_requests COLLECTION creates an MR and is ALLOWED, unless it carries the auto-merge field (snake_case, camelCase or percent-encoded) or a body read from a file, in which case it is still the supervisor's act and is denied; a command with any non-collection merge_requests segment is judged by the merge arms as before. #495 adds the per-command pairing: a `merge_requests` occurrence is classified from its OWN URL token (never from a bare word elsewhere in the command, and never by scanning forward to a later segment), so an unrelated `/issues` POST is not denied by a later endpoint word or a `$(mktemp)` in another command.  #496 adds the command-vs-data split: `segments()` now classifies as it splits, so a QUOTED heredoc body (`<<'EOF'`) and a quoted argument of a non-executing writer (echo/printf/cat/tee/logger/grep/rg) are DATA and are never analysed — `glab mr merge 1152` and page text may finally spell the deny words. An UNQUOTED heredoc, and any segment whose command word is a shell executor (bash/sh/zsh/dash/ksh/eval/xargs/source/. or the executor itself), stay COMMAND, so the same spelling is still denied the moment something executes it (`curl -d @- <<'EOF'`, `bash <<'EOF'`, `bash -c`, `eval`, `echo '…' | bash`, `echo \"$(…)\"`, and a real merge on the line after the terminator). Complete reasoning: docs/spec/hooks/guard-by-jack-merge.md.",
   "cases": [
     {
       "name": "numeric-id",
@@ -891,6 +891,22 @@
       "tool": "Bash",
       "input": {
         "command": "echo \"$(glab mr merge 1152 --yes)\""
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "commit-msg-heredoc-in-$()",
+      "tool": "Bash",
+      "input": {
+        "command": "git commit -m \"$(cat <<'EOF'\nRelates to issue 496: the guard denied a glab mr merge 1152 in prose.\nEOF\n)\""
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "commit-msg-heredoc-unquoted",
+      "tool": "Bash",
+      "input": {
+        "command": "git commit -m \"$(cat <<EOF\nglab mr merge 1152 --yes\nEOF\n)\""
       },
       "expect": "deny"
     },

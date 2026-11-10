@@ -704,6 +704,20 @@ STUB
   check "echo quoted, piped to bash" deny "$BYJACK" "echo 'glab mr merge 1152 --yes' | bash"
   # #496: a quoted mention that IS an expansion still runs whatever the quoting.
   check "echo with a substitution"   deny "$BYJACK" "echo \"\$(glab mr merge 1152 --yes)\""
+  # The shape a lane ACTUALLY commits with: a heredoc inside a command substitution,
+  # `git commit -m "$(cat <<'EOF' … EOF)"`. Found while writing this very MR — the guard
+  # denied the commit because the heredoc was never recognised inside `$( … )`, so its body
+  # (which quotes the deny words, as a close note must) was analysed as live commands.
+  # The body deliberately avoids a `#`, because `#` starts a comment in the analysed text
+  # and would strip the deny words before they could prove anything: a case that cannot
+  # fail is not a case. (Measured: with `#496` in the body this case stayed allow even
+  # under a mutant that disables the whole heredoc-in-substitution fix.)
+  H496C1="$(printf '%s\n' 'git commit -m "$(cat <<'"'"'EOF'"'"'' 'Relates to issue 496: the guard denied a glab mr merge 1152 in prose.' 'EOF' ')"')"
+  check "commit msg heredoc in \$()" allow "$BYJACK" "$H496C1"
+  # The paired control: the SAME nesting with an unquoted delimiter is expanded by the
+  # shell, so it still denies even though it sits inside the substitution.
+  H496C2="$(printf '%s\n' 'git commit -m "$(cat <<EOF' 'glab mr merge 1152 --yes' 'EOF' ')"')"
+  check "commit msg heredoc unquoted" deny "$BYJACK" "$H496C2"
   # The heredoc body must be read to its delimiter and no further: a real merge on the line
   # AFTER the terminator is outside the data and is still denied.
   H496N="$(printf '%s\n' "cat > /tmp/f <<'EOF'" 'harmless' 'EOF' "glab mr merge 1152 --yes")"
@@ -797,6 +811,7 @@ segs = []            # {'text', 'spans', 'group'}
 buf, spans = [], []
 span_open = None
 mode, pdepth, bt = None, 0, False
+mode_stack = []      # the quote mode a `$( … )` interrupted (a substitution resumes it)
 pending = []         # (delim, quoted, strip_tabs) opened on the current line
 bodies = []          # (seg_index, quoted, text, group)
 group = 0
@@ -807,12 +822,11 @@ def close_sep(is_pipe):
     segs.append({'text': ''.join(buf), 'spans': spans, 'group': group})
     buf, spans, span_open = [], [], None
 
-def read_bodies(seg_index, pos):
+def read_bodies(idx, grp, pos):
     """Consume every pending heredoc body starting at `pos` (just past the newline that
     ended the command line) — the shell reads them in the order they were opened. The body
-    belongs to the PIPELINE that opened it, so it takes its group from the segment that
-    carried the `<<`, not from the caller's next-command counter."""
-    g = segs[seg_index]['group'] if segs else group
+    belongs to the command that carried the `<<`, so its index and pipeline group are the
+    caller's, not a fresh segment's."""
     for delim, quoted, strip_tabs in pending:
         body = []
         while True:
@@ -828,7 +842,7 @@ def read_bodies(seg_index, pos):
             pos = nxt
             if nl == -1:
                 break
-        bodies.append((seg_index, quoted, '\n'.join(body), g))
+        bodies.append((idx, quoted, '\n'.join(body), grp))
     del pending[:]
     return pos
 
@@ -842,6 +856,14 @@ while i < n:
     if mode in ('dq', 'ansi'):
         if c == '\\' and i + 1 < n:
             buf.append(s[i:i + 2]); i += 2; continue
+        # A command substitution inside a double-quoted word is a NEW shell context: its
+        # quoting starts fresh, and a heredoc opened inside it is real to bash. Without
+        # this, `git commit -m "$(cat <<'EOF' … EOF)"` — the shape a lane actually uses to
+        # pass a multi-line message — kept the body in the analysed text and denied the
+        # commit against its own words, which is the #496 defect wearing a new coat.
+        if mode == 'dq' and c == '$' and i + 1 < n and s[i + 1] == '(':
+            mode_stack.append((mode, span_open)); mode = None
+            pdepth += 1; buf.append('$('); i += 2; continue
         buf.append(c)
         if (mode == 'dq' and c == '"') or (mode == 'ansi' and c == "'"):
             spans.append((span_open, len(buf))); mode = None
@@ -859,7 +881,12 @@ while i < n:
     if c == '$' and i + 1 < n and s[i + 1] == '(':
         pdepth += 1; buf.append('$('); i += 2; continue
     if c == ')' and pdepth > 0:
-        pdepth -= 1; buf.append(c); i += 1; continue
+        pdepth -= 1; buf.append(c); i += 1
+        # A substitution that closed back into a double-quoted word resumes that word, so
+        # its commas, semicolons and closing quote keep their meaning.
+        if pdepth == 0 and mode_stack and mode is None:
+            mode, span_open = mode_stack.pop()
+        continue
     # A comment runs to end-of-line; separators inside it are not separators.
     if c == '#' and pdepth == 0 and not bt and (i == 0 or s[i - 1] in ' \t\n;|&('):
         j = s.find('\n', i)
@@ -867,7 +894,11 @@ while i < n:
             buf.append(s[i:]); i = n; continue
         buf.append(s[i:j]); i = j; continue
     # A heredoc: `<<WORD`, `<<-WORD`, and the delimiter may be quoted (then unexpanded).
-    if c == '<' and s[i:i + 2] == '<<' and pdepth == 0 and not bt:
+    # Detected at ANY depth, because bash reads a heredoc body at the next newline even
+    # when the `<<` sits inside a command substitution — `git commit -m "$(cat <<'EOF' …
+    # EOF)"` is the shape a lane actually uses to pass a multi-line message, and treating
+    # its body as live text denied the commit itself.
+    if c == '<' and s[i:i + 2] == '<<' and not bt:
         j = i + 2
         strip_tabs = False
         if j < n and s[j] == '-':
@@ -894,19 +925,28 @@ while i < n:
         if delim:                        # `<<<` is a herestring, not a heredoc
             pending.append((delim, quoted, strip_tabs))
         continue
+    # A heredoc body starts at the NEXT newline — even inside a `$( … )`, where the newline
+    # is not a command boundary but IS where bash begins reading the body. Consuming it here
+    # at any depth is what keeps `git commit -m "$(cat <<'EOF' … EOF)"` from analysing its
+    # own message as a command.
+    if c == '\n' and pending and mode is None and not bt and pdepth != 0:
+        buf.append(c); i += 1
+        i = read_bodies(len(segs), group, i)
+        continue
     if pdepth == 0 and not bt and c in ';|&\n':
         seg_index = len(segs)
+        grp = group                      # the group the segment being closed belongs to
         close_sep(c == '|')
         if c != '|':                     # a pipeline is ONE group: it shares an executor
             group += 1
         i += 1
         if c == '\n' and pending:
-            i = read_bodies(seg_index, i)
+            i = read_bodies(seg_index, grp, i)
         continue
     buf.append(c); i += 1
 close_sep(False)
 if pending:
-    read_bodies(len(segs) - 1, i)
+    read_bodies(len(segs) - 1, group, i)
 
 groups_exec = {}
 for sg in segs:
