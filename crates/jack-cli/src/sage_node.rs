@@ -1982,6 +1982,11 @@ pub(crate) fn ensure() -> Result<String, String> {
     // gate line (not only --debug) for the fallback arms. Both the owner branch and the attacher
     // branch assign this before any read, so it needs no initial value.
     let mut judge_choice: judge_server::JudgeModelChoice;
+    // #505: the `OLLAMA_LLM_LIBRARY` the RUNNING node actually carries. It starts as the plan-time
+    // fit's answer and is replaced only when this process restarts the node (an installed/started
+    // runtime, or a derivative tag). The gate-ON placement line reports this, not a decision the
+    // node was never booted with.
+    let mut judge_library_effective: Option<String>;
     // #448: did this process MEASURE that recall has a semantic tier? `None` is "no record" (an
     // attacher joined a node whose sentinel predates the embed record); then the shipped
     // provisioning behaviour is kept rather than inventing a verdict.
@@ -2055,12 +2060,17 @@ pub(crate) fn ensure() -> Result<String, String> {
         // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
         let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
         let judge_library = placement_plan.judge_library();
+        judge_library_effective = judge_library.map(str::to_string);
         // #505 judge half: what the fit wants the node to build. The first boot below deliberately
         // carries the STOCK tag: the managed Ollama has not answered yet, so a derived tag cannot
         // be known to exist, and booting onto a missing tag would leave SAGE's `EnsureJudgeModel`
         // with nothing to load. `prepare_managed_judge` creates/verifies the derivative once the
         // engine answers and asks for the single restart that applies it.
         let judge_intent = judge_server::judge_model_choice(&placement_plan);
+        // #505 fresh install: the plan-time probe can run BEFORE SAGE installs its managed engine,
+        // so `Unverified` is "not yet knowable", not "no GPU". Re-probe the now-installed engine
+        // after provisioning and re-derive the decision (see `prepare_managed_judge`).
+        let reprobe_judge = placement_plan.target(ModelKind::Judge) == Target::Unverified;
         // The first boot carries the stock tag; keep the plan's reason so the normal gate line
         // explains a non-GPU fallback even when the derived tag is never attempted.
         judge_choice = judge_server::JudgeModelChoice {
@@ -2111,15 +2121,22 @@ pub(crate) fn ensure() -> Result<String, String> {
         {
             match sentinel_addr(&home) {
                 Some(addr) => {
-                    match prepare_managed_judge(&addr, &home, judge_library, &judge_intent) {
+                    match prepare_managed_judge(
+                        &addr,
+                        &home,
+                        judge_library,
+                        &judge_intent,
+                        reprobe_judge,
+                    ) {
                         Ok(setup) => {
-                            judge_choice.model = setup.model;
+                            judge_choice = setup.choice;
+                            judge_library_effective = setup.library.clone();
                             if setup.restart {
                                 if let Err(e) = restart_node_for_judge(
                                     &home,
                                     rerank_max_candidates,
-                                    judge_library,
-                                    setup.model.name(),
+                                    setup.library.as_deref(),
+                                    judge_choice.model.name(),
                                     rerank_target.as_ref(),
                                 ) {
                                     if let Some(server) = take_embed_local() {
@@ -2139,12 +2156,39 @@ pub(crate) fn ensure() -> Result<String, String> {
                 None => Err("the node sentinel carries no address".to_string()),
             }
         } else {
-            if judge_server::gate_enabled() && embed_up == Some(false) {
-                judge_line(
-                    "jack: no semantic embedding tier and no explicit gate opt-in — SAGE's judge \
-                     provisioning is skipped this run; the node's own gate report stands"
-                        .to_string(),
+            // #448: provisioning is skipped only for a measured no-tier install with no explicit
+            // opt-in, but the CHEAP decision is NOT coupled to the 900 s install/start stream
+            // (#505). Re-probe whatever engine is already on disk and, when the fit says GPU and
+            // the engine answers, create the derivative; otherwise the normal line still names the
+            // effective tag and why. No install/start route runs here.
+            if judge_server::gate_enabled() {
+                let setup = decide_judge_model_where(
+                    &home,
+                    &judge_intent,
+                    judge_library,
+                    reprobe_judge,
+                    false,
+                    true,
                 );
+                judge_choice = setup.choice;
+                judge_library_effective = setup.library.clone();
+                if setup.restart {
+                    if let Err(e) = restart_node_for_judge(
+                        &home,
+                        rerank_max_candidates,
+                        setup.library.as_deref(),
+                        judge_choice.model.name(),
+                        rerank_target.as_ref(),
+                    ) {
+                        if let Some(server) = take_embed_local() {
+                            let _ = server.stop();
+                        }
+                        if let Some(server) = jack_rerank.take() {
+                            server.stop();
+                        }
+                        return Err(e);
+                    }
+                }
             }
             Ok(())
         };
@@ -2181,6 +2225,7 @@ pub(crate) fn ensure() -> Result<String, String> {
         for line in placement_plan.debug_lines() {
             placement_debug(&line);
         }
+        judge_library_effective = placement_plan.judge_library().map(str::to_string);
         // #505 judge half: an attacher starts and provisions nothing, but its health probe must
         // ask for the tag the OWNER's node was booted with, not this process's plan. The sentinel
         // records the owner's choice; an absent/older record reads as the stock tag. The plan's
@@ -2205,7 +2250,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             &home,
             &addr,
             judge_prep,
-            placement_plan.judge_library(),
+            judge_library_effective.as_deref(),
             &judge_choice,
         );
     }
@@ -2757,13 +2802,16 @@ fn seed_managed_judge_model(home: &Path) {
     }
 }
 
-/// What the judge prep leaves the caller: the tag the node should build and whether the boot it
-/// is currently running must be repeated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the judge prep leaves the caller: the tag the node should build, why, the runner library
+/// that applies to it, and whether the boot it is currently running must be repeated.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct JudgeSetup {
-    /// The model the next boot should build.
-    model: judge_server::JudgeModel,
-    /// Whether the node must be restarted for `model` (and/or the runtime change) to take effect.
+    /// The tag the next boot should build AND the reason it won (carried onto the normal line).
+    choice: judge_server::JudgeModelChoice,
+    /// The `OLLAMA_LLM_LIBRARY` the (re)started node carries. The plan-time library is kept when
+    /// no restart happens: a running node's environment cannot be changed under it.
+    library: Option<String>,
+    /// Whether the node must be restarted for `choice` (and/or the runtime change) to take effect.
     restart: bool,
 }
 
@@ -2788,11 +2836,18 @@ struct JudgeSetup {
 /// (`judge_library`, from the #505 fit calculation — `cpu`, a CUDA runner, or `None` when the
 /// device could not be probed). A mismatch is restarted through the node's own `start-ollama`
 /// route (see [`restart_adopted_ollama`]).
+///
+/// `reprobe` is the FRESH-INSTALL half (#505): when the plan-time device inventory was
+/// `Unavailable` because SAGE's managed engine did not exist yet, the fit could not decide and the
+/// plan kept the stock tag. The runtime is installed/started above, so its
+/// `<SAGE_HOME>/ollama/lib/ollama/llama-server` is now on disk; re-derive the decision from a probe
+/// of the engines that exist NOW rather than trusting a probe that predated every engine.
 fn prepare_managed_judge(
     addr: &str,
     home: &Path,
     judge_library: Option<&str>,
     intent: &judge_server::JudgeModelChoice,
+    reprobe: bool,
 ) -> Result<JudgeSetup, String> {
     let (code, body) = http_request_operator(
         addr,
@@ -2956,11 +3011,179 @@ fn prepare_managed_judge(
     // so the derived tag can be checked/created. #505: the derived model is attempted only after
     // the engine is reachable, and a failure falls back to the stock tag loudly rather than
     // failing the session.
-    let setup = ensure_judge_model(home, intent);
-    Ok(JudgeSetup {
-        model: setup.model,
-        restart: runtime_changed || setup.restart,
-    })
+    Ok(decide_judge_model(
+        home,
+        intent,
+        judge_library,
+        reprobe,
+        runtime_changed,
+    ))
+}
+
+/// Decide the model, report it on the normal stream, and (for a GPU fit) ensure the derived tag.
+///
+/// The #505 fresh-install fix lives here: the plan-time inventory can be empty because SAGE's
+/// managed engine is installed only AFTER the first boot, so `reprobe` re-runs the SAME fit against
+/// the engines that exist now (the managed `llama-server` included). It is called from both arms of
+/// the provisioning decision, so the cheap decision is never coupled to the 900 s install/start
+/// stream: a skipped provisioning still re-probes and still creates the derivative when the engine
+/// is already on disk and answering.
+///
+/// `runtime_changed` is whether the CALLER must restart anyway (the runtime was installed/started);
+/// the returned `restart` is the union with a derivative that must be applied.
+fn decide_judge_model(
+    home: &Path,
+    plan_intent: &judge_server::JudgeModelChoice,
+    plan_library: Option<&str>,
+    reprobe: bool,
+    runtime_changed: bool,
+) -> JudgeSetup {
+    decide_judge_model_where(
+        home,
+        plan_intent,
+        plan_library,
+        reprobe,
+        runtime_changed,
+        false,
+    )
+}
+
+/// [`decide_judge_model`] plus the skip context (#448): when the runtime was deliberately not
+/// prepared, the stock decision names that on the normal line instead of only the fit reason.
+fn decide_judge_model_where(
+    home: &Path,
+    plan_intent: &judge_server::JudgeModelChoice,
+    plan_library: Option<&str>,
+    reprobe: bool,
+    runtime_changed: bool,
+    skipped: bool,
+) -> JudgeSetup {
+    let (mut intent, reprobed_library) = if reprobe {
+        reprobe_judge_intent(home, plan_intent, plan_library)
+    } else {
+        (plan_intent.clone(), plan_library.map(str::to_string))
+    };
+    if intent.model == judge_server::JudgeModel::Derived {
+        // A derivative is only ever created against an engine that ANSWERS *and* — on the skip
+        // path, where `prepare_managed_judge` did not establish ownership — one this install can
+        // prove is its own (#509). Asking `/api/tags` first also bounds the wait at the liveness
+        // probe, so a wedged or absent endpoint cannot spend the 180 s create budget on a
+        // keyword-only install (#448's 300 s-turn defect).
+        let mut refusal: Option<String> = None;
+        if skipped {
+            match managed_ollama_ownership(home) {
+                ServiceOwnership::Ours => {}
+                ServiceOwnership::Foreign => {
+                    refusal = Some(foreign_managed_ollama_reason(home));
+                }
+                ServiceOwnership::Start => {
+                    refusal = Some(format!(
+                        "the managed Ollama at {} is not answering and this run did not start it, \
+                         so the GPU-first tag {} was not attempted; SAGE's stock tag {} auto-fits \
+                         the offload",
+                        managed_judge_url(home),
+                        judge_server::JUDGE_GPU_MODEL,
+                        judge_server::JUDGE_MODEL
+                    ));
+                }
+            }
+        }
+        if refusal.is_none()
+            && !judge_server::managed_ollama_answers(
+                &managed_judge_url(home),
+                JUDGE_LIVENESS_TIMEOUT,
+            )
+        {
+            refusal = Some(format!(
+                "the managed Ollama at {} is not answering, so the GPU-first tag {} was not \
+                 attempted; SAGE's stock tag {} auto-fits the offload",
+                managed_judge_url(home),
+                judge_server::JUDGE_GPU_MODEL,
+                judge_server::JUDGE_MODEL
+            ));
+        }
+        if let Some(reason) = refusal {
+            let reason = stock_reason_with(reason.as_str(), skipped);
+            intent = judge_server::JudgeModelChoice {
+                model: judge_server::JudgeModel::Stock,
+                reason,
+            };
+        }
+    } else if skipped {
+        let reason = stock_reason_with(intent.reason.as_str(), true);
+        intent.reason = reason;
+    }
+    let (choice, derived_restart) = ensure_judge_model(home, &intent);
+    let restart = runtime_changed || derived_restart;
+    // Only a restart can put the re-probed library on the node. Without one, the running node
+    // keeps the plan-time environment, so report what it was actually booted with.
+    let library = if restart {
+        reprobed_library
+    } else {
+        plan_library.map(str::to_string)
+    };
+    JudgeSetup {
+        choice,
+        library,
+        restart,
+    }
+}
+
+/// Re-run the #505 fit now that SAGE's managed engine may exist on disk.
+///
+/// Only called when the plan-time target was [`Target::Unverified`] (the probe ran before any
+/// engine existed). If the re-probe still finds nothing to run, the plan-time decision stands
+/// unchanged. Otherwise the same requests/overrides are re-planned and the new reason is carried
+/// out, so the normal line explains a CPU/unprobeable/fits decision with the CURRENT device state.
+fn reprobe_judge_intent(
+    home: &Path,
+    plan_time: &judge_server::JudgeModelChoice,
+    plan_library: Option<&str>,
+) -> (judge_server::JudgeModelChoice, Option<String>) {
+    let (devices, inventory) = probe_devices(home);
+    if inventory == Inventory::Unavailable {
+        return (plan_time.clone(), plan_library.map(str::to_string));
+    }
+    let rerank_request = ModelRequest {
+        gpu_capable: RerankLocation::locate().is_ok(),
+        ..ModelKind::Rerank.request()
+    };
+    let plan = placement::plan(
+        &[
+            ModelKind::Judge.request(),
+            ModelKind::Embed.request(),
+            rerank_request,
+        ],
+        &devices,
+        inventory,
+        &Overrides::from_env(),
+    );
+    for line in plan.debug_lines() {
+        placement_debug(&line);
+    }
+    let intent = judge_server::judge_model_choice(&plan);
+    judge_debug(&format!(
+        "jack: re-probed the devices after SAGE's managed Ollama became available ({} GPU \
+         device(s)); judge model decision: {} — {}",
+        plan.devices().len(),
+        intent.name(),
+        intent.reason
+    ));
+    (intent, plan.judge_library().map(str::to_string))
+}
+
+/// The STOCK decision with the skip context appended (#505 requirement 2): the normal stream must
+/// name the effective tag and why, including "provisioning was skipped", without `--debug`.
+fn stock_reason_with(reason: &str, skipped: bool) -> String {
+    if skipped {
+        format!(
+            "{reason}; judge provisioning was skipped this run (no semantic embedding tier and no \
+             explicit {} opt-in)",
+            judge_server::GATE_ENV
+        )
+    } else {
+        reason.to_string()
+    }
 }
 
 /// Ask the node to spawn its managed Ollama (the route first-run provisioning already uses).
@@ -3019,23 +3242,27 @@ fn managed_judge_url(home: &Path) -> String {
 /// #505 judge half: make sure the node's next boot can build the derived GPU-first judge model.
 ///
 /// Only a GPU placement wants the derivative. Every other arm — a CPU fit, an unprobeable device
-/// inventory — keeps SAGE's stock tag and records the reason (carried into the normal gate line by
-/// [`judge_placement_line`]). When the derivative is wanted, the tag is checked against the
+/// inventory — keeps SAGE's stock tag and records the reason. BOTH outcomes are printed on the
+/// NORMAL stream (`judge_line`), because "stock vs derived and why" is a supervisor-visible
+/// decision, not a `--debug` detail. When the derivative is wanted, the tag is checked against the
 /// managed Ollama's own `/api/tags`, then its `/api/show` parameters; an existing tag is recreated
 /// only when its `num_gpu`/`num_ctx` differ. A create/verify FAILURE is never fatal to the session:
 /// it falls back to the stock tag with a loud line, because a stock judge that runs beats a derived
 /// judge that stops the turn from starting.
-fn ensure_judge_model(home: &Path, intent: &judge_server::JudgeModelChoice) -> JudgeSetup {
+///
+/// Returns the choice (model + reason for the gate-ON line) and whether applying it needs the one
+/// node restart.
+fn ensure_judge_model(
+    home: &Path,
+    intent: &judge_server::JudgeModelChoice,
+) -> (judge_server::JudgeModelChoice, bool) {
     if intent.model != judge_server::JudgeModel::Derived {
-        judge_debug(&format!(
-            "jack: keeping SAGE's stock judge model {} — {}",
-            judge_server::JUDGE_MODEL,
-            intent.reason
-        ));
-        return JudgeSetup {
+        let choice = judge_server::JudgeModelChoice {
             model: judge_server::JudgeModel::Stock,
-            restart: false,
+            reason: intent.reason.clone(),
         };
+        judge_line(stock_judge_line(&choice));
+        return (choice, false);
     }
 
     let url = managed_judge_url(home);
@@ -3052,37 +3279,58 @@ fn ensure_judge_model(home: &Path, intent: &judge_server::JudgeModelChoice) -> J
                     intent.reason
                 ));
             } else {
-                judge_debug(&format!(
-                    "jack: the GPU-first judge model {} is already present in SAGE's managed \
-                     Ollama; not recreating it",
-                    judge_server::JUDGE_GPU_MODEL
+                judge_line(format!(
+                    "jack: SAGE's memory judge uses the derived GPU-first tag {} (num_gpu={}, \
+                     num_ctx={}; already present in SAGE's managed Ollama) — {}",
+                    judge_server::JUDGE_GPU_MODEL,
+                    judge_server::JUDGE_GPU_LAYERS,
+                    judge_server::JUDGE_GPU_NUM_CTX,
+                    intent.reason
                 ));
             }
             judge_debug(&format!(
                 "jack: restarting the SAGE node once so it builds {}",
                 judge_server::JUDGE_GPU_MODEL
             ));
-            JudgeSetup {
-                model: judge_server::JudgeModel::Derived,
+            (
+                judge_server::JudgeModelChoice {
+                    model: judge_server::JudgeModel::Derived,
+                    reason: intent.reason.clone(),
+                },
                 // The first boot always carried the stock tag; applying the derivative IS the
                 // restart's purpose.
-                restart: true,
-            }
+                true,
+            )
         }
         Err(reason) => {
-            judge_line(format!(
-                "jack: could not create or verify the GPU-first judge model {} in SAGE's managed \
-                 Ollama ({reason}); keeping SAGE's stock judge model {} (auto-fit) — {}",
+            let failure = format!(
+                "could not create or verify the GPU-first judge model {} in SAGE's managed Ollama \
+                 ({reason}); SAGE's stock tag {} auto-fits the offload — {}",
                 judge_server::JUDGE_GPU_MODEL,
                 judge_server::JUDGE_MODEL,
                 intent.reason
-            ));
-            JudgeSetup {
+            );
+            let choice = judge_server::JudgeModelChoice {
                 model: judge_server::JudgeModel::Stock,
-                restart: false,
-            }
+                reason: failure.clone(),
+            };
+            judge_line(format!(
+                "jack: keeping SAGE's stock judge model — {failure}"
+            ));
+            (choice, false)
         }
     }
+}
+
+/// The NORMAL-line spelling of a STOCK decision (#505 requirement 2). Pure, so the line's contract
+/// — effective tag, decision, and reason — is a unit test rather than a formatting assertion
+/// against a live run.
+fn stock_judge_line(choice: &judge_server::JudgeModelChoice) -> String {
+    format!(
+        "jack: SAGE's memory judge keeps the stock tag {} (auto-fit offload) — {}",
+        choice.name(),
+        choice.reason
+    )
 }
 
 /// The judge tag the OWNER told the running node to build, from the sentinel's `judge` record
@@ -6116,6 +6364,59 @@ mod tests {
             line.contains("autodetect"),
             "the normal line must still say the engine autodetects: {line}"
         );
+    }
+
+    /// #505 requirement 2: a STOCK decision is a NORMAL line (not `--debug`) that names the
+    /// EFFECTIVE tag, the decision, and the reason — including the skip context when the runtime
+    /// was deliberately not provisioned (#448). The negative fresh-install arm prints exactly this.
+    #[test]
+    fn the_normal_stock_decision_names_the_effective_tag_and_reason() {
+        use jack_sage::placement::{self, Backend, GpuDevice};
+        let devices = [GpuDevice {
+            index: 0,
+            name: "test-gpu".to_string(),
+            backend: Backend::Cuda,
+            total_mib: 128,
+            free_mib: 128,
+            compute: Some((5, 0)),
+        }];
+        let plan = placement::plan(
+            &[ModelKind::Judge.request()],
+            &devices,
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        let choice = judge_server::judge_model_choice(&plan);
+        let line = stock_judge_line(&choice);
+        assert!(line.contains(judge_server::JUDGE_MODEL), "{line}");
+        assert!(
+            !line.contains(judge_server::JUDGE_GPU_MODEL),
+            "a stock decision must not name the derived tag as effective: {line}"
+        );
+        assert!(line.contains("stock tag"), "{line}");
+        assert!(
+            line.contains("does not fit") && line.contains("942 MiB needed"),
+            "the line must carry the COMPUTED CPU-fit reason: {line}"
+        );
+
+        // The skip context (#448) rides the same line, so "provisioning skipped" is never silent.
+        let skipped_reason = stock_reason_with(choice.reason.as_str(), true);
+        assert!(skipped_reason.contains("does not fit"), "{skipped_reason}");
+        assert!(
+            skipped_reason.contains("provisioning was skipped"),
+            "{skipped_reason}"
+        );
+        assert!(
+            skipped_reason.contains(judge_server::GATE_ENV),
+            "the skip reason must name the switch it honoured: {skipped_reason}"
+        );
+        let skipped_choice = judge_server::JudgeModelChoice {
+            model: choice.model,
+            reason: skipped_reason,
+        };
+        let line = stock_judge_line(&skipped_choice);
+        assert!(line.contains(judge_server::JUDGE_MODEL), "{line}");
+        assert!(line.contains("provisioning was skipped"), "{line}");
     }
 
     /// #505: the judge's runner library is the PLACEMENT's answer, not a fixed CPU pin. A GPU
