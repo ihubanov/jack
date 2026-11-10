@@ -69,6 +69,11 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 /// #519: the memory queue was renamed `/review` → `/review-queue` because the old name silently
 /// shadowed the bundled `review` skill. The one-line hint keeps the old name discoverable and says
 /// where it now goes.
+///
+/// #530 adds the first **editing-key** clause: `Ctrl-U` had no binding, and the tester's reflex on
+/// a long line cost a whole Backspace run each time. Only keys that really work are named — the
+/// kill (`ctrl+u`), the word motions (`ctrl+left`/`ctrl+right`), and `Home`/`End`. The readline
+/// partner `Ctrl-K` is deliberately absent: that chord stops the background agents (#371).
 // gated: the reply is only spoken by the interactive (tui) surface; a default-feature build has
 // no caller and `-D warnings` refuses a dead function. `test` keeps the registry check.
 #[cfg(any(test, feature = "tui"))]
@@ -77,7 +82,9 @@ pub(crate) fn help_text() -> String {
     format!(
         "/help — implemented: {}, plus loaded skills. Any other /word is refused by Jack \
          (named unimplemented); it is never sent to the model. The memory review queue is \
-         /review-queue (formerly /review); /review now runs the bundled review skill.",
+         /review-queue (formerly /review); /review now runs the bundled review skill. \
+         Editing keys: ctrl+u deletes from the cursor back to the start of the line, \
+         ctrl+left/ctrl+right move by word, Home/End jump to the start or end of the input.",
         names.join(", ")
     )
 }
@@ -220,6 +227,25 @@ mod tests {
         assert!(!interactive_builtins().any(|name| name == "review"));
         assert!(help_text().contains("/review-queue"));
         assert!(help_text().contains("formerly /review"));
+    }
+
+    /// #530: `/help` names the editing keys that really work, so a reflex `Ctrl-U` on a long line
+    /// is discoverable. Only wired keys are named — the kill, the word motions and `Home`/`End` —
+    /// and the readline partner `Ctrl-K` is absent because that chord stops background agents
+    /// (#371), which is exactly the kind of dead key the help must not advertise (#145/T-50).
+    #[test]
+    fn the_help_names_the_editing_keys_that_work() {
+        let help = help_text();
+        assert!(
+            help.contains("ctrl+u"),
+            "the kill-to-line-start key is unnamed: {help}"
+        );
+        assert!(help.contains("ctrl+left/ctrl+right"), "the word motions");
+        assert!(help.contains("Home/End"));
+        assert!(
+            !help.contains("ctrl+k"),
+            "`ctrl+k` stops background agents (#371); /help must not advertise it as a kill"
+        );
     }
 
     /// #519: the registry-level guard. A built-in whose name equals a bundled skill's silently

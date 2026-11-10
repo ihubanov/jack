@@ -39,13 +39,17 @@
 //!      one `Ctrl-C` hints, two within ~800 ms exit; `Ctrl-D` exits an empty composer but not a
 //!      non-empty one;
 //!  23. **`/help` tells the truth** (#212) — it names the refusal the user will see and no longer
-//!      claims "no other slash command is built yet".
+//!      claims "no other slash command is built yet"; since #530 it also names the editing keys
+//!      that really work.
 //!  24. **the reply STREAMS** (#229) — against a gateway that streams the answer as deltas ~300 ms
 //!      apart: the call renders before its result, a mid-stream capture shows a prefix only, and the
 //!      finished transcript carries the answer exactly once (no whole-turn replay).
 //!  36. **the streaming tail is clipped to its last complete line** (T-18, spec §4.2/§13.4) — while a
 //!      turn streams the partial final line is hidden (so the wrapped tail cannot re-wrap mid-word),
 //!      and the whole message is drawn on completion.
+//!  86. **`Ctrl-U` kills to the start of its line** (#530, spec §3.2) — the composer clears back to
+//!      the caret's line start and no further: the prefix the caret moved over goes, the text after
+//!      the caret stays.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 //!
@@ -12342,5 +12346,88 @@ fn gate84_the_debug_sink_writes_the_turn_after_a_stop_gate_turn_end() {
             .any(|line| line.contains("request final_user")),
         "THE BUG: turn 2 wrote no model record after turn 1's stop-gate turn end; debug:\n{text}"
     );
+    sess.quit();
+}
+
+/// GATE 86 (#530) — `Ctrl-U` clears from the caret back to the **start of its line**, and no
+/// further.
+///
+/// THE row (J2 dogfood on build `9b83505e`): `Ctrl-U` did nothing, so clearing a long line was a
+/// long Backspace run — the tester's first reflex twice in one session. §3.2 names
+/// `cursor.deleteToLineStart()` and every readline shell clears on this chord.
+///
+/// Two halves, in the order the operator meets them:
+///   (a) the plain one — type a draft, press `Ctrl-U`, the composer no longer holds it;
+///   (b) the SHARP one — the kill takes the **prefix the caret has moved over** and stops at the
+///       caret. Type `GONE_530`, then `KEEP_530`, walk the caret back over `KEEP_530` with eight
+///       Lefts, press `Ctrl-U`: `GONE_530` must be gone and `KEEP_530` must SURVIVE. A `Ctrl-U`
+///       wired to a whole-buffer clear (the double-Esc `Composer::clear`, the obvious shortcut)
+///       removes BOTH and fails this half; a kill to the buffer's start rather than the caret
+///       fails it the other way, taking `KEEP_530` too.
+///
+/// **Non-coverage:** the multiline case (a `\n` in the buffer, so the caret's line start is not the
+/// buffer start) is graded by
+/// `jack_tui::composer::tests::kill_to_line_start_removes_only_the_current_lines_prefix` — a legacy
+/// pty cannot send `shift+Enter`, so a second line cannot be reached from here. On a single-line
+/// buffer "line start" and "buffer start" coincide, which is exactly why the unit test, not this
+/// gate, carries the line-confinement half.
+#[test]
+fn gate86_ctrl_u_clears_to_the_line_start_only() {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // (a) The plain half: a draft, then the kill.
+    const CTRLU_DRAFT: &str = "CTRLU_DRAFT_530";
+    for b in CTRLU_DRAFT.bytes() {
+        sess.send(&[b]);
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains(CTRLU_DRAFT)),
+        "the draft did not reach the composer, so the kill was never exercised; composer row = {:?}",
+        sess.composer_row()
+    );
+    sess.send(&[0x15]); // Ctrl-U
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_row().contains(CTRLU_DRAFT)),
+        "Ctrl-U did not clear the composer (#530); composer row = {:?}",
+        sess.composer_row()
+    );
+
+    // (b) The sharp half: the kill stops AT the caret, so the text after it survives.
+    const GONE: &str = "GONE_530";
+    const KEEP: &str = "KEEP_530";
+    for b in GONE.bytes().chain(KEEP.bytes()) {
+        sess.send(&[b]);
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains(KEEP)),
+        "the second draft did not reach the composer; composer row = {:?}",
+        sess.composer_row()
+    );
+    // One Left per char of `KEEP` parks the caret between `GONE_530` and `KEEP_530`.
+    for _ in 0..KEEP.len() {
+        sess.send(b"\x1b[D");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(&[0x15]); // Ctrl-U
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_row().contains(GONE)),
+        "Ctrl-U left the text BEFORE the caret in place — it must kill the prefix the caret has \
+         already moved over (#530); composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        sess.composer_row().contains(KEEP),
+        "Ctrl-U ate the text AFTER the caret too — the kill is wired to a whole-buffer clear (or \
+         to some end-of-buffer motion) instead of the caret's line start (#530); composer row = \
+         {:?}",
+        sess.composer_row()
+    );
+
     sess.quit();
 }

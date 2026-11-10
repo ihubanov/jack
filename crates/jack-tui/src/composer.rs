@@ -9,6 +9,11 @@
 //! T-11 (multiline), T-12 (history) and T-16 (double-Esc) all sit on this — do not re-implement a
 //! second caret.
 //!
+//! **#530** adds the one kill operation §3.2 names that was missing:
+//! [`Composer::kill_to_line_start`] (`Ctrl-U`). It is a **line** kill — the caret moves to the start
+//! of its physical line, never to offset 0 of a multiline buffer — and it is **operator-specified**
+//! from §3.2 plus the readline convention the issue cites, not observed from an external CLI.
+//!
 //! **T-12** adds the bounded input history here: [`Composer::remember`] records a submitted prompt,
 //! and [`Composer::history_prev`] / [`Composer::history_next`] walk it. The **empty-composer split**
 //! (issue #215) lives in the key reader, not here: the bare arrows SCROLL while the composer is
@@ -229,6 +234,27 @@ impl Composer {
         }
     }
 
+    /// Delete from the caret back to the **start of the current physical line** (`Ctrl-U`,
+    /// readline's `unix-line-discard`, #530). The caret lands on the line start; nothing before the
+    /// preceding `\n` is touched, so a multiline buffer keeps its earlier lines.
+    ///
+    /// **OPERATOR-SPECIFIED, not observed:** `docs/TUI_ARCHITECTURE_SPEC.md` §3.2 lists
+    /// `cursor.deleteToLineStart()` among the editor's "emacs-style kill operations", and the issue
+    /// cites the convention every readline shell follows. Note this is **not** [`Composer::home`]:
+    /// `home` moves to offset 0 of the WHOLE buffer, which on a multiline draft would eat the lines
+    /// above. The kill therefore computes the line start here (the same walk as
+    /// [`Composer::line_col`], whose column IS the distance back to the line start).
+    pub fn kill_to_line_start(&mut self) {
+        let (_, col) = self.line_col();
+        if col == 0 {
+            return;
+        }
+        let lo = self.byte_at(self.caret - col);
+        let hi = self.byte_at(self.caret);
+        self.text.replace_range(lo..hi, "");
+        self.caret -= col;
+    }
+
     /// Move the caret to the start of the line.
     pub fn home(&mut self) {
         self.caret = 0;
@@ -336,6 +362,44 @@ mod tests {
         assert_eq!(c.caret(), 4); // start of "bar"
         c.word_right();
         assert_eq!(c.caret(), 7); // end of "bar"
+    }
+
+    #[test]
+    fn kill_to_line_start_removes_only_the_current_lines_prefix() {
+        // #530 (spec §3.2 `deleteToLineStart`): readline's Ctrl-U — from the caret back to the
+        // start of THIS physical line, and no further.
+        let mut c = Composer::new();
+        c.set("hello world");
+        c.home();
+        for _ in 0..5 {
+            c.move_right(); // caret after "hello"
+        }
+        c.kill_to_line_start();
+        assert_eq!(c.text(), " world", "only the prefix up to the caret goes");
+        assert_eq!(c.caret(), 0, "the caret lands on the line start");
+
+        // Column 0 is a no-op: there is nothing to the line's start to kill.
+        c.kill_to_line_start();
+        assert_eq!(c.text(), " world");
+        assert_eq!(c.caret(), 0);
+
+        // The trap: `home()` is offset 0 of the WHOLE buffer, so a multiline buffer must keep the
+        // lines before the caret's line. Caret inside "two" → line 1, column 0 after the kill.
+        let mut m = Composer::new();
+        m.set("one\ntwo\nthree");
+        m.home();
+        for _ in 0..6 {
+            m.move_right(); // past "one\n" (4) and into "two" (col 2)
+        }
+        assert_eq!(m.line_col(), (1, 2));
+        m.kill_to_line_start();
+        assert_eq!(
+            m.text(),
+            "one\no\nthree",
+            "the first line survives the kill"
+        );
+        assert_eq!(m.line_col(), (1, 0), "the caret is at the start of line 1");
+        assert_eq!(m.caret(), 4, "line 1 start is offset 4, NOT offset 0");
     }
 
     #[test]
