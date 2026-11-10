@@ -2086,6 +2086,10 @@ pub(crate) fn ensure() -> Result<String, String> {
         if judge_server::gate_enabled()
             && may_provision_judge(embed_up, judge_server::gate_requested())
         {
+            // #524: the runtime is the larger artifact and the node's status reads it at boot, so
+            // place it FIRST; #522's model seed follows. Both are before the first `start_locked`,
+            // so the node never sees a missing runtime/model and never starts a network pull.
+            seed_managed_judge_runtime(&home);
             seed_managed_judge_model(&home);
         }
         if let Err(e) = start_locked(
@@ -2797,6 +2801,83 @@ fn seed_managed_judge_model(home: &Path) {
             "jack: could not seed the pinned judge model {} from {} ({reason}); refusing to link \
              it, so SAGE's own download remains the fallback",
             judge_server::JUDGE_MODEL,
+            source.display()
+        )),
+    }
+}
+
+/// The local SAGE-managed Ollama **runtime** trees that may already hold the pinned engine (#524).
+///
+/// The same two homes as [`judge_model_source_stores`]: the default config home of `$HOME` (the
+/// operator's runtime beside a `JACK_CONFIG_DIR`-isolated install) and of the OS account home (the
+/// shared runtime even when `$HOME` itself is the scratch isolation root). The install's OWN tree
+/// is handled by the seeder and is never a source; every source is read only (#509).
+fn judge_runtime_source_stores(home: &Path) -> Vec<PathBuf> {
+    let install = judge_server::managed_engine_root(home);
+    let mut sources: Vec<PathBuf> = Vec::new();
+    let mut push = |config_home: PathBuf| {
+        let runtime = config_home
+            .join("sage")
+            .join(judge_server::MANAGED_ENGINE_DIR);
+        if runtime != install && !sources.contains(&runtime) {
+            sources.push(runtime);
+        }
+    };
+    if let Some(home) = home_dir() {
+        push(jack_config::resolve_config_home(None, &home));
+    }
+    if let Some(real) = real_user_home() {
+        push(jack_config::resolve_config_home(None, &real));
+    }
+    sources
+}
+
+/// Seed the pinned managed-Ollama runtime into this install's SAGE home before the node can ask its
+/// `install-ollama` route to download it (#524), reporting what happened without ever failing
+/// session start.
+///
+/// The runtime is the 1.4 GB `ollama-linux-amd64.tar.zst` extraction. A second install on a machine
+/// that already has the SAME pinned engine should reuse it the way #522 reuses the judge model: a
+/// complete install tree is a no-op, and a local tree of the pinned version is placed by hardlink
+/// on one filesystem, digest-verified copy otherwise. The version is SAGE's own `engineRelease` pin,
+/// read from the SAGE binary rather than copied into a second constant; a local tree of another
+/// version is refused loudly. With no reusable local tree the node's download remains the fallback,
+/// and the normal line says so.
+fn seed_managed_judge_runtime(home: &Path) {
+    let sources = judge_runtime_source_stores(home);
+    let sage_bin = find_bin(home);
+    let install = judge_server::managed_engine_root(home);
+    match judge_server::seed_managed_ollama_runtime(home, &sources, sage_bin.as_deref()) {
+        judge_server::EngineSeed::Present => judge_debug(&format!(
+            "the managed-Ollama runtime is already in this install's SAGE home ({})",
+            install.display()
+        )),
+        judge_server::EngineSeed::Seeded {
+            source,
+            linked,
+            copied,
+            symlinked,
+            bytes,
+            version,
+        } => judge_line(format!(
+            "jack: seeded SAGE's managed Ollama runtime {version} into {} from {} ({bytes} bytes: \
+             {linked} hardlinked, {copied} copied, {symlinked} symlinked, digest-verified); \
+             install-ollama will not download it",
+            install.display(),
+            source.display()
+        )),
+        judge_server::EngineSeed::NoSource => judge_line(
+            "jack: downloading: no local pinned Ollama runtime to reuse — the node's \
+             install-ollama route will fetch it"
+                .to_string(),
+        ),
+        judge_server::EngineSeed::Unverifiable { reason } => judge_line(format!(
+            "jack: downloading: could not verify a local Ollama runtime ({reason}) — the node's \
+             install-ollama route will fetch it"
+        )),
+        judge_server::EngineSeed::Unusable { source, reason } => judge_line(format!(
+            "jack: downloading: the local Ollama runtime at {} is not reusable ({reason}) — the \
+             node's install-ollama route will fetch it",
             source.display()
         )),
     }
