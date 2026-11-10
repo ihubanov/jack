@@ -302,6 +302,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // when a settings file configures them.
     let hook_observer =
         jack_core::hooks::HookTurnObserver::new(prep.hooks.clone(), hook_permission_mode.clone());
+    // #529: the plain `-p` stream-json path emits the SAME frame group the held session does, so it
+    // owns the same monotonic event ids and measures the model turn once, around the loop.
+    let mut frame_seq: u64 = 0;
+    let started = Instant::now();
     match prep.agent.run_with(messages, Some(&hook_observer)).await {
         Ok(result) => {
             // #232: persist the turn BEFORE the file-history scan. The external scan runs a
@@ -436,7 +440,25 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 }
             }
 
-            emit(&result, format, &prep.session_id, verdict);
+            let last_text = final_text(&result.messages);
+            // #529: `--output-format stream-json` is a STREAM, not a one-line summary. Emit the
+            // documented per-turn group — `system`/`init` first, one `assistant` frame, then the
+            // terminal `result` (`docs/spec/tui/stream-json.md` §2/§3,
+            // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
+            // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
+            if format == "stream-json" {
+                emit_turn(
+                    &prep,
+                    &result,
+                    &last_text,
+                    hook_permission_mode.as_deref().unwrap_or("default"),
+                    started.elapsed().as_millis() as u64,
+                    verdict.subtype(),
+                    &mut frame_seq,
+                );
+            } else {
+                emit(&result, format, &prep.session_id, verdict);
+            }
             if let Some(reason) = verdict.empty_reason() {
                 eprintln!("error: {reason}");
             }
@@ -445,7 +467,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // turn starts when the user types. The overlay forbids the phrasing; this is the half
             // that NAMES it at the seam where the turn actually ends, so the promise cannot pass as
             // an ordinary answer. Reported, never rewritten: the answer is still the answer.
-            note_promised_resume(&final_text(&result.messages), "the turn is ending", true);
+            note_promised_resume(&last_text, "the turn is ending", true);
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             prep.hooks.session_end("other");
@@ -801,6 +823,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &final_text,
                     &permission,
                     started.elapsed().as_millis() as u64,
+                    // The held loop carries no verdict of its own (#96); its terminal record keeps
+                    // the observed success shape.
+                    TurnVerdict::Success.subtype(),
                     &mut seq,
                 );
                 messages = result.messages;
@@ -1812,14 +1837,19 @@ fn next_event_id(seq: &mut u64) -> String {
     format!("jack-{:08x}", *seq)
 }
 
-/// Emit one held-session turn's `stream-json` frame group: `system`/`init`, `assistant`, `result`
-/// (the observed reference order; the `system`/`init` preamble leads every turn).
+/// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
+/// observed reference order; the `system`/`init` preamble leads every turn).
+///
+/// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
+/// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
+/// one (`TurnVerdict`, #193); the frame shape itself is unchanged.
 fn emit_turn(
     prep: &Prepared,
     result: &RunResult,
     final_text: &str,
     permission_mode: &str,
     duration_ms: u64,
+    terminal_subtype: &str,
     seq: &mut u64,
 ) {
     let mut init = SessionInit::new(
@@ -1882,7 +1912,8 @@ fn emit_turn(
             output_tokens: 0,
         },
         next_event_id(seq),
-    );
+    )
+    .with_subtype(terminal_subtype);
     if let Ok(line) = serde_json::to_string(&terminal) {
         println!("{line}");
     }
@@ -2255,8 +2286,12 @@ impl ToolRunner for McpRunner {
 /// #193: `verdict` decides the `subtype`. It is `"success"` ONLY for a real answer — a turn with
 /// zero content blocks carries `"error"` (and a `reason`), so an empty assistant message can never
 /// be reported as a success in `--output-format json`.
+///
+/// #529: this is the `json`/`text` emitter only. `stream-json` runs go through [`emit_turn`], the
+/// one emitter for the documented frame group; this function no longer collapses a stream to one
+/// record.
 fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict) {
-    if format == "json" || format == "stream-json" {
+    if format == "json" {
         let mut record = serde_json::json!({
             "type": "result",
             "subtype": verdict.subtype(),

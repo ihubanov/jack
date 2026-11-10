@@ -589,7 +589,7 @@ fn commits_not_on_origin(path: &Path, origin: &Path) -> Option<String> {
         .arg("-C")
         .arg(path)
         .args(["log", "--oneline"])
-        .arg(format!("{}..HEAD", origin.display().to_string()))
+        .arg(format!("{}..HEAD", origin.display()))
         .output()
         .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())

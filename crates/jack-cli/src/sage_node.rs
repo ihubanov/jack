@@ -378,6 +378,12 @@ pub(crate) fn announce_rerank_fallback(note: &str) {
     }
 }
 
+/// #525: at most ONE background judge warm-up per process.
+///
+/// The warm-up is deliberately off the session's critical path, so a second caller (an attacher
+/// arm, or a repeated `ensure`) must not fire a second request at the same model.
+static JUDGE_WARM_STARTED: AtomicBool = AtomicBool::new(false);
+
 /// One memory-gate lifecycle line — [`tier_line`] under the judge's name, so a failed setup is
 /// visible in `--debug` and on the pre-screen stderr stream, never only in a sentinel (#447).
 fn judge_line(line: String) {
@@ -3777,11 +3783,29 @@ fn reconcile_judge(
     let asked = judge_server::gate_enabled();
     let report = http_get_json(addr, judge_server::HEALTH_PATH, JUDGE_STATUS_TIMEOUT)
         .map(|body| judge_server::gate_report(&body));
+    // #521/#509: resolve ownership ONCE — the warm decision and the truth probe must agree about
+    // which engine they may touch. Only a gate-ON report probes or warms, so an OFF/absent gate
+    // pays no ownership round-trip (the value is then never consulted).
+    let ownership = match report {
+        Some(judge_server::GateReport::On) => managed_ollama_ownership(home),
+        _ => ServiceOwnership::Ours,
+    };
+    // #525: START THE LOAD NOW, before the truth probe. The measured cold load is ~62 s and the
+    // first judged write used to pay it inside SAGE's own judge budget (HTTP 499, "read response:
+    // no header terminator"). This thread is never joined: session start returns while the model
+    // is still loading, and the completion is a normal line (see `judge_warm_line`). A gate the
+    // node did not build, or an engine this install cannot prove is its own, is left alone.
+    match judge_warm_target(report, ownership, judge_model, managed_judge_url(home)) {
+        JudgeWarmTarget::Warm { url, model } => start_judge_warm(url, model),
+        JudgeWarmTarget::Skip(reason) => {
+            judge_debug(&format!("not warming the judge — {reason}"));
+        }
+    }
     // Only a running gate is worth probing. `Ready` is the unused placeholder for the other arms.
     // #505: probe the SAME tag the node was booted with; asking for the stock tag while it serves
     // the derivative would load a second ~1 GB model and report the wrong engine.
     let health = match report {
-        Some(judge_server::GateReport::On) => managed_judge_health(home, judge_model),
+        Some(judge_server::GateReport::On) => managed_judge_health(home, judge_model, ownership),
         _ => judge_server::JudgeHealth::Ready,
     };
     let outcome = judge_server::judge_outcome(report, asked, prep.clone(), health);
@@ -3849,8 +3873,9 @@ fn reconcile_judge(
 fn managed_judge_health(
     home: &Path,
     judge_model: judge_server::JudgeModel,
+    ownership: ServiceOwnership,
 ) -> judge_server::JudgeHealth {
-    match managed_ollama_ownership(home) {
+    match ownership {
         ServiceOwnership::Foreign => {
             let reason = foreign_managed_ollama_reason(home);
             judge_debug(&reason);
@@ -3873,6 +3898,66 @@ fn managed_judge_health(
             JUDGE_HEALTH_TIMEOUT,
         ),
     }
+}
+
+/// #525: what the startup path should do about warming the judge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JudgeWarmTarget {
+    /// Send the background warm request to this endpoint with this tag.
+    Warm { url: String, model: &'static str },
+    /// No warm-up; the reason is recorded in `--debug`.
+    Skip(&'static str),
+}
+
+/// #525: the PURE warm-up decision.
+///
+/// Warm only an engine this install has proved is its own, and only when the NODE says its memory
+/// gate is ON. The request is the same `/v1/chat/completions` call SAGE will make, so it must never
+/// reach another instance's engine (#509) and must never START anything (#521): a foreign engine
+/// and an absent engine both skip. `Ours` on a gate-ON report is the only arm that warms — every
+/// other reason a judge may be unavailable (a gate the node never built) is not a loading delay.
+fn judge_warm_target(
+    report: Option<judge_server::GateReport>,
+    ownership: ServiceOwnership,
+    model: judge_server::JudgeModel,
+    url: String,
+) -> JudgeWarmTarget {
+    if report != Some(judge_server::GateReport::On) {
+        return JudgeWarmTarget::Skip("the node does not report its memory gate ON");
+    }
+    match ownership {
+        ServiceOwnership::Ours => JudgeWarmTarget::Warm {
+            url,
+            model: model.name(),
+        },
+        ServiceOwnership::Foreign => JudgeWarmTarget::Skip(
+            "the managed Ollama is owned by another instance (#509); it is not ours to warm",
+        ),
+        ServiceOwnership::Start => JudgeWarmTarget::Skip(
+            "no managed Ollama is answering yet, and this run did not start one",
+        ),
+    }
+}
+
+/// #525: send ONE background judge warm-up per process.
+///
+/// The thread is never joined, so session start does not wait for the model to load. The outcome
+/// is a NORMAL line (`judge_warm_line`): `judge warmed in <ms>` on success, "still loading" on the
+/// warm-up's own deadline, or "warm-up failed" for any other error. A warm failure never fails the
+/// session. The process-wide latch keeps a second caller from issuing a second request.
+fn start_judge_warm(url: String, model: &'static str) {
+    if JUDGE_WARM_STARTED.swap(true, Ordering::AcqRel) {
+        judge_debug("a judge warm-up is already in flight in this process; not sending another");
+        return;
+    }
+    judge_debug(&format!(
+        "warming the managed judge {model} at {url} in the background (#525); session start does \
+         not wait for it"
+    ));
+    std::thread::spawn(move || {
+        let outcome = judge_server::warm_judge(&url, model, judge_server::JUDGE_WARM_TIMEOUT);
+        judge_line(judge_server::judge_warm_line(model, &outcome));
+    });
 }
 
 /// Merge the node's gate verdict into the sentinel so a later `--debug`/attacher reads the same
@@ -7970,6 +8055,74 @@ mod tests {
 
         // #521: no record and NOTHING answers -> the absent engine is this install's to start.
         assert_eq!(service_ownership(true, None, false), Start);
+    }
+
+    /// #525: the pure warm-up decision. Only a gate the NODE reports ON, on an engine this install
+    /// proved is its own, is warmed. A foreign engine is never sent the request (#509), an absent
+    /// one is never started (#521), and a gate that is off/absent/unreadable is not warmed at all.
+    #[test]
+    fn only_our_own_engine_behind_a_gate_on_report_is_warmed() {
+        use judge_server::GateReport;
+        use ServiceOwnership::{Foreign, Ours, Start};
+
+        let url = || "http://127.0.0.1:11434".to_string();
+        assert_eq!(
+            judge_warm_target(
+                Some(GateReport::On),
+                Ours,
+                judge_server::JudgeModel::Stock,
+                url()
+            ),
+            JudgeWarmTarget::Warm {
+                url: "http://127.0.0.1:11434".to_string(),
+                model: "sage-memory-judge:v17b",
+            },
+            "the stock tag is warmed when the fit keeps it"
+        );
+        assert_eq!(
+            judge_warm_target(
+                Some(GateReport::On),
+                Ours,
+                judge_server::JudgeModel::Derived,
+                url()
+            ),
+            JudgeWarmTarget::Warm {
+                url: "http://127.0.0.1:11434".to_string(),
+                model: "sage-memory-judge:v17b-gpu",
+            },
+            "the warm-up must carry the DERIVED tag the node was booted with"
+        );
+
+        // #509: another instance's engine is not ours to warm.
+        assert!(matches!(
+            judge_warm_target(
+                Some(GateReport::On),
+                Foreign,
+                judge_server::JudgeModel::Derived,
+                url()
+            ),
+            JudgeWarmTarget::Skip(_)
+        ));
+        // #521: an absent engine is not started by the warm-up.
+        assert!(matches!(
+            judge_warm_target(
+                Some(GateReport::On),
+                Start,
+                judge_server::JudgeModel::Derived,
+                url()
+            ),
+            JudgeWarmTarget::Skip(_)
+        ));
+        // The gate is what authorizes the load: off, absent, unreadable, or not reported.
+        for report in [Some(GateReport::Off), Some(GateReport::Absent), None] {
+            assert!(
+                matches!(
+                    judge_warm_target(report, Ours, judge_server::JudgeModel::Derived, url()),
+                    JudgeWarmTarget::Skip(_)
+                ),
+                "report {report:?} must not warm"
+            );
+        }
     }
 
     /// #377: an explicit `JACK_CONFIG_DIR` must survive an **unset** `$HOME`. The pre-fix rule
