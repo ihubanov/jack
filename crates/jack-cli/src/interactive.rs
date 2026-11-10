@@ -3609,6 +3609,16 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                         // the task list, the renderer owns the view and the rows; the reader only
                         // asks it to flip. A session with nothing detached ignores the key.
                         Some(ComposerKey::ToggleBackgroundTasks) => on_background_list(),
+                        // #530: `ctrl+u` clears from the caret back to the start of its line —
+                        // readline's `unix-line-discard`, and `deleteToLineStart` in
+                        // `TUI_ARCHITECTURE_SPEC` §3.2. It is a LINE kill, not a buffer clear: the
+                        // composer's `home()` is offset 0 of the WHOLE buffer, so calling it here
+                        // would eat the preceding lines of a multiline draft (the T-11 defect). At
+                        // column 0 it is a no-op, so a reflex press on a fresh line surprises nobody.
+                        Some(ComposerKey::DeleteToLineStart) => {
+                            composer.kill_to_line_start();
+                            echo(&composer);
+                        }
                         // #371: `ctrl+k` stops the sub-agents deliberately left in the background.
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.

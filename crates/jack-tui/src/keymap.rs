@@ -162,6 +162,14 @@ impl Key {
     /// paths, and the raw fall-through in the key reader ignores an unbound ctrl letter — so
     /// binding it here takes the chord away from nothing.
     pub const CTRL_B: Self = Self::ctrl_char('b');
+    /// Ctrl+U — delete from the caret back to the start of its line (#530, readline's Ctrl-U).
+    ///
+    /// Free: no other composer action binds a `Ctrl-U`, it is not on the `Ctrl-C`/`Ctrl-D` policy
+    /// paths (those are `InterruptExit` and `ExitIfEmpty`), and the raw fall-through in the key
+    /// reader ignores an unbound ctrl letter — so binding it here takes the chord from nothing.
+    /// `Ctrl-K` is the readline partner for kill-to-line-END and is **not** available: it stops the
+    /// background sub-agents (#371). Only the line-start half is wired, and `/help` says so.
+    pub const CTRL_U: Self = Self::ctrl_char('u');
 
     const fn plain(code: KeyCode) -> Self {
         Self {
@@ -362,6 +370,13 @@ pub enum ComposerKey {
     /// A multiplexer that claims it can be answered with a settings rebind; the hint follows the
     /// live binding (T-50) rather than naming a hard-coded key.
     ToggleBackgroundTasks,
+    /// `Ctrl-U` — delete from the caret back to the start of its physical line (#530).
+    ///
+    /// Readline's line-discard, and §3.2's `cursor.deleteToLineStart()`. Distinct from the
+    /// exit/interrupt family (which owns `Ctrl-C`/`Ctrl-D`) and from [`ComposerKey::StopAgents`]
+    /// (`Ctrl-K`, the kill-to-line-END partner this table cannot also bind). The kill is confined to
+    /// the caret's own line, so a multiline draft keeps its earlier lines.
+    DeleteToLineStart,
 }
 
 impl ComposerKey {
@@ -386,6 +401,7 @@ impl ComposerKey {
             "toggle-background-tasks" | "toggle_background_tasks" => {
                 Some(Self::ToggleBackgroundTasks)
             }
+            "delete-to-line-start" | "delete_to_line_start" => Some(Self::DeleteToLineStart),
             _ => None,
         }
     }
@@ -490,6 +506,10 @@ impl Keymap {
                 // #295 gap 2b: the live background-task list. One binding in the one table, so the
                 // footer hint is derived from it (T-50) rather than hard-coded.
                 (Key::CTRL_B, ComposerKey::ToggleBackgroundTasks),
+                // #530: readline's Ctrl-U — kill from the caret back to the start of its line.
+                // The partner kill (`Ctrl-K`, kill-to-line-END) cannot live here: that chord stops
+                // the background sub-agents (#371), so only the line-start half is bound.
+                (Key::CTRL_U, ComposerKey::DeleteToLineStart),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -856,6 +876,36 @@ mod tests {
         // The stop action does not quietly take over the turn's interrupt keys.
         assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));
         assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+    }
+
+    /// #530: `ctrl+u` is readline's line-discard — it kills from the caret back to the start of its
+    /// line. It is a composer binding only, parseable as a settings override, and it leaves the
+    /// exit/interrupt family and the `Ctrl-K` stop-agents binding untouched.
+    #[test]
+    fn ctrl_u_deletes_to_the_line_start() {
+        assert_eq!(
+            composer_key(Key::CTRL_U),
+            Some(ComposerKey::DeleteToLineStart)
+        );
+        assert_eq!(dialog_key(Key::CTRL_U), None, "a dialog never sees it");
+        // The policy paths keep their own actions: binding this one moved nothing.
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        assert_eq!(composer_key(Key::CTRL_D), Some(ComposerKey::ExitIfEmpty));
+        // The readline partner chord is TAKEN: `Ctrl-K` stops the background agents (#371), so the
+        // kill-to-line-END half is deliberately not bound.
+        assert_eq!(composer_key(Key::CTRL_K), Some(ComposerKey::StopAgents));
+        // Exactly one action owns the chord, and the action owns exactly one key.
+        let km = Keymap::defaults();
+        assert_eq!(
+            km.composer_bindings(ComposerKey::DeleteToLineStart),
+            vec![Key::CTRL_U]
+        );
+        assert_eq!(
+            ComposerKey::parse("delete-to-line-start"),
+            Some(ComposerKey::DeleteToLineStart)
+        );
+        assert_eq!(Key::parse("ctrl+u"), Some(Key::CTRL_U));
+        assert_eq!(Key::CTRL_U.label(), "^U");
     }
 
     /// T-24: `ctrl+r` collapses/expands the rendered thinking block on the composer, and nothing
