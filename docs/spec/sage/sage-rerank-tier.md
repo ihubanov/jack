@@ -9,10 +9,11 @@ nothing said so.
 **Companions:** `sage-embed-tier.md` (the embedder tier, which Jack still owns),
 `sage-ownership.md` (the node sentinel this record lives in), `sage-setup.md`.
 
-**Operator ruling (2026-11-02, #436 note 23955):** Jack uses **SAGE's own managed reranker**. Jack
-does not spawn one. It calls the node's setup routes once at first run, and a health check calls
-`start` again when the probe fails, because SAGE never restarts a dead sidecar by itself. One
-sidecar per device on loopback 8082, shared with the operator's node.
+**Operator ruling (2026-11-02, #436 note 23955):** for the **managed** tier Jack uses **SAGE's own
+reranker** and does not spawn one. It calls the node's setup routes once at first run, and a health
+check calls `start` again when the probe fails, because SAGE never restarts a dead sidecar by
+itself. One sidecar per device on loopback 8082, shared with the operator's node. Jack's own
+**#505 GPU sidecar** (§2b) is a separate, opt-in path, not this ruling.
 
 ---
 
