@@ -15,7 +15,9 @@
 #
 # Env: JACK_ARTIFACT (the #99 tarball) / JACK_ARTIFACT_URL, M8_IMAGE (default debian:bookworm-slim),
 #      CONTAINER_ENGINE (docker|podman), JACK_BASE_URL (gateway for the one -p turn; #153 renamed
-#      it — `M8_GATEWAY_URL` is the gate's own override, which takes precedence).
+#      it — `M8_GATEWAY_URL` is the gate's own override, which takes precedence), JACK_MODEL, and
+#      JACK_PROVIDER (`anthropic-wire`|`openai-compat`; `M8_PROVIDER` takes precedence — the
+#      binary's default anthropic wire 401s against an OpenAI-only gateway).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
