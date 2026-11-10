@@ -674,10 +674,6 @@
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
-          "name": "JACK_SAGE_VISION_OFF",
-          "path": "crates/jack-bridge/src/lib.rs"
-        },
-        {
           "name": "JACK_SAGE_WRITE_AUDIT",
           "path": "crates/jack-sage/src/write_audit.rs"
         },
@@ -940,8 +936,6 @@
         {
           "description": "Jack's Ui contract + headless renderer. The ratatui TUI lands behind the `tui` feature (M5).",
           "features": [
-            "default",
-            "headless",
             "tui",
             "herdr"
           ],

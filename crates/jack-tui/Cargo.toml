@@ -42,10 +42,9 @@ jack-herdr = { path = "../jack-herdr", optional = true }
 tokio = { version = "1", features = ["rt", "macros"] }
 
 [features]
-default = ["headless"]
-# The non-interactive renderer used by `jack -p` and by tests. Always-on in practice;
-# kept as a feature only so the eventual ratatui build can drop it if it ever wants to.
-headless = []
+# No `default` feature: the non-interactive renderer is compiled unconditionally
+# (`src/lib.rs` exposes `pub mod headless` with no `cfg`), so the old `headless` feature
+# selected nothing and misdescribed the build. `tui` and `herdr` stay opt-in (#431).
 # Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
 # (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
 tui = ["dep:ratatui", "dep:crossterm", "dep:instability"]
