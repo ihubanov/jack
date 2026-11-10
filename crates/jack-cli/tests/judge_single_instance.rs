@@ -79,6 +79,10 @@ def managed_runtime_installed():
     return (os.path.isfile(os.path.join(managed_runtime, "bin", "ollama"))
             and os.path.isfile(os.path.join(managed_runtime, "lib", "ollama", "llama-server")))
 
+# #525: the gate-off arm must report Off even though this run asked `start-ollama` (the fake's
+# usual gate_on-or-asked("start") rule would otherwise flip it on).
+force_off = os.environ.get("JUDGE_TEST_GATE_FORCE_OFF", "") == "1"
+
 with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
     for k in ("SAGE_LOCAL_JUDGE_MODEL", "SAGE_HUNCH_URL", "SAGE_HUNCH_INCLUDE_DOMAINS",
               "OLLAMA_LLM_LIBRARY", "OLLAMA_KEEP_ALIVE", "LLAMA_ARG_THREADS"):
@@ -263,8 +267,8 @@ def handle(c):
         record("health")
         body = json.dumps({
             "status": "healthy",
-            "memory_gate": {"enabled": gate_on or asked("start"), "judges": 1,
-                            "judge_version": "local:test"},
+            "memory_gate": {"enabled": (not force_off) and (gate_on or asked("start")),
+                            "judges": 1, "judge_version": "local:test"},
         }).encode()
         respond(c, body)
     elif path in ("/health", "/ready"):
@@ -368,7 +372,7 @@ while True:
 /// `/api/tags` lists `sage-memory-judge:v17b-gpu` only after a create, and `/api/show` returns the
 /// definition the fit pins. The chat answer is what makes the gate-ON banner reachable.
 const FAKE_JUDGE_OLLAMA: &str = r#"#!/usr/bin/env python3
-import json, os, socket, threading
+import json, os, socket, threading, time
 
 addr = os.environ["JUDGE_TEST_OLLAMA_ADDR"]
 slot = os.environ.get("JUDGE_TEST_OLLAMA_SLOT", "initial")
@@ -377,6 +381,12 @@ routes = os.environ["JUDGE_TEST_ROUTES"]
 pidfile = os.environ["JUDGE_TEST_OLLAMA_PIDFILE"]
 created_marker = record + ".created"
 tag = "sage-memory-judge:v17b-gpu"
+# #525: the background warm-up is the same route as the probe, so the stand-in tells them apart by
+# the prompt the PRODUCT sends (passed in by the test) and can hold it (proving the session does
+# not wait) or refuse it (proving a warm failure is logged, not fatal).
+warm_prompt = os.environ.get("JUDGE_TEST_WARM_PROMPT", "warm")
+hold_warm = os.environ.get("JUDGE_TEST_HOLD_WARM", "") == "1"
+warm_fail = os.environ.get("JUDGE_TEST_WARM_FAIL", "") == "1"
 
 with open(record, "a") as f:
     f.write("%s library=%s\n" % (slot, os.environ.get("OLLAMA_LLM_LIBRARY", "<unset>")))
@@ -401,6 +411,7 @@ def respond(c, body, ctype="application/json"):
 def handle(c):
     c.settimeout(2.0)
     data = b""
+    body = b""
     try:
         while b"\r\n\r\n" not in data:
             chunk = c.recv(4096)
@@ -438,6 +449,32 @@ def handle(c):
     elif path == "/api/show":
         respond(c, {"parameters": "num_gpu 99\nnum_ctx 4096\n"})
     elif path == "/v1/chat/completions":
+        try:
+            request = json.loads(body.decode("utf-8", "replace") or "{}")
+        except Exception:
+            request = {}
+        messages = request.get("messages") or []
+        content = messages[0].get("content") if messages and isinstance(messages[0], dict) else ""
+        model = request.get("model") or ""
+        if content == warm_prompt:
+            with open(routes, "a") as f:
+                f.write("warm model=%s\n" % model)
+                f.flush()
+            if hold_warm:
+                # Hold the load open: the session must return while this is still in flight.
+                time.sleep(3600)
+                return
+            if warm_fail:
+                payload = b'{"error":"warm-up refused by the stand-in"}'
+                c.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+                          b"Content-Length: " + str(len(payload)).encode()
+                          + b"\r\nConnection: close\r\n\r\n" + payload)
+                c.close()
+                return
+        else:
+            with open(routes, "a") as f:
+                f.write("probe model=%s\n" % model)
+                f.flush()
         respond(c, {"choices": [{"message": {"role": "assistant", "content": "Y"}}]})
     else:
         respond(c, {"error": "not found"})
@@ -568,6 +605,29 @@ fn count(path: &Path, want: &str) -> usize {
         .count()
 }
 
+/// Count route lines that START with `prefix` (the #525 warm/probe records carry the model tag).
+fn count_prefix(path: &Path, prefix: &str) -> usize {
+    lines(path)
+        .iter()
+        .filter(|line| line.starts_with(prefix))
+        .count()
+}
+
+/// Wait until a stderr file contains `needle`, or fail with its contents.
+fn wait_for_stderr(dir: &Path, name: &str, needle: &str, secs: u64) -> String {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let log = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        if log.contains(needle) {
+            return log;
+        }
+        if Instant::now() >= deadline {
+            panic!("{name} never contained {needle:?}; stderr:\n{log}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A `jack` invocation with a clean environment, an isolated HOME/data root and a readable 32-byte
 /// agent key (the live transport rejects any other seed length before dialing the node). Mirrors
 /// `embed_tier_wiring.rs` so this file measures the SAME entry path.
@@ -631,6 +691,46 @@ fn base_command(
             std::fs::File::create(dir.join(stderr_name)).expect("jack stderr file"),
         ));
     cmd
+}
+
+/// Wait until the sentinel records at least `want` live attachers, returning the parsed sentinel.
+/// Used by the #525 gate-off arm, where the gate must NOT be on.
+fn wait_attached(
+    dir: &Path,
+    jacks: &mut [&mut Child],
+    want: usize,
+    stderr_names: &[&str],
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if attached >= want {
+                std::thread::sleep(Duration::from_millis(250));
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let logs: String = stderr_names
+                .iter()
+                .map(|name| {
+                    format!(
+                        "--- {name} ---\n{}",
+                        std::fs::read_to_string(dir.join(name)).unwrap_or_default()
+                    )
+                })
+                .collect();
+            for jack in jacks.iter_mut() {
+                let _ = jack.kill();
+                let _ = jack.wait();
+            }
+            panic!("jack never attached its node; jack stderr:\n{logs}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Wait until the sentinel records at least `want` live attachers AND a judge report saying the
@@ -1161,6 +1261,27 @@ fn spawn_fresh_install_jack(
     embed_url: &str,
     device_mib: &str,
 ) -> (Child, PathBuf) {
+    spawn_fresh_install_jack_with(
+        dir,
+        stderr_name,
+        routes,
+        env_record,
+        embed_url,
+        device_mib,
+        &[],
+    )
+}
+
+/// [`spawn_fresh_install_jack`] plus extra environment for the #525 warm-up arms.
+fn spawn_fresh_install_jack_with(
+    dir: &Path,
+    stderr_name: &str,
+    routes: &Path,
+    env_record: &Path,
+    embed_url: &str,
+    device_mib: &str,
+    extra_env: &[(&str, String)],
+) -> (Child, PathBuf) {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     // The script the installer copies. Kept at a different path so "the engine exists" is decided
@@ -1180,6 +1301,9 @@ fn spawn_fresh_install_jack(
         .env("JUDGE_TEST_MANAGED_ENGINE", &engine)
         .env("JUDGE_TEST_ENGINE_SOURCE", &engine_source)
         .env("JUDGE_TEST_DEVICE_MIB", device_mib);
+    for (key, value) in extra_env {
+        cmd.env(*key, value);
+    }
     // The plan-time probe must run before the engine exists. Checked HERE, before the child that
     // installs it starts, so the assertion cannot race the node's install route.
     assert!(
@@ -1770,6 +1894,211 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     signal(orphan_pid, libc::SIGKILL);
     let _ = orphan_reaper.join();
     reap(&mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- #525: the judge is warmed in the background at node start --------------------------------
+
+/// Wait until the fake managed-Ollama recorded its `warm ` line (the warm thread races the probe).
+fn warm_up_recorded(routes: &Path, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if count_prefix(routes, "warm ") > 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    count_prefix(routes, "warm ") > 0
+}
+
+/// #525: at node start the owner sends ONE background `/v1/chat/completions` warm-up for the tag
+/// the node was actually booted with (the derived GPU tag here), and the session attaches WITHOUT
+/// waiting for it: the stand-in HOLDS the warm request open.
+#[test]
+fn a_started_node_warms_the_judge_in_the_background() {
+    let dir = scratch("judge-warm-background");
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let (mut jack, _engine) = spawn_fresh_install_jack_with(
+        &dir,
+        "jack-warm.err",
+        &routes,
+        &env_record,
+        &embed_url,
+        "2048",
+        &[
+            (
+                "JUDGE_TEST_WARM_PROMPT",
+                jack_sage::judge_server::JUDGE_WARM_PROMPT.to_string(),
+            ),
+            ("JUDGE_TEST_HOLD_WARM", "1".to_string()),
+        ],
+    );
+
+    // THE ASSERTION THIS TEST EXISTS FOR: `ensure()` returns (the attacher is recorded) while the
+    // warm request is still held open by the stand-in.
+    let _snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-warm.err"]);
+
+    assert!(
+        warm_up_recorded(&routes, 10),
+        "the node start must send the warm-up; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let seen = lines(&routes);
+    assert_eq!(
+        count_prefix(&routes, "warm "),
+        1,
+        "exactly one warm-up must be sent per process; routes:\n{}",
+        seen.join("\n")
+    );
+    assert!(
+        seen.iter()
+            .any(|line| line == "warm model=sage-memory-judge:v17b-gpu"),
+        "the warm-up must carry the derived tag the node was booted with; routes:\n{}",
+        seen.join("\n")
+    );
+    // The request is still held, so its completion line cannot exist yet: the session attached
+    // BEFORE the warm-up completed, which is the whole point of doing it in the background.
+    let log = std::fs::read_to_string(dir.join("jack-warm.err")).unwrap_or_default();
+    assert!(
+        !log.contains("warmed in"),
+        "the session must not wait for the warm-up; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        reap_fresh_install(&dir, &mut embedder);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-warm.err")).unwrap_or_default()
+        );
+    }
+    reap_fresh_install(&dir, &mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525: a gate the node did not build is never warmed (and is not even probed). The stand-in
+/// reports the gate OFF although this run asked `start-ollama`, so the fake's usual
+/// `gate_on or asked("start")` rule would otherwise flip it ON.
+#[test]
+fn a_gate_off_node_is_not_warmed() {
+    let dir = scratch("judge-warm-gate-off");
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let (mut jack, _engine) = spawn_fresh_install_jack_with(
+        &dir,
+        "jack-warm-off.err",
+        &routes,
+        &env_record,
+        &embed_url,
+        "2048",
+        &[("JUDGE_TEST_GATE_FORCE_OFF", "1".to_string())],
+    );
+
+    let snap = wait_attached(&dir, &mut [&mut jack], 1, &["jack-warm-off.err"]);
+    // Give a wrong implementation the same window the warm-up would need to arrive.
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        count_prefix(&routes, "warm "),
+        0,
+        "a gate that is OFF must never receive a warm-up; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    assert_eq!(
+        count_prefix(&routes, "probe "),
+        0,
+        "an OFF gate is not probed either; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = std::fs::read_to_string(dir.join("jack-warm-off.err")).unwrap_or_default();
+    assert!(
+        !log.contains("warmed in") && !log.contains("is still loading"),
+        "no warm-up may run for an OFF gate; stderr:\n{log}"
+    );
+    assert_eq!(
+        snap.get("judge")
+            .and_then(|judge| judge.get("enabled"))
+            .and_then(serde_json::Value::as_bool),
+        Some(false),
+        "the sentinel must carry the node's OFF report; got:\n{snap:#}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        reap_fresh_install(&dir, &mut embedder);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-warm-off.err")).unwrap_or_default()
+        );
+    }
+    reap_fresh_install(&dir, &mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #525: a warm-up failure is a NORMAL line ("warm-up failed"), never a failed session: the node
+/// stays up, the gate report stands, and the process exits on its own SIGTERM.
+#[test]
+fn a_failed_warm_up_is_logged_and_does_not_fail_the_session() {
+    let dir = scratch("judge-warm-failed");
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let (mut jack, _engine) = spawn_fresh_install_jack_with(
+        &dir,
+        "jack-warm-fail.err",
+        &routes,
+        &env_record,
+        &embed_url,
+        "2048",
+        &[
+            (
+                "JUDGE_TEST_WARM_PROMPT",
+                jack_sage::judge_server::JUDGE_WARM_PROMPT.to_string(),
+            ),
+            ("JUDGE_TEST_WARM_FAIL", "1".to_string()),
+        ],
+    );
+
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-warm-fail.err"]);
+    assert!(
+        warm_up_recorded(&routes, 10),
+        "the warm-up must be attempted; routes:\n{}",
+        lines(&routes).join("\n")
+    );
+    let log = wait_for_stderr(&dir, "jack-warm-fail.err", "warm-up failed", 20);
+    assert!(
+        log.contains("warm-up failed"),
+        "the failure is a normal line; stderr:\n{log}"
+    );
+    assert!(
+        !log.contains("warmed in"),
+        "a refused warm-up must never read as warmed; stderr:\n{log}"
+    );
+    assert_eq!(
+        snap.get("judge")
+            .and_then(|judge| judge.get("enabled"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the warm failure must not fail the session; got:\n{snap:#}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        reap_fresh_install(&dir, &mut embedder);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-warm-fail.err")).unwrap_or_default()
+        );
+    }
+    reap_fresh_install(&dir, &mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

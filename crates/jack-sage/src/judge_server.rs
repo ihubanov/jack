@@ -426,6 +426,122 @@ pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealt
     }
 }
 
+/// How long the background warm-up may wait for the managed judge to load (#525).
+///
+/// The GPU-first derived judge was measured loading **cold in ~62 s** on the MX130 (issue #525);
+/// a warm judge answers a one-token call in ~1.2 s (spec §2.2). This is ~2x the observed cold load
+/// and the same ceiling the reranker's `STARTUP_TIMEOUT` uses, so a genuinely cold model is
+/// reported as "still loading" rather than "broken", while a wedged engine cannot hold the
+/// background thread forever. Nothing on the session path ever waits on it.
+pub const JUDGE_WARM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The tiny prompt the warm-up sends (#525).
+///
+/// Deliberately not SAGE's own wording: the request SHAPE is SAGE's (`/v1/chat/completions`, one
+/// tiny user message, a small `max_tokens`), and the text is Jack's, so the warm-up (and a test
+/// stand-in) can tell it apart from the health probe without touching SAGE.
+pub const JUDGE_WARM_PROMPT: &str = "warm";
+
+/// What the background warm-up observed (#525).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgeWarm {
+    /// The judge answered after the model loaded; the duration is the whole call.
+    Warmed(Duration),
+    /// The call did not complete within the bound. The model may still be loading.
+    TimedOut(Duration),
+    /// The call failed for a reason other than a timeout.
+    Failed(String),
+}
+
+/// Warm the managed judge so SAGE's first judged write does not pay the cold load (#525).
+///
+/// The request is the same OpenAI-compatible route SAGE's `hunch.LocalClient` asks, carrying the
+/// tag the node was ACTUALLY booted with (§2.2: the derived tag on a GPU fit, else the stock
+/// tag), a tiny prompt and `max_tokens: 1`. Answering it requires the runtime to load the model
+/// into VRAM — exactly the work the first judged write would otherwise do inside SAGE's own
+/// budget. The caller runs this off the session's critical path and only logs the result; a warm
+/// failure is never fatal.
+///
+/// The warmed engine is silent while it loads, so the client's own timeout surfaces in TWO shapes:
+/// the aggregate `deadline elapsed` and, when the per-read `SO_RCVTIMEO` trips first, `read
+/// response: no header terminator` (the exact string the issue observed). Both are
+/// [`JudgeWarm::TimedOut`] (still loading), never a broken judge. Any other transport error, a
+/// non-2xx, unreadable JSON, or a 2xx with no choice is [`JudgeWarm::Failed`].
+#[must_use]
+pub fn warm_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeWarm {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return JudgeWarm::Failed("the node reported no managed-Ollama URL".to_string());
+    }
+    let url = format!("{base}{JUDGE_CHAT_PATH}");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": JUDGE_WARM_PROMPT }],
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": false,
+        "reasoning_effort": "none",
+    }))
+    .unwrap_or_default();
+    let headers = [("Content-Type".to_string(), "application/json".to_string())];
+    let started = std::time::Instant::now();
+    match crate::http::request_timeout(&url, "POST", &headers, &body, timeout) {
+        Ok(response) if (200..300).contains(&response.status) => {
+            let elapsed = started.elapsed();
+            match serde_json::from_slice::<Value>(&response.body) {
+                Ok(value)
+                    if value
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| !choices.is_empty()) =>
+                {
+                    JudgeWarm::Warmed(elapsed)
+                }
+                Ok(_) => JudgeWarm::Failed("the judge answered without a choice".to_string()),
+                Err(err) => JudgeWarm::Failed(format!("the judge answered unreadable JSON: {err}")),
+            }
+        }
+        Ok(response) => JudgeWarm::Failed(format!(
+            "HTTP {}: {}",
+            response.status,
+            snippet(&response.body_text())
+        )),
+        // Both are the client's own timeout while the engine is still loading: the aggregate
+        // deadline, and the per-read timeout that ends with no header written (`http.rs` breaks on
+        // `WouldBlock`, leaving no terminator). The issue's own 499 read
+        // `read response: no header terminator`, so this must not read as "broken".
+        Err(err) if err.contains("deadline elapsed") || err.contains("no header terminator") => {
+            JudgeWarm::TimedOut(started.elapsed())
+        }
+        Err(err) => JudgeWarm::Failed(err),
+    }
+}
+
+/// The normal line for a completed background warm-up (#525).
+///
+/// Pure, so the operator-visible contract — "warmed in N ms", "still loading", or "warm-up
+/// failed" — is a unit test rather than formatting asserted against a live run. Every arm is
+/// normal (`judge_line`) output: the operator must be able to tell "the first call may be slow"
+/// from "the judge is broken" without `--debug`.
+#[must_use]
+pub fn judge_warm_line(model: &str, outcome: &JudgeWarm) -> String {
+    match outcome {
+        JudgeWarm::Warmed(elapsed) => format!(
+            "jack: SAGE's memory judge warmed in {} ms ({model})",
+            elapsed.as_millis()
+        ),
+        JudgeWarm::TimedOut(elapsed) => format!(
+            "jack: SAGE's memory judge is still loading after {} ms ({model}) — the first judged \
+             write may be slow; the load continues in the background",
+            elapsed.as_millis()
+        ),
+        JudgeWarm::Failed(reason) => format!(
+            "jack: SAGE's memory judge {model} warm-up failed ({reason}) — the first judged write \
+             may be HELD until the judge can load"
+        ),
+    }
+}
+
 /// A short body excerpt for a notice: enough to identify the node's own error, never its whole
 /// answer.
 fn snippet(text: &str) -> String {
@@ -1884,6 +2000,117 @@ mod tests {
                 JudgeHealth::Unavailable(_)
             ),
             "a 2xx with no choice is not an answer"
+        );
+    }
+
+    /// #525: the warm-up sends THE TAG the node was booted with (the derived GPU tag here) and a
+    /// tiny prompt, and only a real answer counts as "warmed".
+    #[test]
+    fn the_warm_up_asks_for_the_effective_tag_and_reports_the_load() {
+        let (url, seen) = serve_many(vec![http_response(
+            "200 OK",
+            r#"{"choices":[{"message":{"content":"Y"}}]}"#,
+        )]);
+        match warm_judge(&url, JUDGE_GPU_MODEL, Duration::from_secs(5)) {
+            JudgeWarm::Warmed(_) => {}
+            other => panic!("an answering judge must read as warmed, got {other:?}"),
+        }
+        let requests = seen.lock().expect("request log").clone();
+        let body: Value = serde_json::from_str(
+            requests
+                .first()
+                .and_then(|request| request.split_once("\r\n\r\n").map(|(_, body)| body))
+                .expect("the warm-up carries a body"),
+        )
+        .expect("request JSON");
+        assert_eq!(
+            body.get("model").and_then(Value::as_str),
+            Some(JUDGE_GPU_MODEL),
+            "the warm-up must carry the derived tag, not the stock one: {body}"
+        );
+        assert_eq!(
+            body.get("messages")
+                .and_then(Value::as_array)
+                .and_then(|messages| messages.first())
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_str),
+            Some(JUDGE_WARM_PROMPT),
+            "the warm-up prompt is Jack's tiny one: {body}"
+        );
+        assert_eq!(
+            body.get("max_tokens").and_then(Value::as_u64),
+            Some(1),
+            "the warm-up asks for one token, like the health probe: {body}"
+        );
+        let line = judge_warm_line(
+            JUDGE_GPU_MODEL,
+            &JudgeWarm::Warmed(Duration::from_millis(62_000)),
+        );
+        assert!(
+            line.contains("warmed in 62000 ms"),
+            "the normal line names the measured load: {line}"
+        );
+    }
+
+    /// #525: a call that does not arrive inside the bound is "still loading", not a broken judge.
+    #[test]
+    fn a_held_warm_up_is_reported_as_still_loading() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a holding stub");
+        let addr = listener.local_addr().expect("stub address");
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            use std::io::Read as _;
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let outcome = warm_judge(
+            &format!("http://{addr}"),
+            JUDGE_GPU_MODEL,
+            Duration::from_millis(100),
+        );
+        match &outcome {
+            JudgeWarm::TimedOut(_) => {}
+            other => panic!("a held request must read as still loading, got {other:?}"),
+        }
+        let line = judge_warm_line(JUDGE_GPU_MODEL, &outcome);
+        assert!(
+            line.contains("still loading") && line.contains("first judged write may be slow"),
+            "the operator must be told the first call may be slow: {line}"
+        );
+    }
+
+    /// #525: a non-2xx (the runner's own allocation error) is a warm FAILURE — never dressed up as
+    /// a loaded model — and the line names it so "broken" is distinguishable from "slow".
+    #[test]
+    fn a_failed_warm_up_is_named_and_is_not_a_loaded_model() {
+        let outcome = warm_judge(
+            &serve_once(http_response(
+                "500 Internal Server Error",
+                r#"{"error":"failed to allocate compute pp buffers"}"#,
+            )),
+            JUDGE_GPU_MODEL,
+            Duration::from_secs(5),
+        );
+        match &outcome {
+            JudgeWarm::Failed(reason) => {
+                assert!(
+                    reason.contains("500"),
+                    "the line names the status: {reason}"
+                );
+                assert!(
+                    reason.contains("allocate"),
+                    "the node's own error reaches the line: {reason}"
+                );
+            }
+            other => panic!("a 500 must never read as warmed, got {other:?}"),
+        }
+        let line = judge_warm_line(JUDGE_GPU_MODEL, &outcome);
+        assert!(
+            line.contains("warm-up failed") && line.contains("may be HELD"),
+            "a broken warm-up is named: {line}"
         );
     }
 

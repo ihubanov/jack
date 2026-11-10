@@ -226,6 +226,38 @@ stock tag with a loud reason; it never fails session start. The health probe and
 `judge.model` name the tag the node was actually booted with, so a probe never loads a second ~1 GB
 model.
 
+### 2.3 The background judge warm-up (#525)
+
+The GPU-first derived judge loads cold in ~62 s on the MX130 (issue #525). That load used to land
+inside SAGE's own judge budget on the first judged write: SAGE's client gave up (HTTP 499, "read
+response: no header terminator") and the turn end reported the judge UNAVAILABLE even though later
+calls succeeded. The startup path now starts the load at node start, off the session's critical
+path:
+
+* As soon as the node reports `memory_gate.enabled: true` AND this install can prove the managed
+  Ollama is its own (`ServiceOwnership::Ours`, #509/#521), Jack spawns ONE background thread that
+  sends the same kind of `/v1/chat/completions` request SAGE will send — a tiny prompt,
+  `max_tokens: 1` — carrying the tag the node was **actually booted with** (§2.2: the derived tag
+  on a GPU fit, else the stock tag). Answering it makes the runtime load the model into VRAM.
+* The thread is never joined: session start returns while the model is still loading, and the
+  first turn does not wait for it. `JUDGE_WARM_TIMEOUT` (120 s) bounds the call — ~2x the observed
+  62 s cold load and the same ceiling as the reranker's `STARTUP_TIMEOUT`.
+* The decision is `judge_warm_target`, pure and unit-tested: a gate the node did not build (off /
+  absent / unreadable), a foreign engine (#509, another instance's), and an absent engine this run
+  did not start (#521) all skip. The warm-up never starts an engine and never touches a foreign
+  one.
+* The result is a NORMAL line (`judge_line`, visible without `--debug`): `judge warmed in <ms>` on
+  an answer, `is still loading after <bound> ms — the first judged write may be slow` on the
+  warm-up's own deadline, or `warm-up failed (<reason>)` for any other error. The operator can
+  therefore tell "slow first call" from "broken judge". A warm failure never fails the session and
+  never changes the gate's verdict; the existing bounded health probe (§2 step 5) still runs.
+
+Pinned by `jack_sage::judge_server::tests::{the_warm_up_asks_for_the_effective_tag_and_reports_the_load,
+a_held_warm_up_is_reported_as_still_loading, a_failed_warm_up_is_named_and_is_not_a_loaded_model}`,
+`sage_node::tests::only_our_own_engine_behind_a_gate_on_report_is_warmed`, and the hermetic
+`judge_single_instance` arms (`a_started_node_warms_the_judge_in_the_background`,
+`a_gate_off_node_is_not_warmed`, `a_failed_warm_up_is_logged_and_does_not_fail_the_session`).
+
 ### One judge per device
 
 No launch path may create a second instance. Jack starts exactly one process — the node — and
