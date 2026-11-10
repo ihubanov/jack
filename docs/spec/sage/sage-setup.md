@@ -111,13 +111,21 @@ signing fence**, and the board cannot tell them apart — so *"it works"* and *"
 identical until you look closely.
 
 **Contract (operator ruling, 2026-10-21 — "One key per user"):** a user has **one** signing key. Jack
-mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:362-373`) unless
-`SAGE_AGENT_KEY` already names a key (`crates/jack-cli/src/sage.rs:411-414`), and never overwrites an
-existing key (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:624`). Concurrent sessions
+mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:1828`) unless
+`SAGE_AGENT_KEY` already names a key (`crates/jack-cli/src/sage.rs:920`), and never overwrites an
+existing key (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:1025`). Concurrent sessions
 therefore sign with the same key — cryptographically indistinguishable at the wire — and they contend
 for it. Sessions are distinguished by their **minted registration** (the agent name), never by the
 signing key: sharing the key is the design, and the fence serializes the writes it would otherwise
 race.
+
+**An inherited `SAGE_AGENT_KEY` is only the key of an install that owns it (#523).** The env follows
+the shell, not `$HOME`, so a scratch-`HOME` (isolated, #509) run can inherit the operator's
+`~/.jack/sage/agents/jack/agent.key`. That principal was never admitted by the fresh node — whose
+genesis seeded a DIFFERENT companion — so `register` creates it `pending_review` and the first write
+is refused `principal_pending_review`. An isolated install therefore honours `SAGE_AGENT_KEY` only
+when the file is under **its own** SAGE data root; otherwise it signs as its own companion and names
+both paths once (`sage_node.rs:1003-1041`). A normal install keeps the shipped env precedence.
 
 The defence is shipped, not promised: at most **one write in flight per process**
 (`crates/jack-sage/src/wire.rs:674-677`; the lock is taken at `:936-939`), and across processes the
