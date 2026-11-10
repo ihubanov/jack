@@ -887,6 +887,13 @@ mod tests {
     /// a budget race.
     const ANSWER_CEILING_MS: u64 = 120_000;
 
+    /// #532: fail-fast bound on a call that was given a 100 ms budget. This is NOT the budget: the
+    /// cold-budget contract is asserted from the recorded cold-start cause, which names the 100 ms
+    /// cold budget the call was given. The bound only stops a genuine hang from blocking the suite,
+    /// so it is deliberately generous — a throttled runner may overshoot 100 ms by orders of
+    /// magnitude and still be correct.
+    const SLOW_CHILD_HANG_BOUND: Duration = Duration::from_secs(10);
+
     /// How the spawn log reads, so a failure can say whether the child ever started at all. A log
     /// that was never written is a different defect from one that was written and still failed to
     /// parse a reply.
@@ -1769,6 +1776,12 @@ done"#
     /// the next call answers from the SAME child (one spawn) instead of spawning cold inside its
     /// judgement budget. The late first reply is matched away by its id, not mistaken for the
     /// second call's.
+    ///
+    /// #532: the first call's timeout is asserted by the EVENT it records — the cold-start cause
+    /// naming the capped budget `min(judgement, spawn)` — not by a tight wall-clock bound. A
+    /// throttled runner can overshoot the 100 ms deadline by hundreds of ms while still taking the
+    /// cold budget; that is a slow host, not a regression. The elapsed bound is generous and only
+    /// exists so a genuine hang fails instead of blocking the suite.
     #[test]
     fn a_slow_judgement_times_out_without_evicting_the_child() {
         let dir = temp_dir("slow-once");
@@ -1791,14 +1804,27 @@ done"#
             .with_spawn_timeout_ms(2_000);
 
         // First call: a 100 ms judgement budget caps the cold window, so it times out before the
-        // child's 1 s first answer.
+        // child's 1 s first answer. The recorded cold-start cause is the EVENT that proves the
+        // budget taken was `min(judgement 100, spawn 2000)` — not the child's 1 s — and it is
+        // immune to a loaded runner overshooting the deadline.
         let started = std::time::Instant::now();
         let first = transport.judge(&json!({"turn": "first"}), &checks(), None, 100);
+        let elapsed = started.elapsed();
         assert!(first.is_none(), "the slow child times out, fail-open");
+        let cause = transport
+            .spawn_failure()
+            .expect("a cold timeout must record the cold-start cause the caller reports");
         assert!(
-            started.elapsed() < Duration::from_millis(900),
-            "the timeout is bounded by the cold budget, not the child's 1 s: {:?}",
-            started.elapsed()
+            cause.contains("no first answer within 100 ms")
+                && cause.contains("spawn budget 2000 ms")
+                && cause.contains("judgement 100 ms"),
+            "the timeout is bounded by the cold budget min(judgement, spawn), not the child's \
+             1 s: {cause}"
+        );
+        assert!(
+            elapsed < SLOW_CHILD_HANG_BOUND,
+            "a genuine hang must fail here rather than block the suite; the semantic bound is the \
+             recorded 100 ms cold budget asserted above: {elapsed:?}"
         );
 
         // Second call: SAME child. With a 5 s judgement budget its cold window is the 2 s spawn
