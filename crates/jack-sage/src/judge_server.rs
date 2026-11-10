@@ -462,9 +462,11 @@ pub enum JudgeWarm {
 /// budget. The caller runs this off the session's critical path and only logs the result; a warm
 /// failure is never fatal.
 ///
-/// The returned call's deadline message is the client's own `deadline elapsed`; that is reported
-/// as [`JudgeWarm::TimedOut`] (still loading), never as a broken judge. Any other transport error,
-/// a non-2xx, unreadable JSON, or a 2xx with no choice is [`JudgeWarm::Failed`].
+/// The warmed engine is silent while it loads, so the client's own timeout surfaces in TWO shapes:
+/// the aggregate `deadline elapsed` and, when the per-read `SO_RCVTIMEO` trips first, `read
+/// response: no header terminator` (the exact string the issue observed). Both are
+/// [`JudgeWarm::TimedOut`] (still loading), never a broken judge. Any other transport error, a
+/// non-2xx, unreadable JSON, or a 2xx with no choice is [`JudgeWarm::Failed`].
 #[must_use]
 pub fn warm_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeWarm {
     let base = base_url.trim().trim_end_matches('/');
@@ -504,7 +506,13 @@ pub fn warm_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeWarm {
             response.status,
             snippet(&response.body_text())
         )),
-        Err(err) if err.contains("deadline elapsed") => JudgeWarm::TimedOut(started.elapsed()),
+        // Both are the client's own timeout while the engine is still loading: the aggregate
+        // deadline, and the per-read timeout that ends with no header written (`http.rs` breaks on
+        // `WouldBlock`, leaving no terminator). The issue's own 499 read
+        // `read response: no header terminator`, so this must not read as "broken".
+        Err(err) if err.contains("deadline elapsed") || err.contains("no header terminator") => {
+            JudgeWarm::TimedOut(started.elapsed())
+        }
         Err(err) => JudgeWarm::Failed(err),
     }
 }
