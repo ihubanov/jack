@@ -25,8 +25,20 @@ provider or tool set is built until it is trusted. | jack: to trust it and conti
 jack --trust-workspace)
 ```
 
-No nonce is minted by the committed gate. Every assertion before the turn passed: artifact build,
-static-x86_64 ELF, toolchain-absence, install, version, PATH, and the #516 bundled-judge probes.
+Every assertion before the turn passed: artifact build, static-x86_64 ELF, toolchain-absence,
+install, version, PATH, and the #516 bundled-judge probes.
+
+### The three results, kept separate
+
+| Layer | Result | Witness |
+|---|---|---|
+| INSTALL — the #516 point | **PASS** | `out/host_python.txt`=ABSENT, `out/bundled_python.txt`=Python 3.12.16, `out/judge.txt`=SELFTEST PASSED, `out/jack.path`, `out/version.txt`, `out/install.txt` |
+| Committed M8 gate — live turn | **FAIL** (gate-runner staleness, #188) — A5 **UNMEASURED**, no nonce | `out/turn.err` trust refusal |
+| Supplementary trust-enabled turn (same container) | **PASS** — real nonce `M8-26719753f534` | `out/turn-openai.txt` |
+
+The committed-gate A5 is **UNMEASURED**: its turn never executed and no nonce was minted. The nonce in
+the third row came from a supplemental run that adds the harness steps the committed runner omits; it
+is not a gate PASS.
 
 ## Environment
 
@@ -106,6 +118,9 @@ So the artifact's live turn is healthy; A5 is reachable once the workspace is tr
 wire matches the gateway. This supplementary nonce is **not** a committed-gate PASS and is not written
 to `m8-clean-container-gate.evidence`.
 
+Recorded explicitly: **committed-gate A5 = UNMEASURED** (no nonce minted); **supplementary A5 =
+PASS** (nonce `M8-26719753f534`, obtained before the `qemu-x86_64` binfmt registration was removed).
+
 ## Ruling / follow-ups
 
 - **#516 is VERIFIED FIXED** on a python-free clean image: install, PATH resolution, version, bundled
@@ -117,6 +132,9 @@ to `m8-clean-container-gate.evidence`.
      `JACK_JUDGE_URL` / `JACK_JUDGE_API_KEY`, because the artifact now provisions a one-token judge
      whose URL defaults to `127.0.0.1:8791`, the embedder port).
 - `docs/gates/m8-clean-container-gate.evidence` is unchanged.
+- **This MR is a record only.** No `ops/` file is modified here: the gate-runner staleness is a
+  distinct finding and its fix (the `CONTAINER_SCRIPT` changes above) belongs to a separate change
+  under #431, not to this record.
 
 ## Evidence location
 
