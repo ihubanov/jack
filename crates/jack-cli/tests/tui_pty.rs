@@ -1271,6 +1271,19 @@ impl Session {
         self.grid.lock().unwrap().text()
     }
 
+    /// Feed bytes from a writer OUTSIDE the renderer into the harness grid and report whether
+    /// `token` landed — under ONE lock acquisition.
+    ///
+    /// The pty reader thread applies every real frame under this same lock, so taking it twice
+    /// (feed, then read) leaves a window in which the next frame repaints the row and erases the
+    /// stray before the check: the stray DID land, the read just missed it. On a loaded runner
+    /// that window is hit routinely and the #440 gates fail at their precondition (#532).
+    fn inject_stray(&self, bytes: &[u8], token: &str) -> bool {
+        let mut grid = self.grid.lock().unwrap();
+        grid.feed(bytes);
+        grid.text().contains(token)
+    }
+
     /// The bottom STATUS row (the frame's last line), trailing blanks trimmed.
     fn status_row(&self) -> String {
         self.grid_text()
@@ -1424,6 +1437,27 @@ impl Session {
             || self.grid_text(),
             pred,
         )
+    }
+
+    /// Wait until the pane has SETTLED back to the idle composer before a mode-cycle key (#532).
+    ///
+    /// The turn's last text is painted well before the driver leaves its turn sub-loop, and a
+    /// `ModeConfirmResolved` delivered while that loop is still running is DISCARDED (the turn arm's
+    /// `Some(_) => {}`). A loaded runner stretches that tail, so a mode cycle issued right after
+    /// `TURN*_DONE` can open the dialog, take the `Enter` in the key reader, and then lose the
+    /// confirmation — the mode never flips, yet the dialog is gone. The idle row (the key hints,
+    /// e.g. `^D exit`) returns at `TurnSettled`, so waiting for it on a **settled** frame (not its
+    /// first paint) is the event a mode cycle means: the session is idle and the cycle will be
+    /// accepted. A pane that never returns to idle fails at the shared deadline, naming its grid.
+    fn wait_idle(&self) -> String {
+        match self.wait_settled(|grid| grid.contains("^D exit")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the session never returned to the idle composer before the mode cycle (#532); \
+                 grid:\n{}",
+                self.grid_text()
+            )),
+        }
     }
 
     /// THE shared deadline for **every** wait in this suite (#209). A fixed tick count measures the
@@ -5381,6 +5415,9 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
          (T-40):\n{}",
         sess.grid_text()
     );
+    // #532: the turn's text is up but the driver may still be inside its turn sub-loop, where a
+    // mode confirmation is discarded. Wait for the pane to settle back to idle before cycling.
+    sess.wait_idle();
     // `shift+tab` → the T-41 one-time opt-in dialog opens (the mode does NOT flip yet).
     sess.send(b"\x1b[Z");
     assert!(
@@ -5478,6 +5515,9 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         sess.grid_text()
     );
 
+    // #532: wait for the turn to settle to idle before cycling the mode again — the confirmation is
+    // dropped if it lands inside the driver's turn sub-loop.
+    sess.wait_idle();
     // Now CONFIRM: `shift+tab` → dialog → Enter (option 1 = yes) → bypass is in force.
     sess.send(b"\x1b[Z");
     assert!(
@@ -5509,6 +5549,8 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         sess.grid_text()
     );
 
+    // #532: settle to idle before the next cycle so the badge assertions grade a quiet frame.
+    sess.wait_idle();
     // ONE-TIME: leaving bypass and pressing `shift+tab` again steps straight back in, with NO
     // re-prompt — the confirmation was remembered for the session.
     sess.send(b"\x1b[Z"); // bypass → default (never asks to leave)
@@ -11412,10 +11454,9 @@ fn accept_440_a_stray_write_on_the_rule_row_never_survives_a_redraw() {
         .expect("a rule row above the composer");
     // The foreign writer: move to the rule row (1-based CUP) and print a token there — exactly
     // where the operator's fragment sat.
-    let stray = format!("\x1b[{};1HGARBLE440TOKEN", rule_row + 1);
-    sess.grid.lock().unwrap().feed(stray.as_bytes());
+    let stray = stray_cup(rule_row, "GARBLE440TOKEN");
     assert!(
-        sess.grid_text().contains("GARBLE440TOKEN"),
+        sess.inject_stray(&stray, "GARBLE440TOKEN"),
         "the simulated stray write did not land on the rule row, so this gate cannot measure the \
          repaint:\n{}",
         sess.grid_text()
@@ -11544,9 +11585,8 @@ fn gate85_a_stray_write_does_not_survive_a_child_frames_run() {
         .expect("the composer row")
         .checked_sub(1)
         .expect("a rule row above the composer");
-    sess.grid.lock().unwrap().feed(&stray_cup(rule_row, STRAY));
     assert!(
-        sess.grid_text().contains(STRAY),
+        sess.inject_stray(&stray_cup(rule_row, STRAY), STRAY),
         "the simulated stray write did not land on the rule row, so this gate cannot measure the \
          repaint:\n{}",
         sess.grid_text()

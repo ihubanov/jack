@@ -6480,6 +6480,16 @@ mod tests {
     // Test-only: production reaches the label through `LocalRerankServer::model()`.
     use jack_sage::rerank_server::JACK_MODEL;
 
+    /// Generous loopback bound for the two socket tests (#532).
+    ///
+    /// The bound is the `http_get_json` deadline for connect + read + write. It does NOT measure
+    /// Jack's behaviour — the peer is a thread this test spawned on `127.0.0.1` — so a tight 2 s
+    /// reads the RUNNER's load, not the code: on the throttled KAI runner the scheduler could miss
+    /// the response and the probe returned `None` (#532 jobs 187324/194155, `left: None`). This is
+    /// the upper bound only; a healthy run returns as soon as the peer answers, and a genuine hang
+    /// still fails here.
+    const LOOPBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
     #[test]
     fn jack_node_fallback_address_is_its_own_port() {
         // The FALLBACK (never the source of truth for a running node) is still Jack's own.
@@ -7671,14 +7681,15 @@ mod tests {
     /// `http_get_json` that never sent a request.
     #[test]
     fn http_get_json_reads_a_loopback_json_body() {
-        use std::io::{Read, Write};
+        // Only write here: the read side is `read_full_http_request`, which owns its own import.
+        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 512];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Wait for the COMPLETE request (the header terminator), not one partial read: TCP may
+            // segment the client's write, and a single read could answer before every byte lands.
+            let request = read_full_http_request(&mut stream);
             assert!(request.starts_with("GET /ready "), "got {request:?}");
             let body = r#"{"status":"not_ready"}"#;
             let response = format!(
@@ -7688,7 +7699,7 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).unwrap();
         });
-        let got = http_get_json(&addr.to_string(), "/ready", Duration::from_secs(2));
+        let got = http_get_json(&addr.to_string(), "/ready", LOOPBACK_TIMEOUT);
         server.join().unwrap();
         assert_eq!(
             got,
@@ -7712,14 +7723,15 @@ mod tests {
     /// pay for them.
     #[test]
     fn a_dashboard_get_carries_the_same_origin_headers() {
-        use std::io::{Read, Write};
+        // Only write here: the read side is `read_full_http_request`, which owns its own import.
+        use std::io::Write;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            // Wait for the COMPLETE request before answering, so the Origin/Sec-Fetch-Site
+            // assertions see every header however TCP segmented the client's write.
+            let request = read_full_http_request(&mut stream);
             let body = r#"{"memory_gate":{"enabled":true}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -7729,11 +7741,7 @@ mod tests {
             stream.write_all(response.as_bytes()).unwrap();
             request
         });
-        let got = http_get_json(
-            &addr.to_string(),
-            "/v1/dashboard/health",
-            Duration::from_secs(2),
-        );
+        let got = http_get_json(&addr.to_string(), "/v1/dashboard/health", LOOPBACK_TIMEOUT);
         let request = server.join().unwrap();
         assert_eq!(
             got,

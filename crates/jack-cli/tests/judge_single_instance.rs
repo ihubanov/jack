@@ -801,6 +801,83 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// How long a fresh install's spawned engine may take to publish its live pid record (#532).
+///
+/// The `start` route returns once it has SPAWNED the engine; the engine writes `ollamad.pid` from
+/// inside itself, which a loaded runner can delay past the attach snapshot (job 192124 read
+/// `pid=None` after the route had already been recorded). This bounds that child state change, and
+/// a healthy spawn publishes it at once — it is a deadline, not a sleep.
+const ENGINE_START_BOUND: Duration = Duration::from_secs(30);
+
+/// How long the post-install judge derivation may take to restart the node onto the derived tag
+/// (#532). The re-probe → create → restart runs AFTER the attach snapshot, so this is a bound on a
+/// product sequence, not a fixed sleep.
+const DERIVE_BOUND: Duration = Duration::from_secs(30);
+
+/// Poll interval shared by the fresh-install event waits (#532).
+const FRESH_INSTALL_POLL: Duration = Duration::from_millis(100);
+
+/// Wait for the managed engine the `start` route spawned to publish a LIVE pid record (#532).
+///
+/// Returns the live pid, or the last (un-live) value at the bound so the caller's `assert!` still
+/// grades a genuinely missing or dead engine as a failure. Waits on the EVENT — a live pid in the
+/// record — not a fixed sleep.
+fn wait_engine_pid(pidfile: &Path) -> Option<u64> {
+    let deadline = Instant::now() + ENGINE_START_BOUND;
+    loop {
+        let pid = std::fs::read_to_string(pidfile)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        if pid.is_some_and(pid_alive) || Instant::now() >= deadline {
+            return pid;
+        }
+        std::thread::sleep(FRESH_INSTALL_POLL);
+    }
+}
+
+/// Wait for the fresh install's derivation to RESTART the node onto `derived`, returning the
+/// sentinel rewritten by that restart (#532).
+///
+/// `wait_attached_with_judge` returns as soon as the FIRST boot reports the gate — BEFORE the
+/// post-install re-probe creates the derived tag and restarts once onto it. Reading `routes`,
+/// `node-env` and the sentinel at that instant races the derivation: on the throttled runner the
+/// `ollama POST /api/create` line and the second boot were simply not there yet (job 191525). This
+/// waits for the two product events that MEAN the derivation finished — the derived tag in a node
+/// BOOT (the single restart happened) AND the sentinel rewritten to that tag (`spawn_and_wait`
+/// replaces the document after the restart). Neither appearing at the bound is a FAILURE naming the
+/// last observed state and elapsed time, so a genuine derivation break stays distinguishable.
+fn wait_derived_judge(dir: &Path, env_record: &Path, derived: &str) -> serde_json::Value {
+    let started = Instant::now();
+    loop {
+        let node_env = std::fs::read_to_string(env_record).unwrap_or_default();
+        let boots = judge_model_boots(&node_env);
+        let booted = boots
+            .iter()
+            .any(|line| line == &format!("SAGE_LOCAL_JUDGE_MODEL={derived}"));
+        let snap = sentinel_json(dir).unwrap_or(serde_json::Value::Null);
+        let recorded = snap
+            .get("judge")
+            .and_then(|j| j.get("model"))
+            .and_then(serde_json::Value::as_str)
+            == Some(derived);
+        if booted && recorded {
+            return snap;
+        }
+        if started.elapsed() >= DERIVE_BOUND {
+            panic!(
+                "the post-install derivation did not restart the node onto {derived} within \
+                 {DERIVE_BOUND:?} (#532): booted={booted}, sentinel_recorded={recorded} after \
+                 {:?}; boots={boots:?}, sentinel.judge={}",
+                started.elapsed(),
+                snap.get("judge")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            );
+        }
+        std::thread::sleep(FRESH_INSTALL_POLL);
+    }
+}
+
 /// How long a SIGTERMed jack may take to exit: DERIVED from the product's own worst case, not
 /// picked as a round number.
 ///
@@ -1211,10 +1288,10 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
         !log.contains("owned by another instance"),
         "a FREE port owned by nobody must never be reported as another instance's; jack stderr:\n{log}"
     );
-    // The engine came up through SAGE's route and published the ownership record.
-    let engine_pid = std::fs::read_to_string(&pidfile)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    // The engine came up through SAGE's route and published the ownership record. #532: the route
+    // has recorded the SPAWN, but the engine writes its own pid file from inside itself, so wait
+    // for that child state change instead of reading the record once.
+    let engine_pid = wait_engine_pid(&pidfile);
     assert!(
         engine_pid.is_some_and(pid_alive),
         "the start route must leave a live managed engine recorded at {}; pid={engine_pid:?}",
@@ -1365,7 +1442,11 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
         "2048",
     );
 
-    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-derive.err"]);
+    // #532: attach + gate first, then the DERIVATION event. The post-install re-probe creates the
+    // derived tag and restarts the node once, and that runs AFTER the attach snapshot — reading
+    // routes/env/sentinel before the restart races it (job 191525 saw no `ollama POST /api/create`).
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-derive.err"]);
+    let snap = wait_derived_judge(&dir, &env_record, "sage-memory-judge:v17b-gpu");
     let log = std::fs::read_to_string(dir.join("jack-fresh-derive.err")).unwrap_or_default();
     let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
     let seen = lines(&routes);
