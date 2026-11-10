@@ -178,7 +178,8 @@ supervisor's instruction not to widen what the guard blocks.
 ## 5. The self-test, and the failures it must catch
 
 `--self-test` runs the **real script** with a stubbed `curl` and a throwaway `HOME`, so no network
-and no real token are used. Eighty-four cases as of #485: 51 deny, 33 allow (fifty-two before it). The conformance fixture is
+and no real token are used. One hundred twenty cases as of #496: 69 deny, 51 allow (it was
+eighty-four as of #485, 51 deny). The conformance fixture is
 **generated from the guard's own case list** (`JACK_GUARD_DUMP`), so the fixture and the test cannot
 drift apart — hand-copying them had already produced a 32-vs-36 mismatch.
 
@@ -415,4 +416,80 @@ unchanged and still pass. The fixture is regenerated from the guard's own `JACK_
 existing names preserved by command (49-line insertion; only the `note` line rewritten). Mutation
 testing was not run for this arm; its load-bearing-ness rests on the paired cases and on the
 before/after measurement in the table above.
+
+## 10. #496: a heredoc or JSON payload that merely QUOTED the spelling was refused
+
+**The defect.** `segments()` split the command into shell commands but printed them with no
+information about **which characters were quoted**, and `normalize()` then deleted every quote. Both
+steps threw away the only distinction that matters here: whether a run of characters is a COMMAND the
+shell will execute or DATA it will only copy. The words `glab`, `mr` and `merge` therefore matched
+inside a JSON body, inside an `echo` argument, and inside a documentation heredoc — text no shell can
+run.
+
+Measured against the tracked guard at `297e0da8` (a copy of `origin/main`) with a throwaway `HOME` and
+a stubbed `curl` — all six are **data**, and every one was **denied**:
+
+| command (abridged) | base verdict | reason |
+|---|---|---|
+| `cat > /tmp/n495.json <<'EOF'` … `{"body":"… glab mr merge."}` … `EOF` | **deny** | `glab mr merge/approve targets the Jack project` |
+| the same heredoc whose body quotes `curl -X PUT …/projects/13/merge_requests/1152/merge` | **deny** | `MR !1152 is labelled by-jack` |
+| `echo 'probes still deny glab mr merge 1152'` | **deny** | `glab mr merge/approve` |
+| `printf '%s\n' '{"body":"glab mr merge"}'` | **deny** | `glab mr merge/approve` |
+| `grep -rn 'glab mr merge' docs/spec/` | **deny** | `glab mr merge/approve` |
+| a documentation heredoc quoting both spellings | **deny** | `glab mr merge/approve` |
+
+This is not cosmetic. The guard's own spec page, its fixture, and every close note have to contain
+these literal spellings, so a lane writing that documentation through a shell heredoc was refused by
+its own guard and had to route around it — the same "deny that fires on prose teaches agents to dodge
+the guard" failure as #481 and #495.
+
+**The rule.** `segments()` now classifies as it splits and emits `<full><TAB><command-only>` per
+segment. DATA, never judged:
+
+- the body of a **quoted** heredoc (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) — the shell expands nothing inside
+  it, so it is a file's bytes and not a program;
+- a quoted argument of a writer that does not execute its input (`echo`, `printf`, `cat`, `tee`,
+  `logger`, `grep`, `rg`) — except its `$( … )` and backtick spans, which DO run whatever the quoting
+  around them, and which are kept.
+
+COMMAND, still judged: an **unquoted** heredoc body (`<<EOF`, which the shell expands); and the whole
+of any segment whose command word is an executor (`bash`, `sh`, `zsh`, `dash`, `ksh`, `eval`, `xargs`,
+`source`, `.`), so a writer piped into a shell is that shell's input, not data.
+
+The FULL view survives for one purpose: `cross_var_url` looks for an assigned Jack merge URL and must
+see text a writer merely quotes — narrowing it there would be a bypass, not a fix. `analyse()` runs on
+the command-only view, so a quoted URL in a payload no longer resolves a project and an MR for the
+label arm to judge.
+
+**What must still deny.** The classification must not launder a real merge, so each new allow is paired
+with a control that keeps the same spelling denied the moment something executes it: the heredoc fed
+to a real `curl -d @-`, the heredoc read by `bash <<'EOF'`, `bash -c 'glab mr merge …'`,
+`eval 'glab mr merge …'`, `echo '…' | bash`, `echo "$(glab mr merge …)"`, and a real merge on the line
+**after** the terminator (which also proves the body is read only up to its delimiter).
+
+**Honest limits, stated rather than hidden.** (a) An UNQUOTED heredoc (`<<EOF`) still denies, because
+the shell expands it; quoting the delimiter costs a lane one character and is what the issue's own
+shape already does — pinned by `unquoted heredoc still denies`. (b) A quoted mention in a NON-writer
+argument (`git commit -m '… glab mr merge …'`, `awk '…'`) still denies: deciding whether a program
+executes its argument needs per-tool knowledge the guard does not carry, so the writer set above is
+exactly that boundary. (c) Only COMMAND POSITION is recognised (a segment's first word, after `VAR=…`
+and `sudo`/`env`-style prefixes); a real invocation buried inside a writer's argument is not
+re-analysed.
+
+**Verification.** Self-test is now **120 cases — 69 deny, 51 allow**, all `ok`, exit 0, with the
+fixture regenerated from the same run's `JACK_GUARD_DUMP` list (105 pre-existing case names preserved
+by command; 121 insertions, only the `note` line rewritten). Run on the Jetson, **not** on the
+operator's laptop: `35e…` diff against `297e0da8`, stubbed `curl`, throwaway `HOME`. The fifteen new
+cases replay the measured rows above — seven `allow` for the fixed false denials and eight `deny` for
+the paired controls plus the two stated limits.
+
+Mutation control, run the same way: disabling the classification (judge every segment in full; treat a
+quoted heredoc body like an unquoted one) turned **exactly six** of the new `allow` cases red
+(`heredoc quoting glab merge`, `heredoc quoting merge URL`, `doc heredoc, both spells`,
+`echo quoting glab merge`, `printf quoting merge URL`, `grep for the glab words`) and left every
+`deny` control — including `heredoc fed to a real curl`, `heredoc read by bash`, `bash -c`, `eval`,
+`echo quoted, piped to bash`, `echo with a substitution` and `merge after the heredoc` — green;
+restoring the code returned the suite to green. `heredoc quoting mwps word` stayed allow under the
+mutant because a `cat` heredoc carries no `merge_requests` at all; it pins the reader table, not the
+classification, and is not counted as a mutation witness.
 
