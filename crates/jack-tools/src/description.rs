@@ -16,7 +16,7 @@
 //! | `Bash` | the git commit / pull-request guide | whether the session's cwd is a git repository (`<cwd>/.git` exists) |
 //! | `Read` | "reads up to N lines" | [`DEFAULT_LIMIT`](crate::read) — the same cap the reader enforces |
 //! | `Read` | the PDF page cap | [`PDF_MAX_PAGES`](crate::read) — the same cap the schema states |
-//! | `Read` | the image bullet | the vision bridge flag ([`jack_bridge::vision_bridge_off`]) |
+//! | `Read` | the image bullet | the pinned capture's vision-on text for [`DescriptionEnv::captured`]; a live session renders the as-is (vision-off) text because the bridge forwards images unchanged (#431) |
 //! | `Edit` | the line-prefix guidance | [`LINE_PREFIX`](crate::read) — whether `Read` numbers its output |
 //! | `WebSearch` | the "current month" line | the session clock's UTC month, read once at build |
 //!
@@ -80,7 +80,9 @@ pub struct DescriptionEnv {
     pub git: bool,
     /// The dedicated tools this session advertises.
     pub dedicated: Dedicated,
-    /// Whether the vision bridge is **on** (a caption service is configured).
+    /// Whether to render the captured **vision-on** image bullet. [`Self::captured`] sets this to
+    /// reproduce the pinned reference bytes; a live session sets it `false` because the bridge
+    /// forwards images as-is (the caption path was removed with #431).
     pub vision: bool,
     /// `Read`'s default line cap.
     pub read_lines: usize,
@@ -132,7 +134,9 @@ impl DescriptionEnv {
                 edit: true,
                 write: true,
             },
-            vision: !jack_bridge::vision_bridge_off(),
+            // Jack's bridge forwards images as-is; the `JACK_SAGE_VISION_OFF` gate and its
+            // caption path were removed (#431), so a live session always renders the as-is bullet.
+            vision: false,
             read_lines: crate::read::DEFAULT_LIMIT,
             pdf_pages: crate::read::PDF_MAX_PAGES,
             line_prefix: crate::read::LINE_PREFIX,

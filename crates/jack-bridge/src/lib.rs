@@ -10,22 +10,22 @@
 //! - **Document (PDF)** — `Read` returns a short `"<fmt> file read: <path> (<N> bytes)"`
 //!   `tool_result`; the extracted text is injected as a **sibling TEXT block** behind a
 //!   byte-exact banner. The binary stays in the transcript, **stripped from the wire** (§1, §3.1).
-//! - **Image** — gated by the vision-off environment flag (default ON⇒*off*): with vision off the image is
-//!   forwarded **as-is** as a base64 `image` block (§2, §3.1). Unsetting the flag routes the image
-//!   through a caption service whose result replaces it.
+//! - **Image** — forwarded **as-is** as a base64 `image` block (§2, §3.1). The upstream's
+//!   image→caption strip is **not reproduced**; it needs the `hunch` service — a gateway call,
+//!   not a shape.
 //!
 //! ## Scope
 //!
 //! This module owns the **send-site shapes** (byte-exact, §3.1) and the media-type **detection**.
 //! **Not reproduced** (§3 open questions, §5): the rule by which the upstream tool decides a
 //! document/image is "unreadable by this model", the full media-type set, and the image→caption
-//! **strip** when vision is ON (it needs the `hunch` service — a gateway call, not a shape).
+//! **strip** (it needs the `hunch` service — a gateway call, not a shape).
 //!
-//! ## Fail loud on an unreachable bridge endpoint
+//! ## Fail loud rather than return an empty block
 //!
-//! The vision-ON path is a **gateway/service call**. A bridge that returns an empty result when its
-//! endpoint is unconfigured or unreachable is worse than one that fails: callers must surface that
-//! as an error (`BridgeError::EndpointUnavailable`), never as a silent empty caption.
+//! [`read_image`] is an error (`BridgeError::EndpointUnavailable`) for a non-image, an unreadable
+//! file or an empty file — never an empty block that would look like "an image was sent" when it
+//! wasn't.
 
 #![deny(missing_docs)]
 
@@ -35,11 +35,10 @@ use serde_json::{json, Value};
 pub const PDF_BANNER: &str =
     "[Attached PDF \u{2014} extracted text (the local model cannot read PDF binaries directly):]";
 
-/// A bridge error. The vision-ON path talks to a caption service; an unreachable or unconfigured
-/// endpoint is an **error**, not an empty caption.
+/// A bridge error: the image could not be turned into a content block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
-    /// The caption-service endpoint is unset or unreachable — fail loudly rather than return an
+    /// The file is not an image, is unreadable, or is empty — fail loudly rather than return an
     /// empty result that would look like "the model saw nothing".
     EndpointUnavailable(String),
 }
@@ -48,7 +47,7 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BridgeError::EndpointUnavailable(why) => {
-                write!(f, "bridge caption endpoint unavailable: {why}")
+                write!(f, "bridge unavailable: {why}")
             }
         }
     }
@@ -83,7 +82,7 @@ pub fn pdf_text_block(extracted: &str) -> String {
     format!("{PDF_BANNER}\n\n{extracted}\u{0c}")
 }
 
-/// The as-is `image` content block the model receives when vision is **OFF** (default, §3.1) —
+/// The as-is `image` content block the model receives (§3.1) —
 /// `{"type":"image","source":{"type":"base64","data":…,"media_type":…}}`.
 #[must_use]
 pub fn image_block(data_b64: &str, media_type: &str) -> Value {
@@ -91,17 +90,6 @@ pub fn image_block(data_b64: &str, media_type: &str) -> Value {
         "type": "image",
         "source": { "type": "base64", "data": data_b64, "media_type": media_type }
     })
-}
-
-/// Whether the vision bridge is disabled by the environment (§2). Default (flag absent or `"1"`) is
-/// OFF ⇒ images are forwarded **as-is**; unsetting it enables the caption path.
-#[must_use]
-pub fn vision_bridge_off() -> bool {
-    match std::env::var("JACK_SAGE_VISION_OFF") {
-        Ok(v) => v != "0" && !v.is_empty(),
-        // Absent ⇒ the banner default is OFF (images forwarded raw).
-        Err(_) => true,
-    }
 }
 
 /// The media type for an image **path**, by extension (§2/§3.1) — the set the bridge forwards.
@@ -138,9 +126,9 @@ pub fn pdf_tool_use_result(file_path: &str, data_b64: &str) -> Value {
     json!({ "type": "pdf", "file": { "filePath": file_path, "base64": data_b64 } })
 }
 
-/// Read an image file into the **as-is `image` content block** the send site carries when vision is
-/// OFF (the default, §2/§3.1). **Fails loudly** on a non-image, an unreadable file, or an empty
-/// file — never an empty block that could look like "an image was sent" when it wasn't.
+/// Read an image file into the **as-is `image` content block** the send site carries (§2/§3.1).
+/// **Fails loudly** on a non-image, an unreadable file, or an empty file — never an empty block
+/// that could look like "an image was sent" when it wasn't.
 pub fn read_image(path: &std::path::Path) -> Result<Value, BridgeError> {
     let media_type = image_media_type(path).ok_or_else(|| {
         BridgeError::EndpointUnavailable(format!("not an image: {}", path.display()))
@@ -191,28 +179,6 @@ pub fn base64_encode(bytes: &[u8]) -> String {
         });
     }
     out
-}
-
-/// Caption an image when the vision bridge is **ON** (§2). This is the service call; with no
-/// configured endpoint it **fails loudly** rather than returning an empty caption.
-///
-/// `endpoint` is the caption service base URL (the upstream tool used `hunch` on `127.0.0.1:<port>`).
-pub fn caption_image(
-    _data_b64: &str,
-    _media_type: &str,
-    endpoint: Option<&str>,
-) -> Result<String, BridgeError> {
-    match endpoint {
-        Some(e) if !e.trim().is_empty() => Err(BridgeError::EndpointUnavailable(format!(
-            "caption service at {e} is not reachable from this build (the strip path is not \
-             reproduced — plan §7-M7; spec §3/§5)"
-        ))),
-        _ => Err(BridgeError::EndpointUnavailable(
-            "no caption-service endpoint configured (the vision flag is unset but no endpoint \
-             is set) — refusing to return an empty caption"
-                .into(),
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -298,22 +264,5 @@ mod tests {
             base64_encode(&[0x89, 0x50, 0x4e, 0x47])
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn captioning_without_an_endpoint_fails_loudly() {
-        // Never an empty caption: an unconfigured/unreachable endpoint is an error.
-        assert!(matches!(
-            caption_image("AAAA", "image/png", None),
-            Err(BridgeError::EndpointUnavailable(_))
-        ));
-        assert!(matches!(
-            caption_image("AAAA", "image/png", Some("  ")),
-            Err(BridgeError::EndpointUnavailable(_))
-        ));
-        assert!(matches!(
-            caption_image("AAAA", "image/png", Some("http://127.0.0.1:9")),
-            Err(BridgeError::EndpointUnavailable(_))
-        ));
     }
 }
