@@ -27,9 +27,9 @@ default: tasks never reach the judge and lifecycle noise is filtered before writ
 The gate is **on by default**. Setting `JACK_SAGE_MEMORY_GATE` falsy (`0`/`off`/`false`/`no`)
 disables it per device. When it is on, Jack:
 
-0. **seeds the pinned judge model into this install's store before the first boot** (#522). SAGE's
-   `EnsureJudgeModel` runs at node boot and starts a network pull when the tag is absent — on a
-   fresh install that pull is redundant when a local store already holds the same
+0. **seeds the pinned judge model into this install's store before a node boots** (#522, #503).
+   SAGE's `EnsureJudgeModel` runs at node boot and starts a network pull when the tag is absent —
+   on a fresh install that pull is redundant when a local store already holds the same
    content-addressed blobs, and it does not finish inside one turn: the node's shutdown cancels it
    and the gate is lost. Jack therefore checks `<SAGE_HOME>/ollama-models` first (a complete
    canonical manifest plus every referenced blob by declared size is a no-op), then tries the local
@@ -40,8 +40,24 @@ disables it per device. When it is on, Jack:
    by **hardlink** on one filesystem and otherwise by a **copy** whose size is re-checked. Only the
    pinned `model` entry is written; source stores are read only, and `OLLAMA_MODELS` is never
    repointed at another instance's store (#509). A corrupt source is refused loudly and never
-   linked. With no local source, SAGE's own download remains the fallback — a genuinely cold first
-   install can still be interrupted by a shutdown, which is a known remaining gap, not a seed path;
+   linked.
+
+   **The upgrade path is an attach** (#503). There is no separate upgrade command: `install.sh`
+   replaces the binaries in place, and the first new binary either starts a node or attaches to the
+   one the previous release left running. Both arms seed the pinned model: the owner arm before
+   `start_locked`, and the attacher arm before it warms the running node and therefore long before
+   that node is replaced. The managed store is content-addressed and the manifest is written last,
+   so seeding beside a running engine is safe. The seed runs whenever the gate is enabled — the
+   node builds the gate on every such boot, so the #448 opt-in that gates the expensive
+   `install-ollama`/`start-ollama` streams deliberately does **not** gate this local-only step.
+
+   **The remaining window is a genuine fetch.** The bundle ships **no** judge model (`bundle.lock`),
+   so when no local store holds the NEW pin — the usual in-place upgrade where the new SAGE fetches
+   a tag the old one never had — Jack cannot place it. SAGE then fetches it from its own registry at
+   node boot and the gate holds every gated write, **unjudged**, until the fetch and load finish
+   (the #503 observation: ~20 minutes). The seed says so on the NORMAL stream (what is fetched,
+   from where, and the hold); this is a declared remaining window, not a silent one. A genuinely
+   cold first install can still have its fetch interrupted by a shutdown;
 1. boots the node with the gate's own environment: `SAGE_LOCAL_JUDGE_MODEL` naming the tag the
    #505 placement chose (§2.2), the placement's runner pin `OLLAMA_LLM_LIBRARY` (a CUDA runner by
    compute capability for a GPU placement, `cpu` when the judge does not fit, or absent when the
