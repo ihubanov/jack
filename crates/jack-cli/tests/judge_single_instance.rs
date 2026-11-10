@@ -1275,12 +1275,35 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
             .any(|line| line == "OLLAMA_LLM_LIBRARY=cuda_v12"),
         "the restarted node must carry the re-probed GPU runner; boot env:\n{node_env}"
     );
+    let judge = snap.get("judge").expect("judge report");
     assert_eq!(
-        snap.get("judge")
-            .and_then(|judge| judge.get("model"))
-            .and_then(serde_json::Value::as_str),
+        judge.get("model").and_then(serde_json::Value::as_str),
         Some("sage-memory-judge:v17b-gpu"),
         "the sentinel carries the tag the node was actually booted with; got:\n{snap:#}"
+    );
+    // #526: the sentinel must name the placement actually used, not the plan-time assumption. The
+    // plan-time probe saw no engine, so Jack pinned nothing; the re-probe pinned the CUDA 12
+    // runner and the restart applied it. The record must follow the restart.
+    assert_eq!(
+        judge.get("device").and_then(serde_json::Value::as_str),
+        Some("gpu"),
+        "the re-probed GPU runner must not be recorded as cpu; got:\n{snap:#}"
+    );
+    let placement = judge
+        .get("placement")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        placement.contains("OLLAMA_LLM_LIBRARY=cuda_v12"),
+        "the sentinel must name the runner the node was restarted with; got: {placement:?}"
+    );
+    assert!(
+        judge
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .contains("places the judge on the GPU"),
+        "the sentinel must carry the fit reason for the derived tag; got:\n{snap:#}"
     );
 
     // Requirement (2): the decision and reason are on the NORMAL stream (no --debug needed).
@@ -1325,7 +1348,7 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
         "128",
     );
 
-    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-cpu.err"]);
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-cpu.err"]);
     let log = std::fs::read_to_string(dir.join("jack-fresh-cpu.err")).unwrap_or_default();
     let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
     let seen = lines(&routes);
@@ -1366,6 +1389,29 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
     assert!(
         log.contains("is placed on the CPU (OLLAMA_LLM_LIBRARY=cpu)"),
         "the gate-ON line must report the re-probed CPU placement; stderr:\n{log}"
+    );
+    // #526: a judge that REALLY is on the CPU must still say so — the honest arm.
+    let judge = snap.get("judge").expect("judge report");
+    assert_eq!(
+        judge.get("device").and_then(serde_json::Value::as_str),
+        Some("cpu"),
+        "the re-probed CPU fit must record cpu; got:\n{snap:#}"
+    );
+    assert!(
+        judge
+            .get("placement")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .contains("OLLAMA_LLM_LIBRARY=cpu"),
+        "the sentinel must record the CPU pin it applied; got:\n{snap:#}"
+    );
+    assert!(
+        judge
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .contains("does not fit"),
+        "the sentinel must carry the CPU-fit reason; got:\n{snap:#}"
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
