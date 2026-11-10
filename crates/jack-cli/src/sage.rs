@@ -2263,7 +2263,7 @@ fn render_held_item_at(item: &jack_sage::HeldItem, now_epoch_s: i64) -> String {
     )
 }
 
-/// Seconds since the Unix epoch for "now", the reference the queue listing ages rows against.
+/// Seconds since the Unix epoch for "now", the clock the queue listing ages rows against.
 fn now_epoch_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
