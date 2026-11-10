@@ -261,7 +261,11 @@ fn a_background_child_leaves_a_start_and_an_end_line_naming_its_spawn() {
 
     // The pair is ONE lifecycle: both lines name the same spawn id, and neither may be empty.
     let spawn_id = field(starts[0], "spawn_id=");
-    assert!(!spawn_id.is_empty(), "start line names no spawn: {}", starts[0]);
+    assert!(
+        !spawn_id.is_empty(),
+        "start line names no spawn: {}",
+        starts[0]
+    );
     assert_eq!(
         field(ends[0], "spawn_id="),
         spawn_id,

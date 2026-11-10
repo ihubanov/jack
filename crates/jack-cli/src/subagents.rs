@@ -266,7 +266,12 @@ impl BackgroundDispatcher for RuntimeDispatcher {
 ///
 /// The line names the spawn, never the child's prompt or its report: a task prompt can carry a
 /// credential and a report can carry a whole file (#501's own constraint on the tool-call line).
-fn log_background_line(event: &str, handle: &jack_core::SpawnHandle, agent_type: &str, detail: &str) {
+fn log_background_line(
+    event: &str,
+    handle: &jack_core::SpawnHandle,
+    agent_type: &str,
+    detail: &str,
+) {
     let mut line = format!(
         "subagent-bg-{event} spawn_id={} label={:?} kind={} agent_type={agent_type}",
         handle.id,
