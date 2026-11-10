@@ -107,6 +107,10 @@ pub struct Launch<'a> {
     /// seam, and their other payload kinds are surfaced by the `--dump-*` family. Empty on an
     /// ordinary launch.
     pub plugin_dirs: &'a [PathBuf],
+    /// #531: the herdr lifecycle reporter, when this session runs inside a herdr pane. `None`
+    /// outside one, and every report is inert on failure. The interactive launch takes this
+    /// separately; the two non-interactive entry points report a turn's start and end from it.
+    pub herdr: Option<&'a jack_herdr::state::StateHandle>,
 }
 
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
@@ -222,6 +226,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         resident_stats,
         max_turns,
         plugin_dirs,
+        herdr,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -306,6 +311,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // owns the same monotonic event ids and measures the model turn once, around the loop.
     let mut frame_seq: u64 = 0;
     let started = Instant::now();
+    // #531: report `working` for this run and `idle` when the guard drops on ANY return path.
+    let _herdr_turn = herdr.map(|state| state.turn());
     match prep.agent.run_with(messages, Some(&hook_observer)).await {
         Ok(result) => {
             // #232: persist the turn BEFORE the file-history scan. The external scan runs a
@@ -585,6 +592,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         resident_stats,
         max_turns,
         plugin_dirs,
+        herdr,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -777,6 +785,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // #232: open the user turn before the tools run and close it after, scanning for changes
         // made outside the edit tools (a shell `sed`, `git checkout`) between checkpoints.
         let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
+        // #531: one held turn reports working now and idle when this iteration ends.
+        let _herdr_turn = herdr.map(|state| state.turn());
         match prep.agent.run(messages).await {
             Ok(result) => {
                 // #306: settle this turn's background work before the next stdin turn. No observer

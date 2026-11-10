@@ -23,13 +23,26 @@ use jack_herdr::registration::{
     DEFAULT_TTL_MS,
 };
 use jack_herdr::server::Server;
+use jack_herdr::state::{Reporter, StateHandle};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// A live pane advertisement. Dropping it stops nothing already spawned, but removes the socket.
+/// A live pane advertisement. Dropping it stops nothing already spawned, but removes the socket
+/// and reports the agent's final `unknown` state (#531).
 pub struct Advertisement {
+    /// #531: the lifecycle reporter. Dropped first so its final `unknown` is queued before the
+    /// socket disappears.
+    state: StateHandle,
     /// Kept for its `Drop`: removing the advertised socket file at process exit.
     _server: Server,
+}
+
+impl Advertisement {
+    /// The lifecycle handle a session reports its turns and dialogs through (#531).
+    #[must_use]
+    pub fn state(&self) -> &StateHandle {
+        &self.state
+    }
 }
 
 /// Why a launch did not advertise. Every variant is ALSO written to stderr (one line) when herdr is
@@ -135,6 +148,7 @@ fn launch(
 ) -> Result<Advertisement, Failure> {
     let server = Server::bind(&sock, "jack", session).map_err(|e| Failure::Bind(e.to_string()))?;
 
+    let pane_id = pane.clone();
     let mut registration = PaneRegistration::new(pane, "jack");
     registration.session = Some(session.to_string());
     registration.build = Some(env!("CARGO_PKG_VERSION").to_string());
@@ -144,7 +158,7 @@ fn launch(
     });
     registration.ttl_ms = DEFAULT_TTL_MS;
 
-    let registrar = Registrar::new(bin, registration);
+    let registrar = Registrar::new(bin.clone(), registration);
     // First refresh synchronously: a refusal (a gone pane, an unrunnable herdr, a rejected socket)
     // stops here, before the session starts, and leaves no half-advertisement behind.
     match registrar.refresh_once() {
@@ -160,6 +174,7 @@ fn launch(
                 HerdrError::Spawn(_) => Failure::Spawn(e.to_string()),
                 HerdrError::EmptyPane
                 | HerdrError::EmptySource
+                | HerdrError::EmptyAgent
                 | HerdrError::TtlZero
                 | HerdrError::TtlTooLarge { .. }
                 | HerdrError::SocketNotAbsolute(_)
@@ -177,7 +192,17 @@ fn launch(
             Ok(Outcome::PaneGone) | Err(_) => break,
         }
     });
-    Ok(Advertisement { _server: server })
+
+    // #531: identity once, then lifecycle transitions through the worker. Both are best effort:
+    // a herdr that accepted the metadata but refuses the state report must not refuse the launch.
+    let reporter = Reporter::new(bin, pane_id, session);
+    let _ = reporter.report_identity();
+    let state = StateHandle::spawn(reporter);
+
+    Ok(Advertisement {
+        state,
+        _server: server,
+    })
 }
 
 #[cfg(test)]
@@ -260,13 +285,20 @@ mod tests {
         let log = calls(&dir);
         assert_eq!(
             log.len(),
-            2,
-            "the first refresh is exactly two calls: {log:?}"
+            3,
+            "the first refresh is two calls, then the #531 identity: {log:?}"
         );
         assert_eq!(log[0], "pane get w1:p2H");
         assert!(
             log[1].starts_with("pane report-metadata"),
             "the report follows the existence check: {log:?}"
+        );
+        assert!(
+            log[2].starts_with("pane report-agent-session w1:p2H")
+                && log[2].contains("--source jack")
+                && log[2].contains("--agent jack")
+                && log[2].contains("--agent-session-id sess-1"),
+            "the launch reports the session identity once, sourced as jack: {log:?}"
         );
         let report = &log[1];
         assert_eq!(
