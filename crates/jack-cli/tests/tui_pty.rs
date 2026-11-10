@@ -1426,6 +1426,27 @@ impl Session {
         )
     }
 
+    /// Wait until the pane has SETTLED back to the idle composer before a mode-cycle key (#532).
+    ///
+    /// The turn's last text is painted well before the driver leaves its turn sub-loop, and a
+    /// `ModeConfirmResolved` delivered while that loop is still running is DISCARDED (the turn arm's
+    /// `Some(_) => {}`). A loaded runner stretches that tail, so a mode cycle issued right after
+    /// `TURN*_DONE` can open the dialog, take the `Enter` in the key reader, and then lose the
+    /// confirmation — the mode never flips, yet the dialog is gone. The idle row (the key hints,
+    /// e.g. `^D exit`) returns at `TurnSettled`, so waiting for it on a **settled** frame (not its
+    /// first paint) is the event a mode cycle means: the session is idle and the cycle will be
+    /// accepted. A pane that never returns to idle fails at the shared deadline, naming its grid.
+    fn wait_idle(&self) -> String {
+        match self.wait_settled(|grid| grid.contains("^D exit")) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the session never returned to the idle composer before the mode cycle (#532); \
+                 grid:\n{}",
+                self.grid_text()
+            )),
+        }
+    }
+
     /// THE shared deadline for **every** wait in this suite (#209). A fixed tick count measures the
     /// MACHINE's speed, not Jack's behaviour: on a runner shared with up to a dozen MR pipelines any
     /// short budget can trip, and each trip reads as a regression in whatever branch happened to be
@@ -5381,6 +5402,9 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
          (T-40):\n{}",
         sess.grid_text()
     );
+    // #532: the turn's text is up but the driver may still be inside its turn sub-loop, where a
+    // mode confirmation is discarded. Wait for the pane to settle back to idle before cycling.
+    sess.wait_idle();
     // `shift+tab` → the T-41 one-time opt-in dialog opens (the mode does NOT flip yet).
     sess.send(b"\x1b[Z");
     assert!(
@@ -5478,6 +5502,9 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         sess.grid_text()
     );
 
+    // #532: wait for the turn to settle to idle before cycling the mode again — the confirmation is
+    // dropped if it lands inside the driver's turn sub-loop.
+    sess.wait_idle();
     // Now CONFIRM: `shift+tab` → dialog → Enter (option 1 = yes) → bypass is in force.
     sess.send(b"\x1b[Z");
     assert!(
@@ -5509,6 +5536,8 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
         sess.grid_text()
     );
 
+    // #532: settle to idle before the next cycle so the badge assertions grade a quiet frame.
+    sess.wait_idle();
     // ONE-TIME: leaving bypass and pressing `shift+tab` again steps straight back in, with NO
     // re-prompt — the confirmation was remembered for the session.
     sess.send(b"\x1b[Z"); // bypass → default (never asks to leave)
