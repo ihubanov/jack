@@ -318,6 +318,25 @@ pub(crate) fn compose(
     }
 }
 
+/// The `# Language` anchor re-asserted at the **tail** of every per-call system block
+/// ([`jack_core::AgentConfig::language_anchor`], #515 recurrence).
+///
+/// `Some(render(facts))` when this session runs the **assembled** prompt — which already carries
+/// that section, so the re-assert is a pure positional duplicate of the bytes the model is reading
+/// anyway, moved to where it holds. `None` when the caller passed `--system-prompt`: that flag
+/// replaces the assembled prompt wholesale and owns its own language policy, so the harness must
+/// not append text the operator did not write. One render feeds both copies, so they cannot drift.
+///
+/// Gated with its only callers (the two live launches): the ungated `--dump-system-prompt` and
+/// `--dump-self-map` paths do not send a turn, so under default features this is deliberately
+/// absent rather than dead.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn language_anchor(system_override: Option<&str>, facts: &Facts) -> Option<String> {
+    system_override
+        .is_none()
+        .then(|| jack_core::prompt::language::render(facts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +381,50 @@ mod tests {
             vec!["from-project", "from-user"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #515 recurrence: the tail anchor is rendered from the SAME `Facts` the assembled section
+    /// renders from, so the two strings cannot drift; a `--system-prompt` override gets none,
+    /// because that flag owns the whole prompt. Gated with the live launches it serves.
+    #[cfg(any(feature = "tui", feature = "live-transport"))]
+    #[test]
+    fn the_tail_anchor_matches_the_assembled_section_and_yields_to_an_override() {
+        let cfg = SessionConfig {
+            cwd: PathBuf::from("/nonexistent/cwd"),
+            config_home: PathBuf::from("/nonexistent/home"),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+            memory_tier: false,
+        };
+        let facts = build_facts(&cfg);
+        let anchor = language_anchor(None, &facts);
+        assert_eq!(
+            anchor.as_deref(),
+            Some("# Language\n\nRespond in English."),
+            "the assembled session re-asserts the default anchor"
+        );
+        assert!(
+            jack_core::prompt::assemble(&facts).contains(anchor.as_deref().unwrap()),
+            "the tail copy is the section's own bytes, not a second string"
+        );
+
+        let configured = Facts {
+            language: "French".into(),
+            ..facts.clone()
+        };
+        assert_eq!(
+            language_anchor(None, &configured).as_deref(),
+            Some(jack_core::prompt::language::render(&configured).as_str()),
+            "one render feeds both the section and the tail"
+        );
+
+        assert_eq!(
+            language_anchor(Some("your own prompt"), &facts),
+            None,
+            "an override owns its language policy"
+        );
     }
 
     /// With nothing configured, every conditional fact is empty/off — the "identical when off"

@@ -1011,6 +1011,9 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
+    // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
+    // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
+    agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
     // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
     // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
     //

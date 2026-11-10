@@ -1441,6 +1441,9 @@ async fn prepare(
         &cwd,
         plugin_dirs,
     ));
+    // #515 recurrence: the same `# Language` bytes, re-asserted as the LAST system bytes on
+    // every model call. Not part of the dump: the nudge/stub/directive blocks are per-call too.
+    agent_config.language_anchor = crate::session_facts::language_anchor(system, &facts);
 
     // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
     // child's terminal report lands here) and the lead (which drains it at the top of every turn).

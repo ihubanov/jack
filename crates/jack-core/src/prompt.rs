@@ -122,7 +122,10 @@ pub struct McpInstructions {
 
 // One file per section (the split the architect is landing); `registry()` is the only shared list.
 mod function_result_clearing;
-mod language;
+// Public (#515 recurrence): the CLI re-asserts this one section at the TAIL of the per-call
+// system block through [`AgentConfig::language_anchor`], and must render the identical bytes the
+// assembled section carries — two strings would be two facts.
+pub mod language;
 mod mcp_instructions;
 mod memory;
 mod memory_discipline;
