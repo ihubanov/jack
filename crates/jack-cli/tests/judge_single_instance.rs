@@ -51,6 +51,10 @@ addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
 host, _, port = addr.rpartition(":")
 routes = os.environ["JUDGE_TEST_ROUTES"]
 adopt = os.path.exists(os.path.join(os.path.dirname(routes), "adopt-mode"))
+# #505: the fresh-install shape installs the runtime and starts it in THIS run. `adopt` models an
+# engine that was already running before the boot; `spawn` makes `start-ollama` launch one even
+# when `status` correctly said it was absent a moment earlier.
+spawn = os.environ.get("JUDGE_TEST_OLLAMA_SPAWN", "") == "1"
 ollama_addr = os.environ.get("JUDGE_TEST_OLLAMA_ADDR", "")
 # #521: the node reports the managed endpoint on BOTH routes, so a fresh isolated install can
 # decide ownership (does anything answer?) BEFORE it asks for a start.
@@ -216,10 +220,22 @@ def handle(c):
         respond(c, body)
     elif path == "/v1/dashboard/embeddings/install-ollama":
         record("install")
+        # #505: SAGE's installer drops the managed engine at <SAGE_HOME>/ollama/lib/ollama/. Model
+        # that on disk so the post-install re-probe can run its `--list-devices`.
+        engine = os.environ.get("JUDGE_TEST_MANAGED_ENGINE", "")
+        source = os.environ.get("JUDGE_TEST_ENGINE_SOURCE", "")
+        if engine and source:
+            os.makedirs(os.path.dirname(engine), exist_ok=True)
+            with open(source, "rb") as f:
+                payload = f.read()
+            with open(engine + ".tmp-install", "wb") as f:
+                f.write(payload)
+            os.chmod(engine + ".tmp-install", 0o755)
+            os.replace(engine + ".tmp-install", engine)
         respond(c, b"progress: 1 1\ndone: 0\n", "text/plain; charset=utf-8")
     elif path == "/v1/dashboard/embeddings/start-ollama":
         record("start")
-        if adopt:
+        if adopt or spawn:
             spawn_managed_ollama()
         elif ollama_pidfile and owner_pid:
             # #509: SAGE's `Manager.Start` writes `<SAGE_HOME>/ollamad.pid` for the engine it
@@ -326,6 +342,94 @@ with open(os.environ["JUDGE_TEST_OLLAMA_PIDFILE"], "w") as f:
 while True:
     c, _ = s.accept()
     c.close()
+"#;
+
+/// A managed-Ollama stand-in that serves the runtime API the #505 derived-model path uses
+/// (`/api/tags`, `/api/show`, `/api/create`) plus the judge probe's `/v1/chat/completions`.
+///
+/// It is spawned by the node's own `start-ollama` route (`JUDGE_TEST_OLLAMA_SPAWN=1`), inheriting
+/// the node's environment exactly as SAGE's `childEnv` would, so the runner library the fit chose
+/// is visible in the record. The created tag is remembered in a marker file beside the record:
+/// `/api/tags` lists `sage-memory-judge:v17b-gpu` only after a create, and `/api/show` returns the
+/// definition the fit pins. The chat answer is what makes the gate-ON banner reachable.
+const FAKE_JUDGE_OLLAMA: &str = r#"#!/usr/bin/env python3
+import json, os, socket, threading
+
+addr = os.environ["JUDGE_TEST_OLLAMA_ADDR"]
+slot = os.environ.get("JUDGE_TEST_OLLAMA_SLOT", "initial")
+record = os.environ["JUDGE_TEST_OLLAMA_RECORD"]
+routes = os.environ["JUDGE_TEST_ROUTES"]
+pidfile = os.environ["JUDGE_TEST_OLLAMA_PIDFILE"]
+created_marker = record + ".created"
+tag = "sage-memory-judge:v17b-gpu"
+
+with open(record, "a") as f:
+    f.write("%s library=%s\n" % (slot, os.environ.get("OLLAMA_LLM_LIBRARY", "<unset>")))
+
+host, _, port = addr.rpartition(":")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+# Bind BEFORE publishing the record: the node's spawn waiter keys on the pid file, so an existing
+# record is a promise the socket already answers.
+with open(pidfile, "w") as f:
+    f.write(str(os.getpid()))
+
+def respond(c, body, ctype="application/json"):
+    payload = body if isinstance(body, bytes) else json.dumps(body).encode()
+    head = ("HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+            % (ctype, len(payload))).encode()
+    c.sendall(head + payload)
+    c.close()
+
+def handle(c):
+    c.settimeout(2.0)
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        # Drain a request body before answering: closing while the client is still writing turns
+        # the probe into a write error instead of the response we mean to measure.
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            key, _, value = line.partition(b":")
+            if key.strip().lower() == b"content-length":
+                length = int(value.strip() or b"0")
+        while len(body) < length:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+    except Exception:
+        pass
+    first = data.split(b"\r\n", 1)[0].decode("latin1", "replace")
+    parts = first.split(" ")
+    method = parts[0] if parts else ""
+    path = parts[1] if len(parts) > 1 else ""
+    with open(routes, "a") as f:
+        f.write("ollama %s %s\n" % (method, path))
+    if path == "/api/tags":
+        models = [{"name": tag}] if os.path.exists(created_marker) else []
+        respond(c, {"models": models})
+    elif path == "/api/create":
+        with open(created_marker, "w") as f:
+            f.write("1")
+        respond(c, {"status": "success"})
+    elif path == "/api/show":
+        respond(c, {"parameters": "num_gpu 99\nnum_ctx 4096\n"})
+    elif path == "/v1/chat/completions":
+        respond(c, {"choices": [{"message": {"role": "assistant", "content": "Y"}}]})
+    else:
+        respond(c, {"error": "not found"})
+
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
 "#;
 
 /// A managed-Ollama stand-in that **ANSWERS** its `/api/tags` liveness probe (#521). It binds a
@@ -1023,6 +1127,242 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
     if let Some(pid) = engine_pid {
         signal(pid, libc::SIGKILL);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Spawn a `jack` whose PLAN-TIME device probe can see nothing: the managed engine does not exist
+/// under the scratch SAGE home and no other engine path is supplied. The node stand-in's
+/// `install-ollama` route then drops the scripted `--list-devices` engine at
+/// `<SAGE_HOME>/ollama/lib/ollama/llama-server`, so only the post-install re-probe can find it.
+///
+/// Returns `(jack, managed-engine path)`. The Ollama stand-in is spawned by the node's own
+/// `start-ollama` route (`JUDGE_TEST_OLLAMA_SPAWN=1`) with the node's environment; it answers the
+/// runtime API the derivative needs and the judge probe.
+fn spawn_fresh_install_jack(
+    dir: &Path,
+    stderr_name: &str,
+    routes: &Path,
+    env_record: &Path,
+    embed_url: &str,
+    device_mib: &str,
+) -> (Child, PathBuf) {
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    // The script the installer copies. Kept at a different path so "the engine exists" is decided
+    // solely by the post-install copy, never by this source.
+    let engine_source = write_executable(&dir.join("device-probe"), FAKE_DEVICE);
+    let engine = dir
+        .join("sage")
+        .join("ollama")
+        .join("lib")
+        .join("ollama")
+        .join("llama-server");
+    let ollama_bin = write_executable(&dir.join("fake-judge-ollama"), FAKE_JUDGE_OLLAMA);
+    let mut cmd = base_command(dir, stderr_name, routes, env_record, embed_url);
+    cmd.env("JUDGE_TEST_OLLAMA_BIN", &ollama_bin)
+        .env("JUDGE_TEST_OLLAMA_SPAWN", "1")
+        .env("JUDGE_TEST_OLLAMA_RECORD", dir.join("ollama-env.txt"))
+        .env("JUDGE_TEST_MANAGED_ENGINE", &engine)
+        .env("JUDGE_TEST_ENGINE_SOURCE", &engine_source)
+        .env("JUDGE_TEST_DEVICE_MIB", device_mib);
+    // The plan-time probe must run before the engine exists. Checked HERE, before the child that
+    // installs it starts, so the assertion cannot race the node's install route.
+    assert!(
+        !engine.exists(),
+        "the plan-time device probe must see no managed engine"
+    );
+    let child = cmd.spawn().expect("spawn jack");
+    (child, engine)
+}
+
+/// Kill the managed-Ollama stand-in (SAGE's engine is not Jack's to stop) and the remote embedder.
+fn reap_fresh_install(dir: &Path, embedder: &mut Child) {
+    if let Some(pid) = std::fs::read_to_string(dir.join("sage").join("ollamad.pid"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        signal(pid, libc::SIGKILL);
+        for _ in 0..20 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    reap(embedder);
+}
+
+/// The `SAGE_LOCAL_JUDGE_MODEL` each node boot recorded, in boot order.
+fn judge_model_boots(node_env: &str) -> Vec<String> {
+    node_env
+        .lines()
+        .filter(|line| line.starts_with("SAGE_LOCAL_JUDGE_MODEL="))
+        .map(str::to_string)
+        .collect()
+}
+
+/// #505 note 27465: on a FRESH install the fit ran BEFORE SAGE installed its managed Ollama, so
+/// the plan-time inventory was `Unavailable` and the node booted the stock tag even on a GPU
+/// machine. The engine only appears when the node's own `install-ollama` route drops it, so the
+/// derived path must re-probe at that point, create `sage-memory-judge:v17b-gpu`, and restart the
+/// node once onto it.
+///
+/// Hermetic: the install route copies the scripted `--list-devices` engine into this install's
+/// SAGE home, the managed-Ollama stand-in serves the runtime API on a scratch loopback port, and
+/// the node is a stand-in. No GPU, model, or network is used.
+#[test]
+fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
+    let dir = scratch("fresh-derive-gpu");
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let (mut jack, engine) = spawn_fresh_install_jack(
+        &dir,
+        "jack-fresh-derive.err",
+        &routes,
+        &env_record,
+        &embed_url,
+        "2048",
+    );
+
+    let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-derive.err"]);
+    let log = std::fs::read_to_string(dir.join("jack-fresh-derive.err")).unwrap_or_default();
+    let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
+    let seen = lines(&routes);
+
+    assert_eq!(count(&routes, "install"), 1, "routes:\n{}", seen.join("\n"));
+    assert_eq!(count(&routes, "start"), 1, "routes:\n{}", seen.join("\n"));
+    assert!(
+        engine.exists(),
+        "the install route must leave the managed engine on disk"
+    );
+    assert!(
+        seen.iter().any(|line| line == "ollama POST /api/create"),
+        "the post-install re-probe must create the derived tag; routes:\n{}",
+        seen.join("\n")
+    );
+
+    // THE ASSERTION THIS TEST EXISTS FOR: the FIRST boot is stock; the single restart carries the
+    // derivative. The stand-in records the node's environment on every boot.
+    assert_eq!(
+        judge_model_boots(&node_env),
+        vec![
+            "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b".to_string(),
+            "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b-gpu".to_string(),
+        ],
+        "the derived tag must be applied by the one restart; boot env:\n{node_env}"
+    );
+    // The restarted node carries the RE-PROBED fit: compute 5.0 selects the CUDA 12 runner.
+    assert!(
+        node_env
+            .lines()
+            .any(|line| line == "OLLAMA_LLM_LIBRARY=cuda_v12"),
+        "the restarted node must carry the re-probed GPU runner; boot env:\n{node_env}"
+    );
+    assert_eq!(
+        snap.get("judge")
+            .and_then(|judge| judge.get("model"))
+            .and_then(serde_json::Value::as_str),
+        Some("sage-memory-judge:v17b-gpu"),
+        "the sentinel carries the tag the node was actually booted with; got:\n{snap:#}"
+    );
+
+    // Requirement (2): the decision and reason are on the NORMAL stream (no --debug needed).
+    assert!(
+        log.contains("created the GPU-first judge model sage-memory-judge:v17b-gpu"),
+        "the normal stream must name the created derived tag; stderr:\n{log}"
+    );
+    assert!(
+        log.contains("SAGE's memory judge is placed on the GPU"),
+        "the gate-ON line must report the re-probed GPU placement; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        reap_fresh_install(&dir, &mut embedder);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-fresh-derive.err")).unwrap_or_default()
+        );
+    }
+    reap_fresh_install(&dir, &mut embedder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #505 requirement (3), negative arm: the same fresh-install shape on a machine whose re-probed
+/// device genuinely does NOT fit the 942 MiB judge. Stock must stay, no derived tag may be
+/// created, and the NORMAL line must carry the computed CPU-fit reason.
+#[test]
+fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
+    let dir = scratch("fresh-derive-cpu");
+    let routes = dir.join("routes.txt");
+    let env_record = dir.join("node-env.txt");
+    let (mut embedder, embed_url) = start_remote_embedder(&dir);
+
+    let (mut jack, engine) = spawn_fresh_install_jack(
+        &dir,
+        "jack-fresh-cpu.err",
+        &routes,
+        &env_record,
+        &embed_url,
+        "128",
+    );
+
+    let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-cpu.err"]);
+    let log = std::fs::read_to_string(dir.join("jack-fresh-cpu.err")).unwrap_or_default();
+    let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
+    let seen = lines(&routes);
+
+    assert_eq!(count(&routes, "install"), 1, "routes:\n{}", seen.join("\n"));
+    assert_eq!(count(&routes, "start"), 1, "routes:\n{}", seen.join("\n"));
+    assert!(
+        engine.exists(),
+        "the install route must leave the managed engine on disk"
+    );
+    // The re-probe ran and said CPU: no derived tag may be attempted.
+    assert!(
+        !seen.iter().any(|line| line == "ollama POST /api/create"),
+        "a CPU fit must not create the GPU-first tag; routes:\n{}",
+        seen.join("\n")
+    );
+    let boots = judge_model_boots(&node_env);
+    assert!(
+        !boots.is_empty(),
+        "the node boot must be recorded:\n{node_env}"
+    );
+    assert!(
+        boots
+            .iter()
+            .all(|line| line == "SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b"),
+        "every boot must stay on the stock tag; boot env:\n{node_env}"
+    );
+
+    // Requirement (2): the normal line names the effective tag AND the computed reason.
+    assert!(
+        log.contains("keeps the stock tag sage-memory-judge:v17b"),
+        "the normal stream must name the effective stock tag; stderr:\n{log}"
+    );
+    assert!(
+        log.contains("does not fit") && log.contains("942 MiB needed"),
+        "the normal line must carry the COMPUTED CPU-fit reason; stderr:\n{log}"
+    );
+    assert!(
+        log.contains("is placed on the CPU (OLLAMA_LLM_LIBRARY=cpu)"),
+        "the gate-ON line must report the re-probed CPU placement; stderr:\n{log}"
+    );
+
+    signal(u64::from(jack.id()), libc::SIGTERM);
+    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        reap(&mut jack);
+        reap_fresh_install(&dir, &mut embedder);
+        panic!(
+            "jack did not exit on SIGTERM; stderr:\n{}",
+            std::fs::read_to_string(dir.join("jack-fresh-cpu.err")).unwrap_or_default()
+        );
+    }
+    reap_fresh_install(&dir, &mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

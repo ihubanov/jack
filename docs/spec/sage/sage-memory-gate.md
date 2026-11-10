@@ -76,7 +76,9 @@ disables it per device. When it is on, Jack:
    persists the managed choice). Both are operator routes on the same gate, so they carry the
    same unsigned browser shape. A 401 or 403 is reported by name (encrypted dashboard / operator
    authority declined), never as "the node did not answer";
-4. when either call **changed** the runtime, restarts the node **once** so SAGE's
+4. when either call **changed** the runtime, re-derives the #505 judge decision from a probe of
+   the engines that NOW exist on disk (§2.2 — the plan-time probe cannot see an engine SAGE had
+   not installed yet) and restarts the node **once** so SAGE's
    `EnsureJudgeModel` runs against a runtime that did not exist at the first boot. The node is
    stopped by pid + start-time (the same identity rule as every teardown) and started again; the
    embedding and rerank tiers are independent servers and stay up. A later run whose status
@@ -170,6 +172,21 @@ The ordering is fixed: the first boot keeps `SAGE_LOCAL_JUDGE_MODEL=sage-memory-
 the managed Ollama answers, Jack checks/creates the derivative and restarts the node once with
 `SAGE_LOCAL_JUDGE_MODEL=sage-memory-judge:v17b-gpu`. The node is never booted onto a tag that does
 not exist.
+
+**A fresh install re-derives the decision after the runtime exists.** The plan-time device probe
+can run before SAGE has installed its managed engine, so a fresh install's inventory is
+`Unavailable`, the first decision is `Unverified` → stock, and the derived path would never engage
+even on a GPU machine (issue #505 note 27465: the node loaded the stock tag and auto-fit only 8 of
+26 layers). After the runtime is installed/started, Jack re-probes the now-present
+`<SAGE_HOME>/ollama/lib/ollama/llama-server` (then any other install-owned engine) with the SAME
+fit and re-derives the decision; a GPU result creates the derivative and requests the one restart.
+This cheap re-probe/create/restart is deliberately **NOT coupled** to the 900 s
+`install-ollama`/`start-ollama` stream: on the skip path (no semantic tier, no explicit opt-in)
+Jack still re-probes an engine already on disk and creates the derivative when the fit says GPU and
+the endpoint answers. A still-missing or non-answering engine leaves the stock tag. Every arm names
+the decision on the NORMAL line without `--debug`: derived vs stock, the effective tag
+(`v17b-gpu` / `v17b`), and the reason (fit, unprobeable inventory, create/verify failure, or
+provisioning skipped).
 
 **The placement need is COMPUTED from measured buffers, not a table.** `placement::judge_vram_mib`
 sums the derived model's GPU-resident terms measured on the MX130 and rounds up:
