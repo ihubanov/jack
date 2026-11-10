@@ -12,7 +12,7 @@
 //! **#530** adds the one kill operation §3.2 names that was missing:
 //! [`Composer::kill_to_line_start`] (`Ctrl-U`). It is a **line** kill — the caret moves to the start
 //! of its physical line, never to offset 0 of a multiline buffer — and it is **operator-specified**
-//! from §3.2 plus the readline convention the issue cites, not observed from the reference CLI.
+//! from §3.2 plus the readline convention the issue cites, not observed from an external CLI.
 //!
 //! **T-12** adds the bounded input history here: [`Composer::remember`] records a submitted prompt,
 //! and [`Composer::history_prev`] / [`Composer::history_next`] walk it. The **empty-composer split**
