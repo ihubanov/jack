@@ -25,6 +25,15 @@
 //! with no key beside it), and it does **not** scan the transcript-only payload
 //! ([`crate::agent::ToolOutput::transcript`] — a document Read's pdf bytes), which is never sent
 //! to the model and whose re-encoding could corrupt the file.
+//!
+//! ## Declared limits (the netrc rule)
+//!
+//! A netrc `password` value is masked only where the entry is identifiable as netrc: a
+//! `machine <name>` or `login`/`account` name anchors it, or — for a bare `default` entry, which
+//! has no name — the value itself carries a digit. A bare-`default` entry whose password is all
+//! letters is therefore left in place, because nothing in the text separates it from a sentence
+//! such as `the default password is reviewed`. Prose is never masked: the word `password` alone
+//! is not an entry (the #500 bug).
 
 //! ## Declared limits (the `key: value` form)
 //!
@@ -512,6 +521,23 @@ fn scrub_assignments(s: &str) -> String {
     out
 }
 
+/// True when a netrc `password` value is shaped like a secret rather than an ordinary English
+/// word. Consulted only when no `machine`/`login`/`account` name anchors the entry — the one case
+/// where the token stream alone cannot tell `default password hunter2pw` from a sentence such as
+/// `the default password is reviewed`.
+///
+/// The test is a digit and a minimum length, deliberately narrow: every real password observed in
+/// a netrc line carries a digit, while an ordinary word after `password` in prose ("is",
+/// "policy", "Manager") does not. A looser "has a capital" test would mask `The default password
+/// Manager resets it.` and re-open the very bug #500 is about, so it is not used.
+///
+/// Declared residue: a bare-`default` entry (no `machine`, no `login`) whose password is
+/// all letters is left in place, because that shape cannot be told apart from prose. This is why
+/// the name anchor, not the shape, is the primary rule.
+fn looks_like_a_secret(tok: &str) -> bool {
+    tok.len() >= 6 && tok.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// netrc is a whitespace-separated token stream: an entry opens with `machine <name>` (or a
 /// bare `default`) and `login`/`account`/`password` are its attributes. Only a `password`
 /// inside such an entry has its value masked, so ordinary prose that merely uses the word
@@ -525,18 +551,28 @@ fn scrub_netrc_password(s: &str) -> String {
     // which is what stops one stray `machine` in prose from masking the rest of a sentence.
     // `key=value` and `key: value` are not this rule's job: `scrub_kv` owns both and runs
     // before this rule, so narrowing here drops neither form.
+    //
+    // #500 follow-up: an open entry was not enough. `default` opens one WITHOUT a name of its
+    // own, so `The default password is reviewed each quarter.` still lost `is` — the same bug,
+    // one keyword over. A value is now masked only when the entry is NAMED (`machine <name>` or
+    // `login <name>` appeared) or when the value is itself shaped like a secret, which keeps a
+    // bare-`default` netrc line masked without reading English prose as an entry.
     let lower = s.to_ascii_lowercase();
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut cursor = 0;
     // An entry is open after `machine`/`default`. `pending` is the next token's meaning:
-    // `Secret` = mask it, `Value` = it is a name we keep, `None` = read it as a keyword.
+    // `Secret` = mask it, `SecretIfShaped` = mask it only if it looks like a credential,
+    // `Name` = it is the entry's name (so a later `password` is a real attribute), `None` =
+    // read it as a keyword.
     enum Pending {
         None,
         Secret,
-        Value,
+        SecretIfShaped,
+        Name,
     }
     let mut in_entry = false;
+    let mut named = false;
     let mut pending = Pending::None;
     let mut i = 0;
     while i < bytes.len() {
@@ -563,31 +599,46 @@ fn scrub_netrc_password(s: &str) -> String {
                     cursor = tok_end;
                 }
             }
-            Pending::Value => pending = Pending::None,
+            Pending::SecretIfShaped => {
+                pending = Pending::None;
+                if tok != MASK && looks_like_a_secret(tok) {
+                    out.push_str(&s[cursor..tok_start]);
+                    out.push_str(MASK);
+                    cursor = tok_end;
+                }
+            }
+            Pending::Name => {
+                pending = Pending::None;
+                named = true;
+            }
             Pending::None => match tok {
                 "machine" => {
                     in_entry = true;
-                    pending = Pending::Value;
+                    pending = Pending::Name;
                 }
-                // `default` takes no name of its own; its attributes follow directly.
+                // `default` takes no name of its own; its attributes follow directly. It is not
+                // enough on its own to make a later `password` value a secret — see above.
                 "default" => {
                     in_entry = true;
                     pending = Pending::None;
                 }
                 "login" | "account" => {
                     if in_entry {
-                        pending = Pending::Value;
+                        pending = Pending::Name;
                     }
                 }
                 "password" => {
-                    pending = if in_entry {
-                        Pending::Secret
-                    } else {
-                        Pending::None
+                    pending = match (in_entry, named) {
+                        (true, true) => Pending::Secret,
+                        (true, false) => Pending::SecretIfShaped,
+                        (false, _) => Pending::None,
                     };
                 }
                 // Not a netrc keyword: the entry (if any) ends here.
-                _ => in_entry = false,
+                _ => {
+                    in_entry = false;
+                    named = false;
+                }
             },
         }
     }
@@ -689,6 +740,12 @@ mod tests {
             "The machine learning model stores the password safely.",
             "Our login flow asks for the password once.",
             "The account settings page shows the password field.",
+            // #500: `default` opened an entry with no name of its own, so the bare word before a
+            // `password` made the next word a secret. Every configuration sentence using the word
+            // lost a word, exactly as the issue described for `machine` and `login`.
+            "The default password is reviewed each quarter.",
+            "Our default password policy rotates the value every ninety days.",
+            "Don't change the default password unless the operator asks.",
         ] {
             assert_eq!(
                 redact_secrets(text),
@@ -739,6 +796,29 @@ mod tests {
             ] {
                 assert!(!out.contains(secret), "{secret} leaked in {out:?}");
             }
+        }
+    }
+
+    // A bare `default` entry carries no name, so the value's own shape is the only evidence that a
+    // `password` after it is a real netrc attribute and not the word in a sentence. Both halves are
+    // pinned: a secret-shaped value IS masked, and prose is left byte-identical.
+    #[test]
+    fn a_bare_default_entry_masks_only_a_secret_shaped_value() {
+        assert_eq!(
+            redact_secrets("default password hunter2pw"),
+            format!("default password {MASK}")
+        );
+        for text in [
+            "The default password is reviewed each quarter.",
+            "Our default password policy rotates the value every ninety days.",
+            "Don't change the default password unless the operator asks.",
+            "The default login is admin.",
+        ] {
+            assert_eq!(
+                redact_secrets(text),
+                text,
+                "prose must be untouched: {text:?}"
+            );
         }
     }
 

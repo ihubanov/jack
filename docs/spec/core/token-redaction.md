@@ -32,7 +32,7 @@ The replacement is the literal `[REDACTED]`. Recognized shapes:
 | provider token prefixes | `glpat-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox[baprs]-`, `AKIA…`, `sk-` |
 | header values | `PRIVATE-TOKEN: …`, `Authorization: Bearer\|Basic\|Token …` |
 | query/assignment values | `private_token=`, `access_token=`, `client_secret=`, `api_key=`, `password=`, `secret=` |
-| netrc password line | `machine host login me password …` |
+| netrc password line | `machine host login me password …`, `default login bob password …` |
 | URL userinfo password | `scheme://user:pass@host` |
 
 Each rule has a minimum body length and a permitted alphabet, so a short lookalike (`task-sk-1`,
@@ -59,6 +59,11 @@ Applying it anywhere else would either miss a reader or double-scrub.
   pdf bytes) that is never sent to the model and whose re-encoding could corrupt the file.
 - It is a scrubber, not a detector of intent: a spelled-out secret (`password hunter2`) is caught
   by the `password=` shape only when an assignment/header form is used.
+- The netrc rule masks a `password` value only where the entry is identifiable as netrc (#500): a
+  `machine <name>` or `login`/`account` `<name>` anchors it, or — for a bare `default` entry, which
+  has no name — the value carries a digit. A bare-`default` password of all letters is therefore
+  left in place, because nothing separates it from a sentence such as `the default password is
+  reviewed`. The word `password` alone is not an entry: prose keeps every word.
 
 ## 5. What proves it
 
