@@ -1837,6 +1837,18 @@ fn next_event_id(seq: &mut u64) -> String {
     format!("jack-{:08x}", *seq)
 }
 
+/// The `system`/`init` `slash_commands` array, DERIVED from the one command registry in
+/// [`jack_tui::slash_menu::COMMANDS`] (#512, #528), in registry order.
+///
+/// The stream-json wire is a surface that names commands, so it must read the registry rather than
+/// keep a copy. Before #528 it hand-listed five names while Jack served seven: a client reading the
+/// wire contract was never told about `/review-queue` or `/rewind`, precisely the two commands it
+/// could not discover. Deriving here keeps the wire, the completion menu, `/help` and the
+/// interactive interception table from diverging again.
+pub(crate) fn stream_init_slash_commands() -> Vec<String> {
+    jack_tui::slash_menu::names().map(str::to_string).collect()
+}
+
 /// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
 /// observed reference order; the `system`/`init` preamble leads every turn).
 ///
@@ -1864,15 +1876,12 @@ fn emit_turn(
     init.tools = Some(prep.tool_names.clone());
     init.mcp_servers = Some(Vec::new());
     init.skills = Some(Vec::new());
-    // #213: slash dispatch now EXISTS, so the former `None` ("genuinely ABSENT") is no longer true —
-    // report the REAL table (the commands `run_interactive` intercepts). Growing it means
-    // implementing the command first.
-    init.slash_commands = Some(
-        ["/help", "/effort", "/model", "/quit", "/exit"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
-    );
+    // #213/#528: slash dispatch now EXISTS, so the former `None` ("genuinely ABSENT") is no longer
+    // true. Report the REAL table by DERIVING it from the one command registry (#512) — see
+    // `stream_init_slash_commands`. A hand-kept copy here omitted the two commands a client cannot
+    // otherwise check for (`/review-queue`, `/rewind`); reading the registry means the wire, the
+    // menu, `/help` and the interception table all name the same commands.
+    init.slash_commands = Some(stream_init_slash_commands());
     // init.agents / init.plugins remain None — genuinely ABSENT.
     init.permission_mode = permission_mode.to_string();
     init.uuid = next_event_id(seq);
@@ -4341,5 +4350,75 @@ mod peer_turn_context_tests {
     #[test]
     fn an_idle_inbox_adds_no_messages() {
         assert!(drain_peer_messages(&queue_with(&[])).is_empty());
+    }
+}
+
+/// #528: the stream-json `system`/`init` wire array must be the ONE command registry (#512) verbatim,
+/// and must agree with the interactive completion menu and the `/help` reply. Every expectation is
+/// read from the registry — never from a hardcoded list — so a command added there appears on the
+/// wire with no edit here, and any surface that stops deriving fails this test.
+///
+/// Before #528 the wire kept a two-command-short copy of the registry, which no client could detect:
+/// the omitted names (`/review-queue`, `/rewind`) were exactly the ones it was never told about.
+#[cfg(test)]
+mod slash_commands_tests {
+    use std::collections::BTreeSet;
+
+    use super::stream_init_slash_commands;
+
+    #[test]
+    fn the_stream_init_slash_commands_are_the_registry_menu_and_help_names() {
+        let registry: Vec<String> = jack_tui::slash_menu::names().map(str::to_string).collect();
+
+        // What the wire actually serializes: build the init record `emit_turn` builds and read
+        // `slash_commands` back out of the emitted JSON.
+        let mut init = jack_tui::stream_json::SessionInit::new("cwd", "sid", "model");
+        init.slash_commands = Some(stream_init_slash_commands());
+        let line = jack_tui::stream_json::system_init(&init).expect("the init record serializes");
+        let wire: Vec<String> = serde_json::from_str::<serde_json::Value>(&line)
+            .expect("the init record is JSON")
+            .get("slash_commands")
+            .and_then(serde_json::Value::as_array)
+            .expect("the init record carries slash_commands")
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .expect("a command name is a string")
+                    .to_string()
+            })
+            .collect();
+
+        // The wire is the registry verbatim, in registry order.
+        assert_eq!(
+            wire, registry,
+            "the stream-json wire and the one command registry disagree"
+        );
+
+        let menu: BTreeSet<String> = jack_tui::slash_menu::matches("/")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let wire_set: BTreeSet<String> = wire.iter().cloned().collect();
+        assert_eq!(
+            wire_set, menu,
+            "the stream-json wire and the completion menu disagree"
+        );
+
+        // Parse the text the user actually sees (like the #512 test), so a `/help` that stopped
+        // naming an implemented command fails here too.
+        let help = crate::slash::help_text();
+        let listed = help
+            .split_once("implemented:")
+            .and_then(|(_, rest)| rest.split_once(", plus loaded"))
+            .map(|(names, _)| names)
+            .expect("the /help reply names its implemented commands");
+        let advertised: BTreeSet<String> = listed
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .collect();
+        assert_eq!(
+            wire_set, advertised,
+            "the stream-json wire and /help disagree: {help}"
+        );
     }
 }
