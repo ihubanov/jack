@@ -687,6 +687,10 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
 
     let mut jack = base_command(&dir, &node)
         .env("EMBED_TEST_RERANKER", "down")
+        // #536: the managed CPU tier is reachable only with this explicit opt-in, and THIS test is
+        // about the #448 download gate INSIDE that tier. An unset switch would be OFF, so the
+        // tier-gated skip line this test grades would never be produced.
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
     let snap = wait_attached_with_embed(&dir, &mut jack);

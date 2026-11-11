@@ -1,25 +1,29 @@
 #![cfg(unix)]
-//! #436 S1: the **binary** uses SAGE's own managed reranker.
+//! #436 S1 + #536: the managed tier, the explicit opt-in, and the OFF switch.
 //!
-//! SAGE owns the reranker: `rerankd` starts one llama.cpp sidecar on loopback 8082, adopts a
-//! healthy one across restarts, and re-starts a managed sidecar at each boot. Jack must NOT spawn
-//! its own and must NOT set `SAGE_RERANK_*`; it asks the node's setup routes instead
-//! (`status → install-engine/download → start`) and calls `start` again when the node's own probe
-//! says the sidecar is down. The stand-in node implements those routes and answers
+//! SAGE owns the managed reranker: `rerankd` starts one llama.cpp sidecar on loopback 8082, adopts
+//! a healthy one across restarts, and re-starts a managed sidecar at each boot. Jack must NOT spawn
+//! its own; with the explicit `SAGE_RERANK_ENABLED=1` opt-in it asks the node's setup routes
+//! instead (`status → install-engine/download → start`) and calls `start` again when the node's own
+//! probe says the sidecar is down. The stand-in node implements those routes and answers
 //! `POST /v1/rerank` itself, so the whole wiring is exercised without a model or a real node.
 //!
 //! What each test pins:
 //!
-//! * a sidecar the node reports down is started through `POST …/setup/start`, then Jack's own real
-//!   rerank probe (not an HTTP ping) is the evidence, and the sentinel names the managed tier, the
-//!   sidecar log, and the measured 10-document cost
+//! * **#536: an explicit `SAGE_RERANK_ENABLED=0` is OFF.** With a stored `reranker_managed=1` and a
+//!   running sidecar, Jack makes NO `setup/start` and NO `/v1/rerank` request; it clears the stored
+//!   preference through the node-operator settings save, and the node's effective settings report
+//!   no reranker ([`disabled_reranking_makes_no_sidecar_request_and_clears_the_preference`]);
+//! * with the explicit `=1` opt-in, a sidecar the node reports down is started through
+//!   `POST …/setup/start`, then Jack's own real rerank probe (not an HTTP ping) is the evidence,
+//!   and the sentinel names the managed tier, the sidecar log, and the measured 10-document cost
 //!   ([`a_down_sidecar_is_started_through_the_nodes_setup_route`]);
 //! * a healthy, already-managed sidecar **recorded under this install's SAGE home** is ADOPTED —
 //!   `start` is never called, so an operator's running reranker is not disturbed
 //!   ([`an_adopted_sidecar_is_not_started_again`]);
 //! * a sidecar that answers the shared port but has NO live `rerankd.pid` under this install's
 //!   SAGE home belongs to ANOTHER instance: it is ignored LOUDLY and recall keeps RRF
-//!   ([`a_sidecar_owned_by_another_instance_is_not_adopted`], #509);
+//!   ([`a_sidecar_owned_by_another_instance_is_not_adopted`], #509/#536);
 //! * a running sidecar with no managed preference is started once so SAGE will bring it back at
 //!   the next boot ([`a_running_unmanaged_sidecar_is_marked_managed`]);
 //! * a node without the managed reranker is reported LOUDLY and recall falls back to RRF
@@ -28,10 +32,10 @@
 //!   ([`a_health_without_the_reranker_block_is_reported_unverified`]).
 //!
 //! Every test also asserts the child environment carries NO endpoint switch (`_KIND` / `_URL` /
-//! `_MODEL`) and an explicit `SAGE_RERANK_ENABLED=0` on this managed path — a launcher's stale
-//! value must not point the node at an endpoint nothing serves (#505; a stored
-//! `reranker_managed=1` still wins and starts SAGE's sidecar) — and that the ONE size knob Jack
-//! sets is the device-aware pool cap (#451).
+//! `_MODEL`) and an explicit `SAGE_RERANK_ENABLED=0` — Jack's own off write, because Jack serves no
+//! endpoint on the managed path; a launcher's stale value must not point the node at an endpoint
+//! nothing serves (#505) — and that the ONE size knob Jack sets is the device-aware pool cap
+//! (#451).
 
 mod common;
 
@@ -64,9 +68,12 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// A `sage-gui serve` stand-in implementing the managed-reranker setup routes.
 ///
 /// State is per-process: `RERANK_TEST_RUNNING` seeds the sidecar as up/down, `RERANK_TEST_MANAGED`
-/// seeds the persisted preference, `RERANK_TEST_AVAILABLE=0` makes the node a build with no
-/// rerankd manager, and `RERANK_TEST_HEALTH_BLOCK=0` makes the dashboard health answer the metrics
-/// shape. Every request line is appended to `RERANK_TEST_CALLS`.
+/// seeds the persisted preference, `RERANK_TEST_ENABLED` seeds the EFFECTIVE settings, and
+/// `RERANK_TEST_AVAILABLE=0` makes the node a build with no rerankd manager;
+/// `RERANK_TEST_HEALTH_BLOCK=0` makes the dashboard health answer the metrics shape. Every request
+/// line is appended to `RERANK_TEST_CALLS`; `POST /v1/dashboard/settings/reranker` appends a
+/// `settings enabled=…` line and persists the new state to `RERANK_TEST_STATE` so the test can
+/// prove the stored preference was cleared.
 const FAKE_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket
 addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
@@ -83,6 +90,15 @@ managed = os.environ.get("RERANK_TEST_MANAGED", "0") == "1"
 health_block = os.environ.get("RERANK_TEST_HEALTH_BLOCK", "1") == "1"
 pidfile = os.environ.get("RERANK_TEST_PIDFILE", "")
 owned = os.environ.get("RERANK_TEST_OWNED", "1") == "1"
+state_path = os.environ.get("RERANK_TEST_STATE", "")
+operator = os.environ.get("RERANK_TEST_OPERATOR_ID", "")
+state_enabled = os.environ.get("RERANK_TEST_ENABLED",
+                               "1" if (running or managed) else "0") == "1"
+
+def dump_state():
+    if state_path:
+        with open(state_path, "w") as f:
+            json.dump({"enabled": state_enabled, "managed": managed, "running": running}, f)
 
 # #509: SAGE's `rerankd` writes `<SAGE_HOME>/rerankd.pid` when it SPAWNS a sidecar. The stand-in is
 # both manager and sidecar, so its own pid is the live record. `RERANK_TEST_OWNED=0` models a port
@@ -90,6 +106,7 @@ owned = os.environ.get("RERANK_TEST_OWNED", "1") == "1"
 if pidfile and owned:
     with open(pidfile, "w") as f:
         f.write(str(os.getpid()))
+dump_state()
 
 def record(method, path):
     if calls_path:
@@ -201,15 +218,50 @@ while True:
     elif path == "/v1/dashboard/reranker/setup/start":
         running = True
         managed = True
+        state_enabled = True
         # `start` SPAWNS (and writes the record) when nothing answers; when it instead adopts a
         # process another install started, SAGE writes no record here and the product must refuse.
         if pidfile:
             with open(pidfile, "w") as f:
                 f.write(str(os.getpid()))
+        dump_state()
         respond(c, 200, json.dumps({"ok": True, "url": url}).encode())
+    elif path == "/v1/dashboard/settings/reranker" and method == "GET":
+        # The EFFECTIVE surface: the live attached reranker with persisted prefs applied.
+        respond(c, 200, json.dumps({
+            "enabled": state_enabled,
+            "url": url if (running or managed or state_enabled) else "",
+            "model": "bge-reranker-v2-m3 (Q8_0)",
+            "kind": "llamacpp"}).encode())
+    elif path == "/v1/dashboard/settings/reranker":
+        h = request_headers(head)
+        signed = all(h.get(k) for k in
+                     ("x-agent-id", "x-nonce", "x-timestamp", "x-signature"))
+        is_operator = bool(operator) and h.get("x-agent-id") == operator
+        try:
+            asked = json.loads(body.decode("utf-8"))
+        except Exception:
+            asked = {}
+        # `record` takes (method, path); joining with a space keeps the line the tests grade.
+        record("settings", "enabled=%s signed=%s operator=%s"
+               % (asked.get("enabled"), signed, is_operator))
+        if not signed or not is_operator:
+            respond(c, 403, b'{"error":"This CEREBRUM resource requires operator authority"}')
+            continue
+        if asked.get("enabled") is True:
+            state_enabled = True
+            running = True
+            managed = True
+        elif asked.get("enabled") is False:
+            # The supported headless clear: `reranker_managed=0` and the managed sidecar stopped.
+            state_enabled = False
+            running = False
+            managed = False
+        dump_state()
+        respond(c, 200, b'{"ok":true}')
     elif path == "/v1/dashboard/health" and health_block:
         respond(c, 200, json.dumps({"embedder": {"reranker": {
-            "enabled": running, "model": "bge-reranker-v2-m3 (Q8_0)"}}}).encode())
+            "enabled": state_enabled, "model": "bge-reranker-v2-m3 (Q8_0)"}}}).encode())
     elif path == "/v1/dashboard/health":
         respond(c, 200, json.dumps({"status": "healthy"}).encode())
     elif path == "/v1/rerank":
@@ -245,7 +297,14 @@ fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {
 
 fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
-    std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
+    // The legacy layout: `<home>/agent.key` is the signing seed and the node's own operator
+    // identity. The off path's settings save is accepted only when signed by it (#536).
+    let seed = [3u8; 32];
+    std::fs::write(dir.join("sage").join("agent.key"), seed).expect("agent key");
+    let operator = jack_sage::SageSigner::from_seed(&seed)
+        .expect("32-byte seed")
+        .agent_id()
+        .to_string();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.arg("--dump-tasks")
         .env_clear()
@@ -254,6 +313,8 @@ fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
         .env("RERANK_TEST_ENV", env_file)
+        .env("RERANK_TEST_OPERATOR_ID", operator)
+        .env("RERANK_TEST_STATE", dir.join("node-state"))
         // SAGE's own record, under THIS install's SAGE data root (`JACK_CONFIG_DIR=dir`).
         .env("RERANK_TEST_PIDFILE", dir.join("sage").join("rerankd.pid"))
         .stdin(Stdio::null())
@@ -351,6 +412,47 @@ fn env_file_value(path: &Path, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Wait for the product record written ONLY once the disabled path has cleared the node (#536).
+///
+/// The `tier: "off"` record is written AFTER the settings save and its read-back, so grading the
+/// request log on it means the save line has landed. A deadline (not a speed assertion) names the
+/// last record, the routes and Jack's stderr at the bound.
+fn wait_disabled(dir: &Path, jack: &mut Child) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let off = v
+                .get("rerank")
+                .and_then(|r| r.get("tier"))
+                .and_then(serde_json::Value::as_str)
+                == Some("off");
+            if attached && off {
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let snap = sentinel_json(dir).unwrap_or(serde_json::Value::Null);
+            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+            let seen = calls(dir);
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!(
+                "no `tier: off` record within 40s (#536);\nsentinel.rerank={:#}\nroutes:\n{}\n\
+                 jack.err:\n{log}",
+                snap.get("rerank")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+                seen.join("\n")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
     // #505: the managed path writes an EXPLICIT off, so an inherited launcher value cannot point
     // the node at a stale endpoint. No endpoint switch is sent.
@@ -375,6 +477,85 @@ fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
     );
 }
 
+/// #536, the headline: an explicit `SAGE_RERANK_ENABLED=0` means OFF, even when the node stored
+/// `reranker_managed=1` and a CPU sidecar is answering. Jack must make NO `setup/start` and NO
+/// `/v1/rerank` request; it clears the stored preference through the node-operator settings save
+/// (the write that stops SAGE's managed sidecar and rewrites `reranker_managed=0`), and the node's
+/// EFFECTIVE settings then report no reranker.
+#[test]
+fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
+    let _serial = serial();
+    let dir = scratch("off");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        // The incident's boot shape: the stored preference is set and the sidecar answers.
+        .env("RERANK_TEST_RUNNING", "1")
+        .env("RERANK_TEST_MANAGED", "1")
+        .env("RERANK_TEST_ENABLED", "1")
+        .env("SAGE_RERANK_ENABLED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_disabled(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let seen = calls(&dir);
+
+    assert!(
+        !seen
+            .iter()
+            .any(|line| line == "POST /v1/dashboard/reranker/setup/start"),
+        "a disabled reranker must never be started or adopted; saw:\n{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|line| line == "POST /v1/rerank"),
+        "a disabled reranker must never receive a rerank call; saw:\n{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("settings enabled=False")),
+        "the stored managed preference must be cleared through the node-operator save; \
+         saw:\n{seen:?}"
+    );
+    // The node's own state is the verdict: the save cleared both the effective endpoint and the
+    // stored preference, so the NEXT boot cannot resurrect the CPU sidecar.
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("node-state")).expect("the node wrote its state"),
+    )
+    .expect("node state JSON");
+    assert_eq!(
+        state.get("enabled").and_then(serde_json::Value::as_bool),
+        Some(false),
+        "the effective settings must name no reranker; {state:#}"
+    );
+    assert_eq!(
+        state.get("managed").and_then(serde_json::Value::as_bool),
+        Some(false),
+        "the stored managed preference must not be persisted; {state:#}"
+    );
+    let rerank = snap.get("rerank").expect("rerank record");
+    assert_eq!(
+        rerank.get("tier").and_then(serde_json::Value::as_str),
+        Some("off"),
+        "sentinel:\n{snap:#}\njack.err:\n{log}"
+    );
+    assert_eq!(
+        rerank.get("verified").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the node's read-back must verify the off state; sentinel:\n{snap:#}"
+    );
+    assert!(
+        log.contains("reranking is off (SAGE_RERANK_ENABLED is off)"),
+        "the off state must be loud and named; jack.err:\n{log}"
+    );
+    assert_rerank_environment_is_cap_only(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
 #[test]
 fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let _serial = serial();
@@ -385,6 +566,8 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
     let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "0")
+        // #536: the managed CPU tier is reachable ONLY through the explicit opt-in.
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -459,6 +642,7 @@ fn an_adopted_sidecar_is_not_started_again() {
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "1")
         .env("RERANK_TEST_MANAGED", "1")
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -510,6 +694,7 @@ fn a_sidecar_owned_by_another_instance_is_not_adopted() {
         .env("RERANK_TEST_MANAGED", "1")
         // No record under this home: the answering sidecar is the host instance's.
         .env("RERANK_TEST_OWNED", "0")
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -569,6 +754,7 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
         .env("RERANK_TEST_CALLS", dir.join("calls"))
         .env("RERANK_TEST_RUNNING", "1")
         .env("RERANK_TEST_MANAGED", "0")
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -601,6 +787,7 @@ fn no_managed_reranker_is_loud() {
 
     let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_AVAILABLE", "0")
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -634,6 +821,7 @@ fn a_health_without_the_reranker_block_is_reported_unverified() {
 
     let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_HEALTH_BLOCK", "0")
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 

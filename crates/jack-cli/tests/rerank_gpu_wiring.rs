@@ -17,6 +17,11 @@
 //!
 //! The Jack binary is COPIED into the scratch prefix so `RerankLocation::locate` reads
 //! `<scratch>/etc/jack/rerank-engine.json`; the real `target/` record is never touched.
+//!
+//! #536: a GPU start that fails is NO RERANKING — never SAGE's managed CPU sidecar. The
+//! over-budget test pins that the failure sends no `setup/start`, no `/v1/rerank` to 8082, and
+//! clears the stored preference; the fitting-GPU test is the positive control (an explicitly
+//! enabled GPU reranker still runs).
 
 mod common;
 
@@ -231,14 +236,15 @@ while True:
         signed = all(h.get(k) for k in
                      ("x-agent-id", "x-nonce", "x-timestamp", "x-signature"))
         is_operator = bool(operator) and h.get("x-agent-id") == operator
-        record("settings signed=%s operator=%s" % (signed, is_operator))
-        if refuse or not signed or not is_operator:
-            respond(c, 403, b"This CEREBRUM resource requires operator authority", "text/plain")
-            continue
         try:
             asked = json.loads(body.decode("utf-8"))
         except Exception:
             asked = {}
+        record("settings enabled=%s signed=%s operator=%s"
+               % (asked.get("enabled"), signed, is_operator))
+        if refuse or not signed or not is_operator:
+            respond(c, 403, b"This CEREBRUM resource requires operator authority", "text/plain")
+            continue
         if asked.get("enabled"):
             state.update(enabled=True, model=asked.get("model", ""),
                          url=asked.get("url", ""))
@@ -395,6 +401,9 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
     let mut jack = base_command(&dir, &jack, &node, &engine, &env_file)
         .env("RERANK_TEST_CALLS", &calls)
         .env("RERANK_TEST_ARGV", &argv)
+        // #536: the positive control — an EXPLICITLY enabled GPU reranker still runs. The managed
+        // CPU tier is not involved; this pins that the off-switch fix did not turn reranking off.
+        .env("SAGE_RERANK_ENABLED", "1")
         .spawn()
         .expect("spawn jack");
 
@@ -485,7 +494,7 @@ fn a_fitting_gpu_starts_jacks_reranker_and_points_the_node_at_it() {
         "the save is written once; calls:\n{calls}"
     );
     assert!(
-        calls.contains("settings signed=True operator=True"),
+        calls.contains("settings enabled=True signed=True operator=True"),
         "the settings save must carry the node-operator identity and its signature; \
          calls:\n{calls}"
     );
@@ -641,7 +650,7 @@ fn a_stale_effective_endpoint_triggers_the_operator_save() {
         "a stale effective URL is a real override and needs the save; calls:\n{calls}"
     );
     assert!(
-        calls.contains("settings signed=True operator=True"),
+        calls.contains("settings enabled=True signed=True operator=True"),
         "the save must carry the node-operator identity; calls:\n{calls}"
     );
 
@@ -650,10 +659,10 @@ fn a_stale_effective_endpoint_triggers_the_operator_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #505 defect 1 (fallback arm): a refused node-operator save is loud and does not leave Jack's
-/// server reported as serving. Nothing here is silent.
+/// #505 defect 1 (fallback arm) + #536: a refused node-operator save is loud, does not leave
+/// Jack's server reported as serving, and leaves reranking OFF (never the CPU sidecar).
 #[test]
-fn a_refused_save_falls_back_loudly() {
+fn a_refused_save_leaves_reranking_off_loudly() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -901,10 +910,12 @@ fn an_over_budget_engine_is_rejected_and_the_next_engine_serves() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #505 gap 2: when every installed engine is over budget, the placement FAILS and the loud
-/// managed-sidecar fallback runs. Jack must not keep a server SAGE will time out on.
+/// #505 gap 2 + #536: when every installed engine is over budget the GPU placement FAILS, and the
+/// outcome is NO RERANKING — never SAGE's managed CPU sidecar. Jack must not keep a server SAGE
+/// will time out on, must send no `setup/start` (which would adopt/persist the CPU tier), must not
+/// probe 8082, and must clear any stored preference so a later boot does not resurrect it.
 #[test]
-fn every_over_budget_engine_falls_back_loudly() {
+fn every_over_budget_engine_leaves_reranking_off_and_never_starts_the_cpu_sidecar() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -913,30 +924,59 @@ fn every_over_budget_engine_falls_back_loudly() {
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let jack = install_prefix(&dir, &[("vulkan", &vulkan)]);
     let env_file = dir.join("node-env");
+    let calls = dir.join("calls");
 
     let mut jack = base_command(&dir, &jack, &node, &vulkan, &env_file)
+        .env("RERANK_TEST_CALLS", &calls)
         .env("RERANK_TEST_MANAGED", "0")
         .env("RERANK_TEST_WARM_MS", "1200")
         .env("SAGE_RERANK_TIMEOUT_MS", "300")
         .spawn()
         .expect("spawn jack");
 
-    let log = wait_for_log_line(
-        &dir.join("jack.err"),
-        "falling back to SAGE's managed CPU sidecar",
-        &mut jack,
-    );
+    // The over-budget walk can finish inside the 3 s session grace (the failing warm probe is
+    // 1.2 s), in which case the off decision is made BEFORE the node boots; a slower walk makes it
+    // in the background finisher. Both funnel through `disable_rerank`, so wait for the recorded
+    // `tier: off` verdict rather than one path's exact log line.
+    let snap = wait_for_rerank_off(&dir, &mut jack);
+    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     assert!(
         log.contains("EXCEEDS SAGE_RERANK_TIMEOUT_MS"),
-        "the fallback carries the measured over-budget reason: jack.err:\n{log}"
+        "the off reason carries the measured over-budget evidence: jack.err:\n{log}"
     );
-    let snap = sentinel_json(&dir).unwrap_or_default();
-    assert_ne!(
-        snap.get("rerank")
-            .and_then(|r| r.get("verified"))
-            .and_then(serde_json::Value::as_bool),
+    assert!(
+        log.contains("reranking is off ("),
+        "the off state must be loud and named; jack.err:\n{log}"
+    );
+    assert!(
+        !log.contains("falling back to SAGE's managed CPU sidecar")
+            && !log.contains("managed CPU sidecar"),
+        "#536: a failed GPU start must never fall back to the CPU sidecar; jack.err:\n{log}"
+    );
+    let rerank = snap.get("rerank").cloned().unwrap_or_default();
+    assert_eq!(
+        rerank.get("tier").and_then(serde_json::Value::as_str),
+        Some("off"),
+        "sentinel:\n{snap:#}"
+    );
+    assert_eq!(
+        rerank.get("verified").and_then(serde_json::Value::as_bool),
         Some(true),
-        "no over-budget server may be recorded as serving: {snap:#}"
+        "the node's effective settings must confirm the off state: {rerank:#}"
+    );
+
+    let seen = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert!(
+        !seen.contains("POST /v1/dashboard/reranker/setup/start"),
+        "a failed GPU start must never start/adopt SAGE's CPU sidecar; calls:\n{seen}"
+    );
+    assert!(
+        !seen.contains("POST /v1/rerank"),
+        "no rerank request may reach the managed endpoint; calls:\n{seen}"
+    );
+    assert!(
+        seen.contains("settings enabled=False signed=True operator=True"),
+        "the stored preference must be cleared by the node-operator save; calls:\n{seen}"
     );
 
     let _ = jack.kill();
@@ -1034,6 +1074,35 @@ fn wait_for_path(path: &Path, budget: Duration, jack: &mut std::process::Child) 
             let _ = jack.kill();
             let _ = jack.wait();
             panic!("{} never appeared", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Wait for the product's `tier: "off"` record (#536). The record is written after the node-operator
+/// save and its read-back, so grading the request log on it means the save line has landed.
+fn wait_for_rerank_off(dir: &Path, jack: &mut std::process::Child) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let off = v
+                .get("rerank")
+                .and_then(|r| r.get("tier"))
+                .and_then(serde_json::Value::as_str)
+                == Some("off");
+            if attached && off {
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!("no `tier: off` record within 60s (#536); jack.err:\n{log}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }

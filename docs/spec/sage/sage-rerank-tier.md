@@ -50,10 +50,37 @@ bring-your-own TEI servers.
 sidecar already on the port instead of spawning a duplicate. A stored `reranker_managed=1`
 preference makes the node start the sidecar at each boot (`cmd/sage-gui/node.go` `managedReranker`)
 and apply the stored `reranker_enabled/url/model/kind` settings on top of the environment. Jack
-must not spawn a second server on that port, and must not stop the sidecar with its node: the
-operator's node shares it, and SAGE re-adopts it on the next boot.
+must not spawn a second server on that port, and must not stop the sidecar with its node.
+
+**Ownership is the pid record, in every install mode (#536).** The fixed port is device-wide, so
+"something answers on 8082" is not proof that the sidecar belongs to THIS install. The only witness
+is the live `<SAGE_HOME>/rerankd.pid` under this install's SAGE data root — SAGE writes it when it
+SPAWNED the sidecar. With no live record Jack refuses loudly, sends neither `setup/start` (which
+would adopt the foreign process and persist `reranker_managed=1`) nor any `/v1/rerank`, and keeps
+RRF ordering. The #509 `install_is_isolated()` exemption does not apply to the reranker: an
+ordinary `~/.jack/sage` install is refused exactly the same way. (A sidecar the operator's own node
+started under the SAME SAGE home is ours by the record; one another instance started is not.)
+
+**An explicit `SAGE_RERANK_ENABLED=0` is OFF (#536).** Precedence, highest first:
+
+1. `SAGE_RERANK_ENABLED=0` (or `off`/`false`/`no`) in Jack's environment, or Jack's own off write
+   when it has no endpoint, is OFF. No `/v1/rerank` reaches any reranker, nothing is adopted, and no
+   `setup/start` is posted, whatever `reranker_managed` the node stored. Jack clears that stored
+   preference through the node-operator settings save (`{"enabled":false}`, the supported headless
+   clear that writes `reranker_managed=0` and stops the managed sidecar) and verifies it from the
+   node's effective settings, so a later boot cannot resurrect the CPU sidecar.
+2. A GPU placement is Jack's own GPU reranker (§2b), whether the switch is `=1` or unset. A GPU
+   start that fails degrades to OFF — **never** to SAGE's managed CPU sidecar.
+3. An explicit `SAGE_RERANK_ENABLED=1` with no GPU placement is the operator's opt-in for the
+   managed CPU sidecar (§3). This is the only way the CPU tier is selected, on a laptop or a
+   CPU-only host.
+4. Unset with no GPU placement is OFF. There is no implicit CPU fallback.
 
 ## 3. First run and the health check — the setup routes
+
+**This section applies only in the explicit-opt-in managed mode (#536):**
+`SAGE_RERANK_ENABLED=1` in Jack's environment with no GPU placement. The default (unset) and the
+explicit off never reach these routes.
 
 ## 2b. Jack's own GPU reranker (#505)
 
@@ -72,10 +99,11 @@ written by `install.sh` with the same verified engines as the embedder; no new p
 | stop | teardown reaps the recorded pid **only when** the sentinel's `rerank.owner == "jack"`, by pid + start time. A SIGKILLed Jack is covered by `PR_SET_PDEATHSIG`. SAGE's managed sidecar (no `owner` field) is never signalled. |
 | cache (#506) | both launch environments — Jack's own engine **and** the node (which passes it to SAGE's managed Ollama and its runner) — carry `CUDA_CACHE_PATH=<config home>/cuda-cache` and `CUDA_CACHE_MAXSIZE=4294967296`. The directory is created by the spawn path, not by the pure command builder. An operator's own `CUDA_CACHE_PATH`/`CUDA_CACHE_MAXSIZE` always wins; the un-overridden half is still supplied. |
 
-Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure ⇒
-SAGE's managed/CPU behaviour. A node-operator save that is refused/fails, or a node whose
-effective settings still name another endpoint (or report OFF), ⇒ `Fallback`: Jack stops its
-server and returns to the managed sidecar. If
+Fallbacks, each loud and never a dead endpoint: no device fit, no record, or a readiness failure
+(including every engine over the warm budget) ⇒ **no reranking** (#536; never the CPU sidecar). A
+node-operator save that is refused/fails, or a node whose effective settings still name another
+endpoint (or report OFF), ⇒ `Fallback`: Jack stops its server and turns reranking OFF, clearing any
+stored managed preference. If
 the save is accepted but the node's report cannot be read, Jack leaves its server up and reports
 `UNVERIFIED` — stopping it could create the dead endpoint this path exists to avoid. A home with
 no node-operator key (only the companion) is reported rather than faked, and falls back. The recall
