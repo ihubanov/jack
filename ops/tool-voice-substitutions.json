@@ -22,6 +22,11 @@
       "why": "the bare product name wherever the captures use it in prose"
     },
     {
+      "observed": "Anthropic's API",
+      "shipped": "a hosted model API",
+      "why": "#534: the captured ListPeers warning says a stock session's conversation is sent to the vendor's API inside a sentence about off-machine egress; shipping the vendor literal would red the voice gate (#153), and the sentence's meaning is the egress, not the provider's name"
+    },
+    {
       "observed": "Web search is only available in the US",
       "shipped": "Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)\n  - Follow up with WebFetch on the best results to read the page and answer from it",
       "why": "#316: Jack searches a SearXNG instance it is configured with, not a US-only service — this line states the setting and carries the follow-up-with-WebFetch guidance the description owes the model"

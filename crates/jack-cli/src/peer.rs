@@ -1,9 +1,9 @@
-//! Held-session peer bootstrap: bind the unix-socket inbox and publish the registry entry.
+//! Peer bootstrap: bind the unix-socket inbox and publish the registry entry.
 //!
-//! The held session (`--input-format stream-json`, #96) is the mode that keeps a peer inbox
-//! bound for the session's lifetime (`docs/spec/peer/peering.md` §1). This module is the
-//! launch wiring jack-cli owns; the transport itself is `jack-peer` (#85). It reproduces the
-//! two observed artifacts of that lifetime:
+//! The held session (`--input-format stream-json`, #96) and, since #534, the interactive launch
+//! both keep a peer inbox bound for the session's lifetime (`docs/spec/peer/peering.md` §1). This
+//! module is the launch wiring jack-cli owns; the transport itself is `jack-peer` (#85). It
+//! reproduces the two observed artifacts of that lifetime:
 //!
 //! - **the socket** `<socket-dir>/<pid>.sock`, mode `0600`, served with `ping` → `pong`, the
 //!   #83 `message` frame (acked `receipt`/`delivered`/`default`), and
@@ -28,7 +28,7 @@ use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry, SocketIdent
 
 use std::io;
 
-/// The held session's own peering identity: the sender name it puts on the wire and the
+/// The session's own peering identity: the sender name it puts on the wire and the
 /// `uds:<path>` a peer should reply to. Resolved when the inbox binds, then read by
 /// [`SessionUdsTransport`] on each outbound `SendMessage to:"uds:…"`.
 #[derive(Clone, Debug)]
@@ -70,7 +70,116 @@ impl UdsTransport for SessionUdsTransport {
     }
 }
 
-/// A held session's bound peer inbox plus the registry entry that points at it.
+/// The model-facing `ListPeers` runner (#534).
+///
+/// The discovery capability is `jack-peer`'s registry view; this runner is the thin seam that
+/// turns it into a tool result. It sits in `jack-cli` because the registry lives in `jack-peer`
+/// and the advertised definition (`jack_core::list_peers_tool_definition`) does not depend on it.
+///
+/// `identity` is the session's peering identity, filled once its inbox binds. When the session
+/// has one, the default (`include_self: false`) drops its own entry from the listing — the
+/// captured schema's own contract. A session with no inbox (a `-p` run) lists every live entry.
+pub struct ListPeersRunner {
+    config_home: PathBuf,
+    identity: Option<Arc<OnceLock<PeerIdentity>>>,
+    inner: Option<Box<dyn jack_core::ToolRunner>>,
+}
+
+impl ListPeersRunner {
+    /// A runner over the registry at `config_home`.
+    #[must_use]
+    pub fn new(config_home: impl Into<PathBuf>) -> Self {
+        Self {
+            config_home: config_home.into(),
+            identity: None,
+            inner: None,
+        }
+    }
+
+    /// Read this session's own address from `identity` so `include_self: false` can exclude it.
+    #[must_use]
+    pub fn with_identity(mut self, identity: Arc<OnceLock<PeerIdentity>>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Hand every tool other than `ListPeers` to `inner`.
+    pub fn with_inner(mut self, inner: Box<dyn jack_core::ToolRunner>) -> Self {
+        self.inner = Some(inner);
+        self
+    }
+}
+
+/// Render the registry under `config_home` for one `ListPeers` call.
+///
+/// An absent `sessions/` directory is the empty listing (`jack_peer::list_peers` already maps
+/// `NotFound` to an empty vector); any other read failure is an `Err` the caller surfaces as a
+/// tool error rather than as a silent "no peers". `own_address` is `uds:<socket>` for this
+/// session when it has a bound inbox; it is removed unless `include_self`.
+///
+/// # Errors
+///
+/// The registry's read error, rendered.
+pub fn list_peers_text(
+    config_home: &Path,
+    own_address: Option<&str>,
+    include_self: bool,
+) -> Result<String, String> {
+    let mut peers = jack_peer::list_peers(config_home).map_err(|err| err.to_string())?;
+    if !include_self {
+        if let Some(own) = own_address {
+            peers.retain(|peer| peer.address != own);
+        }
+    }
+    Ok(jack_peer::render_list(&peers))
+}
+
+#[async_trait::async_trait]
+impl jack_core::ToolRunner for ListPeersRunner {
+    async fn run(
+        &self,
+        call_id: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> jack_core::ToolOutput {
+        if tool != jack_core::LIST_PEERS_TOOL_NAME {
+            return match &self.inner {
+                Some(inner) => inner.run(call_id, tool, input).await,
+                None => jack_core::ToolOutput {
+                    content: format!("no tool runner configured; cannot run `{tool}`"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                },
+            };
+        }
+        let include_self = input
+            .get("include_self")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let own = self
+            .identity
+            .as_ref()
+            .and_then(|cell| cell.get())
+            .map(|identity| format!("uds:{}", identity.socket_path.display()));
+        match list_peers_text(&self.config_home, own.as_deref(), include_self) {
+            Ok(content) => jack_core::ToolOutput {
+                content,
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            },
+            Err(err) => jack_core::ToolOutput {
+                content: format!("ListPeers: could not read the session registry: {err}"),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            },
+        }
+    }
+}
+
+/// A session's bound peer inbox plus the registry entry that points at it.
 ///
 /// The socket is served on a background thread for the process lifetime; [`SessionPeer::cleanup`]
 /// unlinks both the socket and the registry entry on exit — the socket only while the path still
@@ -87,8 +196,9 @@ pub struct SessionPeer {
 impl SessionPeer {
     /// The two paths this session owns, resolved WITHOUT creating either (#329).
     ///
-    /// [`SessionPeer::bind`] is handed the same pair; this exists so `run_held` can arm the
-    /// signal cleanup BEFORE the inbox exists. The arm needs no bound socket — [`cleanup`] only
+    /// [`SessionPeer::bind`] is handed the same pair; this exists so a launch path (`run_held`,
+    /// and the interactive runner since #534) can arm the signal cleanup BEFORE the inbox exists.
+    /// The arm needs no bound socket — [`cleanup`] only
     /// unlinks, and unlinking a file that was never created is a no-op — so ordering it first
     /// makes the peer-visible invariant true: a socket or discovery entry that exists always has
     /// an armed owner that unlinks it. Armed after the bind instead, a Ctrl-C in the startup
@@ -228,6 +338,8 @@ fn now_ms() -> u64 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    // The `run` method is `jack_core::ToolRunner`'s; importing the trait makes it callable here.
+    use jack_core::ToolRunner as _;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -304,5 +416,145 @@ mod tests {
         assert!(transport.deliver("/nonexistent/nope.sock", "x").is_err());
 
         drop(handle); // socket file is unlinked by the inbox's Drop
+    }
+
+    fn scratch_home(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-cli-peer-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn entry(pid: u32, name: &str, socket: &str) -> jack_peer::RegistryEntry {
+        jack_peer::RegistryEntry {
+            pid,
+            session_id: format!("session-{pid}"),
+            cwd: "/work".into(),
+            started_at: 1,
+            kind: "interactive".into(),
+            entrypoint: "cli".into(),
+            messaging_socket_path: socket.into(),
+            name: Some(name.into()),
+            agent_id: None,
+        }
+    }
+
+    /// #534: the observed render, over a scratch registry with one live pid, one dead pid and
+    /// this session's own entry. A dead pid is NOT listed; `include_self` defaults to false.
+    #[tokio::test]
+    async fn list_peers_renders_a_live_peer_and_drops_a_dead_one_and_self() {
+        let home = scratch_home("list");
+        // The parent process is alive for the duration of this test and is not this process.
+        let live = unsafe { libc::getppid() as u32 };
+        let dead = i32::MAX as u32;
+        let own_path = "/tmp/jack-534-self.sock";
+        jack_peer::registry::write_entry(&home, &entry(live, "peer-one", "/tmp/jack-534-one.sock"))
+            .unwrap();
+        jack_peer::registry::write_entry(
+            &home,
+            &entry(dead, "dead-peer", "/tmp/jack-534-dead.sock"),
+        )
+        .unwrap();
+        jack_peer::registry::write_entry(&home, &entry(std::process::id(), "self-peer", own_path))
+            .unwrap();
+        let own = format!("uds:{own_path}");
+
+        let text = list_peers_text(&home, Some(&own), false).unwrap();
+        assert!(text.contains("peer-one"), "{text}");
+        assert!(text.contains("uds:/tmp/jack-534-one.sock"), "{text}");
+        assert!(
+            !text.contains("dead-peer"),
+            "a dead pid is not listed: {text}"
+        );
+        assert!(
+            !text.contains("self-peer"),
+            "include_self defaults to false: {text}"
+        );
+        assert!(text.starts_with("1 session(s)"), "{text}");
+
+        let all = list_peers_text(&home, Some(&own), true).unwrap();
+        assert!(all.contains("self-peer"), "{all}");
+        assert!(all.contains("peer-one"), "{all}");
+        assert!(all.starts_with("2 session(s)"), "{all}");
+        assert!(!all.contains("dead-peer"), "{all}");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #534: an empty registry renders the observed no-peers sentence, an unreadable one is a
+    /// tool ERROR (never a silent empty listing), and the runner dispatches its own name.
+    #[tokio::test]
+    async fn list_peers_handles_empty_and_unreadable_registries() {
+        let empty = scratch_home("list-empty");
+        assert_eq!(
+            list_peers_text(&empty, None, false).unwrap(),
+            "No other Jack sessions are running on this machine."
+        );
+        let out = ListPeersRunner::new(&empty)
+            .run("call-1", "ListPeers", &serde_json::json!({}))
+            .await;
+        assert!(!out.is_error, "{:?}", out.content);
+        assert_eq!(
+            out.content,
+            "No other Jack sessions are running on this machine."
+        );
+
+        let unreadable = scratch_home("list-unreadable");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        std::fs::write(unreadable.join("sessions"), b"not a directory").unwrap();
+        assert!(list_peers_text(&unreadable, None, false).is_err());
+        let out = ListPeersRunner::new(&unreadable)
+            .run("call-2", "ListPeers", &serde_json::json!({}))
+            .await;
+        assert!(out.is_error, "{:?}", out.content);
+        assert!(
+            out.content.contains("could not read the session registry"),
+            "{:?}",
+            out.content
+        );
+
+        // A non-ListPeers call falls through; without an inner runner that is the named refusal.
+        let out = ListPeersRunner::new(&empty)
+            .run("call-3", "Bash", &serde_json::json!({}))
+            .await;
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("no tool runner configured"),
+            "{:?}",
+            out.content
+        );
+
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&unreadable);
+    }
+
+    /// #534: the runner's identity cell excludes this session's own address by default.
+    #[tokio::test]
+    async fn list_peers_runner_excludes_its_own_bound_entry() {
+        let home = scratch_home("list-self");
+        let own_path = "/tmp/jack-534-bound.sock";
+        jack_peer::registry::write_entry(&home, &entry(std::process::id(), "bound-self", own_path))
+            .unwrap();
+        let identity = Arc::new(OnceLock::new());
+        identity
+            .set(PeerIdentity {
+                name: "bound-self".into(),
+                socket_path: PathBuf::from(own_path),
+            })
+            .unwrap();
+        let runner = ListPeersRunner::new(&home).with_identity(identity);
+        let out = runner
+            .run("call-1", "ListPeers", &serde_json::json!({}))
+            .await;
+        assert!(!out.is_error, "{:?}", out.content);
+        assert!(!out.content.contains("bound-self"), "{:?}", out.content);
+        let all = runner
+            .run(
+                "call-2",
+                "ListPeers",
+                &serde_json::json!({"include_self": true}),
+            )
+            .await;
+        assert!(all.content.contains("bound-self"), "{:?}", all.content);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

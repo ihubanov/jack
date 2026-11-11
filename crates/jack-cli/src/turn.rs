@@ -872,7 +872,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 /// loop owns `messages` and is blocked on stdin when the frame lands. Queuing the body here is
 /// what makes the receive path end at the model instead of at the transcript. Arrival order is
 /// preserved; an empty queue yields an empty vec (so the caller can `extend` unconditionally).
-fn drain_peer_messages(inbox: &std::sync::Mutex<Vec<String>>) -> Vec<Message> {
+pub(crate) fn drain_peer_messages(inbox: &std::sync::Mutex<Vec<String>>) -> Vec<Message> {
     std::mem::take(&mut *inbox.lock_ok())
         .into_iter()
         .map(|body| Message {
@@ -897,7 +897,7 @@ fn drain_peer_messages(inbox: &std::sync::Mutex<Vec<String>>) -> Vec<Message> {
 /// so without [`crate::sage_node::yield_termination_to_peer`] both owners act and the watcher's
 /// re-raise races this exit.
 #[cfg(unix)]
-fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
+pub(crate) fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     use tokio::signal::unix::{signal, SignalKind};
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
         return;
@@ -962,7 +962,7 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
 
 /// Non-unix builds have no `SIGTERM`; the socket lifecycle is unix-only (`m6-peer-gate.md` §6).
 #[cfg(not(unix))]
-fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer) {}
+pub(crate) fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer) {}
 
 /// How long a terminating signal's teardown may run before the process exits anyway (#329).
 ///
@@ -1394,6 +1394,12 @@ async fn prepare(
     let runner = SendMessageRunner::new(bus)
         .with_spawned(Arc::clone(&spawned))
         .with_inner(Box::new(inner));
+    // #534: `SendMessage`'s advertised text tells the model to discover `uds:` targets with
+    // `ListPeers`, so this launch path wires the runner for the tool the shared surface
+    // advertises. A `-p` run binds no inbox, so it lists every live registry entry.
+    let runner = crate::peer::ListPeersRunner::new(config_home.clone())
+        .with_identity(Arc::clone(&peer_identity))
+        .with_inner(Box::new(runner));
 
     // #193: refuse BEFORE the request leaves the process. An unset model is the cheap, early
     // failure — the same way an unset endpoint already reports itself (`base_url_from_env`:
@@ -1682,7 +1688,7 @@ async fn prepare(
 /// it, the observed cwd-basename + 2-char-suffix form (`peerC-yj` for cwd `/tmp/peerC`,
 /// `peer-message-frame.md` §2): the exact suffix rule is **held** (spec §5), so Jack derives a
 /// stable, session-unique 2-hex suffix so two sessions in one cwd do not collide.
-fn peer_name(cwd: &std::path::Path, session_id: &str, name: Option<&str>) -> String {
+pub(crate) fn peer_name(cwd: &std::path::Path, session_id: &str, name: Option<&str>) -> String {
     if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
         return name.to_string();
     }

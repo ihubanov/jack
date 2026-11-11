@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
@@ -335,6 +335,17 @@ impl Drop for Screen {
     }
 }
 
+/// Unlink the bound peer socket and its discovery entry when the interactive launch returns
+/// (#534). A normal return runs destructors; the terminating signals are owned by
+/// `turn::spawn_peer_cleanup`, which does not rely on them.
+struct PeerCleanup(crate::peer::SessionPeer);
+
+impl Drop for PeerCleanup {
+    fn drop(&mut self) {
+        self.0.cleanup();
+    }
+}
+
 /// The first-run diagnostic when the provider cannot be resolved (#128).
 ///
 /// Names **Jack's own** variable (`JACK_BASE_URL`) and shows the expected form. It never presents
@@ -359,7 +370,9 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
-/// resolved session (new / resume / fork) from `main`. `worktree` is `-w, --worktree [name]`:
+/// resolved session (new / resume / fork) from `main`. `name` and `messaging_socket_path` are the
+/// fleet identity the held path has always carried: the session's `--name` (written into the
+/// discovery entry) and the inbox socket override (#534). `worktree` is `-w, --worktree [name]`:
 /// `None` is an ordinary launch in the process cwd, `Some(name)` grows a checkout first (#431).
 /// `herdr` is the lifecycle reporter when the session runs inside a herdr pane (#531): `None`
 /// outside one, and every report through it is best effort.
@@ -369,6 +382,8 @@ pub async fn run_interactive(
     mcp_config: Option<&str>,
     permission_mode: Option<&str>,
     plan: &SessionPlan,
+    name: Option<&str>,
+    messaging_socket_path: Option<&Path>,
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
@@ -1190,20 +1205,31 @@ pub async fn run_interactive(
     // `to: <name>` continues the child `Agent` spawned under that name, and every other tool falls
     // through unchanged.
     //
-    // The `uds:` transport is deliberately NOT wired: this launch binds no peer inbox (no
-    // `SessionPeer::bind`, so no `<config-home>/sessions/<pid>.json`), and `--messaging-socket-path`
-    // is announced as ignored for the interactive surface. A `uds:` target therefore fails with the
-    // bus's own named refusal ("no peer inbox is bound") instead of pretending to deliver.
+    // #534: this launch now binds the same peer inbox the held path does, so the `uds:` transport
+    // is wired too. The identity is resolved once the inbox binds below; until then a `uds:` target
+    // still fails with the bus's named refusal rather than pretending to deliver.
+    let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
     let bus = jack_core::TeammateBus::new(
         config_home.clone(),
         jack_core::DEFAULT_SENDER,
         jack_core::DEFAULT_TEAM,
-    );
+    )
+    .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(Arc::clone(
+        &peer_identity,
+    ))));
     // `StopWorkerRunner::with_inner` takes `Box<dyn ToolRunner>`, so the send layer is boxed here
     // rather than passed by value.
     let runner: Box<dyn jack_core::ToolRunner> = Box::new(
         jack_core::SendMessageRunner::new(bus)
             .with_spawned(Arc::clone(&spawned))
+            .with_inner(runner),
+    );
+    // #534: the discovery tool the `SendMessage` description names. Its registry lives in
+    // `jack-peer`; this runner reads this session's config home and drops the session's own entry
+    // unless `include_self` was asked for.
+    let runner: Box<dyn jack_core::ToolRunner> = Box::new(
+        crate::peer::ListPeersRunner::new(config_home.clone())
+            .with_identity(Arc::clone(&peer_identity))
             .with_inner(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage` or MCP call is
@@ -1325,6 +1351,92 @@ pub async fn run_interactive(
     // join the same reminder (a stale one is replaced, so a resume still advertises them).
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     jack_core::ensure_agent_types_reminder_with(&mut history, &plugin_agents);
+
+    // #534: the interactive launch now carries the held session's fleet runtime. A named launch
+    // publishes `<config-home>/sessions/<pid>.json` with its `name`, binds the unix-socket inbox
+    // (`ping`/`message`, #83) and journals every inbound frame as the observed `<peer-message …>`
+    // user record (#104). The body is also queued for the next turn (#464) — journaling alone
+    // reaches the transcript, not the model context. All of this reuses the held path's
+    // primitives; only the launch site is new.
+    //
+    // The transcript writer is a second append handle, because the inbox is served on a
+    // background thread while the turn loop owns the session mutex.
+    let peer_journal = match session.as_ref() {
+        Some(session) => match session.lock_ok().peer_writer() {
+            Ok(writer) => Some(writer),
+            Err(err) => {
+                eprintln!("error: peer journal: cannot open transcript for writing: {err}");
+                None
+            }
+        },
+        None => {
+            eprintln!("warning: peer messages will not be journaled (session persistence is off)");
+            None
+        }
+    };
+    // #464: the inbox thread hands each inbound body here; the turn loop folds it into the next
+    // turn's `history` (the same seam `run_held` uses).
+    let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
+    // socket a peer can see must already have an armed owner that unlinks it.
+    let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path);
+    crate::turn::spawn_peer_cleanup(peer.clone());
+    let peer_queue = Arc::clone(&peer_inbox);
+    let bound = peer.bind(
+        &config_home,
+        &plan.id,
+        &cwd,
+        name.map(str::to_string),
+        move |frame| {
+            let jack_peer::Frame::Message {
+                from,
+                text,
+                reply_to,
+                ..
+            } = frame
+            else {
+                return;
+            };
+            match &peer_journal {
+                Some(journal) => {
+                    if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
+                        eprintln!("error: peer journal: {err}");
+                    }
+                }
+                None => eprintln!("error: peer journal: no transcript to write the message to"),
+            }
+            peer_queue
+                .lock_ok()
+                .push(jack_core::session::peer_message_text(
+                    &from, &text, &reply_to,
+                ));
+        },
+    );
+    let peer: Option<crate::peer::SessionPeer> = match bound {
+        Ok(peer) => Some(peer),
+        // The inbox is unix-only (#365). A platform without AF_UNIX keeps launching; it simply
+        // has no peer channel, and says so — it is not silently reported as bound.
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            eprintln!("warning: peer inbox unavailable on this platform: {err}");
+            None
+        }
+        Err(err) => {
+            eprintln!("error: peer inbox: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // A normal exit runs destructors; SIGTERM/SIGINT do not, and `spawn_peer_cleanup` above owns
+    // those. Both unlink the socket and the discovery entry.
+    let _peer_guard = peer.clone().map(PeerCleanup);
+    if let Some(peer) = peer.as_ref() {
+        // The outbound identity `SendMessage to:"uds:…"` uses: this session's reported name and
+        // its own reply socket.
+        let _ = peer_identity.set(crate::peer::PeerIdentity {
+            name: crate::turn::peer_name(&cwd, &plan.id, name),
+            socket_path: peer.socket_path().to_path_buf(),
+        });
+    }
 
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
     // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
@@ -1929,6 +2041,11 @@ pub async fn run_interactive(
                 // marked who was speaking. Emitted before `agent.run` so it precedes the reply.
                 // #306 S1: an autonomous relay has no user turn to render or record — its input is
                 // the folded report the agent injects at the top of the run.
+                //
+                // #534 / #464: fold any peer messages that arrived while the loop was idle into
+                // THIS turn, ahead of the prompt. They were journaled when they arrived, and
+                // `start` is taken after the fold, so the turn does not persist them a second time.
+                history.extend(crate::turn::drain_peer_messages(&peer_inbox));
                 let start = history.len();
                 if !autonomous {
                     ui.emit(UiEvent::UserTurn {

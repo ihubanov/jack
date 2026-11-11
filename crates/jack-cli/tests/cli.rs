@@ -1484,6 +1484,12 @@ fn herdr_register_refuses_without_a_pane_178() {
 // habit-passers) — but it is never silently dropped. `--mcp-config` names a missing file, which
 // is a deterministic early exit AFTER the notices, so this arm never reaches a terminal, a
 // provider, or the trust prompt and is identical under every feature set.
+//
+// #534 narrowed the set: `--name` and `--messaging-socket-path` are now HONOURED on the
+// interactive path (the launch binds the held session's peer inbox and discovery entry), so they
+// must not be announced as ignored. The two notices that remain are still asserted, and the two
+// honoured flags are asserted SILENT — a later removal of the binding would have to restore a
+// notice, not silently drop the flag.
 #[test]
 fn interactive_announces_each_flag_it_cannot_honour() {
     let (code, stdout, stderr) = run_isolated(&[
@@ -1502,8 +1508,6 @@ fn interactive_announces_each_flag_it_cannot_honour() {
     assert_eq!(stdout, "");
     for line in [
         "ignored: --json-schema is print-only",
-        "ignored: --name applies to held sessions only",
-        "ignored: --messaging-socket-path applies to held sessions only",
         "ignored: --fallback-model applies to print and held sessions only",
     ] {
         assert!(
@@ -1511,12 +1515,18 @@ fn interactive_announces_each_flag_it_cannot_honour() {
             "missing {line:?} in {stderr:?}"
         );
     }
-    // A notice, not a refusal: none of the four is named as an error.
+    for line in [
+        "ignored: --name applies to held sessions only",
+        "ignored: --messaging-socket-path applies to held sessions only",
+    ] {
+        assert!(
+            !stderr.lines().any(|l| l == line),
+            "#534 honours this flag interactively; it must not be announced: {stderr:?}"
+        );
+    }
+    // A notice, not a refusal: neither remaining flag is named as an error.
     assert!(
-        !stderr.contains("error: --json-schema")
-            && !stderr.contains("error: --name")
-            && !stderr.contains("error: --messaging-socket-path")
-            && !stderr.contains("error: --fallback-model"),
+        !stderr.contains("error: --json-schema") && !stderr.contains("error: --fallback-model"),
         "{stderr:?}"
     );
 }

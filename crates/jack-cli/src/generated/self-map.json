@@ -1144,6 +1144,12 @@
           "summary": "A powerful search tool built on ripgrep"
         },
         {
+          "eager": false,
+          "kind": "cli",
+          "name": "ListPeers",
+          "summary": "List the other Jack sessions running on this machine, so you can message one with SendMessage. ALWAYS pass the \"address\" field verbatim to SendMessage — it is a routable address. Do not substitute the session's name: a bare name is treated "
+        },
+        {
           "eager": true,
           "kind": "builtin",
           "name": "Monitor",

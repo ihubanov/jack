@@ -334,10 +334,11 @@ def check_verbatim(
     return failures
 
 
-# The `jack-core` descriptions that ship their capture verbatim (#307, #431). A named constant, not
-# a literal inside `check_core_verbatim`, so the self-test scaffold below is built from the SAME
-# source: an arm that grows a name the controls never write would pass vacuously for that name.
-CORE_ADOPTED_DESCRIPTIONS = ("SendMessage", "TeamCreate", "TeamDelete")
+# The `jack-core` descriptions that ship their capture verbatim (#307, #431, #534). A named
+# constant, not a literal inside `check_core_verbatim`, so the self-test scaffold below is built
+# from the SAME source: an arm that grows a name the controls never write would pass vacuously for
+# that name.
+CORE_ADOPTED_DESCRIPTIONS = ("ListPeers", "SendMessage", "TeamCreate", "TeamDelete")
 
 
 def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
@@ -345,8 +346,10 @@ def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> l
 
     `SendMessage` was the only one until #431; `TeamCreate`/`TeamDelete` join it there because the
     team tools are `jack-core`'s (`crate::team`), beside the inbox they manage — not `jack-tools`
-    built-ins. All three are verbatim captures: the only edits are the declared substitutions
-    (the config-home path pair), so a paraphrase still reds here.
+    built-ins. `ListPeers` (#534) is the discovery half of the same peer surface and names the
+    tool `SendMessage`'s captured text already points at. All four are verbatim captures: the
+    only edits are the declared substitutions (the config-home path and product-name pairs), so a
+    paraphrase still reds here.
 
     `Agent.txt` is generated, so it is exempt here and checked by `check_generated` instead.
     `strict` stays on, as it was when this arm swept the directory: any other `*.txt` appearing
@@ -356,7 +359,7 @@ def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> l
         fixture_path,
         desc_dir,
         src_root,
-        ("SendMessage", "TeamCreate", "TeamDelete"),
+        ("ListPeers", "SendMessage", "TeamCreate", "TeamDelete"),
         exempt=("Agent.txt",),
         strict=True,
     )
