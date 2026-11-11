@@ -415,6 +415,18 @@ try {
     Say "health OK: $out"
 
     Report-PathHint
+
+    # #518: a fresh HOME starts with an EMPTY trust list, so the first jack turn in any directory
+    # REFUSES until that directory is trusted. Without this note the person who just installed
+    # reads the success line, types `jack`, and meets a refusal from the tool that just told them
+    # it worked. A NOTE only - never something this installer runs: trust is a deliberate
+    # per-directory decision (Jack may read, edit and execute files there), so an installer that
+    # granted it would trust every future directory unreviewed. Same wording as install.sh.
+    Say "NOTE a fresh HOME starts with no trusted workspaces, so the first jack turn refuses"
+    Say "     until its directory is trusted. To trust one deliberately, run:"
+    Say "       cd <your-project> && jack --trust-workspace"
+    Say "     This installer does not run that for you - trust is per directory."
+
     Say "done. binary at $bin"
 } finally {
     if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue }
