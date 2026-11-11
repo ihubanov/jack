@@ -153,6 +153,36 @@ directory** (Jack may read, edit and execute files there), not an install step �
 workspace, deliberately, and never from a shell profile or installer that would trust future
 directories unreviewed.
 
+**On a shared host an isolated install runs without the operator's model sidecars (#509, #540).**
+Jack's node serves a reranker on loopback `8082` and a memory judge on `11434`, and both ports are
+**device-wide** — "something answers" is never evidence that the process belongs to *this* install.
+The only witness is a live `rerankd.pid` / `ollamad.pid` under this install's own SAGE data root,
+which SAGE writes only for a sidecar it spawned. An isolated install (a scratch `HOME`, a `--from`
+source install) has no such record, so a port that answers is another instance's service: Jack
+refuses it, never adopts it, never signals it, and never starts a second engine. The install still
+succeeds and recall still works — without the rerank tier (RRF ordering is kept) and without the
+judge gate. That is the intended outcome, not a failure, and it is announced rather than silent:
+
+```
+jack: SAGE's managed Ollama could not be prepared — the memory judge may not run: ignoring SAGE's
+managed Ollama at http://127.0.0.1:11434 — it is owned by another instance: no live pid record at
+<SAGE data root>/ollamad.pid under this install's SAGE data root <home>
+
+jack: SAGE's managed reranker is not serving — recall keeps RRF ordering: ignoring SAGE's managed
+reranker at <url> — it is owned by another instance: no live pid record at
+<SAGE data root>/rerankd.pid under this install's SAGE data root <home> (sidecar log <path>)
+```
+
+Both are printed without any flag: the judge line when the node reports its memory gate ON, the
+reranker line whenever the port answers with no record here. With `--debug` the same two reasons
+also appear as `jack-judge:` and `jack-rerank:` lines.
+
+There is no per-install port offset and no refusal to install: on a shared host, sharing the
+operator's services is the thing to avoid, and resolving the sidecar as foreign is how Jack avoids
+it. The ownership contract is `docs/spec/sage/sage-ownership.md` §2; the reranker's tier rules,
+including that an ordinary `~/.jack/sage` install is refused the same way, are in
+`docs/spec/sage/sage-rerank-tier.md` §2.
+
 ## 4. Digest handoff to #97
 
 The gate consumes exactly:
