@@ -115,7 +115,11 @@ fn step(title: &str, body: &str) -> String {
 /// This is the seam the flag matrix is pinned against — step failures cannot be provoked portably
 /// in CI, where the `test` job runs as root and `chmod 000` does not deny a read.
 fn completed_steps(top_ok: bool, walk_ok: bool, search_ok: bool, source_count: usize) -> u8 {
-    let search_done = if source_count == 0 { walk_ok } else { search_ok };
+    let search_done = if source_count == 0 {
+        walk_ok
+    } else {
+        search_ok
+    };
     u8::from(top_ok) + u8::from(walk_ok) + u8::from(search_done)
 }
 
