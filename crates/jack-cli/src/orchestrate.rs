@@ -83,8 +83,8 @@ pub(crate) fn expand(args: &str, cwd: &Path) -> String {
     } else {
         render_paths(&sources, cwd)
     };
-    let search_body = search_keywords(args, &sources, cwd);
-    let done = u8::from(top_ok) + u8::from(walk_ok) + u8::from(walk_ok);
+    let (search_body, opens_ok) = search_keywords(args, &sources, cwd);
+    let done = completed_steps(top_ok, walk_ok, opens_ok, sources.len());
 
     format!(
         "<command-message>orchestrate</command-message>\n\
@@ -102,6 +102,25 @@ pub(crate) fn expand(args: &str, cwd: &Path) -> String {
 /// One fenced evidence section, in the observed shape (`### <title>` then a fence).
 fn step(title: &str, body: &str) -> String {
     format!("### {title}\n```\n{body}\n```")
+}
+
+/// Count the steps that completed, one per step, from three distinct flags.
+///
+/// With no sources the scan had nothing to read, so it is scored from the walk that would have
+/// found them — a failed walk is never counted as a successful search. `source_count` is passed
+/// as a count rather than a boolean on purpose: an earlier draft took `sources_empty` and the call
+/// site handed it `!sources.is_empty()`, which inverted the whole rule and silently scored a
+/// deleted cwd as one success. A `usize` cannot be passed backwards.
+///
+/// This is the seam the flag matrix is pinned against — step failures cannot be provoked portably
+/// in CI, where the `test` job runs as root and `chmod 000` does not deny a read.
+fn completed_steps(top_ok: bool, walk_ok: bool, search_ok: bool, source_count: usize) -> u8 {
+    let search_done = if source_count == 0 {
+        walk_ok
+    } else {
+        search_ok
+    };
+    u8::from(top_ok) + u8::from(walk_ok) + u8::from(search_done)
 }
 
 /// Step 1 — the names directly under `cwd`, sorted; directories carry a trailing `/`.
@@ -196,15 +215,18 @@ fn render_paths(sources: &[PathBuf], cwd: &Path) -> String {
 }
 
 /// Step 3 — lines in the discovered sources containing any keyword taken from the request.
-fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> String {
+fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> (String, bool) {
     let keywords = keywords(args);
     if keywords.is_empty() {
-        return "No matches found.".to_string();
+        return ("No matches found.".to_string(), true);
     }
     let mut hits: Vec<String> = Vec::new();
     let mut scanned = 0usize;
+    let mut opened_all = true;
     'files: for path in sources {
         let Ok(file) = std::fs::File::open(path) else {
+            // A file the step could not open leaves the scan incomplete.
+            opened_all = false;
             continue;
         };
         let reader = std::io::BufReader::new(file);
@@ -226,11 +248,12 @@ fn search_keywords(args: &str, sources: &[PathBuf], cwd: &Path) -> String {
             }
         }
     }
-    if hits.is_empty() {
+    let body = if hits.is_empty() {
         "No matches found.".to_string()
     } else {
         hits.join("\n")
-    }
+    };
+    (body, opened_all)
 }
 
 /// Lowercased request words of at least three characters, minus stopwords, in stable order.
@@ -274,6 +297,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    /// Every step is scored from its own flag, once. The old count summed `walk_ok` twice and
+    /// never scored the search, so a failed walk with a successful search still read as a success.
+    #[test]
+    fn each_step_contributes_its_own_flag_once() {
+        // All three complete, files present.
+        assert_eq!(completed_steps(true, true, true, 4), 3);
+        // The case the old double-count got wrong: walk failed, search still completed.
+        assert_eq!(completed_steps(true, false, true, 4), 2);
+        // Walk failed and the search found nothing to read.
+        assert_eq!(completed_steps(true, false, false, 4), 1);
+        // Top-level listing failed but the rest ran.
+        assert_eq!(completed_steps(false, true, true, 4), 2);
+        // Nothing worked.
+        assert_eq!(completed_steps(false, false, false, 4), 0);
+    }
+
+    /// An empty cwd has nothing for the search step to read, so it inherits the walk's outcome
+    /// rather than claiming a success it could not have had.
+    #[test]
+    fn an_empty_source_set_scores_the_search_from_the_walk() {
+        // The observed empty-cwd case: both scan steps completed, nothing to find.
+        assert_eq!(completed_steps(true, true, true, 0), 3);
+        // A failed walk leaves the source set empty — it must not read as a successful search.
+        assert_eq!(completed_steps(true, false, false, 0), 1);
     }
 
     /// The wrapper and step headings are the observed bytes; the evidence inside them is what
@@ -365,5 +414,64 @@ mod tests {
         );
         assert!(block.contains("No files found."), "{block}");
         assert!(block.contains("No matches found."), "{block}");
+    }
+
+    /// A source the search step cannot open is a search that did not complete, and the count
+    /// says two rather than three. `File::open` on a path that does not exist fails for any user,
+    /// so this holds in CI as root where a permission-based probe would prove nothing.
+    #[test]
+    fn a_search_that_cannot_open_its_sources_is_scored_incomplete() {
+        let dir = scratch("unopenable");
+        let unopenable = dir.join("gone.rs");
+        let block = {
+            let sources = vec![unopenable];
+            let (body, opened_all) = search_keywords("gone needle", &sources, &dir);
+            assert!(
+                !opened_all,
+                "a missing source must not read as a complete scan"
+            );
+            assert_eq!(body, "No matches found.");
+            completed_steps(true, true, opened_all, 1)
+        };
+        assert_eq!(block, 2, "top and walk completed, the search did not");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The whole-block path: the search step never scores a success it did not achieve, and the
+    /// rendered count is derived rather than a constant.
+    #[test]
+    fn a_complete_cwd_reports_all_three_and_the_line_is_derived() {
+        let dir = scratch("derived");
+        std::fs::write(dir.join("alpha.rs"), "fn needle() {}\n").expect("write alpha");
+
+        let block = expand("find needle", &dir);
+
+        assert!(
+            block.contains("*Executed 3 exploration steps (3 successful)*"),
+            "{block}"
+        );
+        assert!(block.contains("alpha.rs:1: fn needle() {}"), "{block}");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The wiring, not just the pure count: with nothing to walk and nothing to list, the rendered
+    /// line must read zero. An earlier draft passed `!sources.is_empty()` into an empty-set flag,
+    /// which inverted the rule and scored this case as one success — the pure tests above still
+    /// passed, because they never went through `expand`. This one drives the call site.
+    #[test]
+    fn a_deleted_cwd_renders_zero_through_the_wiring() {
+        let dir = scratch("wiring-gone");
+        std::fs::remove_dir_all(&dir).expect("remove scratch");
+
+        let block = expand("find needle", &dir);
+
+        assert!(
+            block.contains("*Executed 3 exploration steps (0 successful)*"),
+            "{block}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
