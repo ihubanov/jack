@@ -1,0 +1,415 @@
+# Plugin-provided slash commands — interactive listing (#535)
+
+Cell-exact pyte grids (120x40) of the running reference, captured under a pseudo-terminal by the
+repo harness `conformance/tools/capture_tui.py` (P1, P4, P5b, P6, P9) or its key-script variant
+(K1, `/help` tab navigation), inside the fleet probe interlock and `unshare -rn`, with a scratch
+`HOME`/`CLAUDE_CONFIG_DIR`, `ANTHROPIC_BASE_URL` at the capture gateway, and
+`--permission-mode default`. Reported build in every banner: **`1.0.0-local+g5d70b8000.dirty.20261110`**
+— not the held pin. Host paths scrubbed to `<probe>`; nothing else changed.
+
+== P1 — typing `/` with the plugin root loaded ==
+The plugin's commands appear in the same menu as the built-ins, named `/cmdplug:<command>`, with the
+plugin name in parentheses before the description:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+  ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /                                                                                                                     
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /cmdplug:probe-cmd       (cmdplug) PROBEDESC-FRONTMATTER one $ARGUMENTS occurrence                                    
+  /cmdplug:orchestrate     (cmdplug) PROBEDESC-ORCHCOLLIDE same bare name as the bundled orchestrate skill              
+  /orchestrate             Deep codebase analysis using programmatic multi-step exploration. Plans exploration steps,…  
+  /cmdplug:notoken         (cmdplug) PROBEDESC-NOTOKEN no substitution token                                            
+  /cmdplug:twice           (cmdplug) PROBEDESC-TWICE with two tokens                                                    
+  /add-dir                 Add a new working directory                                                                  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P4 — `/collide` (a second `--plugin-dir` root): empty-description fallback + built-in-name row ==
+`collide:model` keeps its own namespaced row even though its bare name is the built-in `/model`;
+`collide:emptydesc` (frontmatter `description:` empty) is described by its FIRST BODY LINE. The
+`cmdplug:*` rows also match because the filter is against name and/or description text:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+  ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /collide                                                                                                              
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /collide:model           (collide) PROBEDESC-MODELCOLLIDE same bare name as the built-in model                        
+  /collide:emptydesc       (collide) EMPTYDESC-BODY-FIRST-LINE                                                          
+  /cmdplug:orchestrate     (cmdplug) PROBEDESC-ORCHCOLLIDE same bare name as the bundled orchestrate skill              
+  /cmdplug:help            (cmdplug) PROBEDESC-HELPCOLLIDE same bare name as the built-in help                          
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P5b — `/nodesc`: no frontmatter at all, first body line used ==
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /nodesc                                                                                                               
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /cmdplug:nodesc          (cmdplug) NODESC-FIRST-LINE-SHOULD-BE-DESCRIPTION                                            
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P9 — `/dual`: a command and a skill with the same `<plugin>:<name>` ==
+One row is shown, and it is the COMMAND's description:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /dual                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /cmdplug:dual            (cmdplug) PROBEDESC-DUAL-COMMAND same bare name as the dual skill                            
+  /simplify                Review changed code for reuse, quality, and efficiency, then fix any issues found. (bundle…  
+  /web-driving             Drive a real web browser through the Squire (mcp__squire__*) Playwright/Appium tools the r…  
+  /context                 Visualize current context usage as a colored grid                                            
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P6 — dispatch of `/collide:emptydesc GO` (interactive) ==
+The turn ran (the capture gateway answered `OK`); its request body carried
+`<command-message>collide:emptydesc</command-message>`, `<command-name>/collide:emptydesc</command-name>`,
+`<command-args>GO</command-args>`, then the body, then `ARGUMENTS: GO` because the body had no token:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+❯ /collide:emptydesc GO                                                                                                 
+                                                                                                                        
+● OK                                                                                                                    
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯                                                                                                                       
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                                                                                     ● high · /effort  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== K1 — `/help`: the built-in and the plugin command coexist in the completion menu ==
+Both rows are present — `/help` (built-in, `Show help and available commands`) and
+`/cmdplug:help` (plugin). Nothing is shadowed or warned about:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /help                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /help                    Show help and available commands                                                             
+  /cmdplug:help            (cmdplug) PROBEDESC-HELPCOLLIDE same bare name as the built-in help                          
+  /debug                   Enable debug logging for this session and help diagnose issues (bundled)                     
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+After Enter, `/help` opens the tabbed panel. TAB moved general -> `commands`; that tab lists the
+built-in default commands (`Browse default commands:`). The `custom-commands` tab was NOT reached
+by TAB or Right-arrow in these runs, so what it lists is UNMEASURED:
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+❯ /help                                                                                                                 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Claude Code v1.0.0-local+g5d70b8000.dirty.20261110  general   commands   custom-commands                              
+                                                                                                                        
+                                                                                                                        
+  Browse default commands:                                                                                              
+                                                                                                                        
+    /add-dir                                                                                                            
+      Add a new working directory                                                                                       
+    /agents                                                                                                             
+      Manage agent configurations                                                                                       
+    /branch                                                                                                             
+      Create a branch of the current conversation at this point                                                         
+    /btw                                                                                                                
+      Ask a quick side question without interrupting the main conversation                                              
+  ↓ /clear                                                                                                              
+      Clear conversation history and free up context                                                                    
+  For more help: https://code.claude.com/docs/en/overview                                                               
+                                                                                                                        
+  Esc to cancel                                                                                                         
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P7 — `/help` at rest (the `general` tab) ==
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+❯ /help                                                                                                                 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Claude Code v1.0.0-local+g5d70b8000.dirty.20261110  general   commands   custom-commands                              
+                                                                                                                        
+                                                                                                                        
+  Claude understands your codebase, makes edits with your permission, and executes commands — right from your           
+  terminal.                                                                                                             
+                                                                                                                        
+  Shortcuts                                                                                                             
+  ! for bash mode           double tap esc to clear input        ctrl + shift + - to undo                               
+  / for commands            shift + tab to auto-accept edits     ctrl + z to suspend                                    
+  @ for file paths          ctrl + o for verbose output          ctrl + v to paste images                               
+  & for background          ctrl + t to toggle tasks             meta + p to switch model                               
+  /btw for side question    backslash (\) + return (⏎) for       meta + o to toggle fast mode                           
+                            newline                              ctrl + s to stash prompt                               
+                                                                 ctrl + g to edit in $EDITOR                            
+                                                                                                                        
+  For more help: https://code.claude.com/docs/en/overview                                                               
+                                                                                                                        
+  Esc to cancel                                                                                                         
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+== P8 — bare `/probe-cmd SOMETHING` (interactive) ==
+The refusal is printed and the plugin command does NOT dispatch. (The client also printed
+`Args from unknown skill: SOMETHING`; one request body was captured whose entire user content is
+the 24 chars `Unknown skill: probe-cmd` with a 959-char system prompt — whether that call is the
+unknown-command handler or an unrelated side call was not discriminated, so it is recorded, not
+interpreted.)
+
+╭─── claude-local v1.0.0-local+g5d70b8000.dirty.20261110 ─────────────────────────────────────────────────╮             
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                <probe>/cwd                       │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+❯ Unknown skill: probe-cmd                                                                                              
+                                                                                                                        
+● Args from unknown skill: SOMETHING                                                                                    
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯                                                                                                                       
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                                                                                     ● high · /effort  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+
+Non-coverage: the `custom-commands` tab of `/help` (not reached); marketplace-installed plugins;
+repository command (`.claude/commands`) collisions; argument quoting/escaping; the menu's
+scrolling/search semantics beyond the substring behaviour shown.
