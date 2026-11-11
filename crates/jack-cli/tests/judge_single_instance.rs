@@ -35,6 +35,27 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Serialise the tests in this binary (#532).
+///
+/// The product picks every node port by binding `0`, dropping the listener, then handing the number
+/// to a child that binds it only after its interpreter starts. Two tests running at once can pick
+/// the SAME just-freed port: the loser's child dies on `EADDRINUSE`, but `node_is_jacks` still sees
+/// a live child (a zombie keeps its `/proc` entry on Linux) plus *something* answering on that
+/// address, so the loser's Jack reconciles against the WINNER. Measured on main (de212aeb,
+/// `msrv-floor` job 197880): `an_engine_owned_by_another_instance_is_not_adopted` talked to a peer
+/// test's embedder and read HTTP 501 off `/v1/dashboard/embeddings/status`. When the responder is a
+/// peer test's NODE instead, the loser's install/start requests are recorded in the WINNER's route
+/// ledger, so the winner's `count("start")` reads 2 instead of 1 — the reported
+/// `judge_single_instance.rs:2470` red. The sibling `rerank_wiring.rs` already serialises for this
+/// exact race; this file did not.
+static SUITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    // A panicked test poisons the lock; each test owns a disjoint scratch dir, so recover rather
+    // than cascade one red into fifteen "poisoned lock" failures.
+    SUITE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// A `sage-gui serve` stand-in. It answers the managed-Ollama status/install/start routes, the
 /// dashboard health report (`memory_gate.enabled` follows the route log, so the gate only reports
 /// ON after `start-ollama`), and holds everything else. It appends one line per dashboard route to
@@ -987,6 +1008,7 @@ fn signal(pid: u64, sig: libc::c_int) {
 /// The ruling's test: a second Jack joins the node-managed judge and starts NO second judge.
 #[test]
 fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
+    let _serial = serial();
     let dir = scratch("single-judge");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
     for name in ["ollama", "llama-server"] {
@@ -1191,6 +1213,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
 /// started.
 #[test]
 fn an_engine_owned_by_another_instance_is_not_adopted() {
+    let _serial = serial();
     let dir = scratch("foreign-judge");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -1288,6 +1311,7 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
 /// `start`, which then spawns the stand-in engine and publishes the pid record.
 #[test]
 fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
+    let _serial = serial();
     let dir = scratch("fresh-ollama");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -1466,6 +1490,7 @@ fn judge_model_boots(node_env: &str) -> Vec<String> {
 /// the node is a stand-in. No GPU, model, or network is used.
 #[test]
 fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
+    let _serial = serial();
     let dir = scratch("fresh-derive-gpu");
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -1577,6 +1602,7 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
 /// created, and the NORMAL line must carry the computed CPU-fit reason.
 #[test]
 fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
+    let _serial = serial();
     let dir = scratch("fresh-derive-cpu");
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -1687,6 +1713,7 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
 /// home, so nothing here depends on (or touches) whatever answers on the host's 11434.
 #[test]
 fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
+    let _serial = serial();
     let dir = scratch("adopt-ollama");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -1878,6 +1905,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
 /// route, no replacement, the engine keeps running.
 #[test]
 fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
+    let _serial = serial();
     let dir = scratch("adopt-gpu-plan");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -2035,6 +2063,7 @@ fn warm_up_recorded(routes: &Path, secs: u64) -> bool {
 /// waiting for it: the stand-in HOLDS the warm request open.
 #[test]
 fn a_started_node_warms_the_judge_in_the_background() {
+    let _serial = serial();
     let dir = scratch("judge-warm-background");
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -2104,6 +2133,7 @@ fn a_started_node_warms_the_judge_in_the_background() {
 /// `gate_on or asked("start")` rule would otherwise flip it ON.
 #[test]
 fn a_gate_off_node_is_not_warmed() {
+    let _serial = serial();
     let dir = scratch("judge-warm-gate-off");
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -2164,6 +2194,7 @@ fn a_gate_off_node_is_not_warmed() {
 /// stays up, the gate report stands, and the process exits on its own SIGTERM.
 #[test]
 fn a_failed_warm_up_is_logged_and_does_not_fail_the_session() {
+    let _serial = serial();
     let dir = scratch("judge-warm-failed");
     let routes = dir.join("routes.txt");
     let env_record = dir.join("node-env.txt");
@@ -2285,6 +2316,7 @@ fn write_judge_store_tag(store: &Path, tag: &str, note: Option<&str>) -> PathBuf
 /// never starts the 833 MB pull that a turn's end cancels.
 #[test]
 fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
+    let _serial = serial();
     let dir = scratch("seed-judge-model");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -2365,6 +2397,7 @@ fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
 /// same tag proves the seed path did not run: re-seeding would replace the manifest bytes.
 #[test]
 fn an_already_seeded_judge_store_is_not_reseeded() {
+    let _serial = serial();
     let dir = scratch("seed-judge-noop");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -2420,6 +2453,7 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
 /// a different valid source must not replace the seeded bytes.
 #[test]
 fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots() {
+    let _serial = serial();
     let dir = scratch("upgrade-seed-judge-model");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -2611,6 +2645,7 @@ fn write_managed_runtime(root: &Path, version: &str) {
 /// its `install-ollama` route never starts the 1.4 GB download.
 #[test]
 fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
+    let _serial = serial();
     let dir = scratch("seed-ollama-runtime");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     // The SAGE binary pins 0.31.1; the scratch source carries the same version.
@@ -2707,6 +2742,7 @@ fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
 /// independent of a developer machine's `~/.jack`.
 #[test]
 fn a_fresh_install_without_a_local_runtime_downloads_it() {
+    let _serial = serial();
     let dir = scratch("seed-ollama-nosource");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
@@ -2760,6 +2796,7 @@ fn a_fresh_install_without_a_local_runtime_downloads_it() {
 /// (0.0.0) cannot match any real runtime, so the arm is deterministic on any host.
 #[test]
 fn a_complete_local_runtime_of_another_version_is_not_reused() {
+    let _serial = serial();
     let dir = scratch("seed-ollama-mismatch");
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     write_executable(&dir.join("sage-gui"), FAKE_NODE);
