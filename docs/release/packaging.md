@@ -164,13 +164,17 @@ succeeds and recall still works — without the rerank tier (RRF ordering is kep
 judge gate. That is the intended outcome, not a failure, and it is announced rather than silent:
 
 ```
-jack-judge: ignoring SAGE's managed Ollama at http://127.0.0.1:11434 — it is owned by another
-instance: no live pid record at <SAGE data root>/ollamad.pid under this install's SAGE data root <home>
+jack: SAGE's managed Ollama could not be prepared — the memory judge may not run: ignoring SAGE's
+managed Ollama at http://127.0.0.1:11434 — it is owned by another instance: no live pid record at
+<SAGE data root>/ollamad.pid under this install's SAGE data root <home>
 
 jack: SAGE's managed reranker is not serving — recall keeps RRF ordering: ignoring SAGE's managed
 reranker at <url> — it is owned by another instance: no live pid record at
 <SAGE data root>/rerankd.pid under this install's SAGE data root <home> (sidecar log <path>)
 ```
+
+Both are printed without any flag. With `--debug` the same two reasons also appear as
+`jack-judge:` and `jack-rerank:` lines.
 
 There is no per-install port offset and no refusal to install: on a shared host, sharing the
 operator's services is the thing to avoid, and resolving the sidecar as foreign is how Jack avoids
