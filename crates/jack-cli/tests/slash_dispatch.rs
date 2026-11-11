@@ -208,6 +208,44 @@ fn orchestrate_resolves_without_the_flag_and_is_unknown_with_it() {
 }
 
 #[test]
+fn remember_is_unreachable_exactly_as_the_reference_reports() {
+    // #177, slice 3: `remember` is one of the four operator-approved clean-room targets, but the
+    // reference has no behaviour to rebuild — invoked as a slash command it resolves to no skill
+    // and ends the turn with no model request (fixture
+    // `agents/177-bundled-command-behaviour.txt` §A). Jack ships no `remember` command, so the
+    // generic unresolved-name path is already the parity answer; this pins it, so a later bundled
+    // `remember` cannot start resolving silently. `docs/claude-local-inventory.md` §2 does list it
+    // as a vendor-derived command *file*, which is the exact confusion §2.1 settled: the file list
+    // and the runtime surface disagree, and the runtime surface is the observed one.
+    let home = scratch("remember");
+
+    let (code, stdout, stderr) = run(
+        &home,
+        &["-p", "/remember PROBE_MARKER", "--output-format", "json"],
+    );
+    assert_eq!(
+        code, 0,
+        "an unresolved name is answered locally (stderr={stderr:?})"
+    );
+    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
+    assert_eq!(record["result"], "Unknown skill: remember");
+    assert_eq!(record["subtype"], "success");
+    assert_eq!(record["is_error"], false);
+    // No model turn was spent. The base URL is dead so a turn could not complete anyway; zero API
+    // time is the positive signal, and it is what the reference reported for this case too.
+    assert_eq!(record["duration_api_ms"], 0);
+
+    // DELIBERATELY NOT ASSERTED — `num_turns`. Fixture §A records the reference at `num_turns: 2`
+    // (`stream-json`), while Jack emits 1 under both `json` and `stream-json`. Re-observing the
+    // reference is blocked for lanes (clean-room guard), the #171 capture shows the reference at
+    // `num_turns: 1` for other unknown-skill names under `json`, and the two #177-related captures
+    // differ in `--output-format`, so the cause is not determined. Pinning 1 here would record a
+    // divergence as though it were parity; it is carried in the provenance row instead.
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn a_doubled_slash_is_model_bound_and_not_a_lookup() {
     let home = scratch("escape");
     // `/probe-skill` would resolve, but `//probe-skill` is the literal escape: it must NOT be
