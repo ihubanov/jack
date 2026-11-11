@@ -462,10 +462,7 @@ mod tests {
         env.memories.push(record("committed"));
         env.total_count = 2;
         let text = RecallOutcome::from_envelope(env).render();
-        let rows: Vec<&str> = text
-            .lines()
-            .filter(|l| l.starts_with("- ["))
-            .collect();
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("- [")).collect();
         assert_eq!(rows.len(), 2, "{text}");
         for row in &rows {
             assert_eq!(
