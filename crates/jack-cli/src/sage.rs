@@ -685,11 +685,24 @@ fn enrollment_warning(
     outcome: &Result<jack_sage::Enrollment, SageError>,
     grace_active: bool,
     id: &str,
+    name: &str,
 ) -> Option<String> {
     match outcome {
         Ok(jack_sage::Enrollment::Registered) => None,
+        // #537: Root is decided BEFORE the grace arm. The grace window only ever existed to excuse
+        // a not-yet-admitted companion on OUR OWN node, but "Root cannot register" is a STRUCTURAL
+        // refusal of that very node — it does not clear when app-v24 activates. Reporting it as a
+        // wait would send the operator to sit out a window that will end with the same refusal.
+        Ok(jack_sage::Enrollment::RootIdentity) => Some(format!(
+            "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root), so the node \
+             refused to register this lane as `{name}`: Root cannot be an ordinary agent. This is \
+             PERMANENT for this node, not a transient error — retrying will not help. SAGE recall \
+             and `sage_reflect`/`sage_turn` will be refused; the task board is local and keeps \
+             working. Remedy: identity separation at NODE CREATION, leaving this key an ordinary \
+             agent (see the node's own identity-file setting)."
+        )),
         // #335: while OUR OWN freshly-initialized node climbs to app-v24 the companion is not
-        // admitted yet. Report the one-time wait instead of an approval/Root remedy (which is a
+        // admitted yet. Report the one-time wait instead of an approval remedy (which is a
         // different, wrong fix).
         _ if grace_active => Some(format!(
             "warning: {}",
@@ -700,13 +713,6 @@ fn enrollment_warning(
              approved the node refuses memory writes (`principal_pending_review`). Remedy: \
              approve the agent's enrollment and assign its role and named profile.",
             detail.trim()
-        )),
-        Ok(jack_sage::Enrollment::RootIdentity) => Some(format!(
-            "warning: SAGE identity {id} is this node's genesis admin (CEREBRUM Root). \
-             The node refuses agent enrollment for Root, so SAGE recall and \
-             `sage_reflect`/`sage_turn` will be refused; the task board is local and \
-             keeps working. Remedy: a node created with its own identity file, leaving \
-             this key an ordinary agent."
         )),
         Ok(jack_sage::Enrollment::Rejected { status, detail }) => Some(format!(
             "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
@@ -727,10 +733,8 @@ impl SageSurface {
             StagingTransport { recall_response },
         )));
         // The role wiring (`JACK_SAGE_ROLE`, spec §6) is applied to outgoing requests.
-        if let Ok(role) = std::env::var("JACK_SAGE_ROLE") {
-            if !role.is_empty() {
-                sage = sage.with_domain(role);
-            }
+        if let Some(role) = sage_role() {
+            sage = sage.with_domain(role);
         }
         Self { sage }
     }
@@ -756,6 +760,11 @@ impl SageSurface {
         let explicit = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+
+        // The lane's own SAGE identity (#537). Read ONCE here so both live branches enrol under
+        // the same name: before this, `enroll` hardcoded `"jack"`, so a lane was never registered
+        // as itself and `JACK_SAGE_ROLE` selected nothing but a request domain.
+        let role = sage_role();
 
         // #436: one local task store shared by the tools and the one-time migration.
         let tasks = Arc::new(jack_tasks::LocalTaskStore::from_env());
@@ -792,7 +801,7 @@ impl SageSurface {
                             // write-audit JSONL. Default off for both.
                             let live = live.enable_write_audit(jack_provider::debug::enabled());
                             Self::announce_replaces_arm();
-                            Self::enroll(&live);
+                            Self::enroll(&live, role.as_deref());
                             CliTransport::with_store(
                                 TransportMode::Live(Box::new(live)),
                                 Arc::clone(&tasks),
@@ -822,7 +831,7 @@ impl SageSurface {
                                 // write-audit JSONL. Default off for both.
                                 let live = live.enable_write_audit(jack_provider::debug::enabled());
                                 Self::announce_replaces_arm();
-                                Self::enroll(&live);
+                                Self::enroll(&live, role.as_deref());
                                 CliTransport::with_store(
                                     TransportMode::Live(Box::new(live)),
                                     Arc::clone(&tasks),
@@ -964,14 +973,20 @@ impl SageSurface {
     ///
     /// The one-time pre-activation wait (#335) subsumes every non-registered answer while OUR
     /// node climbs to app-v24 — see [`enrollment_warning`].
-    fn enroll(live: &jack_sage::HttpSageTransport) {
+    fn enroll(live: &jack_sage::HttpSageTransport, role: Option<&str>) {
         static ENROLLED: std::sync::Once = std::sync::Once::new();
         ENROLLED.call_once(|| {
             let id = agent_id_prefix(live.agent_id());
-            let outcome = live.register_agent("jack", None);
-            if let Some(line) =
-                enrollment_warning(&outcome, crate::sage_node::startup_grace_active(), &id)
-            {
+            // #537: register the lane under ITS OWN name. The name was hardcoded `"jack"`, so a
+            // lane was registered as neither itself nor the role it was launched with.
+            let name = register_name(role);
+            let outcome = live.register_agent(name, None);
+            if let Some(line) = enrollment_warning(
+                &outcome,
+                crate::sage_node::startup_grace_active(),
+                &id,
+                name,
+            ) {
                 eprintln!("{line}");
             }
         });
@@ -1985,6 +2000,24 @@ fn agent_id_prefix(id: &str) -> String {
     id.chars().take(16).collect()
 }
 
+/// The lane's own SAGE identity (#537): the fleet launcher exports `JACK_SAGE_ROLE=<lane name>`
+/// believing it grants the lane "its OWN SAGE principal". It never did — the only consumer was
+/// `with_domain`, a request DOMAIN FILTER, and the live path did not even apply that. One reader,
+/// so the role is resolved the same way everywhere.
+fn sage_role() -> Option<String> {
+    std::env::var("JACK_SAGE_ROLE")
+        .ok()
+        .map(|role| role.trim().to_string())
+        .filter(|role| !role.is_empty())
+}
+
+/// The name `POST /v1/agent/register` asks to be called. Pure, so the rule is a test rather than
+/// something only a live node can exercise: a lane registers as ITSELF, and only a session with no
+/// lane at all falls back to plain "jack".
+fn register_name(role: Option<&str>) -> &str {
+    role.unwrap_or("jack")
+}
+
 /// A loud startup notice when SAGE cannot reach its node (#185/#147): an absent brain is announced
 /// at session start — **on the ordinary screen, before any terminal takeover** — instead of being
 /// deferred to a board that would read empty. `None` when the session surface is live.
@@ -2561,7 +2594,7 @@ mod tests {
         let pending = Ok(jack_sage::Enrollment::PendingReview {
             detail: r#"{"status":"pending_review","approval_required":true}"#.to_string(),
         });
-        let line = enrollment_warning(&pending, false, "1adbefc9")
+        let line = enrollment_warning(&pending, false, "1adbefc9", "jack")
             .expect("a pending enrollment must NOT stay silent");
         assert!(line.contains("PENDING APPROVAL"), "got {line}");
         assert!(
@@ -2581,7 +2614,7 @@ mod tests {
         // On the node THIS install seeded, the pending answer is the expected pre-activation
         // wait, so the grace line replaces the approval remedy.
         assert_eq!(
-            enrollment_warning(&pending, true, "1adbefc9"),
+            enrollment_warning(&pending, true, "1adbefc9", "jack"),
             Some(format!(
                 "warning: {}",
                 crate::sage_node::startup_grace_message()
@@ -2591,9 +2624,61 @@ mod tests {
         // Controls: registered is silent whether or not the grace window is open.
         for grace in [false, true] {
             assert_eq!(
-                enrollment_warning(&Ok(jack_sage::Enrollment::Registered), grace, "id"),
+                enrollment_warning(&Ok(jack_sage::Enrollment::Registered), grace, "id", "jack"),
                 None,
                 "an enrolled identity stays silent (grace={grace})"
+            );
+        }
+    }
+
+    /// #537: a lane must register under ITS OWN name. The name was hardcoded `"jack"`, so a lane
+    /// launched with `JACK_SAGE_ROLE=jack-spec` enrolled as `jack` and the board never knew the
+    /// lane existed. Only a session with no lane at all falls back to plain "jack".
+    #[test]
+    fn a_lane_registers_as_itself_not_as_jack() {
+        assert_eq!(register_name(Some("jack-spec")), "jack-spec");
+        assert_eq!(register_name(Some("jack-dev")), "jack-dev");
+        assert_eq!(
+            register_name(None),
+            "jack",
+            "a session with no lane keeps the plain name"
+        );
+    }
+
+    /// #537: the Root refusal is decided BEFORE the pre-activation grace arm. Grace only ever
+    /// excused a not-yet-admitted companion on our own node; "Root cannot register" is a
+    /// STRUCTURAL refusal of that very node and does not clear when app-v24 activates. Reporting
+    /// it as a wait sends the operator to sit out a window that ends with the same refusal.
+    #[test]
+    fn a_root_refusal_is_never_papered_over_as_the_startup_wait() {
+        let root = Ok(jack_sage::Enrollment::RootIdentity);
+        for grace in [false, true] {
+            let line = enrollment_warning(&root, grace, "1adbefc9", "jack-spec")
+                .expect("a Root refusal must never stay silent");
+            assert!(
+                line.contains("jack-spec"),
+                "the lane it could not register is named: {line}"
+            );
+            assert!(
+                line.contains("PERMANENT") && line.contains("retrying will not help"),
+                "it must say the refusal is permanent, not a wait: {line}"
+            );
+            assert!(
+                line.contains("identity separation"),
+                "the real remedy must be named: {line}"
+            );
+            assert_eq!(
+                line.lines().count(),
+                1,
+                "the Root state is ONE plain line, got: {line:?}"
+            );
+            assert_ne!(
+                Some(line.clone()),
+                Some(format!(
+                    "warning: {}",
+                    crate::sage_node::startup_grace_message()
+                )),
+                "grace must NOT swallow the Root refusal (grace={grace})"
             );
         }
     }

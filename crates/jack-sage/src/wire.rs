@@ -2986,10 +2986,10 @@ impl HttpSageTransport {
             ))
         })?;
         if response.status != 200 {
-            return Err(SageError::Rejected {
-                tool: "sage_backlog".into(),
-                detail: format!("HTTP {}: {}", response.status, response.body_text()),
-            });
+            return Err(classify_board_refusal(
+                response.status,
+                &response.body_text(),
+            ));
         }
         let parsed: Value =
             serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
@@ -3269,16 +3269,23 @@ impl SageTransport for HttpSageTransport {
                     })?;
                 self.reflect(&request)
             }
-            // `sage_turn` is NOT on the captured write wire in the same sense: the node serves no
-            // `POST /v1/memory/turn` (observed 405), and the turn is a recall+store cycle Jack
-            // does not reproduce. It fails LOUDLY with the reason, never a silent success (#185) —
-            // an absent write route must be distinguishable from a completed one in the
-            // model-visible result.
+            // `sage_turn` is RE-SCOPED (#537). The node serves no turn write RPC (observed 405 on
+            // `POST /v1/memory/turn`; that path answers only a GET single-memory lookup), and the
+            // turn is a recall+store cycle Jack does not reproduce. Re-scoping is the honest fix
+            // the issue allows: the tool keeps refusing, nothing is invented and nothing is
+            // written, but the message stops implying a route Jack merely lacks and instead names
+            // what the model can actually do. It fails LOUDLY with the reason, never a silent
+            // success (#185) — an absent write route must be distinguishable from a completed one
+            // in the model-visible result. The literal "write RPC" is kept because
+            // `ops/bundle-session-smoke.sh:560` greps the transcript for it.
             "sage_turn" => Err(SageError::Transport(
-                "SAGE tool `sage_turn` needs a turn write RPC; the observed node (v11.23.23) \
-                 serves none (POST /v1/memory/turn -> 405), and Jack refuses to invent a route. \
-                 Semantic recall is available as `sage_recall`; the task board is Jack's local \
-                 store."
+                "SAGE tool `sage_turn` is RE-SCOPED (#537): the observed node serves no turn write \
+                 RPC (POST /v1/memory/turn -> 405; that path only answers a GET single-memory \
+                 lookup), so the recall+store cycle behind this tool cannot run and Jack refuses \
+                 to invent a route (#185). Nothing was read and nothing was written. What does \
+                 work, on captured routes only: `sage_recall` for the semantic read; \
+                 `remember_fact` to record a durable fact; `sage_backlog`/`sage_task` for tracked \
+                 work on Jack's local task board."
                     .into(),
             )),
             other => Err(SageError::Transport(format!(
@@ -3368,16 +3375,64 @@ fn classify_register(status: u16, detail: &str) -> Enrollment {
         200..=202 | 409 => Enrollment::Registered,
         // The node's own refusal for the genesis-admin identity. Matched on its documented
         // error body so a *different* 403 (e.g. pending review) is never miscalled Root.
-        403 if detail.contains("root-not-agent")
-            || detail.contains("Root cannot register")
-            || detail.contains("Root is not an agent") =>
-        {
-            Enrollment::RootIdentity
-        }
+        403 if names_root_identity(detail) => Enrollment::RootIdentity,
         other => Enrollment::Rejected {
             status: other,
             detail: detail.to_string(),
         },
+    }
+}
+
+/// Does this node body name the genesis-admin ("Root") identity refusing an ordinary-agent
+/// operation? One rule, shared by the register classifier and the board classifier (#537), so
+/// the two copies cannot drift.
+///
+/// `CEREBRUM Root cannot` covers both observed shapes: the register refusal
+/// (`Root cannot register or update an ordinary agent identity`) and the open-task API refusal
+/// (`Root cannot use the open-task agent API` / `Root is not an agent`).
+fn names_root_identity(detail: &str) -> bool {
+    detail.contains("root-not-agent")
+        || detail.contains("Root cannot register")
+        || detail.contains("Root is not an agent")
+        || detail.contains("CEREBRUM Root cannot")
+}
+
+/// Classify a non-200 from the signed `GET /v1/memory/tasks` read (#537). Pure, so the rule is a
+/// test rather than something only a live node can exercise.
+///
+/// The Root refusal is the one an operator will actually hit on Jack's own node, and its remedy is
+/// **identity separation at node creation** — not a retry. Naming that in the error is the point:
+/// a bare `HTTP 403: <body>` leaves the model and the operator guessing, and #185 forbids the other
+/// tempting shortcut (reporting an empty board).
+///
+/// Note the ordinary `sage_backlog` TOOL never reaches this path: since #436 it is served from
+/// Jack's local task store (`crates/jack-cli/src/sage.rs`), and `task_tools_are_not_on_the_wire`
+/// pins that no request is made. This read survives only for the one-time legacy migration
+/// (`legacy_task_rows`), which is exactly where a Root refusal must not read as "no tasks".
+fn classify_board_refusal(status: u16, body: &str) -> SageError {
+    let body = body.trim();
+    let detail = match status {
+        403 if names_root_identity(body) => format!(
+            "root-not-agent: the node refuses the task board for this identity because it is the \
+             node's genesis admin (CEREBRUM Root), which cannot use the open-task agent API. This \
+             is permanent for this node, not a transient error — retrying will not help. Remedy: \
+             identity separation at NODE CREATION, leaving this key an ordinary agent. The node \
+             said: {body}"
+        ),
+        403 if body.contains("principal_pending_review")
+            || body.contains("active-agent-required") =>
+        {
+            format!(
+                "agent-not-approved: the node refuses the task board until this principal is \
+                 approved as an active agent (the request is not retryable until then). Remedy: \
+                 approve the agent's enrollment and assign its role. The node said: {body}"
+            )
+        }
+        _ => format!("HTTP {status}: {body}"),
+    };
+    SageError::Rejected {
+        tool: "sage_backlog".into(),
+        detail,
     }
 }
 
@@ -3503,6 +3558,59 @@ mod egress_tests {
                 detail: other.to_string()
             }
         );
+    }
+
+    /// #537: the task route's Root refusal must arrive as a NAMED, actionable error, never as a
+    /// bare status and never as an empty board (#185). The remedy it names is identity separation
+    /// at node creation — the one thing that actually clears it — not a retry.
+    #[test]
+    fn a_root_refused_board_read_is_named_and_actionable() {
+        // The exact node body recorded in `crates/jack-sage/tests/wire.rs`.
+        let board = r#"{"title":"Root is not an agent","detail":"CEREBRUM Root cannot use the open-task agent API"}"#;
+        for body in [
+            board,
+            r#"{"type":"https://sage.dev/errors/root-not-agent"}"#,
+            r#"{"detail":"CEREBRUM Root cannot use the open-task agent API"}"#,
+        ] {
+            let err = classify_board_refusal(403, body);
+            assert!(
+                !err.is_transport(),
+                "a refusal is not a transport error: {err}"
+            );
+            let text = err.to_string();
+            for needle in [
+                "root-not-agent",
+                "identity separation",
+                "retrying will not help",
+            ] {
+                assert!(text.contains(needle), "must name `{needle}`: {text}");
+            }
+            assert!(
+                text.contains(body.trim()),
+                "the node's own body is quoted, not guessed: {text}"
+            );
+        }
+    }
+
+    /// #537 control: a board read the node DID complete stays usable, so the test above cannot
+    /// pass by classifying every answer as Root. A pending-approval 403 is a DIFFERENT remedy
+    /// (approve the agent), and any other non-200 keeps its status + body.
+    #[test]
+    fn other_board_refusals_keep_their_classes() {
+        let pending = classify_board_refusal(403, r#"{"detail":"principal_pending_review"}"#);
+        let text = pending.to_string();
+        assert!(text.contains("agent-not-approved"), "got {text}");
+        assert!(
+            text.contains("approve"),
+            "the approval remedy must be named: {text}"
+        );
+        assert!(
+            !text.contains("identity separation"),
+            "a pending approval must not send the operator to rebuild the node: {text}"
+        );
+
+        let other = classify_board_refusal(500, "boom");
+        assert!(other.to_string().contains("HTTP 500: boom"), "got {other}");
     }
 
     /// #364: the lane decision is the NODE's own stamp on the embed it just produced. A body
