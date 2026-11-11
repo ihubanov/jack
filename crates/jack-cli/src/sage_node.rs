@@ -1102,22 +1102,21 @@ fn companion_key_path(home: &Path) -> PathBuf {
     companion_key_dir(home).join("agent.key")
 }
 
-/// A pre-#335 home: the node's Root key lives at `<data root>/agent.key`, Jack signed with that same
-/// file, and there is no `agents/jack` companion directory. It cannot be fixed in place (the node's
-/// genesis is already Root = that key), so Jack leaves it alone and signs with its Root key as
-/// before; the operator migrates it by hand (#335).
+/// A pre-#335 home: the node's own key is at `<data root>/agent.key` and Jack has not yet minted
+/// its companion identity at `agents/jack/`.
+///
+/// #539: Jack no longer signs with that file. It used to, and on an existing node the genesis admin
+/// IS that file — so every board call arrived as Root and was refused `root-not-agent`, which no
+/// registration could change (the name is write-once and one key is one principal). A legacy home
+/// is now migrated in place: Jack mints `agents/jack/agent.key` and signs with it, leaving the
+/// node's `agent.key` and its chain exactly as found. One key per user, and that key is an ORDINARY
+/// agent; the genesis/operator key belongs to the node.
+///
+/// This predicate still answers "does Jack still have to mint its companion identity / warn about
+/// the migration?", never "which key do I sign with?" — [`ensure_client_key_in`] owns that, and on
+/// every layout the answer is the companion key.
 fn legacy_layout(home: &Path) -> bool {
     home.join("agent.key").is_file() && !companion_key_dir(home).exists()
-}
-
-/// The signing key Jack's client uses for `home` (#335): the companion key on the new layout, the
-/// node's Root key on a legacy home (left untouched).
-fn client_key_path(home: &Path) -> PathBuf {
-    if legacy_layout(home) {
-        home.join("agent.key")
-    } else {
-        companion_key_path(home)
-    }
 }
 
 /// The **node-operator** key: `<SAGE_HOME>/agent.key`, the node's own CEREBRUM Root identity.
@@ -1125,8 +1124,9 @@ fn client_key_path(home: &Path) -> PathBuf {
 /// `POST /v1/dashboard/settings/reranker` accepts only `isCEREBRUMOperatorRequest`, whose
 /// `X-Agent-ID` must equal the node's `NodeOperatorAgentID` (`cmd/sage-gui/node.go`). On the #335
 /// layout the node mints this key itself; Jack only READS it (it never writes the file) to sign
-/// that one route. Jack's companion key is an ordinary agent and is refused 403. On a legacy home
-/// this is the same file Jack already signs with.
+/// that one route. Jack's companion key is an ordinary agent and is refused 403. #539: this is
+/// NEVER Jack's client identity on any layout — a pre-#335 home is migrated to a companion key
+/// rather than signing with this file, see [`ensure_client_key_in`].
 fn node_operator_key_path(home: &Path) -> PathBuf {
     home.join("agent.key")
 }
@@ -1804,13 +1804,14 @@ fn is_group_or_other_writable(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Print ONE clear #335 warning for a legacy home. Never touches the home itself.
+/// Print ONE clear warning when a pre-#335 home is migrated. Never touches the node's own key.
 fn warn_legacy_once(home: &Path) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         eprintln!(
-            "warning: the SAGE home at {} predates #335: agent.key is the node's Root key and there \
-             is no agents/jack/ identity. Leaving it untouched — the operator migrates it by hand.",
+            "warning: the SAGE home at {} predates #335: agent.key there is the NODE's genesis-admin \
+             key, so Jack must not sign with it. Creating a separate companion identity at \
+             agents/jack/agent.key and signing with that instead; the node's key is left as found.",
             home.display()
         );
     });
@@ -1830,9 +1831,13 @@ fn ensure_companion_key(home: &Path) -> Result<PathBuf, String> {
     Ok(key)
 }
 
-/// #335: make Jack's client signing key available for this process, minting the companion identity
-/// when it is absent. A legacy home is left untouched (Jack keeps signing with its Root key) and
-/// gets the one #335 warning.
+/// #335/#539: make Jack's client signing key available for this process, minting the companion
+/// identity when it is absent.
+///
+/// #539: a legacy home is MIGRATED, not skipped. It used to return `<home>/agent.key` — the node's
+/// genesis-admin credential — and sign every client call with it, which is precisely why a lane
+/// arrived at the board as Root. Jack now mints `agents/jack/agent.key` beside the node's key and
+/// signs with that. The node's `agent.key` is never read for this purpose and never modified.
 pub(crate) fn ensure_client_key() -> Result<PathBuf, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
@@ -1841,25 +1846,32 @@ pub(crate) fn ensure_client_key() -> Result<PathBuf, String> {
 }
 
 /// The env-free half of [`ensure_client_key`] (so the layout rule is testable without touching a
-/// real config home).
+/// real config home). One answer on every layout: the companion key.
 fn ensure_client_key_in(home: &Path) -> Result<PathBuf, String> {
     if legacy_layout(home) {
         warn_legacy_once(home);
-        return Ok(client_key_path(home));
     }
     ensure_companion_key(home)
 }
 
-/// #335: prepare the data root before attach-or-start. Creates the 0700 home, makes Jack's config
-/// home 0700 when it is group/other-writable (SAGE refuses otherwise), then either warns about a
-/// legacy layout or mints the companion key. Idempotent.
+/// Prepare the data root before attach-or-start. Creates the 0700 home, makes Jack's config home
+/// 0700 when it is group/other-writable (SAGE refuses otherwise), and mints the companion key.
+/// Idempotent.
+///
+/// #539: a pre-#335 home is MIGRATED rather than skipped, because that is the attach-to-an-existing
+/// node case — the one where signing with `<home>/agent.key` made every board call arrive as the
+/// node's genesis admin (Root). Jack now mints `agents/jack/agent.key` beside the node's key and
+/// signs with that. The node's own home and its modes are still left as found; the migration only
+/// creates a new `agents/` subtree. Once minted, [`legacy_layout`] is permanently false, so this
+/// runs exactly once.
 fn prepare_data_root(home: &Path) -> Result<(), String> {
-    // A pre-#335 home is left exactly as found — not even its modes are changed.
     if legacy_layout(home) {
+        // The node's own home is left as found (including its modes); only a new `agents/`
+        // subtree is created beside it.
         warn_legacy_once(home);
-        return Ok(());
+    } else {
+        private_dir(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     }
-    private_dir(home).map_err(|e| format!("create {}: {e}", home.display()))?;
     let writable_cfg = config_home().filter(|cfg| {
         std::fs::metadata(cfg).is_ok_and(|m| m.is_dir() && is_group_or_other_writable(&m))
     });
@@ -1889,10 +1901,15 @@ fn node_genesis_path(home: &Path) -> PathBuf {
 /// created, but an installer can write it earlier (or prepare it as an input) while the genesis
 /// does not exist yet — so gating on `config.yaml` skipped the bootstrap on exactly the serve
 /// that would create the chain, leaving the companion in the restricted review posture forever.
-/// Gate on the genesis itself, whichever path prepared `config.yaml`, and keep leaving a
-/// pre-#335 legacy home alone.
+/// Gate on the genesis itself, whichever path prepared `config.yaml`.
+///
+/// #539: the genesis is now the ONLY marker. It used to require `!legacy_layout(home)` as well, as
+/// a stand-in for "this chain already exists". That stand-in breaks under the #539 migration: once
+/// Jack mints `agents/jack/agent.key` beside the node's key, [`legacy_layout`] is permanently
+/// false, so the conjunct would start admitting a bootstrap request to a node whose chain is
+/// already born. The genesis answers the question directly and cannot be shifted by a key file.
 fn performs_first_init(home: &Path) -> bool {
-    !node_genesis_path(home).exists() && !legacy_layout(home)
+    !node_genesis_path(home).exists()
 }
 
 /// The ownership sentinel: written when Jack starts the node, recording its pid + address.
@@ -7657,7 +7674,7 @@ mod tests {
             "Jack must not place its key at <home>/agent.key; the node mints its Root there"
         );
         assert!(!legacy_layout(&home), "a fresh layout is not legacy");
-        assert_eq!(client_key_path(&home), companion);
+        assert_eq!(ensure_client_key_in(&home).unwrap(), companion);
         #[cfg(unix)]
         {
             assert_eq!(mode_of(&home), 0o700, "the SAGE home is owner-only");
@@ -7721,33 +7738,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
-    /// #335: a pre-#335 home (Root key at the top, no `agents/jack/`) is LEFT UNTOUCHED — Jack keeps
-    /// signing with that Root key, sends no genesis bootstrap, and never creates a companion there.
+    /// #539: a pre-#335 home (the node's key at the top, no `agents/jack/`) is MIGRATED. It used to
+    /// be left untouched and Jack signed with `<home>/agent.key` — the node's genesis-admin
+    /// credential — which is exactly what made a lane arrive at the board as Root. Jack now mints a
+    /// separate ordinary companion identity beside the node's key and signs with that; the node's
+    /// key file is never modified and never used as the client identity.
     #[test]
-    fn a_legacy_home_is_left_untouched_and_keeps_signing_with_its_root_key() {
+    fn a_legacy_home_is_migrated_to_an_ordinary_companion_identity() {
         let dir = temp_home("legacy");
         let home = dir.join("sage");
         std::fs::create_dir_all(&home).unwrap();
-        let root = home.join("agent.key");
-        std::fs::write(&root, [3u8; 32]).unwrap();
+        let node_key = home.join("agent.key");
+        std::fs::write(&node_key, [3u8; 32]).unwrap();
         std::fs::write(home.join("config.yaml"), "agent_key_file: /x/agent.key\n").unwrap();
-        let before = std::fs::read(&root).unwrap();
+        // A real pre-#335 home is an EXISTING node, so its chain is already born. Without this the
+        // fixture would be an uninitialized home and would (correctly) get the genesis bootstrap.
+        let genesis = node_genesis_path(&home);
+        std::fs::create_dir_all(genesis.parent().unwrap()).unwrap();
+        std::fs::write(&genesis, "{}").unwrap();
+        let before = std::fs::read(&node_key).unwrap();
 
-        assert!(legacy_layout(&home));
-        assert_eq!(client_key_path(&home), root);
+        assert!(
+            legacy_layout(&home),
+            "a home with no companion dir is legacy"
+        );
+        // The client identity is the companion even BEFORE it exists — never the node's key.
+        assert_ne!(
+            companion_key_path(&home),
+            node_key,
+            "Jack must never select the node's genesis-admin key as its client identity"
+        );
+        let key = ensure_client_key_in(&home).unwrap();
         assert_eq!(
-            ensure_client_key_in(&home).unwrap(),
-            root,
-            "a legacy home signs with its Root key"
+            key,
+            companion_key_path(&home),
+            "a legacy home is migrated to the companion identity"
+        );
+        assert!(key.is_file(), "the companion key is minted on migration");
+        assert_ne!(
+            std::fs::read(&key).unwrap(),
+            before,
+            "the companion key is a distinct key, not the node's copied"
         );
         assert_eq!(
-            std::fs::read(&root).unwrap(),
+            std::fs::read(&node_key).unwrap(),
             before,
-            "the legacy Root key is never modified"
+            "the node's genesis-admin key is never modified"
         );
         assert!(
-            !companion_key_dir(&home).exists(),
-            "no companion identity is created on a legacy home"
+            !legacy_layout(&home),
+            "after migration the home is no longer legacy, so the migration runs once"
         );
 
         let cmd = spawn_command(
@@ -7761,9 +7801,36 @@ mod tests {
         );
         assert!(
             env_of(&cmd, "SAGE_VENDORED_AGENT_KEY_FILE").is_none(),
-            "an initialized legacy node must not be re-bootstrapped"
+            "an already-initialized node (no first init) must not be re-bootstrapped"
         );
         assert!(!cmd.get_envs().any(|(k, _)| k == "SAGE_IDENTITY_PATH"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #539: a legacy home whose chain already exists must never receive the genesis-only
+    /// companion bootstrap, even after migration makes `legacy_layout` false. The genesis is the
+    /// only marker: key files can be created and cannot move a born chain.
+    #[test]
+    fn a_migrated_legacy_home_with_a_genesis_is_never_re_bootstrapped() {
+        let dir = temp_home("539-legacy-genesis");
+        let home = dir.join("sage");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        let genesis = node_genesis_path(&home);
+        std::fs::create_dir_all(genesis.parent().unwrap()).unwrap();
+        std::fs::write(&genesis, "{}").unwrap();
+
+        assert!(legacy_layout(&home));
+        ensure_client_key_in(&home).unwrap();
+        assert!(
+            !legacy_layout(&home),
+            "migration clears the legacy marker (this is what used to gate the bootstrap)"
+        );
+        assert!(
+            !performs_first_init(&home),
+            "an existing genesis forbids the bootstrap regardless of the key layout"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

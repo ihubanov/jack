@@ -917,9 +917,11 @@ impl SageSurface {
     /// where-withal the wire needs to sign its very first request. An existing file is never
     /// overwritten (see [`jack_sage::ensure_agent_key`]).
     ///
-    /// #335: on the new layout that key is `<data root>/agents/jack/agent.key`; `<data root>/agent.key`
-    /// is now the NODE's Root credential and must never be used by the client. A pre-#335 home is
-    /// left untouched and keeps signing with its Root key (the operator migrates it by hand).
+    /// #335/#539: on every layout that key is `<data root>/agents/jack/agent.key`. `<data
+    /// root>/agent.key` is the NODE's genesis-admin credential and must never be used by the client
+    /// — signing with it is what made a lane arrive at the board as Root and get refused
+    /// `root-not-agent`. A pre-#335 home is migrated in place: Jack mints the companion beside the
+    /// node's key and leaves that key untouched. One key per user, and it is an ordinary agent.
     ///
     /// #523/#509: an inherited `SAGE_AGENT_KEY` is only honoured when this install is NORMAL or
     /// the file is under THIS install's SAGE data root. An isolated install (a scratch `$HOME` —

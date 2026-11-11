@@ -325,11 +325,24 @@ fn install_prefix(dir: &Path, engines: &[(&str, &Path)]) -> PathBuf {
 
 fn base_command(dir: &Path, jack: &Path, node: &Path, engine: &Path, env_file: &Path) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
-    // The legacy layout: `<home>/agent.key` is the signing seed, no companion dir. On this layout
-    // it is BOTH the node's Root/operator key and Jack's client key — the node-operator identity
-    // the settings route requires.
+    // The legacy layout: `<home>/agent.key` is the signing seed, no companion dir. That key is the
+    // NODE's operator identity, which the settings route requires (#536); Jack's client identity is
+    // the companion it mints beside it (#539).
     let seed = [3u8; 32];
     std::fs::write(dir.join("sage").join("agent.key"), seed).expect("agent key");
+    // #539: a pre-#335 home IS an existing node, so its chain is already born. The genesis is now
+    // the only "already initialized" marker (`legacy_layout` no longer stands in for it). Without
+    // it this fixture models an UNINITIALIZED home: `performs_first_init` records `bootstrap_at`
+    // and the SIGTERM teardown takes the #364 first-setup hold, leaving both the node and Jack's
+    // reranker running — which is exactly what the `outlived Jack` assertion below forbids.
+    let genesis = dir
+        .join("sage")
+        .join("data")
+        .join("cometbft")
+        .join("config")
+        .join("genesis.json");
+    std::fs::create_dir_all(genesis.parent().expect("genesis parent")).expect("genesis dir");
+    std::fs::write(&genesis, "{}").expect("genesis");
     let operator = jack_sage::SageSigner::from_seed(&seed)
         .expect("32-byte seed")
         .agent_id()
