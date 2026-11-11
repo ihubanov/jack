@@ -1467,7 +1467,17 @@ async fn run(cli: Cli) -> ExitCode {
     // names; `--dump-trust` is what the gate asks the BINARY (never the library).
     if cli.trust_workspace {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut store = trust::TrustStore::open(&config_home());
+        // #342: a corrupt record is NAMED, never overwritten silently — overwriting it would
+        // discard every other workspace's trust with no explanation, and parsing it as empty
+        // would report success over a losing race.
+        let mut store = match trust::TrustStore::open(&config_home()) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("jack: could not read the workspace trust record: {err}");
+                eprintln!("jack: refusing to overwrite it — repair or remove that file and retry.");
+                return ExitCode::from(2);
+            }
+        };
         match store.record(&cwd) {
             Ok(path) => {
                 println!(
@@ -1485,7 +1495,14 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_trust {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let store = trust::TrustStore::open(&config_home());
+        let store = match trust::TrustStore::open(&config_home()) {
+            Ok(store) => store,
+            Err(err) => {
+                // #342: never print a trust verdict derived from an unreadable record.
+                eprintln!("jack: could not read the workspace trust record: {err}");
+                return ExitCode::from(2);
+            }
+        };
         println!(
             "{}",
             match store.trust_for(&cwd) {
@@ -1878,7 +1895,16 @@ fn config_home() -> PathBuf {
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 fn workspace_trust(cli: &Cli) -> Result<WorkspaceTrust, ExitCode> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let store = trust::TrustStore::open(&config_home());
+    // #342: a corrupt record is a REFUSAL with the file named, not a silent "nothing trusted"
+    // and not an implicit re-ask. It is reported before the interactive dialog can be shown.
+    let store = match trust::TrustStore::open(&config_home()) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("jack: could not read the workspace trust record: {err}");
+            eprintln!("jack: refusing to start a session — a corrupt record is not an empty one.");
+            return Err(ExitCode::from(2));
+        }
+    };
     if store.trust_for(&cwd) == WorkspaceTrust::Trusted {
         return Ok(WorkspaceTrust::Trusted);
     }

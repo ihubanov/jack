@@ -538,29 +538,40 @@ pub async fn run_interactive(
         };
         ui.clear_dialog();
         if accepted {
-            match crate::trust::TrustStore::open(&crate::config_home()).record(&cwd) {
-                Ok(path) => {
-                    // Still INSIDE the alternate screen and the session continues: an `eprintln!`
-                    // here would be discarded on restore, so the confirmation is a transcript
-                    // notice the user actually sees (#290).
-                    ui.emit(UiEvent::Notice {
-                        level: jack_tui::NoticeLevel::Info,
-                        message: format!(
-                            "jack: trusted {} (recorded in {})",
-                            cwd.display(),
-                            path.display()
-                        ),
-                    })
-                    .await;
-                    WorkspaceTrust::Trusted
-                }
+            match crate::trust::TrustStore::open(&crate::config_home()) {
+                Ok(mut store) => match store.record(&cwd) {
+                    Ok(path) => {
+                        // Still INSIDE the alternate screen and the session continues: an
+                        // `eprintln!` here would be discarded on restore, so the confirmation is
+                        // a transcript notice the user actually sees (#290).
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Info,
+                            message: format!(
+                                "jack: trusted {} (recorded in {})",
+                                cwd.display(),
+                                path.display()
+                            ),
+                        })
+                        .await;
+                        WorkspaceTrust::Trusted
+                    }
+                    Err(err) => {
+                        // #290: leave the alternate screen BEFORE writing to stderr. Printing while
+                        // the screen is held writes into the alternate buffer, which the restore
+                        // then discards — the "silent exit 1" the dogfood report measured.
+                        drop(screen);
+                        crate::sage_node::set_screen_owned(false);
+                        eprintln!("jack: could not record trust for {}: {err}", cwd.display());
+                        return ExitCode::from(1);
+                    }
+                },
                 Err(err) => {
-                    // #290: leave the alternate screen BEFORE writing to stderr. Printing while the
-                    // screen is held writes into the alternate buffer, which the restore then
-                    // discards — the "silent exit 1" the dogfood report measured.
+                    // #342: an existing record we cannot read must NOT be overwritten or treated
+                    // as empty. Defensive here — `workspace_trust` in `main` reports it before the
+                    // dialog is ever shown — but the grant path must never swallow it either.
                     drop(screen);
                     crate::sage_node::set_screen_owned(false);
-                    eprintln!("jack: could not record trust for {}: {err}", cwd.display());
+                    eprintln!("jack: could not read the workspace trust record: {err}");
                     return ExitCode::from(1);
                 }
             }

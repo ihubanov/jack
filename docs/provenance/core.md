@@ -1149,6 +1149,19 @@ the sent requests, which is the same seam the #333 arm uses. (5) **`Read` outsid
 unchanged.** The live repro fell back to `Bash cat` because the scope gate refused the report paths;
 that gate is deliberate (`docs/spec/core/cli-surface.md` §3) and is not widened here.
 
+# Provenance — core — #342 workspace trust: canonical identity, atomic write, named corrupt record
+
+The trust record is one JSON array shared by every workspace. Three defects made it fragile: an
+exact-string key (`canonical(cwd)` with a raw-path fallback) missed the same workspace reached
+through a symlink or recorded before it existed; `open` mapped every read error — including a
+truncated file from a lost-update write race — to an empty allow-list, silently untrusting every
+workspace with no message naming the file; and the write (`File::create` + `write_all`) was
+non-atomic.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-11-10 | **A trust entry is matched by canonical identity on both sides, published temp-file → fsync → `rename`, and a corrupt record is an error naming its path (#342).** `identity()` calls `canonicalize`; a directory that cannot resolve at record time keeps its literal spelling, and `trust_for` canonicalises the stored entry on read, so it matches once it exists. Recorded and queried entries resolve to one key through a symlink in either direction, while two different directories never compare equal. `TrustStore::open` returns `Ok(empty)` only for a missing record; a present-but-unreadable or unparseable record returns `TrustRecordError { path, .. }`, whose `Display` names the file. `--trust-workspace`, `--dump-trust` and session trust resolution report that error on stderr and exit non-zero instead of printing a verdict or overwriting the record. The write goes to a `create_new` sibling temp in the target's own directory, is fsynced and closed, then `rename`d over the record; a failed publish removes the temp and leaves the previous record intact. #188's policy is unchanged (untrusted still refuses; missing record is still a first run) | Unit tests in `crates/jack-cli/src/trust.rs::trust_record_tests`: `a_workspace_reached_through_a_symlink_is_one_identity`, `a_directory_recorded_before_it_existed_matches_once_it_exists`, `a_corrupt_record_is_an_error_naming_the_file`, `an_unreadable_record_is_an_error_naming_the_file`, `a_dangling_record_symlink_is_an_error_naming_the_file`, `a_missing_record_is_an_empty_allow_list`, `an_atomic_publish_leaves_only_the_completed_record`, `a_failed_publish_leaves_the_previous_record_intact`, `recording_publishes_atomically`. Caller coverage for the two changed surfaces is `crates/jack-cli/tests/workspace_trust_record_342.rs`: `a_corrupt_record_makes_dump_trust_refuse_and_name_the_file`, `a_corrupt_record_makes_trust_workspace_refuse_without_overwriting`, `a_missing_record_still_reports_untrusted`, `trusting_publishes_the_record_atomically_and_reads_back`. **Not run on the author's machine** (CI-only policy); the measurement is the pipeline's `test` / `workspace-trust-gate` jobs at this change | `docs/spec/tui/workspace-trust.md` §3 (Jack's design; this change does not alter #188's resolution rules) | `crates/jack-cli/src/trust.rs` (tests) |
+
 # Provenance — core — #348: a denied tool is absent from the request and refused at dispatch
 
 Observation-backed provenance for the #348 fix. Evidence rev is **`63966455`**, the code commit on
