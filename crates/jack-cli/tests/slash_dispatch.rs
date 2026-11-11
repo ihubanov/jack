@@ -246,6 +246,41 @@ fn remember_is_unreachable_exactly_as_the_reference_reports() {
 }
 
 #[test]
+fn verify_is_unreachable_exactly_as_the_reference_reports() {
+    // #177, slice 4: `verify` is the third of the four operator-approved clean-room targets, and
+    // like `remember` the reference has no behaviour to rebuild — invoked as a slash command it
+    // resolves to no skill and ends the turn with no model request (fixture
+    // `agents/177-bundled-command-behaviour.txt` §A). Jack ships no `verify`, so the generic
+    // unresolved-name path is already the parity answer; this pins it so a later bundled `verify`
+    // cannot begin resolving silently. `docs/claude-local-inventory.md` §2 lists it as a
+    // vendor-derived command *file* — the file list and the runtime surface disagree, and §2.1
+    // settled that the runtime surface is the observed one.
+    let home = scratch("verify");
+
+    let (code, stdout, stderr) = run(
+        &home,
+        &["-p", "/verify PROBE_MARKER", "--output-format", "json"],
+    );
+    assert_eq!(
+        code, 0,
+        "an unresolved name is answered locally (stderr={stderr:?})"
+    );
+    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
+    assert_eq!(record["result"], "Unknown skill: verify");
+    assert_eq!(record["subtype"], "success");
+    assert_eq!(record["is_error"], false);
+    // No model turn was spent: zero API time, matching the reference's report for this case.
+    assert_eq!(record["duration_api_ms"], 0);
+
+    // DELIBERATELY NOT ASSERTED — `num_turns`, for the same reason as `remember` above: fixture §A
+    // records the reference at 2 (`stream-json`), Jack emits 1 under both formats, and the cause is
+    // undetermined because a lane may not re-run the reference. Asserting 1 would record a
+    // divergence as if it were parity; it is carried in the provenance row instead.
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn a_doubled_slash_is_model_bound_and_not_a_lookup() {
     let home = scratch("escape");
     // `/probe-skill` would resolve, but `//probe-skill` is the literal escape: it must NOT be
