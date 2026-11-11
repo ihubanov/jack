@@ -33,6 +33,21 @@ SELF="${BASH_SOURCE[0]}"
 ROOT="$(cd "$(dirname "$SELF")" && pwd)"
 SELF="$ROOT/$(basename "$SELF")"
 
+# #538: the worktree FAMILY is the directory that HOLDS the lane worktrees. `$ROOT/../jack-wt`
+# is only correct when this script runs from the main tree. Run from a sibling worktree (e.g.
+# jack-wt/jack-main-ro, which carries its own copy) and that expression becomes
+# jack-wt/jack-wt/<name> - a directory that does not exist, so the lane silently ran in the
+# sibling tree instead (the shared-tree clobber the isolation note below exists to prevent).
+# Derive it structurally instead of repeating a fixed relative path: if ROOT already sits inside
+# a directory named `jack-wt`, that directory IS the family; otherwise it is the main tree's
+# sibling `jack-wt`. No machine-specific path is hard-coded, and nothing here touches the disk.
+_parent="$(dirname "$ROOT")"
+if [[ "$(basename "$_parent")" == "jack-wt" ]]; then
+  WT_FAMILY="$_parent"
+else
+  WT_FAMILY="$_parent/jack-wt"
+fi
+
 # ---------------------------------------------------------------------------------------------
 # #533 item 3: the launcher's own offline assertion. Drives BOTH arms through the SAME dry run -
 # opt-in unset, then opt-in set for the same lane name - and exits non-zero unless each resolves
@@ -50,15 +65,31 @@ if [[ "${1:-}" == "--self-test" ]]; then
   has()   { case "$2" in *"$3"*) ok "$1" ;; *) fail "$1 (missing: $3)" ;; esac; }
   lacks() { case "$2" in *"$3"*) fail "$1 (unexpected: $3)" ;; *) ok "$1" ;; esac; }
 
-  # A lane name with no worktree under $ROOT/../jack-wt, so the run never `cd`s anywhere.
   lane='zz-self-test-lane'
   other='zz-self-test-other-lane'
   # A fixed binary path, so the expected first token does not depend on what PATH holds.
   test_bin='/nonexistent/self-test/jack'
 
-  default_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER= bash "$SELF" "$lane")"
-  jack_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$SELF" "$lane")"
-  other_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$SELF" "$other")"
+  # #538: every invocation below runs a COPY of this script placed in a throwaway tree that
+  # mirrors the real layout, so the worktree assertions need no real Jack build and cannot touch
+  # a real lane checkout:
+  #   <tmp>/tools/jack/                    <- main tree (this script's copy)
+  #   <tmp>/tools/jack-wt/<lane>, <other>  <- the worktree family (real directories)
+  #   <tmp>/tools/jack-wt/jack-sibling/    <- a sibling worktree (this script's copy)
+  # `cd ... && pwd` normalizes the temp root so `# cwd:` matches on macOS too (/private/var).
+  tmp="$(cd "$(mktemp -d)" && pwd)"
+  trap 'rm -rf "$tmp"' EXIT
+  family="$tmp/tools/jack-wt"
+  main_root="$tmp/tools/jack"
+  sibling_root="$family/jack-sibling"
+  mkdir -p "$main_root" "$sibling_root" "$family/$lane" "$family/$other"
+  cp "$SELF" "$main_root/run-jack-session.sh"
+  cp "$SELF" "$sibling_root/run-jack-session.sh"
+  launcher="$main_root/run-jack-session.sh"
+
+  default_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER= bash "$launcher" "$lane")"
+  jack_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$launcher" "$lane")"
+  other_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$launcher" "$other")"
 
   # --- default arm: today's claude-local invocation -------------------------------------------
   has   'default arm resolves the claude-local runner' "$default_out" 'claude-local/run.sh'
@@ -90,6 +121,35 @@ if [[ "${1:-}" == "--self-test" ]]; then
   has 'a second, un-opted lane is still claude-local'   "$other_out" 'claude-local/run.sh'
   lacks 'a second, un-opted lane is not on Jack'        "$other_out" '--no-guardrails'
 
+  # --- #538: the lane worktree resolves correctly from BOTH invocation roots -------------------
+  # (a) main tree: family is $ROOT/../jack-wt, so the lane must resolve to that same directory.
+  # `|| true`: a resolution regression must FAIL a named check below, not abort the harness on
+  # `set -e` before the diagnostics print (the missing-lane test in (c) captures status instead).
+  main_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$launcher" "$lane" || true)"
+  has   'main tree resolves the lane worktree'          "$main_out" "# cwd: $family/$lane"
+  lacks 'main tree does not resolve jack-wt/jack-wt'    "$main_out" "$family/jack-wt/"
+  # (b) jack-wt/<worktree> checkout: family is $ROOT/.., the SAME directory as (a). This is the
+  # #538 defect: the old fixed expression resolved to jack-wt/jack-wt/<name> and ran in place.
+  sibling_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$sibling_root/run-jack-session.sh" "$lane" || true)"
+  has   'sibling worktree resolves the lane worktree'   "$sibling_out" "# cwd: $family/$lane"
+  lacks 'sibling worktree does not resolve jack-wt/jack-wt' "$sibling_out" "$family/jack-wt/"
+  # (c) a missing lane worktree must REFUSE, naming the resolved WT and the invocation root -
+  # never fall through and run in the invocation directory.
+  if missing_err="$(JACK_LAUNCH_DRY_RUN=1 bash "$launcher" 'zz-missing-lane' 2>&1 >/dev/null)"; then
+    fail 'missing lane worktree refuses (exit non-zero)'
+  else
+    ok 'missing lane worktree refuses (exit non-zero)'
+  fi
+  has   'the refusal names the resolved worktree'       "$missing_err" "$family/zz-missing-lane"
+  has   'the refusal names the invocation root'        "$missing_err" "$main_root"
+  # (d) --add-dir names the SAME family from either root, in BOTH arms.
+  jack_main_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$launcher" "$lane" || true)"
+  jack_sibling_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$sibling_root/run-jack-session.sh" "$lane" || true)"
+  has   'main tree --add-dir names the family (claude-local)' "$main_out" "--add-dir $main_root $family"
+  has   'sibling worktree --add-dir names the family (claude-local)' "$sibling_out" "--add-dir $sibling_root $family"
+  has   'main tree --add-dir names the family (jack)'   "$jack_main_out" "--add-dir $main_root $family"
+  has   'sibling worktree --add-dir names the family (jack)' "$jack_sibling_out" "--add-dir $sibling_root $family"
+
   if [[ "$failures" -ne 0 ]]; then
     printf 'SELF-TEST FAIL - %d of %d checks failed\n' "$failures" "$checks" >&2
     exit 1
@@ -116,7 +176,7 @@ DRY_RUN="${JACK_LAUNCH_DRY_RUN:-0}"
 # five agents never share one working tree and branch. Without this, one session's
 # `git checkout -b` switches the branch for everyone and they clobber each other.
 # jack-architect intentionally stays in the main tree - it works the board, not the code.
-WT="$ROOT/../jack-wt/$NAME"
+WT="$WT_FAMILY/$NAME"
 if [ -d "$WT" ]; then
   cd "$WT"
   export JACK_WORKTREE="$WT"
@@ -130,6 +190,15 @@ if [ -d "$WT" ]; then
       echo "  Branch off the default branch first, e.g.:  git checkout -b $NAME/<issue>-<slug>" >&2
       exit 1 ;;
   esac
+else
+  # #538: do NOT fall through. Before this, a wrong or missing path left the lane running in
+  # whatever tree the launcher was started from - one agent editing another lane's checkout.
+  # Name BOTH resolved values so the caller can see which derivation produced the miss.
+  echo "run-jack-session: no lane worktree at '$WT' (invocation root: '$ROOT')." >&2
+  echo "  Resolved worktree family: '$WT_FAMILY'." >&2
+  echo "  Refusing to start in '$PWD' - sharing the invocation tree is the clobber this isolates against." >&2
+  echo "  Create it first, e.g.:  git -C '$ROOT' worktree add '$WT' -b '$NAME'/<issue>-<slug>" >&2
+  exit 1
 fi
 
 # SAGE identity is common to both arms: it is what gives the lane its own signing principal.
@@ -230,13 +299,13 @@ if [[ "$LANE_LAUNCHER" == "jack" ]]; then
   # passed anyway because the issue's Done-when names it and it is accepted; lane identity on
   # this arm today comes from JACK_SESSION/JACK_SAGE_ROLE, not from this flag.
   ARGV+=(--name "$NAME")
-  ARGV+=(--add-dir "$ROOT" "$ROOT/../jack-wt")
+  ARGV+=(--add-dir "$ROOT" "$WT_FAMILY")
   ARGV+=("$@")
 else
   ARGV=("$CLAUDE_LOCAL_RUN" --beast-sage)
   ARGV+=(--plugin-dir "$PLUGIN_DIR")
   ARGV+=(--name "$NAME")
-  ARGV+=(--add-dir "$ROOT" "$ROOT/../jack-wt")
+  ARGV+=(--add-dir "$ROOT" "$WT_FAMILY")
   ARGV+=("${PERM_ARGS[@]}")
   ARGV+=("$@")
 fi
