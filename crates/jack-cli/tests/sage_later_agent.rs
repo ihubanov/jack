@@ -515,6 +515,81 @@ fn node_log(io: &NodeIo) -> String {
     std::fs::read_to_string(format!("{}.err", io.record.display())).unwrap_or_default()
 }
 
+/// The #436 one-time migration's completion marker under this config home.
+///
+/// `LocalTaskStore::migrate_once` writes `jack_tasks::MIGRATION_MARKER` — non-empty, atomically —
+/// ONLY after its source closure returned the node board (`legacy_task_rows`). Its presence is
+/// therefore the product-side event "the fresh run read the node board", which is what this test
+/// asserts; it is not produced on a later session (the marker turns the read into a no-op).
+fn migration_marker(dir: &Path) -> PathBuf {
+    dir.join("tasks").join("migrated-from-sage.json")
+}
+
+/// Wait for the fresh setup run's one-time migration board read, in two ordered steps, and return
+/// the request record captured the moment the read is visible.
+///
+/// #532: the read used to be `recorded_requests(&io.record)` on a wall clock — immediately after
+/// `collect(fresh)`, so the assertion saw `[]` under the throttled runner before the setup's own
+/// records had landed. Each step now waits on the record that ONLY it writes:
+///
+/// 1. the product's migration marker (written after the node-board read succeeded);
+/// 2. the stand-in's `GET /v1/memory/tasks` row that the read produced.
+///
+/// The stand-in appends a row BEFORE it answers, so step 1 already implies step 2; the second poll
+/// is the evidence read itself, bounded. A budget miss panics naming the stage reached and every
+/// datum that distinguishes "slow runner" from "setup never completed": the marker, the full
+/// request record, the node's own log, the fresh run's captured streams, and the sentinel.
+fn wait_setup_board_read(
+    marker: &Path,
+    io: &NodeIo,
+    dir: &Path,
+    fresh: &Output,
+) -> Vec<(String, String, String)> {
+    let deadline = Instant::now() + PROGRESS_DEADLINE;
+    let diagnostic = |stage: &str| {
+        let marker_state = std::fs::metadata(marker)
+            .map(|meta| meta.len())
+            .map_err(|e| e.kind());
+        format!(
+            "stage reached: {stage}\n  marker {}: {marker_state:?}\n  last sentinel: {:?}\n  \
+             recorded requests:\n{:?}\n  node log:\n{}\n  fresh stdout:\n{}\n  fresh stderr:\n{}",
+            marker.display(),
+            sentinel_state(dir),
+            recorded_requests(&io.record),
+            node_log(io),
+            stdout_of(fresh),
+            stderr_of(fresh),
+        )
+    };
+    // Step 1: the product's own record of the migration completing.
+    while !std::fs::metadata(marker).is_ok_and(|meta| meta.len() > 0) {
+        assert!(
+            Instant::now() < deadline,
+            "the fresh run never wrote its non-empty one-time migration marker, so the node board \
+             was never read (#436);\n{}",
+            diagnostic("setup migration marker")
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Step 2: the stand-in's row for the read the marker proves happened.
+    loop {
+        let rows = recorded_requests(&io.record);
+        if rows
+            .iter()
+            .any(|(method, path, _)| method == "GET" && path.starts_with("/v1/memory/tasks"))
+        {
+            return rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the migration marker exists but the stand-in recorded no GET /v1/memory/tasks row for \
+             the one-time migration;\n{}",
+            diagnostic("setup board-read row")
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn response_body(response: &str) -> String {
     let (_, body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
     body.to_string()
@@ -722,7 +797,11 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     // the ONLY node board read. The record is reset below so the identity assertions cover A and
     // B alone, so keep the setup's rows: without them the migration's read would be erased and
     // the proof would read as "never read", even though it is exactly what makes A and B local.
-    let setup_requests = recorded_requests(&io.record);
+    //
+    // #532: this is an EVENT, not a wall clock. `collect(fresh)` only joins the CLI process; the
+    // evidence the assertion needs is the product's migration marker and the stand-in node's
+    // request row, so wait for each in order instead of reading the record immediately.
+    let setup_requests = wait_setup_board_read(&migration_marker(&dir), &io, &dir, &fresh_out);
     std::fs::write(&io.seed, b"{}").expect("write the empty node seed");
     std::fs::write(&io.record, b"").expect("reset the recorded ids");
     let _ = std::fs::remove_file(&io.release);
