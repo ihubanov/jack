@@ -7751,6 +7751,11 @@ mod tests {
         let node_key = home.join("agent.key");
         std::fs::write(&node_key, [3u8; 32]).unwrap();
         std::fs::write(home.join("config.yaml"), "agent_key_file: /x/agent.key\n").unwrap();
+        // A real pre-#335 home is an EXISTING node, so its chain is already born. Without this the
+        // fixture would be an uninitialized home and would (correctly) get the genesis bootstrap.
+        let genesis = node_genesis_path(&home);
+        std::fs::create_dir_all(genesis.parent().unwrap()).unwrap();
+        std::fs::write(&genesis, "{}").unwrap();
         let before = std::fs::read(&node_key).unwrap();
 
         assert!(legacy_layout(&home), "a home with no companion dir is legacy");
