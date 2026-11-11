@@ -89,6 +89,14 @@ with open(os.environ["JUDGE_TEST_NODE_ENV"], "a") as f:
         f.write("%s=%s\n" % (k, os.environ.get(k, "")))
     f.write("boot\n")
 
+# SAGE's real `start-ollama` handler waits for the engine's own `/api/tags` before it replies, so
+# a successful reply PROMISES the engine serves. Model that promise exactly (#532): the engine
+# writes its pid record only after it binds and listens, so a matching record is the "serves"
+# event. The deadline bounds a child start (never a sleep); a throttled runner may take seconds,
+# and an engine that never comes up must FAIL the route rather than let the product re-probe a
+# dead port, silently fall back to the stock judge, and leave the test to red 30 s later.
+SERVE_BOUND_S = 30.0
+
 def spawn_managed_ollama():
     # SAGE's `Start` runs the engine with `childEnv()`: the node's environment (which carries the
     # CPU pin) plus OLLAMA_HOST. The replacement publishes its pid where SAGE would.
@@ -101,15 +109,19 @@ def spawn_managed_ollama():
     proc = subprocess.Popen(
         [os.environ["JUDGE_TEST_OLLAMA_BIN"]], env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    deadline = time.time() + 10
+    deadline = time.time() + SERVE_BOUND_S
     while time.time() < deadline:
         try:
             with open(ollama_pidfile) as f:
                 if int(f.read().strip()) == proc.pid:
-                    return
+                    return True
         except (OSError, ValueError):
             pass
+        if proc.poll() is not None:
+            return False
         time.sleep(0.02)
+    proc.terminate()
+    return False
 
 def record(line):
     with open(routes, "a") as f:
@@ -255,7 +267,14 @@ def handle(c):
     elif path == "/v1/dashboard/embeddings/start-ollama":
         record("start")
         if adopt or spawn:
-            spawn_managed_ollama()
+            if not spawn_managed_ollama():
+                record("start-failed")
+                body = b'{"error":"the managed engine was not serving within the bound"}'
+                c.sendall(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n"
+                          b"Content-Type: application/json\r\nContent-Length: "
+                          + str(len(body)).encode() + b"\r\n\r\n" + body)
+                c.close()
+                return
         elif ollama_pidfile and owner_pid:
             # #509: SAGE's `Manager.Start` writes `<SAGE_HOME>/ollamad.pid` for the engine it
             # SPAWNED. The engine outlives a node restart, so the stand-in nails the record to the
@@ -804,10 +823,13 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
 /// How long a fresh install's spawned engine may take to publish its live pid record (#532).
 ///
 /// The `start` route returns once it has SPAWNED the engine; the engine writes `ollamad.pid` from
-/// inside itself, which a loaded runner can delay past the attach snapshot (job 192124 read
-/// `pid=None` after the route had already been recorded). This bounds that child state change, and
-/// a healthy spawn publishes it at once — it is a deadline, not a sleep.
-const ENGINE_START_BOUND: Duration = Duration::from_secs(30);
+/// inside itself only after it binds and listens, which a loaded runner can delay past the attach
+/// snapshot (job 192124 read `pid=None` after the route had already been recorded). This bounds
+/// that child state change, and a healthy spawn publishes it at once — it is a deadline, not a
+/// sleep. The stand-in fails its own start route at `SERVE_BOUND_S` (30 s) when the engine never
+/// serves; this outer wait sits ABOVE that bound, so its failure names the stand-in's
+/// `start-failed` line rather than racing it.
+const ENGINE_START_BOUND: Duration = Duration::from_secs(45);
 
 /// How long the post-install judge derivation may take to restart the node onto the derived tag
 /// (#532). The re-probe → create → restart runs AFTER the attach snapshot, so this is a bound on a
@@ -819,17 +841,33 @@ const FRESH_INSTALL_POLL: Duration = Duration::from_millis(100);
 
 /// Wait for the managed engine the `start` route spawned to publish a LIVE pid record (#532).
 ///
-/// Returns the live pid, or the last (un-live) value at the bound so the caller's `assert!` still
-/// grades a genuinely missing or dead engine as a failure. Waits on the EVENT — a live pid in the
-/// record — not a fixed sleep.
-fn wait_engine_pid(pidfile: &Path) -> Option<u64> {
+/// The `start` route returns once the node has SPAWNED the engine; the engine writes
+/// `ollamad.pid` from inside itself only after it binds and listens, so a live record is the
+/// product event this test grades. Reading the route log before that event is what red the free
+/// port assertion at `judge_single_instance.rs:1204` on a throttled runner (the `start` line and
+/// the engine were both still in flight). The attach event does NOT imply this one: a failed
+/// provisioning still attaches and still reports the gate from the node's own health route, so
+/// the wait must be on the engine record.
+///
+/// Panics at the bound with the last pid value, the route log and Jack's stderr, so a genuinely
+/// missing/dead engine stays distinguishable from a slow runner.
+fn wait_engine_pid(dir: &Path, pidfile: &Path, routes: &Path, stderr_name: &str) -> u64 {
     let deadline = Instant::now() + ENGINE_START_BOUND;
     loop {
         let pid = std::fs::read_to_string(pidfile)
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok());
-        if pid.is_some_and(pid_alive) || Instant::now() >= deadline {
+        if let Some(pid) = pid.filter(|pid| pid_alive(*pid)) {
             return pid;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "the start route must leave a LIVE managed engine recorded at {} within \
+                 {ENGINE_START_BOUND:?} (#532); last pid={pid:?}; routes:\n{}\n--- {stderr_name} ---\n{}",
+                pidfile.display(),
+                lines(routes).join("\n"),
+                std::fs::read_to_string(dir.join(stderr_name)).unwrap_or_default()
+            );
         }
         std::thread::sleep(FRESH_INSTALL_POLL);
     }
@@ -846,7 +884,12 @@ fn wait_engine_pid(pidfile: &Path) -> Option<u64> {
 /// BOOT (the single restart happened) AND the sentinel rewritten to that tag (`spawn_and_wait`
 /// replaces the document after the restart). Neither appearing at the bound is a FAILURE naming the
 /// last observed state and elapsed time, so a genuine derivation break stays distinguishable.
-fn wait_derived_judge(dir: &Path, env_record: &Path, derived: &str) -> serde_json::Value {
+fn wait_derived_judge(
+    dir: &Path,
+    env_record: &Path,
+    routes: &Path,
+    derived: &str,
+) -> serde_json::Value {
     let started = Instant::now();
     loop {
         let node_env = std::fs::read_to_string(env_record).unwrap_or_default();
@@ -867,11 +910,12 @@ fn wait_derived_judge(dir: &Path, env_record: &Path, derived: &str) -> serde_jso
             panic!(
                 "the post-install derivation did not restart the node onto {derived} within \
                  {DERIVE_BOUND:?} (#532): booted={booted}, sentinel_recorded={recorded} after \
-                 {:?}; boots={boots:?}, sentinel.judge={}",
+                 {:?}; boots={boots:?}, sentinel.judge={}, routes:\n{}",
                 started.elapsed(),
                 snap.get("judge")
                     .cloned()
-                    .unwrap_or(serde_json::Value::Null)
+                    .unwrap_or(serde_json::Value::Null),
+                lines(routes).join("\n")
             );
         }
         std::thread::sleep(FRESH_INSTALL_POLL);
@@ -1273,6 +1317,13 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
     };
 
     let snap = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh.err"]);
+    // #532: the attach event is NOT the start event. A failed provisioning still attaches and
+    // still reports the gate from the node's own health route, so reading `routes` here graded a
+    // request that had not necessarily been made (the old free-port red at :1204). Wait for the
+    // ENGINE's live pid record — written only after the engine binds and listens — and only then
+    // read the route log this test asserts on. A missing engine now fails HERE, naming the last
+    // pid value, routes and stderr, instead of as a misleading `count(start) == 0`.
+    let engine_pid = wait_engine_pid(&dir, &pidfile, &routes, "jack-fresh.err");
     let log = std::fs::read_to_string(dir.join("jack-fresh.err")).unwrap_or_default();
     let seen = lines(&routes);
 
@@ -1288,15 +1339,6 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
         !log.contains("owned by another instance"),
         "a FREE port owned by nobody must never be reported as another instance's; jack stderr:\n{log}"
     );
-    // The engine came up through SAGE's route and published the ownership record. #532: the route
-    // has recorded the SPAWN, but the engine writes its own pid file from inside itself, so wait
-    // for that child state change instead of reading the record once.
-    let engine_pid = wait_engine_pid(&pidfile);
-    assert!(
-        engine_pid.is_some_and(pid_alive),
-        "the start route must leave a live managed engine recorded at {}; pid={engine_pid:?}",
-        pidfile.display()
-    );
     let judge = snap.get("judge").expect("judge report");
     assert_eq!(
         judge.get("enabled").and_then(serde_json::Value::as_bool),
@@ -1307,18 +1349,14 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
     signal(u64::from(jack.id()), libc::SIGTERM);
     if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
         reap(&mut jack);
-        if let Some(pid) = engine_pid {
-            signal(pid, libc::SIGKILL);
-        }
+        signal(engine_pid, libc::SIGKILL);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
             std::fs::read_to_string(dir.join("jack-fresh.err")).unwrap_or_default()
         );
     }
     // Jack never signals SAGE's managed engine; the test owns this stand-in.
-    if let Some(pid) = engine_pid {
-        signal(pid, libc::SIGKILL);
-    }
+    signal(engine_pid, libc::SIGKILL);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1446,7 +1484,7 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
     // derived tag and restarts the node once, and that runs AFTER the attach snapshot — reading
     // routes/env/sentinel before the restart races it (job 191525 saw no `ollama POST /api/create`).
     let _ = wait_attached_with_judge(&dir, &mut [&mut jack], 1, &["jack-fresh-derive.err"]);
-    let snap = wait_derived_judge(&dir, &env_record, "sage-memory-judge:v17b-gpu");
+    let snap = wait_derived_judge(&dir, &env_record, &routes, "sage-memory-judge:v17b-gpu");
     let log = std::fs::read_to_string(dir.join("jack-fresh-derive.err")).unwrap_or_default();
     let node_env = std::fs::read_to_string(&env_record).unwrap_or_default();
     let seen = lines(&routes);
