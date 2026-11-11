@@ -685,6 +685,20 @@ fn base_command(
 ) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
+    // #539: a pre-#335 home IS an existing node, so its chain is already born. Before the #539
+    // migration `legacy_layout` alone suppressed the genesis bootstrap; now the companion is minted
+    // and the genesis is the only marker, so without this the fixture models an UNINITIALIZED home:
+    // `performs_first_init` records `bootstrap_at` and teardown takes the #364 first-setup hold,
+    // deliberately leaving the node running after the last attacher — which is what these tests
+    // assert cannot happen. The genesis is what makes "existing node" true.
+    let genesis = dir
+        .join("sage")
+        .join("data")
+        .join("cometbft")
+        .join("config")
+        .join("genesis.json");
+    std::fs::create_dir_all(genesis.parent().expect("genesis parent")).expect("genesis dir");
+    std::fs::write(&genesis, "{}").expect("genesis");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.arg("--dump-tasks")
         .env_clear()

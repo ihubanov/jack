@@ -323,8 +323,22 @@ fn sentinel_json(dir: &Path) -> Option<serde_json::Value> {
 
 fn base_command(dir: &Path, node: &Path, env_file: &Path) -> Command {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
-    // The legacy layout: `<home>/agent.key` is the signing seed and the node's own operator
-    // identity. The off path's settings save is accepted only when signed by it (#536).
+    // #539: a pre-#335 home IS an existing node, so its chain is already born. The genesis is now
+    // the only "already initialized" marker (`legacy_layout` no longer stands in for it), so
+    // without this the fixture models an UNINITIALIZED home: `performs_first_init` records
+    // `bootstrap_at` and the #364 first-setup hold keeps the node running past the last attacher
+    // instead of stopping it. Before #539 `legacy_layout` suppressed that.
+    let genesis = dir
+        .join("sage")
+        .join("data")
+        .join("cometbft")
+        .join("config")
+        .join("genesis.json");
+    std::fs::create_dir_all(genesis.parent().expect("genesis parent")).expect("genesis dir");
+    std::fs::write(&genesis, "{}").expect("genesis");
+    // The legacy layout: `<home>/agent.key` is the node's own operator identity — the off path's
+    // settings save is accepted only when signed by it (#536). Jack's client identity is the
+    // companion it mints beside it (#539).
     let seed = [3u8; 32];
     std::fs::write(dir.join("sage").join("agent.key"), seed).expect("agent key");
     let operator = jack_sage::SageSigner::from_seed(&seed)
