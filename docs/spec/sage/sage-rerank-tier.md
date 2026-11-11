@@ -65,10 +65,18 @@ started under the SAME SAGE home is ours by the record; one another instance sta
 
 1. `SAGE_RERANK_ENABLED=0` (or `off`/`false`/`no`) in Jack's environment, or Jack's own off write
    when it has no endpoint, is OFF. No `/v1/rerank` reaches any reranker, nothing is adopted, and no
-   `setup/start` is posted, whatever `reranker_managed` the node stored. Jack clears that stored
-   preference through the node-operator settings save (`{"enabled":false}`, the supported headless
-   clear that writes `reranker_managed=0` and stops the managed sidecar) and verifies it from the
-   node's effective settings, so a later boot cannot resurrect the CPU sidecar.
+   `setup/start` is posted, whatever `reranker_managed` the node stored.
+   **The off save is unconditional** (#536 regression, build d3853f69): when reranking is off (or no
+   GPU reranker is planned) Jack ALWAYS posts the node-operator settings save
+   `POST /v1/dashboard/settings/reranker {"enabled":false}` — never gated on the current
+   effective/setup read, and never skipped because the sidecar answering 8082 is foreign. The write
+   is to THIS node's settings, not a DB edit and not a signal to another instance's process
+   (adoption/probing is still ownership-gated). The effective read can look disabled while the
+   saved preference is still enabled, which is how the preference resurrected the CPU sidecar at the
+   next boot; only the save clears it. The result is then verified with a bounded poll (5 s) of the
+   node's effective settings, and `verified` requires the save to be accepted AND the report to say
+   disabled — a masked "off" read after a refused save is not evidence. A save that is refused, or
+   a report that never converges, is loud.
 2. A GPU placement is Jack's own GPU reranker (§2b), whether the switch is `=1` or unset. A GPU
    start that fails degrades to OFF — **never** to SAGE's managed CPU sidecar.
 3. An explicit `SAGE_RERANK_ENABLED=1` with no GPU placement is the operator's opt-in for the

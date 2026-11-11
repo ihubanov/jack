@@ -4377,95 +4377,99 @@ fn ensure_managed_rerank(home: &Path, addr: &str, allow_downloads: bool) {
     record_node_rerank(home, addr);
 }
 
+/// How long the off save's read-back may take to converge, and the poll granularity.
+///
+/// SAGE applies the saved preference and stops its managed sidecar as part of the save, so the
+/// EFFECTIVE surface can lag by a beat. The verdict is a bounded poll, never one read.
+const RERANK_DISABLE_VERIFY: Duration = Duration::from_secs(5);
+const RERANK_DISABLE_POLL: Duration = Duration::from_millis(200);
+
+/// Poll the node's EFFECTIVE reranker settings until they report the reranker off, bounded by
+/// [`RERANK_DISABLE_VERIFY`]. Returns whether a read confirmed it, and the last miss for the log.
+fn wait_rerank_disabled(addr: &str) -> (bool, Option<String>) {
+    let deadline = Instant::now() + RERANK_DISABLE_VERIFY;
+    loop {
+        let last = match read_rerank_settings(addr) {
+            Ok(settings) if !settings.enabled => return (true, None),
+            Ok(_) => "the node still reports the reranker enabled".to_string(),
+            Err(reason) => reason,
+        };
+        if Instant::now() >= deadline {
+            return (false, Some(last));
+        }
+        std::thread::sleep(RERANK_DISABLE_POLL);
+    }
+}
+
 /// Make the node's reranker configuration say OFF, and prove it (#536).
 ///
-/// A stored `reranker_managed=1` preference is what made SAGE start its shared CPU sidecar at each
-/// boot even when the operator launched Jack with `SAGE_RERANK_ENABLED=0`; the environment alone
-/// cannot clear it. The dashboard settings save is the supported headless clear — it probes the
-/// endpoint, writes `reranker_managed=0`, and stops the managed sidecar — so Jack posts
-/// `{"enabled":false}` signed with the node's own operator identity (the same write the GPU path
-/// uses to clear the preference in the other direction), then reads the EFFECTIVE settings back.
-/// The verdict is the node's report, never the fact that Jack posted.
+/// The SAVED preference lives in the node's database and SAGE re-applies it at boot (`reranker
+/// applied from saved preferences enabled=true … managed reranker sidecar ready`), so the env
+/// alone cannot turn reranking off. The off save is therefore posted **unconditionally**, as the
+/// node-operator identity, to the node's own settings route — never a raw DB edit:
+///
+/// * never gated on the current effective/setup read. With `SAGE_RERANK_ENABLED=0` in force the
+///   effective surface can ALREADY read "off" while the saved preference is still enabled, which
+///   is exactly the state that resurrects the shared CPU sidecar at the next boot;
+/// * never skipped because a FOREIGN sidecar answers 8082. The write is to THIS node's settings,
+///   not a signal to another instance's process; adoption/probing is still ownership-gated, but
+///   the clear is not.
+///
+/// After the save the node's own effective report is polled (bounded) until it says disabled; a
+/// save that is refused, or a report that never converges, is loud. The verdict is the node's
+/// report, never the fact that Jack posted, and `verified` requires BOTH: a masked "off" read after
+/// a refused save is not evidence the preference was cleared.
 ///
 /// This sends NO `setup/start` and NO `/v1/rerank`: disabling a reranker must not touch one.
 fn disable_rerank(home: &Path, addr: &str, reason: &str) {
-    let effective = read_rerank_settings(addr);
-    let setup = read_rerank_setup(addr);
-    // Clear when anything can still route a recall: the live effective endpoint, the stored
-    // managed preference (it starts the sidecar at the next boot), or a running managed sidecar.
-    // An unreadable surface cannot rule any of that out, so it is treated as "clear".
-    let needs_clear = match (&effective, &setup) {
-        (Ok(settings), Ok(setup)) => settings.enabled || setup.managed || setup.running,
-        _ => true,
-    };
-    let mut verified = !needs_clear;
+    let key = node_operator_key_path(home);
     let mut problem: Option<String> = None;
-    // #536: the off save writes `reranker_managed=0` and SAGE STOPS the managed sidecar. If the
-    // process answering 8082 has no live record under this home it is another instance's, and
-    // clearing the preference could signal a process Jack does not own. Refuse; report it instead.
-    let foreign_sidecar = setup.as_ref().is_ok_and(|setup| setup.running)
-        && matches!(
-            managed_rerank_ownership(home, true),
-            ServiceOwnership::Foreign
-        );
-    if needs_clear && foreign_sidecar {
-        problem = Some(
-            "a reranker answering on 8082 belongs to another instance — refusing to post the off \
-             save, which would stop a process Jack does not own"
-                .to_string(),
-        );
-    } else if needs_clear {
-        let key = node_operator_key_path(home);
-        if !key.is_file() {
-            problem = Some(format!(
-                "the node's operator key is absent at {} — refusing to clear the stored preference \
-                 with an identity the route rejects, so the node's managed preference may survive",
-                key.display()
-            ));
-        } else {
-            match post_reranker_settings(addr, &key, false, None, RERANK_PROBE_TIMEOUT) {
-                Ok((status, _)) if (200..300).contains(&status) => {
-                    match read_rerank_settings(addr) {
-                        Ok(settings) => {
-                            verified = !settings.enabled;
-                            if !verified {
-                                problem = Some(
-                                    "the node accepted the off save but its effective settings \
-                                     still name a reranker"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        Err(reason) => {
-                            problem = Some(format!(
-                                "the off save was accepted but the node's effective settings could \
-                                 not be read back: {reason}"
-                            ));
-                        }
+    let mut posted = false;
+    if !key.is_file() {
+        problem = Some(format!(
+            "the node's operator key is absent at {} — refusing to fake the identity the route \
+             requires, so the node's saved preference may survive",
+            key.display()
+        ));
+    } else {
+        match post_reranker_settings(addr, &key, false, None, RERANK_PROBE_TIMEOUT) {
+            Ok((status, _)) if (200..300).contains(&status) => posted = true,
+            Ok((status, body)) => {
+                problem = Some(format!(
+                    "the node-operator off save was refused (HTTP {status}{})",
+                    if body.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", body.trim())
                     }
-                }
-                Ok((status, body)) => {
-                    problem = Some(format!(
-                        "the node-operator off save was refused (HTTP {status}{})",
-                        if body.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", body.trim())
-                        }
-                    ));
-                }
-                Err(reason) => {
-                    problem = Some(format!(
-                        "the node-operator off save could not be sent ({reason})"
-                    ));
-                }
+                ));
+            }
+            Err(reason) => {
+                problem = Some(format!(
+                    "the node-operator off save could not be sent ({reason})"
+                ));
             }
         }
+    }
+    let (read_disabled, read_reason) = if posted {
+        wait_rerank_disabled(addr)
+    } else {
+        (false, None)
+    };
+    let verified = posted && read_disabled;
+    if posted && !read_disabled {
+        problem = Some(format!(
+            "the node accepted the off save but its effective settings did not report the \
+             reranker disabled within {RERANK_DISABLE_VERIFY:?}{}",
+            read_reason
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default()
+        ));
     }
     let line = match &problem {
         Some(problem) => format!(
             "jack: reranking is off ({reason}) — no reranker is adopted or called, but the node's \
-             stored preference could not be cleared: {problem}"
+             saved preference could not be cleared: {problem}"
         ),
         None if verified => format!(
             "jack: reranking is off ({reason}) — no reranker is adopted or called; recall keeps \
@@ -4480,8 +4484,8 @@ fn disable_rerank(home: &Path, addr: &str, reason: &str) {
     jack_provider::debug::log(&format!("jack-rerank: {line}"));
     set_rerank_notice(problem.as_deref().map(|problem| {
         format!(
-            "Jack: reranking is off but the node's stored reranker preference could not be \
-                     cleared ({problem}); no reranker is called"
+            "Jack: reranking is off but the node's saved reranker preference could not be \
+             cleared ({problem}); no reranker is called"
         )
     }));
     write_rerank_value(
@@ -8856,25 +8860,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// #536: with reranking disabled and a stored `reranker_managed=1`, Jack must post the
-    /// node-operator OFF save (the preference is what resurrects SAGE's CPU sidecar), and must send
-    /// neither `setup/start` nor `/v1/rerank`. The node's own effective report is the verdict.
+    /// #536 regression: with reranking disabled, the node's SAVED preference must be cleared even
+    /// when the EFFECTIVE read already says off (the env-off masks it) and even when the answering
+    /// sidecar is foreign (no `rerankd.pid` here). The off save is posted unconditionally, as the
+    /// node operator; `setup/start` and `/v1/rerank` are never sent.
     #[test]
-    fn disabling_rerank_clears_the_stored_preference_without_touching_a_sidecar() {
+    fn disabling_rerank_posts_the_off_save_even_when_the_effective_read_already_says_off() {
         let target = rerank_target();
         let home = temp_home("rerank-disable");
         std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
-        // The sidecar is THIS install's own: a live `rerankd.pid` under its data root. Without
-        // that record the off save is deliberately refused (a foreign process must not be stopped).
-        std::fs::write(home.join(RERANK_PID_FILE), std::process::id().to_string()).unwrap();
+        // DELIBERATELY no `rerankd.pid`: the answering sidecar is another instance's. That is not
+        // a reason to skip a write to THIS node's settings.
         std::fs::write(
             home.join("jack-node.json"),
             serde_json::json!({"addr": "127.0.0.1:1", "rerank": {}}).to_string(),
         )
         .unwrap();
         let operator = id_of(&[3u8; 32]);
-        // The stub starts with the managed preference set (setup/status managed/running = true),
-        // the state the incident's node was in at boot.
+        // The stub's EFFECTIVE settings report the reranker OFF from boot (`fresh_env=false`,
+        // `flag=false`) while setup/status reports the managed preference set — exactly the
+        // regression shape that let the saved preference win at the next boot.
         let (addr, _enabled, requests) =
             rerank_node_stub(&target, true, Some(operator), false, false);
 
@@ -8905,6 +8910,57 @@ mod tests {
             record.get("verified").and_then(serde_json::Value::as_bool),
             Some(true),
             "the node's effective settings are the verdict: {record:#}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #536 regression: a masked "off" read is NOT evidence the saved preference was cleared. When
+    /// the node refuses the off save, the fallback must be loud and `verified` must be false even
+    /// though the effective surface already reports off (the env-off masks the saved preference).
+    #[test]
+    fn disabling_rerank_never_banks_a_masked_off_read_after_a_refused_save() {
+        let target = rerank_target();
+        let home = temp_home("rerank-disable-refused");
+        std::fs::write(home.join("agent.key"), [3u8; 32]).unwrap();
+        std::fs::write(
+            home.join("jack-node.json"),
+            serde_json::json!({"addr": "127.0.0.1:1", "rerank": {}}).to_string(),
+        )
+        .unwrap();
+        let operator = id_of(&[3u8; 32]);
+        let (addr, _enabled, requests) =
+            rerank_node_stub(&target, true, Some(operator), true, false);
+
+        disable_rerank(&home, &addr, "SAGE_RERANK_ENABLED=0");
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("settings enabled=false")),
+            "the off save must be ATTEMPTED: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|line| line == "POST setup/start"),
+            "a disabled reranker must never call setup/start: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|line| line == "POST rerank"),
+            "a disabled reranker must never receive /v1/rerank: {requests:?}"
+        );
+        let record = read_sentinel_json(&home).unwrap()["rerank"].clone();
+        assert_eq!(
+            record.get("verified").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "a refused save cannot be verified by a masked read: {record:#}"
+        );
+        let report = record
+            .get("report")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            report.contains("refused"),
+            "the refusal must be loud in the record: {report}"
         );
         let _ = std::fs::remove_dir_all(&home);
     }

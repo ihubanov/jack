@@ -10,10 +10,13 @@
 //!
 //! What each test pins:
 //!
-//! * **#536: an explicit `SAGE_RERANK_ENABLED=0` is OFF.** With a stored `reranker_managed=1` and a
-//!   running sidecar, Jack makes NO `setup/start` and NO `/v1/rerank` request; it clears the stored
-//!   preference through the node-operator settings save, and the node's effective settings report
-//!   no reranker ([`disabled_reranking_makes_no_sidecar_request_and_clears_the_preference`]);
+//! * **#536: an explicit `SAGE_RERANK_ENABLED=0` is OFF, and the off save is UNCONDITIONAL.** The
+//!   node's SAVED preference is cleared even when the effective read already says off (the env-off
+//!   masks it), even when the sidecar answering 8082 is foreign, and even when the save's read-back
+//!   lags; the bounded retry verifies from the node's own report. Jack makes NO `setup/start` and
+//!   NO `/v1/rerank` request
+//!   ([`disabled_reranking_posts_the_off_save_despite_a_masked_read_and_a_foreign_sidecar`],
+//!   [`disabled_reranking_posts_the_off_save_even_when_every_read_says_off`]);
 //! * with the explicit `=1` opt-in, a sidecar the node reports down is started through
 //!   `POST …/setup/start`, then Jack's own real rerank probe (not an HTTP ping) is the evidence,
 //!   and the sentinel names the managed tier, the sidecar log, and the measured 10-document cost
@@ -94,6 +97,14 @@ state_path = os.environ.get("RERANK_TEST_STATE", "")
 operator = os.environ.get("RERANK_TEST_OPERATOR_ID", "")
 state_enabled = os.environ.get("RERANK_TEST_ENABLED",
                                "1" if (running or managed) else "0") == "1"
+# #536 regression shapes: the node DB holds a SAVED preference (`SAVED_PREF`) that the env-off
+# masks in the EFFECTIVE read (`EFFECTIVE_DISABLED`), and the save's read-back can lag by N reads
+# (`DISABLE_AFTER`) before the node reports the reranker off.
+saved_pref = os.environ.get("RERANK_TEST_SAVED_PREF", "0") == "1"
+effective_disabled = os.environ.get("RERANK_TEST_EFFECTIVE_DISABLED", "0") == "1"
+disable_after = int(os.environ.get("RERANK_TEST_DISABLE_AFTER", "0") or 0)
+off_saved = False
+pending_off = 0
 
 def dump_state():
     if state_path:
@@ -112,6 +123,10 @@ def record(method, path):
     if calls_path:
         with open(calls_path, "a") as f:
             f.write("%s %s\n" % (method, path))
+
+if saved_pref:
+    # The supervisor's measured boot shape: a saved node-DB preference applied over the env.
+    record("saved-pref", "enabled=true url=http://127.0.0.1:8082")
 
 def respond(c, status, body, ctype="application/json"):
     c.sendall(("HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
@@ -227,9 +242,17 @@ while True:
         dump_state()
         respond(c, 200, json.dumps({"ok": True, "url": url}).encode())
     elif path == "/v1/dashboard/settings/reranker" and method == "GET":
-        # The EFFECTIVE surface: the live attached reranker with persisted prefs applied.
+        # The EFFECTIVE surface: the live attached reranker with persisted prefs applied. The
+        # env-off can mask a saved preference, so `EFFECTIVE_DISABLED` reports off while the
+        # setup/saved preference stays on; `pending_off` models the save's read-back lag.
+        reported = state_enabled
+        if pending_off > 0:
+            pending_off -= 1
+            reported = True
+        elif effective_disabled and not off_saved:
+            reported = False
         respond(c, 200, json.dumps({
-            "enabled": state_enabled,
+            "enabled": reported,
             "url": url if (running or managed or state_enabled) else "",
             "model": "bge-reranker-v2-m3 (Q8_0)",
             "kind": "llamacpp"}).encode())
@@ -253,10 +276,13 @@ while True:
             running = True
             managed = True
         elif asked.get("enabled") is False:
-            # The supported headless clear: `reranker_managed=0` and the managed sidecar stopped.
+            # The supported headless clear: the saved preference off and the managed sidecar
+            # stopped. The read-back may lag (`DISABLE_AFTER`), which the retry loop must absorb.
             state_enabled = False
             running = False
             managed = False
+            off_saved = True
+            pending_off = disable_after
         dump_state()
         respond(c, 200, b'{"ok":true}')
     elif path == "/v1/dashboard/health" and health_block:
@@ -477,24 +503,36 @@ fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
     );
 }
 
-/// #536, the headline: an explicit `SAGE_RERANK_ENABLED=0` means OFF, even when the node stored
-/// `reranker_managed=1` and a CPU sidecar is answering. Jack must make NO `setup/start` and NO
-/// `/v1/rerank` request; it clears the stored preference through the node-operator settings save
-/// (the write that stops SAGE's managed sidecar and rewrites `reranker_managed=0`), and the node's
-/// EFFECTIVE settings then report no reranker.
+/// #536 regression, the headline: an explicit `SAGE_RERANK_ENABLED=0` means OFF, and the node's
+/// SAVED preference must be cleared even in the shape that defeated the first fix —
+///
+/// * the EFFECTIVE read already says disabled (the env-off masks the saved preference),
+/// * the saved preference is still enabled (SAGE would re-apply it at the next boot),
+/// * the sidecar answering 8082 is FOREIGN (no `rerankd.pid` under this home),
+/// * the save's read-back LAGS two reads before it reports disabled.
+///
+/// The off save must still be posted (to THIS node's settings, not as a signal to the foreign
+/// process), the retry must absorb the lag and verify, and no `/setup/start` or `/v1/rerank` may
+/// reach the sidecar.
 #[test]
-fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
+fn disabled_reranking_posts_the_off_save_despite_a_masked_read_and_a_foreign_sidecar() {
     let _serial = serial();
-    let dir = scratch("off");
+    let dir = scratch("off-saved-pref");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
 
     let mut jack = base_command(&dir, &node, &env_file)
         .env("RERANK_TEST_CALLS", dir.join("calls"))
-        // The incident's boot shape: the stored preference is set and the sidecar answers.
         .env("RERANK_TEST_RUNNING", "1")
         .env("RERANK_TEST_MANAGED", "1")
-        .env("RERANK_TEST_ENABLED", "1")
+        .env("RERANK_TEST_SAVED_PREF", "1")
+        // The regression: the effective surface reads off while the saved preference stays on.
+        .env("RERANK_TEST_EFFECTIVE_DISABLED", "1")
+        .env("RERANK_TEST_ENABLED", "0")
+        // Foreign :8082: the answering sidecar has no record under this install's home.
+        .env("RERANK_TEST_OWNED", "0")
+        // The node reports enabled for the first two reads AFTER the save, then converges.
+        .env("RERANK_TEST_DISABLE_AFTER", "2")
         .env("SAGE_RERANK_ENABLED", "0")
         .spawn()
         .expect("spawn jack");
@@ -503,6 +541,17 @@ fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     let seen = calls(&dir);
 
+    assert!(
+        seen.iter()
+            .any(|line| line == "saved-pref enabled=true url=http://127.0.0.1:8082"),
+        "the stand-in must model the saved node-DB preference the fix missed; saw:\n{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("settings enabled=False")),
+        "the off save must be posted even though the effective read says off and 8082 is foreign; \
+         saw:\n{seen:?}"
+    );
     assert!(
         !seen
             .iter()
@@ -513,14 +562,8 @@ fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
         !seen.iter().any(|line| line == "POST /v1/rerank"),
         "a disabled reranker must never receive a rerank call; saw:\n{seen:?}"
     );
-    assert!(
-        seen.iter()
-            .any(|line| line.starts_with("settings enabled=False")),
-        "the stored managed preference must be cleared through the node-operator save; \
-         saw:\n{seen:?}"
-    );
     // The node's own state is the verdict: the save cleared both the effective endpoint and the
-    // stored preference, so the NEXT boot cannot resurrect the CPU sidecar.
+    // saved preference, so the NEXT boot cannot resurrect the CPU sidecar.
     let state: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join("node-state")).expect("the node wrote its state"),
     )
@@ -533,7 +576,7 @@ fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
     assert_eq!(
         state.get("managed").and_then(serde_json::Value::as_bool),
         Some(false),
-        "the stored managed preference must not be persisted; {state:#}"
+        "the saved preference must not remain enabled; {state:#}"
     );
     let rerank = snap.get("rerank").expect("rerank record");
     assert_eq!(
@@ -544,13 +587,60 @@ fn disabled_reranking_makes_no_sidecar_request_and_clears_the_preference() {
     assert_eq!(
         rerank.get("verified").and_then(serde_json::Value::as_bool),
         Some(true),
-        "the node's read-back must verify the off state; sentinel:\n{snap:#}"
+        "the retry read-back must verify the off state; sentinel:\n{snap:#}"
     );
     assert!(
         log.contains("reranking is off (SAGE_RERANK_ENABLED is off)"),
         "the off state must be loud and named; jack.err:\n{log}"
     );
+    assert!(
+        log.contains("the node reports no reranker"),
+        "the verified line must name the node's report; jack.err:\n{log}"
+    );
     assert_rerank_environment_is_cap_only(&env_file, &log);
+
+    let _ = jack.kill();
+    let _ = jack.wait();
+}
+
+/// #536: the write is UNCONDITIONAL. Even when every read says the reranker is already off and no
+/// sidecar is answering, Jack still posts the node-operator off save — a masked read is not proof
+/// the saved preference is cleared, and the POST is what prevents it winning at the next boot.
+#[test]
+fn disabled_reranking_posts_the_off_save_even_when_every_read_says_off() {
+    let _serial = serial();
+    let dir = scratch("off-all-reads-off");
+    let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
+    let env_file = dir.join("node-env");
+
+    let mut jack = base_command(&dir, &node, &env_file)
+        .env("RERANK_TEST_CALLS", dir.join("calls"))
+        .env("RERANK_TEST_RUNNING", "0")
+        .env("RERANK_TEST_MANAGED", "0")
+        .env("RERANK_TEST_ENABLED", "0")
+        .env("RERANK_TEST_OWNED", "0")
+        .env("SAGE_RERANK_ENABLED", "0")
+        .spawn()
+        .expect("spawn jack");
+
+    let snap = wait_disabled(&dir, &mut jack);
+    let seen = calls(&dir);
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("settings enabled=False")),
+        "the off save must be posted regardless of what the reads say; saw:\n{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|line| line == "POST /v1/rerank"),
+        "a disabled reranker must never receive a rerank call; saw:\n{seen:?}"
+    );
+    assert_eq!(
+        snap.get("rerank")
+            .and_then(|r| r.get("verified"))
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the node's report must verify the off state; sentinel:\n{snap:#}"
+    );
 
     let _ = jack.kill();
     let _ = jack.wait();
