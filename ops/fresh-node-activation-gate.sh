@@ -338,13 +338,29 @@ raise SystemExit(0 if not hit else 1)   # absent: the phrase must NOT appear
 PY
 }
 
-# A recall hit on the COMMITTED lane only: the phrase must appear on a record line that is not
-# marked `[HELD FOR REVIEW: …]` (the renderer marks every non-committed row). A gate-active node's
-# recall appends held rows to the same envelope, so the plain phrase test could go green on a row
-# awaiting review — exactly what the settle poll must never count as a durable store.
+# A recall hit on the COMMITTED lane only: the phrase must appear on a record line that positively
+# carries the COMMITTED status token. A gate-active node's recall appends held rows to the same
+# envelope, so the plain phrase test could go green on a row awaiting review — exactly what the
+# settle poll must never count as a durable store.
+#
+# #499: the guard keys on the renderer's stable status token, never on the sentence in front of it.
+# It used to look for the literal `[HELD FOR REVIEW`, which coupled this gate to user-facing
+# English: rewording the row — a thing a user-facing surface is entitled to do at any time — would
+# have flipped every held row to "committed" here, silently, with nothing to notice it by.
+#
+# The test is POSITIVE on purpose. A held-only marker would fail open: a row with no marker is
+# indistinguishable from a committed row, so dropping the marker would make a held row count as a
+# durable store. Requiring the committed token means a row that carries no token is unproven, and
+# unproven is never a durable store. The Rust test `the_held_marker_is_a_pinned_wire_token` pins
+# these literals; the self-test below proves both directions — a reworded sentence keeps the
+# verdict, and a missing token REDs.
 recall_committed() {
     python3 - "$1" "$2" <<'PY'
 import json, sys
+# Kept as literals, deliberately NOT read from the Rust source: this script runs against a jack
+# binary that may be older or newer than the tree it sits in, so it must carry the contract it
+# expects. A drift from the pinned literals is what the self-test's arms are for.
+COMMITTED_TOKEN = "[[SAGE:STATUS:committed]]"
 path, phrase = sys.argv[1], sys.argv[2]
 try:
     doc = json.load(open(path))
@@ -353,7 +369,7 @@ except Exception:
     raise SystemExit(1)
 status = doc.get("status") or ""
 content = doc.get("content") or ""
-hit = any(phrase in line and "[HELD FOR REVIEW" not in line
+hit = any(phrase in line and COMMITTED_TOKEN in line
           for line in content.splitlines())
 print("  recall: committed-lane status=%s phrase_on_committed_row=%s" % (status, hit))
 raise SystemExit(0 if (status == "records" and hit) else 1)
@@ -735,13 +751,35 @@ PY
     printf '%s' '{"status":"withheld","sentinel":"sage-memory","content":"SAGE MEMORY\n0 memory record(s); 3 withheld below floor 0.50\n"}' > "$st/recall-withheld.json"
     expect "withheld -> recall_check positive"       "$(yn recall_check positive "$st/recall-withheld.json" "never-stored SELF-TEST-XYZ")" "no"
     # The settle poll must count only a COMMITTED row. A gate-active node's recall appends held
-    # rows to the same envelope, marked `[HELD FOR REVIEW: …]`, so the plain phrase test would go
-    # green on a row awaiting review — the one thing this poll must not call a durable store.
-    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m1] fresh-node activation gate SELF-TEST-ABC (0.900, general)\n"}' > "$st/recall-committed.json"
+    # rows to the same envelope, carrying the held token, so the plain phrase test would go green
+    # on a row awaiting review — the one thing this poll must not call a durable store.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m1] fresh-node activation gate SELF-TEST-ABC (0.900, general) [[SAGE:STATUS:committed]]\n"}' > "$st/recall-committed.json"
     expect "committed row -> recall_committed"       "$(yn recall_committed "$st/recall-committed.json" "fresh-node activation gate SELF-TEST-ABC")" "yes"
-    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m2] fresh-node activation gate SELF-TEST-ABC (0.900, general) [HELD FOR REVIEW: proposed]\n1 of these is/are held for review (not committed knowledge)\n"}' > "$st/recall-held.json"
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m2] fresh-node activation gate SELF-TEST-ABC (0.900, general) [HELD FOR REVIEW: proposed] [[SAGE:STATUS:proposed]]\n1 of these is/are held for review (not committed knowledge)\n"}' > "$st/recall-held.json"
     expect "held-marked row -> recall_committed no"  "$(yn recall_committed "$st/recall-held.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
     expect "empty -> recall_committed no"            "$(yn recall_committed "$st/recall-empty.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
+
+    # #499 BOTH DIRECTIONS. The guard must key on the TOKEN, not on the sentence — otherwise a
+    # user-facing reword silently flips every held row to "committed" here. These arms are the whole
+    # point of the issue, so none may be dropped:
+    #   (a) RENAMED PROSE, held-status token intact -> the verdict must be UNCHANGED (`no`). A guard
+    #       keyed on the English alone would be invariant under this rename, so this arm alone does
+    #       not prove the token is load-bearing — arm (b) does. Together they prove the decision is
+    #       made by the token.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m3] fresh-node activation gate SELF-TEST-ABC (0.900, general) [PENDING CONSENSUS: proposed] [[SAGE:STATUS:proposed]]\n1 of these is/are pending consensus (not committed knowledge)\n"}' > "$st/recall-renamed.json"
+    expect "renamed prose, held token -> recall_committed no" "$(yn recall_committed "$st/recall-renamed.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
+    #   (b) TOKEN REMOVED, held prose intact -> the guard must RED (`no`). This is the arm that makes
+    #       the token load-bearing: a held-only marker would fail OPEN here (no marker reads as
+    #       committed), turning a row awaiting review into a durable store. Positive evidence means
+    #       an untokened row is unproven, and unproven is not committed.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m4] fresh-node activation gate SELF-TEST-ABC (0.900, general) [HELD FOR REVIEW: proposed]\n1 of these is/are held for review (not committed knowledge)\n"}' > "$st/recall-tokenless.json"
+    expect "token removed, prose kept -> recall_committed no"  "$(yn recall_committed "$st/recall-tokenless.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
+    #   (c) TOKEN REMOVED FROM A COMMITTED ROW -> also `no`. This is the arm that would have been
+    #       green under the OLD prose guard and under a held-only marker: a committed row that lost
+    #       its token must not be assumed durable. It is the direct "removing the marker still REDs"
+    #       check the issue asks for.
+    printf '%s' '{"status":"records","sentinel":"sage-memory","content":"SAGE MEMORY\n1 memory record(s):\n- [m5] fresh-node activation gate SELF-TEST-ABC (0.900, general)\n"}' > "$st/recall-untokened-committed.json"
+    expect "committed row w/o token -> recall_committed no"    "$(yn recall_committed "$st/recall-untokened-committed.json" "fresh-node activation gate SELF-TEST-ABC")" "no"
 
     stop_fake
     selftest_cleanup
