@@ -162,10 +162,18 @@ fi
 # supply GITLAB_API here (derived from the unpublished credential file) so the ops tooling never
 # falls back to the placeholder. RULE (plan): every value a redaction externalises must be named
 # with its consumer and that consumer proven to still run.
+#
+# `|| true` is load-bearing (#533): this script runs under `set -euo pipefail`, and on a host with
+# NO credential file the first `grep` exits 2. Under `pipefail` that makes the whole pipeline fail,
+# the ASSIGNMENT then inherits the failure, and `errexit` kills the launcher before it prints a
+# single line - a silent exit 1. It went unnoticed because every dev host has ~/.git-credentials;
+# a CI runner does not, which is where the #533 self-test now runs. Behaviour is otherwise
+# identical: with a credential file the same host is derived, and without one there is simply
+# nothing to derive, which is what the `[ -n ]` below already expressed.
 if [ -z "${GITLAB_API:-}" ]; then
-  _gl_host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
-              | grep -E 'gitlab|^gl-' | head -1)"
-  [ -n "$_gl_host" ] && export GITLAB_API="https://${_gl_host}/api/v4"
+  _gl_host="$( { grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null || true; } | sed 's/^@//' \
+              | { grep -E 'gitlab|^gl-' || true; } | head -1 || true)"
+  [ -n "$_gl_host" ] && export GITLAB_API="https://${_gl_host}/api/v4" || true
 fi
 
 # Attach to a shared node if one is already listening (avoids 5x `sage serve`). claude-local arm
