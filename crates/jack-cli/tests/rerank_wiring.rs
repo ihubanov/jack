@@ -40,6 +40,27 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Serialise the tests in this binary (#532).
+///
+/// The product picks every server port by binding `0`, dropping the listener, then handing the
+/// number to the child, which binds it seconds later after its interpreter starts. Two of these
+/// tests running at once can therefore pick the SAME just-freed port: one child binds it and the
+/// other exits with `EADDRINUSE` — but `node_is_jacks` saw a live child and *something* answering
+/// on that address, so the loser's Jack reconciled against the WINNER's node and its own route
+/// ledger stayed empty. Measured on the Jetson (default feature set, 1 of 50 runs): `start` and
+/// `noblock` both selected `127.0.0.1:41069`; `noblock`'s child held it, and `start` failed with
+/// `the health check...`-class `saw: []` and a stderr naming noblock's missing
+/// `embedder.reranker` block. The same race redded `msrv-floor` job 196217 on `adopt`
+/// (`the health check must probe the node; saw: []`). The sibling `rerank_gpu_wiring.rs` and
+/// `embed_tier_wiring.rs` already serialize for this reason; this file did not.
+static SUITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    // A panicked test poisons the lock; the next one still owns disjoint scratch dirs and ports,
+    // so recover rather than cascade.
+    SUITE.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// A `sage-gui serve` stand-in implementing the managed-reranker setup routes.
 ///
 /// State is per-process: `RERANK_TEST_RUNNING` seeds the sidecar as up/down, `RERANK_TEST_MANAGED`
@@ -275,6 +296,54 @@ fn calls(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Wait for the product record written ONLY once the adoption event has happened (#532).
+///
+/// [`wait_attached_with_rerank`] returns as soon as the sentinel carries ANY `rerank` record, but
+/// `report_rerank_failure` writes one too (`tier: "none"`) — an attach-time record is NOT the
+/// adoption event, and a test that grades `calls` on that snapshot reads the route log before
+/// Jack's `GET …/setup/status` probe has landed (job 196452 saw `[]`). The managed record
+/// (`tier: "managed"`) is written only after the status read RETURNED and Jack's own rerank probe
+/// answered, so waiting on it means the status route line is already in `calls`.
+///
+/// This is a deadline on a product state change, not a speed assertion: a healthy adopt publishes
+/// the record at once. At the bound the panic names the last `rerank` record (so a genuine
+/// fallback stays distinguishable from a slow runner), the routes seen so far, and Jack's stderr.
+fn wait_adopted_managed(dir: &Path, jack: &mut Child) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        if let Some(v) = sentinel_json(dir) {
+            let attached = v
+                .get("attachers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let managed = v
+                .get("rerank")
+                .and_then(|r| r.get("tier"))
+                .and_then(serde_json::Value::as_str)
+                == Some("managed");
+            if attached && managed {
+                return v;
+            }
+        }
+        if Instant::now() >= deadline {
+            let snap = sentinel_json(dir).unwrap_or(serde_json::Value::Null);
+            let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+            let seen = calls(dir);
+            let _ = jack.kill();
+            let _ = jack.wait();
+            panic!(
+                "no managed-adoption record within 40s (#532): the recorded sidecar must be \
+                 adopted, not restarted;\nsentinel.rerank={:#}\nroutes:\n{}\njack.err:\n{log}",
+                snap.get("rerank")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+                seen.join("\n")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn env_file_value(path: &Path, key: &str) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     raw.lines()
@@ -308,6 +377,7 @@ fn assert_rerank_environment_is_cap_only(env_file: &Path, log: &str) {
 
 #[test]
 fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
+    let _serial = serial();
     let dir = scratch("start");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
@@ -380,6 +450,7 @@ fn a_down_sidecar_is_started_through_the_nodes_setup_route() {
 /// record lives under that instance's data root.
 #[test]
 fn an_adopted_sidecar_is_not_started_again() {
+    let _serial = serial();
     let dir = scratch("adopt");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
@@ -391,7 +462,10 @@ fn an_adopted_sidecar_is_not_started_again() {
         .spawn()
         .expect("spawn jack");
 
-    let snap = wait_attached_with_rerank(&dir, &mut jack);
+    // #532: the attach snapshot is not the adoption event — wait for the managed record before
+    // grading the route log, or the status probe may not have landed yet (`calls` reads `[]`,
+    // job 196452).
+    let snap = wait_adopted_managed(&dir, &mut jack);
     let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     let seen = calls(&dir);
     assert!(
@@ -425,6 +499,7 @@ fn an_adopted_sidecar_is_not_started_again() {
 /// line, `tier: none`, and NO `start` route (which would have adopted and persisted it).
 #[test]
 fn a_sidecar_owned_by_another_instance_is_not_adopted() {
+    let _serial = serial();
     let dir = scratch("foreign");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
@@ -485,6 +560,7 @@ fn a_sidecar_owned_by_another_instance_is_not_adopted() {
 /// under this home, so it is provably this install's (the normal shared-service case).
 #[test]
 fn a_running_unmanaged_sidecar_is_marked_managed() {
+    let _serial = serial();
     let dir = scratch("persist");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
@@ -518,6 +594,7 @@ fn a_running_unmanaged_sidecar_is_marked_managed() {
 
 #[test]
 fn no_managed_reranker_is_loud() {
+    let _serial = serial();
     let dir = scratch("unavailable");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
@@ -550,6 +627,7 @@ fn no_managed_reranker_is_loud() {
 /// the same way must be reported unverified — never as "the reranker is on".
 #[test]
 fn a_health_without_the_reranker_block_is_reported_unverified() {
+    let _serial = serial();
     let dir = scratch("noblock");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let env_file = dir.join("node-env");
