@@ -82,12 +82,12 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 |---|---|---|---|---|---|---|
 | H-11 | Hook events: the missing 17 | B4 | — | core | TODO | each event fires once, in order, with its documented payload |
 | H-12 | Hook kinds: agent + http + internal | B5 | H-01 | core | TODO | an agent-hook verdict gates a turn |
-| H-13 | Turn-end gate audited against §10.2 | B8 | H-01, H-12 | tui/core | TODO | the already-blocked-once invariant proven not to re-block |
+| H-13 | Turn-end gate audited against §10.2 | B8 | H-01, H-12 | tui/core | **GATED** — gate green on main (`main` `351f7667`, pipeline 9284, `test` job 197445, 2026-11-11): `stop_gate::a_repeated_stated_but_not_done_does_not_re_block` plus the block→confirmed→ok and prevented arms of `agentic_pipeline_e2e::one_scripted_task_dispatches_commits_and_gates`; DONE's shipped-binary leg is owed per §1 | the already-blocked-once invariant proven not to re-block |
 | H-14 | Edit-review gate | B7 | H-06S | core | TODO | ask-decision on file-modifying tools in interactive mode only |
 | H-15 | Runaway guard | B13 | H-08, H-01 | core | TODO | hard caps fire with the judge DOWN; the write-up turn happens |
 | H-16 | Remote nudge | B14 | H-15 | core | TODO | streak/cap/escalation ladder, judged verdicts only |
 | H-17 | Fanout detection | B15 | H-01 | core | TODO | silent when auto-dispatch is on |
-| H-18 | Auto-dispatch | B12 | H-01, H-09 | core | TODO | machine-delivered turns never dispatched (loop safety) |
+| H-18 | Auto-dispatch | B12 | H-01, H-09 | core | **GATED** — gate green on main (`351f7667`, pipeline 9284, `test` job 197445): `agentic_pipeline_e2e::one_scripted_task_dispatches_commits_and_gates` asserts a machine-delivered turn is skipped before any judge call, and the `WITNESS #303-S1` line in the same job shows the refusal-then-hand-off arms; DONE's shipped-binary leg is owed per §1 | machine-delivered turns never dispatched (loop safety) |
 | H-19 | Concurrency-safety invariants | B27 | — | core | TODO | fail-closed default asserted; context mutations on both paths |
 | H-20 | Progressive tool disclosure | B3 | H-01 | tools | TODO | stubs not callable; idle eviction at 3 turns; per-**agent** loaded set |
 
@@ -96,7 +96,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | ID | Item | Gap | Dep | Owner | Status | Exit test |
 |---|---|---|---|---|---|---|
 | H-21 | Brain-ownership enforcement (#207) | C3 | H-03S | core | **DOING** | gate asserts on the SOCKET: a foreign `SAGE_API_URL` is never connected to |
-| H-22 | Fact staging + commit-at-verified-end | B16 | H-01, H-07 | core | TODO | an aborted turn drops everything staged |
+| H-22 | Fact staging + commit-at-verified-end | B16 | H-01, H-07 | core | **GATED** — gate green on main (`351f7667`, pipeline 9284, `test` job 197445): `agentic_pipeline_e2e::a_false_done_against_red_ci_blocks_and_commits_nothing` (prevented ⇒ `commits=0`, no records) and the verified-end commit in `one_scripted_task_dispatches_commits_and_gates` (`commits=0,1`); DONE's shipped-binary leg is owed per §1 | an aborted turn drops everything staged |
 | H-23 | Grounding ladder | B16 | H-22 | core | TODO | corroboration only for file/observed; a contradicted specific is refused |
 | H-24 | Fitness ledger | B16 | H-22 | core | TODO | boost/demote thresholds; infra-flagged failures excluded |
 | H-25 | Ontology + read-path reasoner | B16 | H-01 | core | TODO | supersede only at P≥0.9; one-way challenge; demote-not-delete |
