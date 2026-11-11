@@ -12949,3 +12949,93 @@ fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
 
     sess.quit();
 }
+
+/// GATE 92 (T-11, #294) — the keyboard-enhancement protocol is PUSHED at start and POPPED on exit,
+/// and with it on, `shift+Enter` INSERTS A NEWLINE instead of submitting.
+///
+/// Why this needs its own row: the composer's shift→newline arm was already correct, but a terminal
+/// reports Enter and shift+Enter identically (a bare CR) unless the protocol is enabled — so the
+/// `SHIFT` modifier never arrived and the arm could not fire. This gate measures the PROTOCOL, not
+/// the composer.
+///
+/// The discriminator for "did not submit": after the shift+Enter the composer must STILL hold the
+/// first line. A submit clears the composer and starts a turn, which the reply server answers with
+/// `ACK_ZZZ` — so "text still present" and "no reply yet" are both asserted before the plain Enter
+/// that finally submits both lines as one turn.
+///
+/// **Non-coverage:** the graceful fallback (a terminal that REFUSES the push) is not driven here —
+/// a pty always accepts the write. That arm is the `is_ok()` path in `Screen::enter`: `kbd_enhanced`
+/// stays false, no pop is owed, and nothing else about the launch changes.
+#[test]
+fn gate92_keyboard_enhancement_is_pushed_popped_and_shift_enter_inserts_a_newline() {
+    let _serial = pty_lock();
+    let sess = boot_reply("ACK_ZZZ");
+
+    // (a) The protocol was pushed. `PushKeyboardEnhancementFlags(DISAMBIGUATE_ESCAPE_CODES)` is
+    // `CSI > 1 u`.
+    assert!(
+        contains(&sess.raw_bytes(), b"\x1b[>1u"),
+        "the keyboard-enhancement protocol was never pushed (ESC[>1u) — shift+Enter cannot be \
+         reported without it (#294)"
+    );
+
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // (b) Type line 1, then shift+Enter (`CSI 13;2u`: codepoint 13 = CR/Enter, modifier mask 2 =
+    // SHIFT). It must INSERT, not submit.
+    for b in b"KBD_ONE_ZZZ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\x1b[13;2u"); // shift+Enter
+    std::thread::sleep(Duration::from_millis(200));
+
+    assert!(
+        sess.grid_text().contains("KBD_ONE_ZZZ"),
+        "shift+Enter dropped the first line instead of keeping it above the caret (#294); \
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("ACK_ZZZ"),
+        "shift+Enter SUBMITTED the prompt instead of inserting a newline (#294); grid:\n{}",
+        sess.grid_text()
+    );
+
+    // (c) Line 2, then a PLAIN Enter, which submits the whole two-line buffer as one turn.
+    for b in b"KBD_TWO_QQQ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r"); // Enter → submit both lines
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ACK_ZZZ")),
+        "the prompt never submitted after the newline (#294); grid:\n{}",
+        sess.grid_text()
+    );
+
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("KBD_ONE_ZZZ"),
+        "line 1 of the shift+Enter prompt is missing (#294):\n{grid}"
+    );
+    assert!(
+        grid.contains("KBD_TWO_QQQ"),
+        "line 2 of the shift+Enter prompt is missing (#294):\n{grid}"
+    );
+    assert!(
+        !grid.contains("KBD_ONE_ZZZKBD_TWO_QQQ"),
+        "the two lines welded onto one row — shift+Enter inserted no newline (#294):\n{grid}"
+    );
+
+    // (d) The pop. `PopKeyboardEnhancementFlags` is `CSI < 1 u`, emitted only if we pushed.
+    sess.quit();
+    await_or_block!(
+        sess.wait_until(|_s| contains(&sess.raw_bytes(), b"\x1b[<1u")),
+        "the keyboard-enhancement level was never popped (ESC[<1u) on exit (#294)"
+    );
+}

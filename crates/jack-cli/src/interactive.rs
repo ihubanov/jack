@@ -204,6 +204,12 @@ struct Screen {
     /// Whether stdout is a terminal. When it is not, the alternate screen and mouse reporting are
     /// never emitted (#200) — a redirected run must not hijack or track a non-terminal.
     is_tty: bool,
+    /// Whether the keyboard-enhancement protocol was successfully **pushed** (T-11), so `drop`
+    /// knows whether it owes a matching pop. A terminal that does not speak the protocol ignores
+    /// the sequence, and a refused write leaves this false: either way the composer keeps working
+    /// and `shift+Enter` simply stays unreachable — the fallback is today's behaviour, never a
+    /// failed launch.
+    kbd_enhanced: bool,
 }
 
 /// The terminal line settings from just before raw mode was enabled — what a signal-path restore
@@ -266,7 +272,10 @@ impl Screen {
         // Only take over a REAL terminal (#200): a redirected/piped run must not emit the
         // alternate-screen or mouse-reporting sequences, and must install no signal handler.
         if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
-            return Ok(Self { is_tty: false });
+            return Ok(Self {
+                is_tty: false,
+                kbd_enhanced: false,
+            });
         }
         use crossterm::cursor::Hide;
         use crossterm::event::EnableBracketedPaste;
@@ -311,8 +320,31 @@ impl Screen {
         // #343: pointer reporting, as the exact three modes named above (crossterm's
         // `EnableMouseCapture` would also turn on 1003, which is why it is not used here).
         out.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")?;
+        // T-11: keyboard-enhancement protocol ON — this is what makes `shift+Enter` *reportable*.
+        // Without it a terminal sends a bare CR for both Enter and shift+Enter, so the modifier
+        // never arrives and the composer has no way to tell them apart (the shift→newline arm in
+        // the key loop can only fire on a `SHIFT` modifier that reached it). DISAMBIGUATE_ESCAPE_CODES
+        // is the level that switches modified keys to CSI-u sequences; the other flags are not
+        // needed (repeat/release reporting would only add events the reader must ignore).
+        //
+        // Pushed BLIND rather than probed: crossterm's `supports_keyboard_enhancement()` blocks up
+        // to 2000ms waiting for a device-attributes reply and drains the event queue doing it —
+        // which would stall every pty gate and swallow the first keystroke. A terminal that does
+        // not speak the protocol IGNORES the sequence, so pushing is safe. A refused write (the
+        // Windows legacy console returns Unsupported) must never fail the launch: it leaves
+        // `kbd_enhanced` false and the session behaves exactly as it does today.
+        let kbd_enhanced = crossterm::execute!(
+            out,
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+            )
+        )
+        .is_ok();
         out.flush()?;
-        Ok(Self { is_tty: true })
+        Ok(Self {
+            is_tty: true,
+            kbd_enhanced,
+        })
     }
 }
 
@@ -329,6 +361,13 @@ impl Drop for Screen {
         let mut out = std::io::stdout();
         // Undo exactly what `enter` set (#343): mouse reporting 1006/1002/1000 off, bracketed paste
         // off (T-14), then leave the alternate screen — so the shell is left as it was found.
+        // T-11: pop the keyboard-enhancement level we pushed, and only if we pushed one — popping a
+        // level that was never pushed would strip a flag set by the shell or a parent program.
+        // The marker goes first so a failure below still cannot leave the pop owed twice.
+        if self.kbd_enhanced {
+            self.kbd_enhanced = false;
+            let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
+        }
         let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
         let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
         let _ = out.flush();
