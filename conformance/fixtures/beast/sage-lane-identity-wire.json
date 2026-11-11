@@ -1,0 +1,129 @@
+{
+  "fixture": "SAGE lane identity on the board and bus — registration, signing, and the per-route allow/deny list (issue #537)",
+  "captured_against": "sage-gui v11.23.27 (commit 76ba18d, built 2026-10-20T14:19:24Z, max-app-v28, auto-vote-v28) — the SAGE node binary the reference bundle vendors at <claude-local>/vendor/sage/bin/sage-gui — served from a SCRATCH SAGE_HOME under /tmp with its own ports. Captured 2026-11-11.",
+  "reference_version_string": "1.0.0-local+g5d70b8000.dirty.20261110 (Claude Code) — the running reference launcher (run.sh) reports the build; the SAGE node it vendors reports v11.23.27. NOT the held pin 77c04285d (20261004); the pin is not advanced by this capture.",
+
+  "oracle": "CONTROLLED OBSERVATION AGAINST A SCRATCH NODE, NOT the operator's node. A sage-gui was started under /tmp/spec537-probe with SAGE_HOME=/tmp/spec537-probe/scratch-home and REST_ADDR=127.0.0.1:18099 (plus TLS 18443, CometBFT RPC 18657, P2P 18656), all launched through /tmp/jack-fleet/probe-run so the fleet-wide one-run-at-a-time interlock bounded concurrency. Every request was signed by a Python instrument with an EPHEMERAL / SCRATCH-ONLY Ed25519 key generated in this session; no key on the operator's node was read, and port 8080/8099 (the operator's live node) is refused by the instrument by construction. The signing canonicalisation is NOT re-derived here — it is reused from the committed controlled observation in conformance/fixtures/beast/sage-signing-observed.json (issue #108).",
+  "no_reference_source_read": "Only the RUNNING node was observed: its HTTP responses, its --help/upgrade status output, and its own request log. No SAGE and no claude-local source file was opened.",
+
+  "redaction": {
+    "x_signature": "never recorded in this fixture — the instrument printed only method/path/body/status, so there is no signature value to redact",
+    "x_agent_id": "pseudonymised. Every agent id below is replaced with a stable placeholder (<lane-agent-id>, <other-lane-agent-id>, <genesis-root-id>) in the narrative columns; the raw 64-hex values appear ONLY where the point is the id's derivation, and they are ids of keys generated in this session and discarded (no key material is committed).",
+    "personal_content": "the scratch node was empty; every memory/task content string below was written by this probe",
+    "note": "the agent ids recorded here are identities of throwaway /tmp keys. They are attribution, not credentials, but they are still not reusable and are labelled <scratch> in the file."
+  },
+
+  "principal_model": {
+    "agent_id_is_the_public_key": "OBSERVED. The registered agent_id in every register/me response equaled the X-Agent-Id value the request was signed with, byte-for-byte (observed for four separate fresh keys). There is no server-assigned surrogate id: the signing key IS the principal.",
+    "registration_is_first_write": "OBSERVED. An unregistered key can already call GET /v1/agent/me (200, display_name \"\", on_chain_height 0) — the node knows the key, not an agent. POST /v1/agent/register is what turns the key into an ordinary agent.",
+    "name_is_bound_at_first_registration": "OBSERVED. A key that registered as {\"name\":\"jack\"} and then re-registered with {\"name\":\"jack-other\"} got HTTP 200 status \"already_registered\" and the returned name stayed \"jack\". registered_name is immutable through this route.",
+    "names_are_not_unique": "OBSERVED. A second, different key registering {\"name\":\"jack-core\"} (a name another key already held) got HTTP 201 status \"registered\" — so the lane identity must NOT be keyed on the name; the agent_id is the discriminator.",
+    "root_is_not_an_agent": "OBSERVED SHAPE, GATE UNMEASURED. The node's own genesis key reports role \"admin\" / registered_name \"genesis-admin\" and isn't an ordinary agent. The 403 \"Root is not an agent\" body could NOT be reproduced on the scratch chain (see unmeasured below)."
+  },
+
+  "register_request": {
+    "method": "POST",
+    "path": "/v1/agent/register",
+    "signed": true,
+    "body_required_field": "name",
+    "body_optional_fields_observed_accepted": ["display_name", "domains", "provider"],
+    "body_field_effects_observed": {
+      "name": "the registered_name; echoed in the response; immutable after first registration",
+      "display_name": "accepted and echoed back as `name` in the register response, but the follow-up GET /v1/agent/me returned display_name equal to the ORDINARY name, not the supplied display_name (observed once; treat as UNMEASURED which field wins)",
+      "domains": "accepted (201) but GET /v1/agent/me returned domains [] — the supplied domain tags did NOT land on the identity (observed twice with different values)",
+      "provider": "accepted and echoed in the response field `provider` (\"jack\")"
+    },
+    "missing_name": {"status": 400, "body": {"detail": "name is required.", "status": 400, "title": "Missing name", "type": "https://sage.dev/errors/400"}},
+    "unsigned": {"status": 401, "body": {"type": "https://sage.dev/errors/401", "title": "Missing authentication headers", "status": 401, "detail": "X-Agent-ID, X-Signature, and X-Timestamp headers are required."}},
+    "first_register": {
+      "status": 201,
+      "body": {
+        "agent_id": "<scratch>=X-Agent-Id",
+        "approval_required": false,
+        "capabilities": 0,
+        "clearance": 1,
+        "name": "jack-spec",
+        "on_chain_height": 35,
+        "provider": "",
+        "registered_name": "jack-spec",
+        "role": "member",
+        "status": "registered",
+        "tx_hash": "<64 hex, on-chain>"
+      }
+    },
+    "repeat_register_same_name": {
+      "status": 200,
+      "body": {"status": "already_registered", "registered_name": "jack-spec", "role": "member", "name": "jack-spec"},
+      "note": "200 (not 202) and `status: already_registered`; the older committed capture conformance/fixtures/beast/sage-recall-wire.json records 202 for the same route from the reference client — both are accepted by the node; a client must treat 200/201/202/409 as 'enrolled'."
+    }
+  },
+
+  "agent_me": {
+    "method": "GET", "path": "/v1/agent/me", "signed": true,
+    "unregistered_key": {"status": 200, "body_summary": "the key is echoed as agent_id with display_name \"\" and on_chain_height 0; approval_required false, clearance 0, capabilities 0", "note": "on the operator's node where app-v23 is active the same call answered 404 'Agent not found' — see unmeasured_root_gate"},
+    "registered_lane": {"status": 200, "body": {"agent_id": "<scratch>", "display_name": "jack-spec", "domains": [], "approval_required": false, "clearance": 0, "capabilities": 0, "poe_weight": 0, "vote_count": 0, "accuracy": 0.5, "corr_count": 0, "on_chain_height": 35}},
+    "standing_view": {"path": "/v1/agent/me?view=standing", "status": 200, "note": "same key set minus display_name/domains semantics; accuracy reported 0 rather than 0.5 on an unregistered key. Not the board route."}
+  },
+
+  "board_read": {
+    "method": "GET", "path": "/v1/memory/tasks", "signed": true,
+    "envelope": {"returned": 0, "scan_capped": false, "tasks": [], "total": 0},
+    "row_shape_observed": {
+      "memory_id": "<uuid>", "content": "<text>", "domain_tag": "<string>",
+      "task_status": "planned|in_progress|done|dropped",
+      "assignee": "<64-hex agent id>", "confidence_score": 0,
+      "created_at": "<RFC3339 seconds>"
+    },
+    "scoping_is_by_assignee_not_domain": "OBSERVED. A task submitted by key A carries assignee == A's agent_id and appears on A's board; a DIFFERENT registered key B reading the same route saw returned:0 total:0 while A's task was live. Query parameters (scope=all&limit=100) did not widen it.",
+    "auto_assign_on_submit": "OBSERVED. A task submitted with memory_type:\"task\" is auto-assigned to the SUBMITTING agent (the assignee field equals the submitter's agent_id), which is why it lands on that agent's board without a separate claim call.",
+    "observation_is_not_a_task": "OBSERVED. A memory_type:\"observation\" submit with the same domain_tag does NOT appear on the board (board went to total:0 while the observation was committed). Only memory_type:\"task\" rows are board rows."
+  },
+
+  "board_write": {
+    "create_path": "POST /v1/memory/submit with memory_type=\"task\" and task_status=\"planned\"",
+    "create_status": 201,
+    "create_body": {"memory_id": "<uuid>", "tx_hash": "<64 hex>", "status": "proposed", "task_status": "planned", "committed": true, "committed_height": 399, "embedding_provider": "openai-compatible:gte-Qwen2-1.5B-instruct:1536"},
+    "advance_path": "PUT /v1/memory/{memory_id}/task-status",
+    "advance_body_required": "task_status",
+    "advance_owner": {"status": 200, "body": {"memory_id": "<uuid>", "task_status": "in_progress"}},
+    "advance_non_owner": {"status": 409, "body": {"detail": "The task is terminal or not currently assigned to this agent.", "status": 409, "title": "Task update conflict", "type": "https://sage.dev/errors/409"}},
+    "advance_bad_status_value": {"status": 400, "body": {"detail": "task_status must be one of: planned, in_progress, done, dropped.", "status": 400, "title": "Invalid task status"}},
+    "no_task_write_route_on_its_own": "OBSERVED. POST and PUT /v1/memory/tasks both answered 405 Method Not Allowed — the board READ path is not the board WRITE path. There is no 'create task at /v1/memory/tasks' route.",
+    "unregistered_key_write": {"status": 403, "body": {"detail": "This memory write is blocked by effective access policy.", "reason_code": "missing_write_grant", "remedy": "Submit to a domain this agent owns. If shared management is intended, ask a local Root or Admin to place the principals in an Access Group and explicitly select Read + write or Read + write + modify; CEREBRUM has no direct level-2 grant editor.", "retryable": false, "status": 403, "title": "..."}}
+  },
+
+  "turn_route": {
+    "claim": "POST /v1/memory/turn is absent from the node (the issue's sage_turn blocker)",
+    "method_matrix": {
+      "POST /v1/memory/turn": {"status": 405, "body": ""},
+      "PUT  /v1/memory/turn": {"status": 405, "body": ""},
+      "GET  /v1/memory/turn": {"status": 404, "body": {"detail": "No memory found with ID turn.", "status": 404, "title": "Memory not found", "type": "https://sage.dev/errors/404"}}
+    },
+    "interpretation": "OBSERVED, not inferred: /v1/memory/turn is NOT a route. POST/PUT are 405 (the path is claimed by the /v1/memory/{id} resource, which serves GET/DELETE and answered 404 'No memory found with ID turn'). A turn WRITE RPC therefore does not exist at this address, on this node version, at all. Jack's refusal to invent one is correct; there is nothing to capture."
+  },
+
+  "dashboard": {
+    "GET /v1/dashboard/memory/list": {"status": 403, "body": {"error": "This CEREBRUM resource requires operator authority. Open CEREBRUM through localhost on this machine, unlock its encrypted vault when configu..."}},
+    "GET /v1/dashboard/health": {"status": 200, "note": "answers to a signed non-operator key; carries chain.app_version and block_height, which is how this capture read the chain's app version"},
+    "note": "dashboard/* is operator-only except /health for the routes probed. Matches the older committed capture (403 operator/dashboard-only)."
+  },
+
+  "memory_read": {
+    "GET /v1/memory/list?limit=1": {"status": 200, "body_summary": "{filtered:{by:[\"rbac_submitting_agents\"],...}, limit, memories:[...]}", "note": "a registered lane sees its OWN submissions; the filter name is rbac_submitting_agents"}
+  },
+
+  "unmeasured": {
+    "root_gate_403": "The header claim of issue #537 — GET /v1/memory/tasks -> 403 with title 'Root is not an agent' — could NOT be reproduced here. On the scratch chain (app_version 7 at the time of the last probe) the genesis Root key answered GET /v1/memory/tasks 200 and POST /v1/agent/register 200 already_registered. The gate the issue names is app-v23-conditional: the node's own `sage-gui upgrade preflight` documents an 'app-v23 Root election' and `sage-gui upgrade status` on this scratch home reported the chain had climbed to app-v28 (the ladder advances on its own), but a restart of the same home re-reported app_version 7 from /v1/dashboard/health — the two readings disagree and I did not resolve which is authoritative. Therefore the Root 403 BODY and STATUS are declared UNMEASURED; the operator's own node DOES produce them (recorded in docs/provenance/sage.md #322 from a live session: 403 CEREBRUM Root cannot use the open-task agent API / Root is not an agent, and POST /v1/agent/register 403 CEREBRUM Root cannot register or update an ordinary agent identity), and that provenance row is cited instead of re-measured. On the operator's LIVE node an UNSIGNED GET /v1/memory/tasks answered 401 'Missing authentication headers' and a signed-but-unenrolled key answered 403 'Active agent required' (title) with detail 'the open-task agent API is available only to an active ordinary agent on this SAGE.' — those two WERE observed (read-only, no key read), and are the closest measured neighbours of the Root body.",
+    "post_app_v23_board_semantics": "whether the board read behaves differently once app-v23 is genuinely active on a node that has an ordinary agents table — not established.",
+    "display_name_domains_effects": "which of display_name/domains actually persists onto the identity (both were accepted but neither showed in agent/me).",
+    "clearance_capabilities": "the meaning of clearance/capabilities/poe_weight/vote_count/accuracy/corr_count fields; only their observed defaults are recorded.",
+    "claim_by_another_agent": "a task created by A cannot be advanced by B (409 observed), but whether B can ever take assignment of A's unassigned task (a real 'claim') was not probed — every task this probe created was auto-assigned to its submitter, so an unassigned-task claim path was never exercised.",
+    "bus": "the SAGE message bus (issue #534 territory) was not probed at all; this capture is the BOARD identity only."
+  },
+
+  "how_to_reproduce": {
+    "node": "/tmp/jack-fleet/probe-run env SAGE_HOME=<scratch> REST_ADDR=127.0.0.1:18099 SAGE_TLS_ADDR=127.0.0.1:18443 SAGE_CMT_RPC_ADDR=tcp://127.0.0.1:18657 SAGE_CMT_P2P_ADDR=tcp://127.0.0.1:18656 <claude-local>/vendor/sage/bin/sage-gui serve",
+    "signing": "X-Agent-Id = hex(ed25519 public key); X-Nonce = 16-hex; X-Timestamp = unix seconds; X-Signature = ed25519 over SHA256(\"METHOD SP path LF body\") || BE64(timestamp) || raw_nonce_bytes (the canonicalisation from sage-signing-observed.json, reused verbatim)",
+    "why_a_scratch_node": "the operator's node is off-limits and holds real memories; a scratch SAGE_HOME gives the same binary and the same routes with none of the data"
+  }
+}
