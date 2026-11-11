@@ -13106,4 +13106,3 @@ fn gate93_remapped_completion_action_completes_and_tab_goes_inert() {
         sess.composer_row()
     );
 }
-
