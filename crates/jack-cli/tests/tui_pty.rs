@@ -12738,6 +12738,8 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Build a `--plugin-dir` root carrying one `commands/<stem>.md` (#535), returning its path.
 ///
 /// The E1 shape: a manifest directory (`plugin.json`) naming the plugin, beside `commands/`.
@@ -12918,10 +12920,17 @@ fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
         "the completion menu did not offer the loaded plugin command (#535):\n{}",
         sess.grid_text()
     );
-    // Dismiss the dropdown, then clear the draft with Ctrl-U so the composer is empty again.
-    sess.send(&[0x1b]);
-    std::thread::sleep(Duration::from_millis(40));
-    sess.send(&[0x15]);
+    // Clear the draft with Ctrl-U, which also closes the dropdown: the menu's candidates are
+    // derived from the composer text (`slash_menu::matches`), so an empty composer offers nothing.
+    // No Esc here — a lone Esc followed closely by another byte is read as one `Alt+<key>` by the
+    // pty, which swallowed the Ctrl-U and left the draft in place (see the Esc-Esc note in T-16).
+    sess.send(&[0x15]); // Ctrl-U
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_row().contains("probeplug")),
+        "Ctrl-U did not clear the namespaced draft, so `/help` below would be appended to it; \
+         composer row = {:?}",
+        sess.composer_row()
+    );
 
     // (b) `/help` names it in its `implemented:` clause — the same string the unit test parses.
     submit(&sess, "/help");
