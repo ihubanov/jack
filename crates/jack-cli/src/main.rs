@@ -1707,6 +1707,8 @@ async fn run(cli: Cli) -> ExitCode {
                 mcp_config.as_deref(),
                 permission_mode.as_deref(),
                 &plan,
+                cli.name.as_deref(),
+                cli.messaging_socket_path.as_deref(),
                 skip_permissions,
                 &cli.add_dir,
                 sys.as_deref(),
@@ -1850,22 +1852,19 @@ fn invalid_setting_source(sources: &str) -> Option<&str> {
         .find(|s| !s.is_empty() && !matches!(*s, "user" | "project" | "local"))
 }
 
-/// #329 item 2: the four flags an interactive launch cannot honour — `--json-schema` is
-/// print-only; `--fallback-model` applies to print and held sessions (the shared `prepare` binds
-/// it on both paths); `--name` and `--messaging-socket-path` are for held sessions. Interactive
-/// keeps accepting all four (rejecting them would break habit-passers), but it
+/// #329 item 2: the flags an interactive launch cannot honour — `--json-schema` is print-only and
+/// `--fallback-model` applies to print and held sessions (the shared `prepare` binds it on both
+/// paths). Interactive keeps accepting both (rejecting them would break habit-passers), but it
 /// never drops one SILENTLY: each supplied flag earns exactly one stderr line naming where it
 /// does apply. Detection is presence (`Option::is_some`) — an empty value is still a supplied
 /// flag.
+///
+/// `--name` and `--messaging-socket-path` are no longer in this set (#534): the interactive
+/// launch now binds the same peer inbox and publishes the same discovery entry as the held path,
+/// so both flags are honoured there.
 fn announce_interactive_ignores(cli: &Cli) {
     if cli.json_schema.is_some() {
         eprintln!("ignored: --json-schema is print-only");
-    }
-    if cli.name.is_some() {
-        eprintln!("ignored: --name applies to held sessions only");
-    }
-    if cli.messaging_socket_path.is_some() {
-        eprintln!("ignored: --messaging-socket-path applies to held sessions only");
     }
     if cli.fallback_model.is_some() {
         eprintln!("ignored: --fallback-model applies to print and held sessions only");

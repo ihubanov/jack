@@ -99,6 +99,40 @@ pub fn send_message_tool_definition() -> ToolDefinition {
     }
 }
 
+/// The model-facing name of the peer-discovery tool (#534).
+pub const LIST_PEERS_TOOL_NAME: &str = "ListPeers";
+
+/// The model-visible `ListPeers` description: the captured text from
+/// `conformance/fixtures/agents/tools-agents.json` with only the declared voice substitutions
+/// (#242 × #304/#307).
+pub const LIST_PEERS_TOOL_DESCRIPTION: &str = include_str!("descriptions/ListPeers.txt");
+
+/// The `ListPeers` tool as advertised to the model (#534).
+///
+/// `SendMessage`'s captured description tells the model to use `ListPeers`, so the tool that text
+/// names must be on the one advertised surface. The description is the captured one after the
+/// declared substitutions; the input schema is the captured `include_self` boolean, verbatim.
+/// The implementation (the session registry is `jack-peer`'s) lives in `jack-cli`, which composes
+/// this definition with the crate that owns the sockets.
+#[must_use]
+pub fn list_peers_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: LIST_PEERS_TOOL_NAME.into(),
+        description: LIST_PEERS_TOOL_DESCRIPTION.into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "include_self": {
+                    "description": "Include this session in the listing (default false).",
+                    "type": "boolean"
+                }
+            },
+            "additionalProperties": false
+        }),
+    }
+}
+
 /// The `uds:<path>` half of `SendMessage`, injected by the embedder.
 ///
 /// The raw peering socket is `jack-peer`; this crate owns the addressing and the observed

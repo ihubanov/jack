@@ -61,6 +61,13 @@ pub fn advertised_tool_definitions(
     if !removed.contains("SendMessage") {
         tools.push(send_message_tool_definition());
     }
+    // #534: `SendMessage`'s captured description tells the model to use `ListPeers` to discover
+    // `uds:` targets. The discovery capability existed (`jack_peer::registry`) but no tool
+    // exposed it, so the advertised text named a tool the model could not call. Advertised beside
+    // the messaging tool it belongs to; its runner is wired by both live launch paths.
+    if !removed.contains(jack_core::LIST_PEERS_TOOL_NAME) {
+        tools.push(jack_core::list_peers_tool_definition());
+    }
     // The `Agent` tool (#181): the subagent launcher. Advertised so the model can actually call
     // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
     // #140 shape). Its runner is wired to a real dispatcher in `turn::prepare`.
@@ -227,6 +234,137 @@ mod tests {
                 .cloned()
                 .collect::<BTreeSet<String>>(),
             "removal takes exactly the named launcher"
+        );
+    }
+
+    /// #534: `ListPeers` is on the one advertised surface, beside the `SendMessage` text that
+    /// names it, and `--disallowed-tools ListPeers` removes exactly that name.
+    #[test]
+    fn the_surface_advertises_list_peers_beside_send_message() {
+        let set = jack_tools::default_set();
+        let before = names(&advertised_tool_definitions(&set, &BTreeSet::new()));
+        assert!(
+            before.contains("ListPeers"),
+            "the surface must carry the discovery tool SendMessage's text names: {before:?}"
+        );
+        assert!(before.contains("SendMessage"), "{before:?}");
+        let removed: BTreeSet<String> = ["ListPeers".to_string()].into_iter().collect();
+        let after = names(&advertised_tool_definitions(&set, &removed));
+        assert_eq!(
+            after,
+            before
+                .difference(&removed)
+                .cloned()
+                .collect::<BTreeSet<String>>(),
+            "removal takes exactly ListPeers"
+        );
+        assert!(after.contains("SendMessage"), "the messaging tool stays");
+    }
+
+    /// #534: the advertised `ListPeers` schema is the captured one
+    /// (`conformance/fixtures/agents/tools-agents.json`), not a hand-written stand-in.
+    #[test]
+    fn list_peers_uses_the_captured_definition() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/agents/tools-agents.json"
+        ))
+        .expect("the agents tool capture is present");
+        let captured: serde_json::Value = serde_json::from_str(&raw).expect("the capture parses");
+        let entry = captured["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "ListPeers")
+            .expect("the capture carries ListPeers");
+        let definition = jack_core::list_peers_tool_definition();
+        assert_eq!(definition.name, "ListPeers");
+        assert_eq!(definition.input_schema, entry["input_schema"]);
+        assert_eq!(
+            definition.description,
+            jack_core::LIST_PEERS_TOOL_DESCRIPTION
+        );
+    }
+
+    /// Every tool name the captured reference surface uses, so a description that names one is
+    /// checked against what this surface advertises.
+    fn captured_tool_names() -> Vec<String> {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/tools/tools.json"
+        ))
+        .expect("the full tool capture is present");
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).expect("the capture parses");
+        entries
+            .iter()
+            .filter_map(|entry| entry["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Whole-word containment: `Read` matches the tool, `Thread` does not.
+    fn mentions(text: &str, name: &str) -> bool {
+        let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        text.match_indices(name).any(|(start, _)| {
+            let before = text[..start].chars().next_back();
+            let after = text[start + name.len()..].chars().next();
+            !is_word(before) && !is_word(after)
+        })
+    }
+
+    /// The names from `vocabulary` that some advertised description mentions while the surface
+    /// does NOT advertise them — the #534 class (the `SendMessage` text named `ListPeers`, which
+    /// was never pushed). Pure, so the planted control below drives it directly.
+    fn unadvertised_tool_references(
+        defs: &[ToolDefinition],
+        vocabulary: &[String],
+    ) -> BTreeSet<String> {
+        let advertised: BTreeSet<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+        let mut missing = BTreeSet::new();
+        for def in defs {
+            for name in vocabulary {
+                if !advertised.contains(name.as_str()) && mentions(&def.description, name) {
+                    missing.insert(name.clone());
+                }
+            }
+        }
+        missing
+    }
+
+    /// #534 acceptance: no advertised tool's description may name a captured tool the surface does
+    /// not advertise. The planted control proves the check catches the original defect.
+    #[test]
+    fn every_tool_an_advertised_description_names_is_advertised() {
+        let set = jack_tools::default_set();
+        let defs = advertised_tool_definitions(&set, &BTreeSet::new());
+        // `Grep` is the one captured built-in behind an optional feature (`grep-tool`, off by
+        // default). A build without it CANNOT advertise it, so a captured description that still
+        // names it (EnterPlanMode's) is a build-configuration divergence, not the #534 class —
+        // a tool this surface omitted while it had a definition to advertise. Drop it from the
+        // vocabulary only when the build genuinely lacks it; with the feature on it is advertised
+        // and stays in the check.
+        let has_grep = set.names().any(|name| name == "Grep");
+        let vocabulary: Vec<String> = captured_tool_names()
+            .into_iter()
+            .filter(|name| name != "Grep" || has_grep)
+            .collect();
+        assert!(!vocabulary.is_empty(), "the capture must not be empty");
+        let missing = unadvertised_tool_references(&defs, &vocabulary);
+        assert!(
+            missing.is_empty(),
+            "advertised descriptions name tools that are NOT advertised: {missing:?}"
+        );
+
+        // Planted control: with ListPeers removed, `SendMessage`'s captured text still names it,
+        // so the check MUST report it. A check that cannot see the historical defect is vacuous.
+        let without: Vec<ToolDefinition> = defs
+            .iter()
+            .filter(|def| def.name != "ListPeers")
+            .cloned()
+            .collect();
+        assert!(
+            unadvertised_tool_references(&without, &vocabulary).contains("ListPeers"),
+            "the check must catch a description naming an unadvertised tool"
         );
     }
 }

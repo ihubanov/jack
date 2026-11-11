@@ -210,6 +210,12 @@ fn dump_tools_reports_the_launchers_the_turn_advertises() {
         names.contains(&"SendMessage"),
         "`SendMessage` (#104) missing from --dump-tools: {names:?}"
     );
+    // #534: `SendMessage`'s captured description tells the model to use `ListPeers`; the report
+    // must carry the discovery tool, or the surface it describes names an unreachable tool.
+    assert!(
+        names.contains(&"ListPeers"),
+        "`ListPeers` (#534) missing from --dump-tools: {names:?}"
+    );
     // §7 (#305): the report must advertise the loader, or the surface it reports offers no way
     // to reach the tools it defers (`find_tools`, registered by `deferred::arm`).
     assert!(

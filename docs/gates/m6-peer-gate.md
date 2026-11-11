@@ -304,3 +304,26 @@ diagnostic that omits the arm.
 - **herdr, `bridge:` peers, cross-host, discovery/liveness beyond registry+ping, ordering,
   concurrency, retries, authentication.** Same boundary as §6.
 - **Platform.** Linux, unix sockets only.
+
+### 9.5 Interactive arm (#534) — the same assertions on the launch a dev lane uses
+
+The held path (§9.1–§9.4) is not the launch an interactive lane uses. `--interactive` re-points the
+same assertions at two **interactive** `jack` processes (no `--print`, no `--input-format`), each
+on its own pty with its own `--name`, `--session-id` and `--messaging-socket-path`:
+
+```
+bash ops/m6-peer-gate.sh --interactive      # needs a binary built with --features tui
+```
+
+It asserts: the discovery entry carries `name` and the old `ignored: --name` line is absent; the
+socket answers `ping`→`pong`; `message` is acked `receipt`/`delivered`; the inbound frame is
+journaled as `<peer-message …>`; the receiver's **next** turn's model request carries the queued
+text; and a clean Ctrl-C exit and a `SIGTERM` each unlink both the socket and the registry entry.
+The held `--two-jack` arm is unchanged.
+
+**Where each arm runs.** The interactive launch compiles behind `tui`, which the `two-jack` CI job's
+`live-transport` build does not enable, and `.gitlab-ci.yml` is architect-owned, so this mode is
+run by hand/Jetson until a job builds `--features tui`. The equivalent assertions are CI rows in
+`crates/jack-cli/tests/tui_pty.rs` (`gate87_interactive_name_registry_inbox_and_lifetime_534`,
+`gate88_interactive_list_peers_reads_the_scratch_registry_534`, run by the `tui_pty` job) and the
+`ListPeers` registry/runner unit tests in `crates/jack-cli/src/peer.rs` (default `test` job).

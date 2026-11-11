@@ -12431,3 +12431,310 @@ fn gate86_ctrl_u_clears_to_the_line_start_only() {
 
     sess.quit();
 }
+
+// ---------------------------------------------------------------------------
+// #534: the interactive launch carries the held session's fleet runtime — its discovery entry
+// (with `--name`), a bound peer inbox with the held lifetime contract, and the `ListPeers`
+// discovery tool the captured `SendMessage` description names.
+// ---------------------------------------------------------------------------
+
+/// This child's discovery entry, parsed — `None` until `SessionPeer::bind` has written it.
+fn peer_registry(home: &std::path::Path, pid: i32) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(home.join("sessions").join(format!("{pid}.json"))).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// The #83 wire probe: `ping` must be answered `pong`.
+fn peer_ping(sock: &std::path::Path) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(b"{\"type\":\"ping\"}\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    matches!(stream.read(&mut buf), Ok(n) if n > 0
+        && String::from_utf8_lossy(&buf[..n]).contains("\"pong\""))
+}
+
+/// The session's transcript (`<home>/projects/<project>/<id>.jsonl`), once it exists.
+fn session_transcript(home: &std::path::Path, session_id: &str) -> Option<String> {
+    let wanted = format!("{session_id}.jsonl");
+    let mut stack = vec![home.join("projects")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(wanted.as_str()) {
+                return std::fs::read_to_string(&path).ok();
+            }
+        }
+    }
+    None
+}
+
+fn wait_true(secs: u64, mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    predicate()
+}
+
+/// Poll a session's transcript until it carries every needle.
+fn wait_transcript(secs: u64, home: &std::path::Path, id: &str, needles: &[&str]) -> String {
+    let mut raw = String::new();
+    let found = wait_true(secs, || {
+        raw = session_transcript(home, id).unwrap_or_default();
+        needles.iter().all(|needle| raw.contains(needle))
+    });
+    assert!(
+        found,
+        "transcript for {id} never carried {needles:?}; tail = {:?}",
+        raw.chars().rev().take(2000).collect::<String>()
+    );
+    raw
+}
+
+/// A directory the child can `cd` into and that the trust record covers.
+fn trusted_workdir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("jack-534-work-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch workdir");
+    dir
+}
+
+#[test]
+fn gate87_interactive_name_registry_inbox_and_lifetime_534() {
+    let _serial = pty_lock();
+    let home = private_home("gate87");
+    let work = trusted_workdir("gate87");
+    let sock = home.join("sock").join("534-inbox.sock");
+    let session_id = format!("cccccccc-cccc-4ccc-8ccc-{:012x}", std::process::id());
+    let nonce = "M6I534-NONCE-AA11";
+    let (base_url, captured) = serve_capturing("INTERACTIVE_534_ACK");
+
+    let extra = [
+        "--name",
+        "gate87-peer",
+        "--session-id",
+        &session_id,
+        "--messaging-socket-path",
+        sock.to_str().expect("utf-8 socket path"),
+    ];
+    let sess = Session::start_full(&base_url, &home, &extra, false, &[], true, Some(&work));
+
+    // Done-when 1: a named interactive launch publishes the discovery entry, with the name, and
+    // does not print the old "ignored" line.
+    await_or_block!(
+        sess.wait_until(|_| peer_registry(&home, sess.pid).is_some()),
+        "the interactive session never published sessions/<pid>.json"
+    );
+    let entry = peer_registry(&home, sess.pid).expect("entry published");
+    let sock_text = sock.to_string_lossy().to_string();
+    assert_eq!(entry["name"].as_str(), Some("gate87-peer"), "{entry}");
+    assert_eq!(entry["pid"].as_i64(), Some(i64::from(sess.pid)), "{entry}");
+    assert_eq!(
+        entry["messagingSocketPath"].as_str(),
+        Some(sock_text.as_str()),
+        "{entry}"
+    );
+    let raw_launch = String::from_utf8_lossy(&sess.raw_bytes()).to_string();
+    assert!(
+        !raw_launch.contains("ignored: --name"),
+        "the interactive launch still announces --name as ignored"
+    );
+    assert!(
+        !raw_launch.contains("ignored: --messaging-socket-path"),
+        "the interactive launch still announces --messaging-socket-path as ignored"
+    );
+
+    // Done-when 2a: ping -> pong, and message -> receipt/delivered on the real socket.
+    await_or_block!(
+        wait_true(30, || peer_ping(&sock)),
+        "the bound inbox never answered ping with pong"
+    );
+    let addr = format!("uds:{}", sock.display());
+    let receipt = jack_peer::send_message(
+        &addr,
+        "gate87-sender",
+        nonce,
+        "uds:/tmp/jack-534-gate87-reply.sock",
+    )
+    .expect("the interactive inbox is reachable");
+    assert!(
+        receipt.is_delivered(),
+        "the inbound message was not acked delivered: {receipt:?}"
+    );
+
+    // Done-when 2b: the inbound frame is journaled as the observed `<peer-message …>` record.
+    let raw = wait_transcript(30, &home, &session_id, &["<peer-message", nonce]);
+    assert!(raw.contains("gate87-sender"), "sender not recorded: {raw}");
+    assert!(
+        raw.contains("uds:/tmp/jack-534-gate87-reply.sock"),
+        "replyTo not recorded: {raw}"
+    );
+
+    // Done-when 2c: the body is queued for the NEXT turn — it must reach that turn's model
+    // request, not only the transcript.
+    sess.send(b"ack the peer note");
+    sess.send(b"\r"); // submit
+    let carried = wait_true(60, || {
+        captured
+            .lock()
+            .unwrap()
+            .windows(nonce.len())
+            .any(|window| window == nonce.as_bytes())
+    });
+    assert!(
+        carried,
+        "the receiver's next turn did not carry the queued peer text"
+    );
+
+    // Done-when 2d (clean exit): the socket and the registry entry are unlinked.
+    sess.quit();
+    assert_eq!(
+        sess.wait_exit_code(30),
+        Some(0),
+        "a Ctrl-C double-press must exit cleanly; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+    );
+    await_or_block!(
+        sess.wait_until(|_| !sock.exists() && peer_registry(&home, sess.pid).is_none()),
+        "clean exit left the peer socket or registry entry behind"
+    );
+
+    // Done-when 2d (SIGTERM): a terminating signal must unlink both too. The signal arm exits 0.
+    let sock2 = home.join("sock").join("534-sigterm.sock");
+    let session2 = format!("dddddddd-dddd-4ddd-8ddd-{:012x}", std::process::id());
+    let (base2, _captured2) = serve_capturing("INTERACTIVE_534_SIGTERM");
+    let extra2 = [
+        "--name",
+        "gate87-sigterm",
+        "--session-id",
+        &session2,
+        "--messaging-socket-path",
+        sock2.to_str().expect("utf-8 socket path"),
+    ];
+    let sess2 = Session::start_full(&base2, &home, &extra2, false, &[], true, Some(&work));
+    await_or_block!(
+        sess2.wait_until(|_| peer_registry(&home, sess2.pid).is_some()),
+        "the SIGTERM arm never published its discovery entry"
+    );
+    await_or_block!(
+        wait_true(30, || peer_ping(&sock2)),
+        "the SIGTERM arm's inbox never answered ping"
+    );
+    unsafe {
+        libc::kill(sess2.pid, libc::SIGTERM);
+    }
+    assert_eq!(
+        sess2.wait_exit_code(30),
+        Some(0),
+        "SIGTERM must run the bounded peer teardown and exit 0"
+    );
+    await_or_block!(
+        sess2.wait_until(|_| !sock2.exists() && peer_registry(&home, sess2.pid).is_none()),
+        "SIGTERM left the peer socket or registry entry behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
+    let _serial = pty_lock();
+    let home = private_home("gate88");
+    let work = trusted_workdir("gate88");
+    std::fs::create_dir_all(home.join("sessions")).expect("sessions dir");
+    // One live pid (this test process) and one dead pid, beside the session's own entry.
+    let live = std::process::id();
+    let dead = i32::MAX as u32;
+    for (pid, name, socket) in [
+        (live, "peer-live-534", "/tmp/jack-534-live.sock"),
+        (dead, "peer-dead-534", "/tmp/jack-534-dead.sock"),
+    ] {
+        let entry = serde_json::json!({
+            "pid": pid,
+            "sessionId": format!("session-{pid}"),
+            "cwd": "/work",
+            "startedAt": 1,
+            "kind": "interactive",
+            "entrypoint": "cli",
+            "messagingSocketPath": socket,
+            "name": name,
+        });
+        std::fs::write(
+            home.join("sessions").join(format!("{pid}.json")),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .expect("write registry entry");
+    }
+
+    let sock = home.join("sock").join("534-listpeers.sock");
+    let session_id = format!("eeeeeeee-eeee-4eee-8eee-{:012x}", std::process::id());
+    // The model calls ListPeers once, then answers the tool result with text.
+    let base = serve_turn_shape(
+        "looking",
+        "call_534",
+        "ListPeers",
+        "{\"include_self\":false}",
+        "LISTPEERS_DONE_534",
+    );
+    let extra = [
+        "--name",
+        "self-peer-534",
+        "--session-id",
+        &session_id,
+        "--messaging-socket-path",
+        sock.to_str().expect("utf-8 socket path"),
+    ];
+    let sess = Session::start_full(&base, &home, &extra, false, &[], true, Some(&work));
+    await_or_block!(
+        sess.wait_until(|_| peer_registry(&home, sess.pid).is_some()),
+        "the ListPeers arm never published its discovery entry"
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared"
+    );
+    sess.send(b"list peers\r");
+
+    let raw = wait_transcript(
+        60,
+        &home,
+        &session_id,
+        &["ListPeers", "peer-live-534", "uds:/tmp/jack-534-live.sock"],
+    );
+    assert!(
+        raw.contains("1 session(s)"),
+        "the render must header the ONE live non-self peer: {raw}"
+    );
+    assert!(
+        !raw.contains("peer-dead-534"),
+        "a dead pid must not be listed: {raw}"
+    );
+    assert!(
+        !raw.contains("self-peer-534"),
+        "include_self defaults to false: {raw}"
+    );
+    sess.quit();
+    assert_eq!(sess.wait_exit_code(30), Some(0));
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&work);
+}

@@ -12,6 +12,7 @@ Design: docs/gates/m6-peer-gate.md.
 Usage:
     python3 ops/m6_peer_gate.py [--keep] [--no-build] [--self-test]
     python3 ops/m6_peer_gate.py --two-jack [--transport-only] [--repeats N] [--keep] [--no-build]
+    python3 ops/m6_peer_gate.py --interactive [--keep] [--no-build]
     python3 ops/m6_peer_gate.py --negative-control
 
 --self-test is CI-safe: it exercises the codec, registry parser and assertion engine against
@@ -22,6 +23,14 @@ distinct socket dirs, over one loopback model stub. A sends a fresh nonce to B o
 unix socket; B's live session must journal the `<peer-message>` record; B sends a fresh nonce
 back to A over A's real socket and A's live session must journal it. The model stub is a stand-in
 for the MODEL only -- both peer endpoints and both sockets are real processes.
+
+--interactive (#534) is the SAME exchange driven through the INTERACTIVE launch (no `-p`) under
+real pseudo-terminals: the held-session assertions re-pointed at the path a dev lane actually
+uses. It additionally asserts the named interactive launch's discovery entry carries `name`, the
+receiver's next turn carries the queued inbound text (#464), and exit/SIGTERM unlink the socket
+and the registry entry. It needs a binary built with `--features tui` (the interactive launch is
+compiled behind `tui`); the CI `tui_pty` job runs the equivalent assertions as Rust pty gates
+(`tests/tui_pty.rs` gate87/gate88), so this mode is the independent driver, not the only witness.
 
 --transport-only omits the turn-context arm that requires the receiver's live MODEL CONTEXT to
 carry the inbound peer text (see the `DIAG` line and `docs/gates/m6-peer-gate.md`). It is a
@@ -35,13 +44,17 @@ fail the sender's `success:true` arm; this mode PASSES only when that red is obs
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import json
 import os
+import pty
 import re
 import secrets
 import shutil
 import signal
+import struct
+import termios
 import socket
 import subprocess
 import sys
@@ -711,6 +724,9 @@ def session_env(home: Path, tmpdir: Path, model: str, stub_url: str) -> dict:
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
         "LANG": os.environ.get("LANG", "C.UTF-8"),
+        # The interactive arm drives a real pty; without a TERM crossterm still paints, but a
+        # terminal name keeps the run identical to the operator's.
+        "TERM": os.environ.get("TERM", "xterm-256color"),
     }
 
 
@@ -899,6 +915,311 @@ def run_two_jack(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------------------
+# Interactive gate (#534) -- the held-session assertions re-pointed at the interactive launch.
+# --------------------------------------------------------------------------------------
+
+
+class PtySession:
+    """A REAL interactive `jack` process on a pseudo-terminal (no `-p`)."""
+
+    def __init__(self, name: str, argv: list[str], env: dict, cwd: Path, log: Path):
+        self.name = name
+        self.log = log
+        self._raw = bytearray()
+        self._lock = threading.Lock()
+        self._status: int | None = None
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+        except OSError:
+            pass
+        # `Popen`, not `pty.fork`: this process is multi-threaded (each session starts a reader
+        # thread), and a bare fork in that state can inherit a held lock and deadlock before exec.
+        # The slave is still the child's stdin/stdout/stderr, so `is_tty` and raw mode are real;
+        # a new session keeps the child's process group away from ours.
+        self.proc = subprocess.Popen(
+            argv, cwd=str(cwd), env=env,
+            stdin=slave, stdout=slave, stderr=slave,
+            start_new_session=True, close_fds=True,
+        )
+        os.close(slave)
+        self.pid = self.proc.pid
+        self.master = master
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self.master, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self._lock:
+                self._raw.extend(chunk)
+
+    def text(self) -> str:
+        with self._lock:
+            return bytes(self._raw).decode(errors="replace")
+
+    def send(self, data: bytes) -> None:
+        os.write(self.master, data)
+
+    def submit(self, text: str) -> None:
+        self.send((text + "\r").encode())
+
+    def _poll(self) -> int | None:
+        if self._status is None:
+            self._status = self.proc.poll()
+        return self._status
+
+    def wait_exit(self, timeout: float) -> int | None:
+        try:
+            self._status = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        return self._status
+
+    def stop(self) -> None:
+        if self._poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def launch_interactive(name: str, jack: Path, home: Path, work: Path, sock: Path,
+                       env: dict, log: Path, session_id: str) -> PtySession:
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        str(jack), "--name", name, "--session-id", session_id,
+        "--messaging-socket-path", str(sock),
+        "--permission-mode", "bypassPermissions", "--no-guardrails",
+    ]
+    return PtySession(name, argv, env, work, log)
+
+
+def wait_interactive_ready(sess: PtySession, timeout: float) -> None:
+    """The TUI has painted its composer (`❯`) — the key reader can now take a submit."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if "\u276f" in sess.text():
+            # The frame is painted before the key reader is guaranteed to be consuming bytes;
+            # one short settle keeps the first submit from racing that handoff.
+            time.sleep(0.5)
+            return
+        if sess._poll() is not None:
+            raise GateFail(f"{sess.name}: interactive session exited before the composer; "
+                           f"tail={sess.text()[-2000:]}")
+        time.sleep(0.1)
+    raise GateFail(f"{sess.name}: the composer never appeared; tail={sess.text()[-2000:]}")
+
+
+def wait_peer_socket_or_exit(sess: PtySession, home: Path, expected: Path, timeout: float) -> Path:
+    """`wait_peer_socket`, but an early child exit fails with the pty's own output.
+
+    A binary built without `--features tui` exits immediately; without this the generic bind
+    timeout would hide the reason the session never bound.
+    """
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        path = registry_socket(home, sess.pid)
+        if path == expected and expected.exists() and ping_socket(expected):
+            mode = expected.stat().st_mode & 0o777
+            if mode != 0o600:
+                raise GateFail(f"inbox {expected} is mode {oct(mode)}, not 0600")
+            return path
+        if sess._poll() is not None:
+            raise GateFail(f"{sess.name}: exited before binding its inbox; tail={sess.text()[-2000:]}")
+        last = f"registry={path} exists={expected.exists()}"
+        time.sleep(0.2)
+    raise GateFail(f"{sess.name}: inbox for pid {sess.pid} did not bind+answer ping at {expected} "
+                   f"(home={home}; last: {last}; tail={sess.text()[-1000:]}")
+
+
+def wait_for_session_assertion(check, label: str, timeout: float) -> None:
+    """Poll a transcript assertion; `check` raises GateFail until the artifact lands."""
+    deadline = time.time() + timeout
+    last: GateFail | None = None
+    while time.time() < deadline:
+        try:
+            check()
+            return
+        except GateFail as exc:
+            last = exc
+        time.sleep(0.2)
+    raise GateFail(f"{label}: {last}")
+
+
+def wait_paths_gone(sock: Path, home: Path, pid: int, label: str, timeout: float) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not sock.exists() and registry_socket(home, pid) is None:
+            return
+        time.sleep(0.1)
+    raise GateFail(f"{label}: peer socket/registry entry still present "
+                   f"(socket={sock.exists()}, registry={registry_socket(home, pid)})")
+
+
+def one_interactive_run(jack: Path, args: argparse.Namespace) -> None:
+    scratch = Path(tempfile.mkdtemp(prefix="m6-peer-gate-interactive-"))
+    work_a, work_b = scratch / "work-a", scratch / "work-b"
+    home_a, home_b = scratch / "home-a", scratch / "home-b"
+    sock_a = scratch / "sock-a" / "messaging.sock"
+    sock_b = scratch / "sock-b" / "messaging.sock"
+    tmp_a, tmp_b = scratch / "tmp-a", scratch / "tmp-b"
+    for d in (work_a, work_b, home_a, home_b, tmp_a, tmp_b):
+        d.mkdir(parents=True, exist_ok=True)
+    print(f"scratch: {scratch}")
+    timeout = float(os.environ.get("M6_PEER_TIMEOUT", "60"))
+
+    stub_url, stub_log, stub_proc = start_model_stub(scratch)
+    print(f"model stub: {stub_url}")
+    env_a = session_env(home_a, tmp_a, MODEL_A, stub_url)
+    env_b = session_env(home_b, tmp_b, MODEL_B, stub_url)
+    record_trust(jack, work_a, env_a)
+    record_trust(jack, work_b, env_b)
+
+    sid_a, sid_b = str(uuid.uuid4()), str(uuid.uuid4())
+    a = launch_interactive("A", jack, home_a, work_a, sock_a, env_a,
+                           scratch / "a.stderr.log", sid_a)
+    b = launch_interactive("B", jack, home_b, work_b, sock_b, env_b,
+                           scratch / "b.stderr.log", sid_b)
+    try:
+        path_a = wait_peer_socket_or_exit(a, home_a, sock_a, 90)
+        path_b = wait_peer_socket_or_exit(b, home_b, sock_b, 90)
+        print(f"inboxes: A(pid {a.pid})={path_a}  B(pid {b.pid})={path_b}")
+        wait_interactive_ready(a, 60)
+        wait_interactive_ready(b, 60)
+
+        # #534 Done-when 1: the named interactive launch published `name` and no longer prints
+        # the "ignored" line.
+        for sess, home, expected in ((a, home_a, "A"), (b, home_b, "B")):
+            entry = json.loads((home / "sessions" / f"{sess.pid}.json").read_text())
+            if entry.get("name") != expected:
+                raise GateFail(f"{sess.name}: discovery entry name is {entry.get('name')!r}, "
+                               f"expected {expected!r}")
+            for ignored in ("ignored: --name", "ignored: --messaging-socket-path"):
+                if ignored in sess.text():
+                    raise GateFail(f"{sess.name}: interactive launch still announces {ignored!r}")
+
+        # Step A -- interactive A sends a fresh nonce to interactive B over B's real socket.
+        nonce_a = "M6IA-" + secrets.token_hex(6)
+        print(f"step A: interactive A -> interactive B ({nonce_a})")
+        a.submit(f"M6SEND to=uds:{path_b} nonce={nonce_a}")
+        wait_for_session_assertion(
+            lambda: assert_sendmessage(read_session(home_a, sid_a), f"uds:{path_b}", nonce_a,
+                                       "IA1(A transcript: send)"),
+            "IA1(A transcript: send)", timeout,
+        )
+        raw_b = wait_peer_record(home_b, sid_b, nonce_a, 30)
+        assert_peer_message(raw_b, nonce_a, "IA2(B transcript: inbound record)")
+        if f"uds:{path_a}" not in raw_b:
+            raise GateFail("IA2(B transcript): inbound record does not name A's replyTo socket")
+        print("step A: PASS (send acked; B journaled the peer record)")
+
+        # #534 Done-when 2: the inbound body is queued for B's NEXT turn and reaches its model
+        # request, not only the transcript.
+        b.submit("ack the peer note")
+        if not stub_requests_containing(stub_log, MODEL_B, nonce_a):
+            deadline = time.time() + timeout
+            while time.time() < deadline and not stub_requests_containing(stub_log, MODEL_B,
+                                                                         nonce_a):
+                time.sleep(0.2)
+        if not stub_requests_containing(stub_log, MODEL_B, nonce_a):
+            raise GateFail("IA3(B turn context): the next turn never carried the queued peer text")
+        print("IA3: B's next turn context carried the inbound peer text: PRESENT")
+
+        # Step B -- interactive B replies to interactive A over A's real socket.
+        nonce_b = "M6IB-" + secrets.token_hex(6)
+        print(f"step B: interactive B -> interactive A ({nonce_b})")
+        b.submit(f"M6SEND to=uds:{path_a} nonce={nonce_b}")
+        wait_for_session_assertion(
+            lambda: assert_sendmessage(read_session(home_b, sid_b), f"uds:{path_a}", nonce_b,
+                                       "IB1(B transcript: reply send)"),
+            "IB1(B transcript: reply send)", timeout,
+        )
+        raw_a = wait_peer_record(home_a, sid_a, nonce_b, 30)
+        assert_peer_message(raw_a, nonce_b, "IB2(A transcript: reply received)")
+        print("step B: PASS (reply acked; A journaled the reply)")
+
+        # #534 Done-when 2 (lifetime): a clean Ctrl-C double-press and a SIGTERM both unlink the
+        # socket and the discovery entry.
+        a.send(b"\x03")
+        a.send(b"\x03")
+        if a.wait_exit(30) is None:
+            raise GateFail("A did not exit on the Ctrl-C double-press")
+        wait_paths_gone(sock_a, home_a, a.pid, "A clean exit", 15)
+        print("teardown A: clean exit unlinked the socket and the registry entry")
+
+        os.kill(b.pid, signal.SIGTERM)
+        if b.wait_exit(30) is None:
+            raise GateFail("B did not exit on SIGTERM")
+        wait_paths_gone(sock_b, home_b, b.pid, "B SIGTERM", 15)
+        print("teardown B: SIGTERM unlinked the socket and the registry entry")
+
+        print("M6 PEER GATE (interactive): PASS")
+    finally:
+        a.stop()
+        b.stop()
+        stub_proc.terminate()
+        try:
+            stub_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            stub_proc.kill()
+        leftover = [str(p) for p in (sock_a, sock_b) if p.exists()]
+        leftover += [str(p) for p, h, pid in ((sock_a, home_a, a.pid), (sock_b, home_b, b.pid))
+                     if (registry_socket(h, pid) is not None)]
+        if args.keep:
+            print(f"kept: {scratch}")
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if leftover:
+            raise GateFail(f"teardown: socket/registry leftovers after exit: {leftover}")
+
+
+def resolve_interactive_binary(args: argparse.Namespace) -> Path:
+    """The interactive launch compiles behind `tui`; build THAT feature set when absent."""
+    jack = Path(os.environ.get("JACK_BIN", str(repo_root() / "target" / "debug" / "jack")))
+    if args.no_build and not jack.is_file():
+        raise GateFail(f"JACK_BIN {jack} missing and --no-build given")
+    if not jack.is_file():
+        cargo = os.environ.get("CARGO", "cargo +1.96.1")
+        subprocess.run(
+            cargo.split() + ["build", "-q", "-p", "jack-cli", "--features", "tui"],
+            cwd=str(repo_root()), check=True,
+        )
+        jack = repo_root() / "target" / "debug" / "jack"
+    help_out = subprocess.run([str(jack), "--help"], capture_output=True, text=True).stdout
+    if "--messaging-socket-path" not in help_out:
+        raise GateFail("jack binary lacks --messaging-socket-path; the interactive gate needs the "
+                       "peer inbox option")
+    return jack
+
+
+def run_interactive(args: argparse.Namespace) -> int:
+    jack = resolve_interactive_binary(args)
+    print(f"preflight: jack {jack}")
+    try:
+        one_interactive_run(jack, args)
+    except GateFail as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def run_negative_control(args: argparse.Namespace) -> int:
     """The same sender against an ABSENT receiver must RED the `success:true` arm."""
     jack = resolve_two_jack_binary(args)
@@ -951,6 +1272,9 @@ def main() -> int:
     ap.add_argument("--transport-only", action="store_true",
                     help="two-jack: do not fail on the known-absent turn-context arm")
     ap.add_argument("--repeats", type=int, default=1, help="two-jack: run the exchange N times")
+    ap.add_argument("--interactive", action="store_true",
+                    help="#534: the same exchange through the interactive launch under a pty; "
+                         "needs a `--features tui` binary")
     ap.add_argument("--negative-control", action="store_true",
                     help="prove the gate goes RED when the receiver is absent")
     args = ap.parse_args()
@@ -959,6 +1283,8 @@ def main() -> int:
         return run_self_test()
     if args.negative_control:
         return run_negative_control(args)
+    if args.interactive:
+        return run_interactive(args)
     if args.two_jack:
         return run_two_jack(args)
     try:
