@@ -37,6 +37,13 @@
 .PARAMETER BaseUrl
     Release base URL. Default: https://github.com/ihubanov/jack/releases/download
 
+    NOTE (#429): the default names a release location that nothing currently publishes TO. No
+    workflow creates a GitHub release — `.github/workflows/windows.yml` uploads
+    `jack-windows-x86_64.zip` as a GitHub Actions *workflow artifact* (14-day retention) — and
+    GitLab CI publishes only the linux-x64 tarball. So the default URL resolves to nothing today;
+    the network path works only against a release published elsewhere, and `-Source <zip>` (a zip
+    you downloaded from a workflow run, or built yourself) is the route that works.
+
 .PARAMETER Help
     Print this help and exit 0.
 
