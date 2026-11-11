@@ -35,13 +35,6 @@ pub fn status_token(status: &str) -> String {
     format!("[[SAGE:STATUS:{status}]]")
 }
 
-/// The token a **committed** row carries. Named so a gate (and a test) compares one constant
-/// rather than re-spelling the format.
-#[must_use]
-pub fn committed_token() -> String {
-    status_token("committed")
-}
-
 /// The human wording in front of a held row's status.
 ///
 /// #499: this is the ONLY place the sentence lives. Nothing may key a decision on it — a gate that
@@ -447,7 +440,6 @@ mod tests {
     fn the_held_marker_is_a_pinned_wire_token() {
         assert_eq!(status_token("committed"), "[[SAGE:STATUS:committed]]");
         assert_eq!(status_token("proposed"), "[[SAGE:STATUS:proposed]]");
-        assert_eq!(committed_token(), "[[SAGE:STATUS:committed]]");
         // Distinct from the data sentinel: "the node has data" is a different question from "what
         // is this row's status", and they must not share a token.
         assert_ne!(status_token("proposed"), MEMORY_SENTINEL);
@@ -477,7 +469,7 @@ mod tests {
             "the held row is marked held: {text}"
         );
         assert_eq!(
-            text.matches(&committed_token()).count(),
+            text.matches(&status_token("committed")).count(),
             1,
             "the committed row is marked committed: {text}"
         );
@@ -492,7 +484,7 @@ mod tests {
         assert!(!text.contains("HELD FOR REVIEW"), "{text}");
         assert!(!text.contains("held for review"), "{text}");
         // The token is present — that is how it reads as committed — but never the held one.
-        assert!(text.contains(&committed_token()), "{text}");
+        assert!(text.contains(&status_token("committed")), "{text}");
         assert!(!text.contains(&status_token("proposed")), "{text}");
     }
 
