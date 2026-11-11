@@ -1,0 +1,140 @@
+# Plugin marketplace source — the OBSERVED surface, and a declared design half (#159)
+
+Source: execution of the **shipped Jack binary** (not the reference CLI — this issue forbids copying
+the reference's marketplace, so there is no reference behaviour to capture). Binary and version:
+
+    /home/sniffski/.local/opt/jack-trial-3f63/bin/jack
+    jack 0.2.0
+
+Every capture below is a non-interactive one-shot invocation with **stdin closed** (`</dev/null`)
+under `timeout 20`, one command at a time. An earlier attempt without those guards **hung**: a leaf
+that is reached in a session context starts a session rather than refusing, so the guards are part of
+the reproducible protocol, not incidental. `$?` is the shell exit code.
+
+## Why this fixture is mostly a refusal record
+
+`crates/jack-cli/src/plugin_cmd.rs` parses the `plugin marketplace` grammar and every leaf refuses
+before doing anything — there is no fetcher, no store and no catalog. So the only thing that exists
+to observe is the refusal surface. The design half of #159
+(`docs/spec/plugins/marketplace-source.md` §2–§4) has **nothing to observe yet**, and is recorded
+below as a declared UNMEASURED block rather than invented output.
+
+---
+
+## E0 — the leaf runs without a session, so workspace trust is NOT a precondition
+
+Same invocation from two directories. `plugin marketplace` is a parse-and-refuse leaf: it never
+starts a session, so the workspace-trust gate (which guards session start) is not in play.
+
+    cwd: /media/data/fun-noSync/tools/jack-wt/jack-spec   (trusted)
+    $ jack plugin marketplace
+    jack: `plugin marketplace` is not supported: Jack has no marketplace — Jack runs the tools and commands it ships
+    exit 1
+
+    cwd: /tmp                                            (untrusted)
+    $ jack plugin marketplace
+    jack: `plugin marketplace` is not supported: Jack has no marketplace — Jack runs the tools and commands it ships
+    exit 1
+
+The two captures are **byte-identical** (`diff` empty; `md5 cc05c2a37084bbbbd8229349812c9822` for
+both). Recorded because it is a trap: an expectation captured only from a trusted directory would
+leave open whether a trust refusal is being mistaken for the marketplace refusal. It is not.
+
+**That `/tmp` is in fact UNTRUSTED is measured, not assumed** — without this the row above proves
+nothing, because "identical in two directories" is vacuous if both are trusted:
+
+    $ python3 -c 'import json,os; print("/tmp" in json.load(open(os.path.expanduser("~/.jack/trusted-workspaces.json"))))'
+    False
+
+and the gate is demonstrably live in that same directory for a SESSION-STARTING command:
+
+    cwd: /tmp
+    $ jack -p "say hi"        # starts a session → trust gate applies
+    jack: this directory is not recorded as trusted: /tmp
+    jack: refusing to start a session here — no provider or tool set is built until it is trusted.
+    exit 1
+
+So from one untrusted directory, `jack -p` gets the TRUST refusal and `jack plugin marketplace` gets
+the MARKETPLACE refusal. The two are distinguishable, which is what E0 claims.
+
+**Why, in the tree:** `plugin_cmd::run` is dispatched at `crates/jack-cli/src/main.rs:1195`
+(`if let Some(TopSubcommand::Plugin { cmd }) = &cli.command { return plugin_cmd::run(...) }`) and the
+workspace-trust gate resolves later, at `main.rs:1622` (`workspace_trust(&cli)`). The plugin leaf
+returns before trust is ever consulted. Note this ordering is specific to the `plugin` surface — a
+command that reaches the trust call does refuse, as above.
+
+---
+
+## E1–E5 — the five leaves, verbatim (`$?` = 1 for all)
+
+All captured from the trusted repo directory, stdin closed under `timeout 20`.
+
+**E1 — `jack plugin marketplace`**
+
+    jack: `plugin marketplace` is not supported: Jack has no marketplace — Jack runs the tools and commands it ships
+    exit 1
+
+**E2 — `jack plugin marketplace add https://example.test/mp.json`**
+
+    jack: `plugin marketplace add` is not supported: Jack has no marketplace, so there is no source to add — Jack runs the tools and commands it ships (requested: https://example.test/mp.json)
+    exit 1
+
+**E3 — `jack plugin marketplace list`**
+
+    jack: `plugin marketplace list` is not supported: Jack has no marketplace, so there is nothing to list — Jack runs the tools and commands it ships
+    exit 1
+
+**E4 — `jack plugin marketplace remove jack-local`**
+
+    jack: `plugin marketplace remove` is not supported: Jack has no marketplace, so there is nothing to remove — Jack runs the tools and commands it ships (requested: jack-local)
+    exit 1
+
+**E5 — `jack plugin marketplace update jack-local`**
+
+    jack: `plugin marketplace update` is not supported: Jack has no marketplace, so there is nothing to update — Jack runs the tools and commands it ships (requested: jack-local)
+    exit 1
+
+## What the refusal shape asserts
+
+- Every leaf is **non-zero**. A refusal is never a silent success.
+- The shared tail is the constant `WHAT_JACK_DOES` — "Jack runs the tools and commands it ships"
+  (`crates/jack-cli/src/plugin_cmd.rs:119`). This is a refusal that **names the replacement**, which
+  is the plugin surface's house style (the same shape `plugin list`, `plugin install` and
+  `plugin disable` use on this binary).
+- The leaves that take an argument (`add`, `remove`, `update`) echo it as `(requested: <arg>)`.
+  `add` echoes the full location token unchanged — no normalisation was observed to happen before
+  the refusal, because nothing parses the location.
+- `list` takes no argument and echoes none.
+
+---
+
+## UNMEASURED — the design half of #159 (no implementation to observe)
+
+Everything below is **designed in `docs/spec/plugins/marketplace-source.md`, not observed.** No
+fetcher, store, catalog parser or installer exists in this binary. This block exists so the absence
+is declared in the fixture, not merely implied by omission.
+
+| designed (§) | why unmeasurable today |
+|---|---|
+| source kinds `dir` / `https`; refusals for `http`/`file`/`git`/`ssh` (§2.2) | no fetcher exists — `plugin marketplace add` refuses before reading `(requested: …)` |
+| catalog document shape; `schema` / `version` / `digest` fields (§2.3) | no catalog has ever been parsed by Jack |
+| duplicate-`name` catalog refusal (§2.3) | same — no parser |
+| `install <name>[@<source-id>]` selection and zero/≥2-match refusal (§2.4) | `plugin install` refuses: Jack installs nothing at runtime |
+| `<config-home>/plugins/marketplaces.json` and `installed.json` (§2.1) | nothing writes them; see the forward-pin note in §2.1 of the spec page and `ops/plugin-confinement-gate.sh:18-22` |
+| install destination `<config-home>/plugins/cache/<source>/<plugin>/<version>/` (§3.1) | owed by #160 — declared non-coverage there too |
+| digest verification and its byte-range (§5.3) | unspecified beyond "sha256 of the payload" |
+| authenticity / signing (§4) | no publisher identity exists in this version by design |
+
+**Declared non-coverage, explicitly.** This fixture does **not** record: a successful
+`marketplace add`/`list`/`remove`/`update`; a catalog fetched over either kind; an install or its
+destination tree; any redirect handling; any digest mismatch; two-session concurrency; cache
+eviction. None of these has an implementation to observe, so none may be asserted as behaviour.
+
+**Not copied from the reference.** The reference CLI does ship a marketplace, and this fleet runs
+with its manifest on disk (`.claude-local/plugins/jack-marketplace/.claude-plugin/marketplace.json` —
+an instance of *that* tool's schema, `{"name","owner","plugins":[{"name","source","description"}]}`).
+It is present here as environment, **not** as a source of truth for Jack: #159 forbids copying it, and
+this fixture captures **zero** bytes of it. Jack's own format differs deliberately (a `schema`
+version, a required per-plugin `version` so #160 can lock it, an optional `digest`, and a distinct
+file layout) — see §2 of the spec page for the reasoning, and `docs/operator-decisions.md` for the
+divergence precedent that lets Jack name its own surface.
