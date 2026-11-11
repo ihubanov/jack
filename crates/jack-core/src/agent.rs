@@ -5175,6 +5175,24 @@ impl Agent {
         if reports.is_empty() {
             return None;
         }
+        // #501 A: the DELIVERY half — the one line that says a report actually reached the lead.
+        // The dispatcher's `subagent-bg-end` fires at the JOIN, before `channel.notify`, so on its
+        // own it proves the child finished and nothing more; the field report's complaint was that
+        // a delivered report was indistinguishable from one that never arrived. This drain is what
+        // makes the arrival observable, so it is the point that can say so. Same `spawn_id` as the
+        // start and end lines — the id `SubagentStop` and the `…reports.ndjson` record also carry.
+        for notification in &reports {
+            jack_provider::debug::log(&format!(
+                "subagent-report-delivered spawn_id={} kind={} outcome={} report_chars={}",
+                notification.handle.id,
+                match notification.handle.kind {
+                    SpawnKind::Subagent => "subagent",
+                    SpawnKind::Shell => "shell",
+                },
+                if notification.is_error { "error" } else { "ok" },
+                notification.report.chars().count(),
+            ));
+        }
         let text = reports
             .iter()
             .map(|n| n.folded(self.report_fold))
