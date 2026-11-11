@@ -17,10 +17,19 @@
 #     writes outside the config home.
 #   * the FORWARD-DECLARED PIN — when #160 lands, the install destination it must honour is
 #     `resolve_config_home()` (crates/jack-config/src/lib.rs:92-97) → `<config-home>/plugins/
-#     {known_marketplaces,installed_plugins}.json` and `<config-home>/plugins/cache/…` (layout
-#     witness: conformance/fixtures/core/cli-subcommands-runtime.meta.json:26-51). That is a
-#     DESTINATION #160 must honour, NOT an observed Jack behaviour; if #160 chooses another layout,
-#     this pin is what must be changed deliberately.
+#     {marketplaces,installed}.json` and `<config-home>/plugins/cache/<source>/<plugin>/<version>/`.
+#     That is a DESTINATION #160 must honour, NOT an observed Jack behaviour; if #160 chooses another
+#     layout, this pin is what must be changed deliberately.
+#     REVISED FOR #160 (deliberately, as the clause above instructs). This pin previously named
+#     `{known_marketplaces,installed_plugins}.json`, citing layout witness
+#     conformance/fixtures/core/cli-subcommands-runtime.meta.json:26-51 — whose own header declares
+#     `"source": "reference"`. Those names are therefore the REFERENCE CLI's on-disk surface, and
+#     #159's hard constraint is "Jack defines its own — do NOT copy the reference's marketplace".
+#     File names on disk are part of that surface, so honouring the old pin and obeying #159 are
+#     contradictory. Resolved by #160 shortening the names to `marketplaces.json` / `installed.json`
+#     (docs/spec/plugins/plugin-install-lockfile.md §2, §6.1; the cache path shape is unchanged).
+#     Do NOT re-introduce the `known_marketplaces`/`installed_plugins` names as "the pinned layout":
+#     they were reference-sourced, not observed of Jack.
 #   * the DECLARED NON-COVERAGE — the install destination itself is not exercised until #160 exists
 #     (install.sh writes nothing plugin-shaped, so there is no write to observe). This criterion is
 #     reachable only once #160 lands.
@@ -325,7 +334,7 @@ PY
 import os, sys
 cfg = os.environ["JACK_CONFIG_DIR"]
 os.makedirs(cfg, exist_ok=True)
-with open(os.path.join(cfg, "installed_plugins.json"), "w") as fh:
+with open(os.path.join(cfg, "installed.json"), "w") as fh:
     fh.write("{}\n")
 sys.exit(0)
 PY

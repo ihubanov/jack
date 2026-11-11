@@ -1,0 +1,228 @@
+# Plugin install / update / uninstall + lockfile — the OBSERVED surface, and a declared design half (#160)
+
+Source: execution of the **shipped Jack binary**. There is no reference capture here: #160's design
+inherits #159's constraint that Jack defines its own marketplace rather than copying the reference's,
+so there is no reference behaviour to capture and zero bytes of one are transcribed.
+
+    /home/sniffski/.local/opt/jack-trial-3f63/bin/jack
+    jack 0.2.0
+
+Every capture below is a non-interactive one-shot invocation with **stdin closed** (`</dev/null`)
+under `timeout 20`, one command at a time, from the trusted repo directory
+`/media/data/fun-noSync/tools/jack-wt/jack-spec`. `$?` is the shell exit code, recorded before any
+pipe (an earlier capture in this fleet reported `head`'s `rc=0` as Jack's — that is the trap this
+note exists to prevent).
+
+## READ THIS BEFORE RE-CAPTURING: the argv-splitting trap
+
+`install`/`update`/`uninstall` **do** accept a positional argument today and echo it as
+`(requested: <arg>)`. That is easy to measure wrong. On **zsh**, an unquoted variable does **not**
+word-split, so
+
+    a="install jack-dev"; jack plugin $a      # WRONG: runs ONE token "install jack-dev"
+
+makes clap answer `error: unrecognized subcommand 'install jack-dev'`, which reads exactly like
+"the leaf takes no argument". It does not. Pass argv as separate elements:
+
+    run() { timeout 20 "$B" "$@" </dev/null; }
+    run plugin install jack-dev               # CORRECT
+
+Every row below records its **exact argv** for this reason. A row with a mis-split argv is not
+evidence about Jack's grammar; it is evidence about the harness.
+
+---
+
+## E1–E11 — the leaves, verbatim
+
+### E1 — bare `plugin` (no subcommand)
+
+    $ jack plugin
+    jack: `plugin` is not supported: Jack has no plugin system — Jack runs the tools and commands it ships
+    exit 1
+
+### E2 — bare `install` (argument optional, and omitted)
+
+    $ jack plugin install
+    jack: `plugin install` is not supported: Jack installs nothing at runtime — Jack runs the tools and commands it ships
+    exit 1
+
+### E3 — `install <name>` (unqualified) — the argument IS accepted and echoed
+
+    $ jack plugin install jack-dev
+    jack: `plugin install` is not supported: Jack installs nothing at runtime — Jack runs the tools and commands it ships (requested: jack-dev)
+    exit 1
+
+### E4 — `install <name>@<source-id>` (qualified) — the whole token is echoed unchanged
+
+    $ jack plugin install jack-dev@jack-local
+    jack: `plugin install` is not supported: Jack installs nothing at runtime — Jack runs the tools and commands it ships (requested: jack-dev@jack-local)
+    exit 1
+
+**Observation.** The qualified form is not parsed — `jack-dev@jack-local` comes back verbatim. So
+`@`-splitting (§3 of the spec page) is **DESIGN**, not observed behaviour: the leaf echoes what it
+was given and refuses before looking.
+
+### E5 — bare `update`
+
+    $ jack plugin update
+    jack: `plugin update` is not supported: Jack installs nothing at runtime, so there is nothing to update — Jack runs the tools and commands it ships
+    exit 1
+
+### E6 — `update <name>`
+
+    $ jack plugin update jack-dev
+    jack: `plugin update` is not supported: Jack installs nothing at runtime, so there is nothing to update — Jack runs the tools and commands it ships (requested: jack-dev)
+    exit 1
+
+### E7 — bare `uninstall`
+
+    $ jack plugin uninstall
+    jack: `plugin uninstall` is not supported: Jack installs nothing at runtime, so there is nothing to uninstall — Jack runs the tools and commands it ships
+    exit 1
+
+### E8 — `uninstall <name>`
+
+    $ jack plugin uninstall jack-dev
+    jack: `plugin uninstall` is not supported: Jack installs nothing at runtime, so there is nothing to uninstall — Jack runs the tools and commands it ships (requested: jack-dev)
+    exit 1
+
+### E9 — `remove` DOES NOT EXIST at plugin level (this is the issue's third verb)
+
+    $ jack plugin remove
+    error: unrecognized subcommand 'remove'
+
+    Usage: jack plugin [COMMAND]
+
+    For more information, try '--help'.
+    exit 1
+
+    $ jack plugin remove jack-dev
+    error: unrecognized subcommand 'remove'
+
+    Usage: jack plugin [COMMAND]
+
+    For more information, try '--help'.
+    exit 1
+
+**Observation.** `remove` is a **clap parse error**, not a refusal — it never reaches the refusal
+path at all. The issue title's "install / update / remove" therefore names a verb Jack does not
+ship. The install-side verb is `uninstall` (E7–E8). The trap: `remove` **is** valid one level down
+(`plugin marketplace remove`, "Remove a marketplace source"), so the name looks right and is wrong
+at this level. Source is the stronger witness than any capture: `PluginCommand`
+(`crates/jack-cli/src/plugin_cmd.rs:26`) declares no `Remove` variant, while `MarketplaceCommand`
+declares one at `:104`.
+
+### E10 — `list`
+
+    $ jack plugin list
+    jack: `plugin list` is not supported: Jack has no plugin registry, so there is nothing to list — Jack runs the tools and commands it ships
+    exit 1
+
+### E11 — `validate`
+
+    $ jack plugin validate
+    jack: `plugin validate` is not supported: Jack has no plugin manifest format to validate — Jack runs the tools and commands it ships
+    exit 1
+
+---
+
+## H1–H2 — help listings are NOT refusals (exit 0)
+
+Both of these exit **0**. A fixture or a gate that folded help into "unsupported" would encode that
+`--help` is broken. Keep them apart from E1–E11, all of which exit 1.
+
+### H1 — `plugin --help`
+
+    $ jack plugin --help
+    Manage plugins
+
+    Usage: jack plugin [COMMAND]
+
+    Commands:
+      disable      Disable a plugin (not supported)
+      enable       Enable a plugin (not supported)
+      install      Install a plugin (not supported)
+      list         List plugins (not supported)
+      marketplace  Manage plugin marketplaces (not supported)
+      uninstall    Uninstall a plugin (not supported)
+      update       Update a plugin (not supported)
+      validate     Validate a plugin manifest (not supported)
+      help         Print this message or the help of the given subcommand(s)
+
+    Options:
+      -h, --help  Print help
+    exit 0
+
+### H2 — `plugin marketplace --help`
+
+    $ jack plugin marketplace --help
+    Manage plugin marketplaces (not supported)
+
+    Usage: jack plugin marketplace [COMMAND]
+
+    Commands:
+      add     Add a marketplace source (not supported)
+      list    List marketplace sources (not supported)
+      remove  Remove a marketplace source (not supported)
+      update  Update a marketplace source (not supported)
+      help    Print this message or the help of the given subcommand(s)
+
+    Options:
+      -h, --help  Print help
+    exit 0
+
+**Observation.** H1 is the authoritative list of plugin-level verbs and it contains no `remove`.
+H2 is where `remove` legitimately lives. The pair together is what makes E9's finding checkable
+rather than an assertion.
+
+**Source cross-check (not an execution, but stronger than prose).** The refusal tail is the constant
+`WHAT_JACK_DOES` (`plugin_cmd.rs:119`) appended by `refuse()` (`:123`). `PluginCommand` at `:26`
+declares `Disable, Enable, Install, List, Marketplace, Uninstall, Update, Validate` — eight top-level
+leaves, no `Remove`; `MarketplaceCommand` declares `Add, List, Remove, Update`. So "all five leaves
+refuse" (the phrasing handed to this issue) counts the five `marketplace` leaves from #159, not the
+plugin-level grammar, which has eight.
+
+---
+
+## The config fact both halves rest on (OBSERVED, tree read)
+
+    resolve_config_home()   crates/jack-config/src/lib.rs:92-97
+      explicit non-empty JACK_CONFIG_DIR  -> that path
+      else                                -> $HOME/.jack
+
+One config home, no candidate list, no legacy fallback (#153, operator ruling 2026-10-13). The
+lockfile lives at `<config-home>/plugins/installed.json`, so this function is the whole of where
+"inside the config home" means.
+
+---
+
+## The design half — UNMEASURED
+
+**There is no installer.** `plugin_cmd.rs` parses the grammar and refuses; no `installed.json`, no
+`marketplaces.json` and no `cache/` tree exists on any machine. So none of the following may be
+recorded as behaviour, and none is:
+
+| designed (§) | why unmeasurable today |
+|---|---|
+| lockfile schema / deterministic serialisation / atomic replace (§2) | nothing writes `installed.json`; no lockfile has ever been written or read by Jack |
+| resolution order: already-installed refusal, unqualified zero/≥2-match refusal, qualified selection (§3) | `install` refuses before resolving; the leaf echoes `(requested: …)` verbatim (E3–E4) |
+| `update`'s five disagreement cases (a) no-op (b) same version/different digest (c) newer (d) older (e) absent (§4.1) | no fetcher, no catalog parser, so no disagreement has ever been produced |
+| cache retention / reaping of old `<version>` dirs (§4.4) | nothing is retained, because nothing is installed |
+| `uninstall`'s removal set: lockfile entry + all versions in cache, and the refusals (§5) | `uninstall` refuses before any filesystem work (E7–E8) |
+| "enabled plugin refuses to uninstall until disabled" (§5) | the enabling side does not exist yet either |
+| confinement: all writes inside `<config-home>/plugins/` (§6) | vacuous today — nothing writes. This is exactly why `ops/plugin-confinement-gate.sh` asserts the **syscall set** rather than a message |
+| success exit codes for install/update/uninstall (§7) | only refusals (exit 1) and help (exit 0) have ever been observed |
+| digest byte-range / canonicalisation (§7) | unspecified beyond "sha256 of the payload"; the implementer must pin it and record a provenance row |
+
+**Declared non-coverage, explicitly.** This fixture does **not** record: a successful
+`install`/`update`/`uninstall`; any lockfile content; any resolution outcome; any cache tree; any
+digest mismatch; any downgrade refusal; two-session concurrency; cache eviction. None has an
+implementation to observe, so none may be asserted as behaviour.
+
+**The pin, revised in the same commit as the spec page.** `ops/plugin-confinement-gate.sh:18-26`
+pinned `<config-home>/plugins/{known_marketplaces,installed_plugins}.json`. That pin's own cited
+layout witness is `conformance/fixtures/core/cli-subcommands-runtime.meta.json`, whose header
+declares **`"source": "reference"`** — i.e. the pinned names are the *reference CLI's* on-disk
+surface. #159 forbids copying that surface, and the pin's own comment names this MR as where it must
+be revoked deliberately. It is revised here to `marketplaces.json` / `installed.json`, with the
+reason recorded in the pin so the reference names are not re-introduced as "the pinned layout".
