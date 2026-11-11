@@ -106,9 +106,8 @@ pub(crate) fn expand_plugin_command(
     args: &str,
 ) -> String {
     let name = &def.name;
-    let mut block = format!(
-        "<command-message>{name}</command-message>\n<command-name>/{name}</command-name>"
-    );
+    let mut block =
+        format!("<command-message>{name}</command-message>\n<command-name>/{name}</command-name>");
     if !args.is_empty() {
         block.push_str(&format!("\n<command-args>{args}</command-args>"));
     }
@@ -495,7 +494,10 @@ Example: /orchestrate find all API endpoints and document their authentication m
         // Namespaced, with arguments including SPACES — the whole tail is one argument string.
         let block = resolve_plugin_command("/probe:cmd ALPHA BETA", &defs, true)
             .expect("the namespaced spelling must resolve");
-        assert!(block.contains("<command-args>ALPHA BETA</command-args>"), "{block}");
+        assert!(
+            block.contains("<command-args>ALPHA BETA</command-args>"),
+            "{block}"
+        );
         assert!(block.contains("BODY ALPHA BETA"), "{block}");
         // A BARE name never reaches a plugin command: it stays a built-in/skill lookup, which is
         // what keeps the tables disjoint with no precedence rule (spec §4).
@@ -513,7 +515,10 @@ Example: /orchestrate find all API endpoints and document their authentication m
         // would slice into the token itself (`/ probe:cmd 123` → args "e:cmd 123" pre-fix).
         let spaced = resolve_plugin_command("/ probe:cmd 123", &defs, true)
             .expect("a space after the slash must not defeat resolution");
-        assert!(spaced.contains("<command-args>123</command-args>"), "{spaced}");
+        assert!(
+            spaced.contains("<command-args>123</command-args>"),
+            "{spaced}"
+        );
         assert!(spaced.contains("BODY 123"), "{spaced}");
     }
 
@@ -521,7 +526,8 @@ Example: /orchestrate find all API endpoints and document their authentication m
     /// body with EVERY `$ARGUMENTS` replaced.
     #[test]
     fn the_turn_block_matches_the_observed_shape() {
-        let with_args = expand_plugin_command(&def("probe:cmd", "A $ARGUMENTS and $ARGUMENTS"), "X");
+        let with_args =
+            expand_plugin_command(&def("probe:cmd", "A $ARGUMENTS and $ARGUMENTS"), "X");
         assert_eq!(
             with_args,
             "<command-message>probe:cmd</command-message>\n\

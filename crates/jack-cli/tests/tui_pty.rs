@@ -12741,12 +12741,7 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
 /// Build a `--plugin-dir` root carrying one `commands/<stem>.md` (#535), returning its path.
 ///
 /// The E1 shape: a manifest directory (`plugin.json`) naming the plugin, beside `commands/`.
-fn plugin_root_with_command(
-    tag: &str,
-    plugin: &str,
-    stem: &str,
-    body: &str,
-) -> std::path::PathBuf {
+fn plugin_root_with_command(tag: &str, plugin: &str, stem: &str, body: &str) -> std::path::PathBuf {
     let root =
         std::env::temp_dir().join(format!("jack-tui-pty-plugin-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -12932,7 +12927,11 @@ fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
     submit(&sess, "/help");
     await_or_block!(
         sess.wait_until(|s| {
-            let flat = s.grid_text().split_whitespace().collect::<Vec<_>>().join(" ");
+            let flat = s
+                .grid_text()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             flat.contains("/probeplug:probe-cmd")
         }),
         "`/help` did not name the loaded plugin command (#512/#535):\n{}",
