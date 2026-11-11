@@ -664,10 +664,8 @@ impl Keymap {
     /// session with no `TodoWrite` cannot open (the dead-key class #145/T-50 bans).
     #[must_use]
     pub fn composer_hints(&self) -> String {
-        let mut parts: Vec<String> = vec![
-            "\u{2191}\u{2193} scroll".to_string(),
-            "/ cmds".to_string(),
-        ];
+        let mut parts: Vec<String> =
+            vec!["\u{2191}\u{2193} scroll".to_string(), "/ cmds".to_string()];
         // #289 (T-48): completion is an action now, so its hint follows the live binding. The
         // default `Tab` labels as `⇥`, so the rendered line is unchanged for everyone who never
         // touches settings; a rebind moves the glyph, and an unbound action drops the hint.
