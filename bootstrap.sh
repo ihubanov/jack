@@ -48,6 +48,21 @@ TMP=""
 say() { printf '%s\n' "$*" >&2; }
 die() { say "bootstrap: $*"; exit 1; }
 
+# #518: the trust next-step, printed ONLY when the artifact's own installer does not print it
+# itself. bootstrap always finishes by running that installer (#99/#106 offline sibling path), so
+# for a CURRENT artifact this note would otherwise appear twice. Grep that installer for the
+# command the note names: present => it says its own line, so stay silent; absent => an artifact
+# built before #518, so say it here. A NOTE only, never a command: trust is a deliberate
+# per-directory decision (Jack may read, edit and execute files there), so an installer that
+# granted it would trust every future directory unreviewed.
+trust_note() {
+    if grep -q -- '--trust-workspace' "$1" 2>/dev/null; then return 0; fi
+    say "bootstrap: NOTE a fresh HOME starts with no trusted workspaces, so the first jack turn"
+    say "bootstrap:      refuses until its directory is trusted. To trust one deliberately, run:"
+    say "bootstrap:        cd <your-project> && jack --trust-workspace"
+    say "bootstrap:      bootstrap does not run that for you - trust is per directory."
+}
+
 # Only the download branch consults BASE_URL; keep the redaction check at that site so an
 # offline install (`--from PATH`) never trips it (the #106/#99 offline-order regression).
 require_base_url() {
@@ -119,6 +134,7 @@ if [ -n "$FROM" ]; then
         [ -n "$INSTALLER" ] || die "no installer found in directory: $FROM"
         say "bootstrap: installing from unpacked artifact $FROM"
         sh "$INSTALLER" --prefix "$PREFIX"
+        trust_note "$INSTALLER"
         exit 0
     fi
     case "$FROM" in
@@ -169,3 +185,4 @@ done
 [ -n "$INSTALLER" ] || die "artifact $ART contains no installer (expected install.sh)"
 say "bootstrap: running the artifact's installer"
 sh "$INSTALLER" --prefix "$PREFIX"
+trust_note "$INSTALLER"

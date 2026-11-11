@@ -1584,3 +1584,14 @@ case ":$PATH:" in
     *":$DESTDIR:"*) ;;
     *) say "$PROG install: add $DESTDIR to your PATH, e.g. export PATH=\"$DESTDIR:\$PATH\"" ;;
 esac
+
+# #518: a fresh HOME starts with an EMPTY trust list, so the first jack turn in any directory
+# REFUSES until that directory is trusted. Without this note the person who just installed reads
+# the success line, types `jack`, and meets a refusal from the tool that just told them it worked.
+# This is a NOTE, never something the installer runs: trust is a deliberate per-directory decision
+# (Jack may read, edit and execute files there), so an installer that granted it would trust every
+# future directory unreviewed. Wording and rationale: README "First run: trust the workspace once".
+say "$PROG install: NOTE a fresh HOME starts with no trusted workspaces, so the first jack turn"
+say "$PROG install:      refuses until its directory is trusted. To trust one deliberately, run:"
+say "$PROG install:        cd <your-project> && jack --trust-workspace"
+say "$PROG install:      This installer does not run that for you - trust is per directory."
