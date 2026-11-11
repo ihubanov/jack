@@ -3250,12 +3250,15 @@ impl<B: Backend> TuiUi<B> {
         let mut t = self.transcript.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
         let tail = t.len();
-        let merge = runs.iter().enumerate().next_back().filter(|_| merge_adjacent).and_then(
-            |(i, run)| {
+        let merge = runs
+            .iter()
+            .enumerate()
+            .next_back()
+            .filter(|_| merge_adjacent)
+            .and_then(|(i, run)| {
                 let end = run.start + run.len;
                 (end <= tail).then_some((i, end))
-            },
-        );
+            });
         // The rows a merge would swallow: exactly the committed thinking blocks that cover
         // `end..tail`. A row no block covers — prose, a notice, an error preview — ends adjacency.
         let covered = merge.and_then(|(i, end)| {
