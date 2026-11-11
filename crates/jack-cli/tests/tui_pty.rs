@@ -10344,9 +10344,10 @@ fn gate_worktree_flag_refuses_outside_a_git_repository() {
 ///     `<config-home>/teams/default/inboxes/<name>.json` with the message text. A definition in
 ///     the request with no runner behind it is the #140 shape this gate exists to exclude.
 ///
-/// The `uds:` half is deliberately out of scope: the interactive launch binds no peer inbox, and
-/// `--messaging-socket-path` is announced as ignored there, so `to: "uds:…"` must fail with the
-/// bus's named refusal rather than silently deliver.
+/// The `uds:` half is out of scope **here** (this gate measures the bare-name file inbox). Since
+/// #534 the interactive launch binds a peer inbox and honours `--messaging-socket-path`, so the
+/// `uds:` transport has its own witnesses: `gate87_interactive_name_registry_inbox_and_lifetime_534`
+/// and `ops/m6_peer_gate.py --interactive`.
 #[test]
 fn accept_341_interactive_advertises_send_message_and_it_delivers() {
     let _serial = pty_lock();

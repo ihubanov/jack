@@ -1,9 +1,9 @@
-//! Held-session peer bootstrap: bind the unix-socket inbox and publish the registry entry.
+//! Peer bootstrap: bind the unix-socket inbox and publish the registry entry.
 //!
-//! The held session (`--input-format stream-json`, #96) is the mode that keeps a peer inbox
-//! bound for the session's lifetime (`docs/spec/peer/peering.md` §1). This module is the
-//! launch wiring jack-cli owns; the transport itself is `jack-peer` (#85). It reproduces the
-//! two observed artifacts of that lifetime:
+//! The held session (`--input-format stream-json`, #96) and, since #534, the interactive launch
+//! both keep a peer inbox bound for the session's lifetime (`docs/spec/peer/peering.md` §1). This
+//! module is the launch wiring jack-cli owns; the transport itself is `jack-peer` (#85). It
+//! reproduces the two observed artifacts of that lifetime:
 //!
 //! - **the socket** `<socket-dir>/<pid>.sock`, mode `0600`, served with `ping` → `pong`, the
 //!   #83 `message` frame (acked `receipt`/`delivered`/`default`), and
@@ -28,7 +28,7 @@ use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry, SocketIdent
 
 use std::io;
 
-/// The held session's own peering identity: the sender name it puts on the wire and the
+/// The session's own peering identity: the sender name it puts on the wire and the
 /// `uds:<path>` a peer should reply to. Resolved when the inbox binds, then read by
 /// [`SessionUdsTransport`] on each outbound `SendMessage to:"uds:…"`.
 #[derive(Clone, Debug)]
@@ -179,7 +179,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
     }
 }
 
-/// A held session's bound peer inbox plus the registry entry that points at it.
+/// A session's bound peer inbox plus the registry entry that points at it.
 ///
 /// The socket is served on a background thread for the process lifetime; [`SessionPeer::cleanup`]
 /// unlinks both the socket and the registry entry on exit — the socket only while the path still
@@ -196,8 +196,9 @@ pub struct SessionPeer {
 impl SessionPeer {
     /// The two paths this session owns, resolved WITHOUT creating either (#329).
     ///
-    /// [`SessionPeer::bind`] is handed the same pair; this exists so `run_held` can arm the
-    /// signal cleanup BEFORE the inbox exists. The arm needs no bound socket — [`cleanup`] only
+    /// [`SessionPeer::bind`] is handed the same pair; this exists so a launch path (`run_held`,
+    /// and the interactive runner since #534) can arm the signal cleanup BEFORE the inbox exists.
+    /// The arm needs no bound socket — [`cleanup`] only
     /// unlinks, and unlinking a file that was never created is a no-op — so ordering it first
     /// makes the peer-visible invariant true: a socket or discovery entry that exists always has
     /// an armed owner that unlinks it. Armed after the bind instead, a Ctrl-C in the startup
