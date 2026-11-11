@@ -419,7 +419,10 @@ mod tests {
         let block = {
             let sources = vec![unopenable];
             let (body, opened_all) = search_keywords("gone needle", &sources, &dir);
-            assert!(!opened_all, "a missing source must not read as a complete scan");
+            assert!(
+                !opened_all,
+                "a missing source must not read as a complete scan"
+            );
             assert_eq!(body, "No matches found.");
             completed_steps(true, true, opened_all, false)
         };
