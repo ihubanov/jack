@@ -3202,7 +3202,7 @@ impl<B: Backend> TuiUi<B> {
                 style(Tone::Plain),
             )));
         }
-        let mut member = ToolMember {
+        let member = ToolMember {
             header,
             body: body_rows,
             error_preview: preview_rows,
@@ -3222,6 +3222,21 @@ impl<B: Backend> TuiUi<B> {
             .unwrap()
             .insert(call_id.to_string(), pager);
         *self.last_finished_card.lock().unwrap() = Some(call_id.to_string());
+        self.commit_member(member, true);
+    }
+
+    /// Commit a tool call's member into the committed transcript as a run (#358).
+    ///
+    /// Split out of [`Self::card_finish`] so the interrupted-call flush (#293) commits through the
+    /// exact same path: an in-flight call that a cancelled turn abandons must land in the
+    /// transcript the same way a finished one does — same run merging, same anchor fixups — or the
+    /// two would drift into different byte shapes for the same column.
+    ///
+    /// `merge_adjacent` is false only for the interrupted flush. A merged run draws the aggregate
+    /// summary (`▸ 2 calls`) instead of the members' own headers, which would silently drop the
+    /// `◌ interrupted` marker and present the abandoned call as part of a finished run.
+    fn commit_member(&self, mut member: ToolMember, merge_adjacent: bool) {
+        let theme = self.theme.lock().unwrap().clone();
         // #358: consecutive calls between two pieces of prose become ONE run with one summary row.
         // A run starts where the previous one ended and nothing has been drawn since — any prose,
         // notice or error ends adjacency, which is exactly what "between two pieces of Jack prose"
@@ -3235,11 +3250,15 @@ impl<B: Backend> TuiUi<B> {
         let mut t = self.transcript.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
         let tail = t.len();
-        let last = runs.len().checked_sub(1);
-        let merge = last.and_then(|i| {
-            let end = runs[i].start + runs[i].len;
-            (end <= tail).then_some((i, end))
-        });
+        let merge = runs
+            .iter()
+            .enumerate()
+            .next_back()
+            .filter(|_| merge_adjacent)
+            .and_then(|(i, run)| {
+                let end = run.start + run.len;
+                (end <= tail).then_some((i, end))
+            });
         // The rows a merge would swallow: exactly the committed thinking blocks that cover
         // `end..tail`. A row no block covers — prose, a notice, an error preview — ends adjacency.
         let covered = merge.and_then(|(i, end)| {
@@ -3338,6 +3357,69 @@ impl<B: Backend> TuiUi<B> {
         drop(runs);
         drop(thoughts);
         self.bump_transcript();
+    }
+
+    /// Commit any tool call still in flight as an interrupted row (#293, T-07).
+    ///
+    /// A call opens a card at `ToolCallRequested` and only `ToolCallFinished` collapses it into
+    /// the transcript. A turn that is cancelled or errors mid-call never delivers that finish, so
+    /// the header the operator watched never commits and the call vanishes from the record — the
+    /// one row that says *what Jack was doing when it stopped*. This flushes each survivor in
+    /// place, through the same [`Self::commit_member`] path a finished call uses, with `◌
+    /// interrupted` where `✔ ok 1.2s · N lines` would be: Jack's own voice, and honestly silent
+    /// about how the call would have ended.
+    ///
+    /// Only the live pane's cards are touched — a finished call already removed its own card, so a
+    /// normal turn end flushes nothing and every existing shape is byte-identical.
+    fn flush_interrupted_calls(&self) {
+        let cards: Vec<ToolCard> = {
+            let mut cards = self.tool_cards.lock().unwrap();
+            std::mem::take(&mut *cards)
+        };
+        if cards.is_empty() {
+            return;
+        }
+        let theme = self.theme.lock().unwrap().clone();
+        let style = |tone: Tone| match tone {
+            Tone::Plain => Style::default().fg(theme.resolve(Token::StatusText)),
+            Tone::Dim => Style::default().fg(theme.resolve(Token::DimDetail)),
+            Tone::Success => Style::default().fg(theme.resolve(Token::Success)),
+            Tone::Warning => Style::default().fg(theme.resolve(Token::Warning)),
+            Tone::Error => Style::default().fg(theme.resolve(Token::Error)),
+            Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
+        };
+        for card in cards {
+            let tool = self.tool_names.lock().unwrap().get(&card.call_id).cloned();
+            // The live output is all that is known: an interrupted call has no outcome row to
+            // describe, so the captured tail is the body and none of it is claimed as a success.
+            let body: Vec<String> = card.full.lines().map(str::to_string).collect();
+            let body_rows: Vec<Line<'static>> = body
+                .iter()
+                .map(|line| {
+                    Line::from(Span::styled(
+                        format!("{}{line}", tool_render::TOOL_RESULT),
+                        style(Tone::Plain),
+                    ))
+                })
+                .collect();
+            let header = Line::from(Span::styled(
+                format!("{}  \u{25cc} interrupted", card.summary),
+                style(Tone::Warning),
+            ));
+            self.commit_member(
+                ToolMember {
+                    header,
+                    body: body_rows,
+                    error_preview: Vec::new(),
+                    remainder: None,
+                    name: tool.unwrap_or_default(),
+                    failed: false,
+                    elapsed: card.started.elapsed(),
+                    pre: Vec::new(),
+                },
+                false,
+            );
+        }
     }
 
     /// Replace the live task list from a `TodoWrite` call's arguments (#295 gap 4).
@@ -6437,6 +6519,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // #437: a turn's end closes its counters. A cancelled call may never deliver its
                 // `ToolCallFinished`, and a stale count would rename the NEXT turn's verb.
                 *self.tools_in_flight.lock().unwrap() = 0;
+                // #293 (T-07): the same abandoned call would otherwise keep a live card that never
+                // reaches the transcript, so its header — the only row saying what Jack was doing
+                // when the turn stopped — would be lost. Commit it now, marked interrupted.
+                self.flush_interrupted_calls();
                 // #290: the specific cause wins over the generic label — a failed turn must say
                 // WHY, not just "failed". Both are plain English; the wire spelling (`end_turn`,
                 // …) is never drawn (#145), and a normal end renders an empty line.
@@ -7060,6 +7146,116 @@ mod tests {
             text.matches('\u{2570}').count(),
             1,
             "the tail never grows the card: \n{text}"
+        );
+    }
+
+    /// #293 (T-07): a tool call has an explicit **in-flight** tier between `ToolCallRequested` and
+    /// `ToolCallFinished`, and the header commits exactly once.
+    ///
+    /// Before this, the call's header was drawn only in the pinned activity pane while it ran and
+    /// reached the transcript only on a finish — so a turn cancelled mid-call dropped the one row
+    /// that says what Jack was doing. The three phases below are asserted against the **committed
+    /// transcript**, not the frame, because that is the distinction the row is about: `frame` holds
+    /// both tiers at once and could never tell them apart.
+    #[tokio::test]
+    async fn a_tool_call_is_in_flight_then_commits_exactly_once_and_flushes_when_interrupted() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "live1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cargo test --workspace"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "live1".into(),
+        })
+        .await;
+
+        // (a) In flight: the call is live in the pane and absent from the committed transcript.
+        let running = frame(&ui);
+        assert!(
+            running.contains("cargo test --workspace"),
+            "the in-flight call is drawn while it runs: \n{running}"
+        );
+        let committed = main_transcript_text(&ui);
+        assert!(
+            !committed.contains("cargo test --workspace"),
+            "an in-flight call's header must NOT be committed before it finishes: {committed:?}"
+        );
+
+        // (b) Finished: exactly one committed header, no live card left behind, and the result
+        // rows retained where the #319/#358 contract keeps them — the expand pager, not the chat
+        // pane. The collapsed run deliberately draws the header alone (a success adds no preview),
+        // so asserting the body text in the transcript would be asserting the wrong contract.
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "live1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "RESULT_293\n".into(),
+                data: None,
+            },
+        })
+        .await;
+        let committed = main_transcript_text(&ui);
+        assert_eq!(
+            committed.matches("cargo test --workspace").count(),
+            1,
+            "the finished call commits its header exactly once: {committed:?}"
+        );
+        let kept = ui.finished_cards.lock().unwrap().get("live1").cloned();
+        let kept = kept.expect("a finished call keeps its pager, so its output is one key away");
+        assert!(
+            kept.lines.iter().any(|line| line.contains("RESULT_293")),
+            "the result rows survive the collapse in the pager: {:?}",
+            kept.lines
+        );
+        assert!(
+            ui.tool_cards.lock().unwrap().is_empty(),
+            "no live card survives the finish — the in-flight tier is empty again"
+        );
+
+        // (c) Interrupted: a turn that ends with the call still open flushes it, so the header —
+        // the only record of what was running — is committed rather than lost.
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "live2".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "sleep 999"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "live2".into(),
+        })
+        .await;
+        assert!(
+            ui.tool_in_flight(),
+            "the second call is in flight before the turn ends"
+        );
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::Interrupted,
+            detail: None,
+        })
+        .await;
+        let committed = main_transcript_text(&ui);
+        assert!(
+            committed.contains("sleep 999"),
+            "an interrupted call's header is flushed into the transcript: {committed:?}"
+        );
+        assert!(
+            committed.contains("\u{25cc} interrupted"),
+            "the flushed row says the call was interrupted rather than claiming an outcome: \
+             {committed:?}"
+        );
+        assert_eq!(
+            committed.matches("sleep 999").count(),
+            1,
+            "the flush commits the header exactly once: {committed:?}"
+        );
+        assert!(
+            !ui.tool_in_flight(),
+            "the turn end also clears the in-flight counter"
         );
     }
 
