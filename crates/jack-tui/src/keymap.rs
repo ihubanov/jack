@@ -377,6 +377,18 @@ pub enum ComposerKey {
     /// (`Ctrl-K`, the kill-to-line-END partner this table cannot also bind). The kill is confined to
     /// the caret's own line, so a multiline draft keeps its earlier lines.
     DeleteToLineStart,
+    /// `Tab` — complete the composer from the open dropdown (#289, T-48).
+    ///
+    /// Completion used to be a raw-key special case in the reader (`KeyCode::Tab` compared
+    /// directly against the table's `Key::TAB`), which put it outside the T-49 override surface:
+    /// the key could not be rebound, and the footer's `⇥ complete` was a hard-coded string rather
+    /// than a derivation from the live table. As an action it behaves like every other one — one
+    /// binding in the one table, parseable from settings, and the hint follows a rebind.
+    ///
+    /// `Tab` stays the default chord, so the observable behaviour is unchanged: an open dropdown
+    /// is extended (`MenuKey::Complete`), and a closed dropdown on an empty composer still enters
+    /// block-focus (#358).
+    Complete,
 }
 
 impl ComposerKey {
@@ -402,6 +414,8 @@ impl ComposerKey {
                 Some(Self::ToggleBackgroundTasks)
             }
             "delete-to-line-start" | "delete_to_line_start" => Some(Self::DeleteToLineStart),
+            // #289 (T-48): the completion action, so `tab` is an override like any other chord.
+            "complete" => Some(Self::Complete),
             _ => None,
         }
     }
@@ -510,6 +524,11 @@ impl Keymap {
                 // The partner kill (`Ctrl-K`, kill-to-line-END) cannot live here: that chord stops
                 // the background sub-agents (#371), so only the line-start half is bound.
                 (Key::CTRL_U, ComposerKey::DeleteToLineStart),
+                // #289 (T-48): plain `Tab` completes the composer from the open dropdown. It was
+                // a raw-key path in the reader, outside this table — so it could not be rebound
+                // and the footer hard-coded its glyph. Default chord unchanged: this row is what
+                // makes the T-49 override surface cover it.
+                (Key::TAB, ComposerKey::Complete),
                 // #387 live shape: the same two actions reachable on an alternate chord. These
                 // are second bindings in the SAME table (not a new action or table); `shift+↓`
                 // stays primary so the header hint and override docs do not change order.
@@ -634,9 +653,11 @@ impl Keymap {
 
     /// The idle status-row hint line, derived from the **live** bindings (T-50).
     ///
-    /// The first three hints name composer _keys_ outside this table (scrolling, the slash menu and
-    /// Tab completion are raw-key paths); the mode-cycle, cancel and exit hints are read from the
+    /// The first two hints name composer _keys_ outside this table (scrolling and the slash menu
+    /// are raw-key paths); completion, the mode-cycle, cancel and exit hints are read from the
     /// table so a rebound key is advertised under its new name and an unbound action disappears.
+    /// Completion joined them in #289 (T-48): it was the last raw-key path whose hint was a
+    /// hard-coded glyph, so a rebound `complete` used to be advertised as `⇥` regardless.
     /// The mode-cycle hint is what makes the composer's right-aligned mode chip actionable (#295
     /// U4). `ctrl+t` is NOT named here: it opens the task list (#295 gap 4) and only when there is
     /// one, so the renderer appends that hint itself — a key named here would advertise a panel a
@@ -646,8 +667,17 @@ impl Keymap {
         let mut parts: Vec<String> = vec![
             "\u{2191}\u{2193} scroll".to_string(),
             "/ cmds".to_string(),
-            "\u{21e5} complete".to_string(),
         ];
+        // #289 (T-48): completion is an action now, so its hint follows the live binding. The
+        // default `Tab` labels as `⇥`, so the rendered line is unchanged for everyone who never
+        // touches settings; a rebind moves the glyph, and an unbound action drops the hint.
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::Complete)
+        {
+            parts.push(format!("{} complete", key.label()));
+        }
         // #358: the expand key is advertised ONCE here, not on every collapsed transcript row.
         // Read from the live table like the rest (T-50), so a rebound key is never mis-advertised.
         if let Some((key, _)) = self
@@ -747,11 +777,12 @@ mod tests {
     }
 
     /// T-40: `shift+tab` cycles the permission mode on the composer. Plain `Tab` is the dropdown's
-    /// completion (T-54), so it must stay unbound here.
+    /// completion — an ACTION since #289 (T-48), no longer a raw-key path — so it maps to
+    /// [`ComposerKey::Complete`] rather than being unbound.
     #[test]
     fn shift_tab_cycles_the_permission_mode() {
         assert_eq!(composer_key(Key::SHIFT_TAB), Some(ComposerKey::CycleMode));
-        assert_eq!(composer_key(Key::TAB), None);
+        assert_eq!(composer_key(Key::TAB), Some(ComposerKey::Complete));
     }
 
     /// #387: `shift+↓` / `shift+↑` cycle the agent views on the composer, are parseable as user
@@ -1057,6 +1088,65 @@ mod tests {
             !keymap.composer_hints().contains("mode"),
             "an unbound mode cycle must leave no hint: {}",
             keymap.composer_hints()
+        );
+    }
+
+    /// #289 (T-48): completion is an ACTION in the table, not a raw-key path, so the T-49
+    /// override surface covers it. Default `Tab` completes; a rebind moves the behaviour with the
+    /// binding and leaves `Tab` inert; the footer hint follows the same table (T-50).
+    #[test]
+    fn tab_completion_is_an_action_that_follows_the_table() {
+        // (1) declared, default-bound to Tab, and parseable like every other action.
+        let km = Keymap::defaults();
+        assert_eq!(km.composer(Key::TAB), Some(ComposerKey::Complete));
+        assert_eq!(km.composer_bindings(ComposerKey::Complete), vec![Key::TAB]);
+        assert_eq!(
+            ComposerKey::parse("complete"),
+            Some(ComposerKey::Complete),
+            "the action must be parseable from settings"
+        );
+        assert_eq!(Key::parse("tab"), Some(Key::TAB));
+        // It is a COMPOSER action only: the dialog keeps Tab as its amend answer (§6).
+        assert_eq!(dialog_key(Key::TAB), Some(DialogKey::Amend));
+        // (3) the default floor is unchanged, including the glyph the footer draws for it.
+        assert!(
+            km.composer_hints().contains("\u{21e5} complete"),
+            "default hint: {}",
+            km.composer_hints()
+        );
+
+        // (3) remapped: `ctrl+n` completes, and Tab is inert — the binding moved with the action.
+        let ctrl_n = Key::parse("ctrl+n").expect("ctrl+n");
+        let mut rebound = Keymap::defaults();
+        rebound
+            .apply_composer_override("complete", Some("ctrl+n"))
+            .expect("complete override");
+        assert_eq!(rebound.composer(ctrl_n), Some(ComposerKey::Complete));
+        assert_eq!(
+            rebound.composer(Key::TAB),
+            None,
+            "the old key must go inert, not keep completing"
+        );
+        let hints = rebound.composer_hints();
+        assert!(
+            hints.contains("^N complete"),
+            "the hint must name the LIVE binding: {hints}"
+        );
+        assert!(
+            !hints.contains("\u{21e5} complete"),
+            "the old glyph must not be advertised after a rebind: {hints}"
+        );
+
+        // T-49: `null` unbinds the action and its hint disappears entirely.
+        let mut unbound = Keymap::defaults();
+        unbound
+            .apply_composer_override("complete", None)
+            .expect("unbind complete");
+        assert_eq!(unbound.composer(Key::TAB), None);
+        assert!(
+            !unbound.composer_hints().contains("complete"),
+            "an unbound action must leave no hint: {}",
+            unbound.composer_hints()
         );
     }
 

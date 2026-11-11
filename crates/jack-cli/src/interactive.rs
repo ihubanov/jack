@@ -3912,9 +3912,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        // Tab is a menu key, not a table action: it completes the dropdown while
-                        // one is open. (A user binding that also claims the Tab key wins above.)
-                        None if mapped_key == Some(Key::TAB) => {
+                        // #289 (T-48): completion is an ACTION now, not a raw-key path — the
+                        // reader used to compare `mapped_key` against `Key::TAB` directly, which
+                        // kept it outside the T-49 override surface (it could not be rebound and
+                        // its footer hint was a hard-coded glyph). Dispatching through the table
+                        // means a rebind moves the behaviour with the binding.
+                        Some(ComposerKey::Complete) => {
                             // #213 (T-52/T-53/T-54): Tab completes the current dropdown source —
                             // a slash command (`/q` → `/quit`), or a file path when the menu is open
                             // on an `@`/path-like token (`@sr` → `@src/`). Routed through the
