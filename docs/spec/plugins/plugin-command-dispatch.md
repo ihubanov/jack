@@ -126,10 +126,12 @@ frontmatter key other than `description` (e.g. `argument-hint`, `allowed-tools`)
 
 ### 4.1 It is registered per `--plugin-dir` load, with no install step
 
-The commands are in the `/` menu on the first `/` of the session that passes `--plugin-dir`; the
-scratch config home held no marketplace/install record, and the session's own marketplace fetch
-failed (network-isolated) without affecting the menu. `--debug` independently reported
-`Loaded 6 commands from plugin cmdplug default directory` / `Total plugin commands loaded: 6`.
+The commands are in the `/` menu on the first `/` of the session that passes `--plugin-dir`. The
+scratch config home gained no install record for them (`plugins/marketplaces/` stayed empty — no
+`installed_plugins.json`, no `known_marketplaces.json`, no cache entry), and the session's own
+marketplace fetch failed (network-isolated) without affecting the menu. `--debug` independently
+reported `Loaded 6 commands from plugin cmdplug default directory` /
+`Total plugin commands loaded: 6`.
 
 **Observation:** P1; the load counters in the #282 capture (`plugin-payload-kinds.txt` E11) are the
 same load path.
