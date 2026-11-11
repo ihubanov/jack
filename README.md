@@ -10,9 +10,12 @@ Three ideas define Jack's design:
 - **Local-first.** Your model runs where you run: a local server, or a gateway you control. Jack
   does not need a hosted API key to work.
 - **A harness that remembers.** Jack pairs the terminal session with a built-in **memory and
-  learning layer** backed by [SAGE](https://github.com/l33tdawg/sage) — persistent recall, record,
-  per-task reflection, and a task board. Jack recalls earlier work instead of starting cold every
-  session.
+  learning layer** backed by [SAGE](https://github.com/l33tdawg/sage) — recall, record, and
+  per-task reflection. A recorded fact is **staged**: it becomes durable recall only once the node
+  accepts it, and until then it is `proposed`, not durable. The **task board** is Jack's own local
+  store (one JSON document under `<config-home>/tasks/`), served by `jack-tasks` rather than SAGE
+  memory, so it keeps working when the node does; it moves by status only and has no delete path.
+  Jack recalls earlier work instead of starting cold every session.
 - **A complete agentic surface.** Tools, skills, sub-agents, teams, hooks, MCP servers, a
   scriptable headless mode, and an interactive TUI — the whole harness, in one binary.
 
@@ -30,6 +33,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Heavier or non-default-toolchain features are gated and off by default (e.g. `live-transport`,
 `linux-sandbox`, `webfetch`, `grep-tool`, `tui`); CI builds them on its newer toolchain.
+
+`jack-cli`'s `default` feature set is **empty** (`crates/jack-cli/Cargo.toml:15`), so the two
+commands above are a *lean* build and a *reduced* test run: a plain `cargo test --workspace`
+compiles **13 of `jack-cli`'s integration test files to nothing** — 12 behind
+`#![cfg(feature = "live-transport")]` and `interactive_startup.rs` behind `#![cfg(feature = "tui")]`
+— and exits green without running them and without saying so. Add `--all-features` to both to
+exercise the whole suite, and say which feature set a result is for when quoting one.
 
 **MSRV: rustc 1.86.** `rust-version` names the lowest toolchain Jack is actually built and tested
 on **plainly** (no `--ignore-rust-version`), and it covers **all seven** feature sets:
@@ -70,11 +80,14 @@ Release builds publish a musl-static tarball (`jack-<version>-linux-x64.tar.gz`)
 
 **Platforms.** Linux x86-64 is the only artifact published to the release registry today. CI also
 builds a macOS arm64 tarball (`jack-<version>-macos-arm64.tar.gz`), which the same `install.sh`
-installs from an unpacked artifact, and the Windows workflow produces a
-`jack-windows-<arch>.zip` with `install.ps1`. Neither is uploaded to the release registry: install
-one from an artifact you built or downloaded yourself. Windows support covers build and install
-only for now — supply an OpenAI-compatible model endpoint. The bundled judge is not in the macOS
-or Windows artifact yet.
+installs from an unpacked artifact. The Windows build runs in a **GitHub Actions** workflow
+(`.github/workflows/windows.yml`), not GitLab CI: it produces `jack-windows-x86_64.zip` with
+`install.ps1` and uploads it as a **workflow build artifact** (retained 14 days, downloadable from
+the run). Nothing here is a published release — no job creates a GitHub release and neither the
+macOS tarball nor the Windows zip is uploaded to the GitLab registry — so install one from an
+artifact you built or downloaded yourself. Windows support covers build and install only for now —
+supply an OpenAI-compatible model endpoint. The bundled judge is not in the macOS or Windows
+artifact yet.
 
 **First run: trust the workspace once.** A session starts only in a directory recorded as trusted.
 On an interactive terminal the first `jack` run in an untrusted directory asks — default **no**;
