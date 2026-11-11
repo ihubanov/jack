@@ -1761,7 +1761,7 @@ async fn run(cli: Cli) -> ExitCode {
                 .collect()
         };
         // #535: a `--plugin-dir` root's `commands/*.md` resolve here, ahead of the skill table —
-        // the reference expands them into a `<command-message>` block on this surface too (E1/E3-
+        // the observed CLI expands them into a `<command-message>` block on this surface too (E1/E3-
         // E5/E7/E9/E10 are all `-p` arms). The same resolver runs on the interactive path, so the
         // two surfaces cannot disagree about the namespaced name form.
         let plugin_commands = if cli.disable_slash_commands {

@@ -12740,7 +12740,7 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
     let _ = std::fs::remove_dir_all(&work);
 /// Build a `--plugin-dir` root carrying one `commands/<stem>.md` (#535), returning its path.
 ///
-/// The E1 shape: `<root>/.claude-plugin/plugin.json` naming the plugin, beside `commands/`.
+/// The E1 shape: a manifest directory (`plugin.json`) naming the plugin, beside `commands/`.
 fn plugin_root_with_command(
     tag: &str,
     plugin: &str,
@@ -12829,7 +12829,7 @@ fn gate89_a_plugin_dir_command_dispatches_on_the_interactive_path() {
         "the request did not carry the command body with `$ARGUMENTS` substituted (#535); \
          request = {req:?}"
     );
-    // The header the reference injects, carrying the NAMESPACED name.
+    // The header the observed CLI injects, carrying the NAMESPACED name.
     assert!(
         req.contains("<command-message>probeplug:probe-cmd</command-message>"),
         "the request is missing the observed `<command-message>` header; request = {req:?}"
@@ -12856,7 +12856,7 @@ fn gate89_a_plugin_dir_command_dispatches_on_the_interactive_path() {
 /// plugin command stays unresolved (E2/P8). Neither may reach the model (#213).
 ///
 /// The guard against "dispatch the plugin table by falling back to the model": the namespaced
-/// spelling is the only invocation form the reference accepts, so `/probe-cmd` must NOT resolve the
+/// spelling is the only invocation form the observed CLI accepts, so `/probe-cmd` must NOT resolve the
 /// command that `/probeplug:probe-cmd` does — even with the root loaded.
 #[test]
 fn gate90_a_bare_plugin_name_and_an_unknown_word_stay_refused_and_never_reach_the_model() {

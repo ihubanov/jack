@@ -161,7 +161,7 @@ pub(crate) fn help_text(plugin_commands: &[String]) -> String {
     let names: Vec<&str> = jack_tui::slash_menu::names().collect();
     // #535: the session's `--plugin-dir` commands, appended to the SAME list the menu renders
     // (both come from `plugin_cmd::plugin_commands`), so `/help` and the menu advertise one set.
-    // The reference's own `/help` `custom-commands` tab was never observed (spec §4.4), so this
+    // The observed CLI's own `/help` `custom-commands` tab was never observed (spec §4.4), so this
     // is the #512 single-registry rule applied to plugin commands — a Jack design consequence,
     // declared as such, not claimed as reference parity.
     let mut all: Vec<&str> = names;

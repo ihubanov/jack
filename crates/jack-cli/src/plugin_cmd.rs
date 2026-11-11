@@ -362,7 +362,7 @@ pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
 ///
 /// Tolerant by the same rule the agent/skill loaders use (`plugin-load-path.md` §3): a file with no
 /// fence is all body, and an **unterminated** block is not an error — the whole file reads as body.
-/// The frontmatter is dropped here rather than modelled: the reference annotates its menu row with
+/// The frontmatter is dropped here rather than modelled: the observed CLI annotates its menu row with
 /// `description:` and falls back to the first body line (§4.2, P4/P5b), but Jack's completion menu
 /// is name-only, exactly like its built-ins' — it has no description column. Rendering one is a
 /// menu-shape change beyond this dispatch issue, so the field would be loaded and never read.
