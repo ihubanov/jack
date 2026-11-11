@@ -48,6 +48,7 @@ page **reuses**, not re-derives); `conformance/fixtures/beast/sage-recall-wire.j
 | 8 | **Advance is owner-only** | `PUT /v1/memory/{id}/task-status` `{"task_status":…}`. Owner → `200`. Non-owner → `409 "The task is terminal or not currently assigned to this agent."` | F6 |
 | 9 | **No turn write RPC exists** | `POST`/`PUT /v1/memory/turn` → **405**; `GET` → **404 "No memory found with ID turn."** The path is the `/v1/memory/{id}` resource, not a route. Jack's refusal to invent one is correct — there is nothing to capture. | F12 |
 | 10 | **Writes need a registered principal** | An unregistered key submitting a task → `403 missing_write_grant` ("Submit to a domain this agent owns…"). It can still *read* an empty board. | F13 |
+| 11 | **Policy: one key per user** | **Not an observation of the node — an operator ruling on Jack.** Jack uses the **one** user signing key, enrolled as an **ordinary registered agent**, never a key per lane and never the node's genesis admin. A lane is distinguished by what that registration is *assigned*, not by which key it holds. | `docs/operator-decisions.md:1008-1019`; #539 |
 
 ---
 
@@ -61,23 +62,42 @@ registered returns `200` with that same key as `agent_id`, `display_name:""`, `o
 so the node **knows the key** and only registration turns it into an ordinary agent.
 
 **Consequence — pin this, it is the bug's root:** `JACK_SAGE_ROLE=<lane>` cannot be honoured by
-setting a *domain string* on outgoing requests. A lane becomes a principal **only** by calling
-`register` **with its own key** and then signing every call with that same key. A registration named
-`"jack"` executed under a shared key does not create a lane principal — it re-registers that shared
-key's existing name (`already_registered`, §2.2) and every lane stays one principal.
+setting a *domain string* on outgoing requests. A principal exists only when `register` is called
+**and** every call is signed with the key that was registered. A registration named `"jack"` executed
+under a shared key does not create a lane principal — it re-registers that shared key's existing name
+(`already_registered`, §2.2) and every lane stays one principal.
 
-**Observation:** F1, F7.
+**But that is an observation about the mechanism, not a prescription about policy — and the policy is
+the operator's, not this page's.** Jack uses **one signing key per user**, enrolled as an **ordinary
+registered agent**, never a key per lane (operator ruling 2026-10-18, restated 2026-10-21 at
+`docs/operator-decisions.md:1008-1019`: *"One key per user"*, and *"per-session keys are not a goal"*;
+open item #539). What the ruling asks for is not a different key per lane but a key that is *ordinary*
+rather than the node's genesis admin: on a node whose genesis admin **is** the user key, every request
+the lane makes is a Root request and the node refuses it — `GET /v1/agent/me` → `404 "CEREBRUM Root
+does not have an ordinary agent profile"`, and `POST /v1/agent/register` → `"CEREBRUM Root cannot
+register or update an ordinary agent identity"` (#539). The remedy is therefore node-side identity
+separation at init, where the node mints its own Root key and Jack's single user key is enrolled as an
+ordinary Member, never a fork of the key.
+
+So a **lane identity is the one registered user key**, and the lane is distinguished downstream by what
+that key is *assigned*, not by which key it holds. The §2.3 rule still binds: key any lane-indexed
+record off `agent_id`, because names collide.
+
+**Observation:** F1, F7. **Ruling:** `docs/operator-decisions.md:1008-1019`; issue #539.
 
 ### 2.2 `name` is bound at first registration and cannot move (OBSERVED)
 
 A key registered `{"name":"jack"}`, then re-registered `{"name":"jack-other"}`: HTTP `200`,
 `status:"already_registered"`, `registered_name:"jack"`. The second name was **ignored**.
 
-So a lane that starts life under a shared name **cannot rename itself** through this route. The
-remedy is a **different key**, not a different `name` — which is exactly what the reference's own
-worker definitions do (a distinct `SAGE_IDENTITY_PATH` per worker, `sage-first-run-observed.md` §4).
+So a lane that starts life under a name **cannot rename itself** through this route. Reading only the
+mechanism, the remedy looks like "a different key" — and that is what the reference's own worker
+definitions do (a distinct `SAGE_IDENTITY_PATH` per worker, `sage-first-run-observed.md` §4). **Jack
+does not follow that path**: the operator ruling is one signing key per user (#539), so the name this
+one key carries is chosen once and is not a per-lane discriminator. A lane is not re-keyed and not
+renamed; it is distinguished by what the registration is *assigned* (§2.1, §8 item 1).
 
-**Observation:** F3.
+**Observation:** F3. **Ruling:** `docs/operator-decisions.md:1008-1019`; issue #539 (§2.1).
 
 ### 2.3 Names collide; agent ids do not (OBSERVED)
 
@@ -307,9 +327,12 @@ is consistent — reflect is fitness feedback, not a task.
 
 ## 8. What an implementation must match
 
-1. **One principal per lane = one key.** Register the lane under its **own** signing key and sign
-   every SAGE call with that key. A domain string, a role string, or a shared `agent.key` with a
-   lane-typed `name` does not create a lane principal (§2.1, §2.2).
+1. **One key per user — not one key per lane.** Jack signs with the **one** user key, enrolled as an
+   **ordinary registered agent**, never the node's genesis admin. Do not mint a key per lane and do not
+   fork the key per session: the operator ruling is *"One key per user"* and *"per-session keys are not
+   a goal"* (`docs/operator-decisions.md:1008-1019`, #539). A domain string or a role string is not an
+   identity either (§2.1). Where this is violated — a node whose genesis admin is the user key — the
+   fix is **node-side identity separation at init**, which is the #539 item; it is not a second key.
 2. **Register once, then treat the name as fixed.** Send `{"name":"<lane>"}`; treat
    `200`/`201`/`202`/`409` and `status` in `{registered, already_registered}` as enrolled; never
    expect a rename to take effect (§2.2, §2.4).
@@ -361,6 +384,18 @@ provenance row, not in this scratch-node fixture.
 ---
 
 ## 10. Revision
+
+**2026-11-11 (amendment, #539) — the policy half of this page was corrected; no observation changed.**
+The first version concluded from the measured mechanism (§2.1) that a lane becomes a principal by
+holding *its own* key, and §8 item 1 accordingly prescribed "one key per lane". That conclusion read a
+policy out of a mechanism, and it contradicts the operator ruling of 2026-10-18 (restated 2026-10-21),
+*"One key per user"* — *"per-session keys are not a goal"* — recorded at
+`docs/operator-decisions.md:1008-1019`. The page now states one shared user key, enrolled as an
+**ordinary registered agent** rather than the node's genesis admin (#539), and a lane is distinguished
+by what the registration is *assigned*. The observations are untouched: `agent_id` still equals
+`X-Agent-Id`, `name` is still write-once, names still collide, and lane-indexed records must still be
+keyed off `agent_id`. What changed is what Jack *does* about it — node-side identity separation at
+init, never a second key.
 
 2026-11-11 — first observation of lane identity on the SAGE board (#537): the principal, the
 registration route and body, the four signing headers, the per-assignee board scope, the
