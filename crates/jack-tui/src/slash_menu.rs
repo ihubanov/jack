@@ -64,6 +64,34 @@ pub fn names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|command| command.name)
 }
 
+/// Commands fuzzy-matching `input`, merging the ONE static registry with SESSION-SUPPLIED names
+/// (#535) — the `--plugin-dir` roots' commands, read at session start and therefore `String`s
+/// rather than `&'static str`.
+///
+/// Same subsequence rule and ranking as [`matches`], so a plugin command is offered exactly the
+/// way a built-in is: the caller cannot accidentally give one source a different matching
+/// behaviour. The static registry is listed first at equal rank, keeping built-ins discoverable
+/// under a bare `/`.
+#[must_use]
+pub fn matches_with(input: &str, extra: &[String]) -> Vec<String> {
+    let Some(rest) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let needle: Vec<char> = rest.chars().flat_map(|c| c.to_lowercase()).collect();
+    let mut out: Vec<String> = names()
+        .filter(|&cmd| is_subsequence(&needle, cmd))
+        .map(str::to_string)
+        .chain(
+            extra
+                .iter()
+                .filter(|cmd| is_subsequence(&needle, cmd))
+                .cloned(),
+        )
+        .collect();
+    out.sort_by_key(|c| (!c.starts_with(input), c.len(), c.clone()));
+    out
+}
+
 /// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
 /// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
 /// matches every command. Ranking is a **prefix hit first**, then shorter, then alphabetical: a
@@ -72,15 +100,13 @@ pub fn names() -> impl Iterator<Item = &'static str> {
 /// term the shorter fuzzy match wins and Enter fires the wrong command.
 #[must_use]
 pub fn matches(input: &str) -> Vec<&'static str> {
-    let Some(rest) = input.strip_prefix('/') else {
-        return Vec::new();
-    };
-    let needle: Vec<char> = rest.chars().flat_map(|c| c.to_lowercase()).collect();
-    let mut out: Vec<&'static str> = names()
-        .filter(|&cmd| is_subsequence(&needle, cmd))
-        .collect();
-    out.sort_by_key(|c| (!c.starts_with(input), c.len(), *c));
-    out
+    let merged = matches_with(input, &[]);
+    // `matches_with` returns owned names; map each back to its static entry. Every row it produced
+    // with an EMPTY `extra` came from `COMMANDS`, so the lookup always succeeds.
+    merged
+        .into_iter()
+        .filter_map(|name| names().find(|&cmd| cmd == name.as_str()))
+        .collect()
 }
 
 /// `needle` is a subsequence of `cmd` (case-insensitive, ignoring the command's leading `/`).

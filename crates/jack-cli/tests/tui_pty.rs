@@ -12738,4 +12738,206 @@ fn gate88_interactive_list_peers_reads_the_scratch_registry_534() {
 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&work);
+/// Build a `--plugin-dir` root carrying one `commands/<stem>.md` (#535), returning its path.
+///
+/// The E1 shape: `<root>/.claude-plugin/plugin.json` naming the plugin, beside `commands/`.
+fn plugin_root_with_command(
+    tag: &str,
+    plugin: &str,
+    stem: &str,
+    body: &str,
+) -> std::path::PathBuf {
+    let root =
+        std::env::temp_dir().join(format!("jack-tui-pty-plugin-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let manifest = root.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest).expect("plugin manifest dir");
+    std::fs::write(
+        manifest.join("plugin.json"),
+        format!("{{\"name\":\"{plugin}\",\"version\":\"0.0.1\"}}"),
+    )
+    .expect("plugin.json");
+    let commands = root.join("commands");
+    std::fs::create_dir_all(&commands).expect("commands dir");
+    std::fs::write(commands.join(format!("{stem}.md")), body).expect("command body");
+    root
+}
+
+/// As [`serve_capturing`], but also COUNTS connections — so a gate can assert a submission
+/// produced **no provider request at all** (#213's property, re-asserted for #535).
+fn serve_capturing_counted(reply: &str) -> (String, Arc<Mutex<Vec<u8>>>, Arc<Mutex<u32>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let count = Arc::new(Mutex::new(0u32));
+    let cap = Arc::clone(&captured);
+    let hits = Arc::clone(&count);
+    let body = text_turn_body(reply);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            // Drain the WHOLE request before answering (#244): closing with unread bytes sends an
+            // RST that aborts the client's body read.
+            let req = read_full_request(&mut sock);
+            cap.lock().unwrap().extend_from_slice(&req);
+            *hits.lock().unwrap() += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), captured, count)
+}
+
+/// GATE 89 (#535) — a `--plugin-dir` command **dispatches** on the interactive path, and its
+/// model-bound block is the observed `<command-message>` expansion.
+///
+/// Shown failing on the un-fixed tree: `commands/*.md` was loaded (`plugin_payloads`) and read only
+/// by `--dump-commands`, so the interactive resolver — built-ins ∪ skills — matched neither table
+/// and `/probeplug:probe-cmd 123` fell into the `_` arm that prints `"/probeplug:probe-cmd is not
+/// implemented"`. A lane's `/claim`, `/next` and `/standup` were dead commands.
+#[test]
+fn gate89_a_plugin_dir_command_dispatches_on_the_interactive_path() {
+    let _serial = pty_lock();
+    // The `$ARGUMENTS` token is what a real role command carries (`commands/claim.md`).
+    let root = plugin_root_with_command(
+        "dispatch",
+        "probeplug",
+        "probe-cmd",
+        "PROBEBODYZZZ run $ARGUMENTS now\n",
+    );
+    let (base, captured, _count) = serve_capturing_counted("ACK_DISPATCH");
+    let home = temp_home();
+    let root_arg = root.to_str().expect("utf-8 plugin root").to_string();
+    let sess = boot_accept(&base, &home, &[], &["--plugin-dir", root_arg.as_str()]);
+
+    submit(&sess, "/probeplug:probe-cmd 123");
+    await_or_block!(
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
+        "the plugin command never reached the model (#535) — it was refused locally:\n{}",
+        sess.grid_text()
+    );
+    let req = String::from_utf8_lossy(&captured.lock().unwrap().clone()).to_string();
+
+    // The body, with the token replaced by the whole argument string.
+    assert!(
+        req.contains("PROBEBODYZZZ run 123 now"),
+        "the request did not carry the command body with `$ARGUMENTS` substituted (#535); \
+         request = {req:?}"
+    );
+    // The header the reference injects, carrying the NAMESPACED name.
+    assert!(
+        req.contains("<command-message>probeplug:probe-cmd</command-message>"),
+        "the request is missing the observed `<command-message>` header; request = {req:?}"
+    );
+    assert!(
+        req.contains("<command-name>/probeplug:probe-cmd</command-name>"),
+        "the request is missing the observed `<command-name>` line; request = {req:?}"
+    );
+    assert!(
+        req.contains("<command-args>123</command-args>"),
+        "the arguments were not carried in `<command-args>`; request = {req:?}"
+    );
+    // Done-when 1: the refusal did NOT fire for the dispatched spelling.
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("is not implemented"),
+        "the dispatched plugin command still printed the `_`-arm refusal (#535):\n{grid}"
+    );
+
+    sess.quit();
+}
+
+/// GATE 90 (#535) — Done-when 3: an UNRESOLVED `/word` is still refused, and the BARE name of a
+/// plugin command stays unresolved (E2/P8). Neither may reach the model (#213).
+///
+/// The guard against "dispatch the plugin table by falling back to the model": the namespaced
+/// spelling is the only invocation form the reference accepts, so `/probe-cmd` must NOT resolve the
+/// command that `/probeplug:probe-cmd` does — even with the root loaded.
+#[test]
+fn gate90_a_bare_plugin_name_and_an_unknown_word_stay_refused_and_never_reach_the_model() {
+    let _serial = pty_lock();
+    let root = plugin_root_with_command("refusal", "probeplug", "probe-cmd", "PROBEBODYZZZ\n");
+    let (base, _captured, count) = serve_capturing_counted("ACK_NEVER");
+    let home = temp_home();
+    let root_arg = root.to_str().expect("utf-8 plugin root").to_string();
+    let sess = boot_accept(&base, &home, &[], &["--plugin-dir", root_arg.as_str()]);
+
+    // The BARE name: the command exists, but this spelling must not resolve it (E2).
+    submit(&sess, "/probe-cmd 123");
+    await_or_block!(
+        sess.wait_until(|s| flat_grid(s).contains("/probe-cmd is not implemented")),
+        "a bare plugin-command name must stay unresolved (E2/P8), got:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        *count.lock().unwrap(),
+        0,
+        "a bare plugin-command name reached the model (#213) — the refusal must be local\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    // A name in neither table is refused the same way, still with no request.
+    submit(&sess, "/no-such-command-zzz");
+    await_or_block!(
+        sess.wait_until(|s| flat_grid(s).contains("/no-such-command-zzz is not implemented")),
+        "an unknown slash word was not refused:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        *count.lock().unwrap(),
+        0,
+        "an unknown slash word reached the model (#213)\ngrid:\n{}",
+        sess.grid_text()
+    );
+
+    sess.quit();
+}
+
+/// GATE 91 (#535) — Done-when 2: the loaded plugin command is OFFERED by the completion dropdown
+/// and NAMED by `/help`, from the same registry the dispatcher reads.
+///
+/// The registry half is unit-tested (`slash::tests::the_menu_help_and_dispatcher_advertise_one_plugin_set`);
+/// this gate witnesses the two SURFACES a user actually sees, because "derived from the single
+/// registry" is only worth anything if it reaches them: before #535 the dropdown was fed by the
+/// static `COMMANDS` list alone, so `/probeplug:` matched nothing no matter what was loaded.
+#[test]
+fn gate91_a_plugin_dir_command_is_offered_by_the_menu_and_named_by_help() {
+    let _serial = pty_lock();
+    let root = plugin_root_with_command("menu", "probeplug", "probe-cmd", "PROBEBODYZZZ\n");
+    let (base, _captured, _count) = serve_capturing_counted("ACK_MENU");
+    let home = temp_home();
+    let root_arg = root.to_str().expect("utf-8 plugin root").to_string();
+    let sess = boot_accept(&base, &home, &[], &["--plugin-dir", root_arg.as_str()]);
+
+    // (a) The dropdown: typing the namespaced prefix offers the command.
+    for b in b"/probeplug" {
+        sess.send(&[*b]);
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("/probeplug:probe-cmd")),
+        "the completion menu did not offer the loaded plugin command (#535):\n{}",
+        sess.grid_text()
+    );
+    // Dismiss the dropdown, then clear the draft with Ctrl-U so the composer is empty again.
+    sess.send(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(40));
+    sess.send(&[0x15]);
+
+    // (b) `/help` names it in its `implemented:` clause — the same string the unit test parses.
+    submit(&sess, "/help");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let flat = s.grid_text().split_whitespace().collect::<Vec<_>>().join(" ");
+            flat.contains("/probeplug:probe-cmd")
+        }),
+        "`/help` did not name the loaded plugin command (#512/#535):\n{}",
+        sess.grid_text()
+    );
+
+    sess.quit();
 }

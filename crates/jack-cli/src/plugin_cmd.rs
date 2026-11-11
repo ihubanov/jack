@@ -311,6 +311,83 @@ pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
     out
 }
 
+/// One `commands/*.md` payload, parsed for DISPATCH (#535).
+///
+/// The invocation name is the **namespaced** form `<manifest name>:<file stem>`, the only spelling
+/// the observed CLI resolves (`docs/spec/plugins/plugin-command-dispatch.md` §2.1, E1/E2): a bare
+/// `/<stem>` never reaches a plugin command, it stays a built-in/skill lookup. Storing the name
+/// already namespaced is what keeps the two resolvers disjoint without a precedence rule (§5.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCommandDef {
+    /// `<plugin>:<file stem>` — the invocation spelling without the leading `/`.
+    pub name: String,
+    /// The command body after the frontmatter fence, trimmed. `$ARGUMENTS` is still literal here;
+    /// substitution belongs to the dispatch site (`crate::slash`), which knows the arguments.
+    pub body: String,
+}
+
+/// Discover and parse each root's `commands/*.md` for dispatch (#535).
+///
+/// Distinct from [`plugin_payloads`], which lists names for accounting only. Roots are visited in
+/// argument order and each root's commands in file-name order ([`md_files`]), so the resolved set
+/// is deterministic. A root without a readable manifest, or without a `commands/` directory,
+/// contributes nothing — not an error (the §3.3 fail-open posture the other kinds share).
+#[must_use]
+pub fn plugin_commands(roots: &[std::path::PathBuf]) -> Vec<PluginCommandDef> {
+    let mut out = Vec::new();
+    for root in roots {
+        let Some(plugin) = plugin_name(root) else {
+            continue;
+        };
+        for path in md_files(&root.join("commands")) {
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            let Some(body) = command_body(&path) else {
+                continue;
+            };
+            out.push(PluginCommandDef {
+                name: format!("{plugin}:{stem}"),
+                body,
+            });
+        }
+    }
+    out
+}
+
+/// A `commands/*.md` file's body — everything after a well-formed frontmatter fence (#535).
+///
+/// Tolerant by the same rule the agent/skill loaders use (`plugin-load-path.md` §3): a file with no
+/// fence is all body, and an **unterminated** block is not an error — the whole file reads as body.
+/// The frontmatter is dropped here rather than modelled: the reference annotates its menu row with
+/// `description:` and falls back to the first body line (§4.2, P4/P5b), but Jack's completion menu
+/// is name-only, exactly like its built-ins' — it has no description column. Rendering one is a
+/// menu-shape change beyond this dispatch issue, so the field would be loaded and never read.
+fn command_body(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Some(text.trim().to_string());
+    }
+    let mut closed = false;
+    let mut body: Vec<&str> = Vec::new();
+    for line in lines {
+        if closed {
+            body.push(line);
+        } else if line.trim_end() == "---" {
+            closed = true;
+        }
+    }
+    if !closed {
+        return Some(text.trim().to_string());
+    }
+    Some(body.join("\n").trim().to_string())
+}
+
 /// The `hooks` object of `<root>/hooks/hooks.json` (the plugin's standard hook location, §2.8).
 /// A root without the file, or with an unreadable/malformed one, contributes nothing — the same
 /// fail-open posture the hook bus takes for a layer that will not parse.

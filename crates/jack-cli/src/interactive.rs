@@ -1713,6 +1713,24 @@ pub async fn run_interactive(
             .map(|s| s.name.clone())
             .collect()
     };
+    // #535: the `--plugin-dir` roots' `commands/*.md`, parsed ONCE at session start. Before this
+    // the commands were loaded (`plugin_cmd::plugin_payloads`) and dispatched by nobody, so a lane
+    // driven by the jack-dev role plugin had no working `/claim` or `/standup` at all. The same
+    // resolver the `-p` surface uses runs below, so the two surfaces cannot drift on the name
+    // form, and the names feed the completion menu and `/help` so the offered and the dispatchable
+    // sets stay equal (#512).
+    let plugin_commands: Vec<crate::plugin_cmd::PluginCommandDef> = if disable_slash_commands {
+        Vec::new()
+    } else {
+        crate::plugin_cmd::plugin_commands(plugin_dirs)
+    };
+    // The menu/`/help` spelling, built ONCE from the same defs the dispatcher resolves against, so
+    // the advertised set and the dispatchable set are equal by construction (#512, #535).
+    let plugin_command_names: Vec<String> = plugin_commands
+        .iter()
+        .map(|def| format!("/{}", def.name))
+        .collect();
+    ui.set_plugin_commands(plugin_command_names.clone());
     // #306 S1: how long the inbox must stay quiet before a burst is relayed as ONE autonomous
     // turn. Two children finishing "together" complete within a few milliseconds of each other;
     // restarting this window on every arrival coalesces them, while a report that lands later
@@ -1895,6 +1913,18 @@ pub async fn run_interactive(
                     let leading = text[..offset].to_string();
                     let rest = text[offset + 1..].to_string();
                     text = format!("{leading}{rest}");
+                } else if let Some(block) = crate::slash::resolve_plugin_command(
+                    &text,
+                    &plugin_commands,
+                    !disable_slash_commands,
+                ) {
+                    // #535: a `--plugin-dir` command, on its NAMESPACED spelling only
+                    // (`/jack-dev:claim 123`). Unlike a built-in it does not ACT — it EXPANDS into
+                    // the observed `<command-message>` block, which becomes this turn's prompt, so
+                    // it falls through to the model instead of `continue`-ing. The resolver is the
+                    // same one `-p` uses, so the two surfaces cannot drift on the name form; a
+                    // BARE `/claim` never matches here and keeps its skill-only reading (E2/P8).
+                    text = block;
                 } else if let Some(cmd) = trimmed.strip_prefix('/') {
                     let word = cmd.split_whitespace().next().unwrap_or("");
                     // #171 S9: with `--disable-slash-commands` the registry is empty, so every
@@ -1943,7 +1973,7 @@ pub async fn run_interactive(
                             // — "no other slash command is built yet" — was a lie the user could
                             // disprove in one keystroke. Name the implemented set AND the refusal
                             // the user will see (#171 adds the skills half of the resolver).
-                            "help" => Some(crate::slash::help_text()),
+                            "help" => Some(crate::slash::help_text(&plugin_command_names)),
                             "effort" => Some(format!("effort: {effort}")),
                             // #507: `/model` with no argument opens the picker; `/model <name>`
                             // switches the session's model for the following turns. The choices

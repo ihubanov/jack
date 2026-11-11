@@ -44,6 +44,82 @@ pub(crate) enum Dispatch {
     OrchestrateArgs(String),
 }
 
+/// The substitution token a plugin command body may carry (#535).
+pub(crate) const ARGUMENTS_TOKEN: &str = "$ARGUMENTS";
+
+/// Resolve `input` against the loaded `--plugin-dir` commands (#535).
+///
+/// Shared by **both** surfaces so they cannot disagree about the name form, and consulted BEFORE
+/// the built-in and skill tables: the observed CLI gives a plugin command precedence over a skill
+/// of the same namespaced name in the same plugin (E9), and a bare name never resolves a plugin
+/// command at all (E2 `Unknown skill: probe-cmd`, P8) — the namespaced spelling is the only one
+/// that can match, which is why the tables stay disjoint without a precedence rule.
+///
+/// `enabled` is false for `--disable-slash-commands`: the flag empties the registry (§1.4), and a
+/// plugin command is part of the registry.
+///
+/// Returns the **model-bound block** directly: a plugin command has no interactive action of its
+/// own — unlike `/quit` or `/model` it does not act, it *expands*, and the turn runs on the text.
+/// Both surfaces therefore do the same thing with the result (make it the prompt), which is what
+/// keeps them from drifting.
+pub(crate) fn resolve_plugin_command(
+    input: &str,
+    defs: &[crate::plugin_cmd::PluginCommandDef],
+    enabled: bool,
+) -> Option<String> {
+    if !enabled || defs.is_empty() {
+        return None;
+    }
+    let after = input.trim_start().strip_prefix('/')?;
+    // A doubled slash is the literal escape and is handled by the caller before this runs.
+    if after.starts_with('/') {
+        return None;
+    }
+    let name = after.split_whitespace().next().unwrap_or("");
+    if name.is_empty() {
+        return None;
+    }
+    let def = defs.iter().find(|def| def.name == name)?;
+    // `name` is a prefix of `after`, so its byte length is the offset the arguments start at.
+    let args = after[name.len()..].trim();
+    Some(expand_plugin_command(def, args))
+}
+
+/// Expand one plugin command into the model-bound turn text (#535).
+///
+/// Observed contract (`docs/spec/plugins/plugin-command-dispatch.md` §2.2-§2.4, E1/E3/E4/E5):
+///
+/// * A `<command-message>`/`<command-name>` header carrying the **namespaced** name.
+/// * `<command-args>` is present **iff** arguments were typed (E5 omits the line entirely).
+/// * A blank line, then the body with **every** `$ARGUMENTS` replaced by the whole argument string
+///   (E1, E3). With no arguments the token becomes the empty string (E5's `arg1=[]`).
+/// * A body with **no** token is emitted unchanged, and — only when arguments were typed — the
+///   line `ARGUMENTS: <args>` is appended after a blank line (E4). The no-token, no-args case is
+///   not covered by the capture; emitting nothing extra is the reading that follows from E4's
+///   "arguments were typed" trigger, and is stated here as the unobserved half.
+pub(crate) fn expand_plugin_command(
+    def: &crate::plugin_cmd::PluginCommandDef,
+    args: &str,
+) -> String {
+    let name = &def.name;
+    let mut block = format!(
+        "<command-message>{name}</command-message>\n<command-name>/{name}</command-name>"
+    );
+    if !args.is_empty() {
+        block.push_str(&format!("\n<command-args>{args}</command-args>"));
+    }
+    block.push_str("\n\n");
+    if def.body.contains(ARGUMENTS_TOKEN) {
+        block.push_str(&def.body.replace(ARGUMENTS_TOKEN, args));
+    } else {
+        block.push_str(&def.body);
+        if !args.is_empty() {
+            block.push_str(&format!("\n\nARGUMENTS: {args}"));
+        }
+    }
+    block
+}
+
 /// The observed bare-`/` line (`docs/spec/core/observation-sweep-noninteractive.md` §1.3).
 pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
 
@@ -77,15 +153,22 @@ pub(crate) fn interactive_builtins() -> impl Iterator<Item = &'static str> {
 // gated: the reply is only spoken by the interactive (tui) surface; a default-feature build has
 // no caller and `-D warnings` refuses a dead function. `test` keeps the registry check.
 #[cfg(any(test, feature = "tui"))]
-pub(crate) fn help_text() -> String {
+pub(crate) fn help_text(plugin_commands: &[String]) -> String {
     let names: Vec<&str> = jack_tui::slash_menu::names().collect();
+    // #535: the session's `--plugin-dir` commands, appended to the SAME list the menu renders
+    // (both come from `plugin_cmd::plugin_commands`), so `/help` and the menu advertise one set.
+    // The reference's own `/help` `custom-commands` tab was never observed (spec §4.4), so this
+    // is the #512 single-registry rule applied to plugin commands — a Jack design consequence,
+    // declared as such, not claimed as reference parity.
+    let mut all: Vec<&str> = names;
+    all.extend(plugin_commands.iter().map(String::as_str));
     format!(
         "/help — implemented: {}, plus loaded skills. Any other /word is refused by Jack \
          (named unimplemented); it is never sent to the model. The memory review queue is \
          /review-queue (formerly /review); /review now runs the bundled review skill. \
          Editing keys: ctrl+u deletes from the cursor back to the start of the line, \
          ctrl+left/ctrl+right move by word, Home/End jump to the start or end of the input.",
-        names.join(", ")
+        all.join(", ")
     )
 }
 
@@ -202,7 +285,7 @@ mod tests {
     #[test]
     fn model_is_a_builtin_and_help_names_it() {
         assert!(interactive_builtins().any(|name| name == "model"));
-        assert!(help_text().contains("/model"));
+        assert!(help_text(&[]).contains("/model"));
         // The non-interactive surface still resolves built-ins as skills only (#171 §1.3).
         assert_eq!(
             classify("/model", &[], true),
@@ -225,8 +308,8 @@ mod tests {
     fn the_memory_queue_is_review_queue_not_review() {
         assert!(interactive_builtins().any(|name| name == "review-queue"));
         assert!(!interactive_builtins().any(|name| name == "review"));
-        assert!(help_text().contains("/review-queue"));
-        assert!(help_text().contains("formerly /review"));
+        assert!(help_text(&[]).contains("/review-queue"));
+        assert!(help_text(&[]).contains("formerly /review"));
     }
 
     /// #530: `/help` names the editing keys that really work, so a reflex `Ctrl-U` on a long line
@@ -235,7 +318,7 @@ mod tests {
     /// (#371), which is exactly the kind of dead key the help must not advertise (#145/T-50).
     #[test]
     fn the_help_names_the_editing_keys_that_work() {
-        let help = help_text();
+        let help = help_text(&[]);
         assert!(
             help.contains("ctrl+u"),
             "the kill-to-line-start key is unnamed: {help}"
@@ -369,7 +452,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
             .into_iter()
             .map(str::to_string)
             .collect();
-        let help = help_text();
+        let help = help_text(&[]);
         let listed = help
             .split_once("implemented:")
             .and_then(|(_, rest)| rest.split_once(", plus loaded"))
@@ -389,5 +472,123 @@ Example: /orchestrate find all API endpoints and document their authentication m
             menu, builtins,
             "the menu and the interception table disagree"
         );
+    }
+
+    // ---- #535: `--plugin-dir` command dispatch ------------------------------------------------
+
+    fn def(name: &str, body: &str) -> crate::plugin_cmd::PluginCommandDef {
+        crate::plugin_cmd::PluginCommandDef {
+            name: name.to_string(),
+            body: body.to_string(),
+        }
+    }
+
+    /// The namespaced spelling is the ONLY one that resolves (spec §1, E1/E2/P8), and the
+    /// arguments are the whole remainder of the line — not just its first word.
+    #[test]
+    fn only_the_namespaced_spelling_resolves_a_plugin_command() {
+        let defs = vec![def("probe:cmd", "BODY $ARGUMENTS")];
+        // Namespaced, with arguments including SPACES — the whole tail is one argument string.
+        let block = resolve_plugin_command("/probe:cmd ALPHA BETA", &defs, true)
+            .expect("the namespaced spelling must resolve");
+        assert!(block.contains("<command-args>ALPHA BETA</command-args>"), "{block}");
+        assert!(block.contains("BODY ALPHA BETA"), "{block}");
+        // A BARE name never reaches a plugin command: it stays a built-in/skill lookup, which is
+        // what keeps the tables disjoint with no precedence rule (spec §4).
+        assert!(resolve_plugin_command("/cmd ALPHA", &defs, true).is_none());
+        // An unknown namespaced name is likewise unresolved, so the caller refuses as before.
+        assert!(resolve_plugin_command("/probe:nope", &defs, true).is_none());
+        // The doubled slash is the literal escape and must never resolve.
+        assert!(resolve_plugin_command("//probe:cmd", &defs, true).is_none());
+        // `--disable-slash-commands` empties the registry (§1.4), plugin commands included.
+        assert!(resolve_plugin_command("/probe:cmd", &defs, false).is_none());
+        // No plugin roots loaded at all → nothing to resolve, never a panic.
+        assert!(resolve_plugin_command("/probe:cmd", &[], true).is_none());
+    }
+
+    /// The exact turn block (spec §2): header, `<command-args>` iff args were typed, blank line,
+    /// body with EVERY `$ARGUMENTS` replaced.
+    #[test]
+    fn the_turn_block_matches_the_observed_shape() {
+        let with_args = expand_plugin_command(&def("probe:cmd", "A $ARGUMENTS and $ARGUMENTS"), "X");
+        assert_eq!(
+            with_args,
+            "<command-message>probe:cmd</command-message>\n\
+             <command-name>/probe:cmd</command-name>\n\
+             <command-args>X</command-args>\n\
+             \n\
+             A X and X",
+            "every occurrence is replaced, not just the first"
+        );
+        // No arguments: the token becomes empty AND `<command-args>` is omitted entirely.
+        let no_args = expand_plugin_command(&def("probe:cmd", "A [$ARGUMENTS]"), "");
+        assert_eq!(
+            no_args,
+            "<command-message>probe:cmd</command-message>\n\
+             <command-name>/probe:cmd</command-name>\n\
+             \n\
+             A []",
+        );
+        assert!(
+            !no_args.contains("<command-args>"),
+            "`<command-args>` must be absent when nothing was typed (E5): {no_args}"
+        );
+    }
+
+    /// A body WITHOUT the token is emitted unchanged, and the arguments are appended after a blank
+    /// line — only when arguments were actually typed (spec §2, E4).
+    #[test]
+    fn a_body_without_the_token_gets_the_arguments_appended() {
+        let with_args = expand_plugin_command(&def("probe:cmd", "DO THE THING"), "123");
+        assert!(
+            with_args.ends_with("DO THE THING\n\nARGUMENTS: 123"),
+            "the arguments must be appended after the body: {with_args}"
+        );
+        // With no arguments there is nothing to append, and no dangling `ARGUMENTS:` line.
+        let no_args = expand_plugin_command(&def("probe:cmd", "DO THE THING"), "");
+        assert!(no_args.ends_with("DO THE THING"), "{no_args}");
+        assert!(!no_args.contains("ARGUMENTS:"), "{no_args}");
+    }
+
+    /// Done-when 2 (#512): the menu and `/help` advertise the SAME set, and it is exactly the set
+    /// the dispatcher accepts. Adding a plugin command to one without the other fails here.
+    #[test]
+    fn the_menu_help_and_dispatcher_advertise_one_plugin_set() {
+        use std::collections::BTreeSet;
+
+        let defs = vec![def("jack-dev:claim", "c"), def("jack-dev:next", "n")];
+        let names: Vec<String> = defs.iter().map(|d| format!("/{}", d.name)).collect();
+
+        // The menu, merged exactly as the TUI merges it.
+        let menu: BTreeSet<String> = jack_tui::slash_menu::matches_with("/", &names)
+            .into_iter()
+            .collect();
+        for name in &names {
+            assert!(menu.contains(name), "the menu omits {name}: {menu:?}");
+        }
+
+        // `/help` lists them in the same `implemented:` clause the existing test parses.
+        let help = help_text(&names);
+        let listed = help
+            .split_once("implemented:")
+            .and_then(|(_, rest)| rest.split_once(", plus loaded"))
+            .map(|(names, _)| names)
+            .expect("the /help reply names its implemented commands");
+        let advertised: BTreeSet<String> = listed
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .collect();
+        assert!(
+            names.iter().all(|n| advertised.contains(n)),
+            "`/help` must advertise every plugin command: {help}"
+        );
+
+        // And the dispatcher accepts precisely the names the menu offers.
+        for name in &names {
+            assert!(
+                resolve_plugin_command(name, &defs, true).is_some(),
+                "the menu offers {name} but the dispatcher rejects it"
+            );
+        }
     }
 }
