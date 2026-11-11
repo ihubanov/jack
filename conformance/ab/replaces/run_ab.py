@@ -527,6 +527,16 @@ class Session:
 
 TOOL_LINE = re.compile(r"^- \[([^\]]+)\] (.*) \(([0-9.]+), ([^)]*)\)(.*)$")
 
+# #499: a row's lane is decided by its STABLE STATUS TOKEN, never by the sentence printed in front
+# of it. "HELD FOR REVIEW" is user-facing wording the renderer may reword at any time; keying a
+# classification on it means the classification silently inverts the day it changes. The tokens are
+# pinned as literals by the Rust test `the_held_marker_is_a_pinned_wire_token`, so a drift on either
+# side is a red build rather than a wrong number in an A/B report.
+#
+# The test is POSITIVE (committed must be proven), not "no held marker": a held-only marker would
+# fail open, since a row carrying no marker at all is indistinguishable from a committed one.
+COMMITTED_TOKEN = "[[SAGE:STATUS:committed]]"
+
 
 def find_transcript(config_dir, cwd, session_id):
     slug = cwd.replace("/", "-")
@@ -651,7 +661,7 @@ def parse_transcript(path):
                         "content": match.group(2),
                         "confidence": float(match.group(3)),
                         "domain": match.group(4),
-                        "status": "committed" if "HELD FOR REVIEW" not in match.group(5) else "held",
+                        "status": "committed" if COMMITTED_TOKEN in match.group(5) else "held",
                     })
             recalls.append({"query": query, "result_text": result_text, "ids": ids,
                             "tool_s": tool_s})
@@ -1398,6 +1408,23 @@ def cmd_self_test(args):
     match = TOOL_LINE.match(line)
     check("recall line parses", bool(match) and match.group(1) == "m-1"
           and match.group(2) == "The staging database listens on port 6433.")
+
+    # #499: the lane comes from the STATUS TOKEN, never from the sentence in front of it. Both
+    # directions are proven here so a reword cannot silently invert the classification.
+    def lane(row_tail):
+        return "committed" if COMMITTED_TOKEN in row_tail else "held"
+
+    check("committed token -> committed lane",
+          lane(" [[SAGE:STATUS:committed]]") == "committed")
+    check("held token -> held lane",
+          lane(" [HELD FOR REVIEW: proposed] [[SAGE:STATUS:proposed]]") == "held")
+    # The reword arm: the sentence is gone, the token is not — the lane must not change.
+    check("renamed prose, held token -> still held",
+          lane(" [PENDING CONSENSUS: proposed] [[SAGE:STATUS:proposed]]") == "held")
+    # The load-bearing arm: no token at all is NEVER committed. A held-only marker would fail open
+    # here and count a row awaiting review as durable.
+    check("no token -> not committed", lane(" [HELD FOR REVIEW: proposed]") == "held")
+    check("bare row -> not committed", lane("") == "held")
 
     print(f"self-test: {'PASS' if not failures else 'FAIL (' + ', '.join(failures) + ')'}")
     return 0 if not failures else 1

@@ -12,6 +12,36 @@ use serde_json::Value;
 /// has data for this query", never mistaking an empty store for a broken one.
 pub const MEMORY_SENTINEL: &str = "[[SAGE:MEMORY]]";
 
+/// The per-row status token: `<status>` carried as a machine-stable token on every rendered
+/// recall row.
+///
+/// #499: the gate's held-row guard used to key on the English prose `[HELD FOR REVIEW`, which
+/// coupled `ops/fresh-node-activation-gate.sh` to a user-facing sentence: a reword of either side
+/// silently disabled the guard, and — worse — silently *enabled* it in the wrong direction.
+/// This token is the machine-stable half. The wording may be rewritten freely
+/// ([`HELD_FOR_REVIEW_PROSE`] is the only place it lives) while a gate that keys on this token
+/// keeps classifying rows correctly.
+///
+/// **Why every row, not just held ones.** A held-only marker makes the guard fail *open*: a row
+/// with no marker is indistinguishable from a committed row, so dropping the marker would turn a
+/// held row into a counted durable store — the exact false green #499 exists to prevent. Carrying
+/// the status positively on every row means "no status token" is *unproven*, and an unproven row
+/// is not a durable store. Removal therefore REDs, as the issue requires.
+///
+/// The shape mirrors [`MEMORY_SENTINEL`] on purpose: both are tokens a reader can grep and a gate
+/// can compare, never prose.
+#[must_use]
+pub fn status_token(status: &str) -> String {
+    format!("[[SAGE:STATUS:{status}]]")
+}
+
+/// The human wording in front of a held row's status.
+///
+/// #499: this is the ONLY place the sentence lives. Nothing may key a decision on it — a gate that
+/// did would break silently the moment it was reworded, which is exactly the defect #499 names.
+/// Change this string freely; [`status_token`] is what carries meaning.
+pub const HELD_FOR_REVIEW_PROSE: &str = "HELD FOR REVIEW";
+
 /// One SAGE memory record (spec §2.3; fixture `sage-recall-envelope.json`).
 ///
 /// The full `status` and `source_kind` enumerations are **OPEN** in the spec, so those fields
@@ -205,10 +235,23 @@ impl RecallOutcome {
                 for r in &env.memories {
                     // #436 S3: a held (non-committed) record is marked so the model can never
                     // mistake a memory awaiting review for durable knowledge.
+                    //
+                    // #499: the row carries TWO things, and only one of them decides anything.
+                    // The sentence is for the model to read; `status_token` is what a gate keys
+                    // on. The token goes on EVERY row, committed ones included, because a
+                    // held-only marker fails open: a row with no token would be indistinguishable
+                    // from a durable one, so dropping the marker would make a held row count as
+                    // committed — the false green #499 exists to prevent. With the status carried
+                    // positively, "no token" means "unproven", and unproven is never a durable
+                    // store. The token is emitted last so the transcript still reads as English.
                     let marker = if r.status == "committed" {
-                        String::new()
+                        format!(" {}", status_token(&r.status))
                     } else {
-                        format!(" [HELD FOR REVIEW: {}]", r.status)
+                        format!(
+                            " [{HELD_FOR_REVIEW_PROSE}: {}] {}",
+                            r.status,
+                            status_token(&r.status)
+                        )
                     };
                     out.push_str(&format!(
                         "- [{}] {} ({:.3}, {}){}\n",
@@ -375,22 +418,74 @@ mod tests {
 
     /// #436 S3: a held (proposed) fact is VISIBLE in the rendered recall and marked, so it can
     /// never read as committed knowledge — and never silently vanish.
+    ///
+    /// #499: the row now carries BOTH halves — the sentence for the model and the token for a
+    /// gate. Both are asserted here so neither can be dropped by accident.
     #[test]
     fn a_proposed_record_renders_as_held() {
         let text = RecallOutcome::from_envelope(envelope(record("proposed"))).render();
         assert!(text.contains("a fact the gate held"), "{text}");
         assert!(text.contains("HELD FOR REVIEW: proposed"), "{text}");
         assert!(text.contains("held for review"), "{text}");
+        assert!(
+            text.contains(&status_token("proposed")),
+            "the stable token is missing: {text}"
+        );
     }
 
-    /// The marker is for held rows only: a committed fact must not be labelled as awaiting a
-    /// decision.
+    /// #499: the token is a WIRE CONTRACT, pinned as a literal. A gate keys on these exact bytes,
+    /// so changing them is a silent breakage rather than a visible one — this test makes it a
+    /// visible one. The prose is deliberately NOT pinned the same way: it may be reworded freely.
+    #[test]
+    fn the_held_marker_is_a_pinned_wire_token() {
+        assert_eq!(status_token("committed"), "[[SAGE:STATUS:committed]]");
+        assert_eq!(status_token("proposed"), "[[SAGE:STATUS:proposed]]");
+        // Distinct from the data sentinel: "the node has data" is a different question from "what
+        // is this row's status", and they must not share a token.
+        assert_ne!(status_token("proposed"), MEMORY_SENTINEL);
+    }
+
+    /// #499: **every** row carries its status, and exactly one token per row — so a gate classifies
+    /// by reading a token rather than by trusting a sentence, and a row with no token at all is
+    /// unproven rather than silently counted as committed.
+    #[test]
+    fn every_row_carries_exactly_one_status_token() {
+        let mut env = envelope(record("proposed"));
+        env.memories.push(record("committed"));
+        env.total_count = 2;
+        let text = RecallOutcome::from_envelope(env).render();
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("- [")).collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        for row in &rows {
+            assert_eq!(
+                row.matches("[[SAGE:STATUS:").count(),
+                1,
+                "every row carries exactly one status token: {row}"
+            );
+        }
+        assert_eq!(
+            text.matches(&status_token("proposed")).count(),
+            1,
+            "the held row is marked held: {text}"
+        );
+        assert_eq!(
+            text.matches(&status_token("committed")).count(),
+            1,
+            "the committed row is marked committed: {text}"
+        );
+    }
+
+    /// The prose still marks a held row for the model, and a committed row is still not labelled as
+    /// awaiting a decision — the #436 S3 guarantee is unchanged by #499.
     #[test]
     fn a_committed_record_is_not_marked_held() {
         let text = RecallOutcome::from_envelope(envelope(record("committed"))).render();
         assert!(text.contains("a fact the gate held"), "{text}");
         assert!(!text.contains("HELD FOR REVIEW"), "{text}");
         assert!(!text.contains("held for review"), "{text}");
+        // The token is present — that is how it reads as committed — but never the held one.
+        assert!(text.contains(&status_token("committed")), "{text}");
+        assert!(!text.contains(&status_token("proposed")), "{text}");
     }
 
     /// #498: a zero-result committed recall must still carry the held-queue count. The window in

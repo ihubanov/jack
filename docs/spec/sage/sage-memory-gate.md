@@ -352,6 +352,28 @@ a held memory), and **appends** those rows, marked `[HELD FOR REVIEW: proposed]`
 in `filter_note`. They are never presented as committed knowledge. If the second query fails, the
 recall says so; it is never a silent zero.
 
+**Every row carries a status token, and that token is what a gate decides on (#499).** Each
+rendered row ends with `[[SAGE:STATUS:<status>]]`, held and committed rows alike:
+
+```
+- [m1] a committed fact (0.900, home.facts) [[SAGE:STATUS:committed]]
+- [m2] a held fact (0.900, home.facts) [HELD FOR REVIEW: proposed] [[SAGE:STATUS:proposed]]
+```
+
+The English in front of it is for the reading model and may be reworded at any time; nothing may
+key a decision on it. `ops/fresh-node-activation-gate.sh`'s `recall_committed` once counted a
+recall hit as durable by the *absence* of the literal `[HELD FOR REVIEW`, which coupled the gate to
+a user-facing sentence: a reword would have silently counted a row awaiting review as a durable
+store. It now requires the **presence** of the committed token.
+
+The test is positive rather than "no held marker", and that is deliberate. A held-only marker
+fails **open**: a row carrying no marker is indistinguishable from a committed one, so dropping
+the marker would turn a held row into a counted durable store. With the status carried on every
+row, a row with no token is *unproven*, and unproven is never a durable store. `status_token`'s
+literal form is pinned by the Rust test `the_held_marker_is_a_pinned_wire_token` so a drift on
+either side is a red build, and the gate's `--self-test` proves both directions from synthetic
+envelopes: a renamed sentence keeps the held verdict, and a removed token reds.
+
 **The held lane is a ranking, so it is not the list (#498).** That second query is a similarity
 read with a top-K window; a `proposed` row that does not rank for *this* query is not returned even
 though it is still in the store. So the recall also asks the node's own review queue
