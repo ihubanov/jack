@@ -242,6 +242,10 @@ fn a_background_child_leaves_a_start_and_an_end_line_naming_its_spawn() {
         .lines()
         .filter(|l| l.contains(" subagent-bg-end "))
         .collect();
+    let delivered: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(" subagent-report-delivered "))
+        .collect();
 
     // A: the START line exists. This is the half whose absence made "the child never ran" the
     // correct reading of the log, so its absence must fail loudly and name the log.
@@ -295,6 +299,38 @@ fn a_background_child_leaves_a_start_and_an_end_line_naming_its_spawn() {
         ends[0].contains("cancelled=false"),
         "an ordinary finish must not read as cancelled: {}",
         ends[0]
+    );
+
+    // The DELIVERY line: the one that says the report reached the LEAD, not merely that the child
+    // finished. `subagent-bg-end` fires before `channel.notify`, so without this the field report's
+    // complaint — a delivered report indistinguishable from one that never arrived — stands.
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the report was delivered but left {} `subagent-report-delivered` line(s), expected \
+         exactly 1 (#501 A). A folded report must be provable from the log alone.\nlog:\n{log}",
+        delivered.len()
+    );
+    assert_eq!(
+        field(delivered[0], "spawn_id="),
+        spawn_id,
+        "the delivered line names a DIFFERENT spawn than the start/end pair.\n\
+         start:     {}\ndelivered: {}",
+        starts[0],
+        delivered[0]
+    );
+    assert!(
+        delivered[0].contains("outcome=ok"),
+        "the delivered line must read `outcome=ok`: {}",
+        delivered[0]
+    );
+    assert!(
+        field(delivered[0], "report_chars=")
+            .parse::<usize>()
+            .unwrap_or(0)
+            > 0,
+        "the delivered line reports no report size: {}",
+        delivered[0]
     );
 
     // The END line reports the report's SIZE, so a delivered-but-empty report is distinguishable
