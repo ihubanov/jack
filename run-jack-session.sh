@@ -1,16 +1,116 @@
 #!/usr/bin/env bash
 # Launch a Jack dev session.
+#
+# TWO ARMS (#533), selected PER LANE by JACK_LANE_LAUNCHER:
+#   claude-local  DEFAULT. Today's invocation, byte-identical to before #533, so no lane that
+#                 has not opted in is affected.
+#   jack          The lane runs on the JACK BINARY itself: Jack's own permission flag (#143),
+#                 the lane's own worktree as cwd, --name/--plugin-dir/--add-dir, and a trusted
+#                 workspace (#188).
+#
+# Move ONE lane onto Jack (the flag is per invocation, and one invocation is one lane):
+#   JACK_LANE_LAUNCHER=jack ./run-jack-session.sh jack-core
+# Undo it by unsetting the variable: nothing on disk keeps a lane on Jack, so the move is
+# reversible by construction rather than by a cleanup step.
+#
+# Dry run - print the fully resolved command and exit WITHOUT executing it (no model turn, no
+# network, no terminal):
+#   JACK_LAUNCH_DRY_RUN=1 ./run-jack-session.sh jack-core
+# Offline self-check of BOTH arms through that same dry run (runs in CI, see .gitlab-ci.yml):
+#   ./run-jack-session.sh --self-test
+#
 #  - names it (CLAUDE_CODE_SESSION_NAME + --name) so /peers and herdr show the role
 #  - gives it its OWN SAGE principal via JACK_SAGE_ROLE. Without this every session in this
 #    folder signs as the default 'orchestrator' (recipeClientFromAppState.ts:72), so all five
 #    share ONE signing lane and contend on the fence ("Signing key temporarily held").
 #  - attaches to the already-running shared SAGE node instead of booting its own
-#    (BEAST_SAGE_AUTOSTART=0) when JACK_SHARED_SAGE=1 and a node is up.
+#    (BEAST_SAGE_AUTOSTART=0) when JACK_SHARED_SAGE=1 and a node is up. *** claude-local arm
+#    only: BEAST_SAGE_* is a claude-local-only env family and must not leak into the Jack arm.
 # Usage: ./run-jack-session.sh <session-name>   e.g. ./run-jack-session.sh jack-core
 set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+ROOT="$(cd "$(dirname "$SELF")" && pwd)"
+SELF="$ROOT/$(basename "$SELF")"
+
+# ---------------------------------------------------------------------------------------------
+# #533 item 3: the launcher's own offline assertion. Drives BOTH arms through the SAME dry run -
+# opt-in unset, then opt-in set for the same lane name - and exits non-zero unless each resolves
+# to its expected shape. No model turn, no network, no terminal, no worktree: it only exercises
+# argument resolution, so it is safe in CI and costs nothing.
+# ---------------------------------------------------------------------------------------------
+if [[ "${1:-}" == "--self-test" ]]; then
+  shift
+  checks=0
+  failures=0
+  ok()   { checks=$((checks + 1)); printf 'self-test ok   %s\n' "$1"; }
+  fail() { checks=$((checks + 1)); failures=$((failures + 1)); printf 'self-test FAIL %s\n' "$1" >&2; }
+  # Substring assertions over the dry-run text. A shape check must be able to FAIL, so each arm
+  # is asserted for what it MUST carry and for what it must NOT.
+  has()   { case "$2" in *"$3"*) ok "$1" ;; *) fail "$1 (missing: $3)" ;; esac; }
+  lacks() { case "$2" in *"$3"*) fail "$1 (unexpected: $3)" ;; *) ok "$1" ;; esac; }
+
+  # A lane name with no worktree under $ROOT/../jack-wt, so the run never `cd`s anywhere.
+  lane='zz-self-test-lane'
+  other='zz-self-test-other-lane'
+  # A fixed binary path, so the expected first token does not depend on what PATH holds.
+  test_bin='/nonexistent/self-test/jack'
+
+  default_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER= bash "$SELF" "$lane")"
+  jack_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$SELF" "$lane")"
+  other_out="$(JACK_LAUNCH_DRY_RUN=1 bash "$SELF" "$other")"
+
+  # --- default arm: today's claude-local invocation -------------------------------------------
+  has   'default arm resolves the claude-local runner' "$default_out" 'claude-local/run.sh'
+  has   'default arm keeps --beast-sage'               "$default_out" '--beast-sage'
+  has   'default arm keeps --dangerously-skip-permissions' "$default_out" '--dangerously-skip-permissions'
+  has   'default arm keeps --name/--plugin-dir/--add-dir'  "$default_out" '--add-dir'
+  lacks 'default arm carries no Jack permission flag'  "$default_out" '--no-guardrails'
+  lacks 'default arm carries no trust pre-step'        "$default_out" '# pre:'
+  has   'default arm keeps the claude-local env family' "$default_out" 'CLAUDE_CODE_SESSION_NAME'
+
+  # --- jack arm: Jack's own surface -------------------------------------------------------------
+  has   'jack arm resolves the Jack binary'            "$jack_out" "$test_bin"
+  has   'jack arm carries Jack permission flag'        "$jack_out" '--no-guardrails'
+  has   'jack arm carries --name'                      "$jack_out" '--name'
+  has   'jack arm carries --plugin-dir'                "$jack_out" '--plugin-dir'
+  has   'jack arm carries --add-dir'                   "$jack_out" '--add-dir'
+  has   'jack arm trusts the workspace first'          "$jack_out" '# pre:'
+  lacks 'jack arm carries no --beast-sage'             "$jack_out" '--beast-sage'
+  lacks 'jack arm carries no --dangerously-skip-permissions' "$jack_out" '--dangerously-skip-permissions'
+  lacks 'jack arm leaks no CLAUDE_CODE_SESSION_NAME'   "$jack_out" 'CLAUDE_CODE_SESSION_NAME'
+  lacks 'jack arm leaks no BEAST_SAGE_*'               "$jack_out" 'BEAST_SAGE_'
+
+  # --- reversibility: the two arms are distinct, and an un-opted lane stays on claude-local ----
+  if [[ "$default_out" == "$jack_out" ]]; then
+    fail 'the two arms resolve to DIFFERENT commands'
+  else
+    ok 'the two arms resolve to DIFFERENT commands'
+  fi
+  has 'a second, un-opted lane is still claude-local'   "$other_out" 'claude-local/run.sh'
+  lacks 'a second, un-opted lane is not on Jack'        "$other_out" '--no-guardrails'
+
+  if [[ "$failures" -ne 0 ]]; then
+    printf 'SELF-TEST FAIL - %d of %d checks failed\n' "$failures" "$checks" >&2
+    exit 1
+  fi
+  printf 'SELF-TEST ok - %d checks\n' "$checks"
+  exit 0
+fi
+
 NAME="${1:?usage: ./run-jack-session.sh <session-name>   (e.g. jack-architect, jack-core)}"; shift || true
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_LOCAL_RUN="${CLAUDE_LOCAL_RUN:-$ROOT/../claude-local/run.sh}"
+JACK_BIN="${JACK_BIN:-jack}"
+
+# Which program this lane launches (#533). Default is today's: claude-local.
+LANE_LAUNCHER="${JACK_LANE_LAUNCHER:-claude-local}"
+case "$LANE_LAUNCHER" in
+  claude-local|jack) ;;
+  *)
+    echo "run-jack-session: unknown JACK_LANE_LAUNCHER '$LANE_LAUNCHER' (want 'claude-local' or 'jack')" >&2
+    exit 1 ;;
+esac
+DRY_RUN="${JACK_LAUNCH_DRY_RUN:-0}"
 
 # Worktree isolation (plan section 11): each coding session gets its OWN git worktree so
 # five agents never share one working tree and branch. Without this, one session's
@@ -32,48 +132,133 @@ if [ -d "$WT" ]; then
   esac
 fi
 
-export CLAUDE_CODE_SESSION_NAME="$NAME"
+# SAGE identity is common to both arms: it is what gives the lane its own signing principal.
 export JACK_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
 export JACK_SESSION="$NAME"
-export BEAST_SAGE_MSG_BUS=1
+ENV_NAMES=(JACK_SAGE_ROLE JACK_SESSION)
+if [[ "$LANE_LAUNCHER" == "claude-local" ]]; then
+  # claude-local-only env (#533 item 2): NEVER exported on the Jack arm.
+  export CLAUDE_CODE_SESSION_NAME="$NAME"
+  export BEAST_SAGE_MSG_BUS=1
+  ENV_NAMES+=(CLAUDE_CODE_SESSION_NAME BEAST_SAGE_MSG_BUS)
+fi
+
 # NORMALIZED on purpose. This used to be "$ROOT/../claude-local", which expands to
-# .../tools/jack/../claude-local — a path with `..` still in it. clean-room-guard.sh compares
+# .../tools/jack/../claude-local - a path with `..` still in it. clean-room-guard.sh compares
 # it to the tool's path with a literal startswith(), so no real path ever matched and the guard
 # was INERT for as long as this line has existed: a session could Read the reference source and
 # nothing stopped it. The guard now re-normalizes defensively too, but a hook should not be
 # handed a path shape it has to repair. Verified 2026-10-12 by negative control.
-export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$(cd "$ROOT/../claude-local" && pwd)}"
+#
+# Guarded on existence (#533): the JACK arm must be launchable on a host with no claude-local
+# checkout at all, so a missing reference tree is not a launch failure - there is then simply
+# no tree for the clean-room guard to protect.
+if [ -d "$ROOT/../claude-local" ]; then
+  export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$(cd "$ROOT/../claude-local" && pwd)}"
+  ENV_NAMES+=(JACK_REFERENCE_TREE)
+fi
 
 # The #106 redaction externalised the GitLab host out of ops/jack_ops.py. run.sh is a CONSUMER:
 # supply GITLAB_API here (derived from the unpublished credential file) so the ops tooling never
 # falls back to the placeholder. RULE (plan): every value a redaction externalises must be named
 # with its consumer and that consumer proven to still run.
+#
+# `|| true` is load-bearing (#533): this script runs under `set -euo pipefail`, and on a host with
+# NO credential file the first `grep` exits 2. Under `pipefail` that makes the whole pipeline fail,
+# the ASSIGNMENT then inherits the failure, and `errexit` kills the launcher before it prints a
+# single line - a silent exit 1. It went unnoticed because every dev host has ~/.git-credentials;
+# a CI runner does not, which is where the #533 self-test now runs. Behaviour is otherwise
+# identical: with a credential file the same host is derived, and without one there is simply
+# nothing to derive, which is what the `[ -n ]` below already expressed.
 if [ -z "${GITLAB_API:-}" ]; then
-  _gl_host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
-              | grep -E 'gitlab|^gl-' | head -1)"
-  [ -n "$_gl_host" ] && export GITLAB_API="https://${_gl_host}/api/v4"
+  _gl_host="$( { grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null || true; } | sed 's/^@//' \
+              | { grep -E 'gitlab|^gl-' || true; } | head -1 || true)"
+  [ -n "$_gl_host" ] && export GITLAB_API="https://${_gl_host}/api/v4" || true
 fi
 
-# Attach to a shared node if one is already listening (avoids 5x `sage serve`).
-if [[ "${JACK_SHARED_SAGE:-1}" == "1" ]] && curl -sf -m 2 http://127.0.0.1:8099/health >/dev/null 2>&1; then
+# Attach to a shared node if one is already listening (avoids 5x `sage serve`). claude-local arm
+# only: it sets a BEAST_SAGE_* variable, which item 2 forbids on the Jack arm.
+#
+# SKIPPED ON A DRY RUN (#533 item 3): this is a network probe, and the assertion must need no
+# network. Its outcome is host state, not argument resolution, so a dry run omits it deliberately -
+# `BEAST_SAGE_AUTOSTART` then does not appear in the printed env line.
+if [[ "$LANE_LAUNCHER" == "claude-local" ]] \
+   && [[ "$DRY_RUN" != "1" ]] \
+   && [[ "${JACK_SHARED_SAGE:-1}" == "1" ]] \
+   && curl -sf -m 2 http://127.0.0.1:8099/health >/dev/null 2>&1; then
   export BEAST_SAGE_AUTOSTART=0
+  ENV_NAMES+=(BEAST_SAGE_AUTOSTART)
 fi
 
 # Operator decision (2026-10-04): the fleet runs unattended and stalled on permission prompts
 # for routine read-only commands. JACK_SKIP_PERMS=0 restores prompting.
 # Verified: PreToolUse hooks run BEFORE the permission check (toolExecution.ts:811 vs :937),
 # so the clean-room guard and main-protect STILL fire under this flag.
+#
+# The flag NAME differs per arm because the programs differ (#143): claude-local takes
+# --dangerously-skip-permissions, Jack takes --no-guardrails. This is precisely why pointing
+# CLAUDE_LOCAL_RUN at a Jack binary was never a Jack launch path.
 PERM_ARGS=()
 if [[ "${JACK_SKIP_PERMS:-1}" == "1" ]]; then
-  PERM_ARGS+=(--dangerously-skip-permissions)
+  if [[ "$LANE_LAUNCHER" == "jack" ]]; then
+    PERM_ARGS+=(--no-guardrails)
+  else
+    PERM_ARGS+=(--dangerously-skip-permissions)
+  fi
 fi
 
 # Cross-tree scope: a session in its own worktree still needs the main tree (plan, ops) and its
-# siblings (coordination). Those are outside its project root — a gate separate from
-# --dangerously-skip-permissions — so without --add-dir each such read stalls.
-exec "$CLAUDE_LOCAL_RUN" --beast-sage \
-  --plugin-dir "$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev" \
-  --name "$NAME" \
-  --add-dir "$ROOT" "$ROOT/../jack-wt" \
-  "${PERM_ARGS[@]}" \
-  "$@"
+# siblings (coordination). Those are outside its project root - a gate separate from the
+# permission bypass - so without --add-dir each such read stalls.
+PLUGIN_DIR="$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev"
+
+ARGV=()
+PRE=()
+if [[ "$LANE_LAUNCHER" == "jack" ]]; then
+  # #188: trust is a property of the DIRECTORY and is resolved strictly BEFORE any permission
+  # flag, so the lane worktree must be trusted by a separate pre-step - it records the cwd and
+  # exits, it does not start a session. Idempotent: an already-trusted worktree is unchanged.
+  PRE=("$JACK_BIN" --trust-workspace)
+  ARGV=("$JACK_BIN")
+  ARGV+=("${PERM_ARGS[@]}")
+  ARGV+=(--plugin-dir "$PLUGIN_DIR")
+  # NOTE (#533, measured in the source, recorded here so nobody re-reads it as working): on an
+  # INTERACTIVE launch (`cli.prompt.is_none()` without `--input-format stream-json`) Jack does
+  # not carry `--name` into the session - `interactive::run_interactive` is not passed it
+  # (crates/jack-cli/src/main.rs:1688-1707), the flag is announced as ignored (main.rs:1848),
+  # and this launch binds no peer inbox (crates/jack-cli/src/interactive.rs:1182-1185). It is
+  # passed anyway because the issue's Done-when names it and it is accepted; lane identity on
+  # this arm today comes from JACK_SESSION/JACK_SAGE_ROLE, not from this flag.
+  ARGV+=(--name "$NAME")
+  ARGV+=(--add-dir "$ROOT" "$ROOT/../jack-wt")
+  ARGV+=("$@")
+else
+  ARGV=("$CLAUDE_LOCAL_RUN" --beast-sage)
+  ARGV+=(--plugin-dir "$PLUGIN_DIR")
+  ARGV+=(--name "$NAME")
+  ARGV+=(--add-dir "$ROOT" "$ROOT/../jack-wt")
+  ARGV+=("${PERM_ARGS[@]}")
+  ARGV+=("$@")
+fi
+
+# Dry run (#533 item 1): print the resolved command on stdout and execute nothing. cwd is printed
+# because it IS part of the resolution (a worktree lane resolves to that worktree), and the env
+# line prints NAMES only - never values - so the assertion can prove the claude-local env family
+# does not leak into the Jack arm without echoing any secret.
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "# arm: $LANE_LAUNCHER"
+  echo "# cwd: $(pwd)"
+  echo "# env: ${ENV_NAMES[*]:-}"
+  if [[ -n "${PRE[*]:-}" ]]; then
+    echo "# pre: ${PRE[*]}"
+  fi
+  printf '%q ' "${ARGV[@]}"
+  echo
+  exit 0
+fi
+
+if [[ -n "${PRE[*]:-}" ]]; then
+  "${PRE[@]}"
+fi
+
+exec "${ARGV[@]}"

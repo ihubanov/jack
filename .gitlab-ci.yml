@@ -230,6 +230,27 @@ gate-wiring:
     - bash conformance/gates/gate-wiring/gated-test-files.sh --self-test
     - bash conformance/gates/gate-wiring/gated-test-files.sh
 
+# #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
+# claude-local still the default. The whole risk of that change sits in one property: a lane that
+# did NOT opt in must still resolve to exactly today's invocation. Nothing else in this pipeline
+# can observe a shell script's argument resolution, so the launcher carries its own offline
+# assertion (`--self-test`) and this job runs it — otherwise the assertion exists and nothing
+# invokes it, which is the #194 failure mode one level over.
+#
+# It is fully OFFLINE by construction and needs no model turn: every check goes through the
+# launcher's `JACK_LAUNCH_DRY_RUN=1` path, which prints the resolved command and executes nothing.
+# The shared-SAGE health probe is skipped in that mode for the same reason (it is a network call).
+# bash only — no compilation, no rust, no node — so it runs on the same rust image as the rest of
+# the lint stage and costs a fraction of a second.
+launcher-arms:
+  cache: { key: "launcher-arms", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  script:
+    - bash --version
+    - bash ./run-jack-session.sh --self-test
+
 # #477 — the early-blocking-red watcher SHIPPED (`ops/ci-watch.py`) and nothing ran it: 0 mentions of
 # `ci-watch.py` in any job trace on main 9a2210f7 (pipeline 8828; jobs 178076, 178090, 178102 all
 # searched). The tool written to stop "a blocking job red for 15 minutes behind a green badge" was
