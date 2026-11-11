@@ -232,8 +232,29 @@ impl ReviewClient {
     /// [`SageError::Malformed`] when the shape does not parse. An unreadable body is an error,
     /// never an empty queue.
     pub fn queue(&self, limit: usize) -> Result<ReviewQueue, SageError> {
+        self.queue_page(limit, None)
+    }
+
+    /// One page of held memories, continuing from `cursor` when the node returned one.
+    ///
+    /// The route's continuation parameter is `cursor` (`?limit=N[&cursor=…]`, module docs above).
+    /// The cursor is an opaque node value, so it is percent-encoded rather than trusted in a URL.
+    ///
+    /// A body that is not the node's queue shape is [`SageError::Malformed`], **never** an empty
+    /// queue: every field below is `#[serde(default)]`, so a bare `{}` (a wrong route, a proxy
+    /// error page that happens to parse) would otherwise read as "0 held rows" — the exact false
+    /// reassurance this surface exists to prevent (#498).
+    ///
+    /// # Errors
+    ///
+    /// As [`queue`](Self::queue).
+    pub fn queue_page(&self, limit: usize, cursor: Option<&str>) -> Result<ReviewQueue, SageError> {
         let limit = limit.clamp(1, REVIEW_MAX_VISIBLE);
-        let path = format!("{REVIEW_QUEUE_PATH}?limit={limit}");
+        let mut path = format!("{REVIEW_QUEUE_PATH}?limit={limit}");
+        if let Some(cursor) = cursor.filter(|c| !c.is_empty()) {
+            path.push_str("&cursor=");
+            path.push_str(&path_segment(cursor));
+        }
         let url = format!("{}{path}", self.endpoint);
         let headers = self.operator_headers(&url)?;
         let sent = http::request_timeout(&url, "GET", &headers, &[], self.timeout);
@@ -247,7 +268,35 @@ impl ReviewClient {
                 "sage_review",
             ));
         }
-        serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_review".into(),
+                detail: format!("parse review-queue response: {e}"),
+            })?;
+        // The node always serialises `items` beside `count`. A nil Go slice serialises as `null`,
+        // which is a legitimate empty page; anything else is not this route's answer. Without
+        // this check a foreign `{}` parses (all fields default) as "0 held rows".
+        match value.get("items") {
+            Some(serde_json::Value::Array(_)) => {}
+            Some(serde_json::Value::Null) => {
+                value["items"] = serde_json::Value::Array(Vec::new());
+            }
+            Some(_) => {
+                return Err(SageError::Malformed {
+                    tool: "sage_review".into(),
+                    detail: "review-queue response has a non-array `items` field".into(),
+                });
+            }
+            None => {
+                return Err(SageError::Malformed {
+                    tool: "sage_review".into(),
+                    detail: "review-queue response has no `items` field — not the node's queue \
+                             shape, so it must not read as an empty queue"
+                        .into(),
+                });
+            }
+        }
+        serde_json::from_value(value).map_err(|e| SageError::Malformed {
             tool: "sage_review".into(),
             detail: format!("parse review-queue response: {e}"),
         })

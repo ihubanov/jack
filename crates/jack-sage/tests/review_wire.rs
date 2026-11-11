@@ -194,6 +194,56 @@ fn a_reject_sends_the_reject_word() {
     assert_eq!(body["decision"], "reject");
 }
 
+/// #498: every held field is `serde(default)`, so a body that is not the queue shape would parse
+/// as an empty queue and tell the operator "nothing is held". That is the false reassurance this
+/// surface exists to prevent; an unexpected body is a loud malformed error instead.
+#[test]
+fn an_unexpected_queue_body_is_malformed_not_an_empty_queue() {
+    let (endpoint, _rx) = spawn_capturing_mock(200, r#"{"ok":true}"#);
+    let err = ReviewClient::new(endpoint)
+        .queue(50)
+        .expect_err("a body without `items` is not the node's queue");
+    assert!(matches!(err, SageError::Malformed { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("no `items`"),
+        "the reason must name the missing field: {err}"
+    );
+}
+
+/// A Go nil slice serialises as `null`; that is a legitimate EMPTY page, not a malformed one.
+#[test]
+fn a_null_items_page_is_an_empty_queue() {
+    let (endpoint, _rx) =
+        spawn_capturing_mock(200, r#"{"gate":{"enabled":true},"items":null,"count":0}"#);
+    let queue = ReviewClient::new(endpoint)
+        .queue(50)
+        .expect("null items is an empty page");
+    assert!(!queue.holds_any());
+}
+
+/// #498: a continuation cursor is part of the route's contract and must reach the node
+/// percent-encoded — never dropped, so a long queue can be enumerated page by page.
+///
+/// The cursor carries a space on purpose: it is a byte the query must escape, and unlike an
+/// encoded path separator it is not an internal-URL shape (the publication scan reds those).
+#[test]
+fn the_queue_cursor_is_forwarded_percent_encoded() {
+    let (endpoint, rx) = spawn_capturing_mock(
+        200,
+        r#"{"gate":{"enabled":true},"items":[],"count":0,"next_cursor":"next page"}"#,
+    );
+    ReviewClient::new(endpoint)
+        .queue_page(5, Some("a b"))
+        .expect("the page parses");
+    let req = rx.recv().expect("one request captured");
+    assert!(
+        req.head
+            .starts_with("GET /v1/dashboard/memory/review-queue?limit=5&cursor=a%20b "),
+        "the cursor must be forwarded, escaped: {}",
+        req.head.lines().next().unwrap_or("")
+    );
+}
+
 #[test]
 fn a_disabled_gate_is_reported_not_an_empty_queue() {
     let (endpoint, _rx) =

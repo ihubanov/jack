@@ -375,8 +375,9 @@ pub(crate) const SAGE_RECALL_DESCRIPTION: &str = concat!(
     "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
     "only at the turn end, so they are not recallable yet. A write the memory judge holds for ",
     "review is returned only from the held lane and only when it ranks among the top-K held rows, ",
-    "never unconditionally, so its absence is not proof it was dropped. A zero-result answer is a ",
-    "distinct empty store; only a node that could not be asked is reported as an error."
+    "never unconditionally, so its absence is not proof it was dropped: the recall reports how ",
+    "many rows are held and `/review-queue` lists every one. A zero-result answer is a distinct ",
+    "empty store; only a node that could not be asked is reported as an error."
 );
 
 /// The `sage_recall` input schema (spec §2.1).
@@ -2029,16 +2030,36 @@ fn review_client() -> Result<jack_sage::ReviewClient, String> {
         .ok_or_else(|| "SAGE node unavailable — no node address is configured".to_string())
 }
 
-/// One held-memory page rendered as text (#436 S2). An empty queue says so explicitly; a node
-/// that could not be read is an `Err`, never a confident zero.
+/// How many node pages one `/review-queue` listing will follow. The node clamps one page to
+/// [`REVIEW_MAX_VISIBLE`](jack_sage::REVIEW_MAX_VISIBLE); the bound keeps a misbehaving cursor
+/// from looping forever, and the listing still says rows remain when it stops early.
+const MAX_REVIEW_QUEUE_PAGES: usize = 64;
+
+/// The full held-memory listing (#436 S2, #498). Every visible row the node enumerates, page by
+/// page, rendered as text. An empty queue says so explicitly; a node that could not be read is
+/// an `Err`, never a confident zero.
 ///
 /// # Errors
 ///
-/// The reason the queue could not be read (unreachable node, encrypted dashboard, no route).
+/// The reason the queue could not be read (unreachable node, encrypted dashboard, no route, or a
+/// body that is not the node's queue shape).
 pub(crate) fn review_list(limit: usize) -> Result<String, String> {
-    let queue = review_client()?
-        .queue(limit)
-        .map_err(|err| err.to_string())?;
+    let client = review_client()?;
+    let mut queue = client.queue(limit).map_err(|err| err.to_string())?;
+    let mut pages = 1;
+    while let Some(cursor) = queue.next_cursor.clone().filter(|c| !c.is_empty()) {
+        if pages >= MAX_REVIEW_QUEUE_PAGES {
+            break;
+        }
+        let page = client
+            .queue_page(limit, Some(&cursor))
+            .map_err(|err| err.to_string())?;
+        queue.items.extend(page.items);
+        // `count` is the node's per-page visible count; the total is the rows we now hold.
+        queue.count = queue.items.len();
+        queue.next_cursor = page.next_cursor;
+        pages += 1;
+    }
     Ok(render_review_queue(&queue))
 }
 
@@ -2190,8 +2211,13 @@ fn render_review_queue(queue: &jack_sage::ReviewQueue) -> String {
     out
 }
 
-/// One held row: `id [type · domain] held <when>` / the payload / why / the two decisions.
+/// One held row: `id [type · domain] held <age> ago` / the payload / why / the two decisions.
 fn render_held_item(item: &jack_sage::HeldItem) -> String {
+    render_held_item_at(item, now_epoch_seconds())
+}
+
+/// [`render_held_item`] against a fixed clock, so the age wording is testable.
+fn render_held_item_at(item: &jack_sage::HeldItem, now_epoch_s: i64) -> String {
     let kind = if item.memory_type.is_empty() {
         "memory"
     } else {
@@ -2202,10 +2228,15 @@ fn render_held_item(item: &jack_sage::HeldItem) -> String {
     } else {
         &item.domain_tag
     };
-    let held = if item.held_at.is_empty() {
-        String::new()
-    } else {
-        format!(" · held {}", item.held_at)
+    // #498: the operator sees how long the row has waited, not an RFC 3339 string to subtract by
+    // hand. An unreadable time is named; no age is invented.
+    let held = match (
+        item.held_at.is_empty(),
+        held_age(&item.held_at, now_epoch_s),
+    ) {
+        (true, _) => String::new(),
+        (false, Some(age)) => format!(" · held {age} ago"),
+        (false, None) => format!(" · held {}", item.held_at),
     };
     let body = if item.content_unavailable {
         "(the payload cannot be read on this node; the node refuses a decision until it can)"
@@ -2230,6 +2261,91 @@ fn render_held_item(item: &jack_sage::HeldItem) -> String {
         // exactly why the raw one must stay visible here.
         item.p_yes
     )
+}
+
+/// Seconds since the Unix epoch for "now", the clock the queue listing ages rows against.
+fn now_epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The age of one held row in words, from the node's RFC 3339 `held_at` and a reference time.
+/// `None` when `held_at` is absent or not RFC 3339 — the caller shows the raw value (or nothing)
+/// rather than inventing an age.
+fn held_age(held_at: &str, now_epoch_s: i64) -> Option<String> {
+    let held_epoch_s = parse_rfc3339_seconds(held_at)?;
+    Some(format_age(now_epoch_s.saturating_sub(held_epoch_s).max(0)))
+}
+
+/// A compact human duration: `42s`, `7m`, `3h 12m`, `5d 2h`.
+fn format_age(seconds: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 86_400;
+    if seconds < MINUTE {
+        format!("{seconds}s")
+    } else if seconds < HOUR {
+        format!("{}m", seconds / MINUTE)
+    } else if seconds < DAY {
+        format!("{}h {}m", seconds / HOUR, (seconds % HOUR) / MINUTE)
+    } else {
+        format!("{}d {}h", seconds / DAY, (seconds % DAY) / HOUR)
+    }
+}
+
+/// Parse the RFC 3339 timestamp the node serialises for `time.Time` into seconds since the Unix
+/// epoch. Accepts `Z` or `±HH:MM` and an optional fractional second. Returns `None` for anything
+/// else; there is no lenient fallback, because a guessed age would be a fabricated observation.
+fn parse_rfc3339_seconds(timestamp: &str) -> Option<i64> {
+    let timestamp = timestamp.trim();
+    let (date, rest) = timestamp.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, offset_s) =
+        if let Some(clock) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+            (clock, 0_i64)
+        } else {
+            let at = rest.rfind(['+', '-'])?;
+            let (clock, offset) = rest.split_at(at);
+            let sign = if offset.starts_with('-') { -1 } else { 1 };
+            let (hours, minutes) = offset.get(1..)?.split_once(':')?;
+            let hours: i64 = hours.parse().ok()?;
+            let minutes: i64 = minutes.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (clock, sign * (hours * 3_600 + minutes * 60))
+        };
+    let mut clock = clock.split(':');
+    let hours: i64 = clock.next()?.parse().ok()?;
+    let minutes: i64 = clock.next()?.parse().ok()?;
+    // Fractional seconds are truncated: an age to the second is all this renderer needs.
+    let seconds: i64 = clock.next()?.split('.').next()?.parse().ok()?;
+    if clock.next().is_some() || hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    Some(
+        days_from_civil(year, month, day) * 86_400 + hours * 3_600 + minutes * 60 + seconds
+            - offset_s,
+    )
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// The `--sage-board` probe (#140, re-aimed by #185 and #436): run all four kanban tools through
@@ -3354,6 +3470,89 @@ mod tests {
         assert_eq!(text, "review-queue: no memories are held for review");
     }
 
+    /// #498: the queue listing shows every held row with its id, domain and a human age — the
+    /// operator does not subtract RFC 3339 by hand, and a row a similarity recall would never
+    /// surface is still listed.
+    #[test]
+    fn review_queue_lists_each_held_row_with_id_domain_and_age() {
+        let now = parse_rfc3339_seconds("2026-11-02T12:00:00Z").expect("reference time");
+        let rows = [
+            jack_sage::HeldItem {
+                memory_id: "mem-1".into(),
+                domain_tag: "jack-core".into(),
+                held_at: "2026-11-02T09:30:00Z".into(),
+                ..jack_sage::HeldItem::default()
+            },
+            jack_sage::HeldItem {
+                memory_id: "mem-2".into(),
+                domain_tag: "home.facts".into(),
+                held_at: "2026-11-01T11:00:00Z".into(),
+                ..jack_sage::HeldItem::default()
+            },
+            jack_sage::HeldItem {
+                memory_id: "mem-3".into(),
+                domain_tag: String::new(),
+                held_at: "2026-11-02T11:59:10Z".into(),
+                ..jack_sage::HeldItem::default()
+            },
+        ];
+        let mut text = String::new();
+        for item in &rows {
+            text.push_str(&render_held_item_at(item, now));
+            text.push('\n');
+        }
+        assert!(
+            text.contains("mem-1 [memory · jack-core] · held 2h 30m ago"),
+            "{text}"
+        );
+        assert!(
+            text.contains("mem-2 [memory · home.facts] · held 1d 1h ago"),
+            "{text}"
+        );
+        // An empty domain is still shown, so the row cannot be mistaken for a different domain.
+        assert!(text.contains("mem-3 [memory · -] · held 50s ago"), "{text}");
+    }
+
+    /// #498: an age the node did not record (or recorded in an unexpected shape) falls back to
+    /// the raw value. The id and domain stay visible; no age is invented.
+    #[test]
+    fn an_unparseable_hold_time_is_shown_raw_not_invented() {
+        let now = parse_rfc3339_seconds("2026-11-02T12:00:00Z").expect("reference time");
+        let item = jack_sage::HeldItem {
+            memory_id: "mem-bad".into(),
+            domain_tag: "d".into(),
+            held_at: "not-a-timestamp".into(),
+            ..jack_sage::HeldItem::default()
+        };
+        let text = render_held_item_at(&item, now);
+        assert!(
+            text.contains("mem-bad [memory · d] · held not-a-timestamp"),
+            "{text}"
+        );
+        assert!(!text.contains("ago"), "an age must not be invented: {text}");
+    }
+
+    /// The age reader accepts the shapes the node serialises for `time.Time`: `Z`, a `±HH:MM`
+    /// offset, and a fractional second all name the same instant.
+    #[test]
+    fn held_age_reads_the_nodes_rfc3339_clock() {
+        let now = parse_rfc3339_seconds("2026-11-02T12:00:00Z").expect("reference time");
+        assert_eq!(
+            held_age("2026-11-02T11:30:00Z", now),
+            Some("30m".to_string())
+        );
+        assert_eq!(
+            held_age("2026-11-02T12:30:00+01:00", now),
+            Some("30m".to_string())
+        );
+        assert_eq!(
+            held_age("2026-11-02T11:30:00.987654321Z", now),
+            Some("30m".to_string())
+        );
+        assert_eq!(held_age("", now), None);
+        assert_eq!(held_age("2026-13-02T11:30:00Z", now), None);
+    }
+
     /// A locked payload is named as unreadable — the node refuses a decision on it — rather than
     /// printed as an empty body the operator might accept.
     #[test]
@@ -3964,8 +4163,9 @@ mod tests {
                 "you can see directly, or to read back a fact you staged this turn — staged writes commit ",
                 "only at the turn end, so they are not recallable yet. A write the memory judge holds for ",
                 "review is returned only from the held lane and only when it ranks among the top-K held rows, ",
-                "never unconditionally, so its absence is not proof it was dropped. A zero-result answer is a ",
-                "distinct empty store; only a node that could not be asked is reported as an error."
+                "never unconditionally, so its absence is not proof it was dropped: the recall reports how ",
+                "many rows are held and `/review-queue` lists every one. A zero-result answer is a distinct ",
+                "empty store; only a node that could not be asked is reported as an error."
             ),
             "sage_recall drifted from its authored usage guide (#415)"
         );

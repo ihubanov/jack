@@ -1781,6 +1781,76 @@ impl HttpSageTransport {
         }
     }
 
+    /// #498: state how many rows the gate is holding, from the node's **own review queue**.
+    ///
+    /// [`Self::merge_held`] is a similarity query: a held row that ranks below its window is
+    /// invisible there even though it is still in the store, so a held write can appear to have
+    /// vanished. This asks the node's operator enumeration route instead
+    /// ([`REVIEW_QUEUE_PATH`](crate::review::REVIEW_QUEUE_PATH)) — no query, no ranking — and
+    /// appends "N held rows exist, see /review-queue" to the recall envelope. The count is
+    /// independent of what the held lane returned, so it appears when **no** held row ranks.
+    ///
+    /// The count is every visible page, not just the first: the node's `count` is per-page, and
+    /// reporting one page's count for a larger queue would be a false number. The walk is bounded
+    /// and says "at least" if the bound is reached.
+    ///
+    /// An unreadable queue is reported in the envelope; it is never treated as zero held rows.
+    fn append_review_queue_count(&self, envelope: &mut RecallEnvelope) {
+        use crate::review::{ReviewClient, REVIEW_MAX_VISIBLE};
+
+        // A page bound only guards a misbehaving cursor; a real queue is far below it.
+        const MAX_PAGES: usize = 64;
+
+        let client = ReviewClient::new(self.config.endpoint.clone());
+        let mut total = 0usize;
+        let mut cursor: Option<String> = None;
+        let mut truncated = false;
+        let mut note = None;
+        let mut pages = 0usize;
+        loop {
+            if pages >= MAX_PAGES {
+                // Only a bound reached with the node still offering a cursor is truncation.
+                truncated = cursor.is_some();
+                break;
+            }
+            match client.queue_page(REVIEW_MAX_VISIBLE, cursor.as_deref()) {
+                Ok(page) => {
+                    pages += 1;
+                    total += page.count.max(page.items.len());
+                    match page.next_cursor.filter(|c| !c.is_empty()) {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                Err(err) => {
+                    note = Some(format!(
+                        "could not read the memory-review queue ({err}); held rows may exist \
+                         without appearing here — run /review-queue"
+                    ));
+                    break;
+                }
+            }
+        }
+        let note = note.unwrap_or_else(|| {
+            if total == 0 {
+                return String::new();
+            }
+            let at_least = if truncated { "at least " } else { "" };
+            if total == 1 {
+                format!("{at_least}1 held row exists, see /review-queue")
+            } else {
+                format!("{at_least}{total} held rows exist, see /review-queue")
+            }
+        });
+        if note.is_empty() {
+            return;
+        }
+        envelope.filter_note = Some(match envelope.filter_note.take() {
+            Some(existing) => format!("{existing} {note}"),
+            None => note,
+        });
+    }
+
     /// #364: the node's text lane (`POST /v1/memory/search`). Same access control, filters and
     /// response body as the vector query — only the match is different (FTS5 over content rather
     /// than cosine over an embedding), so it parses as [`WireQueryResponse`].
@@ -3068,6 +3138,10 @@ impl SageTransport for HttpSageTransport {
                 // round-trip.
                 if judge_server::gate_active() {
                     self.merge_held(&request, &embedding, space.as_deref(), &mut envelope);
+                    // #498: the held lane is a ranked window, so ask the node's OWN review queue
+                    // for a count that does not depend on ranking. A held row the window misses
+                    // is still reported here.
+                    self.append_review_queue_count(&mut envelope);
                 }
                 // #456: the recall-side client defence, ONLY in the flag path. The node-side
                 // `status_filter = committed` remains the primary guarantee; this removes a
@@ -3948,6 +4022,199 @@ mod egress_tests {
         assert!(
             !note.contains("HELD FOR REVIEW") && !note.contains("held for review"),
             "the recall note must not present a human review queue: {note}"
+        );
+    }
+
+    /// #498: a held row can rank below the held lane's window and vanish from a recall. The
+    /// recall must therefore ALSO read the node's own review queue — an enumeration, never a
+    /// similarity query — and say "N held rows exist, see /review-queue" even when the held lane
+    /// returned nothing. This test's stand-in asserts the requested route and method, so a recall
+    /// query dressed up as a queue read cannot satisfy it.
+    #[test]
+    fn a_recall_states_the_held_count_even_when_no_held_row_ranks() {
+        let empty_held = http_response("200 OK", r#"{"results":[],"total_count":0,"filtered":{}}"#);
+        let queue = http_response(
+            "200 OK",
+            r#"{"gate":{"enabled":true,"judges":1},
+                "items":[
+                  {"memory_id":"h1","domain_tag":"d","held_at":"2026-11-01T00:00:00Z"},
+                  {"memory_id":"h2","domain_tag":"d","held_at":"2026-11-01T01:00:00Z"}],
+                "count":2}"#,
+        );
+        let queue_path: &'static str = Box::leak(
+            format!(
+                "{}?limit={}",
+                crate::review::REVIEW_QUEUE_PATH,
+                crate::review::REVIEW_MAX_VISIBLE
+            )
+            .into_boxed_str(),
+        );
+        let (endpoint, seen) = serve_by_path(vec![(HYBRID_PATH, empty_held), (queue_path, queue)]);
+        let t = transport(&endpoint);
+        let mut envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        // The held lane returns NOTHING: no held row ranked for this query.
+        t.merge_held(
+            &RecallRequest::new("a fact nobody ranked"),
+            &[0.1, 0.2],
+            None,
+            &mut envelope,
+        );
+        t.append_review_queue_count(&mut envelope);
+        // Even the Empty outcome must render the count: zero committed matches is exactly when a
+        // held row looks missing.
+        let text = crate::RecallOutcome::from_envelope(envelope).render();
+        assert!(
+            text.contains("2 held rows exist, see /review-queue"),
+            "a held row invisible to the ranked lane must still be announced: {text}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one held-lane query + one queue read");
+        assert!(
+            seen[1].starts_with("GET /v1/dashboard/memory/review-queue?"),
+            "the count must come from the node's review queue route, not a recall query: {}",
+            seen[1].lines().next().unwrap_or("")
+        );
+    }
+
+    /// #498: an empty queue adds no line, and a queue that is not readable says so — it is never
+    /// reported as "0 held rows".
+    #[test]
+    fn an_unreadable_review_queue_is_named_never_counted_as_zero() {
+        let queue = http_response(
+            "200 OK",
+            r#"{"gate":{"enabled":true},"items":[],"count":0}"#,
+        );
+        let queue_path: &'static str = Box::leak(
+            format!(
+                "{}?limit={}",
+                crate::review::REVIEW_QUEUE_PATH,
+                crate::review::REVIEW_MAX_VISIBLE
+            )
+            .into_boxed_str(),
+        );
+        let (endpoint, _seen) = serve_by_path(vec![(queue_path, queue)]);
+        let t = transport(&endpoint);
+        let mut envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        t.append_review_queue_count(&mut envelope);
+        assert!(
+            envelope.filter_note.is_none(),
+            "an empty queue must add nothing: {:?}",
+            envelope.filter_note
+        );
+
+        // A body that is not the node's queue shape (all fields default) must NOT read as empty.
+        let wrong = http_response("200 OK", r#"{"ok":true}"#);
+        let queue_path: &'static str = Box::leak(
+            format!(
+                "{}?limit={}",
+                crate::review::REVIEW_QUEUE_PATH,
+                crate::review::REVIEW_MAX_VISIBLE
+            )
+            .into_boxed_str(),
+        );
+        let (endpoint, _seen) = serve_by_path(vec![(queue_path, wrong)]);
+        let t = transport(&endpoint);
+        let mut envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        t.append_review_queue_count(&mut envelope);
+        let note = envelope.filter_note.unwrap_or_default();
+        assert!(
+            note.contains("could not read the memory-review queue"),
+            "{note}"
+        );
+        assert!(note.contains("/review-queue"), "{note}");
+        assert!(
+            !note.contains("0 held") && !note.contains("no memories"),
+            "an unreadable queue must not claim there are none: {note}"
+        );
+    }
+
+    /// #498: the count must be the WHOLE queue, not the first page. The node's `count` is
+    /// per-page, so the recall follows the continuation cursor and sums every visible row.
+    #[test]
+    fn a_multi_page_queue_is_counted_across_pages() {
+        let first = http_response(
+            "200 OK",
+            r#"{"gate":{"enabled":true},"items":[
+                 {"memory_id":"h1","domain_tag":"d"},
+                 {"memory_id":"h2","domain_tag":"d"}],"count":2,"next_cursor":"c1"}"#,
+        );
+        let second = http_response(
+            "200 OK",
+            r#"{"gate":{"enabled":true},"items":[{"memory_id":"h3","domain_tag":"d"}],
+                "count":1}"#,
+        );
+        let page_one: &'static str = Box::leak(
+            format!(
+                "{}?limit={}",
+                crate::review::REVIEW_QUEUE_PATH,
+                crate::review::REVIEW_MAX_VISIBLE
+            )
+            .into_boxed_str(),
+        );
+        let page_two: &'static str = Box::leak(
+            format!(
+                "{}?limit={}&cursor=c1",
+                crate::review::REVIEW_QUEUE_PATH,
+                crate::review::REVIEW_MAX_VISIBLE
+            )
+            .into_boxed_str(),
+        );
+        let (endpoint, seen) = serve_by_path(vec![(page_one, first), (page_two, second)]);
+        let t = transport(&endpoint);
+        let mut envelope = RecallEnvelope {
+            memories: Vec::new(),
+            total_count: 0,
+            confidence_floor: 0.0,
+            hidden_by_confidence_floor: 0,
+            filter_note: None,
+            recall_mode: "semantic_only".into(),
+            semantic_degraded: false,
+            rerank_note: None,
+        };
+        t.append_review_queue_count(&mut envelope);
+        let note = envelope.filter_note.unwrap_or_default();
+        assert!(
+            note.contains("3 held rows exist, see /review-queue"),
+            "the recall must count every page: {note}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two queue pages, one count");
+        let expected = format!(
+            "GET {}?limit={}&cursor=c1 ",
+            crate::review::REVIEW_QUEUE_PATH,
+            crate::review::REVIEW_MAX_VISIBLE
+        );
+        assert!(
+            seen[1].starts_with(&expected),
+            "the continuation cursor must be sent back (want `{expected}`): {}",
+            seen[1].lines().next().unwrap_or("")
         );
     }
 
