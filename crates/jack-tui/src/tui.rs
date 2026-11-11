@@ -930,6 +930,11 @@ pub struct TuiUi<B: Backend> {
     slash_matches: Mutex<Vec<String>>,
     /// Selected row in the completion dropdown.
     slash_sel: Mutex<usize>,
+    /// Session-supplied slash commands (#535): the `--plugin-dir` roots' `commands/*.md`, in
+    /// dispatch order, set once by the runner ([`TuiUi::set_plugin_commands`]). Merged with the
+    /// static registry by [`crate::slash_menu::matches_with`], so the menu offers exactly what the
+    /// session can dispatch and the two sets cannot drift.
+    slash_plugin_commands: Mutex<Vec<String>>,
     /// The session working directory (#213, T-54), against which an `@`/path-like completion token
     /// is resolved. Set once by the runner ([`TuiUi::set_cwd`]); the default is `.`.
     cwd: Mutex<PathBuf>,
@@ -1166,6 +1171,7 @@ impl<B: Backend> TuiUi<B> {
             markdown_cache: Mutex::new(MarkdownCache::default()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
+            slash_plugin_commands: Mutex::new(Vec::new()),
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
@@ -1263,10 +1269,8 @@ impl<B: Backend> TuiUi<B> {
     /// means the dropdown is closed. Selection resets to the first row.
     fn refresh_slash_menu(&self) {
         let text = self.composer.lock().unwrap().clone();
-        let cmds: Vec<String> = crate::slash_menu::matches(&text)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let extra = self.slash_plugin_commands.lock().unwrap().clone();
+        let cmds: Vec<String> = crate::slash_menu::matches_with(&text, &extra);
         // Commands win where both could apply (a lone `/word`); a real command match is never
         // shadowed by the path source. An absolute path (`/etc/h`) matches no command, so it falls
         // through to the file source.
@@ -1278,6 +1282,18 @@ impl<B: Backend> TuiUi<B> {
         };
         *self.slash_matches.lock().unwrap() = ms;
         *self.slash_sel.lock().unwrap() = 0;
+    }
+
+    /// Register the session's `--plugin-dir` slash commands (#535), as typed (`/jack-dev:claim`).
+    ///
+    /// Called once at session start by the interactive runner, from the SAME parse the dispatcher
+    /// resolves against — so a plugin command the menu offers is always one the session can
+    /// dispatch, and the offered and dispatchable sets are equal by construction (#512).
+    pub fn set_plugin_commands(&self, commands: Vec<String>) {
+        // Deliberately does NOT refresh: at startup the composer is empty, and refreshing would
+        // run the `@`/path source over "" for no gain. The next keystroke refreshes and the merged
+        // matcher picks these up, so the menu is correct from the first typed `/`.
+        *self.slash_plugin_commands.lock().unwrap() = commands;
     }
 
     /// Move the completion selection by `delta`, clamped (#213, T-53). No-op when closed.

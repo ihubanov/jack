@@ -4422,7 +4422,7 @@ mod slash_commands_tests {
 
         // Parse the text the user actually sees (like the #512 test), so a `/help` that stopped
         // naming an implemented command fails here too.
-        let help = crate::slash::help_text();
+        let help = crate::slash::help_text(&[]);
         let listed = help
             .split_once("implemented:")
             .and_then(|(_, rest)| rest.split_once(", plus loaded"))

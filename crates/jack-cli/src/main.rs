@@ -1760,23 +1760,38 @@ async fn run(cli: Cli) -> ExitCode {
                 .map(|s| s.name.clone())
                 .collect()
         };
-        match slash::classify(&prompt, &skills, !cli.disable_slash_commands) {
-            // A doubled leading slash is the escape: the returned text is the model-bound prompt.
-            slash::Dispatch::Message(text) => text,
-            // A resolved skill is passed through unchanged; only `/orchestrate`'s
-            // `<command-message>` expansion is observed (#177), and it supplies its own text.
-            slash::Dispatch::Skill => prompt,
-            slash::Dispatch::Orchestrate(block) => block,
-            // The with-arguments form explores the cwd for real; its synthesis paragraph is a
-            // declared non-coverage, so the block carries evidence only.
-            slash::Dispatch::OrchestrateArgs(args) => orchestrate::expand(&args, &cwd),
-            slash::Dispatch::Usage => {
-                slash::emit(slash::USAGE, &format);
-                return ExitCode::SUCCESS;
-            }
-            slash::Dispatch::Unknown(name) => {
-                slash::emit(&format!("Unknown skill: {name}"), &format);
-                return ExitCode::SUCCESS;
+        // #535: a `--plugin-dir` root's `commands/*.md` resolve here, ahead of the skill table —
+        // the observed CLI expands them into a `<command-message>` block on this surface too (E1/E3-
+        // E5/E7/E9/E10 are all `-p` arms). The same resolver runs on the interactive path, so the
+        // two surfaces cannot disagree about the namespaced name form.
+        let plugin_commands = if cli.disable_slash_commands {
+            Vec::new()
+        } else {
+            plugin_cmd::plugin_commands(&cli.plugin_dir)
+        };
+        if let Some(block) =
+            slash::resolve_plugin_command(&prompt, &plugin_commands, !cli.disable_slash_commands)
+        {
+            block
+        } else {
+            match slash::classify(&prompt, &skills, !cli.disable_slash_commands) {
+                // A doubled leading slash is the escape: the returned text is the model-bound prompt.
+                slash::Dispatch::Message(text) => text,
+                // A resolved skill is passed through unchanged; only `/orchestrate`'s
+                // `<command-message>` expansion is observed (#177), and it supplies its own text.
+                slash::Dispatch::Skill => prompt,
+                slash::Dispatch::Orchestrate(block) => block,
+                // The with-arguments form explores the cwd for real; its synthesis paragraph is a
+                // declared non-coverage, so the block carries evidence only.
+                slash::Dispatch::OrchestrateArgs(args) => orchestrate::expand(&args, &cwd),
+                slash::Dispatch::Usage => {
+                    slash::emit(slash::USAGE, &format);
+                    return ExitCode::SUCCESS;
+                }
+                slash::Dispatch::Unknown(name) => {
+                    slash::emit(&format!("Unknown skill: {name}"), &format);
+                    return ExitCode::SUCCESS;
+                }
             }
         }
     } else {
