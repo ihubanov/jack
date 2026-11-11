@@ -45,7 +45,7 @@ impl Scratch {
         Command::new(env!("CARGO_BIN_EXE_jack"))
             .args(args)
             .current_dir(self.cwd())
-            .env("JACK_CONFIG_DIR", self.cfg())
+            .env(jack_config::CONFIG_DIR_KEYS[0], self.cfg())
             .env("HOME", self.root.join("home"))
             .output()
             .expect("run jack")
