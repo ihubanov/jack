@@ -1,0 +1,183 @@
+# Plugin-provided slash commands — dispatch and substitution (#535)
+
+Source: execution of the running reference bundle, `node dist/cli.mjs` (the prebuilt artifact; no
+reference source was read). Reported build in the TUI banner and the billing header:
+**`1.0.0-local+g5d70b8000.dirty.20261110`** — NOT the held pin `77c04285d` (20261004); the pin is
+not advanced by this capture, the running build is named as observed, with the same caveat the
+other reference pages carry.
+
+Capture protocol (fleet rules): every launch was one `-p` turn through the fleet interlock
+(`/tmp/jack-fleet/probe-run unshare -rn …`), network-isolated, with a scratch `HOME` and
+`CLAUDE_CONFIG_DIR`, `CLAUDE_LOCAL_NO_AUTO_UPDATE=1`, and `ANTHROPIC_BASE_URL` pointed at
+`conformance/tools/capture_gateway.py` — the request body recorded below is what the reference
+actually posted. One launch at a time. `$1`-style paths normalised to `<probe>`.
+
+The plugin root under test (`<probe>/roots/cmdplug`, manifest name `cmdplug`) was:
+
+    commands/probe-cmd.md   frontmatter description; body has one "$ARGUMENTS"
+    commands/twice.md       body has "$ARGUMENTS" twice
+    commands/notoken.md     body has NO substitution token
+    commands/nodesc.md      no frontmatter at all; first body line is a sentence
+    commands/help.md        bare name equals the built-in /help
+    commands/orchestrate.md bare name equals the bundled orchestrate skill
+    commands/dual.md        bare name also used by skills/dual/SKILL.md in the same plugin
+    skills/dual/SKILL.md    skill payload with the same name as commands/dual.md
+
+Plugin loading was confirmed independently of dispatch: `--debug` reported
+`Loaded 6 commands from plugin cmdplug default directory` / `Total plugin commands loaded: 6`
+(before `dual` was added; the `dual` pair was added for E9 and is in the same load path).
+
+Each arm below is the invocation, exit code, and the reference's own request body (the
+`<command-message>` block it injected into the turn). Every arm used `-p "<prompt>"` and the
+scratch env above.
+
+== E1 — namespaced invocation, one `$ARGUMENTS` ==
+`-p "/cmdplug:probe-cmd ALPHA BETA"`   exit 0
+
+<command-message>cmdplug:probe-cmd</command-message>
+<command-name>/cmdplug:probe-cmd</command-name>
+<command-args>ALPHA BETA</command-args>
+
+PROBEBODY-START
+arg1=[ALPHA BETA]
+PROBEBODY-END
+
+
+== E2 — BARE name is NOT a plugin command ==
+`-p "/probe-cmd ALPHA BETA"`   exit 0, stdout:
+Unknown skill: probe-cmd
+(no model request captured: 0 request bodies)
+
+== E3 — `$ARGUMENTS` occurring TWICE ==
+`-p "/cmdplug:twice ONE TWO"`   exit 0
+
+<command-message>cmdplug:twice</command-message>
+<command-name>/cmdplug:twice</command-name>
+<command-args>ONE TWO</command-args>
+
+TWICE-START
+first=[ONE TWO]
+second=[ONE TWO]
+TWICE-END
+
+
+== E4 — body with NO `$ARGUMENTS` token ==
+`-p "/cmdplug:notoken GIVENARGS"`   exit 0
+
+<command-message>cmdplug:notoken</command-message>
+<command-name>/cmdplug:notoken</command-name>
+<command-args>GIVENARGS</command-args>
+
+NOTOKEN-START
+the body has no substitution token
+NOTOKEN-END
+
+
+ARGUMENTS: GIVENARGS
+
+== E5 — invocation with NO arguments ==
+`-p "/cmdplug:probe-cmd"`   exit 0
+
+<command-message>cmdplug:probe-cmd</command-message>
+<command-name>/cmdplug:probe-cmd</command-name>
+
+PROBEBODY-START
+arg1=[]
+PROBEBODY-END
+
+
+== E6 — bare name that a BUNDLED SKILL also has: the skill wins ==
+`-p "/orchestrate SKILLARGS"`   exit 0 (three request bodies: the skill's exploration sub-calls;
+one of them carries the skill expansion below)
+
+<command-message>orchestrate</command-message>
+<command-name>/orchestrate</command-name>
+<command-args>SKILLARGS</command-args>
+
+# Orchestrated Analysis: SKILLARGS
+
+*Executed 3 exploration steps (3 successful)*
+
+Synthesis failed (SyntaxError: Unexpected token 'e', "event: mes"... is not valid JSON). Raw evidence:
+
+### List top-level files
+```
+
+```
+
+### Find source files
+```
+No files found.
+```
+
+### Search for keywords
+```
+No matches found.
+```
+
+== E7 — the plugin's namespaced command of that same bare name ==
+`-p "/cmdplug:orchestrate ORCHARGS"`   exit 0
+
+<command-message>cmdplug:orchestrate</command-message>
+<command-name>/cmdplug:orchestrate</command-name>
+<command-args>ORCHARGS</command-args>
+
+ORCHCOLLIDE-BODY-START
+arg1=[ORCHARGS]
+ORCHCOLLIDE-BODY-END
+
+
+== E8 — bare name of a BUILT-IN command, on the -p surface ==
+`-p "/help"`   exit 0, stdout:
+Unknown skill: help
+(no model request captured)
+
+== E9 — one plugin, SAME bare name as both a command and a skill ==
+`-p "/cmdplug:dual DUALARGS"`   exit 0
+
+<command-message>cmdplug:dual</command-message>
+<command-name>/cmdplug:dual</command-name>
+<command-args>DUALARGS</command-args>
+
+COMMANDBODY-START
+command received args=[DUALARGS]
+COMMANDBODY-END
+
+
+The same request's model-facing skills reminder listed the two payloads as TWO lines with the SAME
+namespaced name (command first, then the skill):
+
+- cmdplug:dual: PROBEDESC-DUAL-COMMAND same bare name as the dual skill
+- cmdplug:help: PROBEDESC-HELPCOLLIDE same bare name as the built-in help
+- cmdplug:notoken: PROBEDESC-NOTOKEN no substitution token
+- cmdplug:orchestrate: PROBEDESC-ORCHCOLLIDE same bare name as the bundled orchestrate skill
+- cmdplug:probe-cmd: PROBEDESC-FRONTMATTER one $ARGUMENTS occurrence
+- cmdplug:twice: PROBEDESC-TWICE with two tokens
+- cmdplug:dual: PROBEDESC-DUAL-SKILL same bare name as the dual command
+
+== E10 — the namespaced spelling of the built-in-colliding command ==
+`-p "/cmdplug:help HELPARGS"`   exit 0
+
+<command-message>cmdplug:help</command-message>
+<command-name>/cmdplug:help</command-name>
+<command-args>HELPARGS</command-args>
+
+HELPCOLLIDE-BODY-START
+arg1=[HELPARGS]
+HELPCOLLIDE-BODY-END
+
+
+== Model-facing skills reminder (E1): which loaded commands are advertised to the model ==
+E1's request carried this reminder; note `cmdplug:nodesc` is ABSENT even though the file loaded
+(6 commands loaded) and the interactive menu lists it (menu fixture P5b):
+
+- cmdplug:help: PROBEDESC-HELPCOLLIDE same bare name as the built-in help
+- cmdplug:notoken: PROBEDESC-NOTOKEN no substitution token
+- cmdplug:orchestrate: PROBEDESC-ORCHCOLLIDE same bare name as the bundled orchestrate skill
+- cmdplug:probe-cmd: PROBEDESC-FRONTMATTER one $ARGUMENTS occurrence
+- cmdplug:twice: PROBEDESC-TWICE with two tokens
+
+Non-coverage: argument quoting/escaping, trimming and whitespace collapsing were not probed
+(`ALPHA BETA` is the same string under any of those rules); `argument-hint` and other command
+frontmatter keys were not probed; marketplace-installed plugins (as opposed to `--plugin-dir`)
+were not probed.
