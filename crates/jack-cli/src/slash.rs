@@ -75,13 +75,17 @@ pub(crate) fn resolve_plugin_command(
     if after.starts_with('/') {
         return None;
     }
-    let name = after.split_whitespace().next().unwrap_or("");
+    // Trim BEFORE taking the name: `/ claim` is a legal spelling, and if the name were taken from
+    // the untrimmed text its byte length would not be the offset the arguments start at (`after`
+    // would begin with a space), slicing the args mid-token.
+    let rest = after.trim_start();
+    let name = rest.split_whitespace().next().unwrap_or("");
     if name.is_empty() {
         return None;
     }
     let def = defs.iter().find(|def| def.name == name)?;
-    // `name` is a prefix of `after`, so its byte length is the offset the arguments start at.
-    let args = after[name.len()..].trim();
+    // `name` is now a prefix of `rest`, so its byte length is the offset the arguments start at.
+    let args = rest[name.len()..].trim();
     Some(expand_plugin_command(def, args))
 }
 
@@ -504,6 +508,13 @@ Example: /orchestrate find all API endpoints and document their authentication m
         assert!(resolve_plugin_command("/probe:cmd", &defs, false).is_none());
         // No plugin roots loaded at all → nothing to resolve, never a panic.
         assert!(resolve_plugin_command("/probe:cmd", &[], true).is_none());
+        // Whitespace after the slash is still the same command, and the ARGUMENTS must be taken
+        // from after the NAME — not from an offset computed against the untrimmed text, which
+        // would slice into the token itself (`/ probe:cmd 123` → args "e:cmd 123" pre-fix).
+        let spaced = resolve_plugin_command("/ probe:cmd 123", &defs, true)
+            .expect("a space after the slash must not defeat resolution");
+        assert!(spaced.contains("<command-args>123</command-args>"), "{spaced}");
+        assert!(spaced.contains("BODY 123"), "{spaced}");
     }
 
     /// The exact turn block (spec §2): header, `<command-args>` iff args were typed, blank line,
