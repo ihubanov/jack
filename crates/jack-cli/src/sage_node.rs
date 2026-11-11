@@ -7758,7 +7758,10 @@ mod tests {
         std::fs::write(&genesis, "{}").unwrap();
         let before = std::fs::read(&node_key).unwrap();
 
-        assert!(legacy_layout(&home), "a home with no companion dir is legacy");
+        assert!(
+            legacy_layout(&home),
+            "a home with no companion dir is legacy"
+        );
         // The client identity is the companion even BEFORE it exists — never the node's key.
         assert_ne!(
             companion_key_path(&home),

@@ -284,7 +284,14 @@ fn wipe_empties_the_brain_and_a_board_read_returns_nothing() {
     // wipe rather than a stub that was never seeded.
     let seed = home.join("board.json");
     let record = dir.join("requests.txt");
-    let key = home.join("agent.key");
+    // #539: Jack signs with its companion identity on EVERY layout, so that is the key the board
+    // read carries. Pre-minting it at the companion path — rather than at the legacy top-level
+    // `agent.key`, which the node owns — is what makes the seeded agent id the one the shipped
+    // binary actually sends. A legacy top-level key would be migrated to a fresh companion, and
+    // the board would be looked up under an id this fixture never seeded.
+    let key = home.join("agents").join("jack").join("agent.key");
+    let companion_dir = key.parent().expect("companion dir").to_path_buf();
+    std::fs::create_dir_all(companion_dir).expect("create companion dir");
     std::fs::write(&key, KEY).expect("write agent key");
     #[cfg(unix)]
     {
