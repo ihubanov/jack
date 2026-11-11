@@ -40,6 +40,29 @@ The two captures are **byte-identical** (`diff` empty; `md5 cc05c2a37084bbbbd822
 both). Recorded because it is a trap: an expectation captured only from a trusted directory would
 leave open whether a trust refusal is being mistaken for the marketplace refusal. It is not.
 
+**That `/tmp` is in fact UNTRUSTED is measured, not assumed** — without this the row above proves
+nothing, because "identical in two directories" is vacuous if both are trusted:
+
+    $ python3 -c 'import json,os; print("/tmp" in json.load(open(os.path.expanduser("~/.jack/trusted-workspaces.json"))))'
+    False
+
+and the gate is demonstrably live in that same directory for a SESSION-STARTING command:
+
+    cwd: /tmp
+    $ jack -p "say hi"        # starts a session → trust gate applies
+    jack: this directory is not recorded as trusted: /tmp
+    jack: refusing to start a session here — no provider or tool set is built until it is trusted.
+    exit 1
+
+So from one untrusted directory, `jack -p` gets the TRUST refusal and `jack plugin marketplace` gets
+the MARKETPLACE refusal. The two are distinguishable, which is what E0 claims.
+
+**Why, in the tree:** `plugin_cmd::run` is dispatched at `crates/jack-cli/src/main.rs:1195`
+(`if let Some(TopSubcommand::Plugin { cmd }) = &cli.command { return plugin_cmd::run(...) }`) and the
+workspace-trust gate resolves later, at `main.rs:1622` (`workspace_trust(&cli)`). The plugin leaf
+returns before trust is ever consulted. Note this ordering is specific to the `plugin` surface — a
+command that reaches the trust call does refuse, as above.
+
 ---
 
 ## E1–E5 — the five leaves, verbatim (`$?` = 1 for all)
