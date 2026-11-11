@@ -173,8 +173,9 @@ reranker at <url> — it is owned by another instance: no live pid record at
 <SAGE data root>/rerankd.pid under this install's SAGE data root <home> (sidecar log <path>)
 ```
 
-Both are printed without any flag. With `--debug` the same two reasons also appear as
-`jack-judge:` and `jack-rerank:` lines.
+Both are printed without any flag: the judge line when the node reports its memory gate ON, the
+reranker line whenever the port answers with no record here. With `--debug` the same two reasons
+also appear as `jack-judge:` and `jack-rerank:` lines.
 
 There is no per-install port offset and no refusal to install: on a shared host, sharing the
 operator's services is the thing to avoid, and resolving the sidecar as foreign is how Jack avoids
