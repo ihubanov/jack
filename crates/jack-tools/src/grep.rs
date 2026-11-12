@@ -150,10 +150,7 @@ impl Tool for Grep {
             .get("head_limit")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let offset = input
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+        let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
         let outcome = match search(&root, pattern, glob, case_insensitive, multiline) {
             Ok(files) => format_outcome(mode, &files, head_limit, offset),
@@ -355,9 +352,8 @@ fn format_outcome(
             let num_files = all.len();
             let (shown, marker) = window(all, head_limit, offset);
             let body = shown.join("\n");
-            let mut content = format!(
-                "{body}\n\nFound {total} total occurrences across {num_files} files."
-            );
+            let mut content =
+                format!("{body}\n\nFound {total} total occurrences across {num_files} files.");
             if let Some(marker) = marker {
                 content.push('\n');
                 content.push_str(&marker);

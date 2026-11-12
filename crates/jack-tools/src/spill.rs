@@ -142,7 +142,11 @@ mod tests {
         let marker = spill_to(&dir, "call-1", "Bash", &big).expect("the spill file is written");
 
         let path = dir.join("call-1.log");
-        assert!(path.exists(), "the full result is on disk at {}", path.display());
+        assert!(
+            path.exists(),
+            "the full result is on disk at {}",
+            path.display()
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             big,
@@ -186,7 +190,11 @@ mod tests {
         let marker = bound_into(Some(&dir), "Bash", "call-9", big.clone());
 
         let path = dir.join("call-9.log");
-        assert!(path.exists(), "the payload is on disk at {}", path.display());
+        assert!(
+            path.exists(),
+            "the payload is on disk at {}",
+            path.display()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), big);
         assert!(
             marker.contains(&path.display().to_string()),

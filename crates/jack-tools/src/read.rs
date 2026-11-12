@@ -419,8 +419,14 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, .. } => {
-                assert!(content.contains("10\tline10"), "the window is shown: {content}");
-                assert!(!content.contains("line11"), "the rest is withheld: {content}");
+                assert!(
+                    content.contains("10\tline10"),
+                    "the window is shown: {content}"
+                );
+                assert!(
+                    !content.contains("line11"),
+                    "the rest is withheld: {content}"
+                );
                 assert!(
                     content.contains("showing lines 1-10 of 51"),
                     "the true length is named, not just the window: {content}"
