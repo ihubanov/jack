@@ -13275,3 +13275,100 @@ fn gate93_remapped_completion_action_completes_and_tab_goes_inert() {
         sess.composer_row()
     );
 }
+
+// ---------------------------------------------------------------------------
+// #553 — Enter on a BUSY pane must queue the message, with a visible note.
+//
+// The queue path was already correct (the #379 fix): a mid-turn `Submit` enqueues and emits the
+// "queued" notice. The loss happened BEFORE it, in the key reader. "Named keys always translate:
+// if the live table has no action for one, the reader treats it as unbound and it does nothing."
+// Enter is the one binding the module doc pins (spec §6), so a table that resolved nothing for it
+// turned the pinned key into a no-op: text stayed in the composer, no `Submit` was sent, no notice
+// appeared. The reporter saw `Enter` and `enter` fail on wB:p1/p2/p4 while `Return` worked — the
+// same claim from the other side, that the pane depended on a keymap lookup for its pinned binding.
+//
+// This gate drives the defect through the LIVE READER, which the unit test
+// (`enter_submits_even_when_the_table_has_no_submit_row`) cannot: the table is emptied of `submit`
+// in the user's own settings layer, a slow tool holds the turn busy, and a real keystroke typed
+// mid-turn must still queue AND say so.
+//
+// The unbound table is the mechanism, so both halves run in ONE session: the first Enter (which
+// starts the turn) and the mid-turn Enter both have to resolve with no `submit` row at all.
+//
+// **Non-coverage:** a `submit: "ctrl+m"` remap is not driven — after this fix Enter submits in
+// every table state, so there is no state left for a remap to make Enter inert.
+#[test]
+fn gate95_enter_on_a_busy_pane_queues_with_no_submit_row_in_the_table() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // The user unbinds submit outright: `"submit": null` removes every key for the action.
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"keybindings":{"composer":{"submit":null}}}"#,
+    )
+    .expect("write the keybinding settings layer");
+    const STEER: &str = "T553_MIDTURN_STEER";
+    // Sleeps, so the turn is mid-tool while the operator types.
+    let (base, captured) = serve_slow_tool_capturing("sleep 2");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // Turn 1: type `go`, then Enter. With no `submit` row this is already the #553 defect — the
+    // keystroke must still submit, or there is no busy pane to test at all.
+    for &b in b"go" {
+        sess.send(&[b]);
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    let call_header = "$ sleep 2";
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(call_header)),
+        "Enter did not start a turn — the pinned binding was swallowed with no `submit` row \
+         (#553):\n{}",
+        sess.grid_text()
+    );
+
+    // Mid-turn: type a message and submit it while the slow tool still runs. One byte at a time,
+    // the way gate11 types — a single multi-byte write races the key reader.
+    for ch in STEER.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+
+    // (1) The text LEFT the composer and the queued note appeared. This is the reported symptom:
+    //     before the fix Enter resolved to nothing and the row kept the text, silently.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("queued — the model sees it")),
+        "a mid-turn Enter showed no queued line with no `submit` row (#553) — the text was left \
+         stuck in the composer; composer row = {:?}\n{}",
+        sess.composer_row(),
+        sess.grid_text()
+    );
+    assert!(
+        !sess.composer_row().contains(STEER),
+        "the mid-turn text is still in the composer after Enter (#553); composer row = {:?}",
+        sess.composer_row()
+    );
+
+    // (2) The queued text reaches the model at the next tool-call boundary.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("STEER_DONE_379")),
+        "the turn never finished:\n{}",
+        sess.grid_text()
+    );
+    let bodies = captured.lock().unwrap().clone();
+    assert!(
+        !bodies[0].contains(STEER),
+        "the steer text was in the FIRST request — it could not have been typed mid-turn"
+    );
+    assert!(
+        bodies.iter().skip(1).any(|b| b.contains(STEER)),
+        "the queued message never reached a later request — it was shown as queued but not \
+         delivered (#553); requests: {bodies:#?}"
+    );
+}
