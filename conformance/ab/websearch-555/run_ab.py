@@ -610,12 +610,30 @@ def hunch_provisioned(endpoint):
 
     A Hunch here means the judge service the tree already knows (judge.rs: DEFAULT_JUDGE_URL
     http://127.0.0.1:8791, or JACK_JUDGE_URL). Nothing else counts as provisioned.
+
+    **Probe the real protocol, not `/health`.** A `GET /health` returning 200 was the false
+    positive this function first shipped with: 8791 answered 200 while running
+    `vllm.entrypoints.openai.api_server --model gte-Qwen2-1.5B-instruct` — an embedding server,
+    not a Hunch judge — so the run reported "Hunch provisioned" and then could not measure arm B.
+    judge.rs sends `POST <url>/v1/judge`, so that is what is asked here. A 401 means something is
+    listening but we hold no key (`JACK_JUDGE_API_KEY`, jack-config/src/lib.rs); that is "present
+    but not measurable", which is a third answer and is reported as such rather than as True.
     """
-    url = os.environ.get("JACK_JUDGE_URL", "http://127.0.0.1:8791")
+    url = os.environ.get("JACK_JUDGE_URL", "http://127.0.0.1:8791").rstrip("/")
+    body = json.dumps({"model": "", "context": "probe", "checks": {}}).encode()
+    req = urllib.request.Request(
+        url + "/v1/judge", data=body,
+        headers={"Content-Type": "application/json"}, method="POST")
     try:
-        req = urllib.request.Request(url.rstrip("/") + "/health")
-        with urllib.request.urlopen(req, timeout=4):
-            return True, url, "reachable"
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            return True, url, f"POST /v1/judge -> {resp.status}"
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False, url, (f"POST /v1/judge -> {e.code}: something is listening but we hold "
+                                f"no key, so arm B is NOT MEASURABLE")
+        if e.code == 404:
+            return False, url, "POST /v1/judge -> 404: no judge route at this endpoint"
+        return False, url, f"POST /v1/judge -> HTTP {e.code}"
     except Exception as e:
         return False, url, f"{type(e).__name__}: {e}"
 
@@ -735,12 +753,17 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         results = (probed or {}).get("results") or []
         shown = results[:MAX_RESULTS]
         marker = list_marker(len(results), len(shown))
-        for r in shown:
-            visits.append({"question": q, "url": r["url"],
-                           "extracted": True, "screenshotted": False})
 
+        # §10.4 counts pages *opened*, not results *listed*. Marking every listed result
+        # `extracted: True` inflated pages-per-question to the length of the result list (7.67 on
+        # the live run) when exactly one page had actually been navigated — a number that met the
+        # spec's shape while violating its definition. A listed result that is never opened is
+        # carried evidence (it is what the model sees and cites), not a visit.
+        #
         # §6.1 / §9.2: a real page truncating at a real length, with its own totals. This is the
-        # second live-only observation, and it is taken here rather than asserted.
+        # second live-only observation, and it is taken here rather than asserted. It is also the
+        # only page this run opens, so it is where the §10.4 visit is recorded — after the read,
+        # so a page that failed to load is not counted as opened.
         if shown:
             _, body_text, terr = read_page(sq, shown[0]["url"])
             if body_text:
@@ -751,6 +774,8 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
                     "marker": page_marker(len(lines), 2000),
                     "total_chars": len(body_text),
                 })
+                visits.append({"question": q, "url": shown[0]["url"],
+                               "extracted": True, "screenshotted": False})
 
         claims, with_url, aerr = chat_claims(chat_url, chat_model, q, shown)
         if aerr:
