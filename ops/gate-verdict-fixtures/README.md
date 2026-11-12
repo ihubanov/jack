@@ -25,6 +25,7 @@ the fact the fixture asserts.
 | p5313-created | main | running | gates **created, started_at null** (queue) |
 | p5299-skipped | MR | failed | gates **skipped** (rules matched, pipeline-level skip) |
 | p5305-canceled-gate | MR | canceled | gates **canceled** (supersede timing) |
+| p9397-main-census | main | success | **full 45-row inventory** (44 success + 1 advisory fail); all 23 release-input jobs present — the census witness for `docs/spec/ci/gate-census.md` §3, observed 2026-11-12 at `cfd83081` |
 
 `success + allow_failure: true` has **no live instance** in the 500 newest jobs observed on
 2026-10-21; `_synthetic_af_success()` in the self-test is a labelled control built from the real
