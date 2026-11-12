@@ -3266,9 +3266,14 @@ m8-evidence-staleness:
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:
 #   $CI_API_V4_URL/projects/:id/packages/generic/jack/<tag>/jack-<tag>-linux-x64.tar.gz
 # `CI_JOB_TOKEN` authorises package publishing, so no extra token variable is needed. #97 CAN
-# install from this URL (it takes `JACK_ARTIFACT_URL`), but has NEVER BEEN RUN AGAINST IT —
-# publish is tags-only and has never executed, so no tags/releases/packages exist yet (#115). Do
-# not read the URL as verified until #115 runs the install against the real registry. Tags-only.
+# install from this URL (it takes `JACK_ARTIFACT_URL`), and this job has now run for a real tag:
+# `v0.2.0` built and published here (pipeline 8949, this job, 2026-11-07), leaving
+# `jack-v0.2.0-linux-x64.tar.gz` and its `.sha256` in this project's generic package registry.
+# What is still UNPROVEN is a consumer fetch of a TAGGED release: the registry round-trip under
+# #115 ran the documented one-command install against a throwaway `0.0.0-smoke` package, not
+# against `v0.2.0`. Treat the URL form as proven for upload and digest, not yet for install of a
+# real tag. (#429 re-audit: this comment previously said publish "has never executed, so no
+# tags/releases/packages exist yet" — measured false at 00c13fc3.) Tags-only.
 publish:
   image: rust:1-bookworm
   stage: build

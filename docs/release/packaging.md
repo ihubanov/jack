@@ -123,9 +123,12 @@ the tarball — no second registry layout, no re-implementation. The base URL is
 `--from <tarball|dir|url>` installs a local artifact with **no network and no base URL**, which
 is the path `install-smoke` exercises in CI.
 
-(The published generic-package layout and the URL form are #100's deliverable; this page
-pins the names so #100 and #97 agree. Until #100 publishes, #97 should consume the
-`build` CI job artifact — same file, same contents.)
+(The published generic-package layout and the URL form were #100's deliverable, and #100 is
+closed: the `publish` job has run and this project's registry holds `jack/v0.2.0` —
+`jack-v0.2.0-linux-x64.tar.gz` plus its `.sha256`, uploaded from pipeline 8949 (2026-11-07).
+#97 may therefore consume the published URL; what #115 proved was the round-trip against a
+throwaway `0.0.0-smoke` package, not against `v0.2.0` (see **Authentication** below). The
+`build` CI job artifact remains the same file with the same contents.)
 
 **Authentication.** On this **private** instance the artifact download is auth-gated: an
 unauthenticated `GET` of the generic-package URL returns `401`, and the web-raw `bootstrap.sh`
