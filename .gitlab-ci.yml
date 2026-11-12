@@ -419,6 +419,29 @@ memory-receipt-gate:
     - bash conformance/gates/memory-receipt/run.sh --self-test
     - bash conformance/gates/memory-receipt/run.sh
 
+# Worktree-GC contract gate (#550). Jack creates worktrees on two paths and neither has a removal
+# step: on the filing laptop `git worktree list` held 182 entries and `jack-wt/` 168 directories,
+# with `.jack/worktrees/` empty on every lane — created and not reclaimed. The contract is graded
+# here, one assertion per safety invariant (I1-I7), each with a mutant so `--self-test` watches every
+# check go RED rather than only ever seeing it pass. `--cmd <path>` can audit a real implementation
+# in DRY RUN ONLY on a throwaway repo; it never lets a graded subject act.
+worktree-gc-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache.
+  cache: { key: "worktree-gc-gate", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    # `.gitlab-ci.yml` so the MR that introduces the job runs it, rather than first executing on
+    # main after review — a job whose own MR cannot run it is reviewed on a promise (see task-board).
+    - changes:
+        - "conformance/gates/worktree-gc/**/*"
+        - "docs/spec/agents/worktree-gc.md"
+        - ".gitlab-ci.yml"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - python3 conformance/gates/worktree-gc/check.py --self-test
+    - python3 conformance/gates/worktree-gc/check.py
+
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description (and it is evaluated against the MERGE COMMIT GitLab generates
 # from the MR), so a closing keyword next to an issue reference auto-closes that issue on merge,
