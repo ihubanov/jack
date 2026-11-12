@@ -6,11 +6,13 @@
 # regenerated. This file remains the clean-container gate's evidence record; the live consumers are
 # `m8-evidence-drift` (`--check --only git`) and `m8-evidence-staleness` (`--check --only artifact`).
 #
-# DO NOT HAND-EDIT THIS FILE. Six of the seven values below are derivable from the pipeline that
-# built the artifact (gate_sha, artifact, artifact_sha256, artifact_source_sha, container_image,
-# gate_runner_sha); only `nonce` requires the live A5 turn. Hand-maintaining a mirror of a moving
-# target is what produced THREE staleness events in one hour on 2026-10-14 — see #198 for the
-# generate-and-drift-check design, and #196/#197 for why a stale value could not be fixed at all.
+# DO NOT HAND-EDIT THIS FILE. FIVE of the seven values below are derivable from the pipeline that
+# built the artifact (gate_sha, artifact, artifact_sha256, artifact_source_sha, gate_runner_sha).
+# `nonce` and `container_image` are MEASURED and never derived: `nonce` requires the live A5 turn,
+# and `container_image` is the RESOLVED digest only a container engine can produce. Hand-maintaining
+# a mirror of a moving target is what produced THREE staleness events in one hour on 2026-10-14 —
+# see #198 for the generate-and-drift-check design, and #196/#197 for why a stale value could not
+# be fixed at all.
 #
 gate_sha: 1e52ea2eb793aee64dbb24ba5a4da7ad9e2ac2c3
 artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
