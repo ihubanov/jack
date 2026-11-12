@@ -130,6 +130,25 @@ const TERMINATORS: &[char] = &[
     '.', '!', '?', ':', ';', ')', ']', '}', '"', '\'', '`', '>', '*', '_', '|', '-', '…',
 ];
 
+/// What actually ENDS a sentence, for the repetition test. Deliberately narrower than
+/// [`TERMINATORS`]: that list answers "could this text be finished?" and so includes every
+/// non-alphanumeric tail character, but a *sentence* is not ended by `_`, `-` or `|` — those occur
+/// INSIDE identifiers, hyphenated words and table pipes.
+///
+/// Splitting on them was a measured false positive (#543 regression, caught by the `tui_pty` gate
+/// that renders a 60-line numbered list): `SCROLL_00`…`SCROLL_59` fragmented at each `_` into 120
+/// one-word "sentences", the fragment `scroll` repeated 60 times, and the whole reply was discarded
+/// as a `RepetitionLoop`. A numbered or bulleted list is exactly the shape legitimate answers take,
+/// so counting intra-token punctuation as a sentence break turned the detector against the output
+/// it is supposed to protect.
+const SENTENCE_BREAKS: &[char] = &['.', '!', '?', ':', ';', ')', ']', '}', '…'];
+
+/// A repeated fragment must be at least this long to count as a looped SENTENCE. A decoding loop
+/// repeats a whole thought; a bare word recurring (`scroll`, `the`, `ok`) is a list being scanned,
+/// not a model stuck. Kept well under the shortest sentence [`REPETITION_MIN_TOTAL_CHARS`] would
+/// admit, so the real loop case is unaffected.
+const REPETITION_MIN_SENTENCE_CHARS: usize = 16;
+
 /// A bounded preview of the reply's visible text, for the discard log (spec §3.6: the class at
 /// minimum, the text bounded is preferable). Truncation is by `char` count, never by byte, so a
 /// multi-byte reply cannot be sliced mid-character.
@@ -203,14 +222,14 @@ fn has_special_token(text: &str) -> bool {
     SPECIAL_TOKENS.iter().any(|token| text.contains(token))
 }
 
-/// Split into sentences for the repetition test. Splits on sentence terminators and newlines, then
+/// Split into sentences for the repetition test. Splits on [`SENTENCE_BREAKS`] and newlines, then
 /// normalises (trim + collapse inner whitespace + lowercase) so a loop that varies only in spacing
 /// or capitalisation is still recognised.
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for ch in text.chars() {
-        if TERMINATORS.contains(&ch) || ch == '\n' {
+        if SENTENCE_BREAKS.contains(&ch) || ch == '\n' {
             let normalised = normalise(&current);
             if !normalised.is_empty() {
                 out.push(normalised);
@@ -234,11 +253,16 @@ fn normalise(s: &str) -> String {
         .to_lowercase()
 }
 
-/// The longest repeated sentence's count, for the loop test.
+/// The longest repeated sentence's count, for the loop test. A fragment shorter than
+/// [`REPETITION_MIN_SENTENCE_CHARS`] is not a sentence and never counts, so a list whose lines share
+/// one short word cannot be read as a decoding loop.
 fn max_sentence_repeats(text: &str) -> usize {
     let sentences = sentences(text);
     let mut best = 0usize;
     for (i, candidate) in sentences.iter().enumerate() {
+        if candidate.chars().count() < REPETITION_MIN_SENTENCE_CHARS {
+            continue;
+        }
         let count = sentences[i..]
             .iter()
             .filter(|other| *other == candidate)
@@ -453,6 +477,29 @@ mod tests {
                 false
             ),
             None
+        );
+    }
+
+    /// The regression that a CI gate found before any user did: a NUMBERED LIST is not a loop.
+    ///
+    /// `SCROLL_00`..`SCROLL_59` fragment at each `_` into 120 one-word "sentences", of which
+    /// `scroll` recurs 60 times — over `REPETITION_MIN_REPEATS` and well over the length floor. The
+    /// reply was therefore discarded as a `RepetitionLoop`, the retry consumed the next scripted
+    /// reply, and `gate62_output_during_a_selection_does_not_move_the_view` failed with the token it
+    /// expects to be absent on screen. A list of distinct items sharing a prefix is the ordinary
+    /// shape of a legitimate answer, so this must classify as a normal reply.
+    #[test]
+    fn a_numbered_list_is_not_a_repetition_loop() {
+        let list: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+        assert!(
+            list.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "the fixture must clear the length floor: {} chars",
+            list.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&list), Some(&StopReason::EndTurn), None, false),
+            None,
+            "a numbered list of distinct items must not be discarded as a decoding loop"
         );
     }
 
