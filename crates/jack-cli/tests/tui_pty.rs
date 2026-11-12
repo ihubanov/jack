@@ -13397,7 +13397,11 @@ fn expect_full_restore(sess: &Session, path: &str) {
     let start = find_bytes(&raw, RESTORE_MODES[0]).unwrap_or_else(|| {
         fail_blocked(&format!(
             "{path}: mouse reporting was never turned off — no ESC[?1006l; raw tail = {:?}",
-            String::from_utf8_lossy(&raw).chars().rev().take(600).collect::<String>()
+            String::from_utf8_lossy(&raw)
+                .chars()
+                .rev()
+                .take(600)
+                .collect::<String>()
         ))
     });
     let tail = &raw[start..];
@@ -13598,4 +13602,3 @@ fn gate99_a_normal_return_restores_every_flag() {
     assert!(sess.wait_exit(10), "the `/exit` return never completed");
     expect_full_restore(&sess, "normal return");
 }
-
