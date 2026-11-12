@@ -229,7 +229,13 @@ impl Attempt {
 ///
 /// This is the whole of "fallback is the exception path", which is why the inversion is testable
 /// without a live Google (§4.4's ABSENT arm, §9.1).
+///
+/// It is a **test oracle**: production enforces the ordering by construction (the solve step is
+/// sequenced before the engine change, so an inverted record cannot be produced), and this
+/// function exists to state that invariant as something a test can falsify. It has no non-test
+/// caller, which is why it is `cfg(test)` rather than dead weight in the shipped binary.
 #[must_use]
+#[cfg(test)]
 pub fn fallback_is_legal(record: &[Attempt]) -> bool {
     record.iter().enumerate().all(|(index, attempt)| {
         !attempt.fallback
@@ -695,13 +701,10 @@ impl Tool for WebSearch {
         let (shown, total) = filter_hits(hits, &allowed, &blocked);
         let fell_back = abandoned.as_ref().map(|(from, why)| {
             format!(
-                "Fell back to {} — {}.",
+                "Fell back to {} — {} {}.",
                 engine.as_str(),
-                if from == &engine {
-                    format!("{} {}", from.as_str(), why)
-                } else {
-                    format!("{} {}", from.as_str(), why)
-                }
+                from.as_str(),
+                why
             )
         });
         let content = render(
@@ -758,14 +761,18 @@ pub struct SquireHost {
 /// **Confirmed by the live host run, not by this crate**: the roster is `crates/jack-cli/builtin/
 /// squire-tools.json`, and §11.3 records that the `playwright_*` family has no
 /// `playwright_get_page_source`, so extraction goes through `playwright_evaluate`.
+#[cfg(feature = "webfetch")]
 const TOOL_CREATE_SESSION: &str = "create_session";
 /// Navigate the session to a URL.
+#[cfg(feature = "webfetch")]
 const TOOL_NAVIGATE: &str = "playwright_navigate";
 /// Evaluate a JavaScript expression in the page and return its value.
+#[cfg(feature = "webfetch")]
 const TOOL_EVALUATE: &str = "playwright_evaluate";
 /// Squire's captcha solver. Absent from the committed roster and registered only with
 /// `APPIUM_MCP_CAPTCHA=1` on the host — so calling it is the **attempt**, and a "no such tool"
 /// answer is the attempt's recorded failure, exactly as the operator's ruling allows.
+#[cfg(feature = "webfetch")]
 const TOOL_CAPTCHA_SOLVE: &str = "playwright_captcha_solve";
 
 impl SquireHost {
@@ -785,6 +792,7 @@ impl SquireHost {
 
     /// A host pinned to `endpoint` (the configuration seam).
     #[must_use]
+    #[cfg(test)]
     pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
@@ -793,6 +801,7 @@ impl SquireHost {
 
     /// A fresh session id from `create_session`'s message ("… created successfully with ID: …").
     #[must_use]
+    #[cfg(any(feature = "webfetch", test))]
     fn session_id(text: &str) -> Option<String> {
         let after = text.split_once("ID:")?.1;
         let token = after
@@ -804,12 +813,14 @@ impl SquireHost {
 
     /// The probe expression: the page's own address, title and leading text, which is what §4.1
     /// classifies by — **what the page is**, not "the first attempt returned no results".
+    #[cfg(feature = "webfetch")]
     fn probe_expression() -> &'static str {
         "({ url: location.href, title: document.title, \
           text: document.body ? document.body.innerText.slice(0, 4000) : '' })"
     }
 
     /// The extraction expression: the result anchors' link text and resolved URLs.
+    #[cfg(feature = "webfetch")]
     fn hits_expression() -> &'static str {
         "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => ({ \
           title: h.textContent || '', url: (h.closest('a') || {}).href || '' }))"
@@ -823,6 +834,7 @@ impl SquireHost {
 /// would skip the solve and invert §4's ordering — the exact bug §4.1 names, and the one §4.3
 /// cannot see because the invariant reasons only over already-classified fields.
 #[must_use]
+#[cfg(any(feature = "webfetch", test))]
 pub fn classify_page(title: &str, text: &str) -> Option<Block> {
     let haystack = format!("{title}\n{text}").to_ascii_lowercase();
     const CAPTCHA_MARKERS: [&str; 8] = [
@@ -856,6 +868,7 @@ pub fn classify_page(title: &str, text: &str) -> Option<Block> {
 
 /// The JSON-RPC reply out of an MCP HTTP answer: a plain JSON body, or the `data` payload of one
 /// or more SSE frames.
+#[cfg(any(feature = "webfetch", test))]
 fn reply_value(body: &str) -> Result<Value, String> {
     let trimmed = body.trim_start();
     if trimmed.starts_with('{') {
@@ -878,6 +891,7 @@ fn reply_value(body: &str) -> Result<Value, String> {
 }
 
 /// The text of an MCP tool result: its `content` blocks joined.
+#[cfg(feature = "webfetch")]
 fn result_text(result: &Value) -> String {
     result
         .get("content")
@@ -1093,6 +1107,7 @@ impl BrowserHost for SquireHost {
 /// The hits out of the extraction expression's result, tolerating either a JSON array or the
 /// string a tool returns.
 #[must_use]
+#[cfg(any(feature = "webfetch", test))]
 pub fn parse_hits(text: &str) -> Vec<Hit> {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(value) => value,
