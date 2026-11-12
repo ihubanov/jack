@@ -11311,6 +11311,106 @@ fn gate80_ask_user_question_refuses_in_print_mode() {
     );
 }
 
+/// GATE 94 (#551) — a fleet LANE must never block on a question dialog.
+///
+/// The issue measured four real `AskUserQuestion` calls in a single day, each one a lane that
+/// stopped and waited for keys that never came — and it recurs even after the lane was told in
+/// plain text not to ask, so instruction alone is not a fix.
+///
+/// `--name` is what makes a launch a lane (measured on the operator's machine: every live lane's
+/// argv carries `--name jack-core|jack-spec|jack-lane|jack-archit…`), so this drives the shipped
+/// binary exactly as the fleet does and scripts a question. Three observables, none of them a
+/// rendered claim:
+///
+///   1. the turn FINISHES — a follow-up request is made. This is the decisive one: a lane parked
+///      on an unanswered dialog never sends it at all, which is the defect itself.
+///   2. the model is SENT the refusal, which is the plain-text channel the issue converges on.
+///   3. the dialog never renders.
+///
+/// The attended half is gate79 (a human still answers from the TUI) and the `-p` half is gate80.
+/// This is the third case that was missing: interactive-launched, nobody there.
+#[test]
+fn gate94_a_named_lane_asks_in_plain_text_and_never_blocks_on_the_dialog() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let ask = serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask94", "AskUserQuestion", &ask),
+        text_turn_body("LANE94_PLAIN_TEXT_DONE"),
+    ]);
+    // The ONLY difference from gate79: this launch is a lane.
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--name", "gate94-lane"],
+        false,
+        &[],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // (1) the turn FINISHES. A lane parked on the dialog never requests again, so this assertion
+    // would have failed on each of the four measured occurrences.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("LANE94_PLAIN_TEXT_DONE")),
+        "the lane never finished the turn — it blocked on the question dialog (#551):\n{}",
+        sess.grid_text()
+    );
+
+    // (3) the modal never rendered. gate79 proves these strings DO appear for an attended session,
+    // so their absence here is the difference the flag makes, not a missing feature.
+    let screen = sess.grid_text();
+    assert!(
+        !screen.contains("Enter to select"),
+        "the unattended lane opened the question dialog (#551):\n{screen}"
+    );
+
+    // (2) the model received the refusal — the plain-text path, not an invented answer.
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.len() >= 2,
+        "the lane never made a follow-up request, so it blocked (#551); captured {} request(s)",
+        bodies.len()
+    );
+    let refusal = bodies
+        .iter()
+        .find(|b| b.contains("no one to ask"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the lane never received the plain-text refusal (#551); captured:\n{}",
+                bodies.join("\n---\n")
+            )
+        });
+    assert!(
+        refusal.contains("Decide from the information you have"),
+        "the refusal must still tell the model what to do instead: {refusal}"
+    );
+}
+
 // -----------------------------------------------------------------------------------------------
 // #431 — ENTERING PLAN MODE MID-SESSION. `ExitPlanMode` alone was a one-way door: read-only plan
 // mode was reachable only by launching with `--permission-mode plan`. The TUI half is the entry
