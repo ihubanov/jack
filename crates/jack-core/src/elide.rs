@@ -165,15 +165,44 @@ mod tests {
     }
 
     /// A multi-byte char must not be split by the byte-bounded head.
+    ///
+    /// Judged on the head alone, not on the whole rendered text: the marker carries an em dash of
+    /// its own, so "every char is ascii or `é`" is false of any bounded output whatever the cut
+    /// does. Asserting it on the whole string was a gate that could never pass. The head is pinned
+    /// to the whole-char prefix of the exact expected length instead, and the marking is still
+    /// required, so shortening the head or dropping the marker stays red.
     #[test]
     fn the_head_cut_respects_char_boundaries() {
-        let payload = "é".repeat(5_000);
+        // One leading ascii byte puts every char boundary of this payload on an ODD offset, so the
+        // even 4 KiB budget lands mid-char and the cut must back off by one byte.
+        let payload = format!("a{}", "é".repeat(5_000));
         let dir = tmp_dir("utf8");
         let path = dir.join("fold-1.txt");
+
+        let head = head_bytes(&payload, ELIDE_HEAD_BYTES);
+        assert_eq!(
+            head.len(),
+            ELIDE_HEAD_BYTES - 1,
+            "a budget that lands mid-char backs off to the last whole char, and no further"
+        );
+        assert!(
+            head.chars().all(|c| c.is_ascii() || c == 'é'),
+            "no broken char"
+        );
+        assert_eq!(
+            head_bytes(&payload, ELIDE_HEAD_BYTES + 1).len(),
+            ELIDE_HEAD_BYTES + 1,
+            "a budget already on a boundary is not trimmed"
+        );
+
         let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
         assert!(
-            text.chars().all(|c| c.is_ascii() || c == 'é'),
-            "no broken char"
+            text.starts_with(head),
+            "the bounded text opens with the whole-char head"
+        );
+        assert!(
+            text.contains(ELIDED_TAG),
+            "and the cut is still marked: {text}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
