@@ -64,6 +64,7 @@ pub use headless::{HeadlessUi, OutputFormat};
 pub use herdr::HerdrPublisher;
 pub use keymap::{
     composer_key, dialog_key, ComposerKey, DialogKey, Key, KeyCode, Keymap, PermMode,
+    PointerAction, PointerKind,
 };
 pub use model_picker::ModelPicker;
 pub use permission_dialog::PermissionDialog;

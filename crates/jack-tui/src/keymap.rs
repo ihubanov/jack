@@ -63,6 +63,22 @@ pub enum KeyCode {
     Up,
     /// Arrow down (#387).
     Down,
+    /// Arrow left — the caret motion while editing (T-48).
+    Left,
+    /// Arrow right — the caret motion while editing (T-48).
+    Right,
+    /// Home — start of the line while editing, top of the transcript while reading (T-48).
+    Home,
+    /// End — end of the line while editing, tail of the transcript while reading (T-48).
+    End,
+    /// Page up — a page of transcript scrollback (T-48).
+    PageUp,
+    /// Page down — a page of transcript scrollback (T-48).
+    PageDown,
+    /// Backspace — delete the character before the caret (T-48).
+    Backspace,
+    /// Delete — delete the character under the caret (T-48).
+    Delete,
     /// A character key, with the modifiers on [`Key`] deciding what it means.
     Char(char),
 }
@@ -130,6 +146,48 @@ impl Key {
         alt: false,
         shift: false,
     };
+    /// Arrow up — scroll back one line while reading, previous history entry while editing
+    /// (T-48: the split is the ACTION's policy, so a rebind moves the key, never the policy).
+    pub const UP: Self = Self::plain(KeyCode::Up);
+    /// Arrow down — scroll forward one line while reading, next history entry while editing.
+    pub const DOWN: Self = Self::plain(KeyCode::Down);
+    /// Arrow left — one caret position left (#289, T-48).
+    pub const LEFT: Self = Self::plain(KeyCode::Left);
+    /// Arrow right — one caret position right (#289, T-48).
+    pub const RIGHT: Self = Self::plain(KeyCode::Right);
+    /// Ctrl+Left — one WORD left (#289, T-48).
+    pub const CTRL_LEFT: Self = Self {
+        code: KeyCode::Left,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    /// Ctrl+Right — one WORD right (#289, T-48).
+    pub const CTRL_RIGHT: Self = Self {
+        code: KeyCode::Right,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    /// Home — start of the caret's line while editing; top of the transcript while empty.
+    pub const HOME: Self = Self::plain(KeyCode::Home);
+    /// End — end of the caret's line while editing; tail of the transcript while empty.
+    pub const END: Self = Self::plain(KeyCode::End);
+    /// Ctrl+End — the live tail from anywhere, even mid-edit (#343, T-48).
+    pub const CTRL_END: Self = Self {
+        code: KeyCode::End,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    /// Page up — a page of transcript scrollback (#215, T-48).
+    pub const PAGE_UP: Self = Self::plain(KeyCode::PageUp);
+    /// Page down — a page of transcript scrollback (#215, T-48).
+    pub const PAGE_DOWN: Self = Self::plain(KeyCode::PageDown);
+    /// Backspace — delete before the caret (#289, T-48).
+    pub const BACKSPACE: Self = Self::plain(KeyCode::Backspace);
+    /// Delete — delete under the caret (#289, T-48).
+    pub const DELETE: Self = Self::plain(KeyCode::Delete);
     /// Ctrl+C — interrupt a running turn (§9.5/§10); double-press to exit on an idle composer.
     pub const CTRL_C: Self = Self::ctrl_char('c');
     /// Ctrl+D — exit on an empty composer (§9.5/§10).
@@ -220,6 +278,16 @@ impl Key {
             "tab" | "backtab" => KeyCode::Tab,
             "up" => KeyCode::Up,
             "down" => KeyCode::Down,
+            // #289 (T-48): the caret and scrollback keys, so a settings override can reach the
+            // edit/scroll cursors the same way it reaches every other action.
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "pageup" | "page-up" => KeyCode::PageUp,
+            "pagedown" | "page-down" => KeyCode::PageDown,
+            "backspace" | "bsp" => KeyCode::Backspace,
+            "delete" | "del" => KeyCode::Delete,
             _ => {
                 let mut chars = base.chars();
                 let c = chars.next()?;
@@ -264,6 +332,17 @@ impl Key {
             KeyCode::Down if self.ctrl => "ctrl+\u{2193}".to_string(),
             KeyCode::Up => "\u{2191}".to_string(),
             KeyCode::Down => "\u{2193}".to_string(),
+            KeyCode::Left if self.ctrl => "ctrl+\u{2190}".to_string(),
+            KeyCode::Right if self.ctrl => "ctrl+\u{2192}".to_string(),
+            KeyCode::Left => "\u{2190}".to_string(),
+            KeyCode::Right => "\u{2192}".to_string(),
+            KeyCode::End if self.ctrl => "ctrl+end".to_string(),
+            KeyCode::Home => "home".to_string(),
+            KeyCode::End => "end".to_string(),
+            KeyCode::PageUp => "pgup".to_string(),
+            KeyCode::PageDown => "pgdn".to_string(),
+            KeyCode::Backspace => "bsp".to_string(),
+            KeyCode::Delete => "del".to_string(),
             KeyCode::Enter => "enter".to_string(),
             KeyCode::Esc => "esc".to_string(),
             KeyCode::Char(c) => {
@@ -389,6 +468,35 @@ pub enum ComposerKey {
     /// is extended (`MenuKey::Complete`), and a closed dropdown on an empty composer still enters
     /// block-focus (#358).
     Complete,
+    /// `←` — move the caret one position left (#289, T-48).
+    MoveLeft,
+    /// `→` — move the caret one position right (#289, T-48).
+    MoveRight,
+    /// `ctrl+←` — move the caret one WORD left (#289, T-48).
+    WordLeft,
+    /// `ctrl+→` — move the caret one WORD right (#289, T-48).
+    WordRight,
+    /// `Backspace` — delete the character before the caret (#289, T-48).
+    DeleteBack,
+    /// `Delete` — delete the character under the caret (#289, T-48).
+    DeleteForward,
+    /// `↑` — the previous input-history entry while editing, one line of scrollback while reading.
+    ///
+    /// The empty-composer split is the ACTION's policy, not the key's: rebinding moves which key
+    /// fires it, never whether an empty composer scrolls instead of walking history (T-49).
+    PrevEntryOrScrollUp,
+    /// `↓` — the next input-history entry while editing, one line of scrollback while reading.
+    NextEntryOrScrollDown,
+    /// `Home` — the start of the caret's line while editing, the top of the transcript while empty.
+    HomeOrScrollTop,
+    /// `End` — the end of the caret's line while editing, the tail of the transcript while empty.
+    EndOrScrollTail,
+    /// `ctrl+End` — the live tail from anywhere, even mid-edit (#343).
+    ScrollTail,
+    /// `PgUp` — a page of scrollback toward older content (#215).
+    ScrollPageUp,
+    /// `PgDn` — a page of scrollback toward newer content (#215).
+    ScrollPageDown,
 }
 
 impl ComposerKey {
@@ -416,6 +524,25 @@ impl ComposerKey {
             "delete-to-line-start" | "delete_to_line_start" => Some(Self::DeleteToLineStart),
             // #289 (T-48): the completion action, so `tab` is an override like any other chord.
             "complete" => Some(Self::Complete),
+            // #289 (T-48): the caret and scrollback actions. These were the last raw-key paths in
+            // the reader, so naming them here is what puts them under the T-49 override surface.
+            "move-left" | "move_left" => Some(Self::MoveLeft),
+            "move-right" | "move_right" => Some(Self::MoveRight),
+            "word-left" | "word_left" => Some(Self::WordLeft),
+            "word-right" | "word_right" => Some(Self::WordRight),
+            "delete-back" | "delete_back" => Some(Self::DeleteBack),
+            "delete-forward" | "delete_forward" => Some(Self::DeleteForward),
+            "prev-entry-or-scroll-up" | "prev_entry_or_scroll_up" => {
+                Some(Self::PrevEntryOrScrollUp)
+            }
+            "next-entry-or-scroll-down" | "next_entry_or_scroll_down" => {
+                Some(Self::NextEntryOrScrollDown)
+            }
+            "home-or-scroll-top" | "home_or_scroll_top" => Some(Self::HomeOrScrollTop),
+            "end-or-scroll-tail" | "end_or_scroll_tail" => Some(Self::EndOrScrollTail),
+            "scroll-tail" | "scroll_tail" => Some(Self::ScrollTail),
+            "scroll-page-up" | "scroll_page_up" => Some(Self::ScrollPageUp),
+            "scroll-page-down" | "scroll_page_down" => Some(Self::ScrollPageDown),
             _ => None,
         }
     }
@@ -489,6 +616,77 @@ pub struct Keymap {
     composer: Vec<(Key, ComposerKey)>,
     /// Permission-dialog bindings.
     dialog: Vec<(Key, DialogKey)>,
+    /// Pointer bindings (#289, T-48) — the mouse's own rows.
+    ///
+    /// The pointer is deliberately NOT a [`Key`]: a `Key` row would let a keyboard chord forge a
+    /// click, and every `Key` carries modifiers that a terminal reports inconsistently across
+    /// `crossterm` releases for a wheel event. A separate row type keeps the two seams honest.
+    pointer: Vec<(PointerKind, PointerAction)>,
+}
+
+/// What a pointer event IS, independent of any button (#289, T-48).
+///
+/// Resolution matches on this alone, which is what makes one action reachable from any report
+/// carrying the same kind: a remap cannot depend on which button a given terminal happens to
+/// report for a wheel event, and a drag reported with a different button still drags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    /// Wheel toward older content.
+    ScrollUp,
+    /// Wheel toward newer content.
+    ScrollDown,
+    /// A button went down.
+    Press,
+    /// The pointer moved with a button held.
+    Drag,
+    /// A button was released.
+    Release,
+}
+
+/// The pointer action a [`PointerKind`] resolves to (#289, T-48).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerAction {
+    /// Scroll the transcript toward older content.
+    ScrollUp,
+    /// Scroll the transcript toward the newest content.
+    ScrollDown,
+    /// The pointer went down — places the caret in the composer, starts a selection in the
+    /// transcript (#343).
+    Press,
+    /// Extend the selection (#343).
+    Drag,
+    /// Release — copy the selection and clear it (#343, #363).
+    Release,
+}
+
+impl PointerKind {
+    /// Parse a pointer kind as written in settings (`scroll-up`, `press`, …).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "scroll-up" | "scroll_up" => Some(Self::ScrollUp),
+            "scroll-down" | "scroll_down" => Some(Self::ScrollDown),
+            "press" => Some(Self::Press),
+            "drag" => Some(Self::Drag),
+            "release" => Some(Self::Release),
+            _ => None,
+        }
+    }
+}
+
+impl PointerAction {
+    /// Parse a pointer action name as written in settings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "scroll-up" | "scroll_up" => Some(Self::ScrollUp),
+            "scroll-down" | "scroll_down" => Some(Self::ScrollDown),
+            "press" => Some(Self::Press),
+            "drag" => Some(Self::Drag),
+            "release" => Some(Self::Release),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Keymap {
@@ -534,6 +732,25 @@ impl Keymap {
                 // stays primary so the header hint and override docs do not change order.
                 (Key::CTRL_DOWN, ComposerKey::NextAgent),
                 (Key::CTRL_UP, ComposerKey::PrevAgent),
+                // #289 (T-48): the edit/scroll cursors. These were raw `KeyCode` comparisons in
+                // the reader, so a settings override could not reach them and the caret story sat
+                // outside the one table. Each row is an ACTION, not a key: the empty-composer
+                // scroll/history split lives in the arm, so a rebind moves the key and never the
+                // policy (T-49). Default chords are unchanged — this is the same behaviour, routed
+                // through the table.
+                (Key::LEFT, ComposerKey::MoveLeft),
+                (Key::RIGHT, ComposerKey::MoveRight),
+                (Key::CTRL_LEFT, ComposerKey::WordLeft),
+                (Key::CTRL_RIGHT, ComposerKey::WordRight),
+                (Key::BACKSPACE, ComposerKey::DeleteBack),
+                (Key::DELETE, ComposerKey::DeleteForward),
+                (Key::UP, ComposerKey::PrevEntryOrScrollUp),
+                (Key::DOWN, ComposerKey::NextEntryOrScrollDown),
+                (Key::HOME, ComposerKey::HomeOrScrollTop),
+                (Key::END, ComposerKey::EndOrScrollTail),
+                (Key::CTRL_END, ComposerKey::ScrollTail),
+                (Key::PAGE_UP, ComposerKey::ScrollPageUp),
+                (Key::PAGE_DOWN, ComposerKey::ScrollPageDown),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),
@@ -544,6 +761,17 @@ impl Keymap {
                 // T-38: while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the
                 // app — the same intent as `Esc` (deny/cancel), so the one keymap owns both.
                 (Key::CTRL_C, DialogKey::Cancel),
+            ],
+            // #289 (T-48): the pointer's rows. Today's exact matrix — the wheel scrolls, and a
+            // left press/drag/release is Jack's own selection (#343, #363). Resolution is by
+            // `PointerKind` alone (below), so these rows are reachable from any report carrying
+            // that kind, which is what makes the seam honest across terminals.
+            pointer: vec![
+                (PointerKind::ScrollUp, PointerAction::ScrollUp),
+                (PointerKind::ScrollDown, PointerAction::ScrollDown),
+                (PointerKind::Press, PointerAction::Press),
+                (PointerKind::Drag, PointerAction::Drag),
+                (PointerKind::Release, PointerAction::Release),
             ],
         }
     }
@@ -586,6 +814,63 @@ impl Keymap {
             .iter()
             .find(|(bound, _)| *bound == key)
             .map(|(_, action)| *action)
+    }
+
+    /// The pointer action bound to a `kind`, if any (#289, T-48).
+    ///
+    /// Matches on the **kind** alone — never on a button or a modifier. A wheel arrives as
+    /// `ScrollUp`/`ScrollDown` on every terminal, but the button a `crossterm` release reports for
+    /// a drag is not uniform across versions and multiplexers; keying on the kind is what makes the
+    /// same action reachable from whichever report produced it (acceptance 2), and it keeps a
+    /// remap from depending on a terminal's button encoding.
+    #[must_use]
+    pub fn pointer(&self, kind: PointerKind) -> Option<PointerAction> {
+        self.pointer
+            .iter()
+            .find(|(bound, _)| *bound == kind)
+            .map(|(_, action)| *action)
+    }
+
+    /// The pointer kind bound to an `action`, if any — so a hint or a remap can name the live row.
+    #[must_use]
+    pub fn pointer_binding(&self, action: PointerAction) -> Option<PointerKind> {
+        self.pointer
+            .iter()
+            .find(|(_, bound)| *bound == action)
+            .map(|(kind, _)| *kind)
+    }
+
+    /// Bind a pointer `kind` to an action, with the same one-to-one rule the keys use.
+    pub fn bind_pointer(&mut self, action: PointerAction, kind: PointerKind) {
+        self.pointer
+            .retain(|(bound, existing)| *bound != kind && *existing != action);
+        self.pointer.push((kind, action));
+    }
+
+    /// Remove every pointer kind bound to an action (the `null` override).
+    pub fn unbind_pointer(&mut self, action: PointerAction) {
+        self.pointer.retain(|(_, existing)| *existing != action);
+    }
+
+    /// Apply one `pointer.<action> = "<kind>"` override, the pointer's form of
+    /// [`Self::apply_composer_override`].
+    pub fn apply_pointer_override(
+        &mut self,
+        action: &str,
+        kind: Option<&str>,
+    ) -> Result<(), String> {
+        let action = PointerAction::parse(action)
+            .ok_or_else(|| format!("unknown pointer action `{action}`"))?;
+        match kind {
+            Some(text) => {
+                let kind = PointerKind::parse(text).ok_or_else(|| {
+                    format!("unknown pointer kind `{text}` for pointer action `{action:?}`")
+                })?;
+                self.bind_pointer(action, kind);
+            }
+            None => self.unbind_pointer(action),
+        }
+        Ok(())
     }
 
     /// Bind `key` to a composer action, replacing both the key's previous action and the action's
@@ -1192,5 +1477,178 @@ mod tests {
             .apply_composer_override("cycle-mode", Some("f13"))
             .expect_err("unknown key must be reported");
         assert!(err.contains("f13"), "error does not name the key: {err}");
+    }
+
+    /// #289 (T-48): the edit/scroll cursors are table rows now, not raw `KeyCode` comparisons in
+    /// the reader. The default chords are unchanged — this pins that the move to the table did not
+    /// move any key.
+    #[test]
+    fn cursor_keys_resolve_through_the_table() {
+        assert_eq!(composer_key(Key::LEFT), Some(ComposerKey::MoveLeft));
+        assert_eq!(composer_key(Key::RIGHT), Some(ComposerKey::MoveRight));
+        assert_eq!(composer_key(Key::CTRL_LEFT), Some(ComposerKey::WordLeft));
+        assert_eq!(composer_key(Key::CTRL_RIGHT), Some(ComposerKey::WordRight));
+        assert_eq!(composer_key(Key::BACKSPACE), Some(ComposerKey::DeleteBack));
+        assert_eq!(composer_key(Key::DELETE), Some(ComposerKey::DeleteForward));
+        assert_eq!(
+            composer_key(Key::UP),
+            Some(ComposerKey::PrevEntryOrScrollUp)
+        );
+        assert_eq!(
+            composer_key(Key::DOWN),
+            Some(ComposerKey::NextEntryOrScrollDown)
+        );
+        assert_eq!(composer_key(Key::HOME), Some(ComposerKey::HomeOrScrollTop));
+        assert_eq!(composer_key(Key::END), Some(ComposerKey::EndOrScrollTail));
+        assert_eq!(composer_key(Key::CTRL_END), Some(ComposerKey::ScrollTail));
+        assert_eq!(composer_key(Key::PAGE_UP), Some(ComposerKey::ScrollPageUp));
+        assert_eq!(
+            composer_key(Key::PAGE_DOWN),
+            Some(ComposerKey::ScrollPageDown)
+        );
+        // The agent-cycle chords still win their own keys (#387): adding the plain arrows must not
+        // shadow the shift/ctrl forms.
+        assert_eq!(composer_key(Key::SHIFT_UP), Some(ComposerKey::PrevAgent));
+        assert_eq!(composer_key(Key::SHIFT_DOWN), Some(ComposerKey::NextAgent));
+        assert_eq!(composer_key(Key::CTRL_UP), Some(ComposerKey::PrevAgent));
+        assert_eq!(composer_key(Key::CTRL_DOWN), Some(ComposerKey::NextAgent));
+    }
+
+    /// #289 (T-48) acceptance 1+3: the cursor actions are nameable from settings, so the T-49
+    /// override surface covers them. This is the half a raw `KeyCode` comparison could never pass.
+    #[test]
+    fn cursor_actions_parse_from_settings() {
+        assert_eq!(ComposerKey::parse("move-left"), Some(ComposerKey::MoveLeft));
+        assert_eq!(ComposerKey::parse("move_left"), Some(ComposerKey::MoveLeft));
+        assert_eq!(
+            ComposerKey::parse("word-right"),
+            Some(ComposerKey::WordRight)
+        );
+        assert_eq!(
+            ComposerKey::parse("scroll-page-up"),
+            Some(ComposerKey::ScrollPageUp)
+        );
+        assert_eq!(
+            ComposerKey::parse("prev-entry-or-scroll-up"),
+            Some(ComposerKey::PrevEntryOrScrollUp)
+        );
+        assert_eq!(ComposerKey::parse("fly"), None);
+    }
+
+    /// #289 (T-48) acceptance 1: a remapped cursor action fires on the NEW key and the old key goes
+    /// inert — the test that fails if the reader kept its raw-key path.
+    #[test]
+    fn a_remapped_cursor_action_moves_with_its_binding() {
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("move-left", Some("ctrl+j"))
+            .expect("move-left override");
+        let ctrl_j = Key::parse("ctrl+j").expect("ctrl+j");
+        assert_eq!(keymap.composer(ctrl_j), Some(ComposerKey::MoveLeft));
+        assert_eq!(
+            keymap.composer(Key::LEFT),
+            None,
+            "the old caret key still resolves after the action moved — a second binding survived"
+        );
+        // The neighbouring actions are untouched by the remap.
+        assert_eq!(keymap.composer(Key::RIGHT), Some(ComposerKey::MoveRight));
+        // `null` unbinds it entirely.
+        keymap
+            .apply_composer_override("move-left", None)
+            .expect("unbind");
+        assert_eq!(keymap.composer(ctrl_j), None);
+    }
+
+    /// #289 (T-48): the pointer lives in the same table, and resolves on the KIND alone — which is
+    /// what makes one action reachable from any report carrying that kind, whatever button the
+    /// terminal put in it (acceptance 2 for the mouse).
+    #[test]
+    fn the_pointer_resolves_through_the_table() {
+        let keymap = Keymap::defaults();
+        assert_eq!(
+            keymap.pointer(PointerKind::ScrollUp),
+            Some(PointerAction::ScrollUp)
+        );
+        assert_eq!(
+            keymap.pointer(PointerKind::ScrollDown),
+            Some(PointerAction::ScrollDown)
+        );
+        assert_eq!(
+            keymap.pointer(PointerKind::Press),
+            Some(PointerAction::Press)
+        );
+        assert_eq!(keymap.pointer(PointerKind::Drag), Some(PointerAction::Drag));
+        assert_eq!(
+            keymap.pointer(PointerKind::Release),
+            Some(PointerAction::Release)
+        );
+        // Every action has a row, so each is reachable from the kind that reports it. The wheel's
+        // kinds carry no button at all; `Press`/`Drag`/`Release` correspond to the LEFT-button
+        // kinds, because that button gate lives in the reader's translation (#343's left-only
+        // selection), not in this table — so the gate moves no behaviour into a component rule.
+        for action in [
+            PointerAction::ScrollUp,
+            PointerAction::ScrollDown,
+            PointerAction::Press,
+            PointerAction::Drag,
+            PointerAction::Release,
+        ] {
+            assert!(
+                keymap.pointer_binding(action).is_some(),
+                "no pointer kind reaches {action:?} — the table is missing a row"
+            );
+        }
+    }
+
+    /// #289 (T-48): a pointer action is remappable and unbindable like a key action, so the T-49
+    /// surface covers the mouse too. A remap moves the KIND, and an unbound action resolves to
+    /// `None` — the reader then does nothing, which is the honest "not bound" behaviour.
+    #[test]
+    fn a_remapped_pointer_action_moves_with_its_kind() {
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_pointer_override("scroll-up", Some("press"))
+            .expect("scroll-up override");
+        assert_eq!(
+            keymap.pointer(PointerKind::Press),
+            Some(PointerAction::ScrollUp),
+            "the press kind did not take over scroll-up"
+        );
+        assert_eq!(
+            keymap.pointer(PointerKind::ScrollUp),
+            None,
+            "the wheel still scrolled after scroll-up moved — the old kind kept the action"
+        );
+        keymap
+            .apply_pointer_override("scroll-up", None)
+            .expect("unbind");
+        assert_eq!(keymap.pointer(PointerKind::Press), None);
+        let err = keymap
+            .apply_pointer_override("teleport", Some("press"))
+            .expect_err("an unknown pointer action must be reported");
+        assert!(err.contains("teleport"), "error does not name it: {err}");
+        let err = keymap
+            .apply_pointer_override("press", Some("left"))
+            .expect_err("an unknown pointer kind must be reported");
+        assert!(err.contains("left"), "error does not name it: {err}");
+    }
+
+    /// #289 (T-48): the new key codes round-trip through the settings spelling and the hint label,
+    /// so a user can name them (`"left"`, `"ctrl+end"`, …) and a hint can print them.
+    #[test]
+    fn cursor_key_names_round_trip() {
+        assert_eq!(Key::parse("left"), Some(Key::LEFT));
+        assert_eq!(Key::parse("ctrl+left"), Some(Key::CTRL_LEFT));
+        assert_eq!(Key::parse("ctrl+end"), Some(Key::CTRL_END));
+        assert_eq!(Key::parse("pageup"), Some(Key::PAGE_UP));
+        assert_eq!(Key::parse("page-down"), Some(Key::PAGE_DOWN));
+        assert_eq!(Key::parse("backspace"), Some(Key::BACKSPACE));
+        assert_eq!(Key::parse("delete"), Some(Key::DELETE));
+        assert_eq!(Key::LEFT.label(), "\u{2190}");
+        assert_eq!(Key::CTRL_RIGHT.label(), "ctrl+\u{2192}");
+        assert_eq!(Key::CTRL_END.label(), "ctrl+end");
+        assert_eq!(Key::PAGE_UP.label(), "pgup");
+        // A bare word is still not a character key, and an unknown name is still refused.
+        assert_eq!(Key::parse("nonexistent"), None);
     }
 }
