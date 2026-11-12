@@ -2752,60 +2752,59 @@ impl Agent {
             // retry once, so claiming it here would double-retry one fault.
             .filter(|_| !turn.blocks.is_empty());
             if let Some(class) = degenerate {
-                    // D6: the discarded reply is logged with its class and a bounded preview, so it
-                    // can be post-mortemed. It is logged, never shown and never stored.
-                    jack_provider::debug::log(&format!(
-                        "degenerate-reply round={turns} class={} blocks={} preview={:?} action={}",
-                        class.log_tag(),
-                        turn.blocks.len(),
-                        crate::degenerate::preview(&turn.blocks, 160),
-                        if degenerate_retried { "end" } else { "retry" },
-                    ));
-                    if degenerate_retried {
-                        // The one retry was degenerate too: stop with a visible cause rather than
-                        // spend a third call or present an empty success (D4). The reply still does
-                        // not enter the transcript, and the stop is ANNOUNCED — a silent stop would
-                        // leave the user looking at an empty screen with no reason.
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "the model's reply was unusable ({}) and its retry was unusable \
-                                 too — no answer this turn",
-                                class.plain_english()
-                            ));
-                        }
-                        return Ok(RunResult {
-                            messages,
-                            outcome: TurnOutcome::Degenerate(class),
-                            turns,
-                            verified: false,
-                            last_turn,
-                            nudge_error: None,
-                        });
-                    }
-                    degenerate_retried = true;
+                // D6: the discarded reply is logged with its class and a bounded preview, so it
+                // can be post-mortemed. It is logged, never shown and never stored.
+                jack_provider::debug::log(&format!(
+                    "degenerate-reply round={turns} class={} blocks={} preview={:?} action={}",
+                    class.log_tag(),
+                    turn.blocks.len(),
+                    crate::degenerate::preview(&turn.blocks, 160),
+                    if degenerate_retried { "end" } else { "retry" },
+                ));
+                if degenerate_retried {
+                    // The one retry was degenerate too: stop with a visible cause rather than
+                    // spend a third call or present an empty success (D4). The reply still does
+                    // not enter the transcript, and the stop is ANNOUNCED — a silent stop would
+                    // leave the user looking at an empty screen with no reason.
                     if let Some(obs) = observer {
                         obs.notice(&format!(
-                            "{} — discarding the reply and retrying once",
+                            "the model's reply was unusable ({}) and its retry was unusable \
+                             too — no answer this turn",
                             class.plain_english()
                         ));
                     }
-                    // The reply was never pushed, so `messages` still ends on a user turn. Merge the
-                    // continuation into it rather than emit two consecutive user messages — the same
-                    // shape `peek_queued_prompts` uses, so the request builder sees one user turn.
-                    let instruction = ContentBlock::Text {
-                        text: DEGENERATE_RETRY.to_string(),
-                    };
-                    match messages.last_mut() {
-                        Some(last) if last.role == Role::User => last.content.push(instruction),
-                        _ => messages.push(Message {
-                            role: Role::User,
-                            content: vec![instruction],
-                            // Harness feedback, not the user's words: never a cue or a pin (#228).
-                            is_meta: true,
-                        }),
-                    }
-                    continue;
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::Degenerate(class),
+                        turns,
+                        verified: false,
+                        last_turn,
+                        nudge_error: None,
+                    });
                 }
+                degenerate_retried = true;
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{} — discarding the reply and retrying once",
+                        class.plain_english()
+                    ));
+                }
+                // The reply was never pushed, so `messages` still ends on a user turn. Merge the
+                // continuation into it rather than emit two consecutive user messages — the same
+                // shape `peek_queued_prompts` uses, so the request builder sees one user turn.
+                let instruction = ContentBlock::Text {
+                    text: DEGENERATE_RETRY.to_string(),
+                };
+                match messages.last_mut() {
+                    Some(last) if last.role == Role::User => last.content.push(instruction),
+                    _ => messages.push(Message {
+                        role: Role::User,
+                        content: vec![instruction],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    }),
+                }
+                continue;
             }
 
             messages.push(Message {
