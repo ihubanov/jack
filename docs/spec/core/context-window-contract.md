@@ -80,7 +80,7 @@ returns — output, file lines, search hits, path lists — marks its own cut wi
 
 | Tool | What it does at `dd302a3e` | Cite |
 |---|---|---|
-| Foreground `Bash` | No output bound at all: `run()` accumulates every byte into a buffer and returns it whole | `crates/jack-tools/src/bash.rs:850`, buffers at `:915`/`:933` |
+| Foreground `Bash` | No output bound at all: `run()` accumulates every byte into a buffer and returns it whole — the two drain threads extend without limit, and nothing between the buffer and `content` caps it | `crates/jack-tools/src/bash.rs:850`, buffers `:915`/`:933`, returned at `:1024-1073` |
 | `Read` | Caps **lines** (2000) and marks nothing; `totalLines` is computed and put in `data`, which the text path discards | `crates/jack-tools/src/read.rs:29`, `:204` |
 | `Grep` | `head_limit` is **schema-only** — declared, never read by `call()` | `crates/jack-tools/src/grep.rs:106-107` |
 | `Glob` | Hardcodes `"truncated": false` and never truncates | `crates/jack-tools/src/glob.rs:122` |
