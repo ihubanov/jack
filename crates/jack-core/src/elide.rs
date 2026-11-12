@@ -171,7 +171,10 @@ mod tests {
         let dir = tmp_dir("utf8");
         let path = dir.join("fold-1.txt");
         let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
-        assert!(text.chars().all(|c| c.is_ascii() || c == 'é'), "no broken char");
+        assert!(
+            text.chars().all(|c| c.is_ascii() || c == 'é'),
+            "no broken char"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -179,9 +182,20 @@ mod tests {
     /// "bounded" result would still be over the window, which is the defect this fix exists for.
     #[test]
     fn a_small_cap_narrows_the_inline_head() {
-        assert_eq!(head_budget(50_000), ELIDE_HEAD_BYTES, "wide cap keeps the max head");
-        assert_eq!(head_budget(100), 100, "a 100-token cap allows 100 bytes, not 4096");
+        assert_eq!(
+            head_budget(50_000),
+            ELIDE_HEAD_BYTES,
+            "wide cap keeps the max head"
+        );
+        assert_eq!(
+            head_budget(100),
+            100,
+            "a 100-token cap allows 100 bytes, not 4096"
+        );
         assert_eq!(head_budget(0), 0, "no cap means no inline head");
-        assert!(head_budget(1_000) < ELIDE_HEAD_BYTES, "still narrowed under the max");
+        assert!(
+            head_budget(1_000) < ELIDE_HEAD_BYTES,
+            "still narrowed under the max"
+        );
     }
 }

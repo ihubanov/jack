@@ -13566,7 +13566,7 @@ mod tests {
     fn bound_tail_shrinks_one_oversized_result_and_names_the_spill() {
         let cap = 2_000usize; // tokens — a realistic cap (an 8k window gives window/4)
         let huge = "z".repeat(96_000); // ~24k tokens: far past the cap, one item alone
-        // A temp dir, never the operator's config home: this test must not write there.
+                                       // A temp dir, never the operator's config home: this test must not write there.
         let dir = std::env::temp_dir().join(format!("jack-515-bound-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tail = vec![
