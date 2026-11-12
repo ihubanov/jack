@@ -140,7 +140,7 @@ mod tests {
         let item = ItemReport {
             category: "skill",
             source: PathBuf::from("/src/skills/burp-api/SKILL.md.off"),
-            destination: PathBuf::from("/home/.jack/skills/burp-api/SKILL.md"),
+            destination: PathBuf::from("/home/u/.jack/skills/burp-api/SKILL.md"),
             action: Action::Skip(SkipReason::NotTheLiveName),
         };
         let row = item.row();
@@ -154,7 +154,7 @@ mod tests {
             items: vec![ItemReport {
                 category: "agent",
                 source: PathBuf::from("/src/agents/x.md"),
-                destination: PathBuf::from("/home/.jack/agents/x.md"),
+                destination: PathBuf::from("/home/u/.jack/agents/x.md"),
                 action: Action::Refused,
             }],
         };
