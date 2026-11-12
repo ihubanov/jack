@@ -13039,3 +13039,70 @@ fn gate92_keyboard_enhancement_is_pushed_popped_and_shift_enter_inserts_a_newlin
         "the keyboard-enhancement level was never popped (ESC[<1u) on exit (#294)"
     );
 }
+
+/// GATE 93 (#289, T-48 first slice) — completion is an ACTION, so the T-49 override surface owns
+/// it: remap `complete` and THAT key completes while `Tab` goes inert, with the footer following.
+///
+/// The defect this pins is that plain `Tab` was the last raw-key composer path — the reader
+/// compared the translated key against `Key::TAB` directly — so completion sat outside the table
+/// every other binding lives in. A raw-key path cannot be rebound and its footer hint cannot be
+/// derived, which is why the issue is a defect rather than a style nit. The keymap unit test
+/// (`tab_completion_is_an_action_that_follows_the_table`) proves the table; this gate proves the
+/// LIVE READER dispatches through it, which is acceptance (2)+(3) and needs a real session.
+///
+/// **Non-coverage:** one remap (`ctrl+n`), one dropdown source (slash commands). The file-path
+/// source, the `Complete` remapped ONTO a chord that also has a raw meaning, and the empty-composer
+/// block-focus arm (#358) are not driven here — gate25/gate37 keep the default Tab paths green.
+#[test]
+fn gate93_remapped_completion_action_completes_and_tab_goes_inert() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // The USER settings layer the session resolves: `$JACK_CONFIG_DIR/settings.json`.
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"keybindings":{"composer":{"complete":"ctrl+n"}}}"#,
+    )
+    .expect("write the keybinding settings layer");
+    let base = serve_seq(vec![text_turn_body("T48_DONE_QQ")]);
+    let sess = Session::start_perm(&base, &home, &[]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // (1) The footer is derived from the LIVE table (T-50): the old glyph is gone, the new key is
+    // advertised. This is the half a hard-coded `⇥ complete` string could never have passed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("^N complete")),
+        "the hint row did not follow the remapped completion key (T-50, #289):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("\u{21e5} complete"),
+        "the hint row still advertises the default completion glyph after remapping it:\n{}",
+        sess.grid_text()
+    );
+
+    // (2) `Tab` is INERT: the action moved with the binding, so the old key must not complete.
+    for b in b"/q" {
+        sess.send(&[*b]);
+    }
+    sess.send(b"\t"); // Tab — deliberately no longer bound
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !sess.composer_row().contains("/quit"),
+        "`Tab` still completed after `complete` was remapped — the raw-key path survived (#289); \
+         composer row = {:?}",
+        sess.composer_row()
+    );
+
+    // (3) The user's key COMPLETES — the positive half, through the live reader.
+    sess.send(&[0x0e]); // Ctrl+N
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains("/quit")),
+        "`ctrl+n` did not complete `/q` to `/quit` after the override (T-49, #289); \
+         composer row = {:?}",
+        sess.composer_row()
+    );
+}
