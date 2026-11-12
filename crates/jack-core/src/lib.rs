@@ -38,6 +38,9 @@ pub mod agents;
 // child's report calls [`child_bound::Bound::note`] to append the PARTIAL note, and names where the
 // text went with a [`child_bound::Partial`]. The cap arithmetic itself stays `pub(crate)`.
 pub mod child_bound;
+// §4.4 (#543): the degenerate-reply detector — the six classes the operator ruling names, with
+// the thresholds this crate pins. The loop owns the discard/retry/stop; this module only classifies.
+pub mod degenerate;
 // §7 (#305) progressive tool disclosure: the per-turn advertised-set seam. The catalogue
 // mechanics live in `jack-tools`; core only decides what one turn sends.
 pub mod deferred;

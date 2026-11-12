@@ -466,7 +466,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             } else {
                 emit(&result, format, &prep.session_id, verdict);
             }
-            if let Some(reason) = verdict.empty_reason() {
+            if let Some(reason) = verdict.failure_reason() {
                 eprintln!("error: {reason}");
             }
             // #381: the turn is ending. If its final text told the user Jack will pick the work up
@@ -1924,7 +1924,10 @@ fn emit_turn(
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::BudgetExhausted
-        | TurnOutcome::ChildBound(_) => StopReason::Error,
+        | TurnOutcome::ChildBound(_)
+        // §4.4 (#543): the answer was discarded as degenerate and the retry was too — the turn
+        // produced nothing, so it is an error, never a finish.
+        | TurnOutcome::Degenerate(_) => StopReason::Error,
     };
     let terminal = ResultEvent::from_run(
         prep.session_id.clone(),
@@ -2335,7 +2338,7 @@ fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict
             "outcome": format!("{:?}", result.outcome),
             "messages": result.messages,
         });
-        if let Some(reason) = verdict.empty_reason() {
+        if let Some(reason) = verdict.failure_reason() {
             record["reason"] = serde_json::Value::String(reason.to_string());
         }
         println!("{record}");

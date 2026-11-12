@@ -1168,6 +1168,14 @@ const BLANK_REPLY_RETRY: &str = "[blank-reply] Your last message carried no text
 whitespace. The user asked you a question and is waiting for the answer: write it now, in plain \
 text.";
 
+/// §4.4 (#543): the one-shot continuation injected when a **completed but degenerate** reply was
+/// discarded — the operator ruling's classes (wrong language, repetition loop, stray chat-template
+/// tokens, cut-off, invalid tool call). The reply is already dropped, never stored and never
+/// summarised; the model is told what was wrong once and asked for a usable answer.
+const DEGENERATE_RETRY: &str = "[degenerate] Your last reply was unusable and has been discarded: \
+     it was not an answer the user could act on. Write the answer now — in the session's language, \
+     without repeating yourself, without raw chat-template tokens, and complete.";
+
 /// #193: a turn that ended (`EndTurn`) but whose final assistant message carried **zero content
 /// blocks** — the silent-dead-path shape. Such a turn is indistinguishable from a real answer
 /// unless it is refused, so it is never reported as a success.
@@ -1223,6 +1231,12 @@ pub enum TurnVerdict {
     NotEndTurn,
     /// The loop ended but the assistant produced **zero content blocks** (#193): never a success.
     Empty(EmptyTurn),
+    /// §4.4 (#543): the reply was unusable and its one retry was unusable too. A distinct variant
+    /// rather than a reuse of [`Self::Empty`] because the causes are different — nothing was
+    /// produced here, something unusable was — and the `-p` surface must fail it **loudly**: D4
+    /// forbids both a silent end and an empty success, and `NotEndTurn` would have given neither a
+    /// message nor a non-zero exit.
+    Degenerate(crate::degenerate::DegenerateClass),
 }
 
 impl TurnVerdict {
@@ -1245,20 +1259,26 @@ impl TurnVerdict {
 
     /// The process exit code the `-p` path must return: **non-zero for a turn with zero content
     /// blocks** (#193). `NotEndTurn` keeps the pre-existing exit 0 (only its `subtype` differs),
-    /// so this changes exactly the defect and nothing else.
+    /// so this changes exactly the defect and nothing else. §4.4 (#543) adds the degenerate stop:
+    /// it produced no answer, so it must not exit 0 either.
     #[must_use]
     pub fn exit_code(self) -> u8 {
         match self {
-            TurnVerdict::Empty(_) => 1,
+            TurnVerdict::Empty(_) | TurnVerdict::Degenerate(_) => 1,
             TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
         }
     }
 
-    /// The named reason when the turn must fail for emptiness (`#193`), else `None`.
+    /// The named reason this turn has to fail, else `None`.
+    ///
+    /// `Empty` answers #193's cause (#384's `BlankReply` included); `Degenerate` answers §4.4's
+    /// class. Both are printed as `error: …` on the non-interactive surface, which is how D4's
+    /// "visible error" reaches a `-p` caller.
     #[must_use]
-    pub fn empty_reason(self) -> Option<&'static str> {
+    pub fn failure_reason(self) -> Option<&'static str> {
         match self {
             TurnVerdict::Empty(kind) => Some(kind.reason()),
+            TurnVerdict::Degenerate(class) => Some(class.plain_english()),
             TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
         }
     }
@@ -1273,6 +1293,11 @@ impl RunResult {
     /// the two empty causes is named (see [`EmptyTurn`]).
     #[must_use]
     pub fn verdict(&self, model: &str) -> TurnVerdict {
+        // §4.4 (#543): a doubly-degenerate turn is decided by the OUTCOME, not by the message list
+        // (the last message is the user's own turn, because the reply was never appended).
+        if let TurnOutcome::Degenerate(class) = self.outcome {
+            return TurnVerdict::Degenerate(class);
+        }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
             return TurnVerdict::NotEndTurn;
         }
@@ -2376,6 +2401,10 @@ impl Agent {
         // turn that was narrowed and then failed again would tell the operator Jack had removed
         // nothing — contradicting the log line and the marked results in the transcript.
         let mut too_long_shed: Option<crate::too_long::Shed> = None;
+        // §4.4 (#543): a completed reply that is unusable as an answer is discarded and the model is
+        // asked once more. Bounded per run, so a model that keeps emitting garbage ends the turn
+        // instead of looping, and no compaction is involved anywhere on this path.
+        let mut degenerate_retried = false;
         // #392: how many times a direct call to each unloaded tool has been answered with the
         // "loaded now, retry" promise this run. One retry is granted. A second call to the SAME
         // tool that still finds it unadvertised is answered with the real state instead of
@@ -2811,6 +2840,80 @@ impl Agent {
                     last_turn.thinking_chars,
                     last_turn.empty_cause(),
                 ));
+            }
+
+            // §4.4 (#543): a completed reply that is unusable as an answer is DISCARDED and the model
+            // is asked exactly once more. The check runs BEFORE the assistant message enters the
+            // transcript, so the retry request cannot carry the degenerate reply (D1) and every later
+            // request is spared the poisoned context. Nothing on this path compacts, collapses or
+            // summarises — the reply is removed, not rewritten (D5). A zero-block turn is deliberately
+            // NOT judged here: #193 (`NoContent`), #384 (`BlankReply`) and #313 (the `max_tokens`
+            // cap) each own a shape and each already retry once, so handling them here would
+            // double-retry one fault.
+            let degenerate = crate::degenerate::classify(
+                &turn.blocks,
+                turn.stop_reason.as_ref(),
+                None,
+                turn.unparsed_tool_arguments,
+            )
+            // A zero-block turn is deliberately NOT judged here: #193 (`NoContent`), #384
+            // (`BlankReply`) and #313 (the `max_tokens` cap) each own that shape and each already
+            // retry once, so claiming it here would double-retry one fault.
+            .filter(|_| !turn.blocks.is_empty());
+            if let Some(class) = degenerate {
+                // D6: the discarded reply is logged with its class and a bounded preview, so it
+                // can be post-mortemed. It is logged, never shown and never stored.
+                jack_provider::debug::log(&format!(
+                    "degenerate-reply round={turns} class={} blocks={} preview={:?} action={}",
+                    class.log_tag(),
+                    turn.blocks.len(),
+                    crate::degenerate::preview(&turn.blocks, 160),
+                    if degenerate_retried { "end" } else { "retry" },
+                ));
+                if degenerate_retried {
+                    // The one retry was degenerate too: stop with a visible cause rather than
+                    // spend a third call or present an empty success (D4). The reply still does
+                    // not enter the transcript, and the stop is ANNOUNCED — a silent stop would
+                    // leave the user looking at an empty screen with no reason.
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the model's reply was unusable ({}) and its retry was unusable \
+                             too — no answer this turn",
+                            class.plain_english()
+                        ));
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::Degenerate(class),
+                        turns,
+                        verified: false,
+                        last_turn,
+                        nudge_error: None,
+                    });
+                }
+                degenerate_retried = true;
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "{} — discarding the reply and retrying once",
+                        class.plain_english()
+                    ));
+                }
+                // The reply was never pushed, so `messages` still ends on a user turn. Merge the
+                // continuation into it rather than emit two consecutive user messages — the same
+                // shape `peek_queued_prompts` uses, so the request builder sees one user turn.
+                let instruction = ContentBlock::Text {
+                    text: DEGENERATE_RETRY.to_string(),
+                };
+                match messages.last_mut() {
+                    Some(last) if last.role == Role::User => last.content.push(instruction),
+                    _ => messages.push(Message {
+                        role: Role::User,
+                        content: vec![instruction],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    }),
+                }
+                continue;
             }
 
             messages.push(Message {
@@ -13249,7 +13352,10 @@ mod tests {
             "an empty turn must NOT report subtype success"
         );
         assert_ne!(verdict.exit_code(), 0, "an empty turn must exit non-zero");
-        assert_eq!(verdict.empty_reason(), Some(EmptyTurn::NoContent.reason()));
+        assert_eq!(
+            verdict.failure_reason(),
+            Some(EmptyTurn::NoContent.reason())
+        );
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
@@ -13280,7 +13386,7 @@ mod tests {
         assert_eq!(verdict, TurnVerdict::Success);
         assert_eq!(verdict.subtype(), "success");
         assert_eq!(verdict.exit_code(), 0);
-        assert_eq!(verdict.empty_reason(), None);
+        assert_eq!(verdict.failure_reason(), None);
     }
 
     /// #384 — a fresh prompt answered with only whitespace must not end the turn silently. The
@@ -13349,8 +13455,264 @@ mod tests {
         assert_ne!(verdict.subtype(), "success");
         assert_ne!(verdict.exit_code(), 0);
         assert!(
-            verdict.empty_reason().is_some(),
+            verdict.failure_reason().is_some(),
             "a named reason is what lets the CLI replace the blank screen"
+        );
+    }
+
+    // ---- §4.4 (#543) degenerate-output rung: D1-D7 ---------------------------------------------
+    //
+    // The detector has its own unit tests in `crate::degenerate` (one asserted case per class, D7).
+    // These drive the LOOP, because the discard, the single retry, the memory exclusion and the
+    // visible stop are the parts a detector test cannot see.
+
+    /// The degenerate reply every test below uses: a stray chat-template sentinel, which is a
+    /// purely structural fault — no language heuristic, no length threshold, so the class the loop
+    /// must name is unambiguous. The marker words are unique in the file so the debug log and the
+    /// transcript assertions can look for them by name.
+    const DEGENERATE_TEXT: &str = "The setting is stored in config paintext.<|im_end|>";
+
+    /// A well-formed answer the retry produces. It trips no class: English, ends on a terminator,
+    /// far under the repetition floor, no sentinel.
+    const GOOD_TEXT: &str = "The setting lives under `[agent]` in config.toml.";
+
+    /// D1 + D3: a degenerate reply is discarded BEFORE it enters the transcript, and the model is
+    /// asked exactly once more. The retry request is the assertion that matters — a discard that
+    /// left the reply in `messages` would re-send it, which is the whole failure mode.
+    #[tokio::test]
+    async fn a_degenerate_reply_is_discarded_and_retried_exactly_once() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(DEGENERATE_TEXT))
+                .with_script(text_turn(GOOD_TEXT)),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("where is the setting?"))
+            .await
+            .unwrap();
+
+        // D3: exactly one retry — two requests, never a loop.
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "one discard grants exactly one retry"
+        );
+        assert_eq!(result.turns, 2, "two rounds: the discard and the retry");
+
+        // D1: the retry request must not carry the discarded reply in ANY form.
+        let retry_request = &provider.requests()[1];
+        let wire = format!("{:?}", retry_request.messages);
+        assert!(
+            !wire.contains("<|im_end|>"),
+            "the discarded reply must never reach the retry request: {wire}"
+        );
+        assert!(
+            wire.contains("[degenerate]"),
+            "the retry must tell the model why: {wire}"
+        );
+
+        // The turn succeeds on the retry's answer, and the discarded text is nowhere in the
+        // transcript the run hands back (D2: memory derives from exactly this).
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        let transcript = format!("{:?}", result.messages);
+        assert!(
+            !transcript.contains("<|im_end|>"),
+            "the discarded reply must not be stored: {transcript}"
+        );
+        assert!(
+            transcript.contains("config.toml"),
+            "the retry's answer is what the run keeps: {transcript}"
+        );
+        assert_eq!(
+            result.verdict("stub-model"),
+            TurnVerdict::Success,
+            "a recovered turn is a real success"
+        );
+    }
+
+    /// D2: the discarded reply is never written to memory. The capture commits from the turn's
+    /// transcript, so the sink is the ground truth — it must receive no record carrying the text.
+    #[tokio::test]
+    async fn a_discarded_reply_is_never_written_to_memory() {
+        struct RecordingSink(Arc<std::sync::Mutex<Vec<String>>>);
+        impl crate::memory::MemorySink for RecordingSink {
+            fn write(&self, record: &crate::memory::MemoryRecord) -> Result<(), String> {
+                self.0.lock_ok().push(record.content.clone());
+                Ok(())
+            }
+        }
+
+        let stored: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(DEGENERATE_TEXT))
+                .with_script(text_turn(GOOD_TEXT)),
+        );
+        let agent = agent(provider.clone()).with_memory_capture(MemoryCapture::new(
+            Arc::new(RecordingSink(Arc::clone(&stored))),
+            "project.test",
+        ));
+
+        let result = agent
+            .run(user_prompt("where is the setting?"))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let stored = stored.lock_ok().clone();
+        // NOT vacuous: the capture must have run and written the RETRY's answer. Without this half,
+        // an empty sink would let a "memory is off" regression pass as a pass.
+        assert!(
+            stored.iter().any(|content| content.contains("config.toml")),
+            "the recovered turn is still remembered: {stored:?}"
+        );
+        assert!(
+            !stored.iter().any(|content| content.contains("<|im_end|>")),
+            "a discarded reply must never be remembered: {stored:?}"
+        );
+    }
+
+    /// D5 (**the operator ruling's constraint**): nothing on this path compacts, collapses or
+    /// snips. The proof is structural — the transcript the run returns holds the user's own turn
+    /// plus the retry's answer, with no summary/collapse message substituted for the discard and
+    /// the discarded bytes present nowhere. If a future edit made the rung fold the reply instead
+    /// of dropping it, a substituted message would appear here and this fails.
+    #[tokio::test]
+    async fn the_discard_path_does_not_compact_or_collapse() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(DEGENERATE_TEXT))
+                .with_script(text_turn(GOOD_TEXT)),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("where is the setting?"))
+            .await
+            .unwrap();
+
+        let assistants: Vec<&Message> = result
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(
+            assistants.len(),
+            1,
+            "only the retry's answer is stored — no substituted summary message: {:?}",
+            result.messages
+        );
+        let whole = format!("{:?}", result.messages);
+        // D5: the codebase's actual fold/compaction artefact is `FOLD_MARKER`, so assert that
+        // literal is absent rather than trusting a word list to have guessed it. The prose words
+        // are kept as a second net for a future summariser that does not reuse the marker.
+        assert!(
+            !whole.contains(FOLD_MARKER),
+            "no fold artefact may appear on the discard path: {whole}"
+        );
+        for fold_word in ["fold", "summar", "collaps", "condens", "truncated-context"] {
+            assert!(
+                !whole.to_lowercase().contains(fold_word),
+                "no compaction artefact may appear on the discard path ({fold_word}): {whole}"
+            );
+        }
+    }
+
+    /// D4: when the retry is degenerate too, the turn stops with a visible cause rather than
+    /// pretending it succeeded — the class travels in the outcome, the notice reaches the renderer,
+    /// and the `-p` surface reports a non-zero exit.
+    #[tokio::test]
+    async fn a_second_degenerate_reply_stops_the_turn_with_a_visible_error() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(DEGENERATE_TEXT))
+                .with_script(text_turn("Again: 42.<|eot_id|>")),
+        );
+        let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
+        let result = agent(provider.clone())
+            .run_with(user_prompt("where is the setting?"), Some(&observer))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the retry is granted once and never a third time"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::Degenerate(crate::degenerate::DegenerateClass::StraySpecialTokens),
+            "the retry's class is the one carried out"
+        );
+
+        // The visible half: a plain-English notice that reaches a renderer, and the `-p` verdict.
+        let notices = observer.0.lock_ok().clone();
+        assert!(
+            notices.iter().any(|n| n.contains("unusable")),
+            "the user must be told the reply was unusable: {notices:?}"
+        );
+        let verdict = result.verdict("stub-model");
+        assert!(
+            !verdict.is_success(),
+            "a double-degenerate turn is no success"
+        );
+        assert_eq!(verdict.subtype(), "error");
+        assert_eq!(
+            verdict,
+            TurnVerdict::Degenerate(crate::degenerate::DegenerateClass::StraySpecialTokens),
+            "the -p edge must name the cause, not fall through to a silent NotEndTurn"
+        );
+        assert_ne!(
+            verdict.exit_code(),
+            0,
+            "D4: a turn that produced no answer must not exit 0"
+        );
+        assert!(
+            verdict.failure_reason().is_some(),
+            "the non-interactive surface prints this as `error: …`"
+        );
+
+        // Neither reply is stored.
+        let transcript = format!("{:?}", result.messages);
+        assert!(!transcript.contains("<|im_end|>"), "{transcript}");
+        assert!(!transcript.contains("<|eot_id|>"), "{transcript}");
+    }
+
+    /// D6: the discard is logged with its class and a bounded preview, so an operator can
+    /// post-mortem what was thrown away. Read back from the sink's FILE, so a buffering
+    /// regression goes red here rather than passing on an in-memory view.
+    #[tokio::test]
+    async fn the_discarded_reply_is_logged_with_class_and_bounded_preview() {
+        let path = install_debug_sink();
+        let before = std::fs::read_to_string(&path).unwrap_or_default();
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn(DEGENERATE_TEXT))
+                .with_script(text_turn(GOOD_TEXT)),
+        );
+        let result = agent(provider.clone())
+            .run(user_prompt("where is the setting?"))
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let added = after.strip_prefix(before.as_str()).unwrap_or(&after);
+        assert!(
+            added.contains("degenerate-reply"),
+            "the discard must leave a log line: {added}"
+        );
+        assert!(
+            added.contains("class=stray-special-tokens"),
+            "the log must name the class: {added}"
+        );
+        assert!(
+            added.contains("action=retry"),
+            "the log must say what was done: {added}"
+        );
+        assert!(
+            added.contains("preview="),
+            "the log must carry a bounded preview: {added}"
         );
     }
 
