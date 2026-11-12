@@ -76,6 +76,55 @@ const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(5
 /// message reaches the idle lead promptly, long enough that an idle REPL is not busy-looping.
 const TEAM_INBOX_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// #551: how long a question dialog may sit unanswered in an UNATTENDED session before it is
+/// resolved as declined. This is defence in depth, not the fix — the fix is that an unattended
+/// session is never given an asker at all, so no dialog opens for one. It covers the path this
+/// code does not yet know about: if a question is ever parked while the session is unattended,
+/// the turn is released into the plain-text path instead of waiting indefinitely.
+///
+/// The number and its owner, as the issue requires: five minutes, chosen here by the lane that
+/// implemented #551. It is long enough that it can only fire when nobody set the session up as
+/// attended, and short enough that a blocked lane is noticed inside one working step rather than
+/// hours later. An ATTENDED session has no deadline at all — timing out a human mid-thought would
+/// be the opposite defect.
+const UNATTENDED_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// #551: is this session unattended — a fleet lane, with nobody at a keystroke?
+///
+/// The signal is the `--name` the launch was given, not a guess about what the terminal is. A
+/// lane is launched with `--name <lane>` (measured on this machine: `jack-core`, `jack-spec`,
+/// `jack-lane`, `jack-archit…` all carry it), and it satisfies "this is the interactive driver"
+/// while failing "a human will answer". Only the flag separates those two, which is why the
+/// decision is made here and not from `isatty`.
+///
+/// An ordinary attended launch passes no `--name` and is therefore NOT unattended: it keeps its
+/// dialog, exactly as before. A `--name` an operator sets for their own attended session is
+/// treated as unattended too, which is the safe direction — the turn gets a plain-text refusal
+/// rather than parking forever.
+fn is_unattended(name: Option<&str>) -> bool {
+    name.is_some()
+}
+
+/// #551: the asker to install for a launch — the whole decision, in one testable place.
+///
+/// `None` for an unattended lane, so `AskUserQuestion` takes the path it already takes on `-p` and
+/// headless: the tool refuses with the direction to decide from what it has or say what it needs,
+/// and the lane's own message carries the question. Nothing waits, because there is no sender left
+/// alive to park a dialog on — the structural guarantee is stronger than any wall-clock timeout,
+/// which is why no timeout number is invented here.
+///
+/// `Some` for an attended launch: the same single asker instance bound to the question channel the
+/// driver loop services, byte-for-byte as before.
+fn asker_for(
+    name: Option<&str>,
+    questions: tokio::sync::mpsc::UnboundedSender<QuestionRequest>,
+) -> Option<jack_tools::Interviewer> {
+    if is_unattended(name) {
+        return None;
+    }
+    Some(Arc::new(UiAsker { questions }))
+}
+
 /// #468: pull unread team inbox entries into the queued-prompt channel. A hit becomes ONE queued
 /// prompt — a single autonomous turn over the batch — framed by [`jack_core::render_inbox_for_turn`]
 /// (the bodies are untrusted peer data). A read error is reported but never fatal: the poll simply
@@ -840,10 +889,26 @@ pub async fn run_interactive(
     // #431: the same bridge shape for `AskUserQuestion`, in its own channel and its own modal slot,
     // so a model-authored question can never be answered by the permission prompt's keys (or vice
     // versa). The tool holds the sender; the driver loop below renders and answers it.
+    // #551: is anyone at a keystroke for this session? A fleet lane is launched with `--name`
+    // (measured on this machine: every live lane's argv carries `--name jack-core|jack-spec|
+    // jack-lane|jack-archit…`), and a lane has nobody to answer a modal. Installing an asker
+    // there is what made `AskUserQuestion` open a dialog nobody would ever answer: the turn
+    // parked on it and the lane stayed blocked until a human noticed, which for an unattended
+    // lane can be hours.
+    //
+    // Reading the ARGUMENT, not the terminal, is the point: a lane satisfies "this is the
+    // interactive driver" while failing "a human will answer", and only the flag separates the
+    // two. An ordinary attended launch passes no `--name`, so it keeps its dialog exactly as
+    // before — the constraint that an attended interactive user keeps `AskUserQuestion` holds.
+    let unattended = is_unattended(name);
     let (question_tx, mut question_rx) = tokio::sync::mpsc::unbounded_channel::<QuestionRequest>();
-    let interviewer: jack_tools::Interviewer = Arc::new(UiAsker {
-        questions: question_tx,
-    });
+    // No asker in an unattended session, so the tool takes the path it already takes on `-p` and
+    // headless: `AskUserQuestion` refuses with the direction to decide from what it has or say
+    // what is needed, and the lane's own message carries the question. Nothing waits.
+    //
+    // This is deliberately the SAME shape `-p` converges on, not a second behaviour: the issue's
+    // constraint is that the existing no-interviewer path is correct and the lane should join it.
+    let interviewer = asker_for(name, question_tx);
     // #255: the engine carries the launch's permission mode. The LIVE bypass (`shift+tab`, T-40)
     // stays a separate OUTER toggle, so the inner engine is built with the requested NON-bypass
     // mode — a bypass mode there would make the live toggle inert (both sides allow-all).
@@ -1237,7 +1302,10 @@ pub async fn run_interactive(
                 reports_inbox.clone(),
                 config_home.join("jobs").join(&plan.id),
             ))),
-            interviewer: Some(Arc::clone(&interviewer)),
+            // #551: `None` for an unattended lane, so `AskUserQuestion` takes the same refusal
+            // path `-p` already takes. `.clone()` on an `Option` — the asker is an `Arc`, so an
+            // attended session still shares the one instance the question channel is bound to.
+            interviewer: interviewer.clone(),
         }),
     );
     // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
@@ -2238,6 +2306,11 @@ pub async fn run_interactive(
                 let mut pending_question: Option<
                     tokio::sync::oneshot::Sender<jack_tui::QuestionOutcome>,
                 > = None;
+                // #551: when the open question dialog may be abandoned. Set only for an UNATTENDED
+                // session — an attended one has no deadline, because timing out a human mid-thought
+                // would be its own defect. With no asker installed this can never arm today; it is
+                // the guard for the path this code does not yet know about.
+                let mut question_deadline: Option<std::time::Instant> = None;
                 // #531: the turn reports `working` now and `idle` when the guard drops at the end
                 // of this arm — on every outcome, including a cancel or a provider failure.
                 let _herdr_turn = herdr.map(|state| state.turn());
@@ -2268,6 +2341,23 @@ pub async fn run_interactive(
                         _ = ticker.tick() => {
                             if ui.tool_in_flight() || ui.stream_frame_pending() {
                                 ui.tick();
+                            }
+                            // #551: release an unanswered question from an unattended session
+                            // into the plain-text path instead of waiting forever. The deadline is
+                            // armed when the dialog opens, so an attended session — which never
+                            // arms it — is untouched.
+                            if question_deadline
+                                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                            {
+                                question_deadline = None;
+                                if let Some(reply) = pending_question.take() {
+                                    ui.clear_question();
+                                    let _ = reply.send(jack_tui::QuestionOutcome::Declined);
+                                    // #531: the abandoned dialog is gone; the dot clears.
+                                    if let Some(state) = herdr {
+                                        state.waiting_cleared();
+                                    }
+                                }
                             }
                         }
                         ev = ui_rx.recv() => {
@@ -2339,6 +2429,17 @@ pub async fn run_interactive(
                                 state.waiting(message);
                             }
                             pending_question = Some(question.reply);
+                            // #551: arm the escape hatch. With no asker installed an unattended
+                            // session should never reach this arm at all — the sender is dropped,
+                            // so `question_rx` yields nothing and the branch stays disabled. This
+                            // is the guard for a path not yet covered: if a question ever is
+                            // parked here while unattended, the tick arm above resolves it as
+                            // declined rather than leaving the turn blocked indefinitely. An
+                            // attended session arms nothing, so a human is never timed out.
+                            if unattended {
+                                let now = std::time::Instant::now();
+                                question_deadline = Some(now + UNATTENDED_ASK_TIMEOUT);
+                            }
                         }
                         ev = rx.recv() => match ev {
                             Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => {
