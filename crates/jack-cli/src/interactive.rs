@@ -51,7 +51,7 @@ use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
-    RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,
+    PointerAction, PointerKind, RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,
 };
 use serde_json::Value;
 
@@ -3391,6 +3391,25 @@ fn to_keymap_key(
         // so these must resolve through the table too rather than being swallowed as plain moves.
         KeyCode::Up if ctrl => Some(Key::CTRL_UP),
         KeyCode::Down if ctrl => Some(Key::CTRL_DOWN),
+        // #289 (T-48): the edit/scroll cursors were the raw path this table never saw — returning
+        // `None` here is precisely why they landed in the reader's `<None => match key.code>`. A
+        // named key "always translates", so an action the user unbinds with `null` is swallowed by
+        // the `None if mapped_key.is_some()` arm instead of leaking into the text buffer.
+        KeyCode::Left if ctrl => Some(Key::CTRL_LEFT),
+        KeyCode::Right if ctrl => Some(Key::CTRL_RIGHT),
+        KeyCode::Left => Some(Key::LEFT),
+        KeyCode::Right => Some(Key::RIGHT),
+        KeyCode::Home => Some(Key::HOME),
+        KeyCode::End if ctrl => Some(Key::CTRL_END),
+        KeyCode::End => Some(Key::END),
+        KeyCode::PageUp => Some(Key::PAGE_UP),
+        KeyCode::PageDown => Some(Key::PAGE_DOWN),
+        KeyCode::Backspace => Some(Key::BACKSPACE),
+        KeyCode::Delete => Some(Key::DELETE),
+        // The plain arrows are the scroll/history action BELOW the shift and ctrl forms, so the
+        // agent-cycle chords keep resolving first.
+        KeyCode::Up => Some(Key::UP),
+        KeyCode::Down => Some(Key::DOWN),
         _ => None,
     };
     if named.is_some() {
@@ -3413,6 +3432,29 @@ fn to_keymap_key(
         shift: false,
     };
     (keymap.composer(key).is_some() || keymap.dialog(key).is_some()).then_some(key)
+}
+
+/// Translate a crossterm mouse event into the table's button-free [`PointerKind`] (#289, T-48).
+///
+/// This is the pointer's counterpart to [`to_keymap_key`], and the same division of labour
+/// applies: this function decides only what the event *is*, the table decides what it *means*.
+///
+/// The button is deliberately dropped here rather than matched. Today only the LEFT button selects
+/// in the transcript (#343) and places the composer caret (#200), so a non-left press maps to no
+/// kind and therefore to no action — the exact behaviour the raw `Down(MouseButton::Left)` match
+/// had. Dropping it is also what makes one action reachable from any report of the same kind: a
+/// terminal that reports a wheel event with a different button still scrolls, and a drag reported
+/// with `Drag(Left)` or `Drag(Middle)` is still a drag once the kind matches.
+fn to_pointer_kind(kind: crossterm::event::MouseEventKind) -> Option<PointerKind> {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    match kind {
+        MouseEventKind::ScrollUp => Some(PointerKind::ScrollUp),
+        MouseEventKind::ScrollDown => Some(PointerKind::ScrollDown),
+        MouseEventKind::Down(MouseButton::Left) => Some(PointerKind::Press),
+        MouseEventKind::Drag(MouseButton::Left) => Some(PointerKind::Drag),
+        MouseEventKind::Up(MouseButton::Left) => Some(PointerKind::Release),
+        _ => None,
+    }
 }
 
 /// How the key reader routed one keystroke with respect to an open modal (#247).
@@ -3934,106 +3976,103 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                                 on_block_key(jack_tui::BlockKey::FocusNext);
                             }
                         }
+                        // #289 (T-48): the caret and scrollback motions are ACTIONS now, so a
+                        // settings override moves which key fires them and never what they do.
+                        // `↑`/`↓` keep their empty-composer split and their dropdown precedence,
+                        // because that policy lives here in the action's arm — not in a key
+                        // comparison. Each arm below is the exact behaviour the raw arms carried.
+                        Some(ComposerKey::MoveLeft) => {
+                            composer.move_left();
+                            echo(&composer);
+                        }
+                        Some(ComposerKey::MoveRight) => {
+                            composer.move_right();
+                            echo(&composer);
+                        }
+                        Some(ComposerKey::WordLeft) => {
+                            composer.word_left();
+                            echo(&composer);
+                        }
+                        Some(ComposerKey::WordRight) => {
+                            composer.word_right();
+                            echo(&composer);
+                        }
+                        Some(ComposerKey::DeleteBack) => {
+                            composer.delete_back();
+                            echo(&composer);
+                        }
+                        Some(ComposerKey::DeleteForward) => {
+                            composer.delete_forward();
+                            echo(&composer);
+                        }
+                        // #213/#215/T-12: the dropdown wins first; otherwise the bare arrows
+                        // split on the composer — SCROLL while it is empty (reading) and walk the
+                        // input history while it is non-empty (editing). #215 chose that split so
+                        // T-17's wheel path (Up/Down in the alternate screen) is not shadowed by
+                        // history. History is reached only when editing, so after a submit the
+                        // composer is empty and Up scrolls, exactly as #215 specifies.
+                        Some(ComposerKey::PrevEntryOrScrollUp) => {
+                            if on_menu(MenuKey::Up).is_none() {
+                                if composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineUp);
+                                } else {
+                                    composer.history_prev();
+                                    echo(&composer);
+                                }
+                            }
+                        }
+                        Some(ComposerKey::NextEntryOrScrollDown) => {
+                            if on_menu(MenuKey::Down).is_none() {
+                                if composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineDown);
+                                } else {
+                                    composer.history_next();
+                                    echo(&composer);
+                                }
+                            }
+                        }
+                        // `Home`/`End` move the caret while editing, but still scroll to top/tail
+                        // when the composer is empty — the same split as Up/Down.
+                        Some(ComposerKey::HomeOrScrollTop) => {
+                            if composer.is_empty() {
+                                on_scroll(ScrollCmd::Home);
+                            } else {
+                                composer.home();
+                                echo(&composer);
+                            }
+                        }
+                        Some(ComposerKey::EndOrScrollTail) => {
+                            if composer.is_empty() {
+                                on_scroll(ScrollCmd::End);
+                            } else {
+                                composer.end();
+                                echo(&composer);
+                            }
+                        }
+                        // #343: ctrl+End jumps to the live tail from anywhere — the pill names it,
+                        // and unlike a bare End it keeps working while the composer holds text.
+                        Some(ComposerKey::ScrollTail) => on_scroll(ScrollCmd::End),
+                        Some(ComposerKey::ScrollPageUp) => on_scroll(ScrollCmd::PageUp),
+                        Some(ComposerKey::ScrollPageDown) => on_scroll(ScrollCmd::PageDown),
                         // A named key the live table does not bind (the dialog's Ctrl-E, the
                         // onboarding Ctrl-T, or any action the user unbound with `null`) does
                         // nothing in the composer — it must not leak into the text buffer.
                         None if mapped_key.is_some() => {}
-                        // Not a mapped key: ordinary text, editing, and keyboard scrollback.
-                        None => match key.code {
-                            // Caret motions (T-10). `Home`/`End` move the caret while editing, but
-                            // still scroll to top/tail when the composer is empty (below) — same
-                            // split as Up/Down.
-                            KeyCode::Left if ctrl => {
-                                composer.word_left();
-                                echo(&composer);
-                            }
-                            KeyCode::Right if ctrl => {
-                                composer.word_right();
-                                echo(&composer);
-                            }
-                            KeyCode::Left => {
-                                composer.move_left();
-                                echo(&composer);
-                            }
-                            KeyCode::Right => {
-                                composer.move_right();
-                                echo(&composer);
-                            }
-                            KeyCode::Char(c) if !ctrl => {
-                                composer.insert(c);
-                                echo(&composer);
-                            }
-                            KeyCode::Backspace => {
-                                composer.delete_back();
-                                echo(&composer);
-                            }
-                            KeyCode::Delete => {
-                                composer.delete_forward();
-                                echo(&composer);
-                            }
-                            // Keyboard scrollback (#202): the wheel also arrives as a mouse event
-                            // now (#343), but keys remain the always-available path — a terminal
-                            // without reporting still scrolls. shift+arrows always scroll one line;
-                            // Up/Down/Home/End scroll ONLY while the composer is empty — editing
-                            // keeps them for the caret and the input history (T-12). PgUp/PgDn a
-                            // page (#215).
-                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_scroll(ScrollCmd::LineUp);
-                            }
-                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_scroll(ScrollCmd::LineDown);
-                            }
-                            // #213/#215/T-12: the dropdown wins first; otherwise the bare arrows
-                            // split on the composer — SCROLL while it is empty (reading) and walk the
-                            // input history while it is non-empty (editing). #215 chose that split so
-                            // T-17's wheel path (Up/Down in the alternate screen) is not shadowed by
-                            // history. History is reached only when editing, so after a submit the
-                            // composer is empty and Up scrolls, exactly as #215 specifies.
-                            KeyCode::Up => {
-                                if on_menu(MenuKey::Up).is_none() {
-                                    if composer.is_empty() {
-                                        on_scroll(ScrollCmd::LineUp);
-                                    } else {
-                                        composer.history_prev();
-                                        echo(&composer);
-                                    }
+                        // Not a mapped key: ordinary text and the character-level editing keys.
+                        //
+                        // What REMAINS raw here is deliberate, and it is not a missing table row:
+                        // typing is text, not an action — tabling every printable character would
+                        // make each one a binding and destroy the override surface. Esc is bound
+                        // to `Interrupt` and only lands here if a user unbinds it, where the arm
+                        // above swallows it first.
+                        None => {
+                            if let KeyCode::Char(c) = key.code {
+                                if !ctrl {
+                                    composer.insert(c);
+                                    echo(&composer);
                                 }
                             }
-                            KeyCode::Down => {
-                                if on_menu(MenuKey::Down).is_none() {
-                                    if composer.is_empty() {
-                                        on_scroll(ScrollCmd::LineDown);
-                                    } else {
-                                        composer.history_next();
-                                        echo(&composer);
-                                    }
-                                }
-                            }
-                            // Esc closes the completion dropdown (#213) and — via the shared helper
-                            // — is the SECOND half of the T-16 double-press when it lands here.
-                            KeyCode::Esc => {
-                                handle_esc(&mut composer, &mut last_esc);
-                            }
-                            KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
-                            KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
-                            KeyCode::Home if composer.is_empty() => on_scroll(ScrollCmd::Home),
-                            // #343: ctrl+End jumps to the live tail from anywhere — the pill names
-                            // it, and unlike a bare End it keeps working while the composer holds
-                            // text (bare End still means "end of the line" then).
-                            KeyCode::End if ctrl => {
-                                on_scroll(ScrollCmd::End);
-                            }
-                            KeyCode::End if composer.is_empty() => on_scroll(ScrollCmd::End),
-                            KeyCode::Home => {
-                                composer.home();
-                                echo(&composer);
-                            }
-                            KeyCode::End => {
-                                composer.end();
-                                echo(&composer);
-                            }
-                            _ => {}
-                        },
+                        }
                     }
                 }
                 // T-14: a bracketed paste ARRIVES as one `Event::Paste` (the mode is entered in
@@ -4060,20 +4099,27 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                 // drag is Jack's own selection — press/drag/release map to the renderer, which
                 // copies the chosen text on release. A press in the composer still places its caret.
                 Ok(Event::Mouse(m)) => {
-                    use crossterm::event::{MouseButton, MouseEventKind};
-                    match m.kind {
-                        MouseEventKind::ScrollUp => on_mouse(MouseHint::ScrollUp),
-                        MouseEventKind::ScrollDown => on_mouse(MouseHint::ScrollDown),
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            on_mouse(MouseHint::Down(m.column, m.row));
+                    // #289 (T-48): the pointer resolves through the SAME table as the keys. It
+                    // used to be a raw `match m.kind` here, so a remap could not reach it and the
+                    // button was decided by the component. Translation still keeps today's
+                    // semantics — only the LEFT button selects in the transcript (#343) — while
+                    // the ACTION it resolves to is chosen by the table, on the pointer KIND alone.
+                    if let Some(action) =
+                        to_pointer_kind(m.kind).and_then(|kind| keymap.pointer(kind))
+                    {
+                        match action {
+                            PointerAction::ScrollUp => on_mouse(MouseHint::ScrollUp),
+                            PointerAction::ScrollDown => on_mouse(MouseHint::ScrollDown),
+                            PointerAction::Press => {
+                                on_mouse(MouseHint::Down(m.column, m.row));
+                            }
+                            PointerAction::Drag => {
+                                on_mouse(MouseHint::Drag(m.column, m.row));
+                            }
+                            PointerAction::Release => {
+                                on_mouse(MouseHint::Up(m.column, m.row));
+                            }
                         }
-                        MouseEventKind::Drag(MouseButton::Left) => {
-                            on_mouse(MouseHint::Drag(m.column, m.row));
-                        }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            on_mouse(MouseHint::Up(m.column, m.row));
-                        }
-                        _ => {}
                     }
                 }
                 // Other non-key events (resize, focus) do not affect the composer.
