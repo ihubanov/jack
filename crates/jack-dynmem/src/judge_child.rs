@@ -892,7 +892,56 @@ mod tests {
     /// cold budget the call was given. The bound only stops a genuine hang from blocking the suite,
     /// so it is deliberately generous — a throttled runner may overshoot 100 ms by orders of
     /// magnitude and still be correct.
+    ///
+    /// #554: the idle-machine value. Pass it through [`scaled`] where it guards a wall-clock
+    /// upper limit; a saturated runner overshoots a fixed ceiling for reasons that are the
+    /// machine's, not the product's.
     const SLOW_CHILD_HANG_BOUND: Duration = Duration::from_secs(10);
+
+    /// How much of this machine the product is actually getting — the factor every wall-clock
+    /// upper bound in this module is inflated by (#554).
+    ///
+    /// These bounds began as a `Duration` picked on an idle laptop. That value is a statement
+    /// about a product event, and it is only true for the machine it was measured on: the same
+    /// 10 s ceiling is generous on an idle box and short on a runner running fifteen other jobs.
+    /// Job 206492 red here twice for that reason — the semantic assertion (the recorded cold-start
+    /// cause text) was correct both times; only the wall-clock guard fired.
+    ///
+    /// Two readings, both taken here rather than from config or the environment:
+    ///
+    /// * `available_parallelism` — the cores this process may actually run on (cgroup-aware, so a
+    ///   container sees its real share, not the host's), and
+    /// * the 1-minute load average from `/proc/loadavg` — how many threads are already competing.
+    ///   Absent on a platform without it, where the factor correctly collapses to 1.0.
+    ///
+    /// The factor is `1 + load/cores`: ~1 on an idle box (the bounds stay what they were measured
+    /// as), rising with oversubscription. It is clamped at 8 because both directions matter — a huge
+    /// load average must never make a bound effectively unbounded (a wedged product still has to
+    /// fail), and a quiet machine must never scale a bound BELOW its idle value, which is the value
+    /// the baseline runs measured.
+    fn saturation_factor() -> f64 {
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1) as f64;
+        let load = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|raw| raw.split_whitespace().next()?.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        (1.0 + load / cores).clamp(1.0, 8.0)
+    }
+
+    /// Inflate a wall-clock UPPER bound by this machine's [`saturation_factor`].
+    ///
+    /// Callers pass the IDLE-machine value — the one that passed on an unloaded runner — so this
+    /// can only ever loosen a bound, never tighten it. That is deliberate: a tighter bound is how a
+    /// correct build gets failed on a busy machine, which is the bug this helper fixes.
+    ///
+    /// Do NOT wrap a LOWER bound in this. Load only makes an elapsed time LARGER, so load cannot
+    /// violate a floor; scaling one would demand more time and could itself false-red. The
+    /// `elapsed >= 40 ms` band in the cold-start test is exactly that floor and stays unscaled.
+    fn scaled(base: Duration) -> Duration {
+        base.mul_f64(saturation_factor())
+    }
 
     /// How the spawn log reads, so a failure can say whether the child ever started at all. A log
     /// that was never written is a different defect from one that was written and still failed to
@@ -1822,7 +1871,7 @@ done"#
              1 s: {cause}"
         );
         assert!(
-            elapsed < SLOW_CHILD_HANG_BOUND,
+            elapsed < scaled(SLOW_CHILD_HANG_BOUND),
             "a genuine hang must fail here rather than block the suite; the semantic bound is the \
              recorded 100 ms cold budget asserted above: {elapsed:?}"
         );
@@ -1869,8 +1918,14 @@ done"#
             elapsed >= Duration::from_millis(40),
             "the cold budget (50 ms) was actually spent: {elapsed:?}"
         );
+        // #554: this upper bound is a guard rail, not the discriminator — the `cause` assertions
+        // below already prove the 50 ms spawn budget was the one taken, from recorded text that no
+        // amount of load can change. So it inflates on a saturated runner, but it is CAPPED at
+        // 4 s: the whole point of this bound is to be distinguishable from the 5 s judgement
+        // budget the call was given, and an uncapped scaling (up to 8x) would push it past that
+        // and let the test pass on the very mistake it exists to catch.
         assert!(
-            elapsed < Duration::from_millis(1_000),
+            elapsed < scaled(Duration::from_millis(1_000)).min(Duration::from_millis(4_000)),
             "the cold budget is the spawn bound (50 ms), not the 5 s judgement: {elapsed:?}"
         );
 
