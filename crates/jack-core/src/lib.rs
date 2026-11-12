@@ -50,6 +50,10 @@ pub mod dispatch;
 // #515: bound one oversized item in the folded tail. The whole payload is spilled to disk and the
 // cut is named in the model's text, so a request over the window is never also a silent cut-off.
 mod elide;
+// #548: prompt-too-long recovery — classify the context-limit rejection, parse the token gap,
+// narrow the REQUEST through the ladder, and retry exactly once. No compaction, collapse or snip
+// appears on this path (the operator ruled H-04 `WONT`).
+mod too_long;
 // The lifecycle-hook firing seam (#174 / umbrella #256): the call path from the agents runtime
 // into `jack-hooks`, which had no caller outside its own tests.
 pub mod hooks;
