@@ -208,11 +208,15 @@ pub fn run(
             // §5.1: a sidecar or an unexpected shape is reported as a named skip, never imported
             // and never silently dropped.
             if !is_live_name(&path) {
-                report.items.push(skip(category, &path, SkipReason::NotTheLiveName));
+                report
+                    .items
+                    .push(skip(category, &path, SkipReason::NotTheLiveName));
                 continue;
             }
             if !category.has_expected_shape(&path) {
-                report.items.push(skip(category, &path, SkipReason::StructuralMismatch));
+                report
+                    .items
+                    .push(skip(category, &path, SkipReason::StructuralMismatch));
                 continue;
             }
 
@@ -321,8 +325,7 @@ fn write_one(
 
     if !ctx.dry_run && matches!(action, Action::Create | Action::Overwrite) {
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         fs::write(dest, &rewritten).map_err(|e| format!("write {}: {e}", dest.display()))?;
         // Preserve the executable bit on hooks — an imported hook that cannot run is not imported.
@@ -348,7 +351,8 @@ fn copy_mode(src: &Path, dest: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(src) {
-            let _ = fs::set_permissions(dest, fs::Permissions::from_mode(meta.permissions().mode()));
+            let _ =
+                fs::set_permissions(dest, fs::Permissions::from_mode(meta.permissions().mode()));
         }
     }
     #[cfg(not(unix))]
@@ -375,10 +379,7 @@ mod tests {
     fn paths_are_rewritten_from_the_source_root_to_the_jack_home() {
         // The literal is built from the captured identifier, so this file carries it nowhere
         // inline (§8) — the module has exactly two pinned occurrences, both in `ident`.
-        let src_root = format!(
-            "/home/u/{}",
-            crate::takeover::ident::SOURCE_CONFIG_DIR_NAME
-        );
+        let src_root = format!("/home/u/{}", crate::takeover::ident::SOURCE_CONFIG_DIR_NAME);
         let content = format!("#!/bin/sh\nexec {src_root}/hooks/x.sh\n");
         let out = rewrite_paths(
             content.as_bytes(),

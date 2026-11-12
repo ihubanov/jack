@@ -21,10 +21,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "jack-takeover-558-{tag}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("jack-takeover-558-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create scratch");
         Self { path }
@@ -56,10 +54,17 @@ fn source_tree(root: &Path) {
     // wild (§5.1), so both must be skipped and reported.
     let skill = root.join("skills").join("demo-skill");
     fs::create_dir_all(skill.join("references")).expect("skill");
-    fs::write(skill.join("SKILL.md"), "# demo skill\nsee {ROOT}/helper.sh\n".replace("{ROOT}", &root.display().to_string()))
-        .expect("skill md");
+    fs::write(
+        skill.join("SKILL.md"),
+        "# demo skill\nsee {ROOT}/helper.sh\n".replace("{ROOT}", &root.display().to_string()),
+    )
+    .expect("skill md");
     fs::write(skill.join("SKILL.md.bak-20261022"), "stale\n").expect("bak");
-    fs::write(skill.join("references").join("notes.md"), "reference body\n").expect("ref");
+    fs::write(
+        skill.join("references").join("notes.md"),
+        "reference body\n",
+    )
+    .expect("ref");
 
     // A disabled sibling skill: its only body is `SKILL.md.off`, so it has no live name and is a
     // structural mismatch at the top level.
@@ -76,10 +81,7 @@ fn source_tree(root: &Path) {
     fs::create_dir_all(&hooks).expect("hooks");
     fs::write(
         hooks.join("guard.sh"),
-        format!(
-            "#!/bin/sh\nexec {}/agents/check.sh\n",
-            root.display()
-        ),
+        format!("#!/bin/sh\nexec {}/agents/check.sh\n", root.display()),
     )
     .expect("hook");
 
@@ -227,11 +229,21 @@ fn detect_reports_the_four_categories_and_writes_nothing() {
     for label in ["agent", "skill", "command", "hook"] {
         assert!(text.contains(label), "detect reports `{label}`:\n{text}");
     }
-    assert!(text.contains("aaaa-1111"), "detect lists transcripts:\n{text}");
-    assert!(text.contains("bbbb-2222"), "detect lists transcripts:\n{text}");
+    assert!(
+        text.contains("aaaa-1111"),
+        "detect lists transcripts:\n{text}"
+    );
+    assert!(
+        text.contains("bbbb-2222"),
+        "detect lists transcripts:\n{text}"
+    );
 
     // §11.1(1): the source is byte-identical and no destination tree was created.
-    assert_eq!(before_src, fingerprint(&src), "detect must not touch the source");
+    assert_eq!(
+        before_src,
+        fingerprint(&src),
+        "detect must not touch the source"
+    );
     assert!(
         !home.exists(),
         "detect must not create the destination home: {}",
@@ -291,19 +303,17 @@ fn dry_run_writes_nothing_and_reports_the_same_items() {
         "--dry-run created the destination home: {}",
         home.display()
     );
-    let dry_rows: Vec<String> = stdout_of(&dry)
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let dry_rows: Vec<String> = stdout_of(&dry).lines().map(str::to_string).collect();
     assert!(!dry_rows.is_empty(), "a dry run still reports items");
 
     // §11.1(3): the dry run enumerates the same items the real run then imports.
     let real = jack(&home, None, &["config", "--root", root]);
-    assert!(real.status.success(), "real run exits 0: {}", stderr_of(&real));
-    let real_rows: Vec<String> = stdout_of(&real)
-        .lines()
-        .map(str::to_string)
-        .collect();
+    assert!(
+        real.status.success(),
+        "real run exits 0: {}",
+        stderr_of(&real)
+    );
+    let real_rows: Vec<String> = stdout_of(&real).lines().map(str::to_string).collect();
     assert_eq!(
         dry_rows.len(),
         real_rows.len(),
@@ -322,7 +332,11 @@ fn force_overwrites_and_without_it_a_differing_file_is_refused() {
 
     // First import creates the destination.
     let first = jack(&home, None, &["config", "--root", root]);
-    assert!(first.status.success(), "first import: {}", stderr_of(&first));
+    assert!(
+        first.status.success(),
+        "first import: {}",
+        stderr_of(&first)
+    );
     let dest = home.join("agents").join("demo-agent.md");
     assert!(dest.is_file(), "the agent landed at {}", dest.display());
 
@@ -350,13 +364,21 @@ fn force_overwrites_and_without_it_a_differing_file_is_refused() {
 
     // With --force: the destination is replaced (§3.5) and the source still is not.
     let forced = jack(&home, None, &["config", "--root", root, "--force"]);
-    assert!(forced.status.success(), "--force exits 0: {}", stderr_of(&forced));
+    assert!(
+        forced.status.success(),
+        "--force exits 0: {}",
+        stderr_of(&forced)
+    );
     let rewritten = fs::read_to_string(&dest).unwrap();
     assert!(
         !rewritten.contains(root),
         "the overwrite must carry the rewritten path:\n{rewritten}"
     );
-    assert_eq!(before_src, fingerprint(&src), "--force must not touch the source");
+    assert_eq!(
+        before_src,
+        fingerprint(&src),
+        "--force must not touch the source"
+    );
 }
 
 #[test]
@@ -368,7 +390,9 @@ fn a_second_import_is_idempotent_and_reports_a_skip() {
     source_tree(&src);
     let root = src.to_str().unwrap();
 
-    assert!(jack(&home, None, &["config", "--root", root]).status.success());
+    assert!(jack(&home, None, &["config", "--root", root])
+        .status
+        .success());
     let dest = home.join("agents").join("demo-agent.md");
     let after_first = fs::read(&dest).unwrap();
 
@@ -400,7 +424,9 @@ fn imported_files_carry_no_source_root_prefix() {
     source_tree(&src);
     let root = src.to_str().unwrap();
 
-    assert!(jack(&home, None, &["config", "--root", root]).status.success());
+    assert!(jack(&home, None, &["config", "--root", root])
+        .status
+        .success());
 
     // §6's test: NO imported file contains the source root prefix.
     let mut checked = 0usize;
@@ -413,7 +439,10 @@ fn imported_files_carry_no_source_root_prefix() {
         );
         checked += 1;
     }
-    assert!(checked >= 4, "expected the four categories to land, saw {checked}");
+    assert!(
+        checked >= 4,
+        "expected the four categories to land, saw {checked}"
+    );
 
     // And the rewrite REACHED the places the spec names: the hook and the skill body.
     let hook = fs::read_to_string(home.join("hooks").join("guard.sh")).unwrap();
@@ -421,7 +450,8 @@ fn imported_files_carry_no_source_root_prefix() {
         hook.contains(home.to_str().unwrap()),
         "the hook command was rewritten to Jack's home:\n{hook}"
     );
-    let skill = fs::read_to_string(home.join("skills").join("demo-skill").join("SKILL.md")).unwrap();
+    let skill =
+        fs::read_to_string(home.join("skills").join("demo-skill").join("SKILL.md")).unwrap();
     assert!(
         skill.contains(home.to_str().unwrap()),
         "the skill body was rewritten to Jack's home:\n{skill}"
@@ -464,11 +494,18 @@ fn only_live_names_import_and_the_skips_are_reported() {
     // §11.1(7): the live `SKILL.md` imports; the `.bak` sidecar and the `.off`-only skill are
     // skipped and NAMED.
     assert!(
-        home.join("skills").join("demo-skill").join("SKILL.md").is_file(),
+        home.join("skills")
+            .join("demo-skill")
+            .join("SKILL.md")
+            .is_file(),
         "the live SKILL.md must import"
     );
     assert!(
-        !home.join("skills").join("demo-skill").join("SKILL.md.bak-20261022").exists(),
+        !home
+            .join("skills")
+            .join("demo-skill")
+            .join("SKILL.md.bak-20261022")
+            .exists(),
         "a .bak sidecar must never import"
     );
     assert!(
@@ -494,19 +531,29 @@ fn the_live_registry_and_settings_are_never_imported() {
     source_tree(&src);
     let root = src.to_str().unwrap();
 
-    assert!(jack(&home, None, &["config", "--root", root]).status.success());
-    assert!(
-        jack(&home, None, &["session", "bbbb-2222", "--root", root])
-            .status
-            .success()
-    );
+    assert!(jack(&home, None, &["config", "--root", root])
+        .status
+        .success());
+    assert!(jack(&home, None, &["session", "bbbb-2222", "--root", root])
+        .status
+        .success());
 
     // §11.1(8)/§5.4: no `<pid>.json` from `sessions/` may ever land in Jack's home, and §10's
     // settings file is excluded too.
     for (path, _) in walk_files(&home) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        assert_ne!(name, "4242.json", "the live registry was imported: {}", path.display());
-        assert_ne!(name, "settings.json", "settings were imported: {}", path.display());
+        assert_ne!(
+            name,
+            "4242.json",
+            "the live registry was imported: {}",
+            path.display()
+        );
+        assert_ne!(
+            name,
+            "settings.json",
+            "settings were imported: {}",
+            path.display()
+        );
     }
     assert!(
         !home.join("sessions").exists(),
@@ -526,7 +573,11 @@ fn a_session_lands_under_the_slug_of_its_recorded_cwd() {
     source_tree(&src);
     let root = src.to_str().unwrap();
 
-    let out = jack(&home, Some(&caller), &["session", "bbbb-2222", "--root", root]);
+    let out = jack(
+        &home,
+        Some(&caller),
+        &["session", "bbbb-2222", "--root", root],
+    );
     assert!(out.status.success(), "session import: {}", stderr_of(&out));
 
     // The destination slug is the RECORDED cwd's, not the caller's: `/work/demo` -> `-work-demo`.
@@ -538,10 +589,17 @@ fn a_session_lands_under_the_slug_of_its_recorded_cwd() {
         dest.is_file(),
         "the transcript must land under its own cwd slug at {} (it is at {:?})",
         dest.display(),
-        walk_files(&home).iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
+        walk_files(&home)
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect::<Vec<_>>()
     );
     assert!(
-        !home.join("projects").join("-").join("bbbb-2222.jsonl").exists(),
+        !home
+            .join("projects")
+            .join("-")
+            .join("bbbb-2222.jsonl")
+            .exists(),
         "the transcript must NOT be filed under the caller's slug"
     );
 
@@ -570,11 +628,18 @@ fn latest_picks_the_newest_transcript_by_mtime() {
     assert!(out.status.success(), "latest: {}", stderr_of(&out));
     // `source_tree` writes the newer transcript last, so it is the newest by mtime (§5.3).
     assert!(
-        home.join("projects").join("-work-demo").join("bbbb-2222.jsonl").is_file(),
+        home.join("projects")
+            .join("-work-demo")
+            .join("bbbb-2222.jsonl")
+            .is_file(),
         "`latest` must pick the newest transcript by mtime"
     );
     assert!(
-        !home.join("projects").join("-work-demo").join("aaaa-1111.jsonl").exists(),
+        !home
+            .join("projects")
+            .join("-work-demo")
+            .join("aaaa-1111.jsonl")
+            .exists(),
         "`latest` must import exactly one transcript"
     );
 }
@@ -591,10 +656,17 @@ fn project_only_and_global_only_narrow_their_half() {
     let root = src.to_str().unwrap();
 
     // Global only: the config home gets the skills, the project layer stays absent.
-    let g = jack(&home, Some(&cwd), &["config", "--root", root, "--global-only"]);
+    let g = jack(
+        &home,
+        Some(&cwd),
+        &["config", "--root", root, "--global-only"],
+    );
     assert!(g.status.success(), "--global-only: {}", stderr_of(&g));
     assert!(
-        home.join("skills").join("demo-skill").join("SKILL.md").is_file(),
+        home.join("skills")
+            .join("demo-skill")
+            .join("SKILL.md")
+            .is_file(),
         "--global-only must populate the config home"
     );
     assert!(
@@ -604,10 +676,18 @@ fn project_only_and_global_only_narrow_their_half() {
 
     // Project only, into a fresh home: the project layer gets the skills, the home stays empty.
     let home2 = scratch.path.join("home2");
-    let p = jack(&home2, Some(&cwd), &["config", "--root", root, "--project-only"]);
+    let p = jack(
+        &home2,
+        Some(&cwd),
+        &["config", "--root", root, "--project-only"],
+    );
     assert!(p.status.success(), "--project-only: {}", stderr_of(&p));
     assert!(
-        cwd.join(".jack").join("skills").join("demo-skill").join("SKILL.md").is_file(),
+        cwd.join(".jack")
+            .join("skills")
+            .join("demo-skill")
+            .join("SKILL.md")
+            .is_file(),
         "--project-only must populate the project layer"
     );
     assert!(
@@ -647,11 +727,18 @@ fn an_unsuccessful_action_exits_one_with_empty_stdout() {
         "an error leaves stdout empty, got {:?}",
         stdout_of(&out)
     );
-    assert!(!stderr_of(&out).is_empty(), "the error is explained on stderr");
+    assert!(
+        !stderr_of(&out).is_empty(),
+        "the error is explained on stderr"
+    );
 
     // A missing source root: exit 1, stdout empty.
     let missing = scratch.path.join("nope");
-    let out = jack(&home, None, &["detect", "--root", missing.to_str().unwrap()]);
+    let out = jack(
+        &home,
+        None,
+        &["detect", "--root", missing.to_str().unwrap()],
+    );
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout_of(&out).is_empty(), "an error leaves stdout empty");
 }
@@ -695,17 +782,37 @@ fn session_list_and_info_report_without_writing() {
     let list = jack(&home, None, &["session", "list", "--root", root]);
     assert!(list.status.success(), "list: {}", stderr_of(&list));
     let text = stdout_of(&list);
-    assert!(text.contains("aaaa-1111") && text.contains("bbbb-2222"), "list:\n{text}");
-    assert!(text.contains("/work/demo"), "list shows the recorded cwd:\n{text}");
+    assert!(
+        text.contains("aaaa-1111") && text.contains("bbbb-2222"),
+        "list:\n{text}"
+    );
+    assert!(
+        text.contains("/work/demo"),
+        "list shows the recorded cwd:\n{text}"
+    );
 
-    let info = jack(&home, None, &["session", "info", "bbbb-2222", "--root", root]);
+    let info = jack(
+        &home,
+        None,
+        &["session", "info", "bbbb-2222", "--root", root],
+    );
     assert!(info.status.success(), "info: {}", stderr_of(&info));
     let text = stdout_of(&info);
-    assert!(text.contains("records:"), "info reports record counts:\n{text}");
-    assert!(text.contains("user") && text.contains("assistant"), "info lists record types:\n{text}");
+    assert!(
+        text.contains("records:"),
+        "info reports record counts:\n{text}"
+    );
+    assert!(
+        text.contains("user") && text.contains("assistant"),
+        "info lists record types:\n{text}"
+    );
 
     // Both are read-only, and neither creates the destination (§5.2).
-    assert_eq!(before, fingerprint(&src), "list/info must not touch the source");
+    assert_eq!(
+        before,
+        fingerprint(&src),
+        "list/info must not touch the source"
+    );
     assert!(!home.exists(), "list/info must not create Jack's home");
 }
 

@@ -156,9 +156,7 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
 /// (§5.3), so the two tools agree on what "latest" means instead of each inventing it.
 #[must_use]
 pub fn latest(entries: &[SessionEntry]) -> Option<&SessionEntry> {
-    entries
-        .iter()
-        .max_by_key(|e| (e.modified, e.id.clone()))
+    entries.iter().max_by_key(|e| (e.modified, e.id.clone()))
 }
 
 /// Where a transcript with `id` already lives under Jack's home, if anywhere (§5.2 "whether Jack
@@ -228,7 +226,8 @@ pub fn import_one(
 ) -> Result<Action, String> {
     let dest = destination(home, entry)?;
     let action = if dest.exists() {
-        let identical = fs::read(&dest).map(|d| d == fs::read(&entry.path).unwrap_or_default())
+        let identical = fs::read(&dest)
+            .map(|d| d == fs::read(&entry.path).unwrap_or_default())
             .unwrap_or(false);
         if identical {
             Action::Skip(SkipReason::AlreadyCurrent)
@@ -242,8 +241,7 @@ pub fn import_one(
     };
     if !dry_run && matches!(action, Action::Create | Action::Overwrite) {
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         fs::copy(&entry.path, &dest).map_err(|e| format!("copy to {}: {e}", dest.display()))?;
     }

@@ -129,7 +129,11 @@ fn run_detect(args: &DetectArgs) -> std::process::ExitCode {
         Ok(home) => home,
         Err(e) => return fail(&e),
     };
-    println!("source root: {} (from {})", root.path.display(), root.origin.label());
+    println!(
+        "source root: {} (from {})",
+        root.path.display(),
+        root.origin.label()
+    );
     println!("jack home:   {}", home.display());
     println!("categories:");
     for (label, count) in config_import::counts(&root.path) {
@@ -185,14 +189,8 @@ fn run_config(args: &ConfigArgs) -> std::process::ExitCode {
         Ok(cwd) => cwd,
         Err(e) => return fail(&format!("cannot determine the current directory: {e}")),
     };
-    let report = match config_import::run(
-        &root.path,
-        &home,
-        &cwd,
-        scope,
-        args.dry_run,
-        args.force,
-    ) {
+    let report = match config_import::run(&root.path, &home, &cwd, scope, args.dry_run, args.force)
+    {
         Ok(report) => report,
         Err(e) => return fail(&e),
     };
@@ -284,15 +282,12 @@ fn session_info(root_arg: Option<&Path>, uuid: &str) -> std::process::ExitCode {
     println!("bytes:    {}", entry.size);
     println!(
         "cwd:      {}",
-        entry
-            .recorded_cwd
-            .as_ref()
-            .map_or_else(|| "(none recorded)".to_string(), |c| c.display().to_string())
+        entry.recorded_cwd.as_ref().map_or_else(
+            || "(none recorded)".to_string(),
+            |c| c.display().to_string()
+        )
     );
-    println!(
-        "first:    {}",
-        entry.first_ts.as_deref().unwrap_or("-")
-    );
+    println!("first:    {}", entry.first_ts.as_deref().unwrap_or("-"));
     println!("last:     {}", entry.last_ts.as_deref().unwrap_or("-"));
     println!("records:  {}", entry.records);
     let mut kinds: Vec<(String, usize)> = entry.type_counts.into_iter().collect();
@@ -353,7 +348,11 @@ fn session_import(
                 }
                 e
             }
-            None => return fail(&format!("no session with id {target} in the source install")),
+            None => {
+                return fail(&format!(
+                    "no session with id {target} in the source install"
+                ))
+            }
         }
     };
 
@@ -364,7 +363,10 @@ fn session_import(
     };
     if action == Action::Refused {
         for path in report.refused_paths() {
-            eprintln!("takeover: refusing to overwrite {} (pass --force)", path.display());
+            eprintln!(
+                "takeover: refusing to overwrite {} (pass --force)",
+                path.display()
+            );
         }
         return std::process::ExitCode::from(1);
     }
@@ -388,7 +390,10 @@ fn session_import(
 fn emit(report: &Report, dry_run: bool) -> std::process::ExitCode {
     if report.any_refused() {
         for path in report.refused_paths() {
-            eprintln!("takeover: refusing to overwrite {} (pass --force)", path.display());
+            eprintln!(
+                "takeover: refusing to overwrite {} (pass --force)",
+                path.display()
+            );
         }
         return std::process::ExitCode::from(1);
     }

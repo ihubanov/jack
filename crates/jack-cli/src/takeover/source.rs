@@ -81,7 +81,10 @@ pub fn resolve(override_dir: Option<&Path>) -> Result<SourceRoot, String> {
 /// A message when `HOME` is unset and `JACK_CONFIG_DIR` is not given.
 pub fn destination_home() -> Result<PathBuf, String> {
     if let Some(dir) = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS) {
-        return Ok(jack_config::resolve_config_home(Some(dir.as_str()), Path::new("")));
+        return Ok(jack_config::resolve_config_home(
+            Some(dir.as_str()),
+            Path::new(""),
+        ));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
