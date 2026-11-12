@@ -195,11 +195,7 @@ fn non_latin_share(text: &str) -> usize {
             non_latin += 1;
         }
     }
-    if alpha == 0 {
-        0
-    } else {
-        non_latin * 100 / alpha
-    }
+    (non_latin * 100).checked_div(alpha).unwrap_or(0)
 }
 
 /// Whether the text carries a chat-template sentinel.
@@ -316,7 +312,7 @@ pub fn classify(
     // (1) Wrong language: only for a session whose declared language is English (the Jack default).
     // A deployment that declares another language is not judged against Latin at all, because this
     // module has no per-language model to compare against.
-    let english_session = declared_language.map_or(true, |language| {
+    let english_session = declared_language.is_none_or(|language| {
         let lowered = language.trim().to_lowercase();
         lowered.is_empty() || lowered == "english" || lowered == "en"
     });
