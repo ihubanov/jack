@@ -10823,7 +10823,9 @@ fn accept_552_a_finished_monitor_wakes_an_idle_lane() {
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
             GatewayReply::now(tool_use_turn_body("call-552", "Monitor", &monitor_input)),
-            GatewayReply::now(text_turn_body("Watching it; I will report when it finishes.")),
+            GatewayReply::now(text_turn_body(
+                "Watching it; I will report when it finishes.",
+            )),
             // The relay turn: its request body must carry the FINISH the terminal event reported.
             GatewayReply::now(text_turn_body("MONITORED-552: the watch finished.")),
         ],
