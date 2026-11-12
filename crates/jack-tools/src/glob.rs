@@ -144,10 +144,10 @@ impl Tool for Glob {
         let (shown, content) = render(filenames, MAX_RESULTS);
         let truncated = shown.len() < total;
         let num_files = shown.len();
-        // #544: the structured shape stays exactly what the reference emits (§2.1/2.2:
+        // #544: the structured shape stays exactly as observed (§2.1/2.2:
         // `filenames`, `durationMs`, `numFiles`, `truncated`). The true total is carried in the
         // content marker instead — a golden fixture compares this object exactly, and inventing a
-        // key the reference never sends would falsify it (conformance: invoke-glob-nomatch).
+        // key the observed shape never sends would falsify it (conformance: invoke-glob-nomatch).
         // #544: a byte bound on top of the entry cap — a deep tree can exceed the threshold even
         // inside `MAX_RESULTS` long paths — so every tool result has one place it spills.
         let content = crate::spill::bound("Glob", &ctx.call_id, content);
