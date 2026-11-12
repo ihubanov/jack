@@ -224,7 +224,11 @@ pub fn run(
                 let dest_root = jack_home.join(category.dir());
                 import_into(&mut ctx, &path, &dest_root, category, &mut report)?;
             }
-            if scope.project() && category.has_project_layer() {
+            // The two layers are the config home and `<cwd>/.jack` (§5.1). When the run happens IN
+            // the home directory those are the SAME directory, so the project pass would write the
+            // same destination a second time and report it twice — seen live from `$HOME`, where
+            // `~/.jack/skills/herdr-dispatch/SKILL.md` appeared as two identical rows.
+            if scope.project() && category.has_project_layer() && project_layer != jack_home {
                 let dest_root = project_layer.join(category.dir());
                 import_into(&mut ctx, &path, &dest_root, category, &mut report)?;
             }
