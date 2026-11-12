@@ -233,9 +233,9 @@ impl Attempt {
 pub fn fallback_is_legal(record: &[Attempt]) -> bool {
     record.iter().enumerate().all(|(index, attempt)| {
         !attempt.fallback
-            || record[..index]
-                .iter()
-                .any(|prior| prior.solve == Solve::Attempted || prior.challenge == Challenge::HardBlock)
+            || record[..index].iter().any(|prior| {
+                prior.solve == Solve::Attempted || prior.challenge == Challenge::HardBlock
+            })
     })
 }
 
@@ -481,7 +481,10 @@ fn render(
     fell_back: Option<&str>,
 ) -> String {
     if hits.is_empty() {
-        let mut out = format!("No results for `{query}`{}.", filter_clause(allowed, blocked));
+        let mut out = format!(
+            "No results for `{query}`{}.",
+            filter_clause(allowed, blocked)
+        );
         if let Some(sentence) = fell_back {
             out.push(' ');
             out.push_str(sentence);
@@ -626,7 +629,10 @@ impl Tool for WebSearch {
                                 fallback,
                             });
                             abandoned.get_or_insert_with(|| {
-                                (engine, format!("the captcha could not be solved ({reason})"))
+                                (
+                                    engine,
+                                    format!("the captcha could not be solved ({reason})"),
+                                )
                             });
                         }
                     }
@@ -789,7 +795,10 @@ impl SquireHost {
     #[must_use]
     fn session_id(text: &str) -> Option<String> {
         let after = text.split_once("ID:")?.1;
-        let token = after.split_whitespace().next()?.trim_end_matches(['.', ',']);
+        let token = after
+            .split_whitespace()
+            .next()?
+            .trim_end_matches(['.', ',']);
         (!token.is_empty()).then(|| token.to_string())
     }
 
@@ -932,7 +941,11 @@ impl SquireHost {
             )
             .await?;
         let text = result_text(&result);
-        if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+        if result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return Err(if text.is_empty() {
                 format!("{name} reported an error")
             } else {
@@ -1056,11 +1069,7 @@ impl BrowserHost for SquireHost {
             Err(detail) => return SolveOutcome::Failed(detail),
         };
         match self
-            .call_tool(
-                &client,
-                TOOL_CAPTCHA_SOLVE,
-                json!({ "sessionId": session }),
-            )
+            .call_tool(&client, TOOL_CAPTCHA_SOLVE, json!({ "sessionId": session }))
             .await
         {
             Ok(text) if text.to_ascii_lowercase().contains("passed") => SolveOutcome::Succeeded,
@@ -1162,7 +1171,10 @@ mod tests {
         }
 
         fn records(out: &Outcome) -> Vec<Attempt> {
-            let Outcome::Ok { data: Some(data), .. } = out else {
+            let Outcome::Ok {
+                data: Some(data), ..
+            } = out
+            else {
                 return Vec::new();
             };
             data.get("record")
@@ -1297,7 +1309,10 @@ mod tests {
             "jack:websearch engine=google challenge=captcha solve=attempted fallback=no"
         );
         // The spelling is contract (§4.2), so the parser the tests reason with agrees with it.
-        assert_eq!(parse_record_line(&line).unwrap().challenge, Challenge::Captcha);
+        assert_eq!(
+            parse_record_line(&line).unwrap().challenge,
+            Challenge::Captcha
+        );
     }
 
     #[test]
@@ -1377,7 +1392,10 @@ mod tests {
             classify_page("Forbidden", "403 Forbidden"),
             Some(Block::HardBlock)
         );
-        assert_eq!(classify_page("Rust releases", "Release notes for Rust."), None);
+        assert_eq!(
+            classify_page("Rust releases", "Release notes for Rust."),
+            None
+        );
     }
 
     #[test]
@@ -1495,10 +1513,7 @@ mod tests {
     #[tokio::test]
     async fn a_solved_captcha_stays_on_google_and_never_falls_back() {
         let host = FakeHost::new(
-            vec![
-                Answer::Blocked(Block::Captcha),
-                Answer::Results(hits(2)),
-            ],
+            vec![Answer::Blocked(Block::Captcha), Answer::Results(hits(2))],
             vec![SolveOutcome::Succeeded],
         );
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
@@ -1527,10 +1542,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_solve_falls_back_mandatorily_and_says_so() {
         let host = FakeHost::new(
-            vec![
-                Answer::Blocked(Block::Captcha),
-                Answer::Results(hits(2)),
-            ],
+            vec![Answer::Blocked(Block::Captcha), Answer::Results(hits(2))],
             vec![SolveOutcome::Failed(
                 "the solver does not address reCAPTCHA".to_string(),
             )],
@@ -1551,10 +1563,7 @@ mod tests {
         );
         let record = FakeHost::records(&out);
         assert_eq!(
-            record
-                .iter()
-                .filter(|a| a.solve == Solve::Failed)
-                .count(),
+            record.iter().filter(|a| a.solve == Solve::Failed).count(),
             1,
             "the failed solve is recorded exactly once: {record:?}"
         );
@@ -1565,10 +1574,7 @@ mod tests {
     #[tokio::test]
     async fn a_hard_block_falls_back_without_inventing_a_solve() {
         let host = FakeHost::new(
-            vec![
-                Answer::Blocked(Block::HardBlock),
-                Answer::Results(hits(1)),
-            ],
+            vec![Answer::Blocked(Block::HardBlock), Answer::Results(hits(1))],
             Vec::new(),
         );
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
@@ -1597,8 +1603,14 @@ mod tests {
         let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
         match tool.call(json!({ "query": "rust" }), &ctx()).await {
             Outcome::Error { message } => {
-                assert!(message.contains("no engine returned a results page"), "{message}");
-                assert!(message.contains("duckduckgo"), "names what was tried: {message}");
+                assert!(
+                    message.contains("no engine returned a results page"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("duckduckgo"),
+                    "names what was tried: {message}"
+                );
                 assert!(!message.contains("No results"), "{message}");
             }
             other => panic!("expected Error, got {other:?}"),
@@ -1620,7 +1632,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_needs_two_characters() {
-        let tool = WebSearch::with_host(&DescriptionEnv::captured(), quick(Answer::Results(Vec::new())));
+        let tool = WebSearch::with_host(
+            &DescriptionEnv::captured(),
+            quick(Answer::Results(Vec::new())),
+        );
         assert!(matches!(
             tool.call(json!({}), &ctx()).await,
             Outcome::Error { .. }
@@ -1659,11 +1674,7 @@ mod tests {
         assert_eq!(blocked.len(), 2);
         assert!(blocked.iter().all(|h| !h.url.contains("example.net")));
 
-        let (both, total) = filter_hits(
-            all,
-            &["example.com".into()],
-            &["docs.example.com".into()],
-        );
+        let (both, total) = filter_hits(all, &["example.com".into()], &["docs.example.com".into()]);
         assert!(both.is_empty(), "blocked-domain wins over allowed");
         assert_eq!(total, 0, "the marker's total is post-filter");
     }
@@ -1691,7 +1702,8 @@ mod tests {
     fn the_mcp_reply_is_read_from_plain_json_or_an_sse_frame() {
         let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
         assert!(reply_value(plain).is_ok());
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n";
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n";
         assert!(reply_value(sse).is_ok());
         assert!(reply_value("nonsense").is_err());
     }
