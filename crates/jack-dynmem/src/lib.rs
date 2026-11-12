@@ -86,7 +86,6 @@ pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
-pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 pub use edges::{classify_edges, Edge, Link, Relation, EDGE_CANDIDATES, EDGE_CAP, LINK_JACCARD};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use groups::{
@@ -103,6 +102,7 @@ pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
     JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
 };
+pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 #[cfg(feature = "provider-msg")]
 pub use resident::{
     block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,

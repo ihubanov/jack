@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::done::{now_secs, truncate_chars, DONE_TEXT_CAP, DONE_FILE_NAME};
+use crate::done::{now_secs, truncate_chars, DONE_FILE_NAME, DONE_TEXT_CAP};
 use crate::thread::{Pin, PinKind};
 
 /// The open-file name, written under the same per-project directory as [`DONE_FILE_NAME`].
@@ -158,7 +158,10 @@ pub fn remove_open(dir: &Path, sid: &str, ids: &[String]) -> std::io::Result<()>
         .collect();
     let mut tmp = path.clone();
     tmp.set_extension("jsonl.tmp");
-    fs::write(&tmp, keep.join("\n") + if keep.is_empty() { "" } else { "\n" })?;
+    fs::write(
+        &tmp,
+        keep.join("\n") + if keep.is_empty() { "" } else { "\n" },
+    )?;
     fs::rename(&tmp, &path)
 }
 
@@ -245,7 +248,10 @@ mod tests {
         let restored = OpenLog::new(&dir, "s1").restore(MAX);
         assert_eq!(restored.len(), 1, "the open objective must be restored");
         assert_eq!(restored[0].text, "finish the export filter", "verbatim");
-        assert_eq!(restored[0].topic, "t", "topic survives, so switches still work");
+        assert_eq!(
+            restored[0].topic, "t",
+            "topic survives, so switches still work"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -298,11 +304,13 @@ mod tests {
         assert_eq!(for_s1[0].text, "one");
 
         // s2 removing its own id must leave s1's line untouched.
-        OpenLog::new(&dir, "s2")
-            .remove(&["b".to_string()])
-            .unwrap();
+        OpenLog::new(&dir, "s2").remove(&["b".to_string()]).unwrap();
         let for_s1_after = OpenLog::new(&dir, "s1").restore(MAX);
-        assert_eq!(for_s1_after.len(), 1, "another session's removal is not ours");
+        assert_eq!(
+            for_s1_after.len(),
+            1,
+            "another session's removal is not ours"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
