@@ -66,6 +66,9 @@ pub mod judge;
 /// `judge()` request, local-only and size-capped, written at the transport seam.
 pub mod judge_capture;
 pub mod judge_child;
+/// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
+/// while the done file keeps the finished ones context-only.
+pub mod open;
 /// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
 #[cfg(feature = "provider-msg")]
@@ -83,6 +86,7 @@ pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
+pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 pub use edges::{classify_edges, Edge, Link, Relation, EDGE_CANDIDATES, EDGE_CAP, LINK_JACCARD};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use groups::{
