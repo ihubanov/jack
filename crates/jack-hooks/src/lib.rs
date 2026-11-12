@@ -276,13 +276,13 @@ pub fn pre_tool_use_payload(
     payload
 }
 
-/// The tool whose `tool_response` shape the reference capture pins: a Bash result is a structured
+/// The tool whose `tool_response` shape the observed capture pins: a Bash result is a structured
 /// outcome object, not the content string.
 pub const BASH_TOOL: &str = "Bash";
 
 /// Choose the `PostToolUse.tool_response` value — **the** place the emitted shape is decided.
 ///
-/// The reference carries Bash's structured outcome object
+/// The observation carries Bash's structured outcome object
 /// (`{stdout, stderr, interrupted, isImage, noOutputExpected}`), so for a `Bash` call whose
 /// structured outcome is an object, that object is emitted. Every other case keeps `content`: a
 /// tool with no structured outcome has no observed shape to reproduce, and inventing one would be
@@ -307,7 +307,7 @@ pub fn post_tool_use_response<'a>(
 ///
 /// Observed from the same capture: the `PreToolUse` fields plus `tool_response`.
 ///
-/// `tool_response` is the reference's **per-tool structured outcome object**, reproduced for
+/// `tool_response` is the observed **per-tool structured outcome object**, reproduced for
 /// Bash — `{stdout, stderr, interrupted, isImage, noOutputExpected}`. The value is chosen by
 /// [`post_tool_use_response`], which takes the tool name, the model-facing content and the tool's
 /// own structured outcome; a tool that carries no structured outcome keeps the content string.
@@ -1139,7 +1139,7 @@ mod tests {
         assert!(payload["tool_response"].is_string());
     }
 
-    /// A non-object outcome never replaces the content string: only the shape the reference
+    /// A non-object outcome never replaces the content string: only the shape the observation
     /// actually pinned is reproduced, so an unexpected value cannot masquerade as the observed one.
     #[test]
     fn a_non_object_bash_outcome_keeps_the_content_string() {

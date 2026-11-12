@@ -89,7 +89,7 @@ Values observed in the witness turn: `session_id = 66666666-7777-4888-8999-00000
 `tool_name = "Bash"`, `tool_input = {"command":"echo hook6","description":"Echo hook6"}`,
 `tool_use_id = "chatcmpl-tool-8faf8b3be0bababa"`, `permission_mode = "bypassPermissions"`.
 
-**`tool_response` shape — reproduced (#283).** For a `Bash` call this seam carries the reference's
+**`tool_response` shape — reproduced (#283).** For a `Bash` call this seam carries the observed
 **structured outcome object** — `{stdout, stderr, interrupted, isImage, noOutputExpected}` — not the
 tool result *content* string (`"hook6"`), matching `hook-events.md` §3 and the capture in
 `conformance/fixtures/hooks/hook-payloads.json`. The value is chosen by

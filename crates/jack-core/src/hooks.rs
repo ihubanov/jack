@@ -772,7 +772,7 @@ mod tests {
     const TOOL_INPUT: &str = r#"{"command":"echo hook6","description":"Echo hook6"}"#;
     const TOOL_OUTPUT: &str = "hook6";
     const PERMISSION_MODE: &str = "bypassPermissions";
-    /// Bash's structured outcome, verbatim from the reference capture
+    /// Bash's structured outcome, verbatim from the observed capture
     /// (`hooks/hook-payloads.json` → `events_fired.PostToolUse.payload.tool_response`). Used
     /// verbatim so the assertion is about passthrough, not about a value this test invented.
     fn bash_outcome() -> Value {
@@ -1389,7 +1389,7 @@ mod tests {
             json!({"command": "echo hook6", "description": "Echo hook6"})
         );
         assert_eq!(post["tool_use_id"], TOOL_CALL_ID);
-        // #283: the emitted value is Bash's structured outcome OBJECT, matching the reference —
+        // #283: the emitted value is Bash's structured outcome OBJECT, matching the observation —
         // not the content string this seam used to carry.
         assert_eq!(
             post["tool_response"],
