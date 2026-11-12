@@ -10794,6 +10794,75 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
 }
 
 // ---------------------------------------------------------------------------
+// #552 — a FINISHED monitor wakes an idle lane.
+//
+// `accept_431` above covers the mid-stream window deliberately: its `sleep 8` keeps the script
+// alive past the first sample, so the delivery that reaches the lead is a window rather than the
+// exit event. The behaviour this row pins is the OTHER half, and it is the one the issue reports:
+// the watch ended, and the lane sat idle until the supervisor nudged it.
+//
+// The script prints NOTHING (`true`) and does not sleep, so `sh` has already exited when the
+// sampler's first tick looks at it. The sampler emits a window only when there are bytes, so this
+// session receives NO window event at all — the terminal event is the sole deposit. A build that
+// wakes the lead on windows but not on the exit therefore makes no third lead request for this
+// script, which is exactly the defect; the row cannot be satisfied through the window path
+// because there is no window to satisfy it with.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn accept_552_a_finished_monitor_wakes_an_idle_lane() {
+    let _serial = pty_lock();
+    let home = private_home("552-monitor-exit");
+    let command = "true";
+    let monitor_input = serde_json::json!({
+        "command": command,
+        "description": "watch for the finish",
+        "timeoutSeconds": 60,
+    })
+    .to_string();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body("call-552", "Monitor", &monitor_input)),
+            GatewayReply::now(text_turn_body(
+                "Watching it; I will report when it finishes.",
+            )),
+            // The relay turn: its request body must carry the FINISH the terminal event reported.
+            GatewayReply::now(text_turn_body("MONITORED-552: the watch finished.")),
+        ],
+        children: vec![],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "watch that script and tell me when it finishes");
+
+    // Nothing else is typed after this point — that is the row's whole point.
+    let relayed = sess.wait_until(|s| s.grid_text().contains("MONITORED-552"));
+    let leads = log.lock().unwrap().lead_count();
+    let tail: String = {
+        let text = sess.grid_text();
+        let rows: Vec<&str> = text.lines().collect();
+        rows[rows.len().saturating_sub(24)..].join("\n")
+    };
+    sess.quit();
+
+    assert!(
+        relayed && leads >= 3,
+        "a finished monitor never woke the idle lane without a keystroke (#552): \
+         lead requests={leads}, relayed={relayed}.\n\
+         The script printed nothing, so no window event exists — only the terminal one could \
+         have carried this. A build that wakes on windows but not on the exit cannot make the \
+         third request.\ngrid tail:\n{tail}"
+    );
+    // The relay turn was about the FINISH, not a stray window: the folded report names the exit,
+    // which only the terminal event renders.
+    let body = log.lock().unwrap().lead_body_text(2);
+    assert!(
+        body.contains("finished: exit code 0"),
+        "the relay turn does not report the watch's finish, so it was not woken by the terminal \
+         event (#552):\n{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // #491 — a spawned child shares its session's `Monitor` sink.
 //
 // #431 proves the INTERACTIVE LEAD can arm a Monitor. The other half was broken: every spawned

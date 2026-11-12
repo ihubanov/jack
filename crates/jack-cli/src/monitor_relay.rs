@@ -322,6 +322,7 @@ impl MonitorSink for MonitorRelay {
     }
 
     fn event(&self, event: MonitorEvent) {
+        let terminal = event.exit.is_some();
         self.reports.notify(CompletionNotification {
             handle: SpawnHandle::new(event.id.clone(), event.description.clone()),
             report: render(&event.description, &event),
@@ -331,6 +332,16 @@ impl MonitorSink for MonitorRelay {
             // while the script was still printing.
             terminal: event.exit.is_some(),
         });
+        // #552: `deposit=` — the stretch between "the report is queued" and "the driver is told"
+        // was the one silent part of this path, so a lane that sat until it was nudged left no
+        // record of WHICH step failed and the three candidate modes could not be told apart after
+        // the fact. `queued` is read AFTER the deposit, so `queued=true` that the driver never
+        // drained names the driver, not the sink.
+        jack_provider::debug::log(&format!(
+            "jack-monitor deposit={} terminal={terminal} queued={}",
+            event.id,
+            !self.reports.is_empty()
+        ));
         // #467: the watch stops holding the driver the moment its exit is known. Done BEFORE the
         // wake so a driver woken here re-checks its predicate and correctly sees nothing left.
         if event.exit.is_some() {
@@ -426,6 +437,46 @@ mod tests {
         let deposited = reports.drain();
         assert_eq!(deposited.len(), 1, "the window was deposited exactly once");
         assert!(woken.load(Ordering::SeqCst), "the driver was woken");
+    }
+
+    /// #552: the TERMINAL event reorders two steps — the watch stops holding the driver
+    /// (`pending.finished()`) *before* the wake — so the deposit-before-wake ordering has to be
+    /// asserted for this path specifically. The window test below cannot catch a regression here:
+    /// a window never enters the `finished` branch, so it never exercises the reordering.
+    ///
+    /// The assertion is taken INSIDE the wake, because that is the only instant at which both
+    /// facts are observable: a driver woken here must find a report it can drain, or the relay
+    /// turn it starts narrates nothing.
+    #[test]
+    fn a_terminal_event_deposits_before_it_wakes_the_driver() {
+        let reports = NotificationChannel::new();
+        let queued_at_wake = Arc::new(Mutex::new(None::<bool>));
+        let seen = Arc::clone(&queued_at_wake);
+        let channel = reports.clone();
+        let relay = MonitorRelay::new(
+            &std::env::temp_dir(),
+            "s1",
+            reports.clone(),
+            Some(Arc::new(move || {
+                *seen.lock().unwrap() = Some(!channel.is_empty());
+            })),
+        );
+        relay.event(event(
+            "watch",
+            "READY\n",
+            Some(jack_tools::MonitorExit::Exited(Some(0))),
+        ));
+        assert_eq!(
+            *queued_at_wake.lock().unwrap(),
+            Some(true),
+            "the driver's wake must observe the already-deposited report; a wake that fires first \
+             starts a relay turn that finds nothing to narrate"
+        );
+        assert_eq!(
+            reports.drain().len(),
+            1,
+            "the terminal event is deposited exactly once"
+        );
     }
 
     /// A turn that is still running must not be interrupted by a wake it cannot service; a sink

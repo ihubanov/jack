@@ -140,6 +140,43 @@ fn drain_team_inbox_into_queue(inbox: &jack_core::TeamInbox, queue: &jack_core::
     }
 }
 
+/// #552: wait for a relay burst to go quiet, with a ceiling on the TOTAL wait.
+///
+/// The quiet window restarts whenever another report lands, so a burst of reports is relayed as
+/// ONE autonomous turn instead of one turn per arrival — that is what `quiet` buys and it is
+/// unchanged here. Restarting *alone*, though, has no upper bound: `wake` is the session's one
+/// `report_wake`, and the task registry's `on_change` fires that same `Notify` for background-task
+/// state changes that are NOT report deposits (a child's tool round, a spawn, a join). A steady
+/// stream of those restarts the window before it can elapse, so the relay is postponed for as long
+/// as the stream lasts — a finished monitor's report then waits for the user to type, which is the
+/// "an idle lane sat until nudged" shape this issue reports.
+///
+/// This bounds the wait. A burst still coalesces up to `ceiling`; past it the relay proceeds, so
+/// the delay between a terminal monitor event and the turn it causes is a number rather than
+/// "usually short". A report landing after the ceiling is not lost — it is a later arrival, which
+/// already earned its own turn by the rule above.
+async fn settle_relay_burst(
+    wake: &tokio::sync::Notify,
+    quiet: std::time::Duration,
+    ceiling: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + ceiling;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        // Sleep the quiet window, shortened so the ceiling is never overshot. Whichever elapses
+        // ends the coalescing: the quiet window because the burst settled, the shortened one
+        // because the ceiling is reached.
+        let window = quiet.min(deadline - now);
+        tokio::select! {
+            _ = tokio::time::sleep(window) => return,
+            _ = wake.notified() => {}
+        }
+    }
+}
+
 /// #469: pick the queued prompts the next turn consumes. Two or more **plain** operator prompts
 /// already waiting are delivered as ONE combined brief, in order and with each message marked — the
 /// operator typed them quickly and expects a single answer, not one turn per keystroke. A single
@@ -1843,6 +1880,15 @@ pub async fn run_interactive(
     // restarting this window on every arrival coalesces them, while a report that lands later
     // (during the relay turn) still earns its own turn.
     const RELAY_COALESCE: std::time::Duration = std::time::Duration::from_millis(250);
+    // #552: the quiet window above RESTARTS on every `report_wake`, and that `Notify` is shared
+    // with the task registry's `on_change` (installed above), which fires for ANY background-task
+    // state change — a child's tool round, a spawn, a join — not only for a report deposit. Under
+    // a steady trickle of those the window could restart forever, so a finished monitor's report
+    // was never relayed and the lane sat idle until the user typed: the shape this issue reports.
+    // This ceiling bounds the TOTAL wait. A burst still coalesces (that is what RELAY_COALESCE is
+    // for), but no relay is ever postponed beyond it, so the delay between a terminal monitor
+    // event and the turn it causes is bounded rather than merely "usually short".
+    const RELAY_COALESCE_CEILING: std::time::Duration = std::time::Duration::from_secs(1);
     // #329: why the session ENDED, when it did not end because the human left. Only an input
     // failure lands here — a failed *turn* leaves the session alive for a retry, so it must not
     // decide the exit status. `None` is a normal quit and exits 0.
@@ -1879,12 +1925,8 @@ pub async fn run_interactive(
                     if ui.composer_text().trim().is_empty() {
                         // Coalesce a burst: wait for a quiet window, restarting whenever another
                         // report lands. Only then drain the whole batch into the fold channel.
-                        loop {
-                            tokio::select! {
-                                _ = tokio::time::sleep(RELAY_COALESCE) => break,
-                                _ = report_wake.notified() => {}
-                            }
-                        }
+                        settle_relay_burst(&report_wake, RELAY_COALESCE, RELAY_COALESCE_CEILING)
+                            .await;
                         // A submit — or a draft — that landed during the window still outranks the
                         // relay, so an autonomous turn never overtakes the user's own.
                         match rx.try_recv() {
@@ -4484,6 +4526,69 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #552: a burst still coalesces. Wakes arriving inside the quiet window restart it, so the
+    /// helper returns a full quiet window after the LAST arrival rather than one window after the
+    /// first — that is the property the relay relies on to fold a burst into ONE turn.
+    #[tokio::test]
+    async fn a_relay_burst_is_coalesced_into_one_wait() {
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let feeder = {
+            let wake = std::sync::Arc::clone(&wake);
+            tokio::spawn(async move {
+                // Three arrivals inside the quiet window: each one must restart it.
+                for _ in 0..3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    wake.notify_one();
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let quiet = std::time::Duration::from_millis(60);
+        settle_relay_burst(&wake, quiet, std::time::Duration::from_secs(5)).await;
+        let elapsed = started.elapsed();
+        feeder.await.expect("feeder task");
+        // The last arrival is at ~30ms; a full quiet window after it is ~90ms. Returning at the
+        // first arrival (~10ms) would mean the window is not restarted, i.e. no coalescing.
+        assert!(
+            elapsed >= quiet,
+            "the quiet window was not honoured after the burst: {elapsed:?}"
+        );
+    }
+
+    /// #552: the ceiling is what makes the wait BOUNDED, and this is the regression test for the
+    /// defect. `report_wake` is fired by the task registry's `on_change` as well as by a report
+    /// deposit, so background-task churn restarts the quiet window. Unbounded, a steady stream of
+    /// those postpones the relay until the stream ends — the "idle lane sat until nudged" shape.
+    /// Here the stream outlives the ceiling by far: the wait must end at the ceiling, not at the
+    /// end of the stream.
+    #[tokio::test]
+    async fn a_steadily_woken_relay_wait_still_returns_at_the_ceiling() {
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let feeder = {
+            let wake = std::sync::Arc::clone(&wake);
+            tokio::spawn(async move {
+                // Churn for 1s, five times the 200ms ceiling, at well under the quiet window.
+                for _ in 0..200 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    wake.notify_one();
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let ceiling = std::time::Duration::from_millis(200);
+        settle_relay_burst(&wake, std::time::Duration::from_millis(40), ceiling).await;
+        let elapsed = started.elapsed();
+        feeder.abort();
+        assert!(
+            elapsed >= ceiling,
+            "returned before the ceiling, so the wait was not the constant window: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the ceiling did not bound the wait — it tracked the 2s wake stream: {elapsed:?}"
+        );
+    }
 
     /// #469: a burst of plain prompts waiting when a turn is taken becomes ONE coalesced turn
     /// string (order preserved, each message marked), and the queue is emptied so no prompt gets a
