@@ -445,14 +445,22 @@ impl Tool for Bash {
                 background,
             );
         }
-        run(
-            command,
-            &ctx.cwd,
-            Duration::from_millis(timeout_ms),
-            &profile_shell(),
-            ctx.output.clone(),
-            spec.as_ref(),
-            ctx.cancelled.clone(),
+        // #544: a foreground result has no output bound of its own — `run` returns every byte it
+        // captured. An oversized one is spilled to disk here and the model is handed the path plus
+        // a bounded preview, never the whole payload presented as if it were complete. A result
+        // under the threshold is returned byte-for-byte, so the pinned fixtures are unaffected.
+        crate::spill::bound_outcome(
+            "Bash",
+            &ctx.call_id,
+            run(
+                command,
+                &ctx.cwd,
+                Duration::from_millis(timeout_ms),
+                &profile_shell(),
+                ctx.output.clone(),
+                spec.as_ref(),
+                ctx.cancelled.clone(),
+            ),
         )
     }
 }

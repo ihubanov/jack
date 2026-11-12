@@ -146,10 +146,19 @@ impl Tool for Grep {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        match search(&root, pattern, glob, case_insensitive, multiline) {
-            Ok(files) => format_outcome(mode, &files),
+        let head_limit = input
+            .get("head_limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+
+        let outcome = match search(&root, pattern, glob, case_insensitive, multiline) {
+            Ok(files) => format_outcome(mode, &files, head_limit, offset),
             Err(e) => Outcome::error(format!("Grep: {e}")),
-        }
+        };
+        // #544: `head_limit` bounds ENTRIES, not bytes — a page of very long lines can still be
+        // oversized — so every result funnels through the same spill decision as Bash's.
+        crate::spill::bound_outcome("Grep", &ctx.call_id, outcome)
     }
 }
 
@@ -241,60 +250,119 @@ impl Sink for Collector<'_> {
     }
 }
 
-fn format_outcome(mode: Mode, files: &[FileHits]) -> Outcome {
+/// The `head_limit` the schema documents when the caller names none.
+const DEFAULT_HEAD_LIMIT: usize = 250;
+
+/// Apply the `offset`/`head_limit` window to one mode's rendered entries (#544).
+///
+/// `head_limit` is the schema's contract — the first N entries after `offset`, with `0` meaning
+/// unlimited and an unstated limit defaulting to [`DEFAULT_HEAD_LIMIT`]. Returns the entries to
+/// print and, when anything was withheld, the marker that says so: the totals a caller prints stay
+/// TRUE (they describe the whole result) while the marker names the withheld count, so a cut result
+/// can never be read as a complete one.
+fn window(
+    entries: Vec<String>,
+    head_limit: Option<usize>,
+    offset: usize,
+) -> (Vec<String>, Option<String>) {
+    let limit = match head_limit {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => DEFAULT_HEAD_LIMIT,
+    };
+    let total = entries.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let shown: Vec<String> = entries[start..end].to_vec();
+    let withheld = total - shown.len();
+    let marker = (withheld > 0).then(|| {
+        format!(
+            "[Grep truncated: showing {} of {total} entries; {withheld} more omitted. Pass \
+             `offset`/`head_limit` to see the rest.]",
+            shown.len()
+        )
+    });
+    (shown, marker)
+}
+
+/// Render one mode's matches, honoring `head_limit`/`offset` and marking every cut (#544).
+///
+/// Before #544 the parameters were schema-only: `call()` never read them and every hit was joined,
+/// so a search could return an unbounded result with nothing saying it had been cut.
+fn format_outcome(
+    mode: Mode,
+    files: &[FileHits],
+    head_limit: Option<usize>,
+    offset: usize,
+) -> Outcome {
     let total: usize = files.iter().map(|f| f.hits.len()).sum();
     match mode {
         Mode::FilesWithMatches => {
-            let filenames: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-            let content = if filenames.is_empty() {
+            let all: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+            let count = all.len();
+            let (shown, marker) = window(all, head_limit, offset);
+            let mut content = if count == 0 {
                 "No files found".to_string()
             } else {
-                format!("Found {} files\n{}", filenames.len(), filenames.join("\n"))
+                format!("Found {count} files\n{}", shown.join("\n"))
             };
+            if let Some(marker) = marker {
+                content.push('\n');
+                content.push_str(&marker);
+            }
             Outcome::ok_with_data(
                 content,
                 json!({
                     "mode": "files_with_matches",
-                    "filenames": filenames,
-                    "numFiles": filenames.len(),
+                    "filenames": shown,
+                    "numFiles": count,
                 }),
             )
         }
         Mode::Content => {
-            let mut lines = Vec::new();
+            let mut all = Vec::new();
             for f in files {
                 for h in &f.hits {
-                    lines.push(format!("{}:{}:{}", f.path, h.line, h.text));
+                    all.push(format!("{}:{}:{}", f.path, h.line, h.text));
                 }
             }
-            let content = lines.join("\n");
-            let num_lines = lines.len();
+            let (shown, marker) = window(all, head_limit, offset);
+            let body = shown.join("\n");
+            let num_lines = shown.len();
+            let content = match marker {
+                Some(marker) => format!("{body}\n{marker}"),
+                None => body.clone(),
+            };
             Outcome::ok_with_data(
-                content.clone(),
+                content,
                 json!({
                     "mode": "content",
                     "numFiles": 0,
                     "filenames": [],
-                    "content": content,
+                    "content": body,
                     "numLines": num_lines,
                 }),
             )
         }
         Mode::Count => {
-            let mut lines = Vec::new();
-            for f in files {
-                lines.push(format!("{}:{}", f.path, f.hits.len()));
+            let all: Vec<String> = files
+                .iter()
+                .map(|f| format!("{}:{}", f.path, f.hits.len()))
+                .collect();
+            let num_files = all.len();
+            let (shown, marker) = window(all, head_limit, offset);
+            let body = shown.join("\n");
+            let mut content =
+                format!("{body}\n\nFound {total} total occurrences across {num_files} files.");
+            if let Some(marker) = marker {
+                content.push('\n');
+                content.push_str(&marker);
             }
-            let body = lines.join("\n");
-            let content = format!(
-                "{body}\n\nFound {total} total occurrences across {} files.",
-                files.len()
-            );
             Outcome::ok_with_data(
                 content,
                 json!({
                     "mode": "count",
-                    "numFiles": files.len(),
+                    "numFiles": num_files,
                     "filenames": [],
                     "content": body,
                     "numMatches": total,
@@ -452,5 +520,47 @@ mod tests {
     async fn missing_pattern_is_an_error() {
         let ctx = fixture_tree();
         assert!(matches!(run(json!({}), &ctx).await, Outcome::Error { .. }));
+    }
+
+    /// #544: `head_limit` used to be schema-only — `call()` never read it and every hit was joined.
+    /// It now bounds the result AND the cut is marked, so a capped page cannot read as the whole
+    /// search.
+    #[tokio::test]
+    async fn head_limit_caps_the_output_and_says_how_much_it_withheld() {
+        let ctx = fixture_tree();
+        let out = run(
+            json!({ "pattern": "alpha", "output_mode": "content", "head_limit": 2 }),
+            &ctx,
+        )
+        .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(content.matches(":alpha").count(), 2, "{content:?}");
+                let cut = "showing 2 of 5 entries; 3 more omitted";
+                assert!(content.contains(cut), "{content:?}");
+                assert_eq!(data.unwrap()["numLines"], 2);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// `head_limit: 0` is the schema's documented "unlimited" escape hatch.
+    #[tokio::test]
+    async fn head_limit_zero_means_unlimited_and_marks_nothing() {
+        let ctx = fixture_tree();
+        let out = run(
+            json!({ "pattern": "alpha", "output_mode": "content", "head_limit": 0 }),
+            &ctx,
+        )
+        .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    !content.contains("Grep truncated"),
+                    "an unlimited search is not marked as cut: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 }
