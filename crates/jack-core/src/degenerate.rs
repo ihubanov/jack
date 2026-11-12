@@ -20,8 +20,8 @@
 //!
 //! - an **unparseable tool-call markup fragment** in the text channel — #398 owns it;
 //! - a **marker-only** reply (text that is nothing but tool-call markers) — #417 owns it;
-//! - a **whitespace-only final message** with a content block — #384 owns it ({@link #384}'s
-//!   `BlankReply` verdict is asserted by an existing test, so this rung must not steal the case);
+//! - a **whitespace-only final message** with a content block — #384 owns it (its `BlankReply`
+//!   verdict is asserted by an existing test, so this rung must not steal the case);
 //! - an **empty turn that stopped on `max_tokens`** — #313 owns it.
 //!
 //! The `Empty` class below therefore means exactly "no content blocks at all", which is the shape
