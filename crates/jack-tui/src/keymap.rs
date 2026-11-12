@@ -1582,8 +1582,10 @@ mod tests {
             keymap.pointer(PointerKind::Release),
             Some(PointerAction::Release)
         );
-        // Every action is reachable by its own kind: the wheel does not depend on a button, and a
-        // drag is a drag whether the terminal reported the left or a middle button.
+        // Every action has a row, so each is reachable from the kind that reports it. The wheel's
+        // kinds carry no button at all; `Press`/`Drag`/`Release` correspond to the LEFT-button
+        // kinds, because that button gate lives in the reader's translation (#343's left-only
+        // selection), not in this table — so the gate moves no behaviour into a component rule.
         for action in [
             PointerAction::ScrollUp,
             PointerAction::ScrollDown,

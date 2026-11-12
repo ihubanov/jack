@@ -3439,12 +3439,16 @@ fn to_keymap_key(
 /// This is the pointer's counterpart to [`to_keymap_key`], and the same division of labour
 /// applies: this function decides only what the event *is*, the table decides what it *means*.
 ///
-/// The button is deliberately dropped here rather than matched. Today only the LEFT button selects
-/// in the transcript (#343) and places the composer caret (#200), so a non-left press maps to no
-/// kind and therefore to no action — the exact behaviour the raw `Down(MouseButton::Left)` match
-/// had. Dropping it is also what makes one action reachable from any report of the same kind: a
-/// terminal that reports a wheel event with a different button still scrolls, and a drag reported
-/// with `Drag(Left)` or `Drag(Middle)` is still a drag once the kind matches.
+/// The button is still gated HERE, not in the table: only the LEFT button selects in the
+/// transcript (#343) and places the composer caret (#200), so a non-left press/drag/release maps to
+/// no kind and therefore to no action — the exact behaviour the raw `Down(MouseButton::Left)` match
+/// had. That gate is left in the translation deliberately, so this MR moves the mouse into the
+/// table without changing what the mouse does (#343's left-only selection is out of scope).
+///
+/// What the table then buys is that the MAPPING is data: `ScrollUp`/`ScrollDown` are button-free
+/// crossterm kinds, so the wheel resolves for every report the terminal sends, and
+/// `Keymap::pointer` picks the action from the kind alone — a remap moves the kind and the action
+/// follows, with no component comparison to keep in step.
 fn to_pointer_kind(kind: crossterm::event::MouseEventKind) -> Option<PointerKind> {
     use crossterm::event::{MouseButton, MouseEventKind};
     match kind {
