@@ -18129,10 +18129,11 @@ mod tests {
             "the composed system prompt reaches the wire unchanged"
         );
         assert!(
-            !sent.messages.iter().any(|message| message.content.iter().any(
-                |block| matches!(block, ContentBlock::Text { text }
-                    if text.contains(crate::preflight::MEMORY_TRUNCATED_TAG))
-            )),
+            !sent.messages.iter().any(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text }
+                    if text.contains(crate::preflight::MEMORY_TRUNCATED_TAG)))),
             "nothing was narrowed, so no truncation marker may appear on the wire"
         );
     }

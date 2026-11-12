@@ -443,7 +443,7 @@ mod tests {
     }
 
     const COMPOSED: &str = "base system text\n\n\n\n## Skills\n\nThe following skills are \
-                            available.\n\n- capture-fixture — record the reference\n- board — \
+                            available.\n\n- capture-fixture — record a fixture\n- board — \
                             track work\n";
 
     const MEMORY: &str = "<memory>\n- first fact\n- second fact\n- third fact\n</memory>";
@@ -475,7 +475,11 @@ mod tests {
     #[test]
     fn tools_are_priced_from_the_definitions_passed_not_from_a_registry() {
         let loaded = vec![
-            tool("Bash", "run a command", serde_json::json!({"type": "object"})),
+            tool(
+                "Bash",
+                "run a command",
+                serde_json::json!({"type": "object"}),
+            ),
             tool("Read", "read a file", serde_json::json!({"type": "object"})),
         ];
         let bare = vec![tool("Bash", "run a command", serde_json::json!({}))];
