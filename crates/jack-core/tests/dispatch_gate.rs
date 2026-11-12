@@ -88,7 +88,14 @@ impl TurnObserver for Recorder {
             self.agent_calls.lock().unwrap().push(input.clone());
         }
     }
-    fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+    }
 
     fn dispatch_decision(
         &self,

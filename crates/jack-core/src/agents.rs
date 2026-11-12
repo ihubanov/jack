@@ -2035,7 +2035,13 @@ impl TurnObserver for ChildToolObserver<'_> {
             inner.tool_call(call_id, name, input);
         }
     }
-    fn tool_result(&self, call_id: &str, content: &Value, _outcome: Option<&Value>, is_error: bool) {
+    fn tool_result(
+        &self,
+        call_id: &str,
+        content: &Value,
+        _outcome: Option<&Value>,
+        is_error: bool,
+    ) {
         // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
         self.tree
             .subagent_tool_output(&self.agent_id, call_id, content, is_error);
@@ -3207,7 +3213,14 @@ mod tests {
         fn tool_call(&self, _call_id: &str, name: &str, _input: &Value) {
             self.0.lock_ok().push(format!("inner-tool:{name}"));
         }
-        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
         fn subagent_started(&self, id: &str, label: &str, kind: &str) {
             self.0.lock_ok().push(format!("start:{id}:{label}:{kind}"));
         }

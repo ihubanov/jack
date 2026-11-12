@@ -712,7 +712,13 @@ impl TurnObserver for HookTurnObserver {
         gate
     }
 
-    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, _is_error: bool) {
+    fn tool_result(
+        &self,
+        call_id: &str,
+        content: &Value,
+        outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
         let Some((name, input)) = self.calls.lock_ok().remove(call_id) else {
             // `tool_result` for a call this observer never saw as `tool_call` — do not invent a
             // name/input pair for a payload whose observed shape requires them.

@@ -3063,7 +3063,14 @@ impl jack_core::TurnObserver for AgentTreeObserver {
     fn text_delta(&self, _text: &str) {}
     fn text_done(&self) {}
     fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-    fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+    }
 
     fn subagent_started(&self, id: &str, label: &str, kind: &str) {
         self.send(UiEvent::AgentStarted {
@@ -3226,7 +3233,13 @@ impl jack_core::TurnObserver for LiveObserver {
         jack_core::TurnObserver::pre_tool_decision(&self.hooks, call_id, name, input)
     }
 
-    fn tool_result(&self, call_id: &str, content: &Value, _outcome: Option<&Value>, is_error: bool) {
+    fn tool_result(
+        &self,
+        call_id: &str,
+        content: &Value,
+        _outcome: Option<&Value>,
+        is_error: bool,
+    ) {
         jack_core::TurnObserver::tool_result(&self.hooks, call_id, content, _outcome, is_error);
         self.send(UiEvent::ToolCallFinished {
             call_id: call_id.to_string(),
@@ -4425,7 +4438,14 @@ mod tests {
         fn tool_call(&self, call_id: &str, _name: &str, _input: &Value) {
             self.0.lock_ok().push(call_id.to_string());
         }
-        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
     }
 
     /// #273 acceptance. Two asks for the **same tool** in one turn reach the dialog carrying the

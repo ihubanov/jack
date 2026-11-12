@@ -617,7 +617,14 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &serde_json::Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &serde_json::Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &serde_json::Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
         fn notice(&self, text: &str) {
             self.notices.lock_ok().push(text.to_string());
         }

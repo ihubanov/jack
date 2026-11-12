@@ -288,13 +288,7 @@ pub trait TurnObserver: Send + Sync {
     /// `outcome` is the tool's own structured result object when it supplied one (#283) — Bash's
     /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`. It is `None` for a tool that
     /// carries no structured outcome, in which case the observer has only `content` to work with.
-    fn tool_result(
-        &self,
-        call_id: &str,
-        content: &Value,
-        outcome: Option<&Value>,
-        is_error: bool,
-    );
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool);
     /// A **completed tool round** — the assistant's `tool_use` message and the user's
     /// `tool_result` message are now in `messages`, and the loop is about to ask the model again.
     ///
@@ -6703,7 +6697,14 @@ mod tests {
 
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
 
-        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
 
         fn model_retry(&self, detail: &str, _attempt: u32, _max: u32) {
             let tag = if detail.starts_with("HTTP ") {
@@ -9813,7 +9814,14 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
         fn notice(&self, text: &str) {
             self.0.lock_ok().push(text.to_string());
         }
@@ -10814,7 +10822,14 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
         fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
             self.0.lock_ok().push(format!("{detail} {attempt}/{max}"));
         }
@@ -14291,7 +14306,14 @@ mod tests {
             fn text_delta(&self, _text: &str) {}
             fn text_done(&self) {}
             fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-            fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
+            fn tool_result(
+                &self,
+                _call_id: &str,
+                _content: &Value,
+                _outcome: Option<&Value>,
+                _is_error: bool,
+            ) {
+            }
             fn tool_round_complete(&self, messages: &[Message]) {
                 for message in messages {
                     for block in &message.content {

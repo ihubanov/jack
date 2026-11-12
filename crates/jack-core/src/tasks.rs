@@ -1470,7 +1470,13 @@ impl crate::TurnObserver for TaskProgress {
         self.registry.note_activity(&self.id, activity);
     }
 
-    fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
         self.registry.touch(&self.id);
     }
 
