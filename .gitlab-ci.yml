@@ -1170,6 +1170,23 @@ fmt-clippy:
 test:
   extends: .cargo-job
   stage: test
+  # #283: the child-seam witness test writes the RAW `PreToolUse`/`PostToolUse` lines it asserts on
+  # to this path when the env var is set, and the job publishes them as an artifact. Setting it
+  # HERE (not on the runner) makes the capture reproducible from the repo alone, and leaving it
+  # unset in every other job means no other job writes the file.
+  #
+  # `ops/capture-child-seam-fixture.py` turns that artifact into
+  # `conformance/fixtures/hooks/child-seam-sequence.json`, so from #283 the fixture is GENERATED
+  # from the observation instead of transcribed from the test's assertions.
+  variables:
+    # A DIRECTORY, not a file: the control arm's evidence is an absence (no `hooks.log` at all),
+    # so the capture has to carry both arms. The test writes `firing.log` (the raw child lines) and
+    # `control.log` (what the control arm produced) here.
+    #
+    # ABSOLUTE on purpose: `cargo test` runs each test binary with its PACKAGE directory as the
+    # working directory, so a repo-relative path would land in `crates/jack-core/artifacts/...` and
+    # the `artifacts/` upload below would find nothing.
+    JACK_CHILD_SEAM_CAPTURE: "$CI_PROJECT_DIR/artifacts/child-seam"
   # THE ONE CACHE WRITER (see `variables:` at the top of this file). This is the only job that
   # uploads the cargo archive, and only from a default-branch push: it compiles exactly the
   # dev/test profile every MR job pulls, so main keeps the cache warm and MR pipelines only read.
@@ -1227,6 +1244,15 @@ test:
       n=${n:-0}
       require_min_gates "$n" 85 || exit 1
       echo "tui arms: $n tui::tests arms ran in the required test job"
+  # #283: the child-seam witness's raw observation, so the fixture can be GENERATED from it.
+  # `when: always` because a red job's capture is exactly when it is most useful (the same reason
+  # `tui-parity` does it), and `expire_in` keeps it from accumulating. The capture is only written
+  # when the witness test reached its end, so a missing file is itself information — the script
+  # below refuses to build a fixture from nothing rather than emitting an empty one.
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths: [artifacts/child-seam/]
 
 # #374: the `#[cfg(windows)]` arms of the !856 port have no pre-merge grader. Every GitLab
 # row is Linux-hosted: the default build cfgs those arms OUT by construction, and

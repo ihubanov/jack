@@ -778,6 +778,12 @@ mod tests {
     const TOOL_INPUT: &str = r#"{"command":"echo hook6","description":"Echo hook6"}"#;
     const TOOL_OUTPUT: &str = "hook6";
     const PERMISSION_MODE: &str = "bypassPermissions";
+    /// #283: when set, the witness test writes the **raw child lines** it just read — plus the
+    /// control arm's evidence — into this DIRECTORY, so CI can publish them as an artifact and
+    /// `ops/capture-child-seam-fixture.py` can build `hooks/child-seam-sequence.json` from the
+    /// observation instead of from a transcription of the assertions. Opt-in, so a local
+    /// `cargo test` writes nothing.
+    const CAPTURE_ENV: &str = "JACK_CHILD_SEAM_CAPTURE";
     /// Bash's structured outcome, verbatim from the observed capture
     /// (`hooks/hook-payloads.json` → `events_fired.PostToolUse.payload.tool_response`). Used
     /// verbatim so the assertion is about passthrough, not about a value this test invented.
@@ -1411,6 +1417,18 @@ mod tests {
             "the content string must no longer be the emitted tool_response"
         );
 
+        // #283: publish the observation itself when CI asks for it. Everything above asserted on
+        // these two records; this writes their RAW bytes so the fixture is generated from what the
+        // child actually received rather than transcribed from the assertions. Opt-in: a local run
+        // leaves no file. Written HERE, before the control arm, because `temp_dir` recreates the
+        // same `<pid>` directory for that arm and would delete this log.
+        let capture_dir = std::env::var_os(CAPTURE_ENV).map(PathBuf::from);
+        if let Some(dir) = &capture_dir {
+            std::fs::create_dir_all(dir).expect("create the child-seam capture dir");
+            std::fs::write(dir.join("firing.log"), &text)
+                .expect("write the raw child-seam capture");
+        }
+
         // Control arm: the SAME helper, the SAME turn content, the SAME dispatch sequence, the
         // SAME path (`<cwd>/hooks.log`) — only the config differs. `temp_dir` recreates the
         // directory, so its absence cannot be a leftover from the firing run.
@@ -1429,6 +1447,21 @@ mod tests {
             "an unconfigured event must not run a hook: {:?}",
             std::fs::read_to_string(&control.hook_log)
         );
+
+        // #283: the control arm's evidence is an ABSENCE (no `hooks.log`, no child at all), so
+        // recording the firing arm alone would let a generator invent the control half. Write
+        // what the control arm actually produced, and the script refuses to build a fixture
+        // unless it agrees.
+        if let Some(dir) = &capture_dir {
+            let control_evidence = format!(
+                "hook_log_exists={}\ntool_marker_written={}\ntool_ran={}\n",
+                control.hook_log.exists(),
+                control.tool_marker.exists(),
+                tool_ran(&control.result),
+            );
+            std::fs::write(dir.join("control.log"), control_evidence)
+                .expect("write the control-arm capture");
+        }
     }
 
     /// #327: a burst can never mint one thread per event. Jobs block until released, so only the
