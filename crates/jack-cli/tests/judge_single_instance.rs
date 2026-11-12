@@ -882,7 +882,7 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
 /// as), rising with oversubscription. It is clamped at 8 because both directions matter — a huge
 /// load average must never make a bound effectively unbounded (a wedged product still has to
 /// fail), and a quiet machine must never scale a bound BELOW its idle value, which is the value
-/// that passed the reference runs.
+/// the baseline runs measured.
 fn saturation_factor() -> f64 {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
