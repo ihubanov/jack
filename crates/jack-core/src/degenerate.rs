@@ -225,11 +225,21 @@ fn has_special_token(text: &str) -> bool {
 /// Split into sentences for the repetition test. Splits on [`SENTENCE_BREAKS`] and newlines, then
 /// normalises (trim + collapse inner whitespace + lowercase) so a loop that varies only in spacing
 /// or capitalisation is still recognised.
+///
+/// A break only counts where a sentence can actually END: at end of text, or immediately before
+/// whitespace. Punctuation *inside* a token (`x.rs`, `a:b`, `1.5`) is part of the token, not a
+/// boundary. Splitting there fragmented a legitimate #318 findings report — 80 lines of
+/// `crates/jack-core/src/x.rs:N finding …` became 80 copies of the fragment `crates/jack-core/src`,
+/// cleared [`REPETITION_MIN_REPEATS`], and the child's whole report was discarded as a
+/// `RepetitionLoop`. This is the same false-positive class as the `SCROLL_00` numbered list above,
+/// from the punctuation that survived that fix.
 fn sentences(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
-    for ch in text.chars() {
-        if SENTENCE_BREAKS.contains(&ch) || ch == '\n' {
+    let chars: Vec<char> = text.chars().collect();
+    for (i, ch) in chars.iter().copied().enumerate() {
+        let ends_here = chars.get(i + 1).is_none_or(|next| next.is_whitespace());
+        if ch == '\n' || (SENTENCE_BREAKS.contains(&ch) && ends_here) {
             let normalised = normalise(&current);
             if !normalised.is_empty() {
                 out.push(normalised);
@@ -500,6 +510,34 @@ mod tests {
             classify(&text(&list), Some(&StopReason::EndTurn), None, false),
             None,
             "a numbered list of distinct items must not be discarded as a decoding loop"
+        );
+    }
+
+    /// The same regression class, from the punctuation the numbered-list fix left behind: a findings
+    /// report whose lines all share a `path/file.rs:N` prefix is NOT a loop.
+    ///
+    /// This is the #318 report shape (`crates/jack-core/src/agents.rs:4640`). Splitting on the `.` in
+    /// `x.rs` and the `:` before the number made every one of 80 lines yield the identical fragment
+    /// `crates/jack-core/src`, so `max_sentence_repeats` returned 80 — far over
+    /// [`REPETITION_MIN_REPEATS`], and the reply cleared [`REPETITION_MIN_TOTAL_CHARS`] easily. The
+    /// child's entire findings report was discarded as a `RepetitionLoop`, the retry had nothing
+    /// left to say, and `a_research_size_report_reaches_the_lead_whole` failed with the empty-report
+    /// sentinel. A path-qualified list is the ordinary shape of an Explore answer.
+    #[test]
+    fn a_path_qualified_findings_report_is_not_a_repetition_loop() {
+        let findings = (1..=80)
+            .map(|i| format!("crates/jack-core/src/x.rs:{i} finding number {i} with a reason"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            findings.chars().count() >= REPETITION_MIN_TOTAL_CHARS,
+            "the fixture must clear the length floor: {} chars",
+            findings.chars().count()
+        );
+        assert_eq!(
+            classify(&text(&findings), Some(&StopReason::EndTurn), None, false),
+            None,
+            "a path-qualified findings report must not be discarded as a decoding loop"
         );
     }
 
