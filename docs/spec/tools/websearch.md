@@ -5,7 +5,7 @@ contract core builds against, and nothing on it ships today ·
 **Contract:** `docs/spec/core/context-window-contract.md` §2.1 (the marked-truncation rule) ·
 **Neighbours:** `docs/spec/tools/webfetch.md`, `docs/spec/mcp/builtin-mcp-squire.md`
 **Anchor:** every `file:line` below was re-read at `fd90c171` for this page. **Four cites in the
-issue brief did not match the tree**; they are corrected in §10 rather than silently resolved.
+issue brief did not match the tree**; they are corrected in §11 rather than silently resolved.
 
 > **Clean-room:** Jack behaviour only. No reference source was read and no reference CLI was
 > launched. This page pins what Jack must do, in Jack's own terms.
@@ -56,7 +56,7 @@ The description is the `{{current_month_year}}` template — `WEBSEARCH_TEMPLATE
 `month_year_now()` (`:255`). The rendered value is asserted against the capture with the rest of the
 `TEMPLATES` set (`ops/tool-descriptions-gate.py:41`).
 
-**This has a consequence the issue does not mention** — see §10.4: the shipped template contains a
+**This has a consequence the issue does not mention** — see §11.4: the shipped template contains a
 SearXNG-specific bullet that the byte-compare pins. Retiring SearXNG therefore cannot leave that
 bullet in place, and cannot simply delete it either without moving the capture. The required
 resolution is stated there.
@@ -222,7 +222,7 @@ WebSearch: page did not load — <status> from <engine> at <url>.
 **ABSENT, both ways:**
 
 1. **A truncated page or list with no marker** — the model reads a cut result as a complete one. This
-   is a live defect in today's tool and §10.5 pins it: `filter_hits` caps at `MAX_RESULTS` with
+   is a live defect in today's tool and §11.5 pins it: `filter_hits` caps at `MAX_RESULTS` with
    `.take()` (`websearch.rs:215`) and marks nothing.
 2. **A failed load rendered as an empty page** — never `No results for …`, never an empty result
    list, never a blank body. An empty page and a broken fetch are different facts and the model must
@@ -320,6 +320,10 @@ distinguishes automation.
 | An unreachable endpoint names the endpoint and the setting, and returns no list (§7) | **unit** |
 | The name, schema, description scaffold and result shape are unchanged from the capture (§2) | **gate** — `ops/tool-descriptions-gate.py` and the fixture |
 | A profile's cookie jar contains no operator-authenticated session (§8) | **integration** — needs a profile, not a model |
+| §10.4's page-opened count, over a list of *(question, URL, extracted?, screenshotted?)* | **unit** — pure arithmetic, no browser |
+| §10.4: a screenshot-only visit adds 1; a screenshot on a counted page adds 0 (§10.4) | **unit** |
+| §10.1: with no Hunch verdict, the cap, retries and marks are still produced and the search succeeds | **unit** — a function of the record list |
+| §10.2: the picker is off unless its flag is set | **unit** — config resolution |
 
 ### 9.2 What cannot be observed without a live run
 
@@ -336,12 +340,138 @@ Jetson run the acceptance gate and why this page does not claim CI can substitut
 
 ---
 
-## 10. Conflicts between #555 and the tree at `fd90c171`
+## 10. Hunch picks; code counts
+
+The judgement/arithmetic split #555 §7 requires, and the contraction its done-when (10) and (11)
+measure.
+
+### 10.1 The division, and why it is load-bearing
+
+| | Who | Decisions |
+|---|---|---|
+| **Picks** | Hunch | which results to open; whether the evidence answers the question or needs another query; which query variant to run next |
+| **Counts** | code, deterministically | the §5 rate cap and its wait; retries; the §6 truncation and omission marks |
+
+**A judgement model must never be the thing deciding whether a cap was hit, whether a retry is
+allowed, or whether a page was truncated.** Those are mechanical facts, and they are auditable only
+because they are computed. A model that estimates "about four pages" has not measured anything, and
+one that decides for itself whether it is under the rate cap has removed the cap.
+
+The converse is why Hunch is here at all: "is this the right page", "is this enough", "what next"
+have no closed-form answer, and code that guesses produces either a rigid script or a confident
+wrong answer.
+
+**Degradation is defined, not incidental.** If Hunch is unavailable — none provisioned, the child
+absent, or the judge returning no verdict — **the counting still happens and the tool still
+works**; only the picking degrades, to the plain path of §10.2. A Hunch-less search that returns
+results is a **success**, not an error, and must not be reported as one.
+
+### 10.2 The plain path is what ships
+
+Every Hunch integration in Jack, this one included:
+
+1. **Behind a flag, off by default.** The plain path is the behaviour unless the flag is set; a Hunch
+   regression must not be able to silently change what the model sees.
+2. **Kept only on an A/B win** (§10.5) — measured on the three numbers, not judged by feel.
+3. **Removed if it loses.** The flag and the code come out together; a flag left on with no measured
+   win is a permanent cost with no benefit.
+
+This does **not** say a provisioned judge turns the picker on. Hunch being present in an install
+carries no implication here: this flag is the search integration's own, and it defaults off even
+where the judge is fully provisioned.
+
+### 10.3 Vision — Hunch may look, when the configured model can see
+
+Text extraction stays the default: it is cheap, auditable, and enough for most pages. Some decisions
+cannot be made from extracted text, and forcing them through it produces confident nonsense. For
+those, Hunch may take a **page screenshot** and decide from the image:
+
+- **Is this the right page?** A consent interstitial, a paywall, a cookie wall, a "before you
+  continue" gate or an error page can extract to text that reads like content. A screenshot
+  distinguishes "this is the article" from "this is the wall in front of it" — the difference
+  between a correct answer and a plausible invented one.
+- **Charts and tables**, which extract to a column of loose numbers with no axis, units or structure.
+- **Image-only content** — infographics, text in images.
+- **Image search results** — whether an image result is what the query meant is a visual question the
+  surrounding text cannot answer.
+
+Four rules keep this a capability rather than a licence to screenshot everything:
+
+1. **Capability is detected from the configured main model, never hardcoded.** A hardcoded model name
+   rots the moment the operator changes the gateway's model, and silently claims a capability that is
+   not there. **That detection does not exist today** — §11.7 records it as a conflict rather than
+   this page inventing a mechanism.
+2. **Text-only is a normal path, not an error.** A main model that cannot see images must still
+   search successfully; it simply cannot use this half of Hunch. An error or a degraded-warning here
+   is a bug, not the fallback.
+3. **Screenshots decide; they do not read.** Bulk page text still comes from extraction.
+   Screenshotting every page multiplies cost — which the pages-opened axis of §10.5 exists to catch.
+4. **Every screenshot is charged to the same human-pace budget as a page open** (§5), so a vision
+   picker cannot quietly become a screenshot crawler.
+
+### 10.4 The unit the A/B counts
+
+The A/B is not reproducible unless "a page opened" is a defined unit, and the vision path makes the
+ambiguity concrete: *is a screenshot a page opened?*
+
+**One page opened = one distinct resolved page URL, for one question, from which text was extracted
+*or* on which a screenshot was taken.**
+
+Four rules make that reproducible:
+
+- **A screenshot-only visit counts.** If Hunch looks at a page it never extracted, that is still a
+  page opened. Otherwise a vision picker could screenshot fifty pages and report zero — precisely the
+  evasion this axis exists to detect.
+- **A screenshot on an already-counted page adds zero to this axis.** It was already paid for. It is
+  still charged to the §5 pace budget (§10.3 rule 4), so it is not free — it is simply not a second
+  open.
+- **Deduplicate across query variants and retries**, resolving redirects to the final URL first. The
+  axis measures the breadth of fan-out (§3), not HTTP traffic; one URL reached by two variants is one
+  page.
+- **Engine and result-list pages are not counted.** They are the query, not a result the search
+  opened. Counting them would let a fan-out that issues more variants pose as opening more pages.
+
+The count is therefore pure arithmetic over a list of *(question, resolved URL, extracted?,
+screenshotted?)* — which makes it **unit-testable with no live run** (§9.1).
+
+### 10.5 The A/B contract
+
+The same question set is answered twice — once on the plain path, once with Hunch picking — and three
+numbers are recorded for each:
+
+1. **answer quality** — how many claims carried a URL (§3: a claim with no URL does not ship);
+2. **pages opened per question** — the unit of §10.4;
+3. **queries issued.**
+
+Hunch stays only if it wins on (1) **without materially more** (2). A picker that opens more pages for
+a worse answer is a loss, and measuring both is the point: closing that trade is the goal, not a side
+effect of measuring it.
+
+**The vision case is part of the same A/B, and its absence is recorded rather than skipped.** At
+least one question must be answerable only from an image — a rendered chart, a table that extracts as
+loose numbers, or an image result judged visually — with the screenshot kept as evidence. Three
+requirements, all observable:
+
+- the run **logs which channel it chose and why**, so a text-only fallback is visible as a *decision
+  taken from the configured model*, never a silent downgrade;
+- the same question is re-run with a **text-only** model and must still search successfully through
+  the text-only path (§10.3 rule 2);
+- the **text-only baseline is measured on that same question**, so the record states what the
+  screenshot actually bought.
+
+**If the text-only path answers it equally well, the screenshot was cost with no gain — that is
+recorded as the result**, not passed by default and not omitted.
+
+An A/B reported as "looked better" without those three numbers has not been measured.
+
+---
+
+## 11. Conflicts between #555 and the tree at `fd90c171`
 
 Recorded rather than resolved, per the brief. Each is a place where implementing the issue as written
 would either fail or silently contradict something shipped.
 
-### 10.1 There is no captcha-solving tool in the Squire manifest
+### 11.1 There is no captcha-solving tool in the Squire manifest
 
 #555 §2 specifies "ask **Squire's built-in captcha solving** to solve it" as step 2, and done-when
 (3) tests on it. The shipped manifest
@@ -356,7 +486,7 @@ implemented as written. This page pins the **ordering and the record** so that w
 inversion stays detectable — but it does not claim a solver exists. That is a dependency on
 `area::tools` outside this page.
 
-### 10.2 The shipped manifest tells the model to use SearXNG, and never Google
+### 11.2 The shipped manifest tells the model to use SearXNG, and never Google
 
 `playwright_new_tab`'s description reads, verbatim:
 
@@ -368,14 +498,14 @@ SearXNG therefore includes correcting this description — a manifest edit, not 
 #555 does not list it. Flagged because a Google-first implementation that leaves this text in place
 has the model reading two contradictory instructions.
 
-### 10.3 `playwright_get_page_source` does not exist
+### 11.3 `playwright_get_page_source` does not exist
 
 The brief cites `playwright_get_page_source` for extraction. The 33-tool manifest has
 **`appium_get_page_source`** (index 13) — the `playwright_*` family is 17 tools and has no
 `*_get_page_source`. Extraction through Playwright is `playwright_evaluate` (index 21), which does
 exist, or the Appium counterpart. Core should not code against a name that is not in the roster.
 
-### 10.4 Retiring SearXNG changes a byte-pinned model-facing description
+### 11.4 Retiring SearXNG changes a byte-pinned model-facing description
 
 The rendered `WebSearch` description is byte-compared against the capture
 (`ops/tool-descriptions-gate.py:41`, `TEMPLATES` includes `WebSearch`), and
@@ -390,7 +520,7 @@ page requires:** the bullet changes to describe the new backend, and the capture
 `CAPTURE_ENV` comments declare theirs, not by quietly loosening the byte compare. A gate relaxed to
 let a stale sentence through is worse than the sentence.
 
-### 10.5 The cap that ships today is already a #544 violation
+### 11.5 The cap that ships today is already a #544 violation
 
 `filter_hits()` truncates with `.take(MAX_RESULTS)` (`websearch.rs:215`) and `render()` marks
 nothing. So `WebSearch` today returns at most 8 hits and **says nothing about the ones it dropped** —
@@ -398,22 +528,59 @@ exactly §2.1's forbidden shape, and exactly §6.1 case 1. This is not new work 
 backend swap; it is inherited, and §6.1 requires it fixed as part of this tool's contract rather than
 carried forward.
 
-### 10.6 `!1322` is not #544
+### 11.6 `!1322` is not #544
 
 The brief describes `!1322` as "#544 in progress". At this anchor `!1322` is the **#546**
 image-paste-budget branch (`jack-spec/546-image-paste-budget`) and is **closed**; the #544 mechanism
 page is not on it. The #544 mechanism page lives on the open `!1331` branch
 (`jack-spec/rules-544-549`). Corrected so core does not go looking for a rule in the wrong branch.
 
+### 11.7 There is no mechanism to ask the configured model whether it sees images
+
+§10.3 rule 1 requires capability detection "from the configured main model, never hardcoded". **No
+such mechanism exists in the tree at `fd90c171`**, and this page does not invent one — it specifies
+what the mechanism must do and records the gap.
+
+What was searched, and what was found:
+
+| Probe | Result |
+|---|---|
+| `supports_vision`, `supports_images`, `can_see_images`, `vision_capable`, `model_capabilities`, `input_modalities`, `modalities` | **0 files** across `crates` |
+| an HTTP `/models` capability call in `jack-core` / `jack-config` | **none** |
+| `crates/jack-tools/src/description.rs` `DescriptionEnv::vision` (`:86`, `:135-141`) | **not this** — it is the #431 *operator bridge* rendering flag (whether to render the capture's vision-on `Read` bullet), not a query to any model |
+| Squire manifest | **no page-screenshot tool** — only `appium_screenshot` / `appium_element_screenshot`; the 17 `playwright_*` tools contain no `playwright_screenshot` (§11.3's family, same gap) |
+| `crates/jack-dynmem/src/judge.rs` | the judge request carries **no image field at all** — no `image`, `vision`, `multimodal` or content-part handling |
+
+**What the mechanism must do** (required shape, unimplemented):
+
+1. **Ask the configured model, not a table.** The answer must come from whatever `JACK_MODEL` names,
+   so changing the gateway's model changes the answer without a code change.
+2. **Answer a three-way question, not a boolean**: *sees images* / *does not* / *cannot be determined*.
+   The third case must exist and must take the text-only path — a probe that fails must not be read
+   as "yes". A capability silently assumed is exactly the failure §10.3 rule 1 forbids.
+3. **Be resolvable once per session, not per query**, so a fan-out does not re-ask and so the logged
+   decision (§10.5) is one decision rather than many.
+4. **Log the decision and its basis** (§10.5 requires the choice be visible as a decision).
+
+**The dependency, stated plainly:** until this lands, "vision capability detected" cannot be
+implemented as written, and done-when (11)'s "proven, not assumed" is **unmeetable**. A hardcoded
+yes would claim a capability that may be absent; a hardcoded no silently disables the feature. The
+honest state is: **the vision half of §10.3 is blocked on this mechanism**, and the text-only path is
+the only path that can ship today.
+
+Similarly, the **screenshot tool itself does not exist**: §10.3 requires a page screenshot for Hunch
+to look at, and the roster offers only Appium's screen/element capture on a mobile session. That is a
+second `area::tools` dependency outside this page, recorded here so core does not assume it.
+
 ---
 
-## 11. Status ledger at the anchor `fd90c171`
+## 12. Status ledger at the anchor `fd90c171`
 
 | Clause | State today | Evidence |
 |---|---|---|
 | §2 surface preserved | **implemented** — and pinned by the capture gate | `lib.rs:535`, `websearch.rs:287-307`, `description.rs:158-159`, `ops/tool-descriptions-gate.py:41` |
 | §3 Google-first | **absent** — SearXNG is the only backend | `websearch.rs:1-30`, `:27-30` |
-| §4 solve-then-fallback ordering | **absent** — no solver, no record line | no captcha tool in the 33-tool manifest (§10.1) |
+| §4 solve-then-fallback ordering | **absent** — no solver, no record line | no captcha tool in the 33-tool manifest (§11.1) |
 | §5 human-pace cap | **absent** — no rate limit anywhere in the tool | `call()` `websearch.rs:309-366` has no pacing |
 | §6 truncation marked | **absent, and violated** — the cap is silent | `.take(MAX_RESULTS)` `websearch.rs:215` |
 | §6.1 failed-load named | **absent** — a non-2xx is an error, but a page reader is a new path | `:386-391` is the SearXNG analogue to copy |
@@ -421,12 +588,19 @@ page is not on it. The #544 mechanism page lives on the open `!1331` branch
 | §7.1 the endpoint setting | **`JACK_SEARCH_URL` today; replacement name open** (§7.1) | `:27-30` |
 | §8 profile / no operator logins | **absent** — no browser profile exists yet | — |
 | §8.1 persistence, §8.2 headed | **absent** | — |
+| §10.1 Hunch picks / code counts | **absent** — no picker in the search tool; the judge itself is provisioned separately | `crates/jack-dynmem/src/judge.rs`; no search-side caller |
+| §10.2 flag, off by default | **absent** — no search-integration flag exists | no `JACK_*` key for it |
+| §10.3 vision detection from the configured model | **absent, and blocked** | §11.7 — no capability probe anywhere in `crates` |
+| §10.3 page screenshot tool | **absent** | §11.7 — only `appium_screenshot` / `appium_element_screenshot` |
+| §10.3 screenshots charged to the §5 pace budget | **absent** — depends on §5, which is also absent | — |
+| §10.4 the page-opened unit | **defined here, not implemented** | this page; unit-testable without a browser (§9.1) |
+| §10.5 A/B recorded on the issue | **not yet run** — needs the live Jetson run | #555 done-when (10), (11) |
 
 **No conformance fixture pins the current behaviour, deliberately.** A fixture recording today's
-SearXNG shapes would encode the very defects §6.1 and §10.5 name as expected output. The fixture that
+SearXNG shapes would encode the very defects §6.1 and §11.5 name as expected output. The fixture that
 should exist is the one for §2's preserved surface, which already does (`tools.json`).
 
-## 12. Excluded by ruling
+## 13. Excluded by ruling
 
 - **Compaction, collapse and snip are not recovery paths here.** H-04 is WONT. Where this page cuts
   something, it cuts with a marker (§6) and never by summarising silently.
