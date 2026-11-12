@@ -13410,12 +13410,6 @@ mod tests {
         );
     }
 
-    /// The class constant these loop tests assert against, kept as a fn so the enum variant is
-    /// spelled once here and a rename is a compile error rather than a silent pass.
-    fn jack_core_degenerate_class() -> crate::degenerate::DegenerateClass {
-        crate::degenerate::DegenerateClass::StraySpecialTokens
-    }
-
     /// #398: a reply that spells a tool call as markup in the text channel is **never stored as
     /// text**. Malformed markup is dropped with a visible (meta) note and the turn retries once,
     /// so the user is shown the model's clean retry, not the fragment.
