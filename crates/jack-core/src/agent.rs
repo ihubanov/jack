@@ -4676,7 +4676,11 @@ impl Agent {
                         elided += 1;
                     }
                     jack_provider::ContentBlock::ToolResult { content, .. } => {
-                        elided += bound_tool_result(content, cap, dir, sess, &mut serial);
+                        // `bound_tool_result` reports WHETHER it cut this block, so the counter
+                        // takes a cut, not the bool. Summing them is what failed to compile.
+                        if bound_tool_result(content, cap, dir, sess, &mut serial) {
+                            elided += 1;
+                        }
                     }
                     // A `tool_use` input is the model's own small JSON; a resume event is not sent.
                     _ => {}
