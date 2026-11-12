@@ -331,6 +331,7 @@ impl ToolRunner for PerCallRunner {
             blocks: None,
             transcript: None,
             is_error: false,
+            outcome: None,
         }
     }
 }

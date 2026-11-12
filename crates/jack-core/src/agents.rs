@@ -1447,6 +1447,7 @@ impl SpawnedAgents {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 })
             }
         };
@@ -1473,6 +1474,7 @@ impl SpawnedAgents {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
             Err(err) => {
@@ -1484,6 +1486,7 @@ impl SpawnedAgents {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 }
             }
         };
@@ -1781,6 +1784,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
             Err(err) => {
@@ -1790,6 +1794,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 }
             }
         }
@@ -1838,6 +1843,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         };
         let handle = SpawnHandle::new(uuid::Uuid::new_v4().to_string(), spec.description.clone());
@@ -1880,6 +1886,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 }],
             })),
             is_error: false,
+            outcome: None,
         }
     }
 }
@@ -1919,6 +1926,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
             };
         }
@@ -1931,6 +1939,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
         }
     }
@@ -2026,12 +2035,12 @@ impl TurnObserver for ChildToolObserver<'_> {
             inner.tool_call(call_id, name, input);
         }
     }
-    fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
+    fn tool_result(&self, call_id: &str, content: &Value, _outcome: Option<&Value>, is_error: bool) {
         // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
         self.tree
             .subagent_tool_output(&self.agent_id, call_id, content, is_error);
         if let Some(inner) = self.inner {
-            inner.tool_result(call_id, content, is_error);
+            inner.tool_result(call_id, content, _outcome, is_error);
         }
     }
     fn tool_round_complete(&self, messages: &[Message]) {
@@ -3198,7 +3207,7 @@ mod tests {
         fn tool_call(&self, _call_id: &str, name: &str, _input: &Value) {
             self.0.lock_ok().push(format!("inner-tool:{name}"));
         }
-        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
         fn subagent_started(&self, id: &str, label: &str, kind: &str) {
             self.0.lock_ok().push(format!("start:{id}:{label}:{kind}"));
         }
@@ -3393,6 +3402,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }

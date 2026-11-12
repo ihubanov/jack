@@ -577,14 +577,16 @@ impl SubagentHookSeam {
 
     /// Fire `PostToolUse` for a tool call that has finished, carrying the tool's result.
     ///
-    /// `tool_response` is the result content the loop hands back to the model; `tool_use_id` is
-    /// the same id `PreToolUse` carried.
+    /// `content` is the result content the loop hands back to the model; `outcome` is the tool's own
+    /// structured result object when it supplied one (#283) — `jack-hooks` chooses which of the two
+    /// becomes the emitted `tool_response`. `tool_use_id` is the same id `PreToolUse` carried.
     pub fn post_tool_use(
         &self,
         permission_mode: Option<&str>,
         tool_name: &str,
         tool_input: &Value,
-        tool_response: &Value,
+        content: &Value,
+        outcome: Option<&Value>,
         tool_use_id: &str,
     ) {
         let payload = jack_hooks::post_tool_use_payload(
@@ -594,7 +596,8 @@ impl SubagentHookSeam {
             permission_mode,
             tool_name,
             tool_input,
-            tool_response,
+            content,
+            outcome,
             tool_use_id,
         );
         self.emitter.emit(POST_TOOL_USE, &payload);
@@ -709,7 +712,7 @@ impl TurnObserver for HookTurnObserver {
         gate
     }
 
-    fn tool_result(&self, call_id: &str, content: &Value, _is_error: bool) {
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, _is_error: bool) {
         let Some((name, input)) = self.calls.lock_ok().remove(call_id) else {
             // `tool_result` for a call this observer never saw as `tool_call` — do not invent a
             // name/input pair for a payload whose observed shape requires them.
@@ -725,6 +728,7 @@ impl TurnObserver for HookTurnObserver {
             &name,
             &input,
             content,
+            outcome,
             call_id,
         );
     }
@@ -768,6 +772,18 @@ mod tests {
     const TOOL_INPUT: &str = r#"{"command":"echo hook6","description":"Echo hook6"}"#;
     const TOOL_OUTPUT: &str = "hook6";
     const PERMISSION_MODE: &str = "bypassPermissions";
+    /// Bash's structured outcome, verbatim from the reference capture
+    /// (`hooks/hook-payloads.json` → `events_fired.PostToolUse.payload.tool_response`). Used
+    /// verbatim so the assertion is about passthrough, not about a value this test invented.
+    fn bash_outcome() -> Value {
+        json!({
+            "stdout": "hook6",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+        })
+    }
 
     struct OrderingRunner {
         hook_log: PathBuf,
@@ -794,6 +810,9 @@ mod tests {
                 content: TOOL_OUTPUT.to_owned(),
                 blocks: None,
                 transcript: None,
+                // #283: a real Bash call supplies its structured outcome; the stub carries the
+                // observed object so the child seam can witness what is actually emitted.
+                outcome: Some(bash_outcome()),
                 is_error: false,
             }
         }
@@ -814,6 +833,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }
@@ -1369,7 +1389,21 @@ mod tests {
             json!({"command": "echo hook6", "description": "Echo hook6"})
         );
         assert_eq!(post["tool_use_id"], TOOL_CALL_ID);
-        assert_eq!(post["tool_response"], TOOL_OUTPUT);
+        // #283: the emitted value is Bash's structured outcome OBJECT, matching the reference —
+        // not the content string this seam used to carry.
+        assert_eq!(
+            post["tool_response"],
+            bash_outcome(),
+            "PostToolUse.tool_response must be Bash's structured outcome object"
+        );
+        assert!(
+            post["tool_response"].is_object(),
+            "an object, not a re-serialised string: {post}"
+        );
+        assert_ne!(
+            post["tool_response"], TOOL_OUTPUT,
+            "the content string must no longer be the emitted tool_response"
+        );
 
         // Control arm: the SAME helper, the SAME turn content, the SAME dispatch sequence, the
         // SAME path (`<cwd>/hooks.log`) — only the config differs. `temp_dir` recreates the

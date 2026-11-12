@@ -210,6 +210,12 @@ pub struct ToolOutput {
     /// [`ContentBlock::Event`] block so resume never parses marker text. `None` means the wire
     /// content is also the transcript content.
     pub transcript: Option<Value>,
+    /// Optional **per-tool structured outcome** — the tool's own result object, kept separately
+    /// from the model-facing [`Self::content`] string (#283). Bash returns
+    /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`; the observed CLI's
+    /// `PostToolUse.tool_response` carries exactly that object, so the hook seam needs it as data,
+    /// not as re-parsed text. `None` for every runner that supplies no structured outcome.
+    pub outcome: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
 }
@@ -278,7 +284,17 @@ pub trait TurnObserver: Send + Sync {
         crate::hooks::PreToolGate::default()
     }
     /// A tool call finished executing.
-    fn tool_result(&self, call_id: &str, content: &Value, is_error: bool);
+    ///
+    /// `outcome` is the tool's own structured result object when it supplied one (#283) — Bash's
+    /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`. It is `None` for a tool that
+    /// carries no structured outcome, in which case the observer has only `content` to work with.
+    fn tool_result(
+        &self,
+        call_id: &str,
+        content: &Value,
+        outcome: Option<&Value>,
+        is_error: bool,
+    );
     /// A **completed tool round** — the assistant's `tool_use` message and the user's
     /// `tool_result` message are now in `messages`, and the loop is about to ask the model again.
     ///
@@ -2773,6 +2789,7 @@ impl Agent {
                             blocks: None,
                             transcript: None,
                             is_error: false,
+                            outcome: None,
                         },
                         // #378: a child past its read budget may not keep exploring — a further
                         // read-only call is refused here, without executing, so the next action can
@@ -2830,7 +2847,7 @@ impl Agent {
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
                     let content = out.blocks.clone().unwrap_or(Value::String(out.content));
                     if let Some(obs) = observer {
-                        obs.tool_result(&id, &content, out.is_error);
+                        obs.tool_result(&id, &content, out.outcome.as_ref(), out.is_error);
                     }
                     // #328: a spawn producer parks its typed resume event in the transcript-only
                     // payload. Lift it into its own typed block so resume never has to parse the
@@ -3183,6 +3200,7 @@ impl Agent {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 };
             }
         }
@@ -3214,6 +3232,7 @@ impl Agent {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         }
         if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name, input)
@@ -3233,6 +3252,7 @@ impl Agent {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         }
         // §7 / §6 item 3 (#305): a direct call to a pooled tool whose schema this turn did not
@@ -3275,6 +3295,7 @@ impl Agent {
                             blocks: None,
                             transcript: None,
                             is_error: true,
+                            outcome: None,
                         };
                     }
                     return ToolOutput {
@@ -3282,6 +3303,7 @@ impl Agent {
                         blocks: None,
                         transcript: None,
                         is_error: true,
+                        outcome: None,
                     };
                 }
             }
@@ -4211,6 +4233,7 @@ impl Agent {
             blocks: None,
             transcript: None,
             is_error: true,
+            outcome: None,
         })
     }
 
@@ -4263,6 +4286,7 @@ impl Agent {
             blocks: None,
             transcript: None,
             is_error: true,
+            outcome: None,
         })
     }
 
@@ -5865,6 +5889,7 @@ impl ToolRunner for NoToolRunner {
             blocks: None,
             transcript: None,
             is_error: true,
+            outcome: None,
         }
     }
 }
@@ -6404,6 +6429,7 @@ fn cancelled_tool_output() -> ToolOutput {
         blocks: None,
         transcript: None,
         is_error: true,
+        outcome: None,
     }
 }
 
@@ -6677,7 +6703,7 @@ mod tests {
 
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
 
-        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
 
         fn model_retry(&self, detail: &str, _attempt: u32, _max: u32) {
             let tag = if detail.starts_with("HTTP ") {
@@ -8587,6 +8613,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }
@@ -8604,6 +8631,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }
@@ -9545,6 +9573,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }
@@ -9784,7 +9813,7 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
         fn notice(&self, text: &str) {
             self.0.lock_ok().push(text.to_string());
         }
@@ -10785,7 +10814,7 @@ mod tests {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
         fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
             self.0.lock_ok().push(format!("{detail} {attempt}/{max}"));
         }
@@ -13544,6 +13573,7 @@ mod tests {
                         blocks: None,
                         transcript: None,
                         is_error: false,
+                        outcome: None,
                     };
                 }
                 let file = input.get("file").and_then(Value::as_str).unwrap_or("?");
@@ -13555,6 +13585,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }
@@ -13770,6 +13801,7 @@ mod tests {
                         blocks: None,
                         transcript: None,
                         is_error: false,
+                        outcome: None,
                     };
                 }
                 let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -13793,6 +13825,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }
@@ -14020,6 +14053,7 @@ mod tests {
                         blocks: None,
                         transcript: None,
                         is_error: false,
+                        outcome: None,
                     };
                 }
                 let file = input
@@ -14049,6 +14083,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }
@@ -14241,6 +14276,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }
@@ -14255,7 +14291,7 @@ mod tests {
             fn text_delta(&self, _text: &str) {}
             fn text_done(&self) {}
             fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-            fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+            fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
             fn tool_round_complete(&self, messages: &[Message]) {
                 for message in messages {
                     for block in &message.content {
@@ -16436,6 +16472,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }

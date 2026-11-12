@@ -645,6 +645,7 @@ impl ToolRunner for SendMessageRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
             };
         }
@@ -656,6 +657,7 @@ impl ToolRunner for SendMessageRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 }
             }
         };
@@ -674,6 +676,7 @@ impl ToolRunner for SendMessageRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 }
             }
         };
@@ -745,6 +748,7 @@ impl ToolRunner for ChildMessageRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         };
         let message = match input.get("message") {
@@ -756,6 +760,7 @@ impl ToolRunner for ChildMessageRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 }
             }
         };
@@ -768,6 +773,7 @@ impl ToolRunner for ChildMessageRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         };
         if !is_lead_address(&name) {
@@ -779,6 +785,7 @@ impl ToolRunner for ChildMessageRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         }
         self.reports.notify(CompletionNotification {
@@ -792,6 +799,7 @@ impl ToolRunner for ChildMessageRunner {
             blocks: None,
             transcript: None,
             is_error: false,
+            outcome: None,
         }
     }
 }
@@ -865,12 +873,14 @@ impl TeammateBus {
                         blocks: None,
                         transcript: None,
                         is_error: false,
+                        outcome: None,
                     },
                     Err(err) => ToolOutput {
                         content: format!("failed to write {name}'s inbox: {err}"),
                         blocks: None,
                         transcript: None,
                         is_error: true,
+                        outcome: None,
                     },
                 }
             }
@@ -879,6 +889,7 @@ impl TeammateBus {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
             Address::Uds(path) => match &self.uds {
                 None => ToolOutput {
@@ -888,6 +899,7 @@ impl TeammateBus {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
                 Some(transport) => match transport.deliver(&path, message) {
                     // The observed sender-side success result for a `uds:` target
@@ -902,12 +914,14 @@ impl TeammateBus {
                         blocks: None,
                         transcript: None,
                         is_error: false,
+                        outcome: None,
                     },
                     Err(err) => ToolOutput {
                         content: json!({ "success": false, "message": err }).to_string(),
                         blocks: None,
                         transcript: None,
                         is_error: true,
+                        outcome: None,
                     },
                 },
             },
@@ -916,6 +930,7 @@ impl TeammateBus {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
         }
     }
@@ -1503,6 +1518,7 @@ mod tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }

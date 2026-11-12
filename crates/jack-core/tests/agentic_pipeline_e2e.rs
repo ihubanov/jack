@@ -180,7 +180,7 @@ impl TurnObserver for Recorder {
     fn text_delta(&self, _text: &str) {}
     fn text_done(&self) {}
     fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
 
     fn dispatch_decision(
         &self,
@@ -233,6 +233,7 @@ impl ToolRunner for FileRunner {
             blocks: None,
             transcript: None,
             is_error: false,
+            outcome: None,
         }
     }
 }

@@ -61,13 +61,18 @@ pub fn redact_secrets(input: &str) -> String {
     scrub_netrc_password(&s)
 }
 
-/// Redact a tool output's **model-visible** surfaces: the `content` string and, when present, the
-/// `blocks` array. The transcript-only `transcript` payload is left intact (see module limits).
+/// Redact a tool output's **model-visible** surfaces: the `content` string, the `blocks` array when
+/// present, and the per-tool structured `outcome` when present (#283: Bash's `stdout`/`stderr` reach
+/// a `PostToolUse` child hook, so they are an egress surface exactly like `content`). The
+/// transcript-only `transcript` payload is left intact (see module limits).
 #[must_use]
 pub fn redact_tool_output(mut out: crate::agent::ToolOutput) -> crate::agent::ToolOutput {
     out.content = redact_secrets(&out.content);
     if let Some(blocks) = out.blocks.take() {
         out.blocks = Some(redact_value(&blocks));
+    }
+    if let Some(outcome) = out.outcome.take() {
+        out.outcome = Some(redact_value(&outcome));
     }
     out
 }
@@ -1038,6 +1043,7 @@ mod tests {
             ])),
             transcript: Some(serde_json::json!({"type": "pdf"})),
             is_error: false,
+            outcome: None,
         };
         let redacted = redact_tool_output(out);
         let text = serde_json::to_string(&redacted.blocks).unwrap();

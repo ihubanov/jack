@@ -89,13 +89,25 @@ Values observed in the witness turn: `session_id = 66666666-7777-4888-8999-00000
 `tool_name = "Bash"`, `tool_input = {"command":"echo hook6","description":"Echo hook6"}`,
 `tool_use_id = "chatcmpl-tool-8faf8b3be0bababa"`, `permission_mode = "bypassPermissions"`.
 
-**Declared divergence — `tool_response` shape.** At this seam Jack carries the tool result
-**content** the loop hands back to the model (`"hook6"`, a JSON string, asserted at
-`hooks.rs:692`). The observed CLI's `PostToolUse` carries Bash's structured outcome object
-(`{stdout, stderr, interrupted, isImage, noOutputExpected}`) — see `hook-events.md` §3. The
-builder says so in-tree and declares the structured shape non-coverage
-(`crates/jack-hooks/src/lib.rs:274-279` @ `bfd3b6bf`). This page records the seam as it is; it
-does not claim the reference shape is reproduced.
+**`tool_response` shape — reproduced (#283).** For a `Bash` call this seam carries the reference's
+**structured outcome object** — `{stdout, stderr, interrupted, isImage, noOutputExpected}` — not the
+tool result *content* string (`"hook6"`), matching `hook-events.md` §3 and the capture in
+`conformance/fixtures/hooks/hook-payloads.json`. The value is chosen by
+`jack_hooks::post_tool_use_response` (`crates/jack-hooks/src/lib.rs`): a `Bash` call whose
+structured outcome is an object emits that object; any other tool keeps the content string.
+
+Produced by `crates/jack-core/src/hooks.rs::tests::a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam`,
+which asserts on the payload the child process actually received in `hooks.log` — that
+`records[1].tool_response` **is an object** with the observed field set, is the observed object
+value, and is **not** the content string. The chooser's own controls are
+`bash_tool_response_is_the_structured_outcome_object` and
+`a_tool_without_a_structured_outcome_keeps_the_content_string`
+(`crates/jack-hooks/src/lib.rs`): the first pins the Bash shape, the second is the negative control
+that stops "always emit the outcome" from passing.
+
+**Still declared, not reproduced:** a tool *other than* Bash keeps the content string here. The
+capture pins only Bash's shape, so no structured object is invented for the rest — that residual is
+recorded rather than claimed as reproduced.
 
 ## 5. Control arm — the same turn, one config change
 

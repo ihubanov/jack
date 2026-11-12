@@ -103,7 +103,7 @@ impl TurnObserver for Notices {
     fn text_delta(&self, _text: &str) {}
     fn text_done(&self) {}
     fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
     fn notice(&self, text: &str) {
         self.notices.lock().unwrap().push(text.to_string());
     }
@@ -148,7 +148,7 @@ async fn the_loop_settles_before_the_turn_end_memory_write() {
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
-        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _outcome: Option<&Value>, _is_error: bool) {}
         fn turn_settled(&self, ok: bool) {
             assert!(ok, "a normal end settles with the loop's own ok bit");
             self.0.lock().unwrap().push("settled");

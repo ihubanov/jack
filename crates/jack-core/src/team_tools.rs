@@ -482,6 +482,7 @@ impl ToolRunner for TeamToolRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
         }
     }
@@ -517,6 +518,7 @@ impl TeamToolRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
             Err(err) => failure(&format!("could not create team {team:?}: {err}")),
         }
@@ -554,6 +556,7 @@ impl TeamToolRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
             Err(err) => failure(&format!("could not delete team {team:?}: {err}")),
         }
@@ -602,6 +605,7 @@ fn failure(message: &str) -> ToolOutput {
         blocks: None,
         transcript: None,
         is_error: true,
+        outcome: None,
     }
 }
 
@@ -913,6 +917,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 }
             }
         }

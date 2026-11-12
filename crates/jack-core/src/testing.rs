@@ -119,6 +119,7 @@ impl StubToolRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
         }
     }
@@ -132,6 +133,7 @@ impl StubToolRunner {
                 blocks: Some(blocks),
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
         }
     }
@@ -145,6 +147,7 @@ impl StubToolRunner {
                 blocks: None,
                 transcript: Some(transcript),
                 is_error: false,
+                outcome: None,
             },
         }
     }
