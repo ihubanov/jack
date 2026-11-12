@@ -87,7 +87,7 @@ const RECLAIM_BOUND: Duration = Duration::from_secs(5);
 /// case (`sage_node::detach`) rather than picked as a round number.
 ///
 /// `detach` may spend `TEARDOWN_LOCK_WAIT` (2 s) on the start lock, two `SETUP_PROBE_TIMEOUT`
-/// (400 ms) probes in `first_setup_pending`, `VOTE_SETTLE` (3 s) in `hold_for_votes`, and
+/// (400 ms) probes in `setup_progress`, `VOTE_SETTLE` (3 s) in `hold_for_votes`, and
 /// `stop_pid`'s SIGTERM-then-SIGKILL ladder (20 × 150 ms each way, ~6 s) — ~11.8 s — plus two
 /// things the inner sum does not count: each `pending_votes` read blocks up to `SETUP_PROBE_TIMEOUT`
 /// on this silent fixture BEFORE its 250 ms sleep, overshooting the `VOTE_SETTLE` deadline by up to
@@ -337,12 +337,12 @@ fn reclaim_report(dir: &Path, second: &mut Child, dead: u64, node_pid: u64) -> S
     )
 }
 
-/// The state of the second jack at the exit deadline, for the failure message only: how it left
-/// (signal vs code), or that it is still running, plus the product's own `teardown:` timing marker
-/// (#505) — which names the step that ate the time — the sentinel, and jack's stderr tail. Called
-/// only on the failing path, after the deadline, so its `try_wait` cannot affect a passing run.
-fn exit_state_report(dir: &Path, second: &mut Child, node_pid: u64) -> String {
-    let state = match second.try_wait() {
+/// The state of jack at the exit deadline, for the failure message only: how it left (signal vs
+/// code), or that it is still running, plus the product's own `teardown:` timing marker (#505) —
+/// which names the step that ate the time — the sentinel, and jack's stderr tail. Called only on
+/// the failing path, after the deadline, so its `try_wait` cannot affect a passing run.
+fn exit_state_report(dir: &Path, child: &mut Child, node_pid: u64) -> String {
+    let state = match child.try_wait() {
         Ok(Some(status)) => match status.signal() {
             Some(sig) => format!("exited with signal {sig} ({status})"),
             None => format!(
@@ -361,7 +361,7 @@ fn exit_state_report(dir: &Path, second: &mut Child, node_pid: u64) -> String {
     let lines: Vec<&str> = jack_err.lines().collect();
     let tail = lines[lines.len().saturating_sub(8)..].join("\n");
     format!(
-        "second jack: {state}; sentinel attachers: {:?} (node {node_pid} alive={}); \
+        "jack: {state}; sentinel attachers: {:?} (node {node_pid} alive={}); \
          teardown marker: {marker}; jack.err (last 8 lines):\n{tail}",
         attacher_pids(dir),
         alive(node_pid)
@@ -379,23 +379,15 @@ fn sigterm_runs_the_teardown() {
     assert!(alive(node_pid), "precondition: the node should be running");
 
     signal(jack_pid, libc::SIGTERM);
-    if !wait_child_exit(&mut child, 8) {
-        // Distinguish "did not exit" from "exited but unreaped": report jack's process state and
-        // whether the node + sentinel survived — BEFORE reaping, or the state would be moot.
-        let status =
-            std::fs::read_to_string(format!("/proc/{jack_pid}/status")).unwrap_or_default();
-        let state = status
-            .lines()
-            .find(|l| l.starts_with("State:"))
-            .unwrap_or("State: (no /proc entry)");
-        let node_alive = alive(node_pid);
-        let sentinel_left = sentinel(&dir).exists();
+    if wait_child_status(&mut child, LAST_ATTACHER_EXIT_BOUND).is_none() {
+        // Name the LAST STATE observed — "still running after Ns" or "exited with signal N" — plus
+        // the product's own `teardown:` timing marker (#505) and stderr tail, exactly as the sigkill
+        // arm does. Nothing has reaped `child` yet, so `exit_state_report`'s `try_wait` is its first.
+        let report = exit_state_report(&dir, &mut child, node_pid);
         // Reap before failing so no `Child` is dropped unwaited (clippy::zombie_processes).
         let _ = child.kill();
         let _ = child.wait();
-        panic!(
-            "jack did not exit on SIGTERM ({state}; node alive={node_alive}; sentinel={sentinel_left})"
-        );
+        panic!("jack did not exit on SIGTERM within {LAST_ATTACHER_EXIT_BOUND:?}: {report}");
     }
 
     let jack_err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
