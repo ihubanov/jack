@@ -4896,6 +4896,113 @@ fn render_centered_overlay(f: &mut ratatui::Frame, title: &str, lines: Vec<Strin
     );
 }
 
+/// Draw `lines` as a centered, bordered overlay titled `title` with the last `sticky` lines pinned
+/// to the bottom (T-39, #288). An oversized body is truncated with the **same** `… N more lines`
+/// marker the transcript and the plan-exit preview already use, so the question, every option label
+/// and the footer can never be pushed off the frame — the user must never be asked to choose
+/// between options they cannot see.
+///
+/// Bodies that already fit take [`render_centered_overlay`] untouched, so the observed §5/§5.1
+/// short-body framing does not move by a byte: this is a pure no-op for content that fits.
+fn render_centered_overlay_with_sticky(
+    f: &mut ratatui::Frame,
+    title: &str,
+    lines: Vec<String>,
+    sticky: usize,
+) {
+    let area = f.area();
+    let inner = area.height.saturating_sub(2) as usize; // the two bordered rows
+
+    // The width is taken from the WHOLE line set, never from what survives truncation: if the box
+    // shrank after dropping the widest body line, the sticky tail would re-wrap taller at the new
+    // width and overflow the very frame this function exists to keep it inside.
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) + 4;
+    let width = (width as u16).min(area.width).max(1);
+    let inner_width = width.saturating_sub(2).max(1);
+    // Rows each line actually occupies at that width, measured with the same `Paragraph::wrap`
+    // the renderer draws with — a long body line wraps and must be counted as what it will draw.
+    let rows_of = |s: &str| {
+        Paragraph::new(s.to_string())
+            .wrap(Wrap { trim: false })
+            .line_count(inner_width)
+            .max(1)
+    };
+
+    // The no-op guard is measured in ROWS, not lines: a dialog whose lines fit but whose text
+    // wraps is exactly as clipped as one with too many lines, so both must take the sticky path.
+    // For a plain short body rows == lines, so this still routes it to the untouched renderer and
+    // the observed §5/§5.1 framing keeps its byte shape.
+    let total_rows: usize = lines.iter().map(|s| rows_of(s)).sum();
+    if total_rows <= inner {
+        render_centered_overlay(f, title, lines);
+        return;
+    }
+
+    let sticky = sticky.min(lines.len());
+    let split = lines.len() - sticky;
+    let tail: Vec<String> = lines[split..].to_vec();
+    let tail_rows: usize = tail.iter().map(|s| rows_of(s)).sum();
+
+    // Degenerate frame: the sticky tail alone is taller than the body area. Show the tail and drop
+    // the body outright — a marker line could not fit, and the options are what must be answerable.
+    if tail_rows >= inner {
+        draw_overlay_at(f, title, tail, width);
+        return;
+    }
+
+    // One row is reserved for the marker whenever any of the head has to go.
+    let budget = inner.saturating_sub(tail_rows + 1);
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in &lines[..split] {
+        let rows = rows_of(line);
+        if used + rows > budget {
+            break;
+        }
+        used += rows;
+        out.push(line.clone());
+    }
+    let hidden = split - out.len();
+    if hidden > 0 {
+        out.push(format!("  \u{2026} {hidden} more lines"));
+    }
+    out.extend(tail);
+    draw_overlay_at(f, title, out, width);
+}
+
+/// Draw an already-sized overlay at `width`, centring it and clamping its height to the frame.
+/// `lines` has been budgeted by the caller, so the height is the rows the paragraph will actually
+/// occupy — measuring in lines would undercount a wrapped one and clip the tail again.
+fn draw_overlay_at(f: &mut ratatui::Frame, title: &str, lines: Vec<String>, width: u16) {
+    let area = f.area();
+    let inner_width = width.saturating_sub(2).max(1);
+    let rows: usize = lines
+        .iter()
+        .map(|s| {
+            Paragraph::new(s.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(inner_width)
+                .max(1)
+        })
+        .sum();
+    let height = (rows as u16 + 2).min(area.height).max(1);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(title)),
+        rect,
+    );
+}
+
 /// Draw the permission dialog as a centered, bordered overlay (spec §5 framing).
 fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, selected: usize) {
     // The dialog content: header, title, body, question, options (with the ❯ cursor), footer.
@@ -4905,7 +5012,10 @@ fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, sele
     lines.extend(dialog.options_with_cursor(selected));
     lines.push(String::new());
     lines.push(dialog.footer.clone());
-    render_centered_overlay(f, "permission", lines);
+    // T-39 (#288): the question, every option and the footer are the STICKY tail — the body before
+    // them is what truncates.
+    let sticky = 1 + dialog.options.len() + 2; // question + options + blank + footer
+    render_centered_overlay_with_sticky(f, "permission", lines, sticky);
 }
 
 /// Draw the rewind picker (#232) as a centered, bordered overlay — the numbered checkpoints (with
@@ -10036,6 +10146,45 @@ mod tests {
         assert!(
             text.contains("Esc to cancel · Tab to amend"),
             "frame=\n{text}"
+        );
+    }
+
+    /// T-39 (#288): an oversized body must not push the question, the options or the footer off the
+    /// frame. At a deliberately small height the *body* is what truncates, announced with the same
+    /// `… N more lines` marker the plan-exit preview uses — the human must never be asked to choose
+    /// between options they cannot see.
+    #[tokio::test]
+    async fn permission_dialog_keeps_its_question_options_and_footer_when_the_body_overflows() {
+        let ui = TuiUi::new(TestBackend::new(90, 14));
+        let content: String = (1..=40).map(|i| format!("body line {i}\n")).collect();
+        let oversized = PermissionRequest {
+            call_id: "c-overflow".into(),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "/tmp/jack-perm-overflow.txt",
+                "content": content,
+            }),
+            reason: "not auto-approved".into(),
+        };
+        ui.render_permission(&oversized);
+        let text = frame(&ui);
+        assert!(
+            text.contains("Do you want to create jack-perm-overflow.txt?"),
+            "the question must stay on screen:\n{text}"
+        );
+        assert!(text.contains("❯ 1. Yes"), "option 1:\n{text}");
+        assert!(
+            text.contains("2. Yes, allow all edits during this session (shift+tab)"),
+            "option 2:\n{text}"
+        );
+        assert!(text.contains("3. No"), "option 3:\n{text}");
+        assert!(
+            text.contains("Esc to cancel · Tab to amend"),
+            "the footer must stay on screen:\n{text}"
+        );
+        assert!(
+            text.contains("more lines"),
+            "the truncated body must be announced by the shared marker:\n{text}"
         );
     }
 
