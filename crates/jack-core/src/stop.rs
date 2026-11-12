@@ -42,6 +42,12 @@ pub enum TurnOutcome {
     /// that finished its work. The carried [`crate::child_bound::Bound`] is the counters at the
     /// boundary that tripped, so the lead-facing note can name them without re-deriving them.
     ChildBound(crate::child_bound::Bound),
+    /// §4.4 (#543): the reply was **degenerate** (unusable as an answer — the operator ruling's six
+    /// classes), it was discarded and the turn retried once, and the retry was degenerate too. No
+    /// compaction was involved: the reply was removed, not summarised. The carried class is the
+    /// **retry's** class — the last thing that went wrong — so the visible error names what the
+    /// second reply did; the first discard is in the debug log.
+    Degenerate(crate::degenerate::DegenerateClass),
 }
 
 impl TurnOutcome {
@@ -73,6 +79,14 @@ impl TurnOutcome {
             TurnOutcome::ChildBound(bound) => Some(format!(
                 "the child hit the progress bound ({}) and was stopped; its report is partial",
                 bound.reason
+            )),
+            // §4.4 (#543): the reply was discarded and retried once; the retry was unusable too. The
+            // sentence says both halves — the second reply is the one whose class is carried — so
+            // the user reads why the turn produced no answer instead of a silent empty success.
+            TurnOutcome::Degenerate(class) => Some(format!(
+                "the model's reply was unusable ({}) and its retry was unusable too; the turn \
+                 produced no answer",
+                class.plain_english()
             )),
         }
     }

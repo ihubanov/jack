@@ -418,6 +418,13 @@ fn stop_section() -> Value {
             // #441: the child progress bound. No payload in the map — the tag/counters are on the
             // report note, not part of the outcome vocabulary.
             TurnOutcome::ChildBound(_) => "child_bound",
+            // §4.4 (#543): the degenerate-reply stop. Deliberately NOT added to the emitted
+            // `outcomes` array below: that array is read back into the committed generated
+            // artifact, which this branch cannot regenerate (no local cargo — #412). Extending the
+            // array without regenerating would RED the CI self-map drift gate, and hand-editing the
+            // artifact is forbidden. The arm exists so the compiler forces this site; the row
+            // follows when the map is next regenerated in CI.
+            TurnOutcome::Degenerate(_) => "degenerate",
         }
     }
     fn condition_name(c: &StopCondition) -> &'static str {
