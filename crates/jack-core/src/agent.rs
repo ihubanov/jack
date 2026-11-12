@@ -2570,10 +2570,11 @@ impl Agent {
                         .clone()
                         .unwrap_or_else(|| "session".to_string());
                     let dir = crate::elide::spill_dir();
-                    // The ladder, **rung 1 only**. Rungs 2-4 have no implementation to call at
-                    // this head (#545's resolver, #546's budget and #547's preflight are
-                    // spec-only), so the shed record is "narrowed partially and says so" — it
-                    // never claims a rung that did not run.
+                    // The ladder, rungs 1 and 2: spill oversized results (#544), then stub older
+                    // ones behind a path `Read` returns verbatim (#545). Rungs 3-4 have no
+                    // implementation to call at this head (#546's image budget and #547's
+                    // preflight are spec-only), so the shed record names those two as skipped —
+                    // "narrowed partially and says so", never claiming a rung that did not run.
                     let Some((request, shed)) =
                         crate::too_long::narrow(&messages, ceiling, dir.as_deref(), &sess)
                     else {
