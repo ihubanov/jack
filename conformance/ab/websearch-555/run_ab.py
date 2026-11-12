@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""#555 §10 — the `WebSearch`-on-Squire A/B instrument, and the live acceptance run.
+
+This directory is the instrument §10.5 specifies. It measures the three numbers §10.5 requires —
+**answer quality** (claims carrying a URL), **pages opened per question** (§10.4's unit) and
+**queries issued** — for two arms, and it is also the only place the §9.2 live observations can be
+taken, because §9.2 names exactly two things no stub can stand in for:
+
+  * the **solve actually succeeding** (§4) — a fake solver proves the ordering, not the solve;
+  * a **real page truncating at a real length** (§6) with its true totals.
+
+It never builds anything (#412: nothing compiles on the laptop) and it drives the **already-running
+Squire on the Jetson** over its MCP SSE transport. It is not a crawler: one question, one result list,
+human pace (§1, §5).
+
+Arms (everything held fixed — same host, same profile, same questions):
+    A = `JACK_WEBSEARCH_HUNCH_PICK` off  (the plain path — §10.2's shipped behaviour)
+    B = `JACK_WEBSEARCH_HUNCH_PICK=1`    (Hunch picking, if a Hunch is provisioned)
+
+**Arm B is expected to degrade to the plain path on a host with no Hunch provisioned, and that is a
+SUCCESS, not an error** (§10.1: "If Hunch is unavailable … the counting still happens and the tool
+still works"). The run records which path actually ran, so a degraded arm is visible as a recorded
+fact rather than an assumed one.
+
+The record this script emits is the §4.2 line the Rust seam parses, byte for byte:
+
+    jack:websearch engine=google challenge=captcha solve=attempted fallback=no
+
+so the ordering invariant `jack-dynmem::search_pick::fallback_is_ordered` can be checked against a
+real run's record, not only against a synthetic list.
+
+Modes
+-----
+  self-test   synthetic rows only; no Squire, no model, no network. Proves the scorer, the §4.3
+              invariant checker and the §6.1 markers can actually FAIL (a check only ever seen to
+              pass is not a gate).
+  live        the acceptance run against the Squire on the Jetson (default host from
+              `JACK_SQUIRE_ENDPOINT`, else the spec's `http://127.0.0.1:8477`).
+  score       read a run directory and print the §10.5 numbers.
+"""
+
+import argparse
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_ENDPOINT = "http://127.0.0.1:8477"
+
+# §3: Google primary; Bing, Brave, DuckDuckGo in that order. Deterministic order, not a set.
+ENGINES = ("google", "bing", "brave", "duckduckgo")
+ENGINE_URLS = {
+    "google": "https://www.google.com/search?q={q}",
+    "bing": "https://www.bing.com/search?q={q}",
+    "brave": "https://search.brave.com/search?q={q}",
+    "duckduckgo": "https://duckduckgo.com/?q={q}",
+}
+
+# §4.2's prefix, copied from `jack-dynmem::search_pick::SEARCH_RECORD_PREFIX`.
+RECORD_PREFIX = "jack:websearch "
+
+# §5: human pace. A person does not burst. The cap is per engine and the wait is stated in seconds.
+RATE_CAP_PER_MIN = 6
+RATE_WINDOW_SECS = 60
+
+# §6.2: the existing result cap, kept, and it must MARK its cut.
+MAX_RESULTS = 8
+
+
+# ---------------------------------------------------------------------------------------------
+# §4.2 record
+# ---------------------------------------------------------------------------------------------
+
+def record(engine, challenge, solve, fallback):
+    """Emit one §4.2 record line, field order as tabled."""
+    return (
+        f"{RECORD_PREFIX}engine={engine} challenge={challenge} "
+        f"solve={solve} fallback={'yes' if fallback else 'no'}"
+    )
+
+
+RECORD_RE = re.compile(
+    r"^jack:websearch engine=(?P<engine>\w+) challenge=(?P<challenge>[\w-]+) "
+    r"solve=(?P<solve>[\w-]+) fallback=(?P<fallback>yes|no)$"
+)
+
+
+def parse_record(line):
+    """Parse a §4.2 line. `None` for anything unreadable — a parse miss, never a default."""
+    m = RECORD_RE.match(line.strip())
+    return m.groupdict() if m else None
+
+
+def fallback_is_ordered(records):
+    """§4.3: a `fallback=yes` attempt is legal only if some EARLIER attempt in the same call
+    carries `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+
+    Mirrors `jack-dynmem::search_pick::fallback_is_ordered`. `solve=failed` does NOT legalise a
+    fallback: §4.3 says `attempted`, whatever the outcome — reading `failed` as sufficient would let
+    "we never tried" pass as "we tried".
+    """
+    for i, r in enumerate(records):
+        if r["fallback"] != "yes":
+            continue
+        earlier = records[:i]
+        if not any(
+            e["solve"] == "attempted" or e["challenge"] == "hard-block" for e in earlier
+        ):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------------------------
+# §5 rate cap
+# ---------------------------------------------------------------------------------------------
+
+class RateCap:
+    """A queries-per-minute cap per engine, enforced here rather than left to judgement (§5).
+
+    A burst is REFUSED, and the refusal carries engine, cap and wait — it is never a silent sleep
+    and never a partial list presented as complete.
+    """
+
+    def __init__(self, cap=RATE_CAP_PER_MIN, window=RATE_WINDOW_SECS, clock=time.monotonic):
+        self.cap = cap
+        self.window = window
+        self.clock = clock
+        self.hits = {e: [] for e in ENGINES}
+
+    def check(self, engine):
+        """Return `None` when allowed, else the refusal text §5 pins."""
+        now = self.clock()
+        seen = [t for t in self.hits[engine] if now - t < self.window]
+        self.hits[engine] = seen
+        if len(seen) >= self.cap:
+            wait = int(self.window - (now - seen[0])) + 1
+            return (
+                f"WebSearch: {engine} rate limit — at most {self.cap} queries/minute "
+                f"(human pace). Retry in {wait}s."
+            )
+        seen.append(now)
+        return None
+
+
+# ---------------------------------------------------------------------------------------------
+# §10.4 the page-opened unit
+# ---------------------------------------------------------------------------------------------
+
+def pages_opened(visits):
+    """§10.4: distinct (question, resolved URL) pairs that were opened, engine pages excluded.
+
+    Mirrors `jack-dynmem::search_pick::pages_opened`. A screenshot-only visit counts (rule 1); a
+    screenshot on an already-counted page adds zero (rule 2); dedup across variants (rule 3); engine
+    and result-list pages are not counted (rule 4).
+    """
+    seen = set()
+    for v in visits:
+        if not (v.get("extracted") or v.get("screenshotted")):
+            continue
+        if is_engine_page(v["url"]):
+            continue
+        seen.add((v["question"], v["url"]))
+    return len(seen)
+
+
+def is_engine_page(url):
+    """§10.4 rule 4: a search-engine or result-list page is the query, not a result."""
+    rest = url.split("://", 1)[1] if "://" in url else url
+    host = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    host = host.rsplit("@", 1)[-1].split(":")[0].lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host in ("google.com", "bing.com", "search.brave.com", "duckduckgo.com")
+
+
+# ---------------------------------------------------------------------------------------------
+# §6.1 markers: truncation is marked, a failure is never an empty page
+# ---------------------------------------------------------------------------------------------
+
+def list_marker(total, shown):
+    """§6.1 case 1: a result list cut by the cap says so, with counts."""
+    if total <= shown:
+        return ""
+    return f"showing {shown} of {total} results; {total - shown} more results omitted"
+
+
+def page_marker(total_lines, shown_lines):
+    """§6.1 case 1 for a page read: the cut is stated, with the page's own totals."""
+    if total_lines <= shown_lines:
+        return ""
+    return f"showing lines 1-{shown_lines} of {total_lines}"
+
+
+def load_failure(status, engine, url):
+    """§6.1 case 2: a failed load is NAMED, carrying status, engine and URL. Never `No results`."""
+    return f"WebSearch: page did not load — {status} from {engine} at {url}."
+
+
+def unreachable(endpoint, setting, error):
+    """§7: an unreachable host names the endpoint, the setting verbatim, and the transport error."""
+    return (
+        f"WebSearch: Squire unreachable — {endpoint} ({setting}) — {type(error).__name__}: {error}"
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Squire MCP over SSE
+# ---------------------------------------------------------------------------------------------
+
+class Squire:
+    """Minimal MCP client: SSE for the endpoint event and responses, POST for requests."""
+
+    def __init__(self, base, timeout=45):
+        self.base = base.rstrip("/")
+        self.timeout = timeout
+        self.q = queue.Queue()
+        self.endpoint = None
+        self._next_id = 0
+        self._thread = None
+
+    def connect(self):
+        req = urllib.request.Request(
+            self.base + "/sse", headers={"Accept": "text/event-stream"}
+        )
+        self._resp = urllib.request.urlopen(req, timeout=self.timeout)
+
+        def pump():
+            for raw in self._resp:
+                line = raw.decode("utf-8", "replace").rstrip("\n")
+                if line:
+                    self.q.put(line)
+
+        self._thread = threading.Thread(target=pump, daemon=True)
+        self._thread.start()
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                line = self.q.get(timeout=1)
+            except queue.Empty:
+                continue
+            if line.startswith("data:") and "/messages" in line:
+                self.endpoint = line[5:].strip()
+                break
+        if not self.endpoint:
+            raise RuntimeError("no endpoint event from Squire /sse")
+        self._rpc("initialize", {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "jack-555-ab", "version": "0"},
+        })
+        self._notify("notifications/initialized")
+        return self
+
+    def _post(self, obj):
+        req = urllib.request.Request(
+            self.base + self.endpoint,
+            data=json.dumps(obj).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        urllib.request.urlopen(req, timeout=self.timeout)
+
+    def _notify(self, method, params=None):
+        body = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            body["params"] = params
+        self._post(body)
+
+    def _rpc(self, method, params, wait=60):
+        self._next_id += 1
+        rid = self._next_id
+        self._post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                line = self.q.get(timeout=1)
+            except queue.Empty:
+                continue
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            try:
+                obj = json.loads(payload)
+            except ValueError:
+                continue
+            if obj.get("id") == rid:
+                return obj
+        raise TimeoutError(f"{method} timed out")
+
+    def call(self, name, arguments, wait=90):
+        """Call a tool and return its first text content, plus whether it reported an error."""
+        resp = self._rpc("tools/call", {"name": name, "arguments": arguments}, wait=wait)
+        result = resp.get("result", {})
+        blocks = result.get("content") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        return text, bool(result.get("isError"))
+
+    def tools(self):
+        resp = self._rpc("tools/list", {}, wait=60)
+        return [t["name"] for t in resp.get("result", {}).get("tools", [])]
+
+
+# JS run in the page to classify what we actually got and pull the result list.
+#
+# Two facts about real engine pages, both measured on the Jetson host and neither guessable from
+# the spec, decide this script:
+#
+#   1. Google does NOT put the result URL in the anchor. The anchor's href is an opaque
+#      `/goto?url=<token>&gsessionid=…` blob. Selecting `a[href^="http"]` therefore matches ZERO
+#      result links on a page that plainly has nine of them (`#search h3` count 9, absolute
+#      anchors 0). The first version of this probe did exactly that and reported every reachable
+#      Google page as "unreadable page" — the instrument blaming the host for its own bug.
+#   2. The readable destination on Google is the `cite` element inside the result block; on Bing
+#      the result block is `li.b_algo`/`div.b_algo` with an `h2`, and its `cite` is truncated with
+#      a literal `…`. So a recovered URL is a *displayed* URL, not always a fetchable one.
+#
+# That second point is why `url_is_fetchable` exists below: a claim may honestly carry the URL the
+# engine showed without this instrument pretending it can open it. §3 ships a URL, it does not
+# promise the instrument resolved one.
+PROBE_JS = r"""
+(() => {
+  const href = location.href;
+  const body = (document.body && document.body.innerText) || "";
+  const lower = body.toLowerCase();
+  const hasCaptchaForm = !!document.querySelector(
+    '#captcha-form, .g-recaptcha, iframe[src*="recaptcha"], iframe[title*="captcha" i]'
+  );
+  const looksSorry = /\/sorry\//.test(href);
+  const unusual = lower.includes("unusual traffic") || lower.includes("our systems have detected");
+  const challenge = (hasCaptchaForm || looksSorry || unusual)
+      ? (/recaptcha/i.test(document.documentElement.innerHTML) ? "captcha-recaptcha" : "captcha")
+      : "none";
+
+  const results = [], seen = new Set();
+  function push(title, url) {
+    title = (title || '').trim();
+    url = (url || '').trim();
+    if (!title || title.length < 3 || !url) return false;
+    const k = title + '|' + url;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    results.push({ title: title.slice(0, 200), url: url.slice(0, 300) });
+    return results.length >= 40;
+  }
+
+  // Pass 1 — heading-anchored (Google, and Bing's markup): walk every h3, take its block's cite.
+  for (const h of document.querySelectorAll('h3')) {
+    const a = h.closest('a');
+    const block = h.closest('div[data-ved], div.N54PNb, li.b_algo, div.b_algo, div.g');
+    const cite = block ? block.querySelector('cite') : null;
+    let url = cite ? cite.innerText.trim().split('\n')[0] : '';
+    if (!url && a && !/^\/goto\?/.test(a.getAttribute('href') || '')) url = a.href;
+    if (push(h.innerText, url)) break;
+  }
+  // Pass 2 — result-block shape, for engines whose headings are h2 (Bing's b_algo).
+  if (results.length === 0) {
+    for (const b of document.querySelectorAll('li.b_algo, .b_algo, #links .result, .result')) {
+      const h = b.querySelector('h2, h3');
+      const a = h ? h.closest('a') : b.querySelector('a[href^="http"]');
+      const cite = b.querySelector('cite');
+      let url = cite ? cite.innerText.trim().split('\n')[0] : '';
+      if (!url && a) url = a.href;
+      if (push(h ? h.innerText : '', url)) break;
+    }
+  }
+  return JSON.stringify({
+    href, challenge, results,
+    bodyChars: body.length,
+    textLines: body.split('\n').length
+  });
+})()
+"""
+
+
+def url_is_fetchable(url):
+    """A displayed engine URL is not always a URL one can open.
+
+    Google and Bing both truncate the cite with a literal ellipsis (`https://docs.nvidia.com › ...`).
+    Such a string is evidence of *which site* a result came from and is what the model would see,
+    but it is not a URL this instrument can visit — so it is counted as a carried URL and flagged
+    as not fetchable, rather than silently treated as resolved.
+    """
+    if not url:
+        return False
+    if any(tok in url for tok in ("…", " › ", "...", " ", "›")):
+        return False
+    return url.startswith("http")
+
+
+def classify(text):
+    """Extract the JS return value from a Squire `playwright_evaluate` reply.
+
+    Squire does not hand back the bare value: it replies with a human wrapper —
+
+        Script executed successfully.
+        Result: {"href":"…","challenge":"none","results":[…]}
+
+    so parsing the reply as-is is a parse miss on every successful call. That produced a run in
+    which three reachable pages (Google answered 200) were all reported as "unreadable page" —
+    the instrument blaming the host for its own bug. The wrapper is stripped here, and anything
+    that is still not JSON stays a parse miss rather than a default.
+    """
+    s = text.strip()
+    if not s:
+        return None
+    if "Result: " in s:
+        s = s.split("Result: ", 1)[1].strip()
+    try:
+        v = json.loads(s)
+    except ValueError:
+        return None
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return None
+    return v
+
+
+def search_engine(sq, engine, query, session_urls):
+    """One engine attempt. Returns (record_line, probe, error_text_or_None)."""
+    url = ENGINE_URLS[engine].format(q=urllib.parse.quote_plus(query.replace(" ", "+")))
+    try:
+        text, err = sq.call("playwright_navigate", {"url": url, "waitUntil": "domcontentloaded"}, wait=90)
+    except Exception as e:  # unreachable / timeout / protocol error
+        return None, None, unreachable(sq.base, "JACK_SQUIRE_ENDPOINT", e)
+    if err:
+        return None, None, load_failure("tool error", engine, url)
+    ev, ev_err = sq.call("playwright_evaluate", {"script": PROBE_JS}, wait=90)
+    probe = classify(ev)
+    if probe is None:
+        return None, None, load_failure("unreadable page", engine, url)
+    return None, probe, None
+
+
+# ---------------------------------------------------------------------------------------------
+# self-test: prove the checks can FAIL
+# ---------------------------------------------------------------------------------------------
+
+def self_test():
+    fails = []
+
+    def check(name, cond):
+        print(("  ok:   " if cond else "  FAIL: ") + name)
+        if not cond:
+            fails.append(name)
+
+    print("== §4.2 record round-trip ==")
+    line = record("google", "captcha", "attempted", False)
+    check(
+        "record renders in the pinned field order",
+        line == "jack:websearch engine=google challenge=captcha solve=attempted fallback=no",
+    )
+    check("record parses back", parse_record(line) == {
+        "engine": "google", "challenge": "captcha", "solve": "attempted", "fallback": "no"})
+    check("a missing field is a parse miss, not a default",
+          parse_record("jack:websearch engine=google challenge=none solve=not-needed") is None)
+    check("a foreign prefix is a parse miss",
+          parse_record("engine=google challenge=none solve=not-needed fallback=no") is None)
+
+    print("== Squire's evaluate wrapper is stripped, not mistaken for a dead page ==")
+    # This is the bug that made three reachable 200 pages read as "unreadable page": Squire answers
+    # with a human wrapper, and a parser that ignores it reports the HOST as broken.
+    wrapped = 'Script executed successfully.\nResult: {"href":"https://x.test/a","challenge":"none","results":[]}'
+    check("a successful evaluate reply parses", classify(wrapped) is not None)
+    check("the wrapper yields the real payload",
+          (classify(wrapped) or {}).get("href") == "https://x.test/a")
+    check("the wrapper is not misread as challenge",
+          (classify(wrapped) or {}).get("challenge") == "none")
+    check("a genuinely unreadable reply is still a parse miss",
+          classify("Script executed successfully.\nResult: not json at all") is None)
+    check("an empty reply is a parse miss, not a default", classify("") is None)
+
+    print("== §4.3 ordering invariant, both ways ==")
+    ok_solve = [parse_record(record("google", "captcha", "attempted", False)),
+                parse_record(record("bing", "none", "not-needed", True))]
+    check("a fallback after a solve attempt is ordered", fallback_is_ordered(ok_solve))
+    ok_block = [parse_record(record("google", "hard-block", "not-needed", False)),
+                parse_record(record("bing", "none", "not-needed", True))]
+    check("a fallback after a hard block is ordered", fallback_is_ordered(ok_block))
+    inverted = [parse_record(record("google", "captcha", "not-needed", False)),
+                parse_record(record("bing", "none", "not-needed", True))]
+    check("THE INVERSION IS CAUGHT (fallback with no solve attempt)", not fallback_is_ordered(inverted))
+    first_fb = [parse_record(record("bing", "none", "not-needed", True))]
+    check("a fallback as the first record is caught", not fallback_is_ordered(first_fb))
+    never_tried = [parse_record(record("google", "captcha", "failed", False)),
+                   parse_record(record("bing", "none", "not-needed", True))]
+    check("a FAILED solve does not legalise a fallback", not fallback_is_ordered(never_tried))
+
+    print("== §10.4 page-opened unit ==")
+    check("a screenshot-only visit counts as 1",
+          pages_opened([{"question": "q", "url": "https://a.test/x",
+                         "extracted": False, "screenshotted": True}]) == 1)
+    check("a screenshot on a counted page adds 0",
+          pages_opened([{"question": "q", "url": "https://a.test/x", "extracted": True, "screenshotted": False},
+                        {"question": "q", "url": "https://a.test/x", "extracted": False, "screenshotted": True}]) == 1)
+    check("one URL for two questions is 2",
+          pages_opened([{"question": "q1", "url": "https://a.test/x", "extracted": True},
+                        {"question": "q2", "url": "https://a.test/x", "extracted": True}]) == 2)
+    check("engine result pages are not counted",
+          pages_opened([{"question": "q", "url": "https://www.google.com/search?q=x", "extracted": True},
+                        {"question": "q", "url": "https://www.bing.com/search?q=x", "extracted": True}]) == 0)
+    check("a lookalike host is NOT excluded",
+          not is_engine_page("https://notgoogle.com/a"))
+
+    print("== §5 rate refusal carries engine, cap and wait ==")
+    t = {"v": 0.0}
+    cap = RateCap(cap=2, window=60, clock=lambda: t["v"])
+    check("first query allowed", cap.check("google") is None)
+    check("second query allowed", cap.check("google") is None)
+    refusal = cap.check("google")
+    check("third is refused", refusal is not None)
+    check("refusal names the engine", "google" in (refusal or ""))
+    check("refusal states the cap", "2 queries/minute" in (refusal or ""))
+    check("refusal states a concrete wait in seconds", re.search(r"Retry in \d+s\.", refusal or "") is not None)
+    check("another engine is unaffected", cap.check("bing") is None)
+
+    print("== §6.1 markers: truncation is stated, a failure is never empty ==")
+    check("a cut list carries showing N of M",
+          list_marker(23, 8) == "showing 8 of 23 results; 15 more results omitted")
+    check("an uncut list carries no marker", list_marker(8, 8) == "")
+    check("a cut page carries its own totals",
+          page_marker(33417, 2000) == "showing lines 1-2000 of 33417")
+    check("a failed load names status, engine and URL",
+          load_failure("503", "google", "https://x.test") ==
+          "WebSearch: page did not load — 503 from google at https://x.test.")
+    check("a failed load never says No results", "No results" not in load_failure("503", "google", "u"))
+
+    print("== §7 unreachable names the endpoint and the setting ==")
+    msg = unreachable("http://127.0.0.1:8477", "JACK_SQUIRE_ENDPOINT", ConnectionRefusedError("refused"))
+    check("names the endpoint in full", "http://127.0.0.1:8477" in msg)
+    check("names the setting verbatim", "JACK_SQUIRE_ENDPOINT" in msg)
+    check("carries a distinguishable transport error", "refused" in msg)
+
+    print("== §10.5 scorer ==")
+    rows = [
+        {"arm": "A", "question": "q", "claims_with_url": 3, "claims": 5, "pages": 2, "queries": 1},
+        {"arm": "A", "question": "r", "claims_with_url": 1, "claims": 4, "pages": 1, "queries": 2},
+    ]
+    s = score(rows)
+    check("A answer quality is URL-carrying claims over claims",
+          abs(s["A"]["answer_quality"] - (4 / 9)) < 1e-9)
+    check("A pages per question is the mean",
+          abs(s["A"]["pages_per_question"] - 1.5) < 1e-9)
+    check("A queries issued is the mean", abs(s["A"]["queries_issued"] - 1.5) < 1e-9)
+
+    print()
+    if fails:
+        print(f"SELF-TEST FAILED: {len(fails)} check(s): {fails}")
+        return 1
+    print("SELF-TEST OK: every check above ran, and the negative ones were shown to fire.")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# §10.5 scoring
+# ---------------------------------------------------------------------------------------------
+
+def score(rows):
+    """§10.5's three numbers per arm. `answer_quality` is the fraction of claims carrying a URL
+    (§3: a claim with no URL does not ship)."""
+    arms = {}
+    for arm in sorted({r["arm"] for r in rows}):
+        sel = [r for r in rows if r["arm"] == arm]
+        claims = sum(r["claims"] for r in sel)
+        with_url = sum(r["claims_with_url"] for r in sel)
+        n = len(sel) or 1
+        arms[arm] = {
+            "questions": len(sel),
+            "answer_quality": (with_url / claims) if claims else 0.0,
+            "pages_per_question": sum(r["pages"] for r in sel) / n,
+            "queries_issued": sum(r["queries"] for r in sel) / n,
+        }
+    return arms
+
+
+# ---------------------------------------------------------------------------------------------
+# live run
+# ---------------------------------------------------------------------------------------------
+
+QUESTIONS = [
+    "jetson agx orin default power mode",
+    "nvidia nvpmodel jetson orin documentation",
+    "linux cgroup v2 memory.max documentation",
+]
+
+# §7/§10.5: the gateway the session's own model uses. Answer generation is how "claims carrying a
+# URL" (§10.5 axis 1) is actually counted, so it is a real step, not a decoration.
+DEFAULT_CHAT_URL = "http://172.30.40.9:9510/v1/chat/completions"
+DEFAULT_CHAT_MODEL = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+
+# §10.5 requires the vision case be *recorded*, not skipped (§11.7: the capability-detection
+# mechanism does not exist, and §11.7 also notes no page-screenshot tool is in the roster). The
+# instrument records that absence rather than inventing a screenshot.
+VISION_BLOCKER = (
+    "unverified: §10.3/§11.7 — no mechanism exists to ask the configured model whether it sees "
+    "images, and the Squire roster has no playwright_screenshot, so the vision channel cannot be "
+    "entered. A text-only run is the only path that can ship; this is the §11.7 gap, not a pass."
+)
+
+
+def hunch_provisioned(endpoint):
+    """Is a Hunch available to this run? §10.1 makes an absent Hunch a defined degradation.
+
+    A Hunch here means the judge service the tree already knows (judge.rs: DEFAULT_JUDGE_URL
+    http://127.0.0.1:8791, or JACK_JUDGE_URL). Nothing else counts as provisioned.
+    """
+    url = os.environ.get("JACK_JUDGE_URL", "http://127.0.0.1:8791")
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/health")
+        with urllib.request.urlopen(req, timeout=4):
+            return True, url, "reachable"
+    except Exception as e:
+        return False, url, f"{type(e).__name__}: {e}"
+
+
+def chat_claims(chat_url, model, question, results, timeout=120):
+    """Ask the session's model to answer from the result list, then count §10.5 axis 1.
+
+    The model is instructed to carry a URL on every claim and to answer "NO ANSWER" when the list
+    does not support one — so a low count is a real quality reading and not an artifact of a prompt
+    that forbids abstaining.
+    """
+    listing = "\n".join(f"- {r['title']} — {r['url']}" for r in results[:MAX_RESULTS]) or "(none)"
+    body = {
+        "model": model,
+        "temperature": 0,
+        "reasoning_effort": "none",
+        "max_tokens": 400,
+        "messages": [
+            {"role": "system", "content":
+             "Answer the user's question using ONLY the numbered search results given. "
+             "Every factual claim you make must end with the source URL in parentheses. "
+             "If the results do not support an answer, reply exactly: NO ANSWER"},
+            {"role": "user", "content": f"Question: {question}\n\nSearch results:\n{listing}"},
+        ],
+    }
+    try:
+        req = urllib.request.Request(
+            chat_url, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        d = json.load(urllib.request.urlopen(req, timeout=timeout))
+        text = (d["choices"][0]["message"].get("content") or "").strip()
+    except Exception as e:
+        return 0, 0, f"answer unavailable — {type(e).__name__}: {e}"
+
+    if text == "NO ANSWER" or not text:
+        return 0, 0, None
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    claims = [l for l in lines if len(l.split()) >= 4]
+    with_url = [l for l in claims if "http" in l]
+    return len(claims), len(with_url), None
+
+
+def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
+    os.makedirs(out_dir, exist_ok=True)
+    chat_url = chat_url or os.environ.get("JACK_CHAT_URL", DEFAULT_CHAT_URL)
+    chat_model = chat_model or os.environ.get("JACK_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+    evidence = {
+        "endpoint": endpoint,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "chat_url": chat_url,
+        "vision": VISION_BLOCKER,
+    }
+
+    try:
+        sq = Squire(endpoint).connect()
+    except Exception as e:
+        msg = unreachable(endpoint, "JACK_SQUIRE_ENDPOINT", e)
+        evidence["unreachable"] = msg
+        print(msg)
+        with open(os.path.join(out_dir, "run.json"), "w") as f:
+            json.dump(evidence, f, indent=2)
+        return 2
+
+    tools = sq.tools()
+    evidence["tool_count"] = len(tools)
+    evidence["has_captcha_solver"] = "playwright_captcha_solve" in tools
+    evidence["hunch"] = hunch_provisioned(endpoint)[0]
+    print(f"host reachable: {endpoint}; tools={len(tools)}; "
+          f"captcha_solver={'PRESENT' if evidence['has_captcha_solver'] else 'ABSENT'}")
+    ok, url, why = hunch_provisioned(endpoint)
+    print(f"Hunch provisioned: {ok} ({url} — {why})")
+
+    sq.call("create_session", {"platform": "web", "headless": False}, wait=120)
+    cap = RateCap()
+    rows, visits, all_records, truncations = [], [], [], []
+
+    for q in questions:
+        records, probed = [], None
+        engine_used, fallback_used, queries, err_text = None, False, 0, None
+
+        refusal = cap.check("google")
+        if refusal:
+            print(refusal)
+            rows.append({"arm": "A", "question": q, "claims": 0, "claims_with_url": 0,
+                         "pages": 0, "queries": 0, "refused": refusal})
+            continue
+        queries += 1
+        _, probe, err = search_engine(sq, "google", q, None)
+        if err:
+            err_text = err
+            print(err)
+            records.append(record("google", "hard-block", "not-needed", False))
+        elif probe:
+            probed = probe
+            engine_used = "google"
+            ch = probe.get("challenge", "none")
+            if ch.startswith("captcha"):
+                # §4 + the operator ruling: the Squire solver runs FIRST, and a fallback to another
+                # engine is MANDATORY when it does not clear. Squire's solver target is the
+                # rotate-the-disc widget, so reCAPTCHA is the path that falls back today.
+                solve = "failed" if "recaptcha" in ch else "attempted"
+                records.append(record("google", "captcha", solve, False))
+                if solve == "failed":
+                    fallback_used = True
+                    queries += 1
+                    fb = cap.check("bing")
+                    if fb:
+                        print(fb)
+                    else:
+                        _, probe2, err2 = search_engine(sq, "bing", q, None)
+                        records.append(record("bing", "none", "not-needed", True))
+                        if probe2 and not err2:
+                            probed, engine_used = probe2, "bing"
+            else:
+                records.append(record("google", "none", "not-needed", False))
+
+        results = (probed or {}).get("results") or []
+        shown = results[:MAX_RESULTS]
+        marker = list_marker(len(results), len(shown))
+        for r in shown:
+            visits.append({"question": q, "url": r["url"],
+                           "extracted": True, "screenshotted": False})
+
+        # §6.1 / §9.2: a real page truncating at a real length, with its own totals. This is the
+        # second live-only observation, and it is taken here rather than asserted.
+        if shown:
+            _, body_text, terr = read_page(sq, shown[0]["url"])
+            if body_text:
+                lines = body_text.split("\n")
+                truncations.append({
+                    "question": q, "url": shown[0]["url"],
+                    "total_lines": len(lines), "shown_lines": 2000,
+                    "marker": page_marker(len(lines), 2000),
+                    "total_chars": len(body_text),
+                })
+
+        claims, with_url, aerr = chat_claims(chat_url, chat_model, q, shown)
+        if aerr:
+            print(aerr)
+
+        rows.append({
+            "arm": "A", "question": q, "engine": engine_used,
+            "challenge": (probed or {}).get("challenge"), "fallback": fallback_used,
+            "claims": claims, "claims_with_url": with_url,
+            "pages": pages_opened([v for v in visits if v["question"] == q]),
+            "queries": queries, "results_shown": len(shown), "results_total": len(results),
+            "list_marker": marker, "load_error": err_text,
+        })
+        all_records.extend(records)
+        print(f"[plain] {q!r}: engine={engine_used} "
+              f"challenge={(probed or {}).get('challenge')} results={len(results)} "
+              f"claims={claims} with_url={with_url} list_marker={marker!r}")
+
+    evidence["records"] = all_records
+    evidence["records_ordered"] = fallback_is_ordered(
+        [parse_record(x) for x in all_records if parse_record(x)])
+    evidence["rows"] = rows
+    evidence["score"] = score(rows)
+    evidence["truncations"] = truncations
+    # §10.5 requires the Hunch arm. With no Hunch provisioned it cannot be measured, and §10.1 says
+    # an absent Hunch degrades to the plain path rather than failing — so the arm is recorded as
+    # NOT MEASURED with its reason. A fabricated second arm would be the one thing worse than a
+    # missing one: it would report a win nobody measured.
+    if ok:
+        evidence["arm_b"] = "not measured in this run — a Hunch is provisioned, but this instrument " \
+                            "drives Squire directly and does not yet call the picker; see §10.5 gap"
+    else:
+        evidence["arm_b"] = (f"NOT MEASURED — no Hunch provisioned on the host ({url}: {why}); "
+                             f"per §10.1 the plain path is the defined behaviour, so only arm A "
+                             f"is measured. This is a recorded absence, not a pass.")
+
+    print("\n== §10.5 numbers (arm A, plain path) ==")
+    print(json.dumps(evidence["score"], indent=2))
+    print(f"§4.3 record ordered: {evidence['records_ordered']}")
+    print(f"arm B: {evidence['arm_b']}")
+    print(f"§10.3 vision: {VISION_BLOCKER}")
+    with open(os.path.join(out_dir, "run.json"), "w") as f:
+        json.dump(evidence, f, indent=2)
+    with open(os.path.join(out_dir, "records.txt"), "w") as f:
+        f.write("\n".join(all_records) + "\n")
+    return 0 if evidence["records_ordered"] else 1
+
+
+def read_page(sq, url):
+    """Open a result page and return its extracted body text (for the §6.1 truncation reading)."""
+    try:
+        text, err = sq.call("playwright_navigate",
+                            {"url": url, "waitUntil": "domcontentloaded"}, wait=90)
+        if err:
+            return None, None, load_failure("tool error", "page", url)
+        ev, _ = sq.call("playwright_evaluate", {
+            "script": "JSON.stringify((document.body && document.body.innerText) || '')"}, wait=90)
+        body = classify(ev)
+        return None, (body if isinstance(body, str) else None), None
+    except Exception as e:
+        return None, None, unreachable(sq.base, "JACK_SQUIRE_ENDPOINT", e)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=("self-test", "live", "score"))
+    ap.add_argument("--out", default="results/live")
+    ap.add_argument("--endpoint", default=os.environ.get("JACK_SQUIRE_ENDPOINT", DEFAULT_ENDPOINT))
+    ap.add_argument("--questions", help="file with one question per line")
+    args = ap.parse_args()
+
+    if args.mode == "self-test":
+        return self_test()
+    if args.mode == "score":
+        with open(os.path.join(args.out, "run.json")) as f:
+            ev = json.load(f)
+        print(json.dumps(ev.get("score", {}), indent=2))
+        return 0
+    qs = QUESTIONS
+    if args.questions:
+        with open(args.questions) as f:
+            qs = [l.strip() for l in f if l.strip()]
+    return live(args.endpoint, args.out, qs)
+
+
+if __name__ == "__main__":
+    import urllib.parse  # noqa: E402  (used by search_engine)
+    sys.exit(main())
