@@ -3474,6 +3474,51 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     }
 }
 
+/// Is this key event the Enter key (#553)?
+///
+/// This is deliberately the single place that answers "did the human press Enter", because the
+/// composer's pinned submit binding must not depend on a component comparison repeated in two
+/// places. `shift` is NOT part of the test: `shift+Enter` is the multiline newline (T-11) and the
+/// Submit arm branches on the modifier itself — excluding it here would turn a newline into a
+/// plain submit.
+///
+/// A note on other "shapes", so this never gets re-litigated from assumption: crossterm 0.28.1
+/// already normalises the wire forms before the reader sees them. A bare `\r` parses to
+/// `KeyCode::Enter` outright (`event/sys/unix/parse.rs:92`), and in raw mode `\n` is deliberately
+/// NOT Enter — it becomes `ctrl+j` (`parse.rs:95-101`, upstream issue #371). So there is no CR/LF
+/// `KeyCode::Char` event to claim here, and this predicate does not pretend to handle one.
+fn is_enter_key(code: crossterm::event::KeyCode) -> bool {
+    matches!(code, crossterm::event::KeyCode::Enter)
+}
+
+/// Resolve one keystroke to the composer action it performs, consulting the live table (#77, T-49)
+/// and restoring the one binding that is pinned rather than data (#553).
+///
+/// The table is the authority for every key it answers for. What it may not do is turn `Enter` into
+/// a no-op: `Enter` is the composer's pinned submit binding (module doc, spec §6), so when the table
+/// resolves nothing for it, Enter submits anyway. That is the reported bug — a table state with no
+/// `enter` row (a `null` unbind, a partial table) left `mapped_key` set, because Enter always
+/// translates, but resolved to no action, so the reader fell into its
+/// `None if mapped_key.is_some()` arm and did nothing while the typed text sat in the composer.
+/// A concurrently-reported "Return" that still resolved worked, which is the other half of the
+/// report.
+///
+/// The trade-off is declared rather than hidden: after this, there is no table state in which
+/// Enter submits nothing — including `submit: null`. An empty composer is harmless (both the idle
+/// and busy submit paths drop it), so the cost of that guarantee is small; a lane silently losing a
+/// typed prompt is not.
+fn composer_action(
+    keymap: &jack_tui::Keymap,
+    code: crossterm::event::KeyCode,
+    mods: crossterm::event::KeyModifiers,
+) -> Option<ComposerKey> {
+    match to_keymap_key(keymap, code, mods).and_then(|k| keymap.composer(k)) {
+        Some(action) => Some(action),
+        None if is_enter_key(code) => Some(ComposerKey::Submit),
+        None => None,
+    }
+}
+
 /// Translate a crossterm key event to the pure keymap's [`Key`] (#77, T-49), so the key reader
 /// consults the same live table the session installed.
 ///
@@ -3481,6 +3526,10 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
 /// for one, the reader treats it as unbound and it does nothing. Character keys translate only when
 /// the table actually binds them (a default binding, or a user override such as `ctrl+g`), so
 /// ordinary text and scroll/edit keys still return `None` and are handled raw by the caller.
+///
+/// #553 is the exception to the *swallowing*, not to the translation: `Enter` is the composer's
+/// pinned submit binding (module doc, spec §6), so [`composer_action`] restores it when the table
+/// resolves nothing rather than letting it become a no-op. See [`is_enter_key`].
 fn to_keymap_key(
     keymap: &jack_tui::Keymap,
     code: crossterm::event::KeyCode,
@@ -3490,8 +3539,12 @@ fn to_keymap_key(
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let alt = mods.contains(KeyModifiers::ALT);
     let shift = mods.contains(KeyModifiers::SHIFT);
+    // #553: Enter is recognised by ONE predicate, shared with the fallback at the composer match,
+    // so the translation and the resolution can never disagree about what counts as Enter.
+    if is_enter_key(code) {
+        return Some(Key::ENTER);
+    }
     let named = match code {
-        KeyCode::Enter => Some(Key::ENTER),
         KeyCode::Esc => Some(Key::ESC),
         KeyCode::BackTab => Some(Key::SHIFT_TAB),
         KeyCode::Tab if shift => Some(Key::SHIFT_TAB),
@@ -3905,7 +3958,15 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     // the composer caret/scroll story (T-10, #202).
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     let mapped_key = to_keymap_key(&keymap, key.code, key.modifiers);
-                    match mapped_key.and_then(|k| keymap.composer(k)) {
+                    // #553: `Enter` is the composer's pinned submit binding (module doc, spec §6),
+                    // so a table that does not answer for it must not turn it into a no-op. A table
+                    // that MOVES submit (`submit: "ctrl+m"`) is honoured inside `composer_action` —
+                    // the row hit wins. What that restores is only the absence: no submit row at
+                    // all (a `null` unbind, or a state the table never covered), which used to fall
+                    // through the `None if mapped_key.is_some()` arm below and do nothing while the
+                    // typed text sat in the composer.
+                    let action = composer_action(&keymap, key.code, key.modifiers);
+                    match action {
                         // #358: `Enter` on an EMPTY composer belongs to the focused block. With a
                         // text buffer Enter still submits — the focused block never eats a turn.
                         Some(ComposerKey::Submit)
@@ -4863,5 +4924,55 @@ mod tests {
         );
         // An empty name is a usage error, not a switch to "".
         assert!(choose_model("   ", &available, "model-a").is_err());
+    }
+
+    /// #553: Enter is the composer's pinned submit binding, so a live table that resolves NOTHING
+    /// for it must not turn it into a no-op. This is the reported bug in one assertion: with the
+    /// `submit` row unbound (`"submit": null`), Enter still translated to `Key::ENTER` — named keys
+    /// always translate — and then resolved to no action, so the reader's
+    /// `None if mapped_key.is_some()` arm swallowed it and the typed text sat in the composer.
+    #[test]
+    fn enter_submits_even_when_the_table_has_no_submit_row() {
+        let mut keymap = jack_tui::Keymap::default();
+        keymap.unbind_composer(ComposerKey::Submit);
+        assert_eq!(
+            keymap.composer(Key::ENTER),
+            None,
+            "precondition: this table resolves nothing for Enter"
+        );
+        assert_eq!(
+            composer_action(
+                &keymap,
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE
+            ),
+            Some(ComposerKey::Submit),
+            "Enter is pinned to submit, so it must still submit with no submit row (#553)"
+        );
+    }
+
+    /// #553: the fallback belongs to Enter alone. A key the table does not bind stays unbound, so
+    /// typing and the raw editing keys are not claimed by the fix.
+    #[test]
+    fn the_enter_fallback_does_not_claim_other_keys() {
+        let keymap = jack_tui::Keymap::default();
+        assert_eq!(
+            composer_action(
+                &keymap,
+                crossterm::event::KeyCode::Char('q'),
+                crossterm::event::KeyModifiers::NONE
+            ),
+            None,
+            "an unbound character must not resolve to a composer action"
+        );
+        assert_eq!(
+            composer_action(
+                &keymap,
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE
+            ),
+            Some(ComposerKey::Submit),
+            "the default table still submits on Enter"
+        );
     }
 }

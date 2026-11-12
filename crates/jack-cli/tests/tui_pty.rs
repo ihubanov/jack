@@ -13206,3 +13206,72 @@ fn gate93_remapped_completion_action_completes_and_tab_goes_inert() {
         sess.composer_row()
     );
 }
+
+// ---------------------------------------------------------------------------
+// #553 — Enter on a busy pane must always queue, never leave the text in the composer.
+//
+// The queue path was already correct (the #379 fix): a mid-turn `Submit` enqueues and emits the
+// "queued" notice. The loss happened BEFORE it, in the key reader. "Named keys always translate:
+// if the live table has no action for one, the reader treats it as unbound and it does nothing."
+// Enter is the one binding the module doc pins (spec §6), so a table that resolves nothing for it
+// turned the pinned key into a no-op: the text stayed in the composer, no `Submit` was sent, no
+// notice appeared. The reporter saw the same physical key work when it arrived "as Return", which
+// is the same claim from the other side — the pane depended on a keymap lookup for its one pinned
+// binding.
+//
+// This gate drives the defect through the LIVE READER, which the unit test
+// (`enter_submits_even_when_the_table_has_no_submit_row`) cannot: the table is emptied of `submit`
+// in the user's own settings layer, then a real keystroke must still submit.
+//
+// **Non-coverage:** the busy-pane half is gate11/the #379 gate (a mid-turn submit queues and
+// reaches the next request); this gate pins the resolution for the UNBOUND table, which is the
+// mechanism that dropped the key. A `submit: "ctrl+m"` remap is not driven — after this fix Enter
+// submits in every table state, so there is no state left for a remap to make Enter inert.
+#[test]
+fn gate95_enter_submits_when_the_table_has_no_submit_row() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // The user unbinds submit outright: `"submit": null` removes every key for the action.
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"keybindings":{"composer":{"submit":null}}}"#,
+    )
+    .expect("write the keybinding settings layer");
+    let base = serve_seq(vec![text_turn_body("T553_SUBMITTED")]);
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // Type a prompt one byte at a time (`a_single_multi-byte write races the key reader`, the way
+    // gate11 types), then press Enter.
+    const TYPED: &str = "T553_PROMPT";
+    for b in TYPED.bytes() {
+        sess.send(&[b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row().contains(TYPED)),
+        "the typed prompt never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+
+    // (1) The text LEFT the composer. This is the reported symptom: before the fix Enter resolved
+    //     to nothing, so the row kept the text and no turn ever started.
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_row().contains(TYPED)),
+        "Enter left the text in the composer with no `submit` row in the table (#553) — the pinned \
+         binding became a no-op; composer row = {:?}",
+        sess.composer_row()
+    );
+
+    // (2) A turn actually ran, so the keystroke reached the driver rather than being swallowed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("T553_SUBMITTED")),
+        "Enter emptied the composer but no turn reached the model (#553):\n{}",
+        sess.grid_text()
+    );
+}
