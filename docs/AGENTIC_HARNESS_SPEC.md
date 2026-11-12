@@ -126,7 +126,7 @@ Inspect the last assistant message:
 
 - **Prompt-too-long:** first drain staged context-collapses (cheap, guarded against double-retry); else one reactive compaction; else surface the error and terminate. Deliberately does **not** run stop hooks (running them on a non-response creates an error→hook→retry spiral).
 - **Oversized media:** reactive compaction with image-stripping, single-shot.
-- **Degenerate output:** force one compaction and retry; a second degeneration surfaces instead of looping.
+- **Degenerate output:** detect it, discard the reply from the conversation **and never write it to memory**, then retry once; if the retry is also degenerate, stop the turn with a visible error. Discarded replies are logged for debugging. Deliberately does **not** compact, collapse or snip (operator ruling 2026-11-12, #380 note 28459 — replacing "force one compaction", which resolved to the `WONT` H-04; `docs/spec/core/post-stream-recovery-degenerate.md`).
 - **Output-token-limit:** if the capped default output limit (8,000) was in use, retry the same request once at an escalated limit (64,000) with no extra turn (this escalation is flag-gated, and skipped when an output-token limit is set by configuration); otherwise inject a "resume mid-thought, break work into smaller pieces" message and retry, up to 3 attempts; then surface the error.
 - Any other API error: skip stop hooks, terminate cleanly (the model simply produced nothing actionable).
 
