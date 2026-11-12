@@ -321,7 +321,7 @@ pub fn classify(
         lowered.is_empty() || lowered == "english" || lowered == "en"
     });
     if english_session {
-        let alpha = trimmed.chars().filter(char::is_alphabetic).count();
+        let alpha = trimmed.chars().filter(|c| c.is_alphabetic()).count();
         if alpha >= LANGUAGE_MIN_ALPHA_CHARS && non_latin_share(trimmed) >= NON_LATIN_SHARE_PERCENT
         {
             return Some(DegenerateClass::WrongLanguage);
