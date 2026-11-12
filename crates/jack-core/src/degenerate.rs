@@ -68,9 +68,7 @@ impl DegenerateClass {
     #[must_use]
     pub fn plain_english(self) -> &'static str {
         match self {
-            Self::WrongLanguage => {
-                "the model answered in a language the session does not use"
-            }
+            Self::WrongLanguage => "the model answered in a language the session does not use",
             Self::RepetitionLoop => "the model repeated itself without answering",
             Self::StraySpecialTokens => {
                 "the reply contained raw chat-template control tokens instead of an answer"
@@ -324,8 +322,7 @@ pub fn classify(
     });
     if english_session {
         let alpha = trimmed.chars().filter(char::is_alphabetic).count();
-        if alpha >= LANGUAGE_MIN_ALPHA_CHARS
-            && non_latin_share(trimmed) >= NON_LATIN_SHARE_PERCENT
+        if alpha >= LANGUAGE_MIN_ALPHA_CHARS && non_latin_share(trimmed) >= NON_LATIN_SHARE_PERCENT
         {
             return Some(DegenerateClass::WrongLanguage);
         }
@@ -453,7 +450,12 @@ mod tests {
     #[test]
     fn a_short_repeated_answer_is_not_a_loop() {
         assert_eq!(
-            classify(&text("No. No. No."), Some(&StopReason::EndTurn), None, false),
+            classify(
+                &text("No. No. No."),
+                Some(&StopReason::EndTurn),
+                None,
+                false
+            ),
             None
         );
     }
@@ -472,7 +474,8 @@ mod tests {
     /// tool-call syntax from being discarded.
     #[test]
     fn prose_about_markup_is_not_a_leak() {
-        let blocks = text("The markers `</invoke>` and `</calls>` are not chat-template sentinels.");
+        let blocks =
+            text("The markers `</invoke>` and `</calls>` are not chat-template sentinels.");
         assert_eq!(
             classify(&blocks, Some(&StopReason::EndTurn), None, false),
             None

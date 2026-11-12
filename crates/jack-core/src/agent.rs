@@ -13053,7 +13053,10 @@ mod tests {
             "an empty turn must NOT report subtype success"
         );
         assert_ne!(verdict.exit_code(), 0, "an empty turn must exit non-zero");
-        assert_eq!(verdict.failure_reason(), Some(EmptyTurn::NoContent.reason()));
+        assert_eq!(
+            verdict.failure_reason(),
+            Some(EmptyTurn::NoContent.reason())
+        );
 
         // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
         // causes are distinguishable (the bug that cost a night of clean-container triage).
@@ -13247,13 +13250,15 @@ mod tests {
                 .with_script(text_turn(DEGENERATE_TEXT))
                 .with_script(text_turn(GOOD_TEXT)),
         );
-        let agent = agent(provider.clone())
-            .with_memory_capture(MemoryCapture::new(
-                Arc::new(RecordingSink(Arc::clone(&stored))),
-                "project.test",
-            ));
+        let agent = agent(provider.clone()).with_memory_capture(MemoryCapture::new(
+            Arc::new(RecordingSink(Arc::clone(&stored))),
+            "project.test",
+        ));
 
-        let result = agent.run(user_prompt("where is the setting?")).await.unwrap();
+        let result = agent
+            .run(user_prompt("where is the setting?"))
+            .await
+            .unwrap();
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
 
         let stored = stored.lock_ok().clone();
@@ -13347,7 +13352,10 @@ mod tests {
             "the user must be told the reply was unusable: {notices:?}"
         );
         let verdict = result.verdict("stub-model");
-        assert!(!verdict.is_success(), "a double-degenerate turn is no success");
+        assert!(
+            !verdict.is_success(),
+            "a double-degenerate turn is no success"
+        );
         assert_eq!(verdict.subtype(), "error");
         assert_eq!(
             verdict,
