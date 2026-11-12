@@ -905,6 +905,22 @@ stays — an absent endpoint must never read as a pass. The gate remains the int
 run by hand, and it must be documented as requiring an endpoint so nobody outside mistakes its
 absence for a defect.
 
+### Corrections to the count in this ruling
+
+One figure above is stale and is corrected here rather than rewritten, so the record of what was
+decided — and when — stays intact. **`container_image` is NOT derivable, so the number is FIVE, not
+six.** At the time of this ruling it was believed derivable from the pipeline that built the
+artifact; it cannot be, because the only image name the drift job can see is the runner's
+`DEFAULT_IMAGE`, a mutable TAG that can never equal the resolved digest while `image_digest()` needs
+an engine the drift job does not have. It therefore joins `nonce` as a MEASURED (manual) field:
+**five generated + two manual** (#198 flaw 3; `ops/m8-evidence-generate.py:2`, `:4-5`, `:32` all say
+five).
+
+The sixth field named above, `container_image`, is still required in the file — it is just measured
+by the A5 gate rather than derived from git, exactly like `nonce`. Nothing else in this ruling
+changes: the portable half still gates, A0 still hard-fails on an absent endpoint, and the live-turn
+gate stays internal-only.
+
 **Status: RULED.** Recorded against #198; #196 and #197 remain prerequisites — they are the
 deadlock, and generation prevents staleness arising without unlocking it once it exists.
 

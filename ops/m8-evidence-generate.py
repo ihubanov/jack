@@ -78,12 +78,31 @@ import sys
 import tempfile
 
 EVIDENCE = "docs/gates/m8-clean-container-gate.evidence"
+HEADER = """# #97 clean-container gate — last PASS evidence. REGENERATED, not hand-maintained (#198).
+#
+# The former m8-gate-staleness check (ops/m8_gate_staleness.sh, deleted 2026-10-29) read this file
+# for a `verdict_runner_sha` field. That field was never a real evidence field, so the check could
+# only ever report INDETERMINATE and no regeneration could green it; it was removed rather than
+# regenerated. This file remains the clean-container gate's evidence record; the live consumers are
+# `m8-evidence-drift` (`--check --only git`) and `m8-evidence-staleness` (`--check --only artifact`).
+#
+# DO NOT HAND-EDIT THIS FILE. FIVE of the seven values below are derivable from the pipeline that
+# built the artifact (gate_sha, artifact, artifact_sha256, artifact_source_sha, gate_runner_sha).
+# `nonce` and `container_image` are MEASURED and never derived: `nonce` requires the live A5 turn,
+# and `container_image` is the RESOLVED digest only a container engine can produce. Hand-maintaining
+# a mirror of a moving target is what produced THREE staleness events in one hour on 2026-10-14 —
+# see #198 for the generate-and-drift-check design, and #196/#197 for why a stale value could not
+# be fixed at all.
+#
+"""
+
 # Axis 1: the release surface whose newest change `gate_sha` must descend from.
 SUBJECT_FILES = ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing"]
 # Axis 2: the gate runner whose newest commit is the `gate_runner_sha` value.
 RUNNER_FILES = ["ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh"]
 # The five fields this script owns. `nonce`, `container_image` (both MEASURED by the gate — see
-# below) and any prose are left EXACTLY as committed.
+# below) and the per-run notes after the keys are left EXACTLY as committed. The CONTRACT HEADER
+# above the first key is owned too, so a stale header can never survive a regeneration (#198).
 GENERATED = (
     "gate_sha",
     "artifact",
@@ -217,14 +236,15 @@ def derive(root: pathlib.Path, commit: str, include_artifact: bool = True) -> di
 
 
 def render(committed: str, fields: dict[str, str]) -> str:
-    """Replace ONLY the generated fields; comments, `nonce`, `container_image` and the rest are untouched."""
-    out = []
-    for line in committed.splitlines():
+    """Replace the CONTRACT HEADER and the generated fields. Per-run notes, `nonce` and
+    `container_image` are untouched: the header is the block before the first key."""
+    lines = committed.splitlines()
+    first_key = next((n for n, l in enumerate(lines) if _KEY.match(l)), len(lines))
+    out = HEADER.rstrip("\n").splitlines() + lines[first_key:]
+    for n, line in enumerate(out):
         m = _KEY.match(line)
         if m and m.group(1) in fields:
-            out.append(f"{m.group(1)}: {fields[m.group(1)]}")
-        else:
-            out.append(line)
+            out[n] = f"{m.group(1)}: {fields[m.group(1)]}"
     return "\n".join(out) + "\n"
 
 
@@ -542,7 +562,7 @@ def self_test() -> int:
     """Negative control (#198): a hand-edited generated field MUST be caught; a clean file must not."""
     fails = 0
     good = (
-        f"{EVIDENCE} placeholder header\n"
+        f"{HEADER}"
         "gate_sha: aaaa\nartifact: jack-v0.2.0-gaaaa-linux-x64.tar.gz\nartifact_sha256: 11\n"
         "artifact_source_sha: aaaa\ncontainer_image: debian@sha256:22\n"
         "gate_runner_sha: bbbb\nnonce: M8-keepme\n"
@@ -598,7 +618,7 @@ def self_test() -> int:
     # The remedy differs because --write FABRICATES on the trio: it rewrites artifact/… while
     # PRESERVING nonce + container_image, asserting a PASS for an artifact the A5 gate never saw.
     trio_stale = (
-        f"{EVIDENCE} placeholder header\n"
+        f"{HEADER}"
         "gate_sha: aaaa\nartifact: jack-v0.2.0-gAAAA-linux-x64.tar.gz\nartifact_sha256: 11\n"
         "artifact_source_sha: AAAA\ncontainer_image: debian@sha256:22\n"
         "gate_runner_sha: bbbb\nnonce: M8-oldrun\n"
@@ -932,7 +952,7 @@ def self_test() -> int:
         tg("tag", "v9.9.8")  # same commit, different tag NAME -> only the name can disagree
         gvals = derive(td, tag_commit, include_artifact=False)
         good_tag = (
-            f"{EVIDENCE} placeholder header\n"
+            f"{HEADER}"
             f"gate_sha: {gvals['gate_sha']}\n"
             f"artifact: {art.name}\n"
             f"artifact_sha256: {digest}\n"
