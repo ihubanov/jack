@@ -94,6 +94,17 @@ ALLOW_STR+=$'claude-code\ttool-name namespace of a third-party MCP server — co
 # VOICE, which is text Jack emits about itself; the operator's ruling on reserved interop keys
 # (scrubbed, `52ea409`) was about wire values Jack SENDS, which is the emitted side of that line.
 ALLOW_STR+=$'CLAUDE_PLUGIN_ROOT\tplugin-root env-var name from the plugin contract — expanded in a hook command and exported to the hook child, never emitted to the user (#388 class 5)\n'
+# THE IMPORTER'S SOURCE-ROOT IDENTIFIERS (#558). Both are captured once in
+# `crates/jack-cli/src/takeover/ident.rs` and pinned by exact line in `ops/publish-voice-allow.txt`
+# (the sibling SOURCE gate), so the two gates cannot disagree about these literals.
+ALLOW_STR+=$'CLAUDE_CONFIG_DIR\tsource-root env-var override the importer READS via `env_first_set`; `detect` prints the origin as `env`, never the variable name (#558 class 5)\n'
+# The source config-directory NAME under `$HOME` (ident.rs:18). Unlike the entry above this one IS
+# surfaced — `detect` prints `source root: <path>` and `info` prints `source: <path>` — but as part
+# of the USER'S OWN directory path that the importer was asked to read, not as text Jack says about
+# itself. Same kind as `claude-plugin` immediately above: a name the code OPENS and reports, in a
+# path the user pointed it at. Depends on the `strings`-glued form (`.claude` + adjacent literals),
+# so the prefix is the occurrence that has to clear.
+ALLOW_STR+=$'.claude\tsource config-directory name under HOME that the importer OPENS and names in the path it reports — the user directory, not vendor voice (#558 class 5)\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'
