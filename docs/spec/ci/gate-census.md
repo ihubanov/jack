@@ -238,12 +238,17 @@ these is asserted anywhere above:
   paths (non-ancestor sha, and release-input movement); only the second is demonstrated by a fixture
   in `ops/gate-verdict-fixtures/`.
 - **UNMEASURED: any cost or runtime effect of naming 21 more gates.** No timing was collected.
-- **UNMEASURED: doc-vault subdirectory count.** `docs/spec/` has **19** subdirectories on
-  `cfd83081`, not 20; this page creates the 20th, `ci/`. Recorded because a count repeated without
-  being read becomes a false claim.
-- **UNMEASURED: fixture count.** `ops/gate-verdict-fixtures/` held 10 `.json` captures plus a
-  `README.md` before this MR, and holds 11 after. The README's table is the index and a row was
-  added for the new capture.
+
+**Two counts the brief carried, measured and corrected — NOT unmeasured.** These are listed
+separately on purpose: they are counted facts, and leaving them under the `UNMEASURED` heading would
+be the very error this page is about. Recorded so the next lane does not re-litigate them:
+
+- **`docs/spec/` subdirectory count: 19 at `cfd83081`, not 20.** Counted with
+  `ls -d docs/spec/*/ | wc -l` before this page was written; this page creates the 20th, `ci/`, so
+  the count is 20 *after* this MR. The brief's 20 was off by one against the base commit.
+- **Fixture count: 10 `.json` captures → 11.** `ops/gate-verdict-fixtures/` held 10 plus a
+  `README.md` before this MR; the new census capture is the 11th, and a row was added to the
+  README's index table for it.
 
 ## 9. Fixtures
 
