@@ -345,7 +345,10 @@ fn exit_state_report(dir: &Path, second: &mut Child, node_pid: u64) -> String {
     let state = match second.try_wait() {
         Ok(Some(status)) => match status.signal() {
             Some(sig) => format!("exited with signal {sig} ({status})"),
-            None => format!("exited with code {} ({status})", status.code().unwrap_or(-1)),
+            None => format!(
+                "exited with code {} ({status})",
+                status.code().unwrap_or(-1)
+            ),
         },
         Ok(None) => format!("still running after {LAST_ATTACHER_EXIT_BOUND:?}"),
         Err(e) => format!("try_wait failed: {e}"),
