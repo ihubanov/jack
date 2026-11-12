@@ -134,13 +134,22 @@ fn source_tree(root: &Path) {
 /// No source-root env override is cleared here and none needs to be: `--root` outranks the env
 /// override in `source::resolve`, so every call below is pinned to the scratch tree regardless of
 /// what CI's environment holds.
+///
+/// `cwd: None` means the run's own scratch directory, NEVER the inherited one. `config` writes a
+/// project layer at `<cwd>/.jack`, so inheriting cwd made every such call write into the crate
+/// directory of the checkout — a project layer appearing inside the repo, and parallel tests in one
+/// binary racing on the same paths, which is how this failed CI: a second test's import was refused
+/// because the first test's `+x`/`SKILL.md` was already sitting at
+/// `<crate>/.jack/skills/demo-skill/SKILL.md`. The parent of the scratch home is the scratch root
+/// every case already owns, so the project layer lands there, isolated per case.
 fn jack(home: &Path, cwd: Option<&Path>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     cmd.arg("takeover").args(args);
     cmd.env("JACK_CONFIG_DIR", home);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
+    match cwd {
+        Some(dir) => cmd.current_dir(dir),
+        None => cmd.current_dir(home.parent().unwrap_or(home)),
+    };
     cmd.output().expect("run jack")
 }
 
