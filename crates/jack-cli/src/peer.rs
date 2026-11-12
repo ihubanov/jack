@@ -150,6 +150,7 @@ impl jack_core::ToolRunner for ListPeersRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
             };
         }
@@ -168,12 +169,14 @@ impl jack_core::ToolRunner for ListPeersRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
             Err(err) => jack_core::ToolOutput {
                 content: format!("ListPeers: could not read the session registry: {err}"),
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
         }
     }

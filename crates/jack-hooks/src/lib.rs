@@ -276,14 +276,44 @@ pub fn pre_tool_use_payload(
     payload
 }
 
+/// The tool whose `tool_response` shape the observed capture pins: a Bash result is a structured
+/// outcome object, not the content string.
+pub const BASH_TOOL: &str = "Bash";
+
+/// Choose the `PostToolUse.tool_response` value — **the** place the emitted shape is decided.
+///
+/// The observation carries Bash's structured outcome object
+/// (`{stdout, stderr, interrupted, isImage, noOutputExpected}`), so for a `Bash` call whose
+/// structured outcome is an object, that object is emitted. Every other case keeps `content`: a
+/// tool with no structured outcome has no observed shape to reproduce, and inventing one would be
+/// the same fabrication the content-string version was.
+#[must_use]
+pub fn post_tool_use_response<'a>(
+    tool_name: &str,
+    content: &'a Value,
+    tool_outcome: Option<&'a Value>,
+) -> &'a Value {
+    if tool_name == BASH_TOOL {
+        if let Some(outcome) = tool_outcome {
+            if outcome.is_object() {
+                return outcome;
+            }
+        }
+    }
+    content
+}
+
 /// The **`PostToolUse`** payload (§3) — built when a tool call has finished, **after** it ran.
 ///
 /// Observed from the same capture: the `PreToolUse` fields plus `tool_response`.
 ///
-/// In the observation `tool_response` was Bash's structured outcome object
-/// (`{stdout, stderr, interrupted, isImage, noOutputExpected}`). Jack's dispatch seam observes the
-/// tool result **content** it hands back to the model, so that is the value carried here; the
-/// per-tool structured outcome shape is not reproduced (declared non-coverage, umbrella #256).
+/// `tool_response` is the observed **per-tool structured outcome object**, reproduced for
+/// Bash — `{stdout, stderr, interrupted, isImage, noOutputExpected}`. The value is chosen by
+/// [`post_tool_use_response`], which takes the tool name, the model-facing content and the tool's
+/// own structured outcome; a tool that carries no structured outcome keeps the content string.
+/// Reproduced at the child seam by
+/// `crates/jack-core/src/hooks.rs::tests::a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam`,
+/// which reads the payload the child process actually received.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn post_tool_use_payload(
@@ -293,9 +323,11 @@ pub fn post_tool_use_payload(
     permission_mode: Option<&str>,
     tool_name: &str,
     tool_input: &Value,
-    tool_response: &Value,
+    content: &Value,
+    tool_outcome: Option<&Value>,
     tool_use_id: &str,
 ) -> Value {
+    let tool_response = post_tool_use_response(tool_name, content, tool_outcome);
     let mut payload = serde_json::json!({
         "session_id": session_id,
         "transcript_path": transcript_path,
@@ -1047,5 +1079,82 @@ mod tests {
             serde_json::from_str(std::fs::read_to_string(&out_file).unwrap().trim()).unwrap();
         assert_eq!(back["hook_event_name"], "SubagentStart");
         assert_eq!(back["agent_type"], "general-purpose");
+    }
+
+    /// #283: the emitted `PostToolUse.tool_response` for a Bash call is the structured outcome
+    /// OBJECT, verbatim — not the content string, and not a re-serialised string.
+    #[test]
+    fn bash_tool_response_is_the_structured_outcome_object() {
+        let content = json!("hook6");
+        let outcome = json!({
+            "stdout": "hook6",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false,
+            "noOutputExpected": false,
+        });
+        let payload = post_tool_use_payload(
+            "s",
+            "/t",
+            "/cwd",
+            Some("bypassPermissions"),
+            BASH_TOOL,
+            &json!({"command": "echo hook6", "description": "Echo hook6"}),
+            &content,
+            Some(&outcome),
+            "chatcmpl-tool-8faf8b3be0bababa",
+        );
+        assert_eq!(
+            payload["tool_response"], outcome,
+            "Bash's tool_response must be the observed structured object"
+        );
+        assert!(
+            payload["tool_response"].is_object(),
+            "an object, not a re-serialised string: {payload}"
+        );
+        assert_ne!(
+            payload["tool_response"], content,
+            "the content string must not be the emitted value"
+        );
+    }
+
+    /// The control: a tool that carries NO structured outcome keeps the content string. Without
+    /// this arm, "always emit the outcome" would pass the Bash test while fabricating a shape for
+    /// every other tool.
+    #[test]
+    fn a_tool_without_a_structured_outcome_keeps_the_content_string() {
+        let content = json!("plain output");
+        let payload = post_tool_use_payload(
+            "s",
+            "/t",
+            "/cwd",
+            None,
+            "Read",
+            &json!({}),
+            &content,
+            None,
+            "id",
+        );
+        assert_eq!(payload["tool_response"], content);
+        assert!(payload["tool_response"].is_string());
+    }
+
+    /// A non-object outcome never replaces the content string: only the shape the observation
+    /// actually pinned is reproduced, so an unexpected value cannot masquerade as the observed one.
+    #[test]
+    fn a_non_object_bash_outcome_keeps_the_content_string() {
+        let content = json!("Exit code 1");
+        let payload = post_tool_use_payload(
+            "s",
+            "/t",
+            "/cwd",
+            None,
+            BASH_TOOL,
+            &json!({}),
+            &content,
+            Some(&json!("not-an-object")),
+            "id",
+        );
+        assert_eq!(payload["tool_response"], content);
     }
 }

@@ -1028,6 +1028,7 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 };
             };
             let output = match registered.call(input.clone(), &ctx()).await {
@@ -1036,18 +1037,21 @@ mod tests {
                     blocks: None,
                     transcript: None,
                     is_error: false,
+                    outcome: None,
                 },
                 Outcome::Error { message } => ToolOutput {
                     content: message,
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
                 other => ToolOutput {
                     content: format!("{other:?}"),
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
             };
             self.calls

@@ -2095,11 +2095,17 @@ pub(crate) async fn spawn_and_connect(server: &McpServerConfig) -> Result<Server
 pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
     match outcome {
         jack_tools::Outcome::Ok { content, data } => {
+            // #283: the tool's own structured outcome travels ALONGSIDE the content string, so the
+            // hook seam can emit it. `route_read_payload` consumes `data`, so take the outcome
+            // first. Whether it is the emitted `tool_response` is decided in `jack-hooks` (by tool
+            // name); this site only plumbs, it does not choose.
+            let tool_outcome = data.clone();
             let (blocks, transcript) = route_read_payload(data);
             ToolOutput {
                 content,
                 blocks,
                 transcript,
+                outcome: tool_outcome,
                 is_error: false,
             }
         }
@@ -2108,12 +2114,14 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             blocks: None,
             transcript: None,
             is_error: true,
+            outcome: None,
         },
         jack_tools::Outcome::Denied { reason } => ToolOutput {
             content: reason,
             blocks: None,
             transcript: None,
             is_error: true,
+            outcome: None,
         },
     }
 }
@@ -2228,6 +2236,7 @@ impl ToolRunner for DenyRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             };
         }
         self.inner.run(call_id, tool, input).await
@@ -2282,6 +2291,7 @@ impl ToolRunner for McpRunner {
                         blocks: None,
                         transcript: None,
                         is_error: true,
+                        outcome: None,
                     },
                 };
             }
@@ -4212,6 +4222,7 @@ mod deny_tests {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             }
         }
     }

@@ -173,6 +173,7 @@ impl ToolRunner for StopWorkerRunner {
                     blocks: None,
                     transcript: None,
                     is_error: true,
+                    outcome: None,
                 },
             };
         }
@@ -189,6 +190,7 @@ impl ToolRunner for StopWorkerRunner {
                 blocks: None,
                 transcript: None,
                 is_error: false,
+                outcome: None,
             },
             None => ToolOutput {
                 content: format!(
@@ -200,6 +202,7 @@ impl ToolRunner for StopWorkerRunner {
                 blocks: None,
                 transcript: None,
                 is_error: true,
+                outcome: None,
             },
         }
     }
@@ -313,6 +316,7 @@ fn task_tool_output(content: String, is_error: bool) -> ToolOutput {
         blocks: None,
         transcript: None,
         is_error,
+        outcome: None,
     }
 }
 
@@ -1466,7 +1470,13 @@ impl crate::TurnObserver for TaskProgress {
         self.registry.note_activity(&self.id, activity);
     }
 
-    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
         self.registry.touch(&self.id);
     }
 
@@ -2144,7 +2154,7 @@ mod tests {
         let observer = TaskProgress::new(Arc::clone(&registry), id.clone());
 
         observer.tool_call("c1", "Bash", &Value::Null);
-        observer.tool_result("c1", &Value::Null, false);
+        observer.tool_result("c1", &Value::Null, None, false);
         observer.usage(10, 2);
         assert!(
             clock.delta_at().is_none(),
