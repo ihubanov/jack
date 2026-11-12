@@ -621,7 +621,7 @@ mod tests {
             &self,
             _call_id: &str,
             _content: &serde_json::Value,
-            _outcome: Option<&Value>,
+            _outcome: Option<&serde_json::Value>,
             _is_error: bool,
         ) {
         }
