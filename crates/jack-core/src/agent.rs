@@ -2586,8 +2586,13 @@ impl Agent {
                     too_long_retried = true;
                     too_long_shed = Some(shed);
                     jack_provider::debug::log(&format!(
-                        "prompt too long: narrowed {} tool result(s) {} → {} tokens, retrying once",
-                        shed.results, shed.tokens_before, shed.tokens_after
+                        "prompt too long: narrowed {} result(s) ({} spilled, {} stubbed) \
+                         {} → {} tokens, retrying once",
+                        shed.total(),
+                        shed.spilled,
+                        shed.stubbed,
+                        shed.tokens_before,
+                        shed.tokens_after
                     ));
                     let retried = self
                         .model_call_or_cancel(

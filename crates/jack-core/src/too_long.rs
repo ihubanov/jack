@@ -23,28 +23,27 @@
 //!
 //! ## What the ladder can actually reach at this head
 //!
-//! The spec page pins four rungs in order. This module ships **rung 1 only**, and the reason the
-//! other three are absent is worth stating exactly, because "not implemented" and "not
-//! implementable" are different problems for whoever picks this up next.
+//! The spec page pins four rungs in order. This module ships **rungs 1 and 2**:
 //!
-//! - **Rung 1 — spill big tool results (#544). Available, and it now runs twice over.** At the
-//!   source, `crates/jack-tools/src/spill.rs` bounds `Bash`, `Read`, `Grep` and `Glob` at 64 KiB,
-//!   so a fresh oversized result is written to disk and arrives with a path marker. `narrow` is
-//!   the **second** application of the same shape, for what the source bound cannot reach: a
-//!   transcript recorded before that bound landed, and any tool that does not spill. It uses
-//!   [`crate::elide`] (#515), which is the same spill-and-mark mechanism, not a fourth copy.
-//! - **Rung 2 — stub older in-turn results (#545). Not implementable here.** Spec
-//!   `recall-by-id-handle.md` §2 measures that **none of the 27 shipped tools takes an identifier
-//!   and returns stored content**, so a stub would name a location nothing can resolve — and that
-//!   page explicitly forbids satisfying it by pointing a stub at `sage_recall`, which searches by
-//!   meaning and cannot redeem a handle. A stub is therefore **decoration**, and this module does
-//!   not emit one. The rung lands when a resolver does.
+//! - **Rung 1 — spill big tool results (#544).** At the source, `crates/jack-tools/src/spill.rs`
+//!   bounds `Bash`, `Read`, `Grep` and `Glob` at 64 KiB, so a fresh oversized result is written to
+//!   disk and arrives with a path marker. `narrow` is the **second** application of that shape, for
+//!   what the source bound cannot reach: a transcript recorded before it landed, and any tool that
+//!   does not spill. It uses [`crate::elide`] (#515), the same spill-and-mark mechanism.
+//! - **Rung 2 — stub older in-turn results (#545).** Implemented on the **resolvable** half of that
+//!   page, which is the one it recommends: mechanism (a), *"a path the existing `Read`/`Bash` can
+//!   open … no new tool needed — only that the stub carry the path."* The stub therefore names a
+//!   real file that `Read` returns verbatim, so the model can redeem it. What this module does
+//!   **not** do is #545's own scope (resident eviction, `trim_tail_to_cap`); it reuses the same
+//!   resolver shape for the narrowing case. A stub whose path could not be written says so in its
+//!   marker — never an id that resolves to nothing, which that page calls decoration.
 //! - **Rungs 3 (#546 image budget) and 4 (#547 memory preflight). Not implemented:** no image
 //!   budget and no overhead preflight exists in the tree to call.
 //!
 //! So this module implements spec §8's honest position: *narrowed partially, and says so.*
-//! [`Shed`] names the one rung that ran and [`Shed::skipped`] names the rest with the reason, so a
-//! failure message can neither claim a rung it did not run nor hide which ones it could not.
+//! [`Shed`] names the rungs that ran and [`Shed::skipped`] names the ones with no mechanism behind
+//! them, so a failure message can neither claim a rung it did not run nor hide which ones it could
+//! not attempt.
 
 use std::path::Path;
 
@@ -302,13 +301,14 @@ pub(crate) fn gap(current_tokens: u64, limit: StatedLimit) -> Option<Gap> {
 pub(crate) enum Rung {
     /// Rung 1 (#544): the item is spilled to disk and replaced by a marked, bounded head.
     SpillToolResult,
-    /// Rung 2 (#545): would stub an older in-turn result behind a recall-by-id handle.
+    /// Rung 2 (#545): an older in-turn result is stubbed with a shorter head, behind a path the
+    /// existing `Read` returns verbatim.
     ///
-    /// **Never constructed today.** `recall-by-id-handle.md` §2 measures that no shipped tool
-    /// resolves an id, so a stub would name content nothing can return — decoration, and that page
-    /// forbids satisfying it with `sage_recall`, which searches by meaning. Present as a variant so
-    /// the gap is visible in the type rather than only in a comment.
-    StubWithHandle,
+    /// That resolver is mechanism (a) on `recall-by-id-handle.md` §2, which is the option that page
+    /// **recommends** — "no new tool needed — only that the stub carry the path". It deliberately
+    /// does not claim an id-based handle: no shipped tool takes an id and returns stored content,
+    /// and that page forbids faking one with `sage_recall`. The variant is named for what it does.
+    StubOlderResult,
     /// Rung 3 (#546): would strip or budget an image/paste payload.
     ///
     /// **Never constructed today** — no image budget exists in the tree.
@@ -322,8 +322,11 @@ pub(crate) enum Rung {
 /// What one pass of the ladder removed, and what it could not attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shed {
-    /// How many tool results were replaced by a marked, bounded head.
-    pub results: usize,
+    /// Rung 1: results spilled, each replaced by a marked head at the generous budget.
+    pub spilled: usize,
+    /// Rung 2: older results stubbed, each replaced by a shorter marked head that still names a
+    /// path `Read` returns verbatim.
+    pub stubbed: usize,
     /// The request's estimated size before the pass.
     pub tokens_before: u64,
     /// The request's estimated size after it.
@@ -336,13 +339,13 @@ pub(crate) struct Shed {
 /// reports what the ladder did.
 ///
 /// **Present-participle form** (`spilling`, `stubbing`), deliberately: the caller interpolates these
-/// into "it was not available for X" and "Jack X", so a past-tense label would produce the
-/// ungrammatical "could not stubbed" — which is how the first draft of this message read.
+/// into "…not available to Jack: X (reason)", so a past-tense label would produce the ungrammatical
+/// "no … stubbed" — which is how the first draft of this message read.
 impl Rung {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::SpillToolResult => "spilling oversized tool results",
-            Self::StubWithHandle => "stubbing older results behind a handle",
+            Self::StubOlderResult => "stubbing older results behind a readable path",
             Self::BudgetImage => "budgeting images and pastes",
             Self::ShedMemory => "shedding memories",
         }
@@ -350,25 +353,37 @@ impl Rung {
 }
 
 impl Shed {
+    /// How many results were replaced in total, across every rung that ran.
+    pub(crate) const fn total(&self) -> usize {
+        self.spilled + self.stubbed
+    }
+
     /// The rungs that actually ran on this pass — the ones that may be reported as shed.
     ///
-    /// Rung 1 only. This is a function rather than a constant so that when rung 2 lands, the caller
-    /// and every message that reports shed are updated by the same edit, instead of leaving a
-    /// hardcoded "rung 1" string somewhere a reader would trust.
-    pub(crate) const fn ran(&self) -> &'static [Rung] {
-        &[Rung::SpillToolResult]
+    /// Derived from the counts rather than hardcoded, so a rung cannot be reported as run unless
+    /// the pass actually replaced something through it. That is the property the failure message
+    /// depends on: §4 requires it to carry "which rungs ran", and a constant would let the message
+    /// and the code drift apart silently.
+    pub(crate) fn ran(&self) -> Vec<Rung> {
+        let mut ran = Vec::new();
+        if self.spilled > 0 {
+            ran.push(Rung::SpillToolResult);
+        }
+        if self.stubbed > 0 {
+            ran.push(Rung::StubOlderResult);
+        }
+        ran
     }
 
     /// The rungs this pass could **not** run, each with the reason the module measured.
     ///
     /// Reported alongside the ones that ran so the operator is never left to assume a four-rung
     /// ladder was tried. The reasons are short because they appear inside a refusal message.
+    ///
+    /// Rungs 1 and 2 are absent from this list because they now run; only 3 and 4 remain, and both
+    /// are absent for the same kind of reason — there is no mechanism in the tree to call.
     pub(crate) const fn skipped(&self) -> &'static [(Rung, &'static str)] {
         &[
-            (
-                Rung::StubWithHandle,
-                "no shipped tool resolves an id, so a stub would be decoration",
-            ),
             (Rung::BudgetImage, "no image/paste budget exists to invoke"),
             (
                 Rung::ShedMemory,
@@ -386,33 +401,44 @@ pub(crate) fn total_tokens(messages: &[Message]) -> u64 {
         .sum()
 }
 
-/// Rung 1 of the ladder, applied against a **copy** of the request (§3).
+/// Where a narrowing pass spills the full payload it replaces.
 ///
-/// This reuses [`crate::elide`] — the same spill-and-marker mechanism #544 applies to a fresh tool
-/// result at the source and #515 applies to an oversized folded item — rather than adding a fifth,
-/// unmerged copy of the same truncation inline. Every replaced result keeps a marker naming the
-/// file that holds the whole payload, which is the model's boundary notice on the retry.
+/// One helper for both rungs so the model never has to guess which file belongs to which shape: the
+/// marker names the file, and `Read` on that path returns the whole payload verbatim.
+fn spill_path(dir: Option<&Path>, sess: &str, serial: usize) -> std::path::PathBuf {
+    dir.map_or_else(
+        || std::path::PathBuf::from("<no config home — not saved>"),
+        |d| d.join(format!("narrow-{sess}-{serial}.txt")),
+    )
+}
+
+/// The §3 ladder, applied against a **copy** of the request.
 ///
-/// **Why rung 1 and not rung 2.** Rungs 2-4 are not attempted, and not because they were
-/// overlooked: see the module doc. Rung 2 in particular is *unimplementable* rather than merely
-/// unwritten — it needs a resolver and there is none — so a stub emitted here would tell the model
-/// to cite a handle nothing answers.
+/// **Rung 1 (spill, #544)** replaces each oversized tool result with a generous head plus a marker
+/// naming the file that holds the whole payload — the same spill-and-mark mechanism #544 applies at
+/// the source and #515 applies to a folded item, not a fifth copy of the truncation.
 ///
-/// **It narrows only the request.** The live transcript is never mutated: the caller passes a
-/// copy, so the session cannot be damaged by a recovery that was supposed to save it.
+/// **Rung 2 (stub, #545)** runs only when a *known* target is still exceeded after rung 1, and takes
+/// the results rung 1 left alone — those too small for a spill but older than anything the turn
+/// still needs — down to a minimal head. The stub still names a path `Read` returns verbatim, which
+/// is `recall-by-id-handle.md` §2's recommended resolver ("no new tool needed — only that the stub
+/// carry the path"). It never re-marks a result rung 1 already marked: stacking markers would bury
+/// the one the model needs, and re-eliding an already-bounded head would lose the original path.
 ///
-/// `ceiling_tokens` is how much must be left (§2's parsed gap, converted to a limit). It drives two
-/// things and nothing else: the per-result head budget, and §3's **stop-as-soon-as-closed** — the
-/// loop stops replacing results the moment the estimate is under the target instead of applying
-/// the rung to every result in the request.
+/// **It narrows only the request.** The live transcript is never mutated: the caller passes a copy,
+/// so the session cannot be damaged by a recovery that was supposed to save it.
 ///
-/// `None` is the **unparsed** path. §2 forbids fabricating a limit, and rung 1 needs none: a spill
-/// is a fixed-head move, so it can be taken on its own terms. That is exactly "take the largest
-/// available rung deterministically" without inventing a number to aim at.
+/// `ceiling_tokens` is how much must be left (§2's parsed gap, converted to a limit). It drives the
+/// per-result head budget and §3's **stop-as-soon-as-closed** — each rung stops replacing results
+/// the moment the estimate is under the target instead of applying the rung to every result.
 ///
-/// Returns `None` when the ladder can shed nothing — every tool result is already marked, or none
-/// is large enough to be worth replacing, or the pass did not reduce the estimate. That `None` is
-/// the signal **not to retry**: re-sending the same bytes would be the blind retry §2 forbids.
+/// `None` is the **unparsed** path. §2 forbids fabricating a limit, so only rung 1 runs: a spill is
+/// a fixed-head move that can be taken on its own terms, while rung 2 is defined by the *remaining*
+/// gap and cannot be aimed without one.
+///
+/// Returns `None` when the ladder can shed nothing — every tool result is already marked, or none is
+/// large enough to be worth replacing, or the pass did not reduce the estimate. That `None` is the
+/// signal **not to retry**: re-sending the same bytes would be the blind retry §2 forbids.
 pub(crate) fn narrow(
     messages: &[Message],
     ceiling_tokens: Option<u64>,
@@ -431,12 +457,21 @@ pub(crate) fn narrow(
     let head_max = ceiling_tokens.map_or(crate::elide::ELIDE_HEAD_BYTES, |target| {
         crate::elide::head_budget((target / 8).max(256) as usize)
     });
+    // Rung 2's head is a quarter of rung 1's: a stub is the *pointer*, where rung 1's head remains
+    // identifiable content. Floored so a tiny window still leaves something to recognise.
+    let stub_head = (head_max / 4).max(128);
+    if let Some(d) = dir {
+        let _ = std::fs::create_dir_all(d);
+    }
     let mut out = messages.to_vec();
-    let mut results = 0usize;
+    let mut spilled = 0usize;
+    let mut stubbed = 0usize;
     let mut serial = 0usize;
+
+    // ---- Rung 1: spill every oversized result, oldest first, until the target is met. ----
     // Indexed, not `for message in &mut out`: the stop condition measures the WHOLE request with
     // `total_tokens(&out)`, which cannot be called while `out` is mutably borrowed by an iterator.
-    'outer: for mi in 0..out.len() {
+    'spill: for mi in 0..out.len() {
         for bi in 0..out[mi].content.len() {
             // The borrow of `out` ends with this block, so the measurement below may read it.
             let replaced = {
@@ -452,13 +487,7 @@ pub(crate) fn narrow(
                     continue;
                 }
                 serial += 1;
-                let path = dir.map_or_else(
-                    || std::path::PathBuf::from("<no config home — not saved>"),
-                    |d| d.join(format!("narrow-{sess}-{serial}.txt")),
-                );
-                if let Some(d) = dir {
-                    let _ = std::fs::create_dir_all(d);
-                }
+                let path = spill_path(dir, sess, serial);
                 let bounded = crate::elide::elide(text, "tool result", &path, head_max);
                 *content = serde_json::Value::String(bounded);
                 true
@@ -466,22 +495,74 @@ pub(crate) fn narrow(
             if !replaced {
                 continue;
             }
-            results += 1;
+            spilled += 1;
             // §3: stop as soon as the gap is closed — the ladder does not apply every rung, and
             // within a rung it does not narrow one result more than the target requires.
             if ceiling_tokens.is_some_and(|target| total_tokens(&out) <= target) {
-                break 'outer;
+                break 'spill;
             }
         }
     }
+
+    // ---- Rung 2: only against a known remaining gap, and only for what rung 1 left behind. ----
+    //
+    // "Older" is load-bearing: the stub takes results from the *older* part of the request and
+    // leaves the tail alone, because the tail is what the turn is actively working from and a
+    // pointer there spends a `Read` to recover something the model was about to use. The boundary
+    // is the tree's own — `DEFAULT_RESIDENT_KEEP_RECENT` (jack-dynmem/src/resident.rs:75), the same
+    // 16-message pin resident eviction has used since it shipped, so a reader finds one number for
+    // "recent" rather than a second one invented here.
+    let stub_target = ceiling_tokens.filter(|target| total_tokens(&out) > *target);
+    if let Some(target) = stub_target {
+        let keep_from = out
+            .len()
+            .saturating_sub(jack_dynmem::DEFAULT_RESIDENT_KEEP_RECENT);
+        'stub: for mi in 0..keep_from {
+            for bi in 0..out[mi].content.len() {
+                let replaced = {
+                    let ContentBlock::ToolResult { content, .. } = &mut out[mi].content[bi] else {
+                        continue;
+                    };
+                    let Some(text) = content.as_str() else {
+                        continue;
+                    };
+                    // Rung 1's marks are left exactly as they are. What rung 2 takes is the
+                    // unmarked middle: results too small for a spill, but old enough that a
+                    // minimal head plus a readable path loses less than failing the turn.
+                    if text.contains(crate::elide::ELIDED_TAG) || text.len() <= stub_head {
+                        continue;
+                    }
+                    serial += 1;
+                    let path = spill_path(dir, sess, serial);
+                    let bounded = crate::elide::elide(
+                        text,
+                        "older tool result, stubbed — read the path for the whole payload",
+                        &path,
+                        stub_head,
+                    );
+                    *content = serde_json::Value::String(bounded);
+                    true
+                };
+                if !replaced {
+                    continue;
+                }
+                stubbed += 1;
+                if total_tokens(&out) <= target {
+                    break 'stub;
+                }
+            }
+        }
+    }
+
     let tokens_after = total_tokens(&out);
-    if results == 0 || tokens_after >= tokens_before {
+    if spilled + stubbed == 0 || tokens_after >= tokens_before {
         return None;
     }
     Some((
         out,
         Shed {
-            results,
+            spilled,
+            stubbed,
             tokens_before,
             tokens_after,
         },
@@ -510,21 +591,20 @@ pub(crate) fn refusal(gap: Option<&Gap>, shed: Option<&Shed>) -> String {
         )),
     }
     if let Some(s) = shed {
-        // Name the rung(s) that ran from [`Shed::ran`], never from prose: a message that listed a
+        // Name the rungs that ran from [`Shed::ran`], never from prose: a message that listed a
         // rung by hand would keep claiming it after the code behind it changed.
         let ran: Vec<&str> = s.ran().iter().map(|rung| rung.label()).collect();
         out.push_str(&format!(
-            " Jack retried once after {} — {} large tool result(s) replaced with a marked, \
-             bounded copy — and the model still refused. The request went from about {} tokens \
-             to about {}.",
+            " Jack retried once after {} — {} result(s) replaced with a marked, bounded copy — \
+             and the model still refused. The request went from about {} tokens to about {}.",
             ran.join(" and "),
-            s.results,
+            s.total(),
             s.tokens_before,
             s.tokens_after
         ));
         // §3/§4: name the rungs that were NOT available, with the reason. Without this the
         // operator reads "Jack replaced N results" and reasonably assumes the rest of the ladder
-        // ran too. It did not, and only one of the three is a matter of writing code.
+        // ran too.
         let skipped = s.skipped();
         if !skipped.is_empty() {
             let reasons: Vec<String> = skipped
@@ -811,7 +891,11 @@ mod tests {
         let (out, shed) = narrow(&messages, Some(1_000), Some(&dir), "test")
             .expect("the ladder sheds the result");
 
-        assert_eq!(shed.results, 1, "one result was replaced");
+        assert_eq!(shed.spilled, 1, "one result was spilled by rung 1");
+        assert_eq!(
+            shed.stubbed, 0,
+            "the spill closed the gap, so §3's stop condition kept rung 2 from running"
+        );
         assert!(
             shed.tokens_after < shed.tokens_before,
             "the estimate must drop: {} → {}",
@@ -851,6 +935,116 @@ mod tests {
             narrow(&messages, Some(1_000), None, "test").is_none(),
             "an already-fitting request has nothing to shed"
         );
+    }
+
+    /// Rung 2 (§3, #545): when rung 1's spill does not close the gap, older results are stubbed to a
+    /// shorter head — and every stub still names a path `Read` returns **verbatim**, which is
+    /// `recall-by-id-handle.md` §2's recommended resolver. The recent tail is never touched.
+    #[test]
+    fn rung_two_stubs_older_results_behind_a_readable_path_and_spares_the_tail() {
+        let dir = std::env::temp_dir().join(format!("jack-548-stub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Rung 2 only ever sees what rung 1 left: a result at or below rung 1's spill head but above
+        // rung 2's shorter stub head. Those heads are derived from the target, so the target is
+        // pinned at a value that makes rung 1's head the module's fixed `ELIDE_HEAD_BYTES`
+        // (`head_budget` returns it unchanged once `target/8 >= ELIDE_HEAD_BYTES`, i.e. target >=
+        // 32_768). `body` then sits inside the (stub_head, head_max] window by construction below.
+        let target = 40_000u64;
+        let head_max = crate::elide::head_budget((target / 8) as usize);
+        let stub_head = (head_max / 4).max(128);
+        let body = "OLD-RESULT\n".to_string() + &"y".repeat(3_000);
+        assert!(
+            body.len() <= head_max,
+            "the fixture must be under rung 1's head ({head_max}) so rung 1 leaves it: {}",
+            body.len()
+        );
+        assert!(
+            body.len() > stub_head,
+            "the fixture must be over rung 2's head ({stub_head}) so the stub is worth taking"
+        );
+
+        // Enough messages that the request is well over the target, with an "old" half outside the
+        // keep-recent pin for rung 2 to work on. `count` is deliberately generous: `estimate_tokens`
+        // is an approximation, so the fixture is sized to exceed the target under any plausible
+        // ruler rather than just barely.
+        let count = jack_dynmem::DEFAULT_RESIDENT_KEEP_RECENT * 6;
+        let mut messages = Vec::new();
+        for i in 0..count {
+            messages.push(Message {
+                role: jack_provider::Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("call-{i}"),
+                    content: serde_json::Value::String(body.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        let keep_from = messages
+            .len()
+            .saturating_sub(jack_dynmem::DEFAULT_RESIDENT_KEEP_RECENT);
+
+        // Stated rather than assumed: if the fixture stops being large enough for the pinned target,
+        // this fails here with a clear reason instead of surfacing as a confusing rung-1 assertion.
+        let tokens_before = total_tokens(&messages);
+        assert!(
+            tokens_before > target,
+            "the fixture must exceed the target ({target}), got {tokens_before} — enlarge it"
+        );
+
+        let (out, shed) =
+            narrow(&messages, Some(target), Some(&dir), "test").expect("rung 2 sheds old results");
+
+        assert_eq!(shed.spilled, 0, "nothing was over rung 1's spill head");
+        assert!(
+            shed.stubbed > 0,
+            "rung 2 replaced at least one older result, got {}",
+            shed.stubbed
+        );
+        assert_eq!(
+            shed.ran(),
+            vec![Rung::StubOlderResult],
+            "the shed record reports exactly the rung that ran"
+        );
+
+        // The recent tail is untouched: rung 2 is "older results", not "any results".
+        for (mi, message) in out.iter().enumerate().skip(keep_from) {
+            let text = tool_result_text(&message.content[0]).expect("still a text result");
+            assert_eq!(
+                text, &body,
+                "message {mi} is inside the keep-recent pin and must not be stubbed"
+            );
+        }
+
+        // Every stub names a file that exists and holds the original bytes verbatim — requirement 1
+        // of §2's resolver contract ("return the original bytes verbatim", not a summary).
+        let mut checked = 0;
+        for message in out.iter().take(keep_from) {
+            let text = tool_result_text(&message.content[0]).expect("still a text result");
+            if !text.contains(crate::elide::ELIDED_TAG) {
+                continue;
+            }
+            let path = text
+                .split("the full text is at ")
+                .nth(1)
+                .and_then(|rest| rest.split(" (use Read on that path)").next())
+                .expect("the stub names a path the model can read");
+            let on_disk = std::fs::read_to_string(path).expect("the named path exists");
+            assert_eq!(
+                on_disk, body,
+                "redeeming the path returns the original bytes verbatim"
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked, shed.stubbed,
+            "every stub the record claims is redeemable — none is decoration"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #548 gate 5: the failure is Jack's own voice — it names the number and an action, and it
@@ -928,7 +1122,8 @@ mod tests {
         )
         .expect("over the limit");
         let shed = Shed {
-            results: 3,
+            spilled: 3,
+            stubbed: 0,
             tokens_before: 210_000,
             tokens_after: 120_000,
         };
@@ -942,38 +1137,59 @@ mod tests {
     /// must say which rungs were unavailable rather than letting the operator assume four.
     ///
     /// This is the gate against the failure mode spec §8 names: a ladder reported as complete when
-    /// two of its rungs have no implementation behind them. It is asserted against the code's own
-    /// declarations, not against prose, so a future rung that lands without updating `ran()` is red
-    /// only here — where the message is built.
+    /// its rungs have no implementation behind them. `ran()` is derived from the counts, so a rung
+    /// cannot be claimed unless a pass actually replaced something through it — and rungs 3-4, which
+    /// have no mechanism in the tree, can never appear in that list.
     #[test]
     fn the_shed_record_claims_only_the_rungs_that_ran_and_names_the_ones_that_did_not() {
-        let shed = Shed {
-            results: 2,
+        // Rung 1 only: rung 2 did not need to run because the target was met.
+        let spill_only = Shed {
+            spilled: 2,
+            stubbed: 0,
             tokens_before: 210_000,
             tokens_after: 120_000,
         };
-
         assert_eq!(
-            shed.ran(),
-            &[Rung::SpillToolResult],
-            "rung 1 is the only rung with code behind it at this head; rung 2 has no resolver and \
-             rungs 3-4 no mechanism, so none of them may be reported as run"
+            spill_only.ran(),
+            vec![Rung::SpillToolResult],
+            "only the rung that replaced something may be reported as run"
         );
+
+        // Both rungs: a pass that spilled and then still needed to stub.
+        let both = Shed {
+            spilled: 1,
+            stubbed: 3,
+            tokens_before: 210_000,
+            tokens_after: 120_000,
+        };
+        assert_eq!(
+            both.ran(),
+            vec![Rung::SpillToolResult, Rung::StubOlderResult],
+            "a pass that used both rungs reports both, in ladder order"
+        );
+        assert_eq!(both.total(), 4, "the total counts every replaced result");
+
         // Every skipped rung must carry a reason — an empty string would be the comment-shaped
         // claim this type exists to prevent.
-        for (rung, why) in shed.skipped() {
+        for (rung, why) in both.skipped() {
             assert!(
                 !why.trim().is_empty(),
                 "rung {rung:?} must say why it did not run"
             );
         }
         // And no rung may appear in BOTH lists: "ran" and "skipped" are exclusive.
-        for (skipped, _) in shed.skipped() {
+        for (skipped, _) in both.skipped() {
             assert!(
-                !shed.ran().contains(skipped),
+                !both.ran().contains(skipped),
                 "rung {skipped:?} cannot both have run and have been skipped"
             );
         }
+        // Rungs 3-4 are the only ones that may be reported absent now that 1 and 2 ship.
+        assert_eq!(
+            both.skipped().len(),
+            2,
+            "only the image budget and the memory preflight have no mechanism behind them"
+        );
 
         let g = gap(
             210_000,
@@ -983,14 +1199,14 @@ mod tests {
             },
         )
         .expect("over the limit");
-        let msg = refusal(Some(&g), Some(&shed));
+        let msg = refusal(Some(&g), Some(&both));
+        assert!(
+            msg.contains("4"),
+            "the refusal names how many results were replaced: {msg}"
+        );
         assert!(
             msg.contains("not available"),
             "the refusal tells the operator the ladder was partial: {msg}"
-        );
-        assert!(
-            msg.contains("no shipped tool resolves an id"),
-            "it names rung 2's measured reason — a stub with no resolver is decoration: {msg}"
         );
         assert!(
             msg.contains("no image/paste budget"),
@@ -999,6 +1215,11 @@ mod tests {
         assert!(
             msg.contains("no fixed-overhead preflight"),
             "it names rung 4's absence: {msg}"
+        );
+        // The two rungs that DO ship must never be named as unavailable.
+        assert!(
+            !msg.contains("no shipped tool resolves an id"),
+            "rung 2 now has a resolver, so it must not be reported absent: {msg}"
         );
         // The wording rules of §4 still hold for the longer message.
         let lower = msg.to_lowercase();
