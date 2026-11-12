@@ -292,7 +292,7 @@ absent one**, and `publish` has a non-optional `needs:` on the staleness job, so
 gate must never be the thing that lets a tag upload (`:3204-3206`).
 
 **Exactly two fields stay manual — and there are FIVE generated fields, not six.**
-`ops/m8-evidence-generate.py:87-93` — the `GENERATED` tuple — holds exactly five: `gate_sha`,
+`ops/m8-evidence-generate.py:106-112` — the `GENERATED` tuple — holds exactly five: `gate_sha`,
 `artifact`, `artifact_sha256`, `artifact_source_sha`, `gate_runner_sha`. The evidence carries seven
 values; the other two are **measured**, never derived:
 
@@ -312,22 +312,23 @@ therefore only ever report INDETERMINATE with no regeneration able to green it. 
 ghost, not a field (`:28-35` above, `.gitlab-ci.yml:988`). Any sentence that lists it beside `nonce`
 as a live manual field re-introduces the exact confusion that produced a 0-for-20 job.
 
-**A KNOWN CONTRADICTION, in THREE places, recorded rather than fixed here.** The "six" reading
-survives from before #198 flaw 3 corrected it, and it is not confined to the ruling record:
+**A KNOWN CONTRADICTION, in THREE places — FIXED in !1313, listed here as the record of where it
+stood.** The "six" reading survived from before #198 flaw 3 corrected it, and it was not confined to
+the ruling record:
 
-| says SIX | line | what it claims |
+| says SIX | line (as it stood before !1313) | what it claims |
 |---|---|---|
 | `docs/gates/m8-clean-container-gate.evidence` | `:9-13` | "**Six** of the seven values below are derivable … (`gate_sha`, `artifact`, `artifact_sha256`, `artifact_source_sha`, **`container_image`**, `gate_runner_sha`); only `nonce` requires the live A5 turn." |
 | `docs/operator-decisions.md` | `:887-890` | "The **six** values derivable from the pipeline …" listing `container_image` |
 | `docs/provenance/ci.md` | `:67` (fragment `docs/provenance/ci/198-m8-evidence-sync.md:1`) | "**Six** of its seven values — … `container_image` … — are now derived" |
 
-The shipped code (`ops/m8-evidence-generate.py:87-93`, five), this document (`:37-44`) and the
+The shipped code (`ops/m8-evidence-generate.py:106-112`, five), this document (`:37-44`) and the
 *next* provenance row (`docs/provenance/ci.md:68`, "five generated + two manual") all say five.
 
 **The evidence header is the sharpest instance, and it is self-perpetuating.** It is the file's own
 description of the generator it is fed to, so it contradicts its reader in the file the reader reads.
 And it cannot be regenerated away: `render()` replaces only the generated fields and preserves every
-comment (`ops/m8-evidence-generate.py:219-220`), so no amount of `--write` will ever correct it. A
+comment (`ops/m8-evidence-generate.py:238-240`), so no amount of `--write` will ever correct it. A
 human must edit it, which is precisely why it is written down here instead of being fixed inside a
 docs-only MR — hand-editing a "DO NOT HAND-EDIT" file, or regenerating a provenance rollup, is a
 different change with a different blast radius and belongs to whoever owns that file.
