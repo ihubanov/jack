@@ -12,7 +12,7 @@
 //!    "retry blindly" the contract forbids: shed too little and the retry fails identically,
 //!    shed far too much and the turn loses context it never needed to.
 //! 3. **Narrowing through the ladder** ([`narrow`]), which reuses #544/#515's spill-and-marker
-//!    mechanism rather than reimplementing a truncation inline. Every shed item keeps its marker,
+//!    mechanism rather than adding a fifth truncation inline. Every shed item keeps its marker,
 //!    so the model can tell what it lost — recovery is not an exemption from the marking rule.
 //! 4. **A fail-loud message in Jack's own voice** ([`refusal`]), carrying the parsed gap or the
 //!    fact that the gap was unparseable — two different operator problems, and one message for
@@ -23,12 +23,28 @@
 //!
 //! ## What the ladder can actually reach at this head
 //!
-//! The spec page lists four rungs. Measured at `1459d484`, **only rung 1 has code**, and it is
-//! this crate's own [`crate::elide`] (#515) — the same spill-plus-marker shape #544 gives tool
-//! results at production. Rungs 2 (#545 recall handle), 3 (#546 image budget) and 4 (#547 memory
-//! preflight) are spec-only: no resolver, no budget, no preflight exists to call. So the honest
-//! statement this module implements is exactly spec §8's: *narrowed partially, and says so.* The
-//! `narrow` function therefore reports the rungs it ran, and never claims a rung it did not.
+//! The spec page pins four rungs in order. This module ships **rung 1 only**, and the reason the
+//! other three are absent is worth stating exactly, because "not implemented" and "not
+//! implementable" are different problems for whoever picks this up next.
+//!
+//! - **Rung 1 — spill big tool results (#544). Available, and it now runs twice over.** At the
+//!   source, `crates/jack-tools/src/spill.rs` bounds `Bash`, `Read`, `Grep` and `Glob` at 64 KiB,
+//!   so a fresh oversized result is written to disk and arrives with a path marker. `narrow` is
+//!   the **second** application of the same shape, for what the source bound cannot reach: a
+//!   transcript recorded before that bound landed, and any tool that does not spill. It uses
+//!   [`crate::elide`] (#515), which is the same spill-and-mark mechanism, not a fourth copy.
+//! - **Rung 2 — stub older in-turn results (#545). Not implementable here.** Spec
+//!   `recall-by-id-handle.md` §2 measures that **none of the 27 shipped tools takes an identifier
+//!   and returns stored content**, so a stub would name a location nothing can resolve — and that
+//!   page explicitly forbids satisfying it by pointing a stub at `sage_recall`, which searches by
+//!   meaning and cannot redeem a handle. A stub is therefore **decoration**, and this module does
+//!   not emit one. The rung lands when a resolver does.
+//! - **Rungs 3 (#546 image budget) and 4 (#547 memory preflight). Not implemented:** no image
+//!   budget and no overhead preflight exists in the tree to call.
+//!
+//! So this module implements spec §8's honest position: *narrowed partially, and says so.*
+//! [`Shed`] names the one rung that ran and [`Shed::skipped`] names the rest with the reason, so a
+//! failure message can neither claim a rung it did not run nor hide which ones it could not.
 
 use std::path::Path;
 
@@ -91,7 +107,9 @@ fn status_and_body(err: &ProviderError) -> Option<(u16, &str)> {
 /// Whether a rejection body names **request size** as the cause (§1's positive half).
 fn names_size_as_cause(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
-    SIZE_IS_THE_CAUSE.iter().any(|marker| lower.contains(marker))
+    SIZE_IS_THE_CAUSE
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 /// Whether a provider error is a **context-limit rejection** (#548) — the request was too big.
@@ -201,8 +219,8 @@ fn parse_limit_from_text(text: &str) -> Option<StatedLimit> {
             .any(|w| LIMIT_CUES.contains(&w.as_str()))
     };
     let mut candidates: Vec<(u64, bool)> = Vec::new();
-    for i in 0..words.len() {
-        let Ok(amount) = words[i].parse::<u64>() else {
+    for (i, word) in words.iter().enumerate() {
+        let Ok(amount) = word.parse::<u64>() else {
             continue;
         };
         if amount == 0 {
@@ -274,7 +292,34 @@ pub(crate) fn gap(current_tokens: u64, limit: StatedLimit) -> Option<Gap> {
     })
 }
 
-/// What one pass of the ladder removed.
+/// A rung of the §3 ladder, and — for the ones that did not run — the measured reason why.
+///
+/// The rung is an enum rather than a comment so §4's "what was shed" is a thing the code can be
+/// asked about. A failure message built from a `&str` would let a later edit quietly claim a rung
+/// that no code behind it runs; a message built from these variants cannot name a rung unless the
+/// variant was constructed, and each "not run" variant carries the reason the module measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rung {
+    /// Rung 1 (#544): the item is spilled to disk and replaced by a marked, bounded head.
+    SpillToolResult,
+    /// Rung 2 (#545): would stub an older in-turn result behind a recall-by-id handle.
+    ///
+    /// **Never constructed today.** `recall-by-id-handle.md` §2 measures that no shipped tool
+    /// resolves an id, so a stub would name content nothing can return — decoration, and that page
+    /// forbids satisfying it with `sage_recall`, which searches by meaning. Present as a variant so
+    /// the gap is visible in the type rather than only in a comment.
+    StubWithHandle,
+    /// Rung 3 (#546): would strip or budget an image/paste payload.
+    ///
+    /// **Never constructed today** — no image budget exists in the tree.
+    BudgetImage,
+    /// Rung 4 (#547): would shed memories via the fixed-overhead preflight.
+    ///
+    /// **Never constructed today** — no overhead preflight exists in the tree.
+    ShedMemory,
+}
+
+/// What one pass of the ladder removed, and what it could not attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shed {
     /// How many tool results were replaced by a marked, bounded head.
@@ -283,6 +328,54 @@ pub(crate) struct Shed {
     pub tokens_before: u64,
     /// The request's estimated size after it.
     pub tokens_after: u64,
+}
+
+/// A short human label for a rung, for use inside a refusal message.
+///
+/// Kept beside the enum so a rung cannot be added without a way to name it in the one message that
+/// reports what the ladder did.
+///
+/// **Present-participle form** (`spilling`, `stubbing`), deliberately: the caller interpolates these
+/// into "it was not available for X" and "Jack X", so a past-tense label would produce the
+/// ungrammatical "could not stubbed" — which is how the first draft of this message read.
+impl Rung {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::SpillToolResult => "spilling oversized tool results",
+            Self::StubWithHandle => "stubbing older results behind a handle",
+            Self::BudgetImage => "budgeting images and pastes",
+            Self::ShedMemory => "shedding memories",
+        }
+    }
+}
+
+impl Shed {
+    /// The rungs that actually ran on this pass — the ones that may be reported as shed.
+    ///
+    /// Rung 1 only. This is a function rather than a constant so that when rung 2 lands, the caller
+    /// and every message that reports shed are updated by the same edit, instead of leaving a
+    /// hardcoded "rung 1" string somewhere a reader would trust.
+    pub(crate) const fn ran(&self) -> &'static [Rung] {
+        &[Rung::SpillToolResult]
+    }
+
+    /// The rungs this pass could **not** run, each with the reason the module measured.
+    ///
+    /// Reported alongside the ones that ran so the operator is never left to assume a four-rung
+    /// ladder was tried. The reasons are short because they appear inside a refusal message.
+    pub(crate) const fn skipped(&self) -> &'static [(Rung, &'static str)] {
+        &[
+            (
+                Rung::StubWithHandle,
+                "no shipped tool resolves an id, so a stub would be decoration",
+            ),
+            (Rung::BudgetImage, "no image/paste budget exists to invoke"),
+            (
+                Rung::ShedMemory,
+                "no fixed-overhead preflight exists to invoke",
+            ),
+        ]
+    }
 }
 
 /// The request's estimated size — the number §2's "Jack's current size" is.
@@ -295,10 +388,15 @@ pub(crate) fn total_tokens(messages: &[Message]) -> u64 {
 
 /// Rung 1 of the ladder, applied against a **copy** of the request (§3).
 ///
-/// This reuses [`crate::elide`] — the same spill-and-marker mechanism #544 gives a fresh tool
-/// result and #515 gives an oversized folded item — rather than adding a fifth, unmerged copy of
-/// the same truncation inline. Every replaced result keeps a marker naming the file that holds the
-/// whole payload, which is the model's boundary notice on the retry.
+/// This reuses [`crate::elide`] — the same spill-and-marker mechanism #544 applies to a fresh tool
+/// result at the source and #515 applies to an oversized folded item — rather than adding a fifth,
+/// unmerged copy of the same truncation inline. Every replaced result keeps a marker naming the
+/// file that holds the whole payload, which is the model's boundary notice on the retry.
+///
+/// **Why rung 1 and not rung 2.** Rungs 2-4 are not attempted, and not because they were
+/// overlooked: see the module doc. Rung 2 in particular is *unimplementable* rather than merely
+/// unwritten — it needs a resolver and there is none — so a stub emitted here would tell the model
+/// to cite a handle nothing answers.
 ///
 /// **It narrows only the request.** The live transcript is never mutated: the caller passes a
 /// copy, so the session cannot be damaged by a recovery that was supposed to save it.
@@ -412,11 +510,32 @@ pub(crate) fn refusal(gap: Option<&Gap>, shed: Option<&Shed>) -> String {
         )),
     }
     if let Some(s) = shed {
+        // Name the rung(s) that ran from [`Shed::ran`], never from prose: a message that listed a
+        // rung by hand would keep claiming it after the code behind it changed.
+        let ran: Vec<&str> = s.ran().iter().map(|rung| rung.label()).collect();
         out.push_str(&format!(
-            " Jack replaced {} large tool result(s) with a marked, bounded copy and retried once; \
-             the model still refused. The request went from about {} tokens to about {}.",
-            s.results, s.tokens_before, s.tokens_after
+            " Jack retried once after {} — {} large tool result(s) replaced with a marked, \
+             bounded copy — and the model still refused. The request went from about {} tokens \
+             to about {}.",
+            ran.join(" and "),
+            s.results,
+            s.tokens_before,
+            s.tokens_after
         ));
+        // §3/§4: name the rungs that were NOT available, with the reason. Without this the
+        // operator reads "Jack replaced N results" and reasonably assumes the rest of the ladder
+        // ran too. It did not, and only one of the three is a matter of writing code.
+        let skipped = s.skipped();
+        if !skipped.is_empty() {
+            let reasons: Vec<String> = skipped
+                .iter()
+                .map(|(rung, why)| format!("{} ({why})", rung.label()))
+                .collect();
+            out.push_str(&format!(
+                " The rest of the narrowing ladder was not available to Jack: {}.",
+                reasons.join("; ")
+            ));
+        }
     } else {
         out.push_str(
             " Jack found nothing it could remove without destroying information this session \
@@ -428,6 +547,17 @@ pub(crate) fn refusal(gap: Option<&Gap>, shed: Option<&Shed>) -> String {
          to keep working, or narrow the ask to a smaller slice of the work.",
     );
     out
+}
+
+/// The string payload of a `ToolResult`, if it is one. A free function, not an inherent `impl`:
+/// `ContentBlock` is defined in `jack-provider`, and an inherent impl outside its own crate is a
+/// compile error.
+#[cfg(test)]
+fn tool_result_text(block: &ContentBlock) -> Option<&str> {
+    match block {
+        ContentBlock::ToolResult { content, .. } => content.as_str(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -479,7 +609,10 @@ mod tests {
         // Overload: the provider is busy and the request was fine — retrying it works.
         for status in [529, 503] {
             let err = transport(status, "overloaded_error");
-            assert!(!is_prompt_too_long(&err), "{status} is overload, not too-long");
+            assert!(
+                !is_prompt_too_long(&err),
+                "{status} is overload, not too-long"
+            );
         }
         // Auth: narrowing cannot fix credentials, and shedding context would disguise the cause.
         for status in [401, 403] {
@@ -501,7 +634,10 @@ mod tests {
             "invalid value for max_tokens",
         ] {
             let err = transport(400, body);
-            assert!(!is_prompt_too_long(&err), "generic 400 must not narrow: {body}");
+            assert!(
+                !is_prompt_too_long(&err),
+                "generic 400 must not narrow: {body}"
+            );
         }
     }
 
@@ -739,7 +875,10 @@ mod tests {
             "names an action: {msg}"
         );
         let lower = msg.to_lowercase();
-        assert!(!lower.starts_with("error:"), "not a bare provider error: {msg}");
+        assert!(
+            !lower.starts_with("error:"),
+            "not a bare provider error: {msg}"
+        );
         assert!(!lower.contains("panic"), "must not panic: {msg}");
         assert!(
             !lower.contains("prompt is too long") && !lower.contains("request too large"),
@@ -748,7 +887,10 @@ mod tests {
         // Built from parts, the same idiom `thresholds.rs` uses so the vendor-name gate is not
         // tripped by this test's own literal.
         let vendor_host = concat!("api.an", "thropic.com");
-        assert!(!msg.contains(vendor_host), "must not name the vendor host: {msg}");
+        assert!(
+            !msg.contains(vendor_host),
+            "must not name the vendor host: {msg}"
+        );
     }
 
     /// The unparsed case must read as a **different** operator problem from "narrowed and still
@@ -795,15 +937,112 @@ mod tests {
         assert!(msg.contains("210000"), "names the size before: {msg}");
         assert!(msg.contains("120000"), "names the size after: {msg}");
     }
-}
 
-/// The string payload of a `ToolResult`, if it is one. A free function, not an inherent `impl`:
-/// `ContentBlock` is defined in `jack-provider`, and an inherent impl outside its own crate is a
-/// compile error.
-#[cfg(test)]
-fn tool_result_text(block: &ContentBlock) -> Option<&str> {
-    match block {
-        ContentBlock::ToolResult { content, .. } => content.as_str(),
-        _ => None,
+    /// §3/§4: the shed record may claim **only** the rungs that ran, and a refusal built from it
+    /// must say which rungs were unavailable rather than letting the operator assume four.
+    ///
+    /// This is the gate against the failure mode spec §8 names: a ladder reported as complete when
+    /// two of its rungs have no implementation behind them. It is asserted against the code's own
+    /// declarations, not against prose, so a future rung that lands without updating `ran()` is red
+    /// only here — where the message is built.
+    #[test]
+    fn the_shed_record_claims_only_the_rungs_that_ran_and_names_the_ones_that_did_not() {
+        let shed = Shed {
+            results: 2,
+            tokens_before: 210_000,
+            tokens_after: 120_000,
+        };
+
+        assert_eq!(
+            shed.ran(),
+            &[Rung::SpillToolResult],
+            "rung 1 is the only rung with code behind it at this head; rung 2 has no resolver and \
+             rungs 3-4 no mechanism, so none of them may be reported as run"
+        );
+        // Every skipped rung must carry a reason — an empty string would be the comment-shaped
+        // claim this type exists to prevent.
+        for (rung, why) in shed.skipped() {
+            assert!(
+                !why.trim().is_empty(),
+                "rung {rung:?} must say why it did not run"
+            );
+        }
+        // And no rung may appear in BOTH lists: "ran" and "skipped" are exclusive.
+        for (skipped, _) in shed.skipped() {
+            assert!(
+                !shed.ran().contains(skipped),
+                "rung {skipped:?} cannot both have run and have been skipped"
+            );
+        }
+
+        let g = gap(
+            210_000,
+            StatedLimit {
+                amount: 200_000,
+                unit: Unit::Tokens,
+            },
+        )
+        .expect("over the limit");
+        let msg = refusal(Some(&g), Some(&shed));
+        assert!(
+            msg.contains("not available"),
+            "the refusal tells the operator the ladder was partial: {msg}"
+        );
+        assert!(
+            msg.contains("no shipped tool resolves an id"),
+            "it names rung 2's measured reason — a stub with no resolver is decoration: {msg}"
+        );
+        assert!(
+            msg.contains("no image/paste budget"),
+            "it names rung 3's absence: {msg}"
+        );
+        assert!(
+            msg.contains("no fixed-overhead preflight"),
+            "it names rung 4's absence: {msg}"
+        );
+        // The wording rules of §4 still hold for the longer message.
+        let lower = msg.to_lowercase();
+        assert!(
+            !lower.starts_with("error:"),
+            "never a bare provider error: {msg}"
+        );
+        assert!(!lower.contains("panic"), "never a panic: {msg}");
+    }
+
+    /// The one shape of stub this module must never emit: a handle that resolves to nothing.
+    ///
+    /// `recall-by-id-handle.md` §2 measures that no shipped tool takes an id and returns stored
+    /// content, so a stub naming a handle would be decoration — and its absence is assertable
+    /// statically, which is why this gate is here rather than waiting on a live turn.
+    #[test]
+    fn no_handle_shaped_stub_is_emitted_at_this_head() {
+        let dir = std::env::temp_dir().join(format!("jack-548-nostub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let big = "HEAD\n".to_string() + &"x".repeat(200 * 1024);
+        let messages = vec![Message {
+            role: jack_provider::Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".to_string(),
+                content: serde_json::Value::String(big),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }];
+
+        let (out, _) = narrow(&messages, Some(1_000), Some(&dir), "test")
+            .expect("the ladder sheds the result");
+        let text = tool_result_text(&out[0].content[0]).expect("still a text result");
+
+        // The replacement is a PATH the model can open, never an id it would have to cite.
+        assert!(
+            text.contains("use Read on that path"),
+            "the survivor must be readable, naming a real file: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("handle"),
+            "no handle may be announced while no resolver exists: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

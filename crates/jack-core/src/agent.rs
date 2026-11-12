@@ -2603,9 +2603,10 @@ impl Agent {
                         // too large" operator problem, and it must carry what was shed so the
                         // operator can see what the model lost (spec §4).
                         Err(again) if crate::too_long::is_prompt_too_long(&again) => {
-                            return Err(ProviderError::RetriesExhausted(
-                                crate::too_long::refusal(gap.as_ref(), Some(&shed)),
-                            ));
+                            return Err(ProviderError::RetriesExhausted(crate::too_long::refusal(
+                                gap.as_ref(),
+                                Some(&shed),
+                            )));
                         }
                         // A different failure on the retry is surfaced as itself: the narrowing
                         // is not what went wrong, and saying otherwise would misdirect the fix.
@@ -17513,14 +17514,12 @@ mod tests {
 
         let oversized = Message {
             role: Role::User,
-            content: vec![
-                ContentBlock::ToolResult {
-                    tool_use_id: "call-1".to_string(),
-                    content: Value::String("HEAD\n".to_string() + &"x".repeat(200 * 1024)),
-                    tool_use_result: None,
-                    is_error: false,
-                },
-            ],
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".to_string(),
+                content: Value::String("HEAD\n".to_string() + &"x".repeat(200 * 1024)),
+                tool_use_result: None,
+                is_error: false,
+            }],
             is_meta: false,
         };
 
@@ -17567,6 +17566,12 @@ mod tests {
         assert!(
             text.contains("replaced") && text.contains("retried once"),
             "the refusal carries what was shed, so the operator sees what the model lost: {text}"
+        );
+        // And it must say the ladder was PARTIAL. Without this the message reads as though all
+        // four rungs were tried; two of them have no mechanism and one has no resolver (spec §8).
+        assert!(
+            text.contains("not available to Jack"),
+            "the refusal states that the ladder was partial: {text}"
         );
         assert!(
             !text.contains("HTTP 400"),
