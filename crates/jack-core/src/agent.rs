@@ -13299,7 +13299,14 @@ mod tests {
             result.messages
         );
         let whole = format!("{:?}", result.messages);
-        for fold_word in ["summar", "collaps", "condens", "truncated-context"] {
+        // D5: the codebase's actual fold/compaction artefact is `FOLD_MARKER`, so assert that
+        // literal is absent rather than trusting a word list to have guessed it. The prose words
+        // are kept as a second net for a future summariser that does not reuse the marker.
+        assert!(
+            !whole.contains(FOLD_MARKER),
+            "no fold artefact may appear on the discard path: {whole}"
+        );
+        for fold_word in ["fold", "summar", "collaps", "condens", "truncated-context"] {
             assert!(
                 !whole.to_lowercase().contains(fold_word),
                 "no compaction artefact may appear on the discard path ({fold_word}): {whole}"
