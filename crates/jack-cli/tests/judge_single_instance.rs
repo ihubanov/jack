@@ -578,7 +578,7 @@ fn start_remote_embedder(dir: &Path) -> (Child, String) {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the remote embedder stand-in");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         if let Ok(port) = std::fs::read_to_string(&port_file) {
             if let Ok(port) = port.trim().parse::<u16>() {
@@ -603,7 +603,7 @@ fn start_answering_ollama(dir: &Path) -> (Child, String) {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the answering Ollama stand-in");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         if let Ok(port) = std::fs::read_to_string(&port_file) {
             if let Ok(port) = port.trim().parse::<u16>() {
@@ -755,7 +755,7 @@ fn wait_attached(
     want: usize,
     stderr_names: &[&str],
 ) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + attach_bound();
     loop {
         if let Some(v) = sentinel_json(dir) {
             let attached = v
@@ -763,7 +763,11 @@ fn wait_attached(
                 .and_then(serde_json::Value::as_array)
                 .map_or(0, Vec::len);
             if attached >= want {
-                std::thread::sleep(Duration::from_millis(250));
+                // The claim above is what the sentinel counts; the product then stores ATTACHED
+                // (`sage_node.rs:2369`) — a process-local `AtomicBool` with no file or log of its
+                // own, so there is no event to wait on here. Scaled, and named as the one residual
+                // sleep in this file, rather than dressed up as an event wait.
+                std::thread::sleep(scaled(Duration::from_millis(250)));
                 return v;
             }
         }
@@ -795,7 +799,7 @@ fn wait_attached_with_judge(
     want: usize,
     stderr_names: &[&str],
 ) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + attach_bound();
     loop {
         if let Some(v) = sentinel_json(dir) {
             let attached = v
@@ -808,8 +812,11 @@ fn wait_attached_with_judge(
                 .and_then(serde_json::Value::as_bool)
                 .is_some_and(|on| on);
             if attached >= want && gate_on {
-                // Give `ensure()` the instant it needs to set ATTACHED after writing the claim.
-                std::thread::sleep(Duration::from_millis(250));
+                // The sentinel counts the CLAIM; ATTACHED (`sage_node.rs:2369`) is a process-local
+                // `AtomicBool` with no file or log of its own, so there is no product event to wait
+                // on. This is the one residual sleep in the file — scaled, and named as a sleep
+                // rather than passed off as a wait. Job 205713 failed HERE on a saturated runner.
+                std::thread::sleep(scaled(Duration::from_millis(250)));
                 return v;
             }
         }
@@ -855,6 +862,65 @@ fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// How much of this machine the product is actually getting — the factor every bound below is
+/// inflated by (#554).
+///
+/// Every bound in this file began as a `Duration` picked on an idle laptop. That value is a
+/// statement about a product event, but it is only true for the machine it was measured on: the
+/// same 60 s attach budget is generous on an idle box and short on a runner running fifteen other
+/// jobs. The failures this factor exists for are the saturated ones — job 204506
+/// (`did not exit on SIGTERM`), job 205713 (`never attached … with an enabled gate`) — where a
+/// DIFFERENT assertion red each time because the cause was the machine, not any one wait.
+///
+/// Two readings, both taken here rather than from config or the environment:
+///
+/// * `available_parallelism` — the cores this process may actually run on (cgroup-aware, so a
+///   container sees its real share, not the host's), and
+/// * the 1-minute load average from `/proc/loadavg` — how many threads are already competing.
+///
+/// The factor is `1 + load/cores`: ~1 on an idle box (the bounds stay what they were measured
+/// as), rising with oversubscription. It is clamped at 8 because both directions matter — a huge
+/// load average must never make a bound effectively unbounded (a wedged product still has to
+/// fail), and a quiet machine must never scale a bound BELOW its idle value, which is the value
+/// that passed the reference runs.
+fn saturation_factor() -> f64 {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1) as f64;
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|raw| raw.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    (1.0 + load / cores).clamp(1.0, 8.0)
+}
+
+/// Inflate a bound by this machine's [`saturation_factor`].
+///
+/// Callers pass the IDLE-machine value — the one that passed on an unloaded runner — so this can
+/// only ever loosen a bound, never tighten it. That is deliberate: a tighter bound is how a
+/// correct build gets failed on a busy machine, which is the bug this whole page of helpers is
+/// fixing.
+fn scaled(base: Duration) -> Duration {
+    base.mul_f64(saturation_factor())
+}
+
+/// Bound on a copy of `jack` recording an attach, reporting a gate, or the like: 60 s idle
+/// (the value these waits have always used), widened on a saturated runner.
+fn attach_bound() -> Duration {
+    scaled(Duration::from_secs(60))
+}
+
+/// Bound on a local stand-in publishing its chosen port: 10 s idle. Pure process startup, so it
+/// is the first thing a starved runner delays.
+fn stand_in_port_bound() -> Duration {
+    scaled(Duration::from_secs(10))
+}
+
+/// Bound on a product step that must follow a detection (the adoption restart): 30 s idle.
+fn post_detection_bound() -> Duration {
+    scaled(Duration::from_secs(30))
+}
+
 /// How long a fresh install's spawned engine may take to publish its live pid record (#532).
 ///
 /// The `start` route returns once it has SPAWNED the engine; the engine writes `ollamad.pid` from
@@ -887,7 +953,8 @@ const FRESH_INSTALL_POLL: Duration = Duration::from_millis(100);
 /// Panics at the bound with the last pid value, the route log and Jack's stderr, so a genuinely
 /// missing/dead engine stays distinguishable from a slow runner.
 fn wait_engine_pid(dir: &Path, pidfile: &Path, routes: &Path, stderr_name: &str) -> u64 {
-    let deadline = Instant::now() + ENGINE_START_BOUND;
+    let bound = scaled(ENGINE_START_BOUND);
+    let deadline = Instant::now() + bound;
     loop {
         let pid = std::fs::read_to_string(pidfile)
             .ok()
@@ -898,7 +965,7 @@ fn wait_engine_pid(dir: &Path, pidfile: &Path, routes: &Path, stderr_name: &str)
         if Instant::now() >= deadline {
             panic!(
                 "the start route must leave a LIVE managed engine recorded at {} within \
-                 {ENGINE_START_BOUND:?} (#532); last pid={pid:?}; routes:\n{}\n--- {stderr_name} ---\n{}",
+                 {bound:?} (#532); last pid={pid:?}; routes:\n{}\n--- {stderr_name} ---\n{}",
                 pidfile.display(),
                 lines(routes).join("\n"),
                 std::fs::read_to_string(dir.join(stderr_name)).unwrap_or_default()
@@ -941,10 +1008,11 @@ fn wait_derived_judge(
         if booted && recorded {
             return snap;
         }
-        if started.elapsed() >= DERIVE_BOUND {
+        let bound = scaled(DERIVE_BOUND);
+        if started.elapsed() >= bound {
             panic!(
                 "the post-install derivation did not restart the node onto {derived} within \
-                 {DERIVE_BOUND:?} (#532): booted={booted}, sentinel_recorded={recorded} after \
+                 {bound:?} (#532): booted={booted}, sentinel_recorded={recorded} after \
                  {:?}; boots={boots:?}, sentinel.judge={}, routes:\n{}",
                 started.elapsed(),
                 snap.get("judge")
@@ -1169,7 +1237,8 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
     // 3. The owner leaves; B is still attached, so the node and its judge survive. The last
     //    attacher removes the sentinel and stops the node. Jack never signals SAGE's Ollama.
     signal(u64::from(jack_a.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack_a, SIGTERM_EXIT_BOUND.as_secs()) {
+    let bound_a = scaled(SIGTERM_EXIT_BOUND);
+    if !wait_child_exit(&mut jack_a, bound_a.as_secs()) {
         // Distinguish "did not exit" from "exited but unreaped", and say WHERE it is stuck: the
         // thread table names the wait (a lock, a pipe, a socket) the report alone cannot.
         let report = stuck_report(u64::from(jack_a.id()), node_pid);
@@ -1177,8 +1246,7 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
         reap(&mut jack_a);
         reap(&mut jack_b);
         panic!(
-            "jack A did not exit on SIGTERM within {:?} ({report}); jack-a.err:\n{jack_err}",
-            SIGTERM_EXIT_BOUND
+            "jack A did not exit on SIGTERM within {bound_a:?} ({report}); jack-a.err:\n{jack_err}"
         );
     }
     assert!(
@@ -1186,17 +1254,17 @@ fn a_second_jack_joins_the_nodes_judge_and_starts_no_process() {
         "the node must survive the owner's exit while B is still attached"
     );
     signal(u64::from(jack_b.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack_b, SIGTERM_EXIT_BOUND.as_secs()) {
+    let bound_b = scaled(SIGTERM_EXIT_BOUND);
+    if !wait_child_exit(&mut jack_b, bound_b.as_secs()) {
         let report = stuck_report(u64::from(jack_b.id()), node_pid);
         let jack_err = std::fs::read_to_string(dir.join("jack-b.err")).unwrap_or_default();
         reap(&mut jack_b);
         panic!(
-            "jack B did not exit on SIGTERM within {:?} ({report}); jack-b.err:\n{jack_err}",
-            SIGTERM_EXIT_BOUND
+            "jack B did not exit on SIGTERM within {bound_b:?} ({report}); jack-b.err:\n{jack_err}"
         );
     }
     assert!(
-        wait_gone(node_pid, 8),
+        wait_gone(node_pid, scaled(Duration::from_secs(8)).as_secs()),
         "the SAGE node (pid {node_pid}) outlived the last attacher"
     );
     assert!(
@@ -1301,7 +1369,7 @@ fn an_engine_owned_by_another_instance_is_not_adopted() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap(&mut foreign_engine);
         panic!(
@@ -1385,7 +1453,7 @@ fn a_free_managed_ollama_port_is_started_by_a_fresh_install() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         signal(engine_pid, libc::SIGKILL);
         panic!(
@@ -1599,7 +1667,7 @@ fn a_fresh_install_derives_the_gpu_judge_after_the_engine_is_installed() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap_fresh_install(&dir, &mut embedder);
         panic!(
@@ -1698,7 +1766,7 @@ fn a_fresh_install_with_a_cpu_fit_keeps_the_stock_judge_and_says_why() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap_fresh_install(&dir, &mut embedder);
         panic!(
@@ -1773,7 +1841,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
         let _ = orphan.wait();
     });
     // Wait until the orphan has written SAGE's pid record and is listening.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         let recorded = std::fs::read_to_string(&pidfile)
             .ok()
@@ -1800,7 +1868,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
 
     // The restart is the observable: the replacement records the library it inherited. Wait for
     // it explicitly so a missing detection fails on the route log, not in a 60 s attach timeout.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + post_detection_bound();
     while Instant::now() < deadline
         && !lines(&record)
             .iter()
@@ -1885,7 +1953,7 @@ fn an_adopted_engine_is_restarted_when_the_judge_does_not_fit_the_gpu() {
     // Teardown. The node's engine is SAGE's and Jack deliberately leaves it running, so the test
     // owns the stand-in: kill both the node (through jack) and the replacement.
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
@@ -1955,7 +2023,7 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     let orphan_reaper = std::thread::spawn(move || {
         let _ = orphan.wait();
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + stand_in_port_bound();
     while Instant::now() < deadline {
         let recorded = std::fs::read_to_string(&pidfile)
             .ok()
@@ -1982,7 +2050,7 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
 
     // Wait for the attacher record (NOT for a gate-ON report: the fixture ties that to a `start`
     // route, and this arm's whole point is that no start happens).
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + attach_bound();
     let attached = loop {
         if let Some(v) = sentinel_json(&dir) {
             let attached = v
@@ -2007,7 +2075,9 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
         std::thread::sleep(Duration::from_millis(100));
     };
     let _ = attached;
-    std::thread::sleep(Duration::from_millis(250));
+    // Same residual as `wait_attached_with_judge`: the sentinel counts the CLAIM, and ATTACHED is
+    // process-local with no observable. Scaled, and named as a sleep rather than a wait.
+    std::thread::sleep(scaled(Duration::from_millis(250)));
 
     // #509: this ISOLATED scratch home holds the engine's pid record, so adoption is permitted.
     assert!(
@@ -2051,7 +2121,7 @@ fn an_adopted_gpu_engine_is_left_alone_when_the_plan_is_gpu() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    let _ = wait_child_exit(&mut jack, 8);
+    let _ = wait_child_exit(&mut jack, scaled(Duration::from_secs(8)).as_secs());
     signal(orphan_pid, libc::SIGKILL);
     let _ = orphan_reaper.join();
     reap(&mut embedder);
@@ -2130,7 +2200,7 @@ fn a_started_node_warms_the_judge_in_the_background() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap_fresh_install(&dir, &mut embedder);
         panic!(
@@ -2192,7 +2262,7 @@ fn a_gate_off_node_is_not_warmed() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap_fresh_install(&dir, &mut embedder);
         panic!(
@@ -2254,7 +2324,7 @@ fn a_failed_warm_up_is_logged_and_does_not_fail_the_session() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         reap_fresh_install(&dir, &mut embedder);
         panic!(
@@ -2396,7 +2466,7 @@ fn a_fresh_install_seeds_the_pinned_judge_model_before_the_first_boot() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
@@ -2449,7 +2519,7 @@ fn an_already_seeded_judge_store_is_not_reseeded() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
@@ -2564,7 +2634,7 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
         (&mut new_jack, "jack-upgrade-new.err"),
     ] {
         signal(u64::from(jack.id()), libc::SIGTERM);
-        if !wait_child_exit(jack, SIGTERM_EXIT_BOUND.as_secs()) {
+        if !wait_child_exit(jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
             reap(jack);
             panic!(
                 "{name} did not exit on SIGTERM; stderr:\n{}",
@@ -2573,7 +2643,7 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
         }
     }
     assert!(
-        wait_gone(node_pid, 8),
+        wait_gone(node_pid, scaled(Duration::from_secs(8)).as_secs()),
         "the old node outlived its last attacher"
     );
 
@@ -2615,7 +2685,7 @@ fn an_in_place_upgrade_seeds_the_new_pinned_model_before_the_replacement_boots()
     );
 
     signal(u64::from(replacement.id()), libc::SIGTERM);
-    let _ = wait_child_exit(&mut replacement, SIGTERM_EXIT_BOUND.as_secs());
+    let _ = wait_child_exit(&mut replacement, scaled(SIGTERM_EXIT_BOUND).as_secs());
     reap(&mut embedder);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2740,7 +2810,7 @@ fn a_fresh_install_seeds_the_pinned_ollama_runtime_before_the_first_boot() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
@@ -2794,7 +2864,7 @@ fn a_fresh_install_without_a_local_runtime_downloads_it() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
@@ -2852,7 +2922,7 @@ fn a_complete_local_runtime_of_another_version_is_not_reused() {
     );
 
     signal(u64::from(jack.id()), libc::SIGTERM);
-    if !wait_child_exit(&mut jack, SIGTERM_EXIT_BOUND.as_secs()) {
+    if !wait_child_exit(&mut jack, scaled(SIGTERM_EXIT_BOUND).as_secs()) {
         reap(&mut jack);
         panic!(
             "jack did not exit on SIGTERM; stderr:\n{}",
