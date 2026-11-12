@@ -37,8 +37,9 @@
 mod common;
 
 use common::write_executable;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: bind the REST address jack chose and hold every connection open
@@ -81,6 +82,28 @@ const ATTACH_DEADLINE: Duration = Duration::from_secs(120);
 /// before failing, and a claim that never ages out is precisely the bug this test exists to catch
 /// — so the failure must stay prompt as well as real.
 const RECLAIM_BOUND: Duration = Duration::from_secs(5);
+
+/// How long the LAST attacher may take to exit on SIGTERM, DERIVED from the product's own worst
+/// case (`sage_node::detach`) rather than picked as a round number.
+///
+/// `detach` may spend `TEARDOWN_LOCK_WAIT` (2 s) on the start lock, two `SETUP_PROBE_TIMEOUT`
+/// (400 ms) probes in `first_setup_pending`, `VOTE_SETTLE` (3 s) in `hold_for_votes`, and
+/// `stop_pid`'s SIGTERM-then-SIGKILL ladder (20 × 150 ms each way, ~6 s) — ~11.8 s — plus two
+/// things the inner sum does not count: each `pending_votes` read blocks up to `SETUP_PROBE_TIMEOUT`
+/// on this silent fixture BEFORE its 250 ms sleep, overshooting the `VOTE_SETTLE` deadline by up to
+/// ~650 ms; and after the node dies `main` still runs `kill_live_children()` and
+/// `runtime.shutdown_timeout(2 s)`. An honest ceiling is ~14 s, so 20 s holds with margin for a
+/// loaded runner.
+///
+/// `VOTE_SETTLE` is UNAVOIDABLE on this fixture: [`FAKE_NODE`] never answers `/ready`, so
+/// `pending_votes` is `None` and the poll runs to its deadline on EVERY run — which is why the
+/// ceiling is nowhere near the ~4.3 s floor (see `embed_tier_wiring`'s `vote_settle >= 2_500`
+/// assertion on the same node). The previous 8 s literal sat inside that range and failed a correct
+/// build (job 202753, branch build 9404) — the same class as job 153389, fixed the same way by
+/// `SIGTERM_EXIT_BOUND` in `judge_single_instance`.
+///
+/// A DEADLINE, not a sleep: a green run returns on the first poll that observes the exit.
+const LAST_ATTACHER_EXIT_BOUND: Duration = Duration::from_secs(20);
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("jack239-{tag}-{}", std::process::id()));
@@ -216,14 +239,24 @@ fn wait_gone(pid: u64, secs: u64) -> bool {
 /// failing the test against a jack that exited perfectly. `try_wait` reaps on exit, so a `false`
 /// here means jack genuinely did not exit.
 fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
+    wait_child_status(child, Duration::from_secs(secs)).is_some()
+}
+
+/// As [`wait_child_exit`], but returns the observed [`ExitStatus`] instead of a bare bool, so a
+/// caller that must explain a failure can NAME how the child left (signal vs code) rather than only
+/// that it did not. `None` means still running at the deadline — the single meaning `try_wait`
+/// gives a `false`, since it reports `Ok(Some(_))` for a signal death too.
+fn wait_child_status(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + bound;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 fn signal(pid: u64, sig: libc::c_int) {
@@ -299,6 +332,34 @@ fn reclaim_report(dir: &Path, second: &mut Child, dead: u64, node_pid: u64) -> S
     format!(
         "sentinel attachers: {:?} (dead claim {dead}, node {node_pid} alive={}); \
          second jack: {second_state}; jack.err (last 8 lines):\n{tail}",
+        attacher_pids(dir),
+        alive(node_pid)
+    )
+}
+
+/// The state of the second jack at the exit deadline, for the failure message only: how it left
+/// (signal vs code), or that it is still running, plus the product's own `teardown:` timing marker
+/// (#505) — which names the step that ate the time — the sentinel, and jack's stderr tail. Called
+/// only on the failing path, after the deadline, so its `try_wait` cannot affect a passing run.
+fn exit_state_report(dir: &Path, second: &mut Child, node_pid: u64) -> String {
+    let state = match second.try_wait() {
+        Ok(Some(status)) => match status.signal() {
+            Some(sig) => format!("exited with signal {sig} ({status})"),
+            None => format!("exited with code {} ({status})", status.code().unwrap_or(-1)),
+        },
+        Ok(None) => format!("still running after {LAST_ATTACHER_EXIT_BOUND:?}"),
+        Err(e) => format!("try_wait failed: {e}"),
+    };
+    let jack_err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    let marker = jack_err
+        .lines()
+        .find(|l| l.contains("teardown:"))
+        .unwrap_or("(no teardown marker — detach_on_exit did not run)");
+    let lines: Vec<&str> = jack_err.lines().collect();
+    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+    format!(
+        "second jack: {state}; sentinel attachers: {:?} (node {node_pid} alive={}); \
+         teardown marker: {marker}; jack.err (last 8 lines):\n{tail}",
         attacher_pids(dir),
         alive(node_pid)
     )
@@ -399,10 +460,17 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
 
     // It exits as the LAST attacher, so now — and only now — the node goes (#218).
     signal(second_pid, libc::SIGTERM);
-    assert!(
-        wait_child_exit(&mut second, 8),
-        "the second jack did not exit on SIGTERM"
-    );
+    if wait_child_status(&mut second, LAST_ATTACHER_EXIT_BOUND).is_none() {
+        // Name the LAST STATE observed — "still running after Ns" / "exited with signal N" — not
+        // merely "did not exit", so a real regression and a starved runner are distinguishable.
+        let report = exit_state_report(&dir, &mut second, node_pid);
+        // Reap before failing, so no `Child` is dropped unwaited.
+        let _ = second.kill();
+        let _ = second.wait();
+        panic!(
+            "the second jack did not exit on SIGTERM within {LAST_ATTACHER_EXIT_BOUND:?}: {report}"
+        );
+    }
     assert!(
         wait_gone(node_pid, 5),
         "the last attacher's teardown must stop the node (pid {node_pid})"
