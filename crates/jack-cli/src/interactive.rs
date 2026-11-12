@@ -1925,12 +1925,8 @@ pub async fn run_interactive(
                     if ui.composer_text().trim().is_empty() {
                         // Coalesce a burst: wait for a quiet window, restarting whenever another
                         // report lands. Only then drain the whole batch into the fold channel.
-                        settle_relay_burst(
-                            &report_wake,
-                            RELAY_COALESCE,
-                            RELAY_COALESCE_CEILING,
-                        )
-                        .await;
+                        settle_relay_burst(&report_wake, RELAY_COALESCE, RELAY_COALESCE_CEILING)
+                            .await;
                         // A submit — or a draft — that landed during the window still outranks the
                         // relay, so an autonomous turn never overtakes the user's own.
                         match rx.try_recv() {
