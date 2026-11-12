@@ -13250,7 +13250,7 @@ fn gate95_enter_on_a_busy_pane_queues_with_no_submit_row_in_the_table() {
 
     // Turn 1: type `go`, then Enter. With no `submit` row this is already the #553 defect — the
     // keystroke must still submit, or there is no busy pane to test at all.
-    for b in b"go" {
+    for &b in b"go" {
         sess.send(&[b]);
     }
     std::thread::sleep(Duration::from_millis(80));
