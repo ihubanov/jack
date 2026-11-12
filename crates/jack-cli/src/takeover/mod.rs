@@ -331,12 +331,18 @@ fn session_import(
 
     let entries = session::scan(&root.path);
     let mut entry = if target == "latest" {
-        let mut inspected: Vec<session::SessionEntry> = entries;
-        for e in &mut inspected {
-            let _ = session::inspect(e);
-        }
-        match session::latest(&inspected) {
-            Some(found) => found.clone(),
+        // `scan` already carries each transcript's mtime from its metadata, and `latest` ranks on
+        // exactly that (§5.3) — so picking the newest needs NO content read. Inspecting every entry
+        // first would read the whole `projects/` tree to answer a metadata question: the observed
+        // install holds 3 959 transcripts, the largest 384 MB, so that is gigabytes for nothing.
+        match session::latest(&entries) {
+            Some(found) => {
+                let mut chosen = found.clone();
+                if let Err(err) = session::inspect(&mut chosen) {
+                    return fail(&format!("read {}: {err}", chosen.path.display()));
+                }
+                chosen
+            }
             None => return fail("the source install holds no sessions"),
         }
     } else {
