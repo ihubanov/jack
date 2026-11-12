@@ -4671,8 +4671,7 @@ impl Agent {
                         serial += 1;
                         // Temporary first: assigning to `*text` while it is borrowed as the
                         // argument would not borrow-check.
-                        let bounded =
-                            elide_block(text, "message text", dir, sess, serial, cap);
+                        let bounded = elide_block(text, "message text", dir, sess, serial, cap);
                         *text = bounded;
                         elided += 1;
                     }
@@ -13623,13 +13622,11 @@ mod tests {
             + start;
         let spilled = std::fs::read_to_string(&text[start..end]).expect("the spill is readable");
         assert_eq!(spilled.len(), huge.len(), "the whole payload is on disk");
-        assert!(
-            out[1]
-                .content
-                .iter()
-                .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "c0")),
-            "the tool_use/tool_result pairing is intact"
-        );
+        let paired = out[1].content.iter().any(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id == "c0",
+            _ => false,
+        });
+        assert!(paired, "the tool_use/tool_result pairing is intact");
 
         // Idempotent: a second pass over an already-elided block changes nothing, which is what
         // lets the continuing-fold arm call this on every request without re-spilling.
@@ -13757,7 +13754,8 @@ mod tests {
                 })
             })
         };
-        let folded: Vec<&jack_provider::Request> = requests.iter().filter(|r| is_folded(r)).collect();
+        let folded: Vec<&jack_provider::Request> =
+            requests.iter().filter(|r| is_folded(r)).collect();
         assert!(
             !folded.is_empty(),
             "the fixture must exercise the fold, or this gate proves nothing"
