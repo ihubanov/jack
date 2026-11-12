@@ -4497,11 +4497,13 @@ impl Agent {
                 // window. The item stays (dropping it would strand its `tool_use`); its bulk is
                 // spilled to disk and named in the text the model receives.
                 let ask = jack_dynmem::last_user_text(messages);
+                let dir = crate::elide::spill_dir();
                 let tail = Self::bound_tail(
                     tail,
                     thread.session_id(),
                     limits.tail_token_cap,
                     Some(&ask),
+                    dir.as_deref(),
                 );
                 // #201 stable-prefix invariant: the emitted block must be the cache's OWN bytes —
                 // the seam the per-request delta is filtered against — and a fold that reuses a
@@ -4586,11 +4588,13 @@ impl Agent {
                 // every following request of the turn. The bound is idempotent — an already-elided
                 // message carries the tag and is left alone — so this is a no-op after the first.
                 let ask = jack_dynmem::last_user_text(messages);
+                let dir = crate::elide::spill_dir();
                 let tail = Self::bound_tail(
                     tail,
                     thread.session_id(),
                     limits.tail_token_cap,
                     Some(&ask),
+                    dir.as_deref(),
                 );
                 // #295 gap 5: a continuing fold still keeps the same older history off the wire,
                 // so it reports the same figure — the operator must not see the count vanish
@@ -4628,6 +4632,7 @@ impl Agent {
         sess: &str,
         cap: usize,
         live_ask: Option<&str>,
+        dir: Option<&std::path::Path>,
     ) -> Vec<Message> {
         // `0` disables the token bound entirely, exactly as it does in `trim_tail_to_cap`.
         if cap == 0 {
@@ -4636,10 +4641,13 @@ impl Agent {
         // Bound each item against the cap itself: a block smaller than a whole request's budget
         // cannot contribute to going over the window, and leaving it alone keeps ordinary
         // transcripts byte-identical.
-        let dir = crate::elide::spill_dir();
         let mut elided = 0usize;
+        // A per-request serial, not the message index: one message can carry several oversized
+        // blocks, and a filename keyed on the message alone would let the second overwrite the
+        // first — leaving a marker that names a file whose contents are someone else's.
+        let mut serial = 0usize;
         let mut out = tail;
-        for (idx, message) in out.iter_mut().enumerate() {
+        for message in out.iter_mut() {
             // The live ask is never elided: `reseat_live_ask` locates it by comparing the
             // transcript's ask to this message's text, so bounding it would make that match fail
             // and push a SECOND copy of the ask into the request. A giant ask is bounded upstream
@@ -4660,16 +4668,16 @@ impl Agent {
                         {
                             continue;
                         }
+                        serial += 1;
                         // Temporary first: assigning to `*text` while it is borrowed as the
                         // argument would not borrow-check.
-                        let bounded = elide_block(text, "message text", dir.as_deref(), sess, idx);
+                        let bounded =
+                            elide_block(text, "message text", dir, sess, serial, cap);
                         *text = bounded;
                         elided += 1;
                     }
                     jack_provider::ContentBlock::ToolResult { content, .. } => {
-                        if bound_tool_result(content, cap, dir.as_deref(), sess, idx) {
-                            elided += 1;
-                        }
+                        elided += bound_tool_result(content, cap, dir, sess, &mut serial);
                     }
                     // A `tool_use` input is the model's own small JSON; a resume event is not sent.
                     _ => {}
@@ -6445,12 +6453,16 @@ fn elide_block(
     dir: Option<&std::path::Path>,
     sess: &str,
     idx: usize,
+    cap: usize,
 ) -> String {
+    // Narrow the inline head to this cap: a fixed 4 KiB head would still overshoot a small one,
+    // and "bounded" has to mean under the cap, not merely smaller than before.
+    let head_max = crate::elide::head_budget(cap);
     match dir {
         Some(dir) => {
             std::fs::create_dir_all(dir).ok();
             let path = dir.join(format!("fold-{sess}-{idx}.txt"));
-            crate::elide::elide(text, label, &path)
+            crate::elide::elide(text, label, &path, head_max)
         }
         // The payload cannot be saved, but it still cannot ride over the window: bound it and let
         // the marker say the copy is lost (never claim a file that is not there).
@@ -6458,6 +6470,7 @@ fn elide_block(
             text,
             label,
             std::path::Path::new("<no config home — not saved>"),
+            head_max,
         ),
     }
 }
@@ -6473,7 +6486,7 @@ fn bound_tool_result(
     cap: usize,
     dir: Option<&std::path::Path>,
     sess: &str,
-    idx: usize,
+    serial: &mut usize,
 ) -> bool {
     match content {
         Value::String(s) => {
@@ -6482,9 +6495,10 @@ fn bound_tool_result(
             {
                 return false;
             }
+            *serial += 1;
             // Compute into a temporary: assigning to `*s` while `s` is still borrowed as the
             // argument would not borrow-check.
-            let bounded = elide_block(s, "tool result", dir, sess, idx);
+            let bounded = elide_block(s, "tool result", dir, sess, *serial, cap);
             *s = bounded;
             true
         }
@@ -6503,7 +6517,8 @@ fn bound_tool_result(
                 let Some(Value::String(text)) = item.get_mut("text") else {
                     continue;
                 };
-                let bounded = elide_block(text, "tool result", dir, sess, idx);
+                *serial += 1;
+                let bounded = elide_block(text, "tool result", dir, sess, *serial, cap);
                 *text = bounded;
                 any = true;
             }
@@ -13542,6 +13557,88 @@ mod tests {
                 "the stable prefix must be reused verbatim, not rebuilt"
             );
         }
+    }
+
+    /// #515 — THE BOUND ITSELF, deterministically. The integration gate above can pass for the
+    /// wrong reason: `trim_tail_to_cap` may happen to evict the giant item on its own in a given
+    /// fixture, which would make that assertion vacuous. This drives `bound_tail` directly, so it
+    /// fails if the bound is a no-op no matter what the trim does.
+    #[test]
+    fn bound_tail_shrinks_one_oversized_result_and_names_the_spill() {
+        let cap = 2_000usize; // tokens — a realistic cap (an 8k window gives window/4)
+        let huge = "z".repeat(96_000); // ~24k tokens: far past the cap, one item alone
+        // A temp dir, never the operator's config home: this test must not write there.
+        let dir = std::env::temp_dir().join(format!("jack-515-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tail = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "c0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "c0".into(),
+                    content: Value::String(huge.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+
+        let out = Agent::bound_tail(tail, "sess-bound-unit", cap, None, Some(&dir));
+
+        // The bound actually happened, and it landed UNDER the cap: this is the whole point, not
+        // merely "smaller than before".
+        let after = history_tokens(&out);
+        assert!(
+            after <= cap,
+            "the bounded tail must be inside the cap ({after} > {cap}) — a fixed head would \
+             overshoot a small cap and still be over the window"
+        );
+
+        let ContentBlock::ToolResult { content, .. } = &out[1].content[0] else {
+            panic!("the result block survives — it is bounded, never dropped")
+        };
+        let Value::String(text) = content else {
+            panic!("the string payload stays a string")
+        };
+        assert!(
+            text.contains(crate::elide::ELIDED_TAG),
+            "the model is told the payload was cut: {text}"
+        );
+        assert!(text.contains("bytes omitted"), "and by how much: {text}");
+        // The whole payload really is recoverable from the path the marker names.
+        let start = text.find("the full text is at ").expect("a path is named")
+            + "the full text is at ".len();
+        let end = text[start..]
+            .find(" (use Read on that path)")
+            .expect("the path is delimited")
+            + start;
+        let spilled = std::fs::read_to_string(&text[start..end]).expect("the spill is readable");
+        assert_eq!(spilled.len(), huge.len(), "the whole payload is on disk");
+        assert!(
+            out[1]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "c0")),
+            "the tool_use/tool_result pairing is intact"
+        );
+
+        // Idempotent: a second pass over an already-elided block changes nothing, which is what
+        // lets the continuing-fold arm call this on every request without re-spilling.
+        let again = Agent::bound_tail(out.clone(), "sess-bound-unit", cap, None, Some(&dir));
+        assert_eq!(
+            again[1].content, out[1].content,
+            "an already-elided block is left alone"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #515 — THE OVER-WINDOW GATE. Measured on build 3f634fea: 10 of 31 folds sent a request over

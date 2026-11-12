@@ -22,8 +22,24 @@ use std::path::{Path, PathBuf};
 /// Bytes of an oversized item that still travel inline, so the model can identify what it was.
 ///
 /// Deliberately small: this head is the *pointer*, not the content — the whole payload is on disk
-/// and the marker says so. 4 KiB is enough for a real result's opening lines.
-const ELIDE_HEAD_BYTES: usize = 4 * 1024;
+/// and the marker says so. 4 KiB is enough for a real result's opening lines. This is the **maximum**;
+/// the caller narrows it to a quarter of the item's token cap so the bounded result is genuinely
+/// under the cap whatever the cap is (a fixed head would still overshoot a small one).
+pub(crate) const ELIDE_HEAD_BYTES: usize = 4 * 1024;
+
+/// Bytes per token the head budget is derived from — the same ruler `estimate_text` uses.
+const BYTES_PER_TOKEN: usize = 4;
+
+/// The head budget for a given token cap: never more than [`ELIDE_HEAD_BYTES`], never more than a
+/// quarter of the cap itself.
+///
+/// The narrowing matters for a small window (an 8k window caps at 2000 tokens, so a flat 4 KiB head
+/// would eat most of it). It cannot make a *pathologically* tiny cap fit: the marker itself costs
+/// ~50 tokens, so a cap below that is not reachable by shrinking the head. Real caps are in the tens
+/// of thousands (`window/4`), where this returns [`ELIDE_HEAD_BYTES`] unchanged.
+pub(crate) fn head_budget(cap_tokens: usize) -> usize {
+    ELIDE_HEAD_BYTES.min(cap_tokens.saturating_mul(BYTES_PER_TOKEN) / 4)
+}
 
 /// The text that marks an elided payload. Named so tests and callers can assert on the same bytes
 /// the model sees, rather than on a literal duplicated at the assertion.
@@ -55,8 +71,8 @@ fn head_bytes(text: &str, max: usize) -> &str {
 /// When the file cannot be written the cut still happens — an over-window request is the defect —
 /// but the marker says the full text could **not** be saved, so the model is never told a payload
 /// is recoverable when it is not. That distinction is the whole point of the marker.
-pub(crate) fn elide(payload: &str, label: &str, path: &Path) -> String {
-    let head = head_bytes(payload, ELIDE_HEAD_BYTES);
+pub(crate) fn elide(payload: &str, label: &str, path: &Path, head_max: usize) -> String {
+    let head = head_bytes(payload, head_max);
     let cut = payload.len().saturating_sub(head.len());
     let wrote = std::fs::write(path, payload).is_ok();
     let where_is = if wrote {
@@ -96,7 +112,7 @@ mod tests {
         let payload = format!("HEAD-MARKER{}", "x".repeat(9_000));
         let path = dir.join("fold-1.txt");
 
-        let text = elide(&payload, "tool result", &path);
+        let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
 
         assert_eq!(
             std::fs::read_to_string(&path).expect("the full payload is written"),
@@ -135,7 +151,7 @@ mod tests {
         let path = dir.join("no-such-dir").join("fold-1.txt");
         let payload = "y".repeat(9_000);
 
-        let text = elide(&payload, "tool result", &path);
+        let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
 
         assert!(
             text.contains("could NOT be saved"),
@@ -154,8 +170,18 @@ mod tests {
         let payload = "é".repeat(5_000);
         let dir = tmp_dir("utf8");
         let path = dir.join("fold-1.txt");
-        let text = elide(&payload, "tool result", &path);
+        let text = elide(&payload, "tool result", &path, ELIDE_HEAD_BYTES);
         assert!(text.chars().all(|c| c.is_ascii() || c == 'é'), "no broken char");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The head budget narrows to the cap: a fixed 4 KiB head would overshoot a small cap and the
+    /// "bounded" result would still be over the window, which is the defect this fix exists for.
+    #[test]
+    fn a_small_cap_narrows_the_inline_head() {
+        assert_eq!(head_budget(50_000), ELIDE_HEAD_BYTES, "wide cap keeps the max head");
+        assert_eq!(head_budget(100), 100, "a 100-token cap allows 100 bytes, not 4096");
+        assert_eq!(head_budget(0), 0, "no cap means no inline head");
+        assert!(head_budget(1_000) < ELIDE_HEAD_BYTES, "still narrowed under the max");
     }
 }
