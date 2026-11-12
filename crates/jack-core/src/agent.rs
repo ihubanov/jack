@@ -2389,6 +2389,18 @@ impl Agent {
         // #417: a reply whose whole text is tool-call markers (and which carries no call) is a
         // narrated call, not an answer. One retry per run; the text is never stored or shown.
         let mut narrated_retried = false;
+        // #548: a CONTEXT-LIMIT rejection gets exactly one narrowing retry per run. Same shape as
+        // the four latches above and for the same reason (`:2353-2354`): bounded per run, so a
+        // model whose request still will not fit ends the run instead of narrowing in a loop. Two
+        // retries are strictly worse than one — if the first narrowing failed, the ESTIMATE was
+        // wrong, and repeating a wrong estimate compounds the loss of context without improving
+        // the odds (spec §4).
+        let mut too_long_retried = false;
+        // What the ONE narrowing pass removed, kept for the rest of the run so a later rejection
+        // can report the real shed instead of the "could remove nothing" text. Without this a
+        // turn that was narrowed and then failed again would tell the operator Jack had removed
+        // nothing — contradicting the log line and the marked results in the transcript.
+        let mut too_long_shed: Option<crate::too_long::Shed> = None;
         // §4.4 (#543): a completed reply that is unusable as an answer is discarded and the model is
         // asked once more. Bounded per run, so a model that keeps emitting garbage ends the turn
         // instead of looping, and no compaction is involved anywhere on this path.
@@ -2531,6 +2543,109 @@ impl Agent {
                             fallback_call?
                         }
                         None => return Err(err),
+                    }
+                }
+                // #548: a CONTEXT-LIMIT rejection is recovered ONCE, not surfaced as a provider
+                // error. Before this arm every too-long turn left the operator with the gateway's
+                // own sentence — the specific thing the spec page exists to end.
+                Err(err) if crate::too_long::is_prompt_too_long(&err) => {
+                    let current = crate::too_long::total_tokens(&messages);
+                    let gap = crate::too_long::parse_stated_limit(&err)
+                        .and_then(|limit| crate::too_long::gap(current, limit));
+                    // The latch is spent: a second narrowing would repeat an estimate the first
+                    // already proved wrong, compounding the loss without improving the odds
+                    // (spec §4). So a rejection arriving here after the retry ends the turn —
+                    // carrying what the FIRST pass shed, so the operator is told what the model
+                    // actually lost.
+                    if too_long_retried {
+                        return Err(ProviderError::RetriesExhausted(crate::too_long::refusal(
+                            gap.as_ref(),
+                            too_long_shed.as_ref(),
+                        )));
+                    }
+                    let ceiling = gap.as_ref().map(|g| g.ceiling_tokens);
+                    let sess = self
+                        .config
+                        .session_id
+                        .clone()
+                        .unwrap_or_else(|| "session".to_string());
+                    let dir = crate::elide::spill_dir();
+                    // The ladder, rungs 1 and 2: spill oversized results (#544), then stub older
+                    // ones behind a path `Read` returns verbatim (#545). Rungs 3-4 have no
+                    // implementation to call at this head (#546's image budget and #547's
+                    // preflight are spec-only), so the shed record names those two as skipped —
+                    // "narrowed partially and says so", never claiming a rung that did not run.
+                    let Some((request, shed)) =
+                        crate::too_long::narrow(&messages, ceiling, dir.as_deref(), &sess)
+                    else {
+                        // Nothing safe to shed: fail loud rather than resend the same bytes.
+                        return Err(ProviderError::RetriesExhausted(crate::too_long::refusal(
+                            gap.as_ref(),
+                            None,
+                        )));
+                    };
+                    too_long_retried = true;
+                    too_long_shed = Some(shed);
+                    jack_provider::debug::log(&format!(
+                        "prompt too long: narrowed {} result(s) ({} spilled, {} stubbed) \
+                         {} → {} tokens, retrying once",
+                        shed.total(),
+                        shed.spilled,
+                        shed.stubbed,
+                        shed.tokens_before,
+                        shed.tokens_after
+                    ));
+                    let retried = self
+                        .model_call_or_cancel(
+                            cancel,
+                            self.stream_turn_with_retry(
+                                // The narrowed copy is this call's request input. On success it
+                                // is kept as the run's transcript below — see the comment there
+                                // for why that is a marked move and not a silent cut.
+                                &request,
+                                &advertised,
+                                selection.as_ref(),
+                                streamed,
+                                observer,
+                                &active_model,
+                                cancel,
+                            ),
+                        )
+                        .await;
+                    if token_is_cancelled(cancel) {
+                        return Ok(aborted_result(messages, turns, last_turn));
+                    }
+                    let Some(retried) = retried else {
+                        return Ok(aborted_result(messages, turns, last_turn));
+                    };
+                    match retried {
+                        Ok(turn) => {
+                            // The recovery must OUTLIVE the one call it saved. Without this the
+                            // loop's next iteration would re-send the unnarrowed `messages`, take
+                            // a fresh rejection against an already-spent latch, and die — a
+                            // recovery that buys one call and then fails is not a recovery.
+                            //
+                            // Persisting is safe and is NOT a silent cut: `narrow` rewrote only
+                            // tool-result CONTENT, replacing each with a marked head that names
+                            // the file holding the whole payload (§3 rung 1, the #544 shape). The
+                            // message count and every index are unchanged, so `record_transcript`
+                            // — which reads user turns only — sees the same turns under the same
+                            // ids; nothing the operator said is touched.
+                            messages = request;
+                            turn
+                        }
+                        // Still too large after the one retry: this is the "narrowed and still
+                        // too large" operator problem, and it must carry what was shed so the
+                        // operator can see what the model lost (spec §4).
+                        Err(again) if crate::too_long::is_prompt_too_long(&again) => {
+                            return Err(ProviderError::RetriesExhausted(crate::too_long::refusal(
+                                gap.as_ref(),
+                                Some(&shed),
+                            )));
+                        }
+                        // A different failure on the retry is surfaced as itself: the narrowing
+                        // is not what went wrong, and saying otherwise would misdirect the fix.
+                        Err(other) => return Err(other),
                     }
                 }
                 Err(err) => return Err(err),
@@ -17738,6 +17853,159 @@ mod tests {
         assert!(
             bounded.contains("web_search") && bounded.contains("not loaded"),
             "the bounded error must name the real state, got {bounded:?}"
+        );
+    }
+
+    /// #548 gate: a context-limit rejection is narrowed and retried **exactly once**, and the
+    /// retirement is observable as the request count (§5's "the loop guard made observable").
+    ///
+    /// Two consecutive rejections must yield exactly one narrowing retry, then a failure — not a
+    /// third call. The provider is a real `Transport("HTTP 400: …")` shape because that is what the
+    /// live transport produces, so the classifier is exercised on the bytes it will actually see.
+    #[tokio::test]
+    async fn a_too_long_rejection_retries_once_and_then_fails_loud() {
+        // The stated limit must be BELOW Jack's estimate for the gap to exist: a 200 KiB result is
+        // ~51,000 tokens at the estimator's 4 bytes/token, so a 50,000 limit is genuinely exceeded
+        // and the parse and the estimate agree. With a 200,000 limit `gap` would return `None`
+        // (they disagree) and the assertion below would be testing the unparsed path instead.
+        let rejection = || {
+            Err(ProviderError::Transport(
+                "HTTP 400: prompt is too long: 60000 tokens > 50000 maximum".to_string(),
+            ))
+        };
+        // Two identical rejections: the first triggers narrowing, the second finds the latch spent.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![rejection()])
+                .with_frames(vec![rejection()]),
+        );
+
+        let oversized = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".to_string(),
+                content: Value::String("HEAD\n".to_string() + &"x".repeat(200 * 1024)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        };
+
+        let result = agent(provider.clone()).run(vec![oversized.clone()]).await;
+
+        // Exactly two calls: the original, then the single narrowing retry.
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one retry, not a loop — got {} calls",
+            requests.len()
+        );
+
+        // The retry carried a NARROWED tool result: the marker is the model's record of the cut,
+        // and its absence is the silent cut the contract forbids (§4).
+        let retried = &requests[1];
+        let marked = retried.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.as_str().is_some_and(|s| s.contains(crate::elide::ELIDED_TAG)))
+            })
+        });
+        assert!(
+            marked,
+            "the retry must carry a marked, bounded result — the model has to be told what it lost"
+        );
+
+        // The failure is Jack's own voice, carrying the parsed gap — never the provider's wording.
+        // It names the STATED limit (50000) and **Jack's own estimate** as its current size, which
+        // is computed here rather than written as a literal so the assertion cannot drift from the
+        // estimator.
+        let err = result.expect_err("a second rejection ends the turn");
+        let text = err.to_string();
+        let jack_size = crate::too_long::total_tokens(std::slice::from_ref(&oversized)).to_string();
+        assert!(
+            text.contains("50000"),
+            "the refusal names the stated limit: {text}"
+        );
+        assert!(
+            text.contains(&jack_size),
+            "the refusal names Jack's own estimated size ({jack_size}): {text}"
+        );
+        assert!(
+            text.contains("replaced") && text.contains("retried once"),
+            "the refusal carries what was shed, so the operator sees what the model lost: {text}"
+        );
+        // And it must say the ladder was PARTIAL. Without this the message reads as though all
+        // four rungs were tried; two of them have no mechanism and one has no resolver (spec §8).
+        assert!(
+            text.contains("not available to Jack"),
+            "the refusal states that the ladder was partial: {text}"
+        );
+        assert!(
+            !text.contains("HTTP 400"),
+            "the turn must not end on the provider's own string: {text}"
+        );
+    }
+
+    /// #548: once a rejection is recovered, the rest of the run keeps the narrowed request.
+    ///
+    /// Without this the loop's next iteration re-sends the oversized transcript, earns a fresh
+    /// rejection against an already-spent latch, and dies — a recovery that buys one call and then
+    /// fails. The assertion is on the THIRD request (the one after the recovery), which must still
+    /// carry the marker rather than the original 200 KiB payload.
+    #[tokio::test]
+    async fn a_recovered_run_keeps_the_narrowed_request_for_its_later_calls() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // 1: rejected as too large. The limit is below Jack's ~51,000-token estimate, so
+                // the gap is real and the narrowing actually runs.
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 400: prompt is too long: 60000 tokens > 50000 maximum".to_string(),
+                ))])
+                // 2: the narrowing retry succeeds and asks for a tool.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // 3: the turn that follows the recovery.
+                .with_script(text_turn("done")),
+        );
+
+        let oversized = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-0".to_string(),
+                content: Value::String("HEAD\n".to_string() + &"x".repeat(200 * 1024)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        };
+
+        let _ = agent(provider.clone()).run(vec![oversized]).await;
+        let requests = provider.requests();
+        assert!(
+            requests.len() >= 3,
+            "the recovered run must continue, got {} calls",
+            requests.len()
+        );
+
+        let still_marked = requests[2].messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.as_str().is_some_and(|s| s.contains(crate::elide::ELIDED_TAG)))
+            })
+        });
+        assert!(
+            still_marked,
+            "the call after the recovery must still carry the narrowed request — otherwise the \
+             turn re-sends the oversized payload and dies on the spent latch"
         );
     }
 }
