@@ -990,10 +990,17 @@ mod tests {
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
         let content = &body["messages"][0]["content"][0]["content"];
         let blocks = content.as_array().expect("a block array stays an array");
-        assert_eq!(blocks.len(), 2, "the block count is preserved, got {content}");
+        assert_eq!(
+            blocks.len(),
+            2,
+            "the block count is preserved, got {content}"
+        );
 
         // The supported block passes through untouched.
-        assert_eq!(blocks[0], json!({ "type": "text", "text": "Listing peers." }));
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "text", "text": "Listing peers." })
+        );
 
         // The unsupported one is now text the model can see, and it names the dropped type.
         assert_eq!(blocks[1]["type"], json!("text"), "got {content}");
