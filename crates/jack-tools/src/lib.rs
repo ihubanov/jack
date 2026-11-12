@@ -441,6 +441,9 @@ mod mcp_resources;
 mod monitor;
 mod read;
 mod runtime;
+// #544: an oversized tool result is written to disk and the model is handed the path plus a
+// bounded preview, so a cut result can never be read as a complete one.
+mod spill;
 mod todo;
 mod webfetch;
 mod websearch;

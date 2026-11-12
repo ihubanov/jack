@@ -22,6 +22,36 @@ use crate::{Outcome, Tool, ToolContext};
 /// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
 const DESCRIPTION: &str = include_str!("descriptions/Glob.txt");
 
+/// The most matches returned in one call (#544).
+///
+/// A glob over a large tree can match tens of thousands of paths, and every one of them used to be
+/// joined into the result with `truncated: false` beside it. 1,000 is generous for a real lookup
+/// while keeping one call from dominating the context; anything withheld is counted in the text.
+const MAX_RESULTS: usize = 1000;
+
+/// Render a glob result: cap the entries and mark the cut (#544).
+///
+/// Returns the entries actually shown and the content for the model. The caller derives
+/// `truncated` from the shown count, so the structured field and the text cannot disagree.
+fn render(filenames: Vec<String>, max: usize) -> (Vec<String>, String) {
+    let total = filenames.len();
+    let shown: Vec<String> = filenames.into_iter().take(max).collect();
+    // §2.2: no match is the literal string `No files found`.
+    if shown.is_empty() {
+        return (shown, "No files found".to_string());
+    }
+    let mut content = shown.join("\n");
+    if shown.len() < total {
+        content.push_str(&format!(
+            "\n\n[Glob truncated: showing {} of {total} matches; {} more omitted. Narrow the \
+             pattern to see the rest.]",
+            shown.len(),
+            total - shown.len()
+        ));
+    }
+    (shown, content)
+}
+
 /// The `Glob` tool.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Glob;
@@ -105,21 +135,27 @@ impl Tool for Glob {
                     .into_owned()
             })
             .collect();
-        // §2.2: no match is the literal string `No files found`.
-        let content = if filenames.is_empty() {
-            "No files found".to_string()
-        } else {
-            filenames.join("\n")
-        };
-        let num_files = filenames.len();
+
+        // #544: `truncated` used to be hardcoded `false` while nothing ever truncated — the field
+        // asserted a completeness the tool never checked. It now reports a real cut: the result is
+        // capped, the model is told how many matched, and `truncated` is true when entries were
+        // withheld. An honest cap is better than a false "complete".
+        let total = filenames.len();
+        let (shown, content) = render(filenames, MAX_RESULTS);
+        let truncated = shown.len() < total;
+        let num_files = shown.len();
+        // #544: a byte bound on top of the entry cap — a deep tree can exceed the threshold even
+        // inside `MAX_RESULTS` long paths — so every tool result has one place it spills.
+        let content = crate::spill::bound("Glob", &ctx.call_id, content);
 
         Outcome::Ok {
             content,
             data: Some(json!({
-                "filenames": filenames,
+                "filenames": shown,
                 "durationMs": started.elapsed().as_millis() as u64,
                 "numFiles": num_files,
-                "truncated": false
+                "totalFiles": total,
+                "truncated": truncated
             })),
         }
     }
@@ -185,6 +221,24 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_capped_glob_marks_the_cut_and_names_the_true_total() {
+        let names: Vec<String> = (0..5).map(|i| format!("f{i}.txt")).collect();
+        let (shown, content) = render(names, 2);
+        assert_eq!(shown, vec!["f0.txt", "f1.txt"]);
+        assert!(
+            content.contains("showing 2 of 5 matches; 3 more omitted"),
+            "a capped result never reads as complete: {content}"
+        );
+    }
+
+    #[test]
+    fn an_uncapped_glob_carries_no_marker() {
+        let (shown, content) = render(vec!["a.txt".to_string()], MAX_RESULTS);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(content, "a.txt");
     }
 
     #[test]

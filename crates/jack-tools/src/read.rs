@@ -211,6 +211,20 @@ impl Tool for Read {
             .map(|(i, line)| format!("{}\t{line}", first + i + 1))
             .collect::<Vec<_>>()
             .join("\n");
+        // #544: a cut result must never read as a complete one. When the window does not reach the
+        // end of the file the model is told the range it received and the file's true length — the
+        // default 2,000-line cap used to drop the rest with nothing in the text saying so. (The
+        // structured `totalLines` cannot carry this: the text path discards `data`, so the mark has
+        // to be in `content` itself.)
+        let shown_end = first + num_lines;
+        let numbered = if shown_end < total_lines {
+            format!(
+                "{numbered}\n\n[Read truncated: showing lines {start}-{shown_end} of \
+                 {total_lines}. Pass `offset`/`limit` to read another window.]"
+            )
+        } else {
+            numbered
+        };
         // `toolUseResult.file.content` is RAW: the whole file (no window) or the joined slice.
         let raw_slice = if windowed {
             selected.join("\n")
@@ -219,7 +233,7 @@ impl Tool for Read {
         };
 
         Outcome::Ok {
-            content: numbered,
+            content: crate::spill::bound("Read", &ctx.call_id, numbered),
             data: Some(json!({
                 "type": "text",
                 "file": {
@@ -293,7 +307,16 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, data } => {
-                assert_eq!(content, "2\tbravo\n3\tcharlie");
+                // #544: the window stops at line 3 of 5, so the result now SAYS it was cut. The
+                // exact-equality assertion this replaces was the silent-cut-off defect itself.
+                assert!(
+                    content.starts_with("2\tbravo\n3\tcharlie"),
+                    "the window is still numbered from the offset: {content}"
+                );
+                assert!(
+                    content.contains("showing lines 2-3 of 5"),
+                    "a partial read names the range and the true length: {content}"
+                );
                 let file = &data.unwrap()["file"];
                 assert_eq!(file["content"], "bravo\ncharlie");
                 assert_eq!(file["numLines"], 2);
@@ -377,6 +400,34 @@ mod tests {
         assert!(Read::new(new_ledger())
             .description()
             .starts_with("Reads a file from the local filesystem."));
+    }
+
+    /// #544 Done-when 2/4: a truncated `Read` carries both the range it showed and the file's true
+    /// length, so a partial read can never pass for the whole file. Before this, `limit` cut the
+    /// output and said nothing — the `totalLines` that carried the truth lived in `data`, which the
+    /// text path throws away (`crates/jack-cli/src/turn.rs`).
+    #[tokio::test]
+    async fn a_truncated_read_names_the_range_and_the_true_total() {
+        let body: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+        let path = temp_file("trunc", &body);
+        let cwd = std::env::temp_dir();
+        let out = Read::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "limit": 10 }),
+                &ctx(&cwd),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(content.contains("10\tline10"), "the window is shown: {content}");
+                assert!(!content.contains("line11"), "the rest is withheld: {content}");
+                assert!(
+                    content.contains("showing lines 1-10 of 51"),
+                    "the true length is named, not just the window: {content}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 
     #[test]
