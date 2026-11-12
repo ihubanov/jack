@@ -233,7 +233,7 @@ fn session_list(root_arg: Option<&Path>) -> std::process::ExitCode {
         println!("no sessions found under {}", root.path.display());
         return std::process::ExitCode::SUCCESS;
     }
-    println!("{:<38} {:<12} {:>10}  {}", "id", "started", "bytes", "cwd");
+    println!("{:<38} {:<12} {:>10}  cwd", "id", "started", "bytes");
     for entry in &entries {
         let mut probe = entry.clone();
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
@@ -325,7 +325,7 @@ fn session_import(
     };
 
     let entries = session::scan(&root.path);
-    let mut entry = if target == "latest" {
+    let entry = if target == "latest" {
         // `scan` already carries each transcript's mtime from its metadata, and `latest` ranks on
         // exactly that (§5.3) — so picking the newest needs NO content read. Inspecting every entry
         // first would read the whole `projects/` tree to answer a metadata question: the observed

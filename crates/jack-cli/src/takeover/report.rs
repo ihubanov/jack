@@ -69,22 +69,30 @@ pub struct ItemReport {
 }
 
 impl ItemReport {
-    /// Render one row: `category  action  destination  (reason)`.
+    /// Render one row: `category  action  path  (reason)`.
+    ///
+    /// A `skip` has no destination — nothing was planned to land — so its row names the SOURCE
+    /// path. Printing the empty destination it never had would tell a caller nothing about which
+    /// file was passed over.
     #[must_use]
     pub fn row(&self) -> String {
+        let path = match self.action {
+            Action::Skip(_) => &self.source,
+            _ => &self.destination,
+        };
         match self.action {
             Action::Skip(reason) => format!(
                 "{:<8} {:<10} {} ({})",
                 self.category,
                 self.action.label(),
-                self.destination.display(),
+                path.display(),
                 reason.label()
             ),
             _ => format!(
                 "{:<8} {:<10} {}",
                 self.category,
                 self.action.label(),
-                self.destination.display()
+                path.display()
             ),
         }
     }
