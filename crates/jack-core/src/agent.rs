@@ -4491,6 +4491,20 @@ impl Agent {
             thread, messages, tokens, limits, estimate, prefix, &mut cache,
         ) {
             jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
+                // #515: bound a single item the tail cap cannot evict. Measured before this: a
+                // folded tail of 11 messages carrying 348,321 tokens against `cap=50000`, because
+                // `trim_tail_to_cap` stops at `tail.len() > 1` and one tool result alone held the
+                // window. The item stays (dropping it would strand its `tool_use`); its bulk is
+                // spilled to disk and named in the text the model receives.
+                let ask = jack_dynmem::last_user_text(messages);
+                let dir = crate::elide::spill_dir();
+                let tail = Self::bound_tail(
+                    tail,
+                    thread.session_id(),
+                    limits.tail_token_cap,
+                    Some(&ask),
+                    dir.as_deref(),
+                );
                 // #201 stable-prefix invariant: the emitted block must be the cache's OWN bytes —
                 // the seam the per-request delta is filtered against — and a fold that reuses a
                 // cached prefix must ignore a freshly built one. An `assert_eq!` here cannot
@@ -4570,6 +4584,18 @@ impl Agent {
             // fold: no counter, no `FOLD`/`folded` line, no sufficiency judgement. That is what
             // keeps folds far rarer than steps and the provider's prompt cache hot.
             jack_dynmem::FoldOutcome::Continued { prefix, tail } => {
+                // #515: a continuing fold re-sends the same tail, so the over-cap item would ride
+                // every following request of the turn. The bound is idempotent — an already-elided
+                // message carries the tag and is left alone — so this is a no-op after the first.
+                let ask = jack_dynmem::last_user_text(messages);
+                let dir = crate::elide::spill_dir();
+                let tail = Self::bound_tail(
+                    tail,
+                    thread.session_id(),
+                    limits.tail_token_cap,
+                    Some(&ask),
+                    dir.as_deref(),
+                );
                 // #295 gap 5: a continuing fold still keeps the same older history off the wire,
                 // so it reports the same figure — the operator must not see the count vanish
                 // because the next request continued an existing fold instead of making a new one.
@@ -4587,6 +4613,86 @@ impl Agent {
                 (messages.to_vec(), false)
             }
         }
+    }
+
+    /// #515: bound any single tail item that alone exceeds the fold's token cap.
+    ///
+    /// `trim_tail_to_cap` evicts whole units oldest-first and refuses at `tail.len() > 1`, so it
+    /// cannot shrink **one** item that carries the window — measured on build 3f634fea as a tail of
+    /// 11 messages holding 348,321 tokens against `cap=50000`. Evicting instead is not an option:
+    /// dropping a `tool_result` strands the `tool_use` it answers, and Ivo's rule forbids dropping
+    /// it silently anyway.
+    ///
+    /// So each oversized block keeps its **place and its pairing**, and only its bulk is replaced
+    /// by a bounded head plus a marker naming the spill file — see [`crate::elide`]. Idempotent: a
+    /// block already carrying [`crate::elide::ELIDED_TAG`] is skipped, which is what lets the
+    /// continuing-fold arm call this on every request of the turn without re-spilling.
+    fn bound_tail(
+        tail: Vec<Message>,
+        sess: &str,
+        cap: usize,
+        live_ask: Option<&str>,
+        dir: Option<&std::path::Path>,
+    ) -> Vec<Message> {
+        // `0` disables the token bound entirely, exactly as it does in `trim_tail_to_cap`.
+        if cap == 0 {
+            return tail;
+        }
+        // Bound each item against the cap itself: a block smaller than a whole request's budget
+        // cannot contribute to going over the window, and leaving it alone keeps ordinary
+        // transcripts byte-identical.
+        let mut elided = 0usize;
+        // A per-request serial, not the message index: one message can carry several oversized
+        // blocks, and a filename keyed on the message alone would let the second overwrite the
+        // first — leaving a marker that names a file whose contents are someone else's.
+        let mut serial = 0usize;
+        let mut out = tail;
+        for message in out.iter_mut() {
+            // The live ask is never elided: `reseat_live_ask` locates it by comparing the
+            // transcript's ask to this message's text, so bounding it would make that match fail
+            // and push a SECOND copy of the ask into the request. A giant ask is bounded upstream
+            // by the paste path, not here.
+            //
+            // Scoped so `user_text`'s borrow ends before `content` is mutated below.
+            let is_live_ask = {
+                let text = message.user_text();
+                let trimmed = text.trim();
+                !trimmed.is_empty() && live_ask.is_some_and(|ask| trimmed == ask.trim())
+            };
+            for block in message.content.iter_mut() {
+                match block {
+                    jack_provider::ContentBlock::Text { text } => {
+                        if is_live_ask
+                            || text.contains(crate::elide::ELIDED_TAG)
+                            || jack_context::estimate_text(text) as usize <= cap
+                        {
+                            continue;
+                        }
+                        serial += 1;
+                        // Temporary first: assigning to `*text` while it is borrowed as the
+                        // argument would not borrow-check.
+                        let bounded = elide_block(text, "message text", dir, sess, serial, cap);
+                        *text = bounded;
+                        elided += 1;
+                    }
+                    jack_provider::ContentBlock::ToolResult { content, .. } => {
+                        // `bound_tool_result` reports WHETHER it cut this block, so the counter
+                        // takes a cut, not the bool. Summing them is what failed to compile.
+                        if bound_tool_result(content, cap, dir, sess, &mut serial) {
+                            elided += 1;
+                        }
+                    }
+                    // A `tool_use` input is the model's own small JSON; a resume event is not sent.
+                    _ => {}
+                }
+            }
+        }
+        if elided > 0 {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #515 tail-bounded sid={sess} blocks={elided} cap={cap}"
+            ));
+        }
+        out
     }
 
     /// Assemble the folded request `[prefix, ...tail]`, then lift the live ask above the recalled
@@ -6339,6 +6445,90 @@ fn recalled_items(attachment: &Message) -> usize {
         .lines()
         .filter(|line| line.starts_with("- "))
         .count()
+}
+
+/// #515: elide one oversized text payload to its spill file, or bound it in place when no config
+/// home could be resolved. Split out of [`Agent::bound_tail`] so the `Text` and `ToolResult` arms
+/// share one path and cannot drift on how the cut is named.
+fn elide_block(
+    text: &str,
+    label: &str,
+    dir: Option<&std::path::Path>,
+    sess: &str,
+    idx: usize,
+    cap: usize,
+) -> String {
+    // Narrow the inline head to this cap: a fixed 4 KiB head would still overshoot a small one,
+    // and "bounded" has to mean under the cap, not merely smaller than before.
+    let head_max = crate::elide::head_budget(cap);
+    match dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).ok();
+            let path = dir.join(format!("fold-{sess}-{idx}.txt"));
+            crate::elide::elide(text, label, &path, head_max)
+        }
+        // The payload cannot be saved, but it still cannot ride over the window: bound it and let
+        // the marker say the copy is lost (never claim a file that is not there).
+        None => crate::elide::elide(
+            text,
+            label,
+            std::path::Path::new("<no config home — not saved>"),
+            head_max,
+        ),
+    }
+}
+
+/// #515: bound an oversized `tool_result`'s content. Returns whether anything was elided.
+///
+/// A string payload is one text; the array form carries text items **and** non-text blocks
+/// (a Read tool's as-is `image`, a document). Only text is elided — an image or document block is
+/// left exactly as it is, because replacing it with a marker would delete a block the wire adapter
+/// and the transcript both still need.
+fn bound_tool_result(
+    content: &mut Value,
+    cap: usize,
+    dir: Option<&std::path::Path>,
+    sess: &str,
+    serial: &mut usize,
+) -> bool {
+    match content {
+        Value::String(s) => {
+            if s.contains(crate::elide::ELIDED_TAG)
+                || jack_context::estimate_text(s) as usize <= cap
+            {
+                return false;
+            }
+            *serial += 1;
+            // Compute into a temporary: assigning to `*s` while `s` is still borrowed as the
+            // argument would not borrow-check.
+            let bounded = elide_block(s, "tool result", dir, sess, *serial, cap);
+            *s = bounded;
+            true
+        }
+        Value::Array(items) => {
+            let mut any = false;
+            for item in items.iter_mut() {
+                // Only a text item is elidable; an `image`/`document` block has no `text` key and
+                // is left byte-identical.
+                let oversized = item.get("text").and_then(Value::as_str).is_some_and(|t| {
+                    !t.contains(crate::elide::ELIDED_TAG)
+                        && jack_context::estimate_text(t) as usize > cap
+                });
+                if !oversized {
+                    continue;
+                }
+                let Some(Value::String(text)) = item.get_mut("text") else {
+                    continue;
+                };
+                *serial += 1;
+                let bounded = elide_block(text, "tool result", dir, sess, *serial, cap);
+                *text = bounded;
+                any = true;
+            }
+            any
+        }
+        _ => false,
+    }
 }
 
 /// The tier that CHOSE a recalled item, spelled for the `--debug` witness (#324: the debug line
@@ -13369,6 +13559,301 @@ mod tests {
                 first_attachment,
                 "the stable prefix must be reused verbatim, not rebuilt"
             );
+        }
+    }
+
+    /// #515 — THE BOUND ITSELF, deterministically. The integration gate above can pass for the
+    /// wrong reason: `trim_tail_to_cap` may happen to evict the giant item on its own in a given
+    /// fixture, which would make that assertion vacuous. This drives `bound_tail` directly, so it
+    /// fails if the bound is a no-op no matter what the trim does.
+    #[test]
+    fn bound_tail_shrinks_one_oversized_result_and_names_the_spill() {
+        let cap = 2_000usize; // tokens — a realistic cap (an 8k window gives window/4)
+        let huge = "z".repeat(96_000); // ~24k tokens: far past the cap, one item alone
+                                       // A temp dir, never the operator's config home: this test must not write there.
+        let dir = std::env::temp_dir().join(format!("jack-515-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tail = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "c0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "c0".into(),
+                    content: Value::String(huge.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+
+        let out = Agent::bound_tail(tail, "sess-bound-unit", cap, None, Some(&dir));
+
+        // The bound actually happened, and it landed UNDER the cap: this is the whole point, not
+        // merely "smaller than before".
+        let after = history_tokens(&out);
+        assert!(
+            after <= cap,
+            "the bounded tail must be inside the cap ({after} > {cap}) — a fixed head would \
+             overshoot a small cap and still be over the window"
+        );
+
+        let ContentBlock::ToolResult { content, .. } = &out[1].content[0] else {
+            panic!("the result block survives — it is bounded, never dropped")
+        };
+        let Value::String(text) = content else {
+            panic!("the string payload stays a string")
+        };
+        assert!(
+            text.contains(crate::elide::ELIDED_TAG),
+            "the model is told the payload was cut: {text}"
+        );
+        assert!(text.contains("bytes omitted"), "and by how much: {text}");
+        // The whole payload really is recoverable from the path the marker names.
+        let start = text.find("the full text is at ").expect("a path is named")
+            + "the full text is at ".len();
+        let end = text[start..]
+            .find(" (use Read on that path)")
+            .expect("the path is delimited")
+            + start;
+        let spilled = std::fs::read_to_string(&text[start..end]).expect("the spill is readable");
+        assert_eq!(spilled.len(), huge.len(), "the whole payload is on disk");
+        let paired = out[1].content.iter().any(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => tool_use_id == "c0",
+            _ => false,
+        });
+        assert!(paired, "the tool_use/tool_result pairing is intact");
+
+        // Idempotent: a second pass over an already-elided block changes nothing, which is what
+        // lets the continuing-fold arm call this on every request without re-spilling.
+        let again = Agent::bound_tail(out.clone(), "sess-bound-unit", cap, None, Some(&dir));
+        assert_eq!(
+            again[1].content, out[1].content,
+            "an already-elided block is left alone"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #515 — THE OVER-WINDOW GATE. Measured on build 3f634fea: 10 of 31 folds sent a request over
+    /// the tail cap (p50 49,849, max 357,802 tokens against `cap=50000`), because `trim_tail_to_cap`
+    /// evicts whole units and refuses at `tail.len() > 1` — so ONE tool result holding the window
+    /// rode every following request. Nothing in the text said it had been cut, which is the
+    /// silent-cut-off case Ivo ruled out.
+    ///
+    /// This fixture makes that shape: one tool result alone is several times the cap. The gate is
+    /// that a folded request stays within its cap **and** the model is told, by name, that the
+    /// payload was cut and where the whole thing went.
+    #[tokio::test]
+    async fn the_fold_bounds_a_single_item_that_alone_exceeds_the_cap() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "the recalled memory text".into(),
+                    source: RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        // Pin the window so the arithmetic is this fixture's own (budget 16k, cap 8k), independent
+        // of the shipped default.
+        const WINDOW: usize = 32_000;
+        // One result far larger than the 8k-token cap: at ~4 bytes/token this is ~24k tokens. The
+        // pre-fix trim cannot touch it (it is one unit), so without the bound it rides whole.
+        let huge = "z".repeat(96_000);
+
+        // Four turns, each one tool round then an answer — the proven #333 shape. The fold only
+        // bounds *settled* history (a live turn is never split), so the giant result has to be a
+        // completed turn behind the live one before anything can elide it.
+        const TURNS: u32 = 4;
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for turn in 0..TURNS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{turn}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+            provider = provider.with_script(vec![Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            }]);
+        }
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(2),
+                session_id: Some("sess-515".into()),
+                context_window: Some(WINDOW),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(huge.clone())),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "read the giant file".into(),
+            }],
+            is_meta: false,
+        }];
+        for turn in 0..TURNS {
+            let out = agent.run(history).await.expect("stub turn runs");
+            let mut next = out.messages.clone();
+            next.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("continue {turn}"),
+                }],
+                is_meta: false,
+            });
+            history = next;
+        }
+
+        let limits = jack_dynmem::FoldLimits::for_window(WINDOW);
+        let requests = provider.requests();
+
+        // Only FOLDED requests are bounded. A live turn is deliberately never split or trimmed
+        // (#333), so it may carry its own fresh giant result — that is the protection, not the
+        // defect. The defect was the next request *after* the fold, which re-sent it whole.
+        let is_folded = |req: &jack_provider::Request| {
+            req.messages.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            })
+        };
+        let folded: Vec<&jack_provider::Request> =
+            requests.iter().filter(|r| is_folded(r)).collect();
+        assert!(
+            !folded.is_empty(),
+            "the fixture must exercise the fold, or this gate proves nothing"
+        );
+
+        // The gate: no FOLDED request may exceed the trigger budget. Before #515 the giant result
+        // alone put a folded request over it, because `trim_tail_to_cap` will not evict the last
+        // remaining unit — that is the measured 348,321-token case.
+        let worst = folded
+            .iter()
+            .map(|r| history_tokens(&r.messages))
+            .max()
+            .expect("a folded request exists");
+        assert!(
+            worst <= limits.budget,
+            "a folded request may not exceed the fold budget ({worst} > {}); one oversized item \
+             must be bounded, not re-sent whole (folds={})",
+            limits.budget,
+            folded.len()
+        );
+
+        // Ivo's rule, first half: the model must SEE that it was cut, and by how much, and where the
+        // rest is — never a silently truncated result it would answer from.
+        let cut_text = requests
+            .iter()
+            .flat_map(|r| r.messages.iter())
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => {
+                    let text = match content {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    text.contains(crate::elide::ELIDED_TAG).then_some(text)
+                }
+                _ => None,
+            })
+            .expect("the oversized result is marked as elided in the model's text");
+        assert!(
+            cut_text.contains("bytes omitted"),
+            "the marker counts what was cut: {cut_text}"
+        );
+        assert!(
+            cut_text.contains("tool-output"),
+            "the marker names the spill file the model can read: {cut_text}"
+        );
+        assert!(
+            cut_text.contains("Do not assume this result ended here"),
+            "the marker forbids treating the cut as complete: {cut_text}"
+        );
+
+        // Ivo's rule, second half: the full payload really is recoverable from the path named.
+        let path_start = cut_text
+            .find("the full text is at ")
+            .expect("a written spill names its path")
+            + "the full text is at ".len();
+        let path_end = cut_text[path_start..]
+            .find(" (use Read on that path)")
+            .map(|i| path_start + i)
+            .expect("the path is delimited");
+        let spilled = std::fs::read_to_string(&cut_text[path_start..path_end])
+            .expect("the spill file exists and is readable");
+        assert_eq!(
+            spilled.len(),
+            huge.len(),
+            "the whole payload is on disk, not just the preview the model sees"
+        );
+
+        // The pairing survives: every tool_use still has its answer on the wire.
+        for req in &requests {
+            let uses: Vec<&str> = req
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let results: Vec<&str> = req
+                .messages
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for id in uses {
+                assert!(
+                    results.contains(&id),
+                    "eliding must never strand a tool_use ({id}) — the pair stays together"
+                );
+            }
         }
     }
 

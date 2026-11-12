@@ -47,6 +47,9 @@ pub mod dynmem;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;
+// #515: bound one oversized item in the folded tail. The whole payload is spilled to disk and the
+// cut is named in the model's text, so a request over the window is never also a silent cut-off.
+mod elide;
 // The lifecycle-hook firing seam (#174 / umbrella #256): the call path from the agents runtime
 // into `jack-hooks`, which had no caller outside its own tests.
 pub mod hooks;
