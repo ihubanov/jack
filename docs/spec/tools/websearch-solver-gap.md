@@ -1,8 +1,9 @@
 # Spec: §4's solve step has no solver that can address Google's challenge (#555)
 
-**Area:** `area::tools` · **Issue:** #555 · **Status:** **gap pinned — AWAITING OPERATOR RULING**
-(§4) · **Extends:** `docs/spec/tools/websearch.md` §11.1 — this page does **not** restate §4, it
-narrows what §4 step 2 may claim ·
+**Area:** `area::tools` · **Issue:** #555 · **Status:** **gap pinned — §4 RULED by the operator
+(2026-11-12): ordering unchanged, fallback mandatory** (§4) · **Extends:**
+`docs/spec/tools/websearch.md` §11.1 — this page does **not** restate §4, it narrows what §4 step 2
+may claim ·
 **Evidence:** note **28972** on issue **#559** (the live Jetson observation record) ·
 **Neighbours:** `docs/spec/tools/websearch.md` (§4, §4.1–§4.4, §9.2)
 
@@ -24,8 +25,8 @@ It **does**:
 1. record the four observed facts, each with its provenance, separating what was measured **here**
    from what is **quoted** from #559 note 28972 (§2);
 2. state the **honest scope of §4 step 2** as a rule core can be held to (§3);
-3. name the **operator decision** and its two branches, with the consequence of each, picking neither
-   (§4);
+3. record the **operator's ruling on §4** (2026-11-12): ordering unchanged, one solve attempt then a
+   **mandatory** fallback, with the solver extension arriving as a separate Squire release (§4);
 4. correct, **on this page and with the reason**, the clauses of §4.4 and §9.2 that the facts make
    untrue (§5).
 
@@ -171,56 +172,75 @@ a saved challenge page is an input file.
 
 ---
 
-## 4. The decision — AWAITING OPERATOR
+## 4. The decision — RULED BY THE OPERATOR (2026-11-12)
 
-This page **flags** the ruling; it does not make it. Two branches, each named with its consequence.
-Neither is chosen here.
+**Ruling.** §4's ordering stands exactly as merged. On a Google reCAPTCHA Jack **tries Squire's solver
+first** and **falls back to another engine when solving fails — the fallback is mandatory.** Squire's
+solver is being extended to cover reCAPTCHA by the `squire-dev` session, shipped as a **separate
+Squire release**; **until that ships, the reCAPTCHA path simply falls back.**
 
-### 4.1 Branch A — a solver capability covering reCAPTCHA arrives
+This takes Branch A, with Branch B's behaviour (a solve that fails, then a fallback) as the **interim
+state** rather than as an amendment. **#555 done-when (3) is therefore not amended** — it stays as
+written and becomes satisfiable when the Squire release lands.
 
-What it means: Squire gains (or exposes behind an entry in the committed roster) a solver that can
-address Google's reCAPTCHA challenge type, not only rotation-dials.
+### 4.1 The rule core must implement, now
 
-What the record then reports: §4.4's **first** arm becomes reachable as written — a line with
-`engine=google`, `challenge=captcha`, `solve=attempted`, `fallback=no`, followed by the same call
-succeeding without an engine change. `solve=failed` remains the honest outcome when a solve is
-actually attempted and does not converge.
+All of it is implementable today; none of it waits on the Squire release:
 
-Consequence: §4 as merged becomes implementable **as written**, and no amendment to #555 is needed.
-§9.2's "the solve actually succeeding" stays **live-only** — it remains unobservable in CI, but it
-becomes observable on a host, which today it is not (F3). The cost is that core's step 2 stays
-blocked on a Squire-side capability it does not own.
+1. Query Google first (§4).
+2. On a reCAPTCHA, classify it `challenge=captcha` — **never `hard-block`** (§4.1: a page with a
+   verify path is not a hard block, and a capability gap is not evidence about the page).
+3. **Invoke the solver** and record `solve=attempted` — whether or not the solver can address the
+   challenge type. The attempt is made, not skipped on a prediction.
+4. Record the outcome honestly. Until the Squire release covers reCAPTCHA that outcome is
+   `solve=failed`; the record must **not** infer the outcome from what happens next.
+5. **Fall back.** After a failed solve, try another engine in the §3 set with `fallback=yes`. The
+   fallback is **mandatory** — not conditional on a retry, and not a runtime judgement call.
+6. Report the fallback engine's results, saying the search fell back. Never report a solve that did
+   not happen, and never report an engine change as the result of the search.
 
-### 4.2 Branch B — #555 done-when (3) is amended to the challenge types that can actually be solved
+**When the Squire release ships, nothing in this list changes.** Step 4 starts producing succeeded
+`solve` outcomes, §4.4's first arm becomes reachable, and the step-5 fallback stops firing for
+reCAPTCHA — the ordering and the record are untouched. That is why core implements against this list
+now.
 
-What it means: the acceptance criterion stops asserting that a **Google** captcha is solved, and
-asserts that a captcha **of a solvable type** is solved before any engine change. The amendment's
-substance is: *the solve-before-fallback ordering is demonstrated on a challenge the shipped solver
-addresses (rotation-dial); on a challenge type the solver cannot address, the tool records
-`solve=attempted → solve=failed` and only then falls back.*
+### 4.2 Why the fallback is mandatory rather than opportunistic
 
-What the record then reports: for a rotation-dial challenge, §4.4's first arm as written. For a
-Google reCAPTCHA — if one is ever served — `challenge=captcha`, `solve=attempted`, `solve=failed`,
-then `fallback=yes` on a different engine. The invariant holds; the honest outcome is a failed solve.
+An opportunistic fallback ("fall back if the solve looks like it will fail") is the inversion §4
+forbids: it makes the fallback decision from a **prediction about the solver** instead of from the
+solver's **recorded outcome**. Mandatory means `solve=failed` is the only thing that can decide the
+fallback. It also means a Jack that cannot yet solve reCAPTCHA still answers — the capability gap
+costs the Google result, not the search.
 
-Consequence, stated plainly: **the Google path becomes unsolved-on-captcha by policy.** On a captcha,
-Jack falls back to another engine in the §3 set and returns that engine's results, telling the model
-the search fell back rather than that the challenge was met. This is a real capability loss and must
-be recorded as one, not framed as a design choice — Jack searches Google until Google challenges it,
-and then it does not.
+### 4.3 The two branches as they stood before the ruling
 
-### 4.3 What the operator is actually choosing between
+Neither is open now; recorded so the ruling can be read against its alternatives rather than taken on
+faith.
 
-| | Branch A | Branch B |
+**Branch A — a solver capability covering reCAPTCHA arrives.** Squire gains a solver that addresses
+Google's reCAPTCHA challenge type, not only rotation-dials. §4.4's first arm becomes reachable as
+written — a line with `engine=google`, `challenge=captcha`, `solve=attempted`, `fallback=no` — and §4
+as merged becomes implementable **as written**, with no amendment to #555. `solve=failed` remains the
+honest outcome when a solve is attempted and does not converge. Cost: core's step 2 depends on a
+Squire-side capability it does not own.
+
+**Branch B — #555 done-when (3) amended to the challenge types that can actually be solved.** The
+acceptance criterion would stop asserting that a **Google** captcha is solved and assert the ordering
+on a challenge the shipped solver addresses (rotation-dial); on a type the solver cannot address,
+`solve=attempted → solve=failed` then a fallback. Consequence: the Google path becomes
+unsolved-on-captcha **by policy**, a real capability loss.
+
+| | Branch A (**RULED**) | Branch B (not taken) |
 |---|---|---|
-| §4 as written | implementable unchanged | needs the done-when (3) amendment above |
-| Google captcha | solved, if the solver converges | **not solved**; fallback results |
-| Who is blocked | core, on a Squire capability it does not own | nobody; core implements today |
-| §9.2 "solve actually succeeding" | live-only, but observable on a host | live-only, and **never** observable for Google |
-| Honest cost | a dependency and a wait | a capability Jack documents as absent |
+| §4 as written | implementable unchanged | needs a done-when (3) amendment |
+| Google captcha | solved once the Squire release lands; **falls back until then** | never solved; always falls back |
+| Who is blocked | nobody — core implements §4.1's rule now | nobody |
+| §9.2 "solve actually succeeding" | live-only, observable on a host once the release lands | live-only, never observable for Google |
+| Honest cost | a dependency on a separate Squire release | a capability Jack documents as permanently absent |
 
-**A page that picked one would be choosing the product's capability, which is not this page's call.**
-Either way §4.2, §4.3 and §4.4's ABSENT arm are unchanged; only what a solve may claim changes.
+**The ruling takes Branch A** and absorbs Branch B's behaviour as the interim state, so the product
+gain (a solved Google captcha) is pursued while the gap costs only a fallback until the release.
+§4.2, §4.3 and §4.4's ABSENT arm are unchanged under either branch.
 
 ---
 
@@ -289,7 +309,7 @@ unaffected.
 | §2 F4 — no captcha in ~40 queries | **quoted**, one host | #559 note 28972 |
 | §3.1 §4.2 / §4.3 unchanged | **not weakened** — this page adds nothing to them | this page |
 | §3.4 hard-block misclassification | **unguarded** — no challenge-page fixture exists | this page |
-| §4 the operator decision | **AWAITING OPERATOR** — neither branch taken | this page |
+| §4 the operator decision | **RULED 2026-11-12** — Branch A; solve attempt then **mandatory** fallback until the Squire release lands | this page |
 | §5.1 §4.4 first arm | **unmeetable at this build** | F3, F4 |
 | §5.3 §4.4 third arm | **unaffected**, still a unit test | `websearch.md:146-158` |
 | §5.4 §9.2 solve clause | **capability-blocked**, not only live-only | F3 |
@@ -298,12 +318,12 @@ unaffected.
 
 ## 8. What core should do with this page
 
-1. **Implement §3.3's order now.** It is correct under **both** branches, so the operator ruling does
-   not block the record or the classification work.
+1. **Implement §4.1's rule now** — it is the ruled behaviour, not a provisional order. Classify, attempt,
+   record the outcome, then **fall back mandatorily** on failure.
 2. **Do not implement §4 step 2 against the committed roster as if a solver is there.** F1/F2 mean it
    is not: a call site against a non-registered tool is the defect §11.1 predicts.
 3. **Keep §4.2's fields and §4.3's invariant exactly.** The gap does not license relaxing either.
 4. **Add the challenge-page fixture §3.4 recommends**, so the classification rule is a test rather
    than prose.
-5. **Wait for the §4 ruling before claiming done-when (3).** Under Branch B that criterion changes
-   wording; under Branch A it waits on a Squire capability.
+5. **Claim done-when (3) only once the Squire release lands.** It is unamended and stays written as
+   is; until the release, the reCAPTCHA path records `solve=failed` and falls back.
