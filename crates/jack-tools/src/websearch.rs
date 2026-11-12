@@ -1,21 +1,30 @@
-//! The `WebSearch` tool — a SearXNG JSON-API search (#316).
+//! The `WebSearch` tool — a real browser on the Squire host (#555).
 //!
-//! The observed surface is a search tool whose results come back as a short list of title, URL
-//! and snippet; the service is self-hosted and its address is configuration, not a constant. Jack
-//! reproduces that over **SearXNG's JSON API** (`/search?q=…&format=json`):
+//! The model-facing surface (name `WebSearch`, `input_schema`, description scaffold, numbered
+//! result list) is the captured one and is **preserved** (`docs/spec/tools/websearch.md` §2). What
+//! changes is what answers the query: **Google, through a headed browser on the Jetson**, instead
+//! of a SearXNG JSON API (§3, §13 — SearXNG is retired, not demoted).
 //!
-//! 1. The endpoint is [`SETTING`] (`http://localhost:8484` when unset).
-//! 2. Results are capped at [`MAX_RESULTS`], filtered by the optional `allowed_domains` /
-//!    `blocked_domains` arguments, and rendered as one entry per result.
-//! 3. Every failure is **named**: the message carries the URL that was tried and the setting that
-//!    changes it, so an unreachable instance is never a silent empty answer. An empty result set
-//!    is one retry with [`FALLBACK_CATEGORIES`], and a still-empty answer names the engines the
-//!    instance reported unresponsive.
+//! Four rules survive the swap and are the reason this module is shaped the way it is:
 //!
-//! The model-facing shape (name `WebSearch`, verbatim `description`, `input_schema`) is the
-//! captured `tools` entry (`conformance/fixtures/tools/tools.json`); the description is a
-//! `{{current_month_year}}` scaffold rendered once per session like the #304 descriptions, because
-//! the captured text tells the model which year "recent" means.
+//! 1. **The captcha ordering** (§4). Google is queried first; on a captcha the **solver runs
+//!    first**; an engine change follows **only after** a recorded solve attempt or a hard block.
+//!    The ordering is a property of the [`Attempt`] record, which makes the inversion §4.3 forbids
+//!    a unit test rather than a review opinion.
+//! 2. **Human pace** (§5). A per-engine queries-per-minute cap is enforced *here*, not left to the
+//!    agent's judgement, and a burst is refused with the engine, the cap and the wait.
+//! 3. **A cut is marked; a failure is never an empty page** (§6). The result cap says how many it
+//!    omitted, and a page that did not load is named with status, engine and URL — never
+//!    `No results`.
+//! 4. **An unreachable host is named** (§7), with the endpoint, the setting that changes it and the
+//!    transport error, so "refused", "timed out" and "DNS" are distinguishable.
+//!
+//! The browser itself lives on the remote host. This crate talks to Squire over the MCP HTTP
+//! framing; the [`BrowserHost`] seam is what lets every rule above be tested with no browser at all
+//! (§9.1), which is what §9.2 says the offline half must look like.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -23,21 +32,33 @@ use serde_json::{json, Value};
 use crate::description::DescriptionEnv;
 use crate::{Outcome, Tool, ToolContext};
 
-/// The setting that names the SearXNG base URL.
-pub const SETTING: &str = "JACK_SEARCH_URL";
+/// The setting that names the Squire endpoint on the remote browser host.
+///
+/// **Proposed by spec §7.1, not decided** — naming a config key is user-facing, so the MR states
+/// this proposal and flags it for the operator rather than fixing it silently. What *is* settled:
+/// the setting exists, it names the Squire endpoint, and §7's failure text names it **verbatim**.
+pub const SETTING: &str = "JACK_SQUIRE_ENDPOINT";
 
-/// The default SearXNG base URL when [`SETTING`] is unset or empty.
-pub const DEFAULT_ENDPOINT: &str = "http://localhost:8484";
+/// The default Squire endpoint: the tunnel port the laptop dials (Squire binds loopback on the
+/// Jetson, so a forwarded port is the remote path — #559 note 28972 item 5).
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:18477/sse";
 
-/// How many results one search returns at most.
+/// How many results one search returns at most. The cap is real and it **marks its cut** (§6.2).
 pub const MAX_RESULTS: usize = 8;
 
-/// The `WebSearch` tool (stateless apart from its rendered description and endpoint override).
+/// The named constant prefix of the solve record (§4.2), matched by tests rather than by parsing
+/// prose — the tree's standing precedent is `RESIDENT_EVICTED_TAG`.
+pub const RECORD_PREFIX: &str = "jack:websearch ";
+
+/// The per-engine cap, in queries per minute. A person does not issue queries in a burst (§1, §5).
+pub const QUERIES_PER_MINUTE: u32 = 6;
+
+/// The `WebSearch` tool: a rendered description, the browser host it asks, and the pace it keeps.
 #[derive(Debug, Clone)]
 pub struct WebSearch {
     description: String,
-    /// A test/deployment override; `None` reads [`SETTING`] at call time.
-    endpoint: Option<String>,
+    host: Arc<dyn BrowserHost>,
+    pace: Arc<Pace>,
 }
 
 impl Default for WebSearch {
@@ -54,43 +75,316 @@ impl WebSearch {
         Self::with_env(&DescriptionEnv::from_process(&cwd))
     }
 
-    /// A tool whose description is rendered for `env` (#304 × #316).
+    /// A tool whose description is rendered for `env` (#304 × #316), talking to the configured
+    /// Squire endpoint.
     #[must_use]
     pub fn with_env(env: &DescriptionEnv) -> Self {
+        Self::with_host(env, Arc::new(SquireHost::from_env()))
+    }
+
+    /// A tool over an explicit host — the seam every §9.1 test uses instead of a browser.
+    #[must_use]
+    pub fn with_host(env: &DescriptionEnv, host: Arc<dyn BrowserHost>) -> Self {
         Self {
             description: crate::description::websearch(env),
-            endpoint: None,
+            host,
+            pace: Arc::new(Pace::new()),
         }
     }
 
-    /// Pin the endpoint instead of reading [`SETTING`] — the test seam.
+    /// The engines this call will try, in order: Google, then §3's fallback set.
+    fn engines() -> Vec<Engine> {
+        let mut engines = vec![Engine::Google];
+        engines.extend(FALLBACK_ENGINES);
+        engines
+    }
+}
+
+// --- the engines of §3 -------------------------------------------------------------------------
+
+/// A search engine. Google is primary; the rest are the fallback set, in a deterministic order so
+/// a run is reproducible (§3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Engine {
+    /// The engine a person uses, and therefore the default (§3).
+    Google,
+    /// First fallback.
+    Bing,
+    /// Second fallback.
+    Brave,
+    /// Third fallback.
+    DuckDuckGo,
+}
+
+/// The fallback set, in order (§3). Adding a fourth engine is a new decision, not a silent
+/// extension.
+pub const FALLBACK_ENGINES: [Engine; 3] = [Engine::Bing, Engine::Brave, Engine::DuckDuckGo];
+
+impl Engine {
+    /// The fixed spelling the record uses (§4.2 — `engine` values are not core's choice).
     #[must_use]
-    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.endpoint = Some(endpoint.into());
-        self
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Engine::Google => "google",
+            Engine::Bing => "bing",
+            Engine::Brave => "brave",
+            Engine::DuckDuckGo => "duckduckgo",
+        }
     }
 
-    /// The base URL this call uses: the override, then [`SETTING`], then the default.
-    fn endpoint(&self) -> String {
-        let configured = self.endpoint.clone().or_else(|| {
-            std::env::var(SETTING)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        });
-        let base = configured.unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
-        base.trim_end_matches('/').to_string()
+    /// The results URL a query is submitted to, as a person would.
+    #[must_use]
+    pub fn query_url(self, query: &str) -> String {
+        let encoded = percent_encode(query);
+        match self {
+            Engine::Google => format!("https://www.google.com/search?q={encoded}"),
+            Engine::Bing => format!("https://www.bing.com/search?q={encoded}"),
+            Engine::Brave => format!("https://search.brave.com/search?q={encoded}"),
+            Engine::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
+        }
     }
 }
 
-/// One search hit, as the JSON API reports it.
+// --- the challenge / solve vocabulary of §4.1 and §4.2 ----------------------------------------
+
+/// What the page was (§4.2's `challenge`). The values are fixed exactly as tabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Challenge {
+    /// An ordinary results page.
+    None,
+    /// An interactive challenge with a verify path — to be **solved**, never an engine change
+    /// (§4.1). A capability gap is **not** evidence about the page: a reCAPTCHA is a captcha.
+    Captcha,
+    /// A rendered page that is not a solvable challenge — the block *is* the answer (§4.1).
+    HardBlock,
+}
+
+impl Challenge {
+    /// The fixed spelling the record uses.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Challenge::None => "none",
+            Challenge::Captcha => "captcha",
+            Challenge::HardBlock => "hard-block",
+        }
+    }
+}
+
+/// Whether the solver ran, and how it ended (§4.2's `solve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Solve {
+    /// There was nothing to solve.
+    NotNeeded,
+    /// The solver was **invoked**. Its outcome is recorded separately — `attempted` is a statement
+    /// that it ran, never a claim that it worked (§3.2(a) of the solver-gap page).
+    Attempted,
+    /// The solver ran and did not clear the challenge.
+    Failed,
+}
+
+impl Solve {
+    /// The fixed spelling the record uses.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Solve::NotNeeded => "not-needed",
+            Solve::Attempted => "attempted",
+            Solve::Failed => "failed",
+        }
+    }
+}
+
+/// One record line: one engine attempt, and the three facts §4.2 requires of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attempt {
+    /// Which engine this attempt used.
+    pub engine: Engine,
+    /// What the page was.
+    pub challenge: Challenge,
+    /// Whether the solver ran, and how it ended.
+    pub solve: Solve,
+    /// Whether this attempt is a fallback from an earlier engine.
+    pub fallback: bool,
+}
+
+impl Attempt {
+    /// The record line: the named prefix, then space-separated `key=value` in §4.2's order.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "{RECORD_PREFIX}engine={} challenge={} solve={} fallback={}",
+            self.engine.as_str(),
+            self.challenge.as_str(),
+            self.solve.as_str(),
+            if self.fallback { "yes" } else { "no" }
+        )
+    }
+}
+
+/// §4.3's invariant, as a pure function of the record list.
+///
+/// > An attempt with `fallback=yes` is legal **only if** some earlier attempt in the same call
+/// > carries `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+///
+/// This is the whole of "fallback is the exception path", which is why the inversion is testable
+/// without a live Google (§4.4's ABSENT arm, §9.1).
+#[must_use]
+pub fn fallback_is_legal(record: &[Attempt]) -> bool {
+    record.iter().enumerate().all(|(index, attempt)| {
+        !attempt.fallback
+            || record[..index]
+                .iter()
+                .any(|prior| prior.solve == Solve::Attempted || prior.challenge == Challenge::HardBlock)
+    })
+}
+
+// --- what the host reports --------------------------------------------------------------------
+
+/// What the browser host found at a results URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Hit {
-    title: String,
-    url: String,
-    snippet: String,
+pub enum Answer {
+    /// The page loaded and yielded these hits (possibly none — a genuine empty result set).
+    Results(Vec<Hit>),
+    /// The page is not a results page, and not a failure either (§4.1).
+    Blocked(Block),
+    /// The page did not arrive. Named as a failure with status, engine and URL (§6.1) — never
+    /// rendered as an empty page.
+    PageFailed {
+        /// The status the host reported, e.g. `HTTP 503`.
+        status: String,
+        /// The URL that was tried.
+        url: String,
+    },
+    /// The endpoint itself could not be reached (§7): refused, timed out, or DNS.
+    Unreachable {
+        /// The transport error, verbatim, so the three cases are distinguishable.
+        detail: String,
+    },
 }
 
-/// Percent-encode a query for the `q=` parameter (RFC 3986 unreserved set kept).
+/// The two ways a page can be "not results", distinguished by **what the page is** (§4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    /// An interactive challenge with a verify path.
+    Captcha,
+    /// A rendered page that is not a solvable challenge.
+    HardBlock,
+}
+
+/// How a solve ended (§4.2's `solve=failed` when it did not clear the challenge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SolveOutcome {
+    /// The challenge was cleared; the same engine may be read again.
+    Succeeded,
+    /// The attempt was made and did not clear it. The reason is recorded, never inferred from the
+    /// engine change that follows.
+    Failed(String),
+}
+
+/// One search hit, rendered as a numbered entry with its URL and (when present) its snippet (§2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hit {
+    /// The link text.
+    pub title: String,
+    /// The resolved URL.
+    pub url: String,
+    /// The surrounding text, when the page offers one.
+    pub snippet: String,
+}
+
+/// The browser host seam: what the tool asks, and the only thing a test has to fake.
+///
+/// It is deliberately two methods. The solver is not a variant of the search — on a captcha the
+/// tool **must** be able to record that the solver ran before it is allowed to change engine (§4),
+/// so the two are separate calls with separate outcomes.
+#[async_trait]
+pub trait BrowserHost: Send + Sync + std::fmt::Debug {
+    /// Submit `query` to `engine`, as a person would, and report what the page was.
+    async fn search(&self, engine: Engine, query: &str) -> Answer;
+
+    /// Ask Squire's solver to clear `block` on `engine`'s page.
+    ///
+    /// The tool records the attempt whenever this is called, **never** skipping it on a prediction
+    /// about whether the solver can address the challenge type.
+    async fn solve(&self, engine: Engine, block: Block) -> SolveOutcome;
+
+    /// The endpoint this host dials, for §7's failure text.
+    fn endpoint(&self) -> String;
+}
+
+// --- human pace (§5) --------------------------------------------------------------------------
+
+/// The per-engine queries-per-minute cap, and the wait it reports.
+#[derive(Debug)]
+pub struct Pace {
+    window: Duration,
+    cap: u32,
+    seen: Mutex<std::collections::HashMap<Engine, Vec<Instant>>>,
+}
+
+impl Pace {
+    /// The shipped pace.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with(Duration::from_secs(60), QUERIES_PER_MINUTE)
+    }
+
+    /// A pace with an explicit window and cap (the test seam).
+    #[must_use]
+    pub fn with(window: Duration, cap: u32) -> Self {
+        Self {
+            window,
+            cap,
+            seen: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Charge one query to `engine`: `None` when it is within the pace, else how long to wait.
+    ///
+    /// A refusal neither queues nor sleeps (§5's ABSENT arm): it returns the wait so the tool can
+    /// refuse out loud, and an agent that ignores the stated wait is refused again.
+    pub fn charge(&self, engine: Engine) -> Option<Duration> {
+        let now = Instant::now();
+        let mut seen = self.seen.lock().unwrap();
+        let stamps = seen.entry(engine).or_default();
+        stamps.retain(|at| now.duration_since(*at) < self.window);
+        if stamps.len() >= self.cap as usize {
+            let oldest = stamps.first().copied().unwrap_or(now);
+            let waited = now.duration_since(oldest);
+            let wait = self.window.saturating_sub(waited);
+            // A truncated subtraction can land on zero; the refusal still states a wait.
+            return Some(if wait.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                wait
+            });
+        }
+        stamps.push(now);
+        None
+    }
+
+    /// The refusal, in §5's pinned shape: engine, cap and wait, in that order.
+    #[must_use]
+    pub fn refusal(engine: Engine, wait: Duration) -> String {
+        format!(
+            "WebSearch: {} rate limit — at most {QUERIES_PER_MINUTE} queries/minute (human pace). \
+             Retry in {}s.",
+            engine.as_str(),
+            wait.as_secs().max(1)
+        )
+    }
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// --- filtering and rendering (§2.3, §6) -------------------------------------------------------
+
+/// Percent-encode a query for a `q=` parameter (RFC 3986 unreserved set kept).
 fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -102,76 +396,6 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
-}
-
-/// The SearXNG request URL for `query` against `endpoint`.
-fn search_url(endpoint: &str, query: &str) -> String {
-    format!(
-        "{}/search?q={}&format=json",
-        endpoint.trim_end_matches('/'),
-        percent_encode(query)
-    )
-}
-
-/// The categories a retry asks for when the instance's default set answers with nothing.
-///
-/// An instance whose default category holds only rate-limited or CAPTCHA'd engines answers
-/// `200` with an empty `results` array; the engines that still work often sit in another
-/// category. Asking for both in one request keeps a single retry (#316 live check).
-const FALLBACK_CATEGORIES: &str = "general,web";
-
-/// The retry URL: the same query, plus [`FALLBACK_CATEGORIES`].
-fn search_url_with_categories(endpoint: &str, query: &str, categories: &str) -> String {
-    format!(
-        "{}/search?q={}&format=json&categories={}",
-        endpoint.trim_end_matches('/'),
-        percent_encode(query),
-        categories
-    )
-}
-
-/// One JSON API answer: the hits worth rendering and the engines that refused to answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Payload {
-    hits: Vec<Hit>,
-    /// `unresponsive_engines` as `engine (reason)`; empty when every engine answered.
-    unresponsive: Vec<String>,
-}
-
-/// Parse the JSON API body; a body that is not the JSON shape is an error naming why.
-fn parse_payload(body: &str) -> Result<Payload, String> {
-    let parsed: Value =
-        serde_json::from_str(body).map_err(|e| format!("the body is not JSON ({e})"))?;
-    let results = parsed
-        .get("results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "the body carries no `results` array".to_string())?;
-    let hits = results
-        .iter()
-        .map(|entry| Hit {
-            title: entry["title"].as_str().unwrap_or_default().to_string(),
-            url: entry["url"].as_str().unwrap_or_default().to_string(),
-            snippet: entry["content"].as_str().unwrap_or_default().to_string(),
-        })
-        .filter(|hit| !hit.url.is_empty())
-        .collect();
-    let unresponsive = parsed
-        .get("unresponsive_engines")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let row = row.as_array()?;
-                    let engine = row.first()?.as_str()?;
-                    Some(match row.get(1).and_then(Value::as_str) {
-                        Some(reason) if !reason.is_empty() => format!("{engine} ({reason})"),
-                        _ => engine.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Payload { hits, unresponsive })
 }
 
 /// Whether `url`'s host is `domain` or a subdomain of it (`example.com` covers `docs.example.com`).
@@ -207,60 +431,60 @@ fn domain_list(input: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Apply the allowed/blocked domain filters, then cap.
-fn filter_hits(hits: Vec<Hit>, allowed: &[String], blocked: &[String]) -> Vec<Hit> {
-    hits.into_iter()
+/// Apply the allowed/blocked domain filters, then the cap.
+///
+/// Returns the **shown** hits and how many survived the filters. The second number is what makes
+/// §6.1's marker true of the thing that was cut: "showing 8 of 23" requires knowing there were 23,
+/// and a marker that cannot know its total must not invent one (§6.2).
+fn filter_hits(hits: Vec<Hit>, allowed: &[String], blocked: &[String]) -> (Vec<Hit>, usize) {
+    let kept: Vec<Hit> = hits
+        .into_iter()
         .filter(|hit| allowed.is_empty() || allowed.iter().any(|d| host_matches(&hit.url, d)))
         .filter(|hit| !blocked.iter().any(|d| host_matches(&hit.url, d)))
-        .take(MAX_RESULTS)
-        .collect()
+        .collect();
+    let total = kept.len();
+    (kept.into_iter().take(MAX_RESULTS).collect(), total)
 }
 
-/// What a failed search found before it gave up: the empty set, and why it was empty.
-struct Empty {
-    /// Engines the instance reported as unresponsive, as `engine (reason)`.
-    unresponsive: Vec<String>,
-    /// A category retry ran and came back empty too.
-    retried: bool,
+/// The domain-filter clause a bare "no results" carries, so a filter is never mistaken for an
+/// empty web.
+fn filter_clause(allowed: &[String], blocked: &[String]) -> String {
+    if allowed.is_empty() && blocked.is_empty() {
+        return String::new();
+    }
+    format!(
+        " after domain filters (allowed: {}; blocked: {})",
+        if allowed.is_empty() {
+            "any".to_string()
+        } else {
+            allowed.join(", ")
+        },
+        if blocked.is_empty() {
+            "none".to_string()
+        } else {
+            blocked.join(", ")
+        }
+    )
 }
 
-/// The model-facing rendering: one numbered entry, its URL, and the snippet beneath it.
+/// The model-facing rendering (§2.3's two shapes, plus §6.1's markers).
+///
+/// `fell_back` is a prepared sentence naming the engine change, because §4.4's ABSENT arm forbids
+/// reporting an engine change **as though it were the result of the search**: the results are the
+/// fallback engine's, and the text says so.
 fn render(
     query: &str,
     hits: &[Hit],
+    total: usize,
     allowed: &[String],
     blocked: &[String],
-    empty: &Empty,
+    fell_back: Option<&str>,
 ) -> String {
     if hits.is_empty() {
-        let filters = if allowed.is_empty() && blocked.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " after domain filters (allowed: {}; blocked: {})",
-                if allowed.is_empty() {
-                    "any".to_string()
-                } else {
-                    allowed.join(", ")
-                },
-                if blocked.is_empty() {
-                    "none".to_string()
-                } else {
-                    blocked.join(", ")
-                }
-            )
-        };
-        let mut out = format!("No results for `{query}`{filters}.");
-        if empty.retried {
-            out.push_str(&format!(
-                " Also retried with `categories={FALLBACK_CATEGORIES}`."
-            ));
-        }
-        if !empty.unresponsive.is_empty() {
-            out.push_str(&format!(
-                " The instance reported unresponsive engines: {}.",
-                empty.unresponsive.join(", ")
-            ));
+        let mut out = format!("No results for `{query}`{}.", filter_clause(allowed, blocked));
+        if let Some(sentence) = fell_back {
+            out.push(' ');
+            out.push_str(sentence);
         }
         return out;
     }
@@ -271,8 +495,22 @@ fn render(
             out.push_str(&format!("   {}\n", hit.snippet.replace('\n', " ")));
         }
     }
+    if total > hits.len() {
+        out.push_str(&format!(
+            "\nshowing {} of {total} results; {} more results omitted\n",
+            hits.len(),
+            total - hits.len()
+        ));
+    }
+    if let Some(sentence) = fell_back {
+        out.push('\n');
+        out.push_str(sentence);
+        out.push('\n');
+    }
     out
 }
+
+// --- the tool ---------------------------------------------------------------------------------
 
 #[async_trait]
 impl Tool for WebSearch {
@@ -316,44 +554,165 @@ impl Tool for WebSearch {
         }
         let allowed = domain_list(&input, "allowed_domains");
         let blocked = domain_list(&input, "blocked_domains");
-        let base = self.endpoint();
-        let url = search_url(&base, query);
 
-        let body = match query_server(&url, &base).await {
-            Ok(body) => body,
-            Err(message) => return Outcome::error(message),
-        };
-        let mut payload = match parse_payload(&body) {
-            Ok(payload) => payload,
-            Err(why) => {
-                return Outcome::error(format!(
-                    "WebSearch: SearXNG at {base} answered with a body that is not the JSON API \
-                     shape — {why}. Set {SETTING} to a SearXNG instance with the JSON API enabled."
-                ))
+        let mut record: Vec<Attempt> = Vec::new();
+        // Why an earlier engine was abandoned, for the sentence the model reads (§4.4).
+        let mut abandoned: Option<(Engine, String)> = None;
+
+        let mut chosen: Option<(Engine, Vec<Hit>)> = None;
+
+        for (index, engine) in WebSearch::engines().into_iter().enumerate() {
+            let fallback = index > 0;
+            if let Some(wait) = self.pace.charge(engine) {
+                Self::log_record(&record);
+                return Outcome::error(Pace::refusal(engine, wait));
             }
-        };
-        // An instance whose default category holds only dead engines answers 200 with no
-        // results. One retry against the fallback categories turns that into a real answer;
-        // a retry that also comes back empty is reported as such, never as a bare "no results".
-        let mut retried = false;
-        if payload.hits.is_empty() {
-            retried = true;
-            let retry = search_url_with_categories(&base, query, FALLBACK_CATEGORIES);
-            if let Ok(body) = query_server(&retry, &base).await {
-                if let Ok(next) = parse_payload(&body) {
-                    payload = next;
+            match self.host.search(engine, query).await {
+                Answer::Results(hits) => {
+                    record.push(Attempt {
+                        engine,
+                        challenge: Challenge::None,
+                        solve: Solve::NotNeeded,
+                        fallback,
+                    });
+                    chosen = Some((engine, hits));
+                    break;
+                }
+                Answer::Blocked(Block::Captcha) => {
+                    // §4 step 2: the solver is the FIRST responder. The attempt is recorded
+                    // before its outcome is known, and its outcome is never inferred from the
+                    // engine change that may follow (§3.2(a), §4 step 4).
+                    record.push(Attempt {
+                        engine,
+                        challenge: Challenge::Captcha,
+                        solve: Solve::Attempted,
+                        fallback,
+                    });
+                    match self.host.solve(engine, Block::Captcha).await {
+                        SolveOutcome::Succeeded => {
+                            // The same engine is read again. Nothing about the solve is assumed:
+                            // the re-read is what decides whether it worked.
+                            match self.host.search(engine, query).await {
+                                Answer::Results(hits) => {
+                                    record.push(Attempt {
+                                        engine,
+                                        challenge: Challenge::None,
+                                        solve: Solve::NotNeeded,
+                                        fallback,
+                                    });
+                                    chosen = Some((engine, hits));
+                                    break;
+                                }
+                                _ => {
+                                    // Solved, yet the page still yields nothing usable. The
+                                    // attempt already recorded keeps the fallback legal; no
+                                    // second `failed` is written, because the solve did not fail.
+                                    abandoned.get_or_insert_with(|| {
+                                        (
+                                            engine,
+                                            "the captcha was solved but the page still did not \
+                                             yield results"
+                                                .to_string(),
+                                        )
+                                    });
+                                }
+                            }
+                        }
+                        SolveOutcome::Failed(reason) => {
+                            record.push(Attempt {
+                                engine,
+                                challenge: Challenge::Captcha,
+                                solve: Solve::Failed,
+                                fallback,
+                            });
+                            abandoned.get_or_insert_with(|| {
+                                (engine, format!("the captcha could not be solved ({reason})"))
+                            });
+                        }
+                    }
+                }
+                Answer::Blocked(Block::HardBlock) => {
+                    // Nothing to solve, so no attempt is invented (§4.1).
+                    record.push(Attempt {
+                        engine,
+                        challenge: Challenge::HardBlock,
+                        solve: Solve::NotNeeded,
+                        fallback,
+                    });
+                    abandoned
+                        .get_or_insert_with(|| (engine, "the engine served a block page".into()));
+                }
+                Answer::PageFailed { status, url } => {
+                    // §6.1's second case, and §6.2's rule: a failed load is never `No results`.
+                    Self::log_record(&record);
+                    return Outcome::error(format!(
+                        "WebSearch: page did not load — {status} from {} at {url}.",
+                        engine.as_str()
+                    ));
+                }
+                Answer::Unreachable { detail } => {
+                    // §7: the endpoint, the setting that changes it, and the transport error.
+                    Self::log_record(&record);
+                    return Outcome::error(format!(
+                        "WebSearch: could not reach Squire at {} ({detail}). Set {SETTING} to a \
+                         reachable Squire endpoint (default {DEFAULT_ENDPOINT}).",
+                        self.host.endpoint()
+                    ));
                 }
             }
         }
-        let hits = filter_hits(payload.hits, &allowed, &blocked);
-        let empty = Empty {
-            unresponsive: payload.unresponsive,
-            retried,
+
+        Self::log_record(&record);
+
+        // No engine produced a usable page: every one was blocked, and the last was the last
+        // fallback. That is a failure to search — never an empty result set (§6.1), and never a
+        // bare engine change reported as the answer (§4.4).
+        let Some((engine, hits)) = chosen else {
+            let tried: Vec<String> = record
+                .iter()
+                .map(|attempt| {
+                    format!(
+                        "{} ({}; solve {})",
+                        attempt.engine.as_str(),
+                        attempt.challenge.as_str(),
+                        attempt.solve.as_str()
+                    )
+                })
+                .collect();
+            return Outcome::error(format!(
+                "WebSearch: no engine returned a results page for `{query}` — tried: {}. \
+                 Set {SETTING} to a host whose browser is not blocked.",
+                tried.join(", ")
+            ));
         };
+
+        let (shown, total) = filter_hits(hits, &allowed, &blocked);
+        let fell_back = abandoned.as_ref().map(|(from, why)| {
+            format!(
+                "Fell back to {} — {}.",
+                engine.as_str(),
+                if from == &engine {
+                    format!("{} {}", from.as_str(), why)
+                } else {
+                    format!("{} {}", from.as_str(), why)
+                }
+            )
+        });
+        let content = render(
+            query,
+            &shown,
+            total,
+            &allowed,
+            &blocked,
+            fell_back.as_deref(),
+        );
         let data = json!({
             "query": query,
-            "count": hits.len(),
-            "results": hits
+            "engine": engine.as_str(),
+            "fallback": abandoned.is_some(),
+            "count": shown.len(),
+            "total": total,
+            "results": shown
                 .iter()
                 .map(|hit| json!({
                     "title": hit.title.clone(),
@@ -361,47 +720,404 @@ impl Tool for WebSearch {
                     "snippet": hit.snippet.clone(),
                 }))
                 .collect::<Vec<_>>(),
+            "record": record.iter().map(Attempt::line).collect::<Vec<_>>(),
         });
-        Outcome::ok_with_data(render(query, &hits, &allowed, &blocked, &empty), data)
+        Outcome::ok_with_data(content, data)
     }
 }
 
-/// GET `url` and return the body, with every failure naming the URL and the setting (#316.3).
+impl WebSearch {
+    /// Write the record to the `--debug` sink — the record is contract (§4.2), and the sink is
+    /// where a run's diagnostics belong rather than in the model-facing text.
+    fn log_record(record: &[Attempt]) {
+        for attempt in record {
+            jack_provider::debug::log(&attempt.line());
+        }
+    }
+}
+
+// --- the Squire host (real browser, remote) ---------------------------------------------------
+
+/// The Squire endpoint, over MCP's HTTP framing.
+///
+/// The browser, its virtual display and its persistent profile live on the remote host (§7, §8);
+/// this side only sends requests and receives extracted text.
+#[derive(Debug, Clone)]
+pub struct SquireHost {
+    endpoint: String,
+}
+
+/// The Squire tool that creates the browser session.
+///
+/// **Confirmed by the live host run, not by this crate**: the roster is `crates/jack-cli/builtin/
+/// squire-tools.json`, and §11.3 records that the `playwright_*` family has no
+/// `playwright_get_page_source`, so extraction goes through `playwright_evaluate`.
+const TOOL_CREATE_SESSION: &str = "create_session";
+/// Navigate the session to a URL.
+const TOOL_NAVIGATE: &str = "playwright_navigate";
+/// Evaluate a JavaScript expression in the page and return its value.
+const TOOL_EVALUATE: &str = "playwright_evaluate";
+/// Squire's captcha solver. Absent from the committed roster and registered only with
+/// `APPIUM_MCP_CAPTCHA=1` on the host — so calling it is the **attempt**, and a "no such tool"
+/// answer is the attempt's recorded failure, exactly as the operator's ruling allows.
+const TOOL_CAPTCHA_SOLVE: &str = "playwright_captcha_solve";
+
+impl SquireHost {
+    /// The host for the configured endpoint.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let configured = std::env::var(SETTING)
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        Self {
+            endpoint: configured
+                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
+                .trim_end_matches('/')
+                .to_string(),
+        }
+    }
+
+    /// A host pinned to `endpoint` (the configuration seam).
+    #[must_use]
+    pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// A fresh session id from `create_session`'s message ("… created successfully with ID: …").
+    #[must_use]
+    fn session_id(text: &str) -> Option<String> {
+        let after = text.split_once("ID:")?.1;
+        let token = after.split_whitespace().next()?.trim_end_matches(['.', ',']);
+        (!token.is_empty()).then(|| token.to_string())
+    }
+
+    /// The probe expression: the page's own address, title and leading text, which is what §4.1
+    /// classifies by — **what the page is**, not "the first attempt returned no results".
+    fn probe_expression() -> &'static str {
+        "({ url: location.href, title: document.title, \
+          text: document.body ? document.body.innerText.slice(0, 4000) : '' })"
+    }
+
+    /// The extraction expression: the result anchors' link text and resolved URLs.
+    fn hits_expression() -> &'static str {
+        "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => ({ \
+          title: h.textContent || '', url: (h.closest('a') || {}).href || '' }))"
+    }
+}
+
+/// Classify a page from its own address, title and leading text (§4.1).
+///
+/// The order is the contract, not a detail: a page carrying a verify path is a **captcha**, and it
+/// is never reclassified as a hard block because the available solver cannot address it. Doing so
+/// would skip the solve and invert §4's ordering — the exact bug §4.1 names, and the one §4.3
+/// cannot see because the invariant reasons only over already-classified fields.
+#[must_use]
+pub fn classify_page(title: &str, text: &str) -> Option<Block> {
+    let haystack = format!("{title}\n{text}").to_ascii_lowercase();
+    const CAPTCHA_MARKERS: [&str; 8] = [
+        "recaptcha",
+        "not a robot",
+        "unusual traffic",
+        "verify you are human",
+        "verify you're human",
+        "are you a human",
+        "captcha",
+        "automated queries",
+    ];
+    if CAPTCHA_MARKERS
+        .iter()
+        .any(|marker| haystack.contains(marker))
+    {
+        return Some(Block::Captcha);
+    }
+    const BLOCK_MARKERS: [&str; 5] = [
+        "403 forbidden",
+        "access denied",
+        "you have been blocked",
+        "request blocked",
+        "this site can't be reached",
+    ];
+    if BLOCK_MARKERS.iter().any(|marker| haystack.contains(marker)) {
+        return Some(Block::HardBlock);
+    }
+    None
+}
+
+/// The JSON-RPC reply out of an MCP HTTP answer: a plain JSON body, or the `data` payload of one
+/// or more SSE frames.
+fn reply_value(body: &str) -> Result<Value, String> {
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|e| format!("the reply is not JSON ({e})"));
+    }
+    for frame in body.split("\n\n") {
+        for line in frame.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if let Ok(value) = serde_json::from_str::<Value>(data) {
+                if value.get("result").is_some() || value.get("error").is_some() {
+                    return Ok(value);
+                }
+            }
+        }
+    }
+    Err("the reply carried no MCP frame".to_string())
+}
+
+/// The text of an MCP tool result: its `content` blocks joined.
+fn result_text(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "webfetch")]
-async fn query_server(url: &str, base: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| {
-            format!("WebSearch: HTTP client init failed ({e}); SearXNG at {base} was not queried.")
-        })?;
-    let response = client.get(url).send().await.map_err(|e| {
-        format!(
-            "WebSearch: could not reach SearXNG at {base} ({e}). Set {SETTING} to a reachable \
-             SearXNG instance (default {DEFAULT_ENDPOINT})."
-        )
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        let reason = status.canonical_reason().unwrap_or("");
-        return Err(format!(
-            "WebSearch: SearXNG at {base} answered HTTP {} {reason}. Set {SETTING} to a reachable \
-             SearXNG instance (default {DEFAULT_ENDPOINT}).",
-            status.as_u16()
-        ));
+impl SquireHost {
+    /// One JSON-RPC request over the MCP HTTP framing, returning its `result`.
+    async fn rpc(
+        &self,
+        client: &reqwest::Client,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let response = client
+            .post(&self.endpoint)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .json(&frame)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let body = response.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let value = reply_value(&body)?;
+        if let Some(error) = value.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(message.to_string());
+        }
+        Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
-    response.text().await.map_err(|e| {
-        format!("WebSearch: SearXNG at {base} sent a body that could not be read ({e}).")
-    })
+
+    /// `tools/call` for `name`, with `arguments`; a tool-reported error is a `String`.
+    async fn call_tool(
+        &self,
+        client: &reqwest::Client,
+        name: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        let result = self
+            .rpc(
+                client,
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .await?;
+        let text = result_text(&result);
+        if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(if text.is_empty() {
+                format!("{name} reported an error")
+            } else {
+                text
+            });
+        }
+        Ok(text)
+    }
+
+    /// Create a browser session and return its id.
+    async fn new_session(&self, client: &reqwest::Client) -> Result<String, String> {
+        let text = self
+            .call_tool(client, TOOL_CREATE_SESSION, json!({ "sessionType": "WEB" }))
+            .await?;
+        Self::session_id(&text)
+            .ok_or_else(|| format!("{TOOL_CREATE_SESSION} returned no session id: {text}"))
+    }
+
+    /// Navigate `session` to `url`; the call's return string is not trusted (the live host reported
+    /// `Failed to navigate` on a page that had in fact loaded — #559 note 28972 item 2).
+    async fn navigate(
+        &self,
+        client: &reqwest::Client,
+        session: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        self.call_tool(
+            client,
+            TOOL_NAVIGATE,
+            json!({ "sessionId": session, "url": url }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Evaluate `expression` in `session` and return its textual result.
+    async fn evaluate(
+        &self,
+        client: &reqwest::Client,
+        session: &str,
+        expression: &str,
+    ) -> Result<String, String> {
+        self.call_tool(
+            client,
+            TOOL_EVALUATE,
+            json!({ "sessionId": session, "expression": expression }),
+        )
+        .await
+    }
 }
 
-/// Without the `webfetch` feature there is no HTTP client: the search cannot run, and it says so.
-#[cfg(not(feature = "webfetch"))]
-async fn query_server(_url: &str, base: &str) -> Result<String, String> {
-    Err(format!(
-        "WebSearch: network search is not built (enable the `webfetch` feature) — SearXNG at {base} \
-         was not queried."
-    ))
+#[async_trait]
+impl BrowserHost for SquireHost {
+    #[cfg(feature = "webfetch")]
+    async fn search(&self, engine: Engine, query: &str) -> Answer {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                return Answer::Unreachable {
+                    detail: format!("HTTP client init failed ({e})"),
+                }
+            }
+        };
+        let session = match self.new_session(&client).await {
+            Ok(session) => session,
+            Err(detail) => return Answer::Unreachable { detail },
+        };
+        let url = engine.query_url(query);
+        if let Err(detail) = self.navigate(&client, &session, &url).await {
+            return Answer::Unreachable { detail };
+        }
+        let probe = match self
+            .evaluate(&client, &session, Self::probe_expression())
+            .await
+        {
+            Ok(probe) => probe,
+            Err(status) => {
+                return Answer::PageFailed {
+                    status,
+                    url: url.clone(),
+                }
+            }
+        };
+        if let Some(block) = classify_page(&probe, &probe) {
+            return Answer::Blocked(block);
+        }
+        match self
+            .evaluate(&client, &session, Self::hits_expression())
+            .await
+        {
+            Ok(text) => Answer::Results(parse_hits(&text)),
+            Err(status) => Answer::PageFailed { status, url },
+        }
+    }
+
+    /// Without the `webfetch` feature there is no HTTP client: the host is unreachable, and §7's
+    /// failure text says which build fact that is rather than pretending a browser was asked.
+    #[cfg(not(feature = "webfetch"))]
+    async fn search(&self, _engine: Engine, _query: &str) -> Answer {
+        Answer::Unreachable {
+            detail: "this build has no HTTP client (enable the `webfetch` feature)".to_string(),
+        }
+    }
+
+    #[cfg(feature = "webfetch")]
+    async fn solve(&self, _engine: Engine, _block: Block) -> SolveOutcome {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => return SolveOutcome::Failed(format!("HTTP client init failed ({e})")),
+        };
+        // A session of its own: the solve is an attempt, and a failure to even reach the solver is
+        // recorded as that attempt's outcome rather than hidden behind the engine change.
+        let session = match self.new_session(&client).await {
+            Ok(session) => session,
+            Err(detail) => return SolveOutcome::Failed(detail),
+        };
+        match self
+            .call_tool(
+                &client,
+                TOOL_CAPTCHA_SOLVE,
+                json!({ "sessionId": session }),
+            )
+            .await
+        {
+            Ok(text) if text.to_ascii_lowercase().contains("passed") => SolveOutcome::Succeeded,
+            Ok(text) => SolveOutcome::Failed(format!(
+                "the solver answered without a success token: {text}"
+            )),
+            Err(reason) => SolveOutcome::Failed(reason),
+        }
+    }
+
+    #[cfg(not(feature = "webfetch"))]
+    async fn solve(&self, _engine: Engine, _block: Block) -> SolveOutcome {
+        SolveOutcome::Failed("this build has no HTTP client".to_string())
+    }
+
+    fn endpoint(&self) -> String {
+        self.endpoint.clone()
+    }
+}
+
+/// The hits out of the extraction expression's result, tolerating either a JSON array or the
+/// string a tool returns.
+#[must_use]
+pub fn parse_hits(text: &str) -> Vec<Hit> {
+    let parsed: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match &parsed {
+        Value::Array(rows) => rows.clone(),
+        Value::Object(map) => map
+            .get("result")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    rows.iter()
+        .map(|row| Hit {
+            title: row
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            url: row
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            snippet: row
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .filter(|hit| !hit.url.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -422,15 +1138,136 @@ mod tests {
         }
     }
 
-    const BODY: &str = r#"{
-        "query": "rust release",
-        "results": [
-            {"title": "Rust releases", "url": "https://blog.rust-lang.org/releases", "content": "Release notes for Rust."},
-            {"title": "Docs mirror", "url": "https://docs.example.com/rust", "content": "A mirror."},
-            {"title": "Blocked", "url": "https://spam.example.net/x", "content": "should be filtered"},
-            {"title": "No url", "content": "dropped: a hit without a URL is not usable"}
-        ]
-    }"#;
+    /// A host that answers from a script, so every §9.1 rule is exercised with no browser.
+    #[derive(Debug)]
+    struct FakeHost {
+        answers: Mutex<Vec<Answer>>,
+        solves: Mutex<Vec<SolveOutcome>>,
+        asked: Mutex<Vec<Engine>>,
+        endpoint: String,
+    }
+
+    impl FakeHost {
+        fn new(answers: Vec<Answer>, solves: Vec<SolveOutcome>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers),
+                solves: Mutex::new(solves),
+                asked: Mutex::new(Vec::new()),
+                endpoint: "http://stub.invalid:8477/sse".to_string(),
+            })
+        }
+
+        fn asked(&self) -> Vec<Engine> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn records(out: &Outcome) -> Vec<Attempt> {
+            let Outcome::Ok { data: Some(data), .. } = out else {
+                return Vec::new();
+            };
+            data.get("record")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_record_line)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait]
+    impl BrowserHost for FakeHost {
+        async fn search(&self, engine: Engine, _query: &str) -> Answer {
+            self.asked.lock().unwrap().push(engine);
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                return Answer::Blocked(Block::HardBlock);
+            }
+            answers.remove(0)
+        }
+
+        async fn solve(&self, _engine: Engine, _block: Block) -> SolveOutcome {
+            let mut solves = self.solves.lock().unwrap();
+            if solves.is_empty() {
+                return SolveOutcome::Failed("no solve scripted".to_string());
+            }
+            solves.remove(0)
+        }
+
+        fn endpoint(&self) -> String {
+            self.endpoint.clone()
+        }
+    }
+
+    /// The inverse of [`Attempt::line`], so a test reasons over the record the model's run wrote.
+    fn parse_record_line(line: &str) -> Option<Attempt> {
+        let body = line.strip_prefix(RECORD_PREFIX)?;
+        let mut engine = None;
+        let mut challenge = None;
+        let mut solve = None;
+        let mut fallback = None;
+        for field in body.split_whitespace() {
+            let (key, value) = field.split_once('=')?;
+            match key {
+                "engine" => {
+                    engine = Some(match value {
+                        "google" => Engine::Google,
+                        "bing" => Engine::Bing,
+                        "brave" => Engine::Brave,
+                        "duckduckgo" => Engine::DuckDuckGo,
+                        _ => return None,
+                    })
+                }
+                "challenge" => {
+                    challenge = Some(match value {
+                        "none" => Challenge::None,
+                        "captcha" => Challenge::Captcha,
+                        "hard-block" => Challenge::HardBlock,
+                        _ => return None,
+                    })
+                }
+                "solve" => {
+                    solve = Some(match value {
+                        "not-needed" => Solve::NotNeeded,
+                        "attempted" => Solve::Attempted,
+                        "failed" => Solve::Failed,
+                        _ => return None,
+                    })
+                }
+                "fallback" => {
+                    fallback = Some(match value {
+                        "yes" => true,
+                        "no" => false,
+                        _ => return None,
+                    })
+                }
+                _ => return None,
+            }
+        }
+        Some(Attempt {
+            engine: engine?,
+            challenge: challenge?,
+            solve: solve?,
+            fallback: fallback?,
+        })
+    }
+
+    fn quick(answer: Answer) -> Arc<FakeHost> {
+        FakeHost::new(vec![answer], Vec::new())
+    }
+
+    fn hits(count: usize) -> Vec<Hit> {
+        (0..count)
+            .map(|i| Hit {
+                title: format!("title {i}"),
+                url: format!("https://site{i}.example/x"),
+                snippet: String::new(),
+            })
+            .collect()
+    }
 
     #[test]
     fn schema_pins_the_captured_shape() {
@@ -440,129 +1277,350 @@ mod tests {
         assert_eq!(s["additionalProperties"], false);
         assert!(s["properties"]["allowed_domains"].is_object());
         assert!(s["properties"]["blocked_domains"].is_object());
-    }
-
-    #[test]
-    fn the_query_is_percent_encoded_into_the_json_api_url() {
         assert_eq!(
-            search_url("http://localhost:8484/", "rust release notes"),
-            "http://localhost:8484/search?q=rust%20release%20notes&format=json"
+            WebSearch::with_env(&DescriptionEnv::captured()).name(),
+            "WebSearch"
         );
+    }
+
+    #[test]
+    fn the_record_line_uses_the_fixed_prefix_and_values() {
+        let line = Attempt {
+            engine: Engine::Google,
+            challenge: Challenge::Captcha,
+            solve: Solve::Attempted,
+            fallback: false,
+        }
+        .line();
         assert_eq!(
-            search_url_with_categories("http://localhost:8484", "rust release notes", "general,web"),
-            "http://localhost:8484/search?q=rust%20release%20notes&format=json&categories=general,web"
+            line,
+            "jack:websearch engine=google challenge=captcha solve=attempted fallback=no"
         );
-        assert_eq!(percent_encode("a+b&c=d/é"), "a%2Bb%26c%3Dd%2F%C3%A9");
+        // The spelling is contract (§4.2), so the parser the tests reason with agrees with it.
+        assert_eq!(parse_record_line(&line).unwrap().challenge, Challenge::Captcha);
     }
 
     #[test]
-    fn parsing_keeps_title_url_and_snippet_and_drops_urlless_hits() {
-        let parsed = parse_payload(BODY).expect("the JSON API shape parses");
-        assert!(parsed.unresponsive.is_empty(), "no engine refused here");
-        let hits = parsed.hits;
-        assert_eq!(hits.len(), 3);
-        assert_eq!(hits[0].title, "Rust releases");
-        assert_eq!(hits[0].url, "https://blog.rust-lang.org/releases");
-        assert_eq!(hits[0].snippet, "Release notes for Rust.");
-        assert!(parse_payload("not json").is_err());
-        assert!(parse_payload(r#"{"nope": []}"#).is_err());
-    }
-
-    #[test]
-    fn an_empty_answer_keeps_the_engines_that_refused() {
-        let body = r#"{"results": [],
-            "unresponsive_engines": [["duckduckgo", "CAPTCHA"], ["brave", "too many requests"], ["lonely"]]}"#;
-        let parsed = parse_payload(body).expect("the empty shape parses");
-        assert!(parsed.hits.is_empty());
-        assert_eq!(
-            parsed.unresponsive,
-            vec![
-                "duckduckgo (CAPTCHA)".to_string(),
-                "brave (too many requests)".to_string(),
-                "lonely".to_string(),
-            ],
-            "a row with no reason still names the engine"
-        );
-    }
-
-    #[test]
-    fn domain_filters_include_subdomains_and_blocked_wins() {
-        let hits = parse_payload(BODY).unwrap().hits;
-        let kept = filter_hits(hits.clone(), &["example.com".into()], &[]);
-        assert_eq!(kept.len(), 1, "only the example.com mirror: {kept:?}");
-        assert_eq!(kept[0].title, "Docs mirror");
-
-        let blocked = filter_hits(hits.clone(), &[], &["example.net".into()]);
-        assert_eq!(blocked.len(), 2);
-        assert!(blocked.iter().all(|h| !h.url.contains("example.net")));
-
-        let both = filter_hits(
-            hits.clone(),
-            &["example.com".into()],
-            &["docs.example.com".into()],
-        );
-        assert!(both.is_empty(), "blocked-domain wins over allowed");
-
-        let capped = filter_hits(
-            (0..MAX_RESULTS + 5)
-                .map(|i| Hit {
-                    title: format!("t{i}"),
-                    url: format!("https://site{i}.example"),
-                    snippet: String::new(),
-                })
-                .collect(),
-            &[],
-            &[],
-        );
-        assert_eq!(capped.len(), MAX_RESULTS, "the result count is capped");
-    }
-
-    #[test]
-    fn an_empty_result_set_names_the_filters_that_emptied_it() {
-        let quiet = Empty {
-            unresponsive: Vec::new(),
-            retried: false,
-        };
-        let none = render("rust", &[], &[], &[], &quiet);
-        assert_eq!(none, "No results for `rust`.");
-        let filtered = render(
-            "rust",
-            &[],
-            &["example.com".into()],
-            &["spam.io".into()],
-            &quiet,
-        );
-        assert!(filtered.contains("No results for `rust` after domain filters"));
-        assert!(filtered.contains("allowed: example.com"));
-        assert!(filtered.contains("blocked: spam.io"));
-    }
-
-    #[test]
-    fn a_still_empty_search_names_the_retry_and_the_dead_engines() {
-        let empty = Empty {
-            unresponsive: vec!["duckduckgo (CAPTCHA)".to_string()],
-            retried: true,
-        };
-        let out = render("rust", &[], &[], &[], &empty);
-        assert!(out.starts_with("No results for `rust`."), "{out}");
+    fn a_fallback_without_a_solve_or_a_hard_block_is_illegal() {
+        // §4.3's invariant, and §4.4's ABSENT arm, as a pure function of the record list.
+        let inverted = [
+            Attempt {
+                engine: Engine::Google,
+                challenge: Challenge::None,
+                solve: Solve::NotNeeded,
+                fallback: false,
+            },
+            Attempt {
+                engine: Engine::Bing,
+                challenge: Challenge::None,
+                solve: Solve::NotNeeded,
+                fallback: true,
+            },
+        ];
         assert!(
-            out.contains("Also retried with `categories=general,web`."),
-            "the retry is not hidden: {out}"
+            !fallback_is_legal(&inverted),
+            "an engine change with no solve attempt is the inversion §4 forbids"
         );
+
+        let attempted = [
+            Attempt {
+                engine: Engine::Google,
+                challenge: Challenge::Captcha,
+                solve: Solve::Attempted,
+                fallback: false,
+            },
+            Attempt {
+                engine: Engine::Bing,
+                challenge: Challenge::None,
+                solve: Solve::NotNeeded,
+                fallback: true,
+            },
+        ];
         assert!(
-            out.contains("unresponsive engines: duckduckgo (CAPTCHA)."),
-            "a 200 with every engine dead is not a bare no-results: {out}"
+            fallback_is_legal(&attempted),
+            "an attempted solve — whatever its outcome — legalises the fallback"
+        );
+
+        let hard_blocked = [
+            Attempt {
+                engine: Engine::Google,
+                challenge: Challenge::HardBlock,
+                solve: Solve::NotNeeded,
+                fallback: false,
+            },
+            Attempt {
+                engine: Engine::Bing,
+                challenge: Challenge::None,
+                solve: Solve::NotNeeded,
+                fallback: true,
+            },
+        ];
+        assert!(fallback_is_legal(&hard_blocked));
+    }
+
+    #[test]
+    fn a_recaptcha_is_a_captcha_never_a_hard_block() {
+        // §3.2(b) of the solver-gap page: a page with a verify path is a captcha, and a solver
+        // capability gap is not evidence about the page.
+        assert_eq!(
+            classify_page("Before you continue", "Please confirm you are not a robot"),
+            Some(Block::Captcha)
         );
         assert_eq!(
-            out.matches("unresponsive engines:").count(),
-            1,
-            "one clause, not one per engine: {out}"
+            classify_page(
+                "https://www.google.com/sorry/index",
+                "Our systems have detected unusual traffic from your computer network"
+            ),
+            Some(Block::Captcha)
+        );
+        assert_eq!(
+            classify_page("Forbidden", "403 Forbidden"),
+            Some(Block::HardBlock)
+        );
+        assert_eq!(classify_page("Rust releases", "Release notes for Rust."), None);
+    }
+
+    #[test]
+    fn the_rate_refusal_names_the_engine_the_cap_and_the_wait_in_that_order() {
+        let text = Pace::refusal(Engine::Bing, Duration::from_secs(42));
+        assert_eq!(
+            text,
+            "WebSearch: bing rate limit — at most 6 queries/minute (human pace). Retry in 42s."
+        );
+        assert!(text.contains(Engine::Bing.as_str()));
+        assert!(text.contains(&QUERIES_PER_MINUTE.to_string()));
+        assert!(text.contains("Retry in 42s"));
+    }
+
+    #[test]
+    fn a_burst_over_the_pace_is_refused_and_names_a_positive_wait() {
+        let pace = Pace::with(Duration::from_secs(60), 2);
+        assert!(pace.charge(Engine::Google).is_none());
+        assert!(pace.charge(Engine::Google).is_none());
+        let wait = pace
+            .charge(Engine::Google)
+            .expect("the third query is over the cap");
+        assert!(wait.as_secs() >= 1, "the refusal states a usable wait");
+        assert!(
+            pace.charge(Engine::Bing).is_none(),
+            "the cap is per engine, so another engine is unaffected"
         );
     }
 
     #[tokio::test]
-    async fn missing_or_tiny_query_is_an_error() {
-        let tool = WebSearch::with_env(&DescriptionEnv::captured());
+    async fn a_rate_limited_call_is_an_error_not_an_empty_list() {
+        let host = FakeHost::new(
+            (0..QUERIES_PER_MINUTE as usize + 2)
+                .map(|_| Answer::Results(Vec::new()))
+                .collect(),
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        for _ in 0..QUERIES_PER_MINUTE {
+            assert!(matches!(
+                tool.call(json!({ "query": "rust release" }), &ctx()).await,
+                Outcome::Ok { .. }
+            ));
+        }
+        match tool.call(json!({ "query": "rust release" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(message.contains("rate limit"), "{message}");
+                assert!(message.contains("google"), "names the engine: {message}");
+                assert!(message.contains("Retry in"), "states the wait: {message}");
+            }
+            other => panic!("a refusal is an error, never an empty list: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_capped_result_list_marks_its_cut_and_counts_truly() {
+        let (shown, total) = filter_hits(hits(23), &[], &[]);
+        assert_eq!(shown.len(), MAX_RESULTS);
+        assert_eq!(total, 23, "the marker's total is the real one");
+        let out = render("rust", &shown, total, &[], &[], None);
+        assert!(
+            out.contains("showing 8 of 23 results; 15 more results omitted"),
+            "{out}"
+        );
+
+        // A list under the cap says nothing about omissions: an invented marker is a false cut.
+        let (small, small_total) = filter_hits(hits(3), &[], &[]);
+        let out = render("rust", &small, small_total, &[], &[], None);
+        assert!(!out.contains("omitted"), "{out}");
+        assert!(out.starts_with("3 result(s) for `rust`:"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_is_named_and_is_never_an_empty_page() {
+        let host = quick(Answer::PageFailed {
+            status: "HTTP 503".to_string(),
+            url: "https://www.google.com/search?q=rust".to_string(),
+        });
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        match tool.call(json!({ "query": "rust" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(message.contains("page did not load"), "{message}");
+                assert!(message.contains("HTTP 503"), "names the status: {message}");
+                assert!(message.contains("google"), "names the engine: {message}");
+                assert!(
+                    message.contains("https://www.google.com/search?q=rust"),
+                    "names the URL: {message}"
+                );
+                assert!(!message.contains("No results"), "{message}");
+            }
+            other => panic!("a failed load is an error, not a result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_host_names_the_endpoint_the_setting_and_the_transport() {
+        let host = quick(Answer::Unreachable {
+            detail: "connection refused".to_string(),
+        });
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        match tool.call(json!({ "query": "rust" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(message.contains("connection refused"), "{message}");
+                assert!(
+                    message.contains("http://stub.invalid:8477/sse"),
+                    "names the endpoint: {message}"
+                );
+                assert!(message.contains(SETTING), "names the setting: {message}");
+                assert!(!message.contains("No results"), "{message}");
+            }
+            other => panic!("an unreachable host is an error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_solved_captcha_stays_on_google_and_never_falls_back() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Blocked(Block::Captcha),
+                Answer::Results(hits(2)),
+            ],
+            vec![SolveOutcome::Succeeded],
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool.call(json!({ "query": "rust release" }), &ctx()).await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google, Engine::Google],
+            "Google is queried first and re-read after the solve — no second engine"
+        );
+        let record = FakeHost::records(&out);
+        assert!(
+            record.iter().any(|a| a.engine == Engine::Google
+                && a.challenge == Challenge::Captcha
+                && a.solve == Solve::Attempted
+                && !a.fallback),
+            "§4.4's first arm: the attempt is in the record: {record:?}"
+        );
+        assert!(fallback_is_legal(&record));
+        assert!(
+            !record.iter().any(|a| a.fallback),
+            "a solved captcha is not an engine change: {record:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_solve_falls_back_mandatorily_and_says_so() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Blocked(Block::Captcha),
+                Answer::Results(hits(2)),
+            ],
+            vec![SolveOutcome::Failed(
+                "the solver does not address reCAPTCHA".to_string(),
+            )],
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool.call(json!({ "query": "rust release" }), &ctx()).await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("the fallback answered, so the search succeeded: {out:?}");
+        };
+        assert!(
+            content.contains("Fell back to bing"),
+            "an engine change is reported as an engine change, not as the search result: {content}"
+        );
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google, Engine::Bing],
+            "Google first, then the first fallback engine"
+        );
+        let record = FakeHost::records(&out);
+        assert_eq!(
+            record
+                .iter()
+                .filter(|a| a.solve == Solve::Failed)
+                .count(),
+            1,
+            "the failed solve is recorded exactly once: {record:?}"
+        );
+        assert!(record.last().is_some_and(|a| a.fallback));
+        assert!(fallback_is_legal(&record), "{record:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hard_block_falls_back_without_inventing_a_solve() {
+        let host = FakeHost::new(
+            vec![
+                Answer::Blocked(Block::HardBlock),
+                Answer::Results(hits(1)),
+            ],
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool.call(json!({ "query": "rust release" }), &ctx()).await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        let record = FakeHost::records(&out);
+        assert_eq!(
+            record.first().map(|a| a.challenge),
+            Some(Challenge::HardBlock)
+        );
+        assert!(
+            !record.iter().any(|a| a.solve == Solve::Attempted),
+            "there was nothing to solve, so no attempt is invented: {record:?}"
+        );
+        assert!(fallback_is_legal(&record));
+    }
+
+    #[tokio::test]
+    async fn every_engine_blocked_is_a_named_failure_not_an_empty_answer() {
+        let host = FakeHost::new(
+            (0..=FALLBACK_ENGINES.len())
+                .map(|_| Answer::Blocked(Block::HardBlock))
+                .collect(),
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        match tool.call(json!({ "query": "rust" }), &ctx()).await {
+            Outcome::Error { message } => {
+                assert!(message.contains("no engine returned a results page"), "{message}");
+                assert!(message.contains("duckduckgo"), "names what was tried: {message}");
+                assert!(!message.contains("No results"), "{message}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_genuinely_empty_result_set_is_the_one_empty_answer_that_ships() {
+        let host = quick(Answer::Results(Vec::new()));
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host);
+        match tool.call(json!({ "query": "rust" }), &ctx()).await {
+            Outcome::Ok { content, data } => {
+                assert_eq!(content, "No results for `rust`.");
+                assert_eq!(data.expect("payload")["count"], 0);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_needs_two_characters() {
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), quick(Answer::Results(Vec::new())));
         assert!(matches!(
             tool.call(json!({}), &ctx()).await,
             Outcome::Error { .. }
@@ -573,202 +1631,99 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "webfetch")]
-    #[tokio::test]
-    async fn the_stub_searxng_answers_and_the_request_is_the_json_api() {
-        let (base, request) = serve_once(200, BODY);
-        let tool = WebSearch::with_env(&DescriptionEnv::captured()).with_endpoint(base);
-        let out = tool
-            .call(
-                json!({
-                    "query": "rust release",
-                    "allowed_domains": ["rust-lang.org"],
-                }),
-                &ctx(),
-            )
-            .await;
-        match out {
-            Outcome::Ok { content, data } => {
-                let data = data.expect("the structured payload");
-                assert!(content.contains("1 result(s) for `rust release`"));
-                assert!(content.contains("Rust releases"));
-                assert!(content.contains("https://blog.rust-lang.org/releases"));
-                assert!(
-                    !content.contains("Docs mirror"),
-                    "allowed-domain filter applied"
-                );
-                assert_eq!(data["count"], 1);
-                assert_eq!(
-                    data["results"][0]["url"],
-                    "https://blog.rust-lang.org/releases"
-                );
-            }
-            other => panic!("expected Ok, got {other:?}"),
-        }
-        let line = request.join().expect("the stub thread finished");
-        let first = line.lines().next().unwrap_or_default();
-        assert!(
-            first.starts_with("GET /search?q=rust%20release&format=json "),
-            "the tool queried the JSON API: {first:?}"
+    #[test]
+    fn domain_filters_include_subdomains_and_blocked_wins() {
+        let all = vec![
+            Hit {
+                title: "Rust releases".to_string(),
+                url: "https://blog.rust-lang.org/releases".to_string(),
+                snippet: "Release notes for Rust.".to_string(),
+            },
+            Hit {
+                title: "Docs mirror".to_string(),
+                url: "https://docs.example.com/rust".to_string(),
+                snippet: "A mirror.".to_string(),
+            },
+            Hit {
+                title: "Blocked".to_string(),
+                url: "https://spam.example.net/x".to_string(),
+                snippet: String::new(),
+            },
+        ];
+        let (kept, total) = filter_hits(all.clone(), &["example.com".into()], &[]);
+        assert_eq!(kept.len(), 1, "only the example.com mirror: {kept:?}");
+        assert_eq!(total, 1);
+        assert_eq!(kept[0].title, "Docs mirror");
+
+        let (blocked, _) = filter_hits(all.clone(), &[], &["example.net".into()]);
+        assert_eq!(blocked.len(), 2);
+        assert!(blocked.iter().all(|h| !h.url.contains("example.net")));
+
+        let (both, total) = filter_hits(
+            all,
+            &["example.com".into()],
+            &["docs.example.com".into()],
         );
+        assert!(both.is_empty(), "blocked-domain wins over allowed");
+        assert_eq!(total, 0, "the marker's total is post-filter");
     }
 
-    #[cfg(feature = "webfetch")]
-    #[tokio::test]
-    async fn a_non_2xx_answer_names_the_url_the_code_and_the_setting() {
-        let (base, _request) = serve_once(503, "service unavailable");
-        let tool = WebSearch::with_env(&DescriptionEnv::captured()).with_endpoint(base.clone());
-        match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message } => {
-                assert!(message.contains("HTTP 503"), "{message}");
-                assert!(message.contains(&base), "names the URL: {message}");
-                assert!(message.contains(SETTING), "names the setting: {message}");
-            }
-            other => panic!("expected Error, got {other:?}"),
-        }
-    }
-
-    #[cfg(feature = "webfetch")]
-    #[tokio::test]
-    async fn an_unreachable_instance_is_a_named_error_not_an_empty_answer() {
-        // Bind, learn the port, drop the listener: connecting to it is refused.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let tool = WebSearch::with_env(&DescriptionEnv::captured()).with_endpoint(base.clone());
-        match tool.call(json!({ "query": "rust" }), &ctx()).await {
-            Outcome::Error { message } => {
-                assert!(
-                    message.contains("could not reach SearXNG at"),
-                    "clear failure: {message}"
-                );
-                assert!(message.contains(&base), "names the URL: {message}");
-                assert!(message.contains(SETTING), "names the setting: {message}");
-            }
-            other => panic!("expected Error, got {other:?}"),
-        }
-    }
-
-    /// A one-shot HTTP stub: `status` with `body`, returning the request line to the test.
-    #[cfg(feature = "webfetch")]
-    fn serve_once(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<String>) {
-        let (base, handle) = serve_seq(vec![(status, body)]);
-        (
-            base,
-            std::thread::spawn(move || {
-                handle
-                    .join()
-                    .expect("the stub thread finished")
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-            }),
-        )
-    }
-
-    /// A stub answering `bodies` in order, one connection each; returns every request line.
-    #[cfg(feature = "webfetch")]
-    fn serve_seq(
-        bodies: Vec<(u16, &'static str)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stub");
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, body) in bodies {
-                let (mut socket, _) = listener.accept().expect("the stub accepts a call");
-                let mut buf = [0u8; 4096];
-                let read = socket.read(&mut buf).unwrap_or(0);
-                requests.push(String::from_utf8_lossy(&buf[..read]).to_string());
-                let response = format!(
-                    "HTTP/1.1 {status} STUB\r\ncontent-type: application/json\r\ncontent-length: \
-                     {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .expect("the stub writes");
-                socket.flush().ok();
-            }
-            requests
-        });
-        (base, handle)
-    }
-
-    /// The default categories answered 200 with nothing, and said which engines refused.
-    #[cfg(feature = "webfetch")]
-    const EMPTY_BODY: &str = r#"{
-        "query": "rust release",
-        "results": [],
-        "unresponsive_engines": [["duckduckgo", "CAPTCHA"]]
-    }"#;
-
-    /// A single empty answer costs one retry against the fallback categories, and the retry's
-    /// hits are what the model gets — no "no results" reaches it while an answer was obtainable.
-    #[cfg(feature = "webfetch")]
-    #[tokio::test]
-    async fn an_empty_default_set_retries_the_fallback_categories() {
-        let (base, requests) = serve_seq(vec![(200, EMPTY_BODY), (200, BODY)]);
-        let tool = WebSearch::with_env(&DescriptionEnv::captured()).with_endpoint(base);
-        match tool.call(json!({ "query": "rust release" }), &ctx()).await {
-            Outcome::Ok { content, data } => {
-                assert!(
-                    content.contains("result(s) for `rust release`"),
-                    "{content}"
-                );
-                assert!(
-                    !content.contains("Also retried"),
-                    "the retry answered, so it is not the reported outcome: {content}"
-                );
-                assert_eq!(data.expect("payload")["count"], 3);
-            }
-            other => panic!("expected Ok, got {other:?}"),
-        }
-        let lines = requests.join().expect("the stub thread finished");
-        assert_eq!(lines.len(), 2, "exactly one retry: {lines:?}");
-        assert!(
-            lines[0].starts_with("GET /search?q=rust%20release&format=json "),
-            "the first request is the default categories: {:?}",
-            lines[0]
-        );
-        assert!(
-            lines[1]
-                .starts_with("GET /search?q=rust%20release&format=json&categories=general,web "),
-            "the retry names the fallback categories: {:?}",
-            lines[1]
-        );
-    }
-
-    /// Two empty answers: the model is told both that a retry happened and which engines refused,
-    /// so a fully degraded instance never reads as a plain "nothing found".
-    #[cfg(feature = "webfetch")]
-    #[tokio::test]
-    async fn two_empty_answers_name_the_retry_and_the_dead_engine() {
-        let (base, requests) = serve_seq(vec![(200, EMPTY_BODY), (200, EMPTY_BODY)]);
-        let tool = WebSearch::with_env(&DescriptionEnv::captured()).with_endpoint(base);
-        match tool.call(json!({ "query": "rust release" }), &ctx()).await {
-            Outcome::Ok { content, data } => {
-                assert!(
-                    content.contains("No results for `rust release`."),
-                    "{content}"
-                );
-                assert!(
-                    content.contains("Also retried with `categories=general,web`."),
-                    "the retry is reported: {content}"
-                );
-                assert!(
-                    content.contains("unresponsive engines: duckduckgo (CAPTCHA)."),
-                    "the dead engine is named: {content}"
-                );
-                assert_eq!(data.expect("payload")["count"], 0);
-            }
-            other => panic!("expected Ok, got {other:?}"),
-        }
+    #[test]
+    fn engine_order_is_google_then_the_fallback_set() {
         assert_eq!(
-            requests.join().expect("the stub thread finished").len(),
-            2,
-            "one retry, not a loop"
+            WebSearch::engines(),
+            vec![
+                Engine::Google,
+                Engine::Bing,
+                Engine::Brave,
+                Engine::DuckDuckGo
+            ],
+            "§3: Google primary, then a deterministic fallback order"
         );
+        assert_eq!(
+            Engine::Google.query_url("rust release"),
+            "https://www.google.com/search?q=rust%20release"
+        );
+        assert_eq!(percent_encode("a+b&c=d/é"), "a%2Bb%26c%3Dd%2F%C3%A9");
+    }
+
+    #[test]
+    fn the_mcp_reply_is_read_from_plain_json_or_an_sse_frame() {
+        let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#;
+        assert!(reply_value(plain).is_ok());
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n";
+        assert!(reply_value(sse).is_ok());
+        assert!(reply_value("nonsense").is_err());
+    }
+
+    #[test]
+    fn the_session_id_is_read_out_of_the_hosts_message() {
+        assert_eq!(
+            SquireHost::session_id("WEB session created successfully with ID: pw-1794502312615"),
+            Some("pw-1794502312615".to_string())
+        );
+        assert_eq!(SquireHost::session_id("no id here"), None);
+    }
+
+    #[test]
+    fn extraction_keeps_title_and_url_and_drops_urlless_rows() {
+        let body = r#"[{"title":"Rust releases","url":"https://blog.rust-lang.org/releases"},
+                       {"title":"No url"}]"#;
+        let parsed = parse_hits(body);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Rust releases");
+        assert_eq!(parsed[0].url, "https://blog.rust-lang.org/releases");
+        assert!(parse_hits("not json").is_empty());
+    }
+
+    #[test]
+    fn the_default_endpoint_is_the_configured_one_and_the_setting_is_named() {
+        assert_eq!(SETTING, "JACK_SQUIRE_ENDPOINT");
+        assert_eq!(
+            SquireHost::with_endpoint("http://host:8477/sse/").endpoint(),
+            "http://host:8477/sse",
+            "a trailing slash is normalised so a path is not doubled"
+        );
+        assert!(DEFAULT_ENDPOINT.starts_with("http://"));
     }
 }
