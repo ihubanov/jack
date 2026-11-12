@@ -827,8 +827,24 @@ fn classify_solve(text: &str) -> SolveOutcome {
             first_line(text)
         ));
     }
-    if lower.contains("pass") || lower.contains("solved in") {
+    // The success markers are matched as the solvers actually emit them: the reCAPTCHA solver's
+    // `... : pass` (captcha-recaptcha.js:801) and the dial solver's `Solved in 12s.` (captcha.js).
+    // A bare `contains("pass")` would call "password field" or "passed over" a solve.
+    if lower.contains(": pass")
+        || lower.contains("\"status\":\"pass\"")
+        || lower.contains("solved in")
+    {
         return SolveOutcome::Succeeded;
+    }
+    // An EMPTY reply is not a solve and is not a pass: it is what a host whose solver does not
+    // understand this challenge kind returns (a 1.34.5 dial-only solver on a reCAPTCHA page answers
+    // with nothing at all). Named, so the record says why the fallback fired.
+    if text.trim().is_empty() {
+        return SolveOutcome::Failed(
+            "the solver returned an empty reply — it found no challenge it knows how to solve \
+             (a dial-only solver on a reCAPTCHA page does exactly this), so this attempt falls back"
+                .to_string(),
+        );
     }
     // `not_solved`, `retry_cap`, `challenge expired`, a typed failure code, or an unrecognised
     // shape: none of them cleared the challenge, and the reply is kept so the record says which.
@@ -896,7 +912,7 @@ pub struct GridChallenge {
 ///
 /// **What does not exist yet, stated plainly:** Jack's provider adapters cannot send an image to a
 /// model (`crates/jack-provider/src/openai.rs:231` refuses a non-text tool-result block by name,
-/// and the claude-local adapter passes image blocks through only when they already exist). So no
+/// and the local adapter passes image blocks through only when they already exist). So no
 /// production picker can be wired until that mechanism lands; this seam is what it will plug into,
 /// and until then every grid challenge takes the fallback. It is not a placeholder for a detection
 /// that was faked — it is the honest state.
@@ -2104,6 +2120,52 @@ mod tests {
             classify_solve("Not solved in 30s.\nadjust angleScript"),
             SolveOutcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn an_empty_solver_reply_is_a_named_failure_rather_than_a_vague_one() {
+        // Measured against the live Jetson: it runs Squire **1.34.5**, whose only captcha solver is
+        // the rotation dial. Asked to solve a Google reCAPTCHA it returns an empty reply and no
+        // error — no challenge it recognises. That must read as *this attempt failing* (so the
+        // fallback is legal) and must say why, not fall through to "no success token: " with
+        // nothing after the colon.
+        for empty in ["", "   ", "\n\n"] {
+            match classify_solve(empty) {
+                SolveOutcome::Failed(why) => {
+                    assert!(why.contains("empty reply"), "{why}");
+                    assert!(why.contains("falls back"), "{why}");
+                    assert!(
+                        !why.ends_with("token: "),
+                        "the reason must not be left blank: {why}"
+                    );
+                }
+                other => panic!("an empty reply must be a failure, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_real_pass_token_counts_as_a_solve() {
+        // A bare `contains("pass")` would read these as solved captchas. Neither is one.
+        for not_a_pass in [
+            "typing into the password field\n{\"status\":\"retry_cap\"}",
+            "the challenge passed over to a new frame\nretry",
+            "Passed the checkbox but never verified",
+        ] {
+            assert!(
+                matches!(classify_solve(not_a_pass), SolveOutcome::Failed(_)),
+                "{not_a_pass:?} must not read as a solve"
+            );
+        }
+        // The two shapes that are a real pass, and only those.
+        assert_eq!(
+            classify_solve("Captcha recaptcha v2: pass (49s)"),
+            SolveOutcome::Succeeded
+        );
+        assert_eq!(
+            classify_solve("{\"provider\":\"recaptcha\",\"status\":\"pass\"}"),
+            SolveOutcome::Succeeded
+        );
     }
 
     #[test]

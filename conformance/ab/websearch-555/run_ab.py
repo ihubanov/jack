@@ -444,11 +444,13 @@ def search_engine(sq, engine, query, session_urls):
     return None, probe, None
 
 
-# The solver's outcomes, read from Squire 1.34.6's own wording rather than guessed:
-#   reCAPTCHA emits `Captcha recaptcha v2: pass`            (captcha-recaptcha.js:801)
-#   the dial solver emits `Solved in 12s.` / `Not solved in 30s.` (captcha.js:622)
+# The solver's outcomes, read from Squire's own wording rather than guessed:
+#   1.34.6 reCAPTCHA emits `Captcha recaptcha v2: pass`     (captcha-recaptcha.js:801)
+#   1.34.6 dial solver emits `Solved in 12s.`               (captcha.js:622)
 # `not solved` is tested before `solved in`, because the failure string contains the success one.
-SOLVE_SUCCESS = ("status\":\"pass", "captcha recaptcha v2: pass", "solved in ")
+# The markers are anchored (`": pass"`, `"status":"pass"`) so "password" is not a solve — but the
+# colon is preceded by the version tag ("v2: pass"), so the anchor must not eat the space before it.
+SOLVE_SUCCESS = (": pass", '"status":"pass"', "solved in ")
 SOLVE_NEGATED = ("not solved",)
 
 
@@ -460,10 +462,14 @@ def classify_solve(reply):
         return "absent"
     if any(neg in low for neg in SOLVE_NEGATED):
         return "failed"
+    # Matched as the solvers emit them. A bare `"pass" in reply` would read "password field" or
+    # "the challenge passed over" as a solve.
     if any(ok in low for ok in SOLVE_SUCCESS):
         return "attempted"
-    # Ran but said none of the above — unverified v3 token, a `needs_answer` grid, or a
-    # retry_cap. All of them are this attempt failing, never a claimed pass.
+    # An empty reply is not a pass: it is a host whose solver does not recognise this challenge.
+    # Measured on the live Jetson, which runs Squire 1.34.5 (dial-only) and answers a reCAPTCHA
+    # page with nothing at all. Ran but said none of the above — an unverified v3 token, a
+    # `needs_answer` grid, a `retry_cap`: all of them this attempt failing, never a claimed pass.
     return "failed"
 
 
@@ -531,7 +537,14 @@ def self_test():
           classify_solve('Captcha recaptcha v2: needs_answer\n{"status":"needs_answer"}') == "failed")
     check("an unregistered solver is 'absent', not 'failed'",
           classify_solve("Unknown tool \"playwright_captcha_solve\"") == "absent")
-    check("an empty reply never reads as a pass", classify_solve("") == "failed")
+    check("an empty reply never reads as a pass",
+          classify_solve("") == "failed" and classify_solve("  \n") == "failed")
+    # The Jetson's measured behaviour: 1.34.5 is dial-only and answers a reCAPTCHA page with
+    # nothing, so "absent" would be wrong (the tool IS registered) and "attempted" catastrophic.
+    check("a registered-but-unrecognising solver is 'failed', not 'absent'",
+          classify_solve("") == "failed")
+    check("a loose 'pass' in prose is not a solve",
+          classify_solve("typing into the password field") == "failed")
 
     print("== Squire's evaluate wrapper is stripped, not mistaken for a dead page ==")
     # This is the bug that made three reachable 200 pages read as "unreadable page": Squire answers

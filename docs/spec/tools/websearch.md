@@ -134,6 +134,26 @@ the path always falls back. **Jack does not set or override Squire's environment
 Squire as shipped (`@latest`) — so this is a host-side fact an operator provisions, and a host
 without it solves the checkbox case and falls back on the grid case.
 
+**What the browser host actually runs (measured 2026-11-12, not assumed).** The Jetson's Squire is
+**1.34.5**, launched as `squire --httpStream --port=8477` with `APPIUM_MCP_CAPTCHA=1` and **no**
+`APPIUM_MCP_CAPTCHA_VLM_URL` and no Hunch config. Its tool roster answers **68** tools and *does*
+register `playwright_captcha_solve`, so the solver is present — but 1.34.5's only solver is the
+**rotation dial** (`dial` 41 references, zero for `recaptcha`), and it has no `provider` parameter.
+Asked to solve `https://www.google.com/recaptcha/api2/demo`, it returned an **empty reply with no
+error**: no challenge it recognises. So on this host a Google reCAPTCHA is a recorded solve failure
+and §4's mandatory fallback is what runs — which is the contract working, not a defect. The
+reCAPTCHA solver and the `provider` switch are **1.34.6**, verified in that release's own package.
+
+Two consequences a reader must not have to infer:
+
+- `provider: "auto"` is sent unconditionally. On 1.34.5 the tool's zod object is **not** `.strict()`,
+  so the key is stripped rather than rejected — the call is compatible in both directions, and no
+  version sniffing is needed.
+- The empty reply is classified as **`Failed`**, naming it (`"the solver returned an empty reply …
+  it found no challenge it knows how to solve (a dial-only solver on a reCAPTCHA page does exactly
+  this)"`), never as a pass and never as `absent` — the tool *is* registered; it just cannot answer
+  this challenge kind. That distinction is what makes the fallback look deliberate in the record.
+
 ### 4.1 The hard-block distinction
 
 "Hard block" is a **rendered page that is not a solvable challenge** — the block is the answer, there
