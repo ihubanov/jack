@@ -233,6 +233,124 @@ last line: on a red the trace ends with `ERROR: Job failed: exit code 1`, severa
 after the verdict, and the cleanup lines between them are not a fixed count — measured on jobs
 75201 (p5852) and 75293 (p5854), where the verdict sits well above the tail.
 
+### The sync design — Design B, and what it costs (#198)
+
+`docs/gates/m8-clean-container-gate.evidence` used to be a **hand-maintained mirror of a moving
+target**: a human re-ran the gate, a human edited seven fields, and a third script checked the file
+against git history. It went stale four times in one day. The rule this repo already applies — a
+generated file is regenerated, never hand-maintained — now applies to this file, and #198 is that
+decision. **Design B: the split sync is adopted; Design A (fully automatic) is OFF.**
+
+**Why B, and what the question actually rested on.** The tempting reading is "the runner cannot nest
+a container, so a live gate in CI was impossible". That is not what was measured. The
+`supervisor/probe-runner-cap` probe is recorded on #198 (notes 5767 and 5797, rounds 1 and 2, run as
+pipelines 3778 / 3779, jobs 24849 / 24883, both `success`) and its round-2 output is unambiguous:
+
+```
+NESTED_OK
+NO_CARGO_IN_CONTAINER
+  GET <endpoint>/v1/models -> 403
+```
+
+A docker client installs from apt in `rust:1-bookworm`, reaches the **host** daemon over the mounted
+socket (server 29.3.0, overlayfs), starts a nested `debian:bookworm-slim`, and `cargo` is absent
+inside it — the property the whole gate rests on, measured in CI rather than assumed. So **Design A
+was technically available**; the blocker was the model endpoint, which answered `403` from the
+runner against `200` from the laptop. Source-address blocked, not a timeout and not a refusal.
+
+The decision to stop there is the operator's, and his reason is **portability, not incapacity**
+(`docs/operator-decisions.md:878-895`, #198 note 5800): *"the six-field sync sounds most appropriate
+to me... this CI won't pass on GitHub for example..."* A gate that needs a reachable model endpoint
+cannot pass on a public mirror or a contributor's fork, and this repo is meant to be published. **A
+check a fork can never satisfy is not a check for them — it is a wall.** The half that gates has to
+be the portable half, so the live turn stays the internal release check and **no gateway allowlist is
+requested** (`docs/operator-decisions.md:894-895`).
+
+Two honesty notes on that evidence, because this doc is read by both kinds of reader:
+
+- **Config-level, and labelled as such.** `.gitlab-ci.yml` contains zero `services:`, zero
+  `docker:dind`, zero `DOCKER_HOST` and zero `docker run` — no job in that file runs a nested
+  container. That is a statement about **this file only**. A shell-executor runner could have docker
+  available outside it, which is exactly why the question was settled by a probe instead of by grep.
+- **Cited, not re-measured, at this read.** The probe output above is quoted from the #198 record.
+  The job objects themselves were not re-readable from the writer's shell on 2026-11-12, so treat the
+  probe as a *recorded* measurement carrying its own evidence lines, not as something this read
+  performed.
+
+**The derive-and-drift half is CI-enforced today, in two jobs split by KIND OF WRONG.** One job
+cannot carry both, because `rules:allow_failure` takes only a boolean and the job-level
+`allow_failure.exit_codes` object is ignored once `rules:` is present (`.gitlab-ci.yml:3131-3133`,
+measured on pipeline 3867). So:
+
+| job | at | script | posture |
+|---|---|---|---|
+| `m8-evidence-drift` | `.gitlab-ci.yml:3174` | `--check --only git` (`:3185`) | **BLOCKING on every pipeline**, main and MRs included (`:3172-3173`; no `allow_failure`) |
+| `m8-evidence-staleness` | `.gitlab-ci.yml:3207` | `--check --only artifact` (`:3237`) | tag arm `if: '$CI_COMMIT_TAG'` blocks (`:3219`, `allow_failure: false` at `:3215`); `changes` arm reports off-tag (`:3235`) |
+
+Both are `interruptible: false` (`:3181`, `:3216`): **a canceled gate is indistinguishable from an
+absent one**, and `publish` has a non-optional `needs:` on the staleness job, so a silently skipped
+gate must never be the thing that lets a tag upload (`:3204-3206`).
+
+**Exactly two fields stay manual — and there are FIVE generated fields, not six.**
+`ops/m8-evidence-generate.py:87-93` — the `GENERATED` tuple — holds exactly five: `gate_sha`,
+`artifact`, `artifact_sha256`, `artifact_source_sha`, `gate_runner_sha`. The evidence carries seven
+values; the other two are **measured**, never derived:
+
+- **`nonce`** — the proof that a real model turn happened. `ops/m8-evidence-generate.py:51-52`: "a
+  gate proving a real model turn happened must not be synthesisable from git metadata." Deriving it
+  would not be a gate; it would be a rubber stamp.
+- **`container_image`** — the **resolved** digest of the base image, which only a container engine
+  can produce (`image inspect`). `ops/m8-evidence-generate.py:52-54` and #198 flaw 3: it was
+  originally derived as the runner's `DEFAULT_IMAGE`, a **mutable tag** that can never equal the
+  recorded resolved digest, so it joins `nonce` as measured. Pinning it as a string would defeat the
+  point, since it is recorded precisely to catch the mutable tag resolving differently.
+
+**`verdict_runner_sha` is NOT one of them, and must not be added back.** It was never a real
+evidence field — `docs/gates/m8-clean-container-gate.evidence:3-6` records that the deleted
+`m8-gate-staleness` check read this file for it, that it never existed, and that the check could
+therefore only ever report INDETERMINATE with no regeneration able to green it. It is a job name's
+ghost, not a field (`:28-35` above, `.gitlab-ci.yml:988`). Any sentence that lists it beside `nonce`
+as a live manual field re-introduces the exact confusion that produced a 0-for-20 job.
+
+**A KNOWN CONTRADICTION, in THREE places, recorded rather than fixed here.** The "six" reading
+survives from before #198 flaw 3 corrected it, and it is not confined to the ruling record:
+
+| says SIX | line | what it claims |
+|---|---|---|
+| `docs/gates/m8-clean-container-gate.evidence` | `:9-13` | "**Six** of the seven values below are derivable … (`gate_sha`, `artifact`, `artifact_sha256`, `artifact_source_sha`, **`container_image`**, `gate_runner_sha`); only `nonce` requires the live A5 turn." |
+| `docs/operator-decisions.md` | `:887-890` | "The **six** values derivable from the pipeline …" listing `container_image` |
+| `docs/provenance/ci.md` | `:67` (fragment `docs/provenance/ci/198-m8-evidence-sync.md:1`) | "**Six** of its seven values — … `container_image` … — are now derived" |
+
+The shipped code (`ops/m8-evidence-generate.py:87-93`, five), this document (`:37-44`) and the
+*next* provenance row (`docs/provenance/ci.md:68`, "five generated + two manual") all say five.
+
+**The evidence header is the sharpest instance, and it is self-perpetuating.** It is the file's own
+description of the generator it is fed to, so it contradicts its reader in the file the reader reads.
+And it cannot be regenerated away: `render()` replaces only the generated fields and preserves every
+comment (`ops/m8-evidence-generate.py:219-220`), so no amount of `--write` will ever correct it. A
+human must edit it, which is precisely why it is written down here instead of being fixed inside a
+docs-only MR — hand-editing a "DO NOT HAND-EDIT" file, or regenerating a provenance rollup, is a
+different change with a different blast radius and belongs to whoever owns that file.
+
+So a reader arriving from any of the three should expect the count to be **five** by the time they
+reach code, and should not "restore" the sixth field on the authority of a comment.
+
+**Never clear a STALE by regenerating.** `--write` rewrites the artifact trio while **preserving**
+`nonce` and `container_image`, so running it on a stale file asserts a PASS for an artifact the A5
+gate never saw. STALE has its own job and its own remedy for exactly this reason: a fresh A5 run
+against the artifact the evidence should name, recording `nonce` + `container_image` from that run.
+`ops/m8-evidence-generate.py --self-test` asserts this (`the STALE remedy does NOT recommend
+--write`, 36 assertions at the read above).
+
+**Prerequisites: satisfied.** #198's deadlock half was #196 + #197, and both are now `closed`. #196
+(axis 1 hard-blocking merge requests) and #197 (a docs-only merge cancelling the build for the code
+change before it) are the two ways the evidence could not be refreshed; neither gates today.
+
+**EXPLICIT NON-GOAL — the pipeline must never auto-commit the evidence to `main` as a bot push.**
+#198's words: *"A gate verdict that writes itself into the repo without a pipeline anyone reviewed is
+how an unreviewed green becomes permanent."* Generate it, diff it, fail loudly, and let a human push
+the regenerated file — the cost is one commit, and the benefit is that the verdict stays reviewable.
+
 
 ---
 
