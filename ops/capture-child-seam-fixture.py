@@ -341,7 +341,7 @@ def main():
         "control_arm": {
             "configured_events": ["Stop"],
             "same_turn": True,
-            "same_hook_log_path": re.sub(r"/\d+$", "/<pid>", cwd) + "/hooks.log",
+            "same_hook_log_path": stub_cwd + "/hooks.log",
             "tool_executed": control["tool_ran"] == "true",
             "tool_marker_written": control["tool_marker_written"] == "true",
             "hook_log_exists": control["hook_log_exists"] == "true",
@@ -350,7 +350,10 @@ def main():
                 + cite(
                     root,
                     hooks_rs,
-                    "control.tool_marker.exists()",
+                    # The assertion's own message, not the expression: `control.tool_marker.exists()`
+                    # is evaluated twice (assertion, then the capture writer below), but this string
+                    # occurs once, and it sits inside the assert whose subject this citation names.
+                    "the control turn must reach the same post-dispatch point",
                     "the control marker assertion",
                     args.sha,
                 )
