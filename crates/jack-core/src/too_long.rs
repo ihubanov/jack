@@ -1014,7 +1014,7 @@ mod tests {
         for (mi, message) in out.iter().enumerate().skip(keep_from) {
             let text = tool_result_text(&message.content[0]).expect("still a text result");
             assert_eq!(
-                text, &body,
+                text, body,
                 "message {mi} is inside the keep-recent pin and must not be stubbed"
             );
         }

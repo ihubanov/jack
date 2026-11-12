@@ -155,9 +155,11 @@ ladder runs top-down and **stops as soon as the gap is closed** — it does not 
    for the rest of the session, not just what it can see of this turn. A memory cut here must carry
    the inline "shortened" marker that page pins.
 
-**This page implements none of the four.** It supplies only the *order* and the *stop condition*,
-because a recovery path that reimplemented truncation inline would be a fifth, unmerged copy of the
-same logic — and would bypass the markers the other four pages require.
+**This page supplies the *order* and the *stop condition*; the rungs live in `jack-core`.** §9 was
+written when none of the four shipped. Two of them do now — the ladder in `crates/jack-core/src/
+too_long.rs` calls #544's spill and #545's path-carrying stub rather than reimplementing truncation
+inline, which is what keeps it from becoming a fifth, unmerged copy of the same logic bypassing the
+markers the other four pages require. Rungs 3–4 are still absent and the shed record names them so.
 
 **Ordering rationale, stated once:** rungs 1–2 preserve redeemability, rung 3 is visible but lossy,
 rung 4 is the most consequential and least recoverable. **Least-information-loss first** is what keeps
@@ -277,47 +279,58 @@ recovery ladder whose last rung is summarisation would be H-04 reintroduced unde
 
 ## 8. The dependency note that matters for core — and the honest count
 
-**Only rungs 3 and 4 exist to reach for. Rungs 1 and 2 are absent at the anchor.**
+**At the anchor only rungs 3 and 4 existed to reach for; rungs 1 and 2 landed after it.**
 
-- **Rung 1 (#544)** — `tool-output-spill.md` §1 measures that **no tool marks its cut**: foreground
-  `Bash` is unbounded, `Read` bounds silently, `Grep`'s `head_limit` is schema-only, `Glob` hardcodes
-  `"truncated": false`. **Until #544 lands, there is no spill to invoke** — the largest rung, and the
-  one the incident demands, is not available.
+The measurements below are what §1–§4 were written against, and they are kept because they are
+why the ladder is ordered as it is. What each one implies for the shipped tree has changed:
+
+- **Rung 1 (#544)** — `tool-output-spill.md` §1 measured that **no tool marked its cut** at the
+  anchor: foreground `Bash` unbounded, `Read` bounded silently, `Grep`'s `head_limit` schema-only,
+  `Glob` hardcoded `"truncated": false`. **#544 has since landed**, so there is a spill to invoke.
 - **Rung 2 (#545)** — `recall-by-id-handle.md` §2 records the measured fact that **none of the 27
   shipped tools is a resolver**: nothing takes an identifier and returns stored content
-  (`sage_recall` requires a semantic `query`, not an id). **Until a resolver lands, a stub is
-  decoration** — #545 fails its own Done-when without it.
+  (`sage_recall` requires a semantic `query`, not an id). **That measurement still holds, and it is
+  not what makes rung 2 buildable.** §2 of that page *recommends mechanism (a)* — a path the
+  existing `Read` opens, "no new tool needed — only that the stub carry the path" — because a path
+  is not an identifier needing a new tool. Rung 2 is therefore implementable as a stub that names a
+  real, surviving file, and that is what ships: `too_long.rs`'s second rung elides older results to
+  a bounded head plus a marker naming the spill file, and its test redeems that path and compares
+  bytes, so a stub that resolves to nothing is red. **What remains unbuilt is a *citable handle*
+  distinct from a path** (`recall-by-id-handle.md`'s (b)); that is not a prerequisite for the rung.
 
-**Therefore a page claiming a four-rung ladder today would describe behaviour that does not ship.**
-The honest statement for core:
+**The honest statement for core, at this head:**
 
-> Prompt-too-long recovery today can shed **images and pastes** (rung 3) and **memories** (rung 4).
-> It cannot spill a tool result or stub a result to a resolvable handle, because neither mechanism
-> exists. Implementing #548 against a four-rung ladder will require #544 and #545 to land first, or
-> the ladder must be implemented **partially and say so** in what it reports as shed.
+> Prompt-too-long recovery can spill an oversized tool result (rung 1) and stub older results
+> behind a path `Read` returns verbatim (rung 2). It **cannot** shed images or pastes (rung 3) or
+> memories (rung 4), because neither mechanism exists. So the ladder is honest at **two working
+> rungs**, and the shed record names rungs 3–4 as skipped **with their reason** rather than letting
+> the operator assume they ran.
 
-**Sequence recommendation:** rungs 1–2 first (they are the highest-yield and the redeemable ones),
-then #548's ladder over all four. Implementing #548 now yields a recovery path that, faced with the
-very incident that motivated it — one oversized tool result — can only reach rung 3 and rung 4, i.e.
-shed images and memories to compensate for a tool result it cannot bound. **That is the wrong thing
-to lose, and saying so is more useful than a page that promises four rungs.**
+**Sequence:** rungs 1–2 shipped first, as recommended here, precisely because they are the
+highest-yield and the redeemable ones — and because the alternative, implementing #548 against the
+full ladder, would have reached only rungs 3–4: shedding images and memories to compensate for a
+tool result it could not bound. **That is the wrong thing to lose.**
 
 ---
 
-## 9. Status ledger at the anchor
+## 9. Status ledger
 
-| Element | Status | Proof |
-|---|---|---|
-| Overload classification (529/503) | **exists** | `agent.rs:5860-5873` |
-| Context-limit classification | **absent** | falls to `_ => false` `:5871` |
-| Context-limit → generic error | **exists** — the defect | `agent.rs:2507` |
-| Gap parse | **absent** | nothing reads a limit from a rejection |
-| One-retry latch pattern | **exists, for other retries** | `:2355-2366`, doc `:2353-2354` |
-| Fail-loud voice | **exists, unused** | `thresholds.rs:152-162`, rules `:269-293`, no consumers |
-| Ladder rung 1 (#544) | **absent** | tool-output-spill.md §1 |
-| Ladder rung 2 (#545) | **absent**; no resolver among 27 tools | recall-by-id-handle.md §2 |
-| Ladder rung 3 (#546) | **absent** | image-paste-budget.md §1 |
-| Ladder rung 4 (#547) | **absent** | fixed-overhead-preflight.md §1 |
+The `At the anchor` column is what §1–§4 were written against and is kept as written. The
+`After #548` column is what this branch ships; a row that changed says so.
 
-**One-line status: Jack cannot classify the rejection it is supposed to recover from, and two of its
-four rungs do not exist — so the ladder is honest at two rungs, not four.**
+| Element | At the anchor | After #548 | Proof |
+|---|---|---|---|
+| Overload classification (529/503) | **exists** | exists, unchanged | `agent.rs:5860-5873` |
+| Context-limit classification | **absent** — falls to `_ => false` | **exists**, and disjoint from overload by status | `too_long::is_prompt_too_long`; test `a_context_limit_rejection_is_classified_as_too_long` |
+| Context-limit → generic error | **exists** — the defect | **fixed**: recovered once, then Jack's own voice | `agent.rs` narrow arm; `too_long::refusal` |
+| Gap parse | **absent** | **exists** (unit-aware, conservative when ambiguous) | `too_long::parse_stated_limit` + `gap` |
+| One-retry latch pattern | **exists, for other retries** | used by #548 too, one bool per run | `:2355-2366` idiom; `agent.rs` `too_long_retried` |
+| Fail-loud voice | **exists, unused** | **used**, with `blocking_refusal`'s rules | `thresholds.rs:152-162`, rules `:269-293` |
+| Ladder rung 1 (#544) | **absent** | **exists** — spill oversized results | `too_long::narrow` rung 1; `narrow_replaces_an_oversized_result_and_marks_it` |
+| Ladder rung 2 (#545) | **absent** — no resolver among 27 tools | **exists** — stub older results behind a path `Read` opens (that page's mechanism (a)) | `too_long::narrow` rung 2; `rung_two_stubs_older_results_behind_a_readable_path_and_spares_the_tail` redeems the path and compares bytes |
+| Ladder rung 3 (#546) | **absent** | **absent** — no mechanism; the refusal names it as skipped | image-paste-budget.md §1 |
+| Ladder rung 4 (#547) | **absent** | **absent** — no mechanism; the refusal names it as skipped | fixed-overhead-preflight.md §1 |
+
+**One-line status: the rejection is classified, the gap is derived, the ladder runs two of its four
+rungs, the retry is spent once, and a turn that cannot be fitted fails in Jack's own voice naming
+what was removed and which rungs were not available.**
