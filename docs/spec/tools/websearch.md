@@ -107,6 +107,33 @@ error the tool reports to the model, and it is not an engine change. It is a cha
 **A fallback that fires before a solve attempt is a bug.** So is a solve attempt that is skipped
 because a challenge was classified as a hard block without evidence that it was.
 
+### 4.0 The reCAPTCHA ruling (operator, 2026-11)
+
+The ordering above is confirmed for reCAPTCHA, with one addition that is part of the contract:
+
+1. **The Squire solver is asked first**, with `provider: auto`, which dispatches to the reCAPTCHA
+   solver for a Google widget and to the dial solver otherwise. Squire 1.34.6 solves both.
+2. **The fallback stays mandatory.** A solve that fails, or a host that has no solver registered
+   (`APPIUM_MCP_CAPTCHA` unset, §11.1), falls back to another engine. A failure never means "give up
+   on this search".
+3. **`provider: auto` fits this tree's unsolved-provider problem**: this side does not know which
+   challenge it is looking at, so it never hardcodes one.
+
+**The second chance, and its limit.** When the solver returns `needs_answer` — the grid was captured
+but its own vision step could not classify it — the grid and its tile indices come back in the reply.
+A model that **really sees images** may pick the tiles, and the solve is retried **once**; the retry
+carries the solver's own tile indices, not their array positions (§11.8). This is gated behind the
+§10.2 Hunch flag *and* a wired picker, and **neither exists in the shipped binary yet** (§11.7,
+§11.8): Jack's provider adapters cannot send an image to a model, so no picker can be built. Until
+one can, `needs_answer` is a solve failure and takes the fallback, exactly as §4 requires.
+
+**The vision-endpoint caveat, stated plainly.** A grid challenge is classified by the Squire server
+only when *it* has a vision endpoint: `APPIUM_MCP_CAPTCHA_VLM_URL`, or a claude-local hunch config it
+can reach. Without one the grid always comes back `needs_answer`, which counts as a solve failure, so
+the path always falls back. **Jack does not set or override Squire's environment** — it inherits
+Squire as shipped (`@latest`) — so this is a host-side fact an operator provisions, and a host
+without it solves the checkbox case and falls back on the grid case.
+
 ### 4.1 The hard-block distinction
 
 "Hard block" is a **rendered page that is not a solvable challenge** — the block is the answer, there
@@ -471,20 +498,27 @@ An A/B reported as "looked better" without those three numbers has not been meas
 Recorded rather than resolved, per the brief. Each is a place where implementing the issue as written
 would either fail or silently contradict something shipped.
 
-### 11.1 There is no captcha-solving tool in the Squire manifest
+### 11.1 The solver exists in Squire 1.34.6 but not in the shipped manifest
 
 #555 §2 specifies "ask **Squire's built-in captcha solving** to solve it" as step 2, and done-when
-(3) tests on it. The shipped manifest
-(`crates/jack-cli/builtin/squire-tools.json`, **33** tools) contains **no captcha tool**. The word
-"captcha" appears only in *descriptions* — `create_session`, `playwright_navigate` and
-`playwright_new_tab` each say captchas "behave like for a human user", which describes an ordinary
-browser, not a solver.
+(3) tests on it.
 
-**Consequence for core:** step 2 of §4 has no tool to call today. Either the solver arrives as a new
-Squire tool (and this page's §4.2 record is where its outcome is reported), or the ordering cannot be
-implemented as written. This page pins the **ordering and the record** so that whichever happens, the
-inversion stays detectable — but it does not claim a solver exists. That is a dependency on
-`area::tools` outside this page.
+**The solver exists.** Squire 1.34.6 registers `playwright_captcha_solve` (plus
+`playwright_captcha_answer`), and it solves both dial and Google reCAPTCHA challenges
+(`captcha.js:622`, `captcha-recaptcha.js:801`). It is **opt-in on the server**: the captcha tools
+appear only when `APPIUM_MCP_CAPTCHA=1` is set, which is why an unregistered solver is read as "this
+host cannot solve a captcha" and takes §4's fallback rather than failing the search.
+
+**The shipped manifest has not caught up.** `crates/jack-cli/builtin/squire-tools.json` is a
+**1.31.6** capture (`ops/squire-roster-capture.py`), **33** tools, and it contains **no** captcha
+tool; the word "captcha" appears there only in *descriptions*. So the model is never offered the
+solver, even on a host where it is registered.
+
+**Consequence.** The search tool calls the solver through its own host seam (§4), not through the
+model's roster, so step 2 works today without a manifest edit. Regenerating the roster to 1.34.6 —
+`python3 ops/squire-roster-capture.py --version 1.34.6 --out crates/jack-cli/builtin/squire-tools.json`
+— is the fix that also lets the model see the solver, and it is a manifest change this page does not
+make. Flagged rather than assumed, and tracked outside this page.
 
 ### 11.2 The shipped manifest tells the model to use SearXNG, and never Google
 
@@ -572,6 +606,24 @@ Similarly, the **screenshot tool itself does not exist**: §10.3 requires a page
 to look at, and the roster offers only Appium's screen/element capture on a mobile session. That is a
 second `area::tools` dependency outside this page, recorded here so core does not assume it.
 
+### 11.8 A grid's tile indices are not its array positions
+
+Squire's `playwright_captcha_solve` takes `tiles: number[]` — "tile indices (0-based, row-major) to
+press" — and hands them to the page **verbatim**. Its own vision path does *not* pass positions
+either: it maps a position `k` back through `challenge.tiles[k].index` before sending
+(`captcha-recaptcha.js:568-573`), because the capture skips a tile it cannot measure
+(`if (!b) continue`) so an emitted index can skip a value.
+
+Any caller feeding a selection back therefore has to carry the **emitted `index`**, not the offset in
+the reply array. Passing `0..len` would press the wrong squares whenever a tile was skipped. This
+page's `GridChallenge` carries the indices for that reason, and a test pins the skipped-index case.
+
+**The picker seam ships empty.** `TilePicker` is the trait a production picker implements; nothing
+implements it in this tree, and `with_picker` is `#[cfg(test)]`. That is the honest state: §11.7's
+capability probe is unimplemented, and — the harder blocker — **no Jack provider adapter can send an
+image to a model**, so there is no way to ask a model about a grid even with a probe. The seam exists
+so the wiring is a one-line change when that lands, not to imply it works now.
+
 ---
 
 ## 12. Status ledger at the anchor `fd90c171`
@@ -580,7 +632,7 @@ second `area::tools` dependency outside this page, recorded here so core does no
 |---|---|---|
 | §2 surface preserved | **implemented** — and pinned by the capture gate | `lib.rs:535`, `websearch.rs:287-307`, `description.rs:158-159`, `ops/tool-descriptions-gate.py:41` |
 | §3 Google-first | **absent** — SearXNG is the only backend | `websearch.rs:1-30`, `:27-30` |
-| §4 solve-then-fallback ordering | **absent** — no solver, no record line | no captcha tool in the 33-tool manifest (§11.1) |
+| §4 solve-then-fallback ordering | **implemented** — the solver is called first (`provider: auto`, rounds capped 1–4) and only a failure falls back; the record line is not yet emitted | `SquireHost::solve` `websearch.rs`; §4.0, §11.1 |
 | §5 human-pace cap | **absent** — no rate limit anywhere in the tool | `call()` `websearch.rs:309-366` has no pacing |
 | §6 truncation marked | **absent, and violated** — the cap is silent | `.take(MAX_RESULTS)` `websearch.rs:215` |
 | §6.1 failed-load named | **absent** — a non-2xx is an error, but a page reader is a new path | `:386-391` is the SearXNG analogue to copy |
@@ -589,8 +641,8 @@ second `area::tools` dependency outside this page, recorded here so core does no
 | §8 profile / no operator logins | **absent** — no browser profile exists yet | — |
 | §8.1 persistence, §8.2 headed | **absent** | — |
 | §10.1 Hunch picks / code counts | **absent** — no picker in the search tool; the judge itself is provisioned separately | `crates/jack-dynmem/src/judge.rs`; no search-side caller |
-| §10.2 flag, off by default | **absent** — no search-integration flag exists | no `JACK_*` key for it |
-| §10.3 vision detection from the configured model | **absent, and blocked** | §11.7 — no capability probe anywhere in `crates` |
+| §10.2 flag, off by default | **implemented** — `JACK_WEBSEARCH_HUNCH_PICK`, off unless `1`/`true`/`yes`/`on` | `hunch_pick_enabled` `websearch.rs`; unit test pins every off spelling |
+| §10.3 vision detection from the configured model | **absent, and blocked** — and now blocked a second way | §11.7: no probe; §11.8: no adapter can send an image, so a `TilePicker` cannot be built |
 | §10.3 page screenshot tool | **absent** | §11.7 — only `appium_screenshot` / `appium_element_screenshot` |
 | §10.3 screenshots charged to the §5 pace budget | **absent** — depends on §5, which is also absent | — |
 | §10.4 the page-opened unit | **defined here, not implemented** | this page; unit-testable without a browser (§9.1) |

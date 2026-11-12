@@ -72,6 +72,11 @@ RATE_WINDOW_SECS = 60
 # §6.2: the existing result cap, kept, and it must MARK its cut.
 MAX_RESULTS = 8
 
+# §4 / the operator's reCAPTCHA ruling: the solver is asked FIRST and the rounds are capped.
+# A grid cannot become an unbounded loop, and a failed solve always falls back.
+SOLVE_ROUNDS = 4          # the ruling's budget: 1-4
+SOLVE_TIMEOUT_SECS = 240  # a reCAPTCHA v2 grid solve was observed at 49s; leave room for retries
+
 
 # ---------------------------------------------------------------------------------------------
 # §4.2 record
@@ -439,6 +444,52 @@ def search_engine(sq, engine, query, session_urls):
     return None, probe, None
 
 
+# The solver's outcomes, read from Squire 1.34.6's own wording rather than guessed:
+#   reCAPTCHA emits `Captcha recaptcha v2: pass`            (captcha-recaptcha.js:801)
+#   the dial solver emits `Solved in 12s.` / `Not solved in 30s.` (captcha.js:622)
+# `not solved` is tested before `solved in`, because the failure string contains the success one.
+SOLVE_SUCCESS = ("status\":\"pass", "captcha recaptcha v2: pass", "solved in ")
+SOLVE_NEGATED = ("not solved",)
+
+
+def classify_solve(reply):
+    """`attempted` (cleared), `failed` (ran, did not clear), or `absent` (no solver registered)."""
+    low = (reply or "").lower()
+    if any(marker in low for marker in ("no such tool", "unknown tool", "tool not found",
+                                        "method not found")):
+        return "absent"
+    if any(neg in low for neg in SOLVE_NEGATED):
+        return "failed"
+    if any(ok in low for ok in SOLVE_SUCCESS):
+        return "attempted"
+    # Ran but said none of the above — unverified v3 token, a `needs_answer` grid, or a
+    # retry_cap. All of them are this attempt failing, never a claimed pass.
+    return "failed"
+
+
+def solve_captcha(sq, challenge):
+    """Ask Squire's solver, first and once. Returns (solve_value, detail).
+
+    `provider: auto` is passed so the solver dispatches on what is really on the page: a Google
+    reCAPTCHA goes to the reCAPTCHA solver, a rotation dial to the dial solver. Rounds are capped
+    (1-4) so a stuck grid cannot become an unbounded loop, and a failure is reported so the caller
+    takes §4's mandatory fallback.
+    """
+    try:
+        reply, err = sq.call(
+            "playwright_captcha_solve",
+            {"provider": "auto", "maxAttempts": SOLVE_ROUNDS},
+            wait=SOLVE_TIMEOUT_SECS,
+        )
+    except Exception as e:
+        return "failed", f"solver unreachable: {e}"
+    if err:
+        return classify_solve(err), f"solver error: {err[:120]}"
+    outcome = classify_solve(reply)
+    head = (reply or "").strip().splitlines()[:1]
+    return outcome, (head[0][:120] if head else "no reply")
+
+
 # ---------------------------------------------------------------------------------------------
 # self-test: prove the checks can FAIL
 # ---------------------------------------------------------------------------------------------
@@ -463,6 +514,24 @@ def self_test():
           parse_record("jack:websearch engine=google challenge=none solve=not-needed") is None)
     check("a foreign prefix is a parse miss",
           parse_record("engine=google challenge=none solve=not-needed fallback=no") is None)
+
+    print("== §4 the solver's reply is read, not assumed (operator's reCAPTCHA ruling) ==")
+    # The defect this pins: the run used to emit `solve=attempted` from the *challenge kind*
+    # alone, without ever calling the solver — a record claiming an attempt that never happened.
+    # These cases make "attempted" mean a real pass was read out of the solver's own reply.
+    check("a real reCAPTCHA pass reads as attempted",
+          classify_solve("Captcha recaptcha v2: pass (49s)\nclicked checkbox") == "attempted")
+    check("the dial solver's success wording reads as attempted",
+          classify_solve("Solved in 12s.\ndragged to 47.5\u00b0") == "attempted")
+    check("a dial FAILURE does not read as success (it contains 'solved in')",
+          classify_solve("Not solved in 30s.\nadjust angleScript") == "failed")
+    check("an unverified v3 token is not a pass",
+          classify_solve('Captcha recaptcha v3: unverified\n{"status":"unverified"}') == "failed")
+    check("a needs_answer grid is this attempt failing, so it falls back",
+          classify_solve('Captcha recaptcha v2: needs_answer\n{"status":"needs_answer"}') == "failed")
+    check("an unregistered solver is 'absent', not 'failed'",
+          classify_solve("Unknown tool \"playwright_captcha_solve\"") == "absent")
+    check("an empty reply never reads as a pass", classify_solve("") == "failed")
 
     print("== Squire's evaluate wrapper is stripped, not mistaken for a dead page ==")
     # This is the bug that made three reachable 200 pages read as "unreadable page": Squire answers
@@ -731,12 +800,18 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
             engine_used = "google"
             ch = probe.get("challenge", "none")
             if ch.startswith("captcha"):
-                # §4 + the operator ruling: the Squire solver runs FIRST, and a fallback to another
-                # engine is MANDATORY when it does not clear. Squire's solver target is the
-                # rotate-the-disc widget, so reCAPTCHA is the path that falls back today.
-                solve = "failed" if "recaptcha" in ch else "attempted"
+                # §4 + the operator ruling: the Squire solver runs FIRST, and a fallback to
+                # another engine is MANDATORY when it does not clear.
+                #
+                # The solve is actually CALLED. It used to be inferred from the challenge kind
+                # (`"failed" if "recaptcha" in ch else "attempted"`), which emitted
+                # `solve=attempted` on the dial path without ever asking the solver — a record
+                # claiming an attempt that never happened, and the one thing §4.2's record exists
+                # to prevent. Whether reCAPTCHA clears is now measured, not assumed.
+                solve, detail = solve_captcha(sq, ch)
                 records.append(record("google", "captcha", solve, False))
-                if solve == "failed":
+                print(f"  solve: {solve} ({detail})")
+                if solve != "attempted":
                     fallback_used = True
                     queries += 1
                     fb = cap.check("bing")

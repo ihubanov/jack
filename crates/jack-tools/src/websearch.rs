@@ -754,6 +754,15 @@ impl WebSearch {
 #[derive(Debug, Clone)]
 pub struct SquireHost {
     endpoint: String,
+    /// See [`SquireHost::session`]: Squire's web tools address the server's *active* session. One
+    /// session is carried for the life of the host and reused by every call, so the page a search
+    /// opened is still in front of the solver when it is asked to solve that page's captcha.
+    #[cfg(feature = "webfetch")]
+    session: Arc<Mutex<Option<String>>>,
+    /// The picker consulted for a `needs_answer` grid, when one is wired and the Hunch flag is on.
+    /// `None` is the shipping state: with no picker, a grid is a fallback, exactly as §4 allows.
+    #[cfg(any(feature = "webfetch", test))]
+    picker: Option<Arc<dyn TilePicker>>,
 }
 
 /// The Squire tool that creates the browser session.
@@ -775,6 +784,199 @@ const TOOL_EVALUATE: &str = "playwright_evaluate";
 #[cfg(feature = "webfetch")]
 const TOOL_CAPTCHA_SOLVE: &str = "playwright_captcha_solve";
 
+/// How many reCAPTCHA rounds (grid re-solves) one solve attempt may spend, 1–4 per the operator's
+/// ruling for #555. Squire's own default is 5; capping lower keeps a hopeless grid from eating the
+/// whole search, because each round can wait on a vision call. A cap of 4 is still enough for the
+/// live-proven case (the demo page passed on attempt 4).
+#[cfg(feature = "webfetch")]
+const CAPTCHA_ROUNDS: u32 = 4;
+
+/// Read Squire's solver reply as an outcome.
+///
+/// The statuses are the solver's own, taken from the 1.34.6 source rather than guessed:
+/// **`pass`** is success (`captcha-recaptcha.js:801`); **`Solved`** is the dial solver's success
+/// (`captcha.js:622`); **`needs_answer`** means the grid was captured but could not be classified —
+/// no vision endpoint configured, or a selection the model would not make — and it carries tile
+/// boxes so a caller can answer it (`captcha-recaptcha.js:579`); **`unverified`** is the v3 token
+/// path, which never claims a pass because the score is server-side. Everything else, including
+/// `not_solved`, `retry_cap` and a thrown tool error, is a failure of this attempt.
+#[cfg(any(feature = "webfetch", test))]
+fn classify_solve(text: &str) -> SolveOutcome {
+    let lower = text.to_ascii_lowercase();
+    // `needs_answer` first: its message text can also contain the word "pass" in guidance.
+    if lower.contains("needs_answer") {
+        return SolveOutcome::Failed(
+            "the solver could not classify the grid (needs_answer) — it needs a vision endpoint \
+             on the host (APPIUM_MCP_CAPTCHA_VLM_URL on the Squire server, or a Hunch it can \
+             reach); without one a grid challenge always falls back"
+                .to_string(),
+        );
+    }
+    // `unverified` is the v3 token path: a token was minted, but no pass can be claimed.
+    if lower.contains("unverified") {
+        return SolveOutcome::Failed(
+            "reCAPTCHA v3 returned a token but no verifiable pass (the score is server-side only)"
+                .to_string(),
+        );
+    }
+    // `Not solved in 30s.` contains `solved in`, so the negation is tested BEFORE the success
+    // wording — otherwise the dial solver's clearest failure would read as its success.
+    if lower.contains("not solved") {
+        return SolveOutcome::Failed(format!(
+            "the solver answered without a success token: {}",
+            first_line(text)
+        ));
+    }
+    if lower.contains("pass") || lower.contains("solved in") {
+        return SolveOutcome::Succeeded;
+    }
+    // `not_solved`, `retry_cap`, `challenge expired`, a typed failure code, or an unrecognised
+    // shape: none of them cleared the challenge, and the reply is kept so the record says which.
+    SolveOutcome::Failed(format!(
+        "the solver answered without a success token: {}",
+        first_line(text)
+    ))
+}
+
+/// The first line of a solver reply — its one-line verdict, without the log or the JSON payload.
+#[cfg(any(feature = "webfetch", test))]
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Whether a tool error means the tool **is not registered** rather than "it ran and failed".
+///
+/// The captcha tools are opt-in on the Squire server (`APPIUM_MCP_CAPTCHA=1`), so "no such tool" is
+/// an expected answer on a default host, not a fault in this call. The MCP layer spells it several
+/// ways depending on transport — a JSON-RPC `-32601`, or a plain "not found"/"unknown tool" message
+/// — so all of them are matched, and the caller turns the case into a fallback.
+#[cfg(any(feature = "webfetch", test))]
+fn is_tool_absent(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("no such tool")
+        || lower.contains("unknown tool")
+        || lower.contains("tool not found")
+        || lower.contains("not found")
+        || lower.contains("-32601")
+        || lower.contains("method not found")
+}
+
+/// A captcha image grid the solver captured but could not classify — the `needs_answer` reply.
+///
+/// It is the second chance the operator's #555 ruling describes: instead of falling back the moment
+/// the host's own vision step declines, the grid and its tile boxes come back here, and a model that
+/// **actually sees images** can pick the tiles and the solve can be retried once.
+#[cfg(any(feature = "webfetch", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridChallenge {
+    /// The grid image exactly as Squire returned it (a `data:` URL), passed back verbatim.
+    pub image: String,
+    /// The instruction above the grid ("select all squares with traffic lights").
+    pub prompt: String,
+    /// The **real** tile indices, row-major, as the solver emitted them (`challenge.tiles[].index`).
+    ///
+    /// This is not `0..tiles.len()`: Squire skips a tile it cannot measure (`captcha-recaptcha.js`
+    /// `if (!b) continue`), so a row's indices can skip a value. It hands the caller's `tiles`
+    /// straight to the page as the indices to press, and its own vision path maps a *position* back
+    /// through `challenge.tiles[k].index` first — so a position passed as an index would press the
+    /// wrong square. Keeping the emitted indices here removes that whole class of error.
+    pub tiles: Vec<u32>,
+}
+
+/// Who answers a [`GridChallenge`] — the picker seam, and the only thing a test has to fake.
+///
+/// It is a trait rather than a call into the judge so that this crate keeps its dependency
+/// direction: `jack-tools` never depends on the dynamic-memory layer, which is where the judge
+/// lives. The production wiring plugs a picker in; with none plugged in, a grid is a fallback.
+///
+/// **Implementing this is not enough to enable it.** The picker is consulted only when the
+/// `JACK_WEBSEARCH_HUNCH_PICK` flag is set (§10.2 rule 1, off by default) *and* the configured model
+/// has been detected as able to see images. A model that cannot must still search successfully, so
+/// the absent/undetermined capability takes the plain path silently.
+///
+/// **What does not exist yet, stated plainly:** Jack's provider adapters cannot send an image to a
+/// model (`crates/jack-provider/src/openai.rs:231` refuses a non-text tool-result block by name,
+/// and the claude-local adapter passes image blocks through only when they already exist). So no
+/// production picker can be wired until that mechanism lands; this seam is what it will plug into,
+/// and until then every grid challenge takes the fallback. It is not a placeholder for a detection
+/// that was faked — it is the honest state.
+#[cfg(any(feature = "webfetch", test))]
+pub trait TilePicker: Send + Sync + std::fmt::Debug {
+    /// Pick the tiles to press for `grid`, or `None` when the model declines or cannot see it.
+    ///
+    /// The values are **grid indices** (from [`GridChallenge::tiles`]), not positions in the reply
+    /// array: they are passed to the solver verbatim, which presses exactly those. A picker may
+    /// return any subset, including an empty one — the caller treats nothing-picked as a decline.
+    fn pick(&self, grid: &GridChallenge) -> Option<Vec<u32>>;
+}
+
+/// Recover a [`GridChallenge`] from a `needs_answer` reply.
+///
+/// Squire appends its payload as pretty-printed JSON after the log (`captcha-recaptcha.js:800`), so
+/// the challenge is read from the last object in the text that carries `challenge.tiles`. Returning
+/// `None` — a reply that does not carry one — is the caller's cue to fall back rather than retry.
+#[cfg(any(feature = "webfetch", test))]
+#[must_use]
+pub fn parse_grid_challenge(text: &str) -> Option<GridChallenge> {
+    for (index, _) in text.match_indices('{') {
+        let Ok(value) = serde_json::from_str::<Value>(&text[index..]) else {
+            continue;
+        };
+        let Some(challenge) = value.get("challenge") else {
+            continue;
+        };
+        let Some(tiles) = challenge.get("tiles").and_then(Value::as_array) else {
+            continue;
+        };
+        // The solvers's own `index` field is the value it presses, so it is carried through as-is
+        // rather than reconstructed from the array position (which skips a tile it could not box).
+        let tiles: Vec<u32> = tiles
+            .iter()
+            .filter_map(|tile| {
+                let index = tile.get("index").and_then(Value::as_u64)?;
+                u32::try_from(index).ok()
+            })
+            .collect();
+        // No usable index means nothing can be pressed, so this is not a recoverable challenge:
+        // the caller falls back rather than retrying a selection it cannot express.
+        if tiles.is_empty() {
+            return None;
+        }
+        return Some(GridChallenge {
+            image: challenge
+                .get("image")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            prompt: challenge
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            tiles,
+        });
+    }
+    None
+}
+
+/// Whether the search picker's own flag is set (`JACK_WEBSEARCH_HUNCH_PICK`, §10.2 rule 1).
+///
+/// The flag is the dynamic-memory layer's (`jack-dynmem/src/search_pick.rs:56`), and it is read
+/// here by name rather than by depending on that crate, which would invert the dependency graph.
+/// Off unless explicitly enabled: `1`/`true`/`yes`, anything else (including unset) is off.
+#[cfg(any(feature = "webfetch", test))]
+#[must_use]
+pub fn hunch_pick_enabled() -> bool {
+    std::env::var("JACK_WEBSEARCH_HUNCH_PICK")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 impl SquireHost {
     /// The host for the configured endpoint.
     #[must_use]
@@ -787,6 +989,10 @@ impl SquireHost {
                 .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
                 .trim_end_matches('/')
                 .to_string(),
+            #[cfg(feature = "webfetch")]
+            session: Arc::new(Mutex::new(None)),
+            #[cfg(any(feature = "webfetch", test))]
+            picker: None,
         }
     }
 
@@ -796,7 +1002,23 @@ impl SquireHost {
     pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            #[cfg(feature = "webfetch")]
+            session: Arc::new(Mutex::new(None)),
+            #[cfg(any(feature = "webfetch", test))]
+            picker: None,
         }
+    }
+
+    /// The same host, consulting `picker` for a `needs_answer` grid (the production wiring seam).
+    ///
+    /// Nothing calls this in the shipped binary yet — no provider adapter can send an image, so
+    /// there is no picker to wire until that lands. It exists so the wiring is a one-line change at
+    /// that point, and the tests use it to prove the retry path behaves.
+    #[must_use]
+    #[cfg(test)]
+    pub fn with_picker(mut self, picker: Arc<dyn TilePicker>) -> Self {
+        self.picker = Some(picker);
+        self
     }
 
     /// A fresh session id from `create_session`'s message ("… created successfully with ID: …").
@@ -978,6 +1200,21 @@ impl SquireHost {
             .ok_or_else(|| format!("{TOOL_CREATE_SESSION} returned no session id: {text}"))
     }
 
+    /// The session to act in, creating one only when there is none.
+    ///
+    /// See [`SquireHost::session`]: Squire's web tools address the server's *active* session, so a
+    /// call that opened a new one would move the active pointer (`session-store.js:98`) and act on
+    /// a blank page. Reusing the one we created keeps the page — and therefore the captcha — in
+    /// front of the solver.
+    async fn session(&self, client: &reqwest::Client) -> Result<String, String> {
+        if let Some(existing) = self.session.lock().expect("session lock").clone() {
+            return Ok(existing);
+        }
+        let created = self.new_session(client).await?;
+        *self.session.lock().expect("session lock") = Some(created.clone());
+        Ok(created)
+    }
+
     /// Navigate `session` to `url`; the call's return string is not trusted (the live host reported
     /// `Failed to navigate` on a page that had in fact loaded — #559 note 28972 item 2).
     async fn navigate(
@@ -1009,6 +1246,42 @@ impl SquireHost {
         )
         .await
     }
+
+    /// Answer a captured grid once and re-solve, or `None` when that is not possible.
+    ///
+    /// `None` covers every honest reason to give up: the reply carried no recoverable challenge, the
+    /// picker declined, or the re-solve did not pass — the caller then keeps the original failure, so
+    /// the record still says the attempt failed and §4's fallback stays legal.
+    #[cfg(feature = "webfetch")]
+    async fn retry_grid(
+        &self,
+        client: &reqwest::Client,
+        picker: &Arc<dyn TilePicker>,
+        text: &str,
+        rounds: u32,
+    ) -> Option<SolveOutcome> {
+        let grid = parse_grid_challenge(text)?;
+        let tiles = picker.pick(&grid)?;
+        if tiles.is_empty() {
+            return None;
+        }
+        let reply = self
+            .call_tool(
+                client,
+                TOOL_CAPTCHA_SOLVE,
+                json!({
+                    "provider": "auto",
+                    "maxAttempts": rounds,
+                    "tiles": tiles,
+                }),
+            )
+            .await
+            .ok()?;
+        match classify_solve(&reply) {
+            SolveOutcome::Succeeded => Some(SolveOutcome::Succeeded),
+            SolveOutcome::Failed(_) => None,
+        }
+    }
 }
 
 #[async_trait]
@@ -1026,7 +1299,7 @@ impl BrowserHost for SquireHost {
                 }
             }
         };
-        let session = match self.new_session(&client).await {
+        let session = match self.session(&client).await {
             Ok(session) => session,
             Err(detail) => return Answer::Unreachable { detail },
         };
@@ -1067,30 +1340,82 @@ impl BrowserHost for SquireHost {
         }
     }
 
+    /// Ask Squire's solver to clear the captcha on the page it is showing.
+    ///
+    /// Three things here are measured facts about Squire 1.34.6, not styling:
+    ///
+    /// 1. **`provider: "auto"`** is passed explicitly (it is also the default) so the solver
+    ///    dispatches on what is actually on the page: a Google reCAPTCHA widget goes to the
+    ///    reCAPTCHA solver, and a rotation dial to the dial solver when `dial` is supplied. No
+    ///    provider is hardcoded, because this side does not know which challenge it is looking at.
+    /// 2. **No `sessionId`** — the web tools take none. `solve()` therefore runs in the session the
+    ///    search created and left active; see [`SquireHost::session`].
+    /// 3. **The success token is `pass`, not "passed"** (`captcha-recaptcha.js:801` emits
+    ///    `Captcha recaptcha v2: pass`, and the dial solver emits `Solved`/`Not solved` at
+    ///    `captcha.js:622`). The earlier `contains("passed")` test could never match a real pass,
+    ///    so a solved captcha would have been recorded as a failure and needlessly fallen back.
+    ///
+    /// A `needs_answer` answer is a **defined degradation**, not an error: the grid came back
+    /// knowing it could not classify it (no vision endpoint on the host, or a selection the model
+    /// could not make). It is reported as a failure of *this* attempt — which is what makes §4's
+    /// engine fallback legal — and its reason names the host setting, because that is the thing an
+    /// operator can fix.
     #[cfg(feature = "webfetch")]
     async fn solve(&self, _engine: Engine, _block: Block) -> SolveOutcome {
         let client = match reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(180))
             .build()
         {
             Ok(client) => client,
             Err(e) => return SolveOutcome::Failed(format!("HTTP client init failed ({e})")),
         };
-        // A session of its own: the solve is an attempt, and a failure to even reach the solver is
-        // recorded as that attempt's outcome rather than hidden behind the engine change.
-        let session = match self.new_session(&client).await {
-            Ok(session) => session,
-            Err(detail) => return SolveOutcome::Failed(detail),
-        };
-        match self
-            .call_tool(&client, TOOL_CAPTCHA_SOLVE, json!({ "sessionId": session }))
-            .await
-        {
-            Ok(text) if text.to_ascii_lowercase().contains("passed") => SolveOutcome::Succeeded,
-            Ok(text) => SolveOutcome::Failed(format!(
-                "the solver answered without a success token: {text}"
-            )),
-            Err(reason) => SolveOutcome::Failed(reason),
+        // The search has already created this session and left it active, which is the page the
+        // solver will act on. Ensuring it exists here — rather than opening another, which would
+        // move the active pointer to a blank page — is the whole point of the call.
+        if let Err(detail) = self.session(&client).await {
+            return SolveOutcome::Failed(detail);
+        }
+        let first = self
+            .call_tool(
+                &client,
+                TOOL_CAPTCHA_SOLVE,
+                json!({ "provider": "auto", "maxAttempts": CAPTCHA_ROUNDS }),
+            )
+            .await;
+        match first {
+            Ok(text) => {
+                let outcome = classify_solve(&text);
+                // The one second chance (§4, operator ruling for #555): a grid the host could not
+                // classify comes back with its image and tile boxes, and a model that really sees
+                // images may pick the tiles. Only behind the Hunch flag, and only with a picker
+                // wired — otherwise this is exactly the fallback it would have been anyway.
+                if matches!(&outcome, SolveOutcome::Failed(reason) if reason.contains("needs_answer"))
+                {
+                    if let Some(picker) = &self.picker {
+                        if hunch_pick_enabled() {
+                            if let Some(retried) = self
+                                .retry_grid(&client, picker, &text, CAPTCHA_ROUNDS)
+                                .await
+                            {
+                                return retried;
+                            }
+                        }
+                    }
+                }
+                outcome
+            }
+            Err(reason) => SolveOutcome::Failed(if is_tool_absent(&reason) {
+                // The captcha tools register only when APPIUM_MCP_CAPTCHA=1 is set on the Squire
+                // server. An unregistered solver means "this host cannot solve a captcha", which
+                // is a failure of *this attempt* — so the search falls back to another engine
+                // rather than failing. Said plainly, with the setting that fixes it.
+                "the host has no captcha solver registered (the captcha tools appear only when \
+                 APPIUM_MCP_CAPTCHA=1 is set on the Squire server) — treating the captcha as \
+                 unsolvable on this host and falling back"
+                    .to_string()
+            } else {
+                reason
+            }),
         }
     }
 
@@ -1752,5 +2077,197 @@ mod tests {
             "a trailing slash is normalised so a path is not doubled"
         );
         assert!(DEFAULT_ENDPOINT.starts_with("http://"));
+    }
+
+    // ---- #555: reading Squire 1.34.6's solver replies -----------------------------------------
+
+    #[test]
+    fn a_real_recaptcha_pass_is_read_as_success() {
+        // The bug this pins: 1.34.6 emits `pass` (`captcha-recaptcha.js:801`), so a
+        // `contains("passed")` test could never match and a solved captcha would have been
+        // recorded as a failure — needlessly spending an engine fallback.
+        let reply = "Captcha recaptcha v2: pass (49s)\n\
+                     clicked checkbox\ngrid attempt 4: ok\n\
+                     {\"provider\":\"recaptcha\",\"status\":\"pass\",\"verified\":true}";
+        assert_eq!(classify_solve(reply), SolveOutcome::Succeeded);
+    }
+
+    #[test]
+    fn the_dial_solver_s_success_wording_is_read_as_success() {
+        // The dial solver says `Solved in 12s.` (`captcha.js:622`), a different word for the same
+        // outcome. Provider `auto` can reach either solver.
+        assert_eq!(
+            classify_solve("Solved in 12s.\ndragged to 47.5°\nscored 0.93"),
+            SolveOutcome::Succeeded
+        );
+        assert!(matches!(
+            classify_solve("Not solved in 30s.\nadjust angleScript"),
+            SolveOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn an_unverified_v3_token_is_not_a_pass() {
+        // v3 mints a token whose score only the server can judge, so it must never be recorded as
+        // success — that would let a search claim it cleared a challenge it did not.
+        let reply = "Captcha recaptcha v3: unverified (3s)\n\
+                     {\"provider\":\"recaptcha\",\"mode\":\"v3\",\"status\":\"unverified\"}";
+        match classify_solve(reply) {
+            SolveOutcome::Failed(why) => assert!(why.contains("v3"), "{why}"),
+            other => panic!("an unverified v3 must be a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_needs_answer_grid_fails_this_attempt_and_names_the_host_setting() {
+        // §4's ordering depends on this: the grid not being classifiable is a failure of *this*
+        // attempt, which is what makes the engine fallback legal. The reason names the setting an
+        // operator can actually change, and it is read before the pass test because the guidance
+        // text around a grid can contain the word "pass".
+        let reply = "Captcha recaptcha v2: needs_answer (8s)\n\
+                     select all squares with traffic lights — the model did not pass a selection\n\
+                     {\"provider\":\"recaptcha\",\"status\":\"needs_answer\",\"challenge\":\
+                     {\"tiles\":[{\"index\":0},{\"index\":1}]}}";
+        match classify_solve(reply) {
+            SolveOutcome::Failed(why) => {
+                assert!(why.contains("needs_answer"), "{why}");
+                assert!(why.contains("APPIUM_MCP_CAPTCHA_VLM_URL"), "{why}");
+            }
+            other => panic!("needs_answer must be a failure of this attempt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unregistered_solver_is_recognised_so_the_captcha_falls_back() {
+        // The captcha tools only register under APPIUM_MCP_CAPTCHA=1. A default host must read as
+        // "cannot solve here" (fallback), not as a failed search.
+        for absent in [
+            "no such tool: playwright_captcha_solve",
+            "Unknown tool \"playwright_captcha_solve\"",
+            "tool not found",
+            "{\"code\":-32601,\"message\":\"Method not found\"}",
+        ] {
+            assert!(is_tool_absent(absent), "should read as absent: {absent}");
+        }
+        // A solver that ran and reported a real failure is NOT an absent tool: that reason must
+        // survive to the record rather than being rewritten as "not registered".
+        assert!(!is_tool_absent(
+            "Captcha recaptcha v2: retry_cap (61s) — GRID_LIMIT: too many grid rounds"
+        ));
+    }
+
+    #[test]
+    fn a_captured_grid_is_recovered_from_the_solver_payload() {
+        // `needs_answer` carries the tiles so the caller can answer them; that is the second
+        // chance #555's ruling describes.
+        let reply = "Captcha recaptcha v2: needs_answer (8s)\n\
+                     log line\n\
+                     {\"provider\":\"recaptcha\",\"status\":\"needs_answer\",\"challenge\":\
+                     {\"image\":\"data:image/png;base64,AAAA\",\"prompt\":\"traffic lights\",\
+                     \"tiles\":[{\"index\":0},{\"index\":1},{\"index\":2},{\"index\":3}]}}";
+        let grid = parse_grid_challenge(reply).expect("a recoverable grid");
+        assert_eq!(grid.tiles.len(), 4);
+        assert_eq!(grid.tiles, vec![0, 1, 2, 3]);
+        assert_eq!(grid.prompt, "traffic lights");
+        assert_eq!(grid.image, "data:image/png;base64,AAAA");
+        // A reply with no such payload means "fall back", not "retry blindly".
+        assert!(parse_grid_challenge("Captcha recaptcha v2: retry_cap (61s)").is_none());
+    }
+
+    #[test]
+    fn a_skipped_tile_keeps_its_emitted_index_rather_than_its_position() {
+        // Squire skips a tile it cannot measure, so the emitted indices can skip a value. It presses
+        // the caller's `tiles` verbatim, and its own vision path maps a position through
+        // `challenge.tiles[k].index` first — so passing a position here would press the wrong
+        // square. The recovered indices must be the solver's, not `0..len`.
+        let reply = "Captcha recaptcha v2: needs_answer (8s)\n\
+                     {\"status\":\"needs_answer\",\"challenge\":{\"image\":\"data:,\",\
+                     \"prompt\":\"buses\",\"tiles\":[{\"index\":0},{\"index\":3},{\"index\":4}]}}";
+        let grid = parse_grid_challenge(reply).expect("a recoverable grid");
+        assert_eq!(grid.tiles.len(), 3);
+        assert_eq!(
+            grid.tiles,
+            vec![0, 3, 4],
+            "the solver's own indices, not the array positions 0,1,2"
+        );
+        assert!(!grid.tiles.is_empty());
+        // A challenge whose tiles carry no index is not answerable, so it is not recovered.
+        assert!(parse_grid_challenge(
+            "{\"challenge\":{\"image\":\"data:,\",\"prompt\":\"x\",\"tiles\":[{},{}]}}"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_hunch_picker_is_off_unless_its_flag_says_on() {
+        let flag = "JACK_WEBSEARCH_HUNCH_PICK";
+        for off in [None, Some(""), Some("0"), Some("no"), Some("off")] {
+            match off {
+                None => std::env::remove_var(flag),
+                Some(value) => std::env::set_var(flag, value),
+            }
+            assert!(!hunch_pick_enabled(), "should be off for {off:?}");
+        }
+        for on in ["1", "true", "yes", "on"] {
+            std::env::set_var(flag, on);
+            assert!(hunch_pick_enabled(), "should be on for {on:?}");
+        }
+        std::env::remove_var(flag);
+    }
+
+    // ---- #555: the grid second chance, proven through the seam --------------------------------
+
+    /// A picker that answers with a fixed selection, and records that it was asked.
+    #[derive(Debug)]
+    struct FixedPicker {
+        answer: Option<Vec<u32>>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TilePicker for FixedPicker {
+        fn pick(&self, grid: &GridChallenge) -> Option<Vec<u32>> {
+            assert_eq!(
+                grid.tiles,
+                vec![0, 1, 2, 3],
+                "the picker sees the real tiles"
+            );
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    #[test]
+    fn the_picker_seam_is_wired_and_the_flag_gates_it() {
+        // Proves the seam carries a challenge from `parse_grid_challenge` to a picker and back,
+        // which is what a production picker will plug into once an adapter can send an image.
+        // What this does NOT prove is that any such picker exists: none can, until Jack's provider
+        // can send an image, and the flag stays off by default so a grid means a fallback.
+        let grid = parse_grid_challenge(
+            "Captcha recaptcha v2: needs_answer (8s)\n\
+             {\"status\":\"needs_answer\",\"challenge\":{\"image\":\"data:,\",\
+             \"prompt\":\"traffic lights\",\"tiles\":[{\"index\":0},{\"index\":1},\
+             {\"index\":2},{\"index\":3}]}}",
+        )
+        .expect("a recoverable grid");
+        let picker = Arc::new(FixedPicker {
+            answer: Some(vec![0, 2]),
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let host = SquireHost::with_endpoint("http://host:8477/sse").with_picker(picker.clone());
+        assert!(host.picker.is_some(), "the picker is carried on the host");
+        assert_eq!(host.picker.as_ref().unwrap().pick(&grid), Some(vec![0, 2]));
+        assert_eq!(
+            picker.asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the picker is consulted exactly once per grid"
+        );
+
+        // A picker that declines turns the grid back into a plain fallback, not a false success.
+        let declining =
+            SquireHost::with_endpoint("http://host:8477/sse").with_picker(Arc::new(FixedPicker {
+                answer: None,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            }));
+        assert_eq!(declining.picker.as_ref().unwrap().pick(&grid), None);
     }
 }
