@@ -2883,7 +2883,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::BudgetExhausted
-        | TurnOutcome::ChildBound(_) => StopReason::Error,
+        | TurnOutcome::ChildBound(_)
+        // §4.4 (#543): the reply was discarded as degenerate and its one retry was too, so the turn
+        // has no answer at all. The plain-English cause travels in `failure_detail`.
+        | TurnOutcome::Degenerate(_) => StopReason::Error,
     }
 }
 

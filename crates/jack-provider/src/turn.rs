@@ -53,6 +53,11 @@ pub struct AssistantTurn {
     /// no call at all — the reply *narrated* a call that never arrived on the structured channel.
     /// It is not a final answer: the caller retries the model once and never surfaces the text.
     pub marker_only_reply: bool,
+    /// §4.4 (#543): set when a tool call carried arguments that **did not parse**. [`parse_arguments`]
+    /// answers `Value::Null` for both that case and a legitimately argument-free call, so the input
+    /// alone cannot tell them apart — this flag is the only place the difference is recorded, and it
+    /// is what the degenerate-reply detector's invalid-tool-call class reads.
+    pub unparsed_tool_arguments: bool,
 }
 
 /// In-progress accumulation for one content block.
@@ -158,6 +163,10 @@ impl TurnAssembler {
         let mut stripped_markup = false;
         let mut malformed_markup = false;
         let mut markup_calls = 0usize;
+        // §4.4 (#543): a tool call whose rejoined arguments did not parse. Tracked here because the
+        // parsed input cannot say so — `parse_arguments` answers `Null` for an unparseable call and
+        // for a legitimately argument-free one alike.
+        let mut unparsed_tool_arguments = false;
         // #417: the visible text this turn would carry, gathered across its text blocks so a
         // reply that is only markers can be recognised as such before it is stored anywhere.
         let mut visible_text = String::new();
@@ -196,6 +205,11 @@ impl TurnAssembler {
                     arguments_json,
                 } => {
                     has_tool_use = true;
+                    if !arguments_json.trim().is_empty()
+                        && serde_json::from_str::<Value>(&arguments_json).is_err()
+                    {
+                        unparsed_tool_arguments = true;
+                    }
                     blocks.push(ContentBlock::ToolUse {
                         id,
                         name,
@@ -219,6 +233,7 @@ impl TurnAssembler {
             stripped_markup,
             malformed_markup,
             marker_only_reply,
+            unparsed_tool_arguments,
         }
     }
 
