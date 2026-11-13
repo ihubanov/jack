@@ -1316,8 +1316,31 @@ mod tests {
             }],
             is_meta: false,
         }];
-        let stats =
-            release_resident_into(&mut history, jack_dynmem::ResidentLimits::default(), &store);
+        // The pass never touches the last `keep_recent` messages, so a lone payload is always
+        // protected however far over budget it is. Trailing traffic past that window is what puts
+        // the target in reach — the same shape `resident.rs` uses.
+        for turn in 0..jack_dynmem::DEFAULT_RESIDENT_KEEP_RECENT {
+            history.push(Message {
+                role: jack_provider::Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("t{turn}"),
+                    content: json!([{ "type": "text", "text": "x".repeat(1024) }]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        let stats = release_resident_into(
+            &mut history,
+            // A SMALL budget: the shipped default is 64 MiB, which a one-payload history never
+            // reaches, so a default-limits test would assert nothing and pass vacuously.
+            jack_dynmem::ResidentLimits {
+                budget_bytes: 16 * 1024,
+                ..jack_dynmem::ResidentLimits::default()
+            },
+            &store,
+        );
         assert!(stats.evicted_bytes > 0, "the payload sheds: {stats:?}");
 
         let ContentBlock::ToolResult { content, .. } = &history[0].content[0] else {
