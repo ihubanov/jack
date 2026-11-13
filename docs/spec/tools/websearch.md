@@ -180,6 +180,24 @@ or newer and the `JACK_SQUIRE_VERSION` setting. That is intended, not a gap: the
 a pin below it fails loudly at start rather than costing a mandatory engine fallback on every
 reCAPTCHA page.
 
+**That makes the host paragraph above a warning, not just a record (re-measured 2026-11-12).** The
+long-running test server on the Jetson at `:8477` is the **1.34.5** install described above, and
+1.34.5 is now **below the floor**, so a `JACK_SQUIRE_VERSION` pin pointed at it is refused at launch,
+and an unpinned run against it exercises a build with no `provider` switch and no reCAPTCHA solver.
+The `@latest` instance on `:18400` is **1.34.7** and reports **70** tools of which three are
+`playwright_captcha_solve`, `playwright_captcha_recaptcha` and `playwright_captcha_turnstile`, with
+`APPIUM_MCP_CAPTCHA=1` in its environment. So a §9.2 live acceptance run must target `:18400`, not
+`:8477`, or it measures the old host and reads a solver failure as a product defect.
+
+**The vision endpoint: absent on this host, and it is a host fact (§11.7).** Checked on the same run
+— the Squire processes carry no `APPIUM_MCP_CAPTCHA_VLM_URL` (nor any `..._VLM_*`) and no
+claude-local hunch config is present anywhere Jack can read. Jack does not set or override Squire's
+environment, so this is an operator-side provisioning gap, not a Jack change: on this host the
+reCAPTCHA **checkbox** case can be solved, and an **image-grid** case returns `needs_answer`, which
+§4 counts as a solve failure and sends straight to the mandatory fallback engine. Stated here because
+the ruling's reCAPTCHA path cannot be accepted end-to-end on the grid case until a vision endpoint
+reachable from the Jetson exists.
+
 Two consequences a reader must not have to infer:
 
 - `provider: "auto"` is sent unconditionally. On 1.34.5 the tool's zod object is **not** `.strict()`,
