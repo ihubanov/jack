@@ -17,9 +17,9 @@
 
 use std::path::Path;
 
-use crate::plugin_ident::{CATALOG_FILE, MANIFEST_DIR, PLUGIN_FILE};
 #[cfg(feature = "live-transport")]
 use crate::plugin_ident::MCP_FILE;
+use crate::plugin_ident::{CATALOG_FILE, MANIFEST_DIR, PLUGIN_FILE};
 
 /// One entry of an interop marketplace catalog (`plugins[]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,9 +234,7 @@ pub fn parse_manifest(body: &str) -> Result<InteropManifest, String> {
 
 /// Read and parse a catalog from `<manifest dir>/<CATALOG_FILE>` under `root`.
 pub fn read_catalog(root: &Path) -> Result<InteropCatalog, String> {
-    let path = root
-        .join(MANIFEST_DIR)
-        .join(CATALOG_FILE);
+    let path = root.join(MANIFEST_DIR).join(CATALOG_FILE);
     let body = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     parse_catalog(&body)
@@ -244,9 +242,7 @@ pub fn read_catalog(root: &Path) -> Result<InteropCatalog, String> {
 
 /// Read and parse the plugin manifest of the root at `root`.
 pub fn read_manifest(root: &Path) -> Result<InteropManifest, String> {
-    let path = root
-        .join(MANIFEST_DIR)
-        .join(PLUGIN_FILE);
+    let path = root.join(MANIFEST_DIR).join(PLUGIN_FILE);
     let body = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     parse_manifest(&body)
