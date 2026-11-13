@@ -112,15 +112,15 @@ impl ProviderSamplingHandler {
     }
 
     /// How many answers have been given this session.
+    ///
+    /// Test-only. The fmt-clippy job's last step lints jack-cli with `--features tui` and WITHOUT
+    /// `--all-targets` on purpose (.gitlab-ci.yml, #497), so a `#[cfg(test)]` caller does not count
+    /// and `-D dead-code` rejects an ungated accessor. Reading the counter is genuinely test-only,
+    /// so it is gated here rather than kept as an unused production accessor.
+    #[cfg(test)]
     #[must_use]
     pub fn answered(&self) -> u64 {
         self.answered.load(Ordering::SeqCst)
-    }
-
-    /// The cap this handler enforces.
-    #[must_use]
-    pub fn budget(&self) -> u64 {
-        self.budget
     }
 
     /// Override the budget. Test-only seam; the production value always comes from the env knob.
