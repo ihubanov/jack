@@ -136,7 +136,9 @@ impl RecallStore {
     /// A poisoned lock is recovered rather than panicked on: the store is a cache of bytes that
     /// were already shed, and a panic here would take down the turn for a diagnostic side-channel.
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
-        self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -179,7 +181,10 @@ mod tests {
         let store = RecallStore::new();
         let a = store.stash("full tool output");
         let b = store.stash("full tool output");
-        assert_eq!(a, b, "the same bytes must mint the same id (retry/re-cut stability)");
+        assert_eq!(
+            a, b,
+            "the same bytes must mint the same id (retry/re-cut stability)"
+        );
         assert!(is_recall_id(&a));
     }
 

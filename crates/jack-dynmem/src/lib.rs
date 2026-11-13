@@ -103,14 +103,14 @@ pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
     JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
 };
+pub use recall::{
+    is_recall_id, mint as mint_recall_id, RecallEntry, RecallError, RecallStore, RECALL_ID_PREFIX,
+};
 #[cfg(feature = "provider-msg")]
 pub use resident::{
     block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,
     ResidentLimits, ResidentStats, DEFAULT_RESIDENT_BUDGET_BYTES, DEFAULT_RESIDENT_KEEP_RECENT,
     DEFAULT_RESIDENT_STUB_HEAD_BYTES, MIN_EVICT_BYTES, RESIDENT_EVICTED_TAG,
-};
-pub use recall::{
-    is_recall_id, mint as mint_recall_id, RecallEntry, RecallError, RecallStore, RECALL_ID_PREFIX,
 };
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
