@@ -102,6 +102,14 @@ pub struct Launch<'a> {
     /// run stops at `n` turns with the `max_turns` outcome instead of running on until the model
     /// (or an interrupt) ends it.
     pub max_turns: Option<u32>,
+    /// `--timeout <secs>` (#329): the OPT-IN wall-clock bound on a `-p` run, `--max-turns`'s twin
+    /// in intent. `None` — absent, and the value every caller gets today — leaves the run
+    /// unbounded, so R5 ("Ctrl-C is the operator's escape") and every existing invocation keep the
+    /// behaviour they have. Set, the bound trips the run's own `CancelToken` (one cancellation
+    /// path, shared with SIGINT) and the run exits non-zero naming it: an elapsed deadline is a
+    /// failure, never an answer. Held sessions do not arm it (`run_held` ignores it): a held
+    /// session ends when its stdin closes, not on a wall clock.
+    pub timeout: Option<u32>,
     /// `--plugin-dir` roots (#282): session-scoped load inputs. Their `skills/` feed the skills
     /// section of the system prompt, their `hooks/hooks.json` are armed on this session's hook
     /// seam, and their other payload kinds are surfaced by the `--dump-*` family. Empty on an
@@ -197,6 +205,55 @@ fn finish_turn(
     Ok(())
 }
 
+/// #329: why a `-p` run stopped before it finished. A stopped run produced NO answer, so it must
+/// never fall through to the ordinary verdict, which judges only the final message and would let a
+/// truncated turn read as success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    /// Ctrl-C. Exits 130 (128+SIGINT), the conventional code for a signal death.
+    Sigint,
+    /// The opt-in `--timeout` bound elapsed. Exits 1: a deadline is a failure, never an answer.
+    Timeout,
+}
+
+/// #329: the `-p` driver's run-ends marker. A drop guard rather than a store at each return: the
+/// driver has many exits (a refused session, a provider error, the schema gate, the ordinary end),
+/// and the signal backstop must never force `process::exit` over a result the caller already has.
+struct RunEnded(Arc<AtomicBool>);
+
+impl Drop for RunEnded {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// #329: the exit code a STOPPED `-p` run owes, or `None` when it was not stopped from outside.
+/// One place, so Ctrl-C keeps the conventional 130 and an elapsed bound is a plain failure — and
+/// so neither can fall through to the ordinary verdict, which would judge a truncated turn's final
+/// message and could let an empty truncation read as success.
+fn stop_exit(stopped: Option<Stopped>, timeout: Option<u32>) -> Option<ExitCode> {
+    match stopped? {
+        Stopped::Sigint => {
+            eprintln!("error: interrupted; the run was stopped before it finished");
+            Some(ExitCode::from(130))
+        }
+        Stopped::Timeout => {
+            eprintln!(
+                "error: the run exceeded the --timeout bound of {} s",
+                timeout.unwrap_or_default()
+            );
+            Some(ExitCode::from(1))
+        }
+    }
+}
+
+/// #329: how long a STOPPED `-p` run may spend unwinding before the process exits anyway.
+///
+/// Deliberately NOT `SIGNAL_TEARDOWN_DEADLINE` (which is `#[cfg(unix)]` and bounds the *peer* arm's
+/// filesystem teardown): this one bounds the run's own return, so it must exist on every target —
+/// the `--timeout` stop is not unix-only.
+const STOP_TEARDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Run one turn against the live gateway, printing its transcript.
 ///
 /// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)
@@ -225,6 +282,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         fallback_model,
         resident_stats,
         max_turns,
+        timeout,
         plugin_dirs,
         herdr,
         ..
@@ -313,7 +371,121 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let started = Instant::now();
     // #531: report `working` for this run and `idle` when the guard drops on ANY return path.
     let _herdr_turn = herdr.map(|state| state.turn());
-    match prep.agent.run_with(messages, Some(&hook_observer)).await {
+
+    // #329: Ctrl-C and the opt-in `--timeout` are ONE cancellation path, and a plain `-p` run now
+    // owns it. Before this, `-p` had no owner of its own: the process-wide `sage_node` watcher
+    // caught SIGINT, detached only the node and RE-RAISED, so the process died OF the signal and the
+    // code after `runtime.block_on` — where #396 kills background shell process groups — never ran.
+    // A hung run therefore left its children behind and could never report a plain failure. This arm
+    // trips a token the loop ALREADY polls, so the run RETURNS and main's ordinary epilogue tears
+    // down; the bounded backstop below still ends a process whose transport never returns.
+    let cancel = jack_core::CancelToken::new();
+    let stopped: Arc<OnceLock<Stopped>> = Arc::new(OnceLock::new());
+    // Set on EVERY return path by the drop guard below, so the signal backstop can never force an
+    // exit over a result the caller already holds.
+    let finished = Arc::new(AtomicBool::new(false));
+    let _run_ended = RunEnded(finished.clone());
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigint) = signal(SignalKind::interrupt()) {
+            // Stand the watcher down for SIGINT — and only SIGINT: SIGTERM/SIGHUP stay with it, so a
+            // `timeout`/killed pane behaves exactly as before. Without this handoff BOTH owners act
+            // (tokio's registration CHAINS to the recorded-signal handler) and the loser of that
+            // race decides the exit status — the `held_sigint_329` flake, in this path.
+            //
+            // This handoff is PERMANENT for the process, so the listener below must live for the
+            // WHOLE run (the relay loop included): aborting it after the first turn would leave
+            // SIGINT with no owner at all — the watcher stood down and nothing listening.
+            crate::sage_node::yield_sigint_to_print_driver();
+            let cancel = cancel.clone();
+            let stopped = stopped.clone();
+            let finished = finished.clone();
+            tokio::spawn(async move {
+                let _ = sigint.recv().await;
+                let _ = stopped.set(Stopped::Sigint);
+                cancel.cancel();
+                // A SECOND Ctrl-C is the operator insisting. The graceful path is to let the run
+                // return; a wedged transport cannot, and waiting out the backstop is not what
+                // someone pressing Ctrl-C twice wants. Guarded by `finished` so a stray signal
+                // during the post-run epilogue cannot turn a successful run into an exit 130.
+                if sigint.recv().await.is_some() && !finished.load(Ordering::SeqCst) {
+                    let _ = tokio::task::spawn_blocking(jack_tools::kill_live_children).await;
+                    let _ = tokio::task::spawn_blocking(crate::sage_node::detach_on_exit).await;
+                    std::process::exit(130);
+                }
+            });
+        }
+    }
+
+    // #329: the OPT-IN bound. Absent (the shipped default) nothing is armed, so R5 — "Ctrl-C is the
+    // operator's escape" — and every existing invocation keep today's behaviour exactly. Set, it
+    // trips the SAME token, so there is one cancellation path, not two.
+    if let Some(secs) = timeout {
+        let cancel = cancel.clone();
+        let stopped = stopped.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(u64::from(secs))).await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _ = stopped.set(Stopped::Timeout);
+            cancel.cancel();
+        });
+    }
+
+    // #329: the BOUNDED backstop, shared by both stops. It exists only for a transport that never
+    // reaches a boundary — where `run_with_cancel` polls the token before each model/tool call and
+    // the wire polls it while waiting for headers — and the bound is what stops Ctrl-C (or a
+    // `--timeout`) from becoming the hang this ticket is about. Without it a wedged socket would
+    // hold the process forever and no stop would ever be reported.
+    {
+        let cancel = cancel.clone();
+        let stopped = stopped.clone();
+        let finished = finished.clone();
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            tokio::time::sleep(STOP_TEARDOWN_DEADLINE).await;
+            if finished.load(Ordering::SeqCst) {
+                return;
+            }
+            // The run never returned: tear down here, because nothing else will. `main`'s epilogue
+            // (which kills the shell groups, #396) is past a `block_on` this process never leaves.
+            // Name the stop first — an exit code alone leaves a driven caller guessing which of the
+            // two stops fired.
+            let code = match stopped.get().copied() {
+                Some(Stopped::Sigint) => {
+                    eprintln!("error: interrupted; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}");
+                    130
+                }
+                _ => {
+                    eprintln!("error: the run exceeded the --timeout bound and did not stop within {STOP_TEARDOWN_DEADLINE:?}");
+                    1
+                }
+            };
+            // `kill_live_children` is `#[cfg(unix)]` (it signals process GROUPS); a non-unix build
+            // has none to kill but still owes the node teardown, which is unconditional.
+            #[cfg(unix)]
+            let _ = tokio::task::spawn_blocking(jack_tools::kill_live_children).await;
+            let _ = tokio::task::spawn_blocking(crate::sage_node::detach_on_exit).await;
+            std::process::exit(code);
+        });
+    }
+
+    let run_result = prep
+        .agent
+        .run_with_cancel(messages, Some(&hook_observer), Some(cancel.clone()))
+        .await;
+
+    // #329: a run that was stopped from outside did NOT produce an answer, so it must not fall
+    // through to the ordinary verdict — which judges only the FINAL MESSAGE and would let a
+    // truncated turn read as success.
+    if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+        return code;
+    }
+
+    match run_result {
         Ok(result) => {
             // #232: persist the turn BEFORE the file-history scan. The external scan runs a
             // synchronous `git` subprocess; keeping it off the session-write path means a slow or
@@ -388,22 +560,47 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     // leaves a permit, so a report that landed between the check above and this
                     // wait still wakes us immediately. A monitor deposit fires this same waker
                     // (#467), so waiting here is never a wait on something that cannot wake us.
-                    prep.relay_wake.notified().await;
+                    //
+                    // #329: the cancel arm is why this park cannot become the hang. The signal
+                    // owner stands down permanently for SIGINT, so a Ctrl-C that arrived HERE has
+                    // no other listener — without this arm the run would sit out the backstop's 5 s
+                    // and then `process::exit` instead of returning a named failure.
+                    tokio::select! {
+                        _ = prep.relay_wake.notified() => {}
+                        _ = cancel.cancelled() => {}
+                    }
+                    if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                        return code;
+                    }
                     continue;
                 }
                 let queued_before = prep.prompts.len();
                 let start = messages.len();
                 let relay = match prep
                     .agent
-                    .run_with(messages.clone(), Some(&hook_observer))
+                    .run_with_cancel(
+                        messages.clone(),
+                        Some(&hook_observer),
+                        Some(cancel.clone()),
+                    )
                     .await
                 {
                     Ok(relay) => relay,
                     Err(err) => {
+                        // #329: a stop that races a provider error is still a STOP — the error is
+                        // the symptom of the cancelled transport, not a separate failure to report.
+                        if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                            return code;
+                        }
                         eprintln!("error: provider: {err}");
                         return ExitCode::from(1);
                     }
                 };
+                // The relay turn itself can be the one interrupted, so check before its output is
+                // treated as an answer.
+                if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                    return code;
+                }
                 // An autonomous turn has no user prompt to record (`record_prompt`), so only its
                 // messages are appended — the same shape the interactive driver journals.
                 if let Some(session) = prep.session.as_mut() {

@@ -643,6 +643,18 @@ pub(crate) fn yield_termination_to_peer(sigint_registered: bool) {
     }
 }
 
+/// #329: hand a plain `-p` run's Ctrl-C owner SIGINT — and SIGINT only.
+///
+/// The print path has no socket to unlink, so `SIGTERM`/`SIGHUP` stay with the watcher (unchanged
+/// behaviour): what moves is the one signal the print driver now tears down itself. Without this
+/// handoff BOTH owners act — tokio's registration CHAINS to the recorded-signal handler (see
+/// [`PEER_OWNS_SIGTERM`]), so the watcher would `detach` and re-raise while the print arm is still
+/// running the shell-child kill (#396), and whichever thread won would decide the exit status.
+#[cfg(feature = "live-transport")]
+pub(crate) fn yield_sigint_to_print_driver() {
+    PEER_OWNS_SIGINT.store(true, Ordering::SeqCst);
+}
+
 /// #239: the **async-signal-safe** half — record which fatal signal arrived and return.
 ///
 /// The teardown cannot run HERE: [`detach_on_exit`] takes a lock and touches the filesystem, and a
