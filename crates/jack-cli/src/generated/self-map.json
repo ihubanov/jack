@@ -458,6 +458,10 @@
           "path": "crates/jack-dynmem/tests/hunch_e2e.rs"
         },
         {
+          "name": "JACK_HUNCH_E2E",
+          "path": "crates/jack-dynmem/tests/hunch_probe_e2e.rs"
+        },
+        {
           "name": "JACK_JUDGE_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
@@ -491,6 +495,10 @@
         },
         {
           "name": "JACK_JUDGE_MODEL",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_JUDGE_PROVIDER_AUTO",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -556,6 +564,10 @@
         {
           "name": "JACK_MODEL",
           "path": "crates/jack-config/src/lib.rs"
+        },
+        {
+          "name": "JACK_MODEL",
+          "path": "crates/jack-dynmem/src/judge_child.rs"
         },
         {
           "name": "JACK_MODEL_TIMEOUT_SECS",
