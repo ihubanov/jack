@@ -30,7 +30,7 @@ and the **done ledger** (dynmem side). Each row is what the tree shows.
 | **YES** — replayed in full | The transcript: every user, assistant and tool record of the prior session | `crates/jack-core/src/session.rs:477-479` (`history()`); `crates/jack-cli/src/session.rs:192` (`resume` opens the existing transcript); `crates/jack-cli/src/turn.rs:257-268` (`let mut messages = history`, **no truncation**); contract at `turn.rs:205-208`; interactive path `crates/jack-cli/src/interactive.rs:1459-1461` |
 | **YES** — newest 12 for this sid | The done ledger (`ThreadState::resolved`) | `crates/jack-core/src/agent.rs:1880-1884` (cold-start constructor, before the first request); `crates/jack-dynmem/src/thread.rs:411-428`; `crates/jack-dynmem/src/done.rs:129-146` |
 | **YES** — append-only, no prune | The done **file** on disk, which accumulates every retire for the project | `done.rs:112-124` (`append_done`: `create(true).append(true)`); `done.rs:133` (read-only open). No prune, truncate or rotate path exists for this file |
-| **YES** — newest 8 for this sid | **Live pins** (the *unfinished* objectives) | `thread.rs:453-466` (`restore_open`); armed at `agent.rs:1881-1884`, restored at `agent.rs:1892`; `open.rs:168-190` |
+| **YES** — newest 8 for this sid | **Live pins** (the *unfinished* objectives) | `thread.rs:453-466` (`restore_open`); armed at `agent.rs:1881-1884`, restored at `agent.rs:1892`; `open.rs:186-210` |
 | **NO** — starts empty | **Standing slots** | `thread.rs:330`; neither restore touches them |
 | **NO** — starts empty | **Seen set** (the at-most-once-per-turn guard) | `thread.rs:333`; neither restore touches it |
 | **NO** — reset to 0 | The turn counter | `thread.rs:334` |
@@ -65,8 +65,8 @@ exactly **one** write to state: `self.resolved = restored` (`:418`). It does not
 
 The `pins` writer on a live path remains `observe_turn`'s `self.pins.push(pin.clone())`
 (`thread.rs:696`); a restored pin arrives through `restore_open` and nowhere else. The rule that keeps
-the two apart is enforced at restore time: `open.rs:168-190` filters the open records against the
-**done ids** (`open.rs:193-206`), so an objective that reached the done file is dropped even if it also
+the two apart is enforced at restore time: `open.rs:186-210` filters the open records against the
+**done ids** (`open.rs:213-226`), so an objective that reached the done file is dropped even if it also
 sits in the open file.
 
 **Which retirements write done, and which do not.** `observe_turn` has four ways a pin leaves the live

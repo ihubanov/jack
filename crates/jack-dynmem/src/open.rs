@@ -138,7 +138,21 @@ pub fn append_open(dir: &Path, sid: &str, pin: &Pin) -> std::io::Result<()> {
 /// Rewrite the open file without the given ids for `sid`. Rewrite-not-append because an open set is a
 /// *set* that shrinks; the file stays small (capped by `MAX_PINS` in practice). A missing file is a
 /// no-op, and another session's lines are preserved verbatim.
+///
+/// **Each rewrite stages through its own temp file.** The store lives at `<config_home>/dynmem` and the
+/// config home is machine-global (`$JACK_CONFIG_DIR` else `$HOME/.jack`), so every Jack process on the
+/// machine shares this one `open.jsonl`. A fixed temp name makes two rewrites collide: one renames the
+/// other's half-written temp into place, and the open set can lose entries that were neither retired nor
+/// unreadable — a lost objective, or an emptied file. Stamping the temp with the process id and a
+/// per-process counter means a rename always publishes a file this writer wrote in full. The
+/// read-modify-write is still last-writer-wins across processes (no lock is held), so the remaining
+/// exposure is a *lost removal* — the entry stays open and is retired on a later turn — never a
+/// half-written file.
 pub fn remove_open(dir: &Path, sid: &str, ids: &[String]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Unique per rewrite within this process; combined with the pid, unique across processes.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     if ids.is_empty() {
         return Ok(());
     }
@@ -157,7 +171,11 @@ pub fn remove_open(dir: &Path, sid: &str, ids: &[String]) -> std::io::Result<()>
         })
         .collect();
     let mut tmp = path.clone();
-    tmp.set_extension("jsonl.tmp");
+    tmp.set_extension(format!(
+        "jsonl.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(
         &tmp,
         keep.join("\n") + if keep.is_empty() { "" } else { "\n" },
