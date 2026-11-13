@@ -235,7 +235,7 @@ fn expand_pastes_with(
         match parse_paste_placeholder(tail) {
             Some((id, len)) => {
                 match store.get(&id) {
-                    Some(blob) => match bound_paste(blob, id, budget, spill_dir) {
+                    Some(blob) => match bound_paste(blob, budget, spill_dir) {
                         Some(marker) => out.push_str(&marker),
                         None => out.push_str(blob),
                     },
@@ -260,10 +260,14 @@ fn expand_pastes_with(
 /// The spilled file is **plain text**, so unlike an image it genuinely can be redeemed: `Read`
 /// accepts `offset`/`limit` and the blob is not the source `Read` would re-measure against this
 /// budget. So `redeemable` is `true`, and the marker may say "use Read on that path".
-fn bound_paste(blob: &str, id: u32, budget: u64, spill_dir: &Path) -> Option<String> {
+fn bound_paste(blob: &str, budget: u64, spill_dir: &Path) -> Option<String> {
     let decoded = blob.len() as u64;
     jack_context::excess_over_budget(decoded, budget)?;
-    let name = format!("paste-{id}.txt");
+    // CONTENT-ADDRESSED, not `paste-<id>.txt`: the paste id is a PER-SESSION counter starting at 0,
+    // so two sessions alive at once would both write `paste-0.txt` and the marker would name a file
+    // holding another session's bytes. Addressing by content fixes that, and makes the same blob
+    // pasted twice resolve to one file instead of two copies.
+    let name = format!("paste-{}.txt", jack_tools::ContentHash::of(blob.as_bytes()).to_hex());
     let path = spill_dir.join(&name);
     let wrote = jack_context::spill_payload(&path, blob.as_bytes());
     let handle = jack_context::recall_handle(&name);
@@ -4705,7 +4709,7 @@ mod tests {
             "the marker names the budget: {text}"
         );
         assert!(
-            text.contains("jack-payload://paste-7.txt"),
+            text.contains("jack-payload://paste-"),
             "the marker carries a recall handle: {text}"
         );
         assert!(
@@ -4719,8 +4723,51 @@ mod tests {
 
         // The bytes really are on disk — a marker naming a file with nothing behind it would be
         // the silent loss this contract forbids.
-        let written = std::fs::read_to_string(dir.join("paste-7.txt")).unwrap();
+        let spilled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(spilled.len(), 1, "exactly one spill, whatever it is named");
+        let written = std::fs::read_to_string(&spilled[0]).unwrap();
         assert_eq!(written, blob, "the full payload is recoverable from disk");
+        assert!(
+            text.contains(&spilled[0].display().to_string()),
+            "the marker names the file that actually holds the bytes: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The paste id is a per-session counter starting at 0, so two live sessions would both write
+    /// `paste-0.txt` and one marker would name a file holding the other's bytes. Addressing the
+    /// spill by content makes that impossible, and collapses a repeated paste to one file.
+    #[test]
+    fn two_sessions_pasting_different_blobs_never_share_a_spill_file() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-collide-{}", std::process::id()));
+        let budget = 10;
+
+        let mut a: HashMap<u32, String> = HashMap::new();
+        a.insert(0, "A".repeat(100));
+        let mut b: HashMap<u32, String> = HashMap::new();
+        b.insert(0, "B".repeat(100)); // same id, different content — the collision case
+
+        let text_a = expand_pastes_with("[pasted #0, 1 lines]", &a, budget, &dir);
+        let text_b = expand_pastes_with("[pasted #0, 1 lines]", &b, budget, &dir);
+
+        // Each marker must name a DIFFERENT file, and reading that file must yield its own blob.
+        let path_in = |t: &str| {
+            let start = t.find("/").expect("marker names an absolute path");
+            let end = t[start..].find(".txt").expect("marker names a .txt") + start + 4;
+            std::path::PathBuf::from(&t[start..end])
+        };
+        let (pa, pb) = (path_in(&text_a), path_in(&text_b));
+        assert_ne!(pa, pb, "different pastes must not share a spill file");
+        assert_eq!(std::fs::read_to_string(&pa).unwrap(), a[&0]);
+        assert_eq!(std::fs::read_to_string(&pb).unwrap(), b[&0]);
+
+        // The same blob twice resolves to ONE file rather than a second copy.
+        let text_again = expand_pastes_with("[pasted #0, 1 lines]", &a, budget, &dir);
+        assert_eq!(path_in(&text_again), pa, "identical content reuses its spill");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
