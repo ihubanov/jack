@@ -110,29 +110,38 @@ is reported rather than swallowed.
 
 ## 6. The vision probe — `jack_mcp::vision_support`
 
-**The issue's instruction to "use the per-model vision probe from #555" names something that does
-not exist yet.** A search of this branch *and* `origin/main` for
-`vision_probe`/`supports_vision`/`sees_images` returns nothing; the only `vision` field
-(`jack-tools::description::DescriptionEnv::vision`) is a Read-description rendering flag and
-unrelated. Both #555 MRs are drafts and define no probe.
+**The issue's instruction to "use the per-model vision probe from #555" names something that did
+not exist when this work started.** A search of this branch *and* `origin/main` for
+`vision_probe`/`supports_vision`/`sees_images` returned nothing, and both #555 MRs were drafts
+that defined no probe. So #561 ships the probe itself rather than claiming a dependency it does
+not have.
 
-So **#561 defines the seam** and documents it as such rather than claiming a dependency it does not
-have. `#555` can later supply a live probe behind the same function.
-
-`vision_support(model, override_value) -> VisionSupport` is **pure** over its inputs, so the whole
-decision is testable with no environment and no network:
+`docs/spec/tools/websearch.md` §10.3 rule 1 forbids answering "can the configured model see
+images?" from a hardcoded name list: a model table rots the moment the operator repoints the
+gateway, and it can silently claim a capability that is not there. **There is no name table.**
+`vision_support_with(model, override_value, key, probe)` resolves, in order:
 
 | Order | Input | Result |
 |---|---|---|
 | 1 | `JACK_SAMPLING_VISION` = `yes`/`images`/`true`/`on` | `Images` |
 | 2 | `JACK_SAMPLING_VISION` = `no`/`text`/`false`/`off` | `TextOnly` |
-| 3 | model matches `IMAGE_CAPABLE_FAMILIES` | `Images` |
-| 4 | model matches `TEXT_ONLY_FAMILIES` | `TextOnly` |
-| 5 | otherwise | `Unknown(why)` |
+| 3 | no model configured | `Unknown(why)` |
+| 4 | otherwise | the probe's answer: `Images`, `TextOnly`, or `Unknown(why)` |
 
 **An unrecognised override value is never read as "yes"** — `auto`, empty and garbage all fall
-through to the table. The families are a published, documented table of model-family prefixes, not
-a hidden branch on exact model names.
+through to the probe.
+
+The shipped probe is `jack_cli::sampling_host::RedSquareProbe`: **one** image-only request
+carrying a solid red square, plus a no-image control, cached per `(model, endpoint)` so it is
+resolved once per session rather than once per captcha round. The control is the point — a model
+that reads the word "colour" out of the text and answers anyway is scored as *not* seeing images,
+so a blind model cannot pass by guessing. It needs room to answer: at a small `max_tokens` a
+reasoning model spends the allowance in its scratchpad and returns null content, so the probe asks
+for its own budget instead of inheriting a tight one.
+
+**A failed probe is never read as "yes".** No provider, a network failure, or an unreadable answer
+all produce `Unknown`, and `Unknown` refuses the request — the same fail-closed rule as a measured
+`TextOnly`.
 
 **What each answer does:**
 
@@ -188,4 +197,6 @@ to drive Jack's tool set, and volunteering it would be a privilege escalation.
 - **Sampling over SSE/HTTP transports** — the router lives in the stdio transport, which is the one
   Squire uses. The remote transports are unchanged.
 - **`roots/list` and `elicitation/create`** are answered `-32601`, not implemented.
-- **No live per-model probe** (§6): the table plus the override is all there is today.
+- **The probe is one image and one control.** It does not establish everything a vision endpoint
+  might support (multiple images, unusual MIME types, non-base64 sources); those remain
+  unestablished rather than assumed.

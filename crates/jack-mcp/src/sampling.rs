@@ -53,8 +53,8 @@ pub const SAMPLING_METHOD: &str = "sampling/createMessage";
 
 /// The operator override selecting whether the configured model can take image blocks (#561).
 ///
-/// `yes`/`images` forces [`VisionSupport::Images`]; `no`/`text` forces [`VisionSupport::TextOnly`];
-/// anything else (`auto`, unset, a typo) falls through to the data table, so an unreadable override
+/// `yes`/`images` forces [`VisionSupport::Images`]; `no`/`text` forces the text-only answer;
+/// anything else (`auto`, unset, a typo) falls through to the probe, so an unreadable override
 /// never silently claims vision it does not have.
 pub const VISION_ENV_KEYS: &[&str] = &["JACK_SAMPLING_VISION"];
 
