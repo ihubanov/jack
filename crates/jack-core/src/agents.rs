@@ -1518,8 +1518,45 @@ impl SpawnedAgents {
 /// jack-core stays runtime-agnostic: this trait names no executor.
 pub trait BackgroundDispatcher: Send + Sync {
     /// Start `job.child` running in the background. Returns immediately (does not await the child).
-    fn dispatch(&self, job: BackgroundJob);
+    ///
+    /// #563: `Err` means the job was **not** started — the executor refused it (a full pool, a
+    /// shut-down runtime, a thread that could not be created). `spawn_background` turns that into a
+    /// visible, `is_error` tool result and closes the task row, because the alternative is what the
+    /// fleet observed: the lead told the model a child was in flight, the child never ran, and the
+    /// turn ended with a "dispatching N sub-agents" line describing work that did not exist.
+    ///
+    /// A dispatcher that starts the job returns `Ok(())` **even though the child may still die
+    /// later**. A failure *after* the start is a child outcome, not a dispatch failure: it is
+    /// reported through the job's [`NotificationChannel`] and closed by `TaskExitGuard` (#462), and
+    /// conflating the two would tell the lead a spawn failed when it did not.
+    fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError>;
 }
+
+/// Why a [`BackgroundDispatcher`] could not start a job (#563).
+///
+/// Deliberately a small, owned type rather than a boxed error: the only consumer is a tool result
+/// the model reads, so the requirement is a human-readable reason, not a source chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchError {
+    reason: String,
+}
+
+impl DispatchError {
+    /// Name the reason the job was refused, in the model's terms (what did not start, and why).
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for DispatchError {}
 
 /// One unit of background work handed to a [`BackgroundDispatcher`].
 pub struct BackgroundJob {
@@ -1860,7 +1897,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         // registry entry is carried on the job so the join can close it.
         self.register_task(&handle.id, &spec, agent_type, true);
         let child = self.factory.build(&spec);
-        dispatcher.dispatch(BackgroundJob {
+        let dispatched = dispatcher.dispatch(BackgroundJob {
             handle: handle.clone(),
             child,
             prompt: spec.prompt.clone(),
@@ -1870,6 +1907,37 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             tasks: self.tasks.clone(),
             tree: self.observer.clone(),
         });
+        // #563: a spawn that never started must NOT be reported as in flight. The tool result below
+        // is the only thing the model sees, so returning the ordinary handle text here is exactly
+        // how a lane came to write "dispatching 2 sub-agents" over no children at all.
+        if let Err(err) = dispatched {
+            // Undo every record the failed dispatch already made, in the order it made them, so the
+            // lead is not left holding a phantom: the registry row is closed `Failed` (it was
+            // registered `Running` above), the tree row is closed, and `SubagentStop` fires — a
+            // `SubagentStart` with no matching stop is the phantom in hook terms.
+            self.finish_task(&handle.id, crate::tasks::TaskStatus::Failed);
+            if let Some(observer) = &self.observer {
+                observer.subagent_finished(&handle.id, false);
+            }
+            let note = format!("background subagent failed to start: {err}");
+            if let Some(hooks) = &self.hooks {
+                hooks.stop(&handle.id, agent_type, None, &note);
+            }
+            return ToolOutput {
+                content: format!(
+                    "The background subagent (\"{}\") did NOT start: {err}. \
+                     No child is running and no report will arrive for it — do not describe it as \
+                     in flight. Retry, or run the work in this turn.",
+                    spec.description
+                ),
+                blocks: None,
+                // No `Spawned` resume record: a spawn that never happened must not reappear as one
+                // when the session resumes.
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
         ToolOutput {
             content: format!(
                 "{} {} (\"{}\"). It runs while you continue; its report \
@@ -3600,8 +3668,20 @@ mod tests {
     }
 
     impl BackgroundDispatcher for StubDispatcher {
-        fn dispatch(&self, job: BackgroundJob) {
+        fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError> {
             self.jobs.lock_ok().push(job);
+            Ok(())
+        }
+    }
+
+    /// #563: a dispatcher whose executor REFUSES the job — a shut-down runtime, a full pool, a
+    /// thread that could not be created. It must be impossible for the lead to claim this child is
+    /// in flight.
+    struct RefusingDispatcher;
+
+    impl BackgroundDispatcher for RefusingDispatcher {
+        fn dispatch(&self, _job: BackgroundJob) -> Result<(), DispatchError> {
+            Err(DispatchError::new("the executor refused the job"))
         }
     }
 
@@ -3737,9 +3817,11 @@ mod tests {
     }
 
     impl BackgroundDispatcher for ThreadDispatcher {
-        fn dispatch(&self, job: BackgroundJob) {
+        fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError> {
             let done = self.done.lock_ok().clone();
-            std::thread::spawn(move || {
+            // #563: a thread that cannot be created is a REFUSED start, not a panic. `Builder::spawn`
+            // returns the OS error, so this seam can say so instead of unwinding.
+            std::thread::Builder::new().spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
                     .expect("a child runtime");
@@ -3778,7 +3860,11 @@ mod tests {
                     terminal: true,
                 });
                 let _ = done.send(report);
-            });
+            })
+            // The handle is deliberately not awaited: starting the thread IS the dispatch, and the
+            // child's own completion reaches the lead through `channel`/the registry (#174).
+            .map(|_join| ())
+            .map_err(|err| DispatchError::new(format!("could not start a child thread: {err}")))
         }
     }
 
@@ -3941,6 +4027,78 @@ mod tests {
         let out = runner.spawn(spec).await;
         assert!(out.is_error);
         assert!(out.content.contains("run_in_background"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_background_spawn_is_a_visible_error_and_leaves_no_phantom() {
+        // #563: the fleet's phantom delegation. A lane wrote "dispatching N sub-agents" while no
+        // child existed: the dispatch was refused and the tool result still said the child was in
+        // flight. Three things must hold when the executor refuses the job.
+        let dispatcher = Arc::new(RefusingDispatcher);
+        let channel = NotificationChannel::new();
+        let tasks = Arc::new(crate::tasks::TaskRegistry::new());
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        })
+        .with_background(dispatcher, channel.clone())
+        .with_task_registry(Arc::clone(&tasks))
+        .with_hooks(seam);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find the bug", "prompt": "look at src/", "run_in_background": true
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        // 1. The model SEES the failure, and is told plainly not to describe the work as in flight.
+        assert!(out.is_error, "a refused spawn must be an error result");
+        assert!(
+            out.content.contains("did NOT start"),
+            "the result must say the child did not start: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(SPAWNED_MARKER),
+            "a refused spawn must never carry the spawned marker: {}",
+            out.content
+        );
+        // ...and no `Spawned` resume record, so a resume cannot resurrect the phantom either.
+        assert!(
+            out.transcript.is_none(),
+            "a refused spawn must not write a Spawned event: {:?}",
+            out.transcript
+        );
+
+        // 2. No registry row is left Running — the lead's worker count must not be held down by a
+        //    child that does not exist.
+        let rows = tasks.snapshot();
+        assert_eq!(rows.len(), 1, "the spawn was registered: {rows:?}");
+        assert_eq!(
+            rows[0].status,
+            crate::tasks::TaskStatus::Failed,
+            "a refused spawn's row must be closed Failed, not left Running"
+        );
+
+        // 3. The hook pair closes: a `SubagentStart` with no `SubagentStop` IS the phantom.
+        let fired = sink.0.lock_ok().clone();
+        let names: Vec<&str> = fired.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["SubagentStart", "SubagentStop"],
+            "the refused spawn must close its start: {names:?}"
+        );
+
+        witness("#563 refused_spawn=visible_error registry=Failed hooks=closed");
     }
 
     #[tokio::test]
