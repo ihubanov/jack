@@ -1357,6 +1357,16 @@ test:
 windows-msvc-check:
   extends: .cargo-job
   stage: test
+  # #309: registry-only restore. This job compiles for `x86_64-pc-windows-msvc` into a target dir of
+  # its own, and no job anywhere writes an msvc `target/` into the shared archive (the sole writer is
+  # `test`, dev profile). So the `target/` half of the restore provably cannot be used here, while
+  # `registry/` can. Same key, same read-only policy.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   rules:
     - changes: *rust-inputs
   script:
@@ -1476,6 +1486,19 @@ export-test-compile:
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
+  # #309: restore ONLY the registry, not `target/`. There is a single cargo archive (default,
+  # `paths: [.cargo/registry/, target/]`) shared by ~18 cargo jobs whose compilers are mutually
+  # incompatible — this one runs rustc 1.86, while the sole writer (`test`, main push only) leaves a
+  # `target/` built by the 1.9x dev profile. A `target/` from a different rustc has a different
+  # metadata hash, so none of it can be reused: this job paid the multi-GB restore and threw the
+  # `target/` half away. `registry/` IS toolchain-agnostic and still gets restored. Same key, same
+  # read-only policy — this narrows what is downloaded and changes nothing this job proves.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
   # of the MANIFEST + dependency TREE, so it only needs re-proving when those move. It is NOT gated
   # away on crate changes: this is a correctness gate and must run whenever its inputs can have
@@ -1523,6 +1546,14 @@ msrv-floor:
 msrv-tightness:
   stage: test
   image: rust:1.85-bookworm
+  # #309: registry-only restore, for the same reason as `msrv-floor` — this job runs rustc 1.85, so
+  # the dev-profile `target/` in the shared archive is unusable here. See the note there.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
   # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
   # gating. Still a correctness gate: it runs on the default branch and on any manifest/crate change.
@@ -2534,6 +2565,15 @@ build:
   # and then canceled, never RUN. This job exists only when a release input changes, so a docs-only
   # push still cancels freely.
   interruptible: false
+  # #309: registry-only restore. This is the musl `--release` build, so the dev-profile `target/` in
+  # the shared archive cannot be reused here either; `registry/` still is. Narrowing the restore does
+  # NOT touch what this job proves or publishes — see `artifacts:` below, unchanged.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on a TAG
   # (a release always builds) and whenever a packaging/dependency/crate input changes — NOT on a
   # docs-only or ops-only merge, even on the default branch: the supervisor measured ~96 jobs of
