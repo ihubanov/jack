@@ -5994,9 +5994,11 @@ fn thinking_lines(
         // #358: one dim line, not a row per `⋯`. The duration is what the operator asked for
         // (`▸ thought 42s`); the line count it replaced is no longer interesting, and the whole
         // block is one click or `tab`+`enter` away.
-        let secs = elapsed.map_or(0.0, |e| e.as_secs_f64());
+        // #295 span form: a long reasoning block says `2m03s`, not `123s` — the same span the
+        // status row and the tool cards beside it draw. Sub-minute pills keep the `42s` shape.
+        let span = crate::status::fmt_span(elapsed.map_or(0.0, |e| e.as_secs_f64()), 0);
         return vec![Line::from(Span::styled(
-            format!("  {THINK_GLYPH} thought {secs:.0}s"),
+            format!("  {THINK_GLYPH} thought {span}"),
             style,
         ))];
     }
@@ -7053,6 +7055,26 @@ mod tests {
             3,
             "expanding must show every reasoning line (#358)"
         );
+    }
+
+    /// #295: a long reasoning block names its span the way the status row and the tool cards do.
+    /// Before this a pill read `300s` while the call card beside it read `300.4s` and the live row
+    /// `5m00s` — one span, three shapes. The sub-minute `42s` shape is pinned above.
+    #[test]
+    fn a_long_thought_names_its_span_in_the_minute_form() {
+        let theme = Theme::dark();
+        let collapsed = thinking_lines(
+            "thinking",
+            true,
+            &theme,
+            Some(std::time::Duration::from_millis(300_400)),
+        );
+        let rendered: String = collapsed[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered, format!("  {THINK_GLYPH} thought 5m00s"));
     }
 
     /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
