@@ -444,10 +444,10 @@ struct Cli {
     // #329: OPT-IN wall-clock bound on a `-p` run, sibling of `--max-turns` and its twin in
     // intent: absent — the shipped default — the run is unbounded, so the R5 contract ("Ctrl-C is
     // the operator's escape", `turn.rs`) and every existing invocation keep the behaviour they
-    // have today. HIDDEN like the other test-only surfaces (#56) because it asserts NOTHING about
-    // the reference CLI: it is Jack's own escape for a driven deployment, and an unobserved flag
-    // must not enter `--help` (the §3 surface is pinned). A run that hits the bound is a FAILURE
-    // and exits non-zero — an elapsed deadline is not an answer.
+    // have today. HIDDEN like the other test-only surfaces (#56) because no observation pins it: it
+    // is Jack's own escape for a driven deployment, and an unobserved flag must not enter `--help`
+    // (the §3 surface is pinned). A run that hits the bound is a FAILURE and exits non-zero — an
+    // elapsed deadline is not an answer.
     #[arg(long = "timeout", value_name = "secs", hide = true)]
     timeout: Option<u32>,
 
