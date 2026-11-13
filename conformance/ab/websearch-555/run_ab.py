@@ -70,9 +70,22 @@ import zlib
 DEFAULT_ENDPOINT = "http://127.0.0.1:8477"
 
 # §3: Google primary; Bing, Brave, DuckDuckGo in that order. Deterministic order, not a set.
+#
+# Google gets `&udm=14`, and that is NOT cosmetic — it is the one URL the product submits
+# (`crates/jack-tools/src/websearch.rs::query_url`). Without it Google answers on the AI /
+# "results from the web" surface, which does not apply `site:` at all: a pinned query came back
+# entirely off-site while the search box still showed the operator. Measured on REAL Chrome 157
+# (detached, not Chrome for Testing) on the Jetson, same query, same profile, only this variable:
+#
+#     site:docs.kernel.org cgroup   bare  -> 0/5 on-target (serverwatch.com, nhimg.org, …)
+#                                   udm=14 -> 5/5 on-target (docs.kernel.org ×5)
+#
+# This instrument used to submit the BARE url, so its operator rows were measured against a
+# surface the product never uses — which is precisely why `site:` looked "ignored in automation".
+# An A/B that asks a different question than the product is measuring a different product.
 ENGINES = ("google", "bing", "brave", "duckduckgo")
 ENGINE_URLS = {
-    "google": "https://www.google.com/search?q={q}",
+    "google": "https://www.google.com/search?q={q}&udm=14",
     "bing": "https://www.bing.com/search?q={q}",
     "brave": "https://search.brave.com/search?q={q}",
     "duckduckgo": "https://duckduckgo.com/?q={q}",
@@ -1039,14 +1052,30 @@ def self_test():
     op = 'site:docs.kernel.org "memory.max" cgroup v2'
     sent = engine_url("google", op)
     check("a space is a single `+`, never an encoded one", "%2B" not in sent)
-    check("the query round-trips to the exact string the model wrote",
-          urllib.parse.unquote_plus(sent.split("q=", 1)[1]) == op)
+
+    def q_of(url):
+        """The `q` parameter as the engine receives it, decoded.
+
+        Parsed properly rather than `split("q=")[1]`: Google's URL carries `&udm=14` after `q`, so
+        a naive split returns `… cgroup v2&udm=14` and the round-trip check fails on the parameter
+        instead of the query. `parse_qs` also makes this independent of parameter order, which is
+        exactly what a round-trip assertion should be.
+        """
+        return (urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("q") or [""])[0]
+
+    check("the query round-trips to the exact string the model wrote", q_of(sent) == op)
     check("`site:` survives encoding", "site%3Adocs.kernel.org" in sent)
     check("a quoted phrase survives encoding", "%22memory.max%22" in sent)
     check("every operator form survives",
-          urllib.parse.unquote_plus(engine_url("google", 'x filetype:pdf -site:a.com "b c" '
-                                                         'intitle:d before:2024-01-01').split("q=", 1)[1])
+          q_of(engine_url("google", 'x filetype:pdf -site:a.com "b c" '
+                                     'intitle:d before:2024-01-01'))
           == 'x filetype:pdf -site:a.com "b c" intitle:d before:2024-01-01')
+    # The instrument must ask Google the SAME url the product does. It did not: it submitted the
+    # bare url while `websearch.rs::query_url` sends `&udm=14`, and on real Chrome 157 that is the
+    # difference between a `site:` query returning 0/5 on-target results and 5/5. An A/B that asks
+    # a different question than the product measures a different product.
+    check("Google is submitted with `udm=14`, exactly as the product does",
+          "udm=14" in sent)
     # The REPAIR path had its own copy of the encoder, so fixing `engine_url` left
     # `navigate_serp` still double-encoding — and it only runs on a failed first attempt, so a
     # green run would never have shown it. Pinned by source inspection because navigate_serp
