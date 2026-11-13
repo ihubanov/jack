@@ -219,18 +219,16 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     };
     let store = crate::plugin_install::Store::at(&crate::config_home());
     let outcome: Result<String, String> = match cmd {
-        PluginCommand::Install { rest } => {
-            one_argument(rest, "plugin").and_then(|name| crate::plugin_install::install(&store, &name))
-        }
+        PluginCommand::Install { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::install(&store, &name)),
         PluginCommand::Uninstall { rest } => one_argument(rest, "plugin")
             .and_then(|name| crate::plugin_install::uninstall(&store, &name)),
-        PluginCommand::Update { rest } => {
-            one_argument(rest, "plugin").and_then(|name| crate::plugin_install::update(&store, &name))
-        }
+        PluginCommand::Update { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::update(&store, &name)),
         PluginCommand::List { .. } => crate::plugin_install::list(&store),
-        PluginCommand::Marketplace { cmd: None } => Err(
-            "`plugin marketplace` needs a subcommand: add, list, remove or update".to_string(),
-        ),
+        PluginCommand::Marketplace { cmd: None } => {
+            Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
+        }
         PluginCommand::Marketplace { cmd: Some(market) } => match market {
             MarketplaceCommand::Add { rest } => marketplace_add(rest, &store),
             MarketplaceCommand::List { .. } => crate::plugin_install::marketplace_list(&store),
@@ -295,7 +293,10 @@ fn split_flags(rest: &[String], known: &[&str]) -> Result<(Vec<String>, Vec<Stri
 }
 
 /// `plugin marketplace add <location> [<id>]` (#159 §2.1).
-fn marketplace_add(rest: &[String], store: &crate::plugin_install::Store) -> Result<String, String> {
+fn marketplace_add(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
     let (positional, _) = split_flags(rest, &[])?;
     match positional.as_slice() {
         [] => Err(

@@ -418,7 +418,7 @@ fn select_source<'a>(
     }
 }
 
-/// Read one source's catalog. A `dir` source reads `<location>/.claude-plugin/marketplace.json`;
+/// Read one source's catalog. A `dir` source reads the manifest directory's catalog file;
 /// `https` is refused by name (declared non-coverage, spec §11).
 fn catalog_of(source: &SourceRecord) -> Result<plugin_interop::InteropCatalog, String> {
     match source.kind.as_str() {
@@ -500,8 +500,8 @@ fn payload_digest(root: &Path) -> Result<String, String> {
     for (relative, path) in payload_files(root)? {
         buffer.extend_from_slice(relative.as_bytes());
         buffer.push(0);
-        let bytes = std::fs::read(&path)
-            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         buffer.extend_from_slice(&bytes);
         buffer.push(0);
     }
@@ -692,7 +692,9 @@ pub fn uninstall(store: &Store, raw: &str) -> Result<String, String> {
         .clone();
 
     // #160 §5: all versions of that plugin, not only the pinned one.
-    let plugin_dir = cache_root(&store.home).join(&entry.source).join(&entry.name);
+    let plugin_dir = cache_root(&store.home)
+        .join(&entry.source)
+        .join(&entry.name);
     if plugin_dir.exists() {
         std::fs::remove_dir_all(&plugin_dir)
             .map_err(|err| format!("cannot remove {}: {err}", plugin_dir.display()))?;
@@ -710,10 +712,7 @@ pub fn uninstall(store: &Store, raw: &str) -> Result<String, String> {
 
     installed.remove(&key);
     store.write_installed(&installed)?;
-    Ok(format!(
-        "uninstalled {key} ({})",
-        entry.version
-    ))
+    Ok(format!("uninstalled {key} ({})", entry.version))
 }
 
 /// `plugin update <name>[@<source-id>]` (#160 §4).
@@ -832,9 +831,8 @@ pub fn marketplace_add(store: &Store, location: &str, id: Option<&str>) -> Resul
         ));
     }
     let root = Path::new(location);
-    let catalog = plugin_interop::read_catalog(root).map_err(|err| {
-        format!("`{location}` is not a marketplace: {err}")
-    })?;
+    let catalog = plugin_interop::read_catalog(root)
+        .map_err(|err| format!("`{location}` is not a marketplace: {err}"))?;
 
     // A source must not be under the config home: that would be a self-referential install (#159
     // §2.2).
@@ -956,7 +954,10 @@ pub fn marketplace_update(store: &Store, id: Option<&str>) -> Result<String, Str
             match source.snapshot.iter().find(|(old, _)| old == name) {
                 None => changes.push(format!(
                     "+ {name}{}",
-                    version.as_deref().map(|v| format!(" {v}")).unwrap_or_default()
+                    version
+                        .as_deref()
+                        .map(|v| format!(" {v}"))
+                        .unwrap_or_default()
                 )),
                 Some((_, Some(old))) if Some(old) != version.as_ref() => changes.push(format!(
                     "~ {name} {old} -> {}",
@@ -1064,10 +1065,8 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let path = std::env::temp_dir().join(format!(
-                "jack-plugin-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("jack-plugin-{tag}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&path).expect("scratch");
             Self(path)
         }
@@ -1105,8 +1104,11 @@ mod tests {
         )
         .expect("manifest");
         std::fs::create_dir_all(plugin_root.join("skills").join("demo")).expect("skills");
-        std::fs::write(plugin_root.join("skills").join("demo").join("SKILL.md"), "body")
-            .expect("skill");
+        std::fs::write(
+            plugin_root.join("skills").join("demo").join("SKILL.md"),
+            "body",
+        )
+        .expect("skill");
         if with_commands {
             std::fs::create_dir_all(plugin_root.join("commands")).expect("commands");
             std::fs::write(plugin_root.join("commands").join("go.md"), "body").expect("command");

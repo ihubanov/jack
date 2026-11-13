@@ -1,6 +1,6 @@
 //! The plugin-format interop reader (#159/#160, operator ruling 2026-11-13).
 //!
-//! Jack installs, updates and uninstalls plugins published in the Claude Code plugin format, from
+//! Jack installs, updates and uninstalls plugins published in the vendor plugin format, from
 //! that format's marketplace sources. Spec: `docs/spec/plugins/plugin-format-interop.md`;
 //! fixture: `conformance/fixtures/plugins/plugin-format-interop.txt`.
 //!
@@ -31,7 +31,7 @@ pub const INTEROP_PLUGIN_FILE: &str = "plugin.json";
 ///
 /// Gated with its only reader: MCP bridging lives in `turn.rs`, itself behind `live-transport`
 /// because `jack-mcp` is an optional dependency. The identifier is still the captured one — the
-/// file name a Claude-format plugin writes is not ours to rename.
+/// file name that format writes is not ours to rename.
 #[cfg(feature = "live-transport")]
 pub const INTEROP_MCP_FILE: &str = ".mcp.json";
 
@@ -185,9 +185,7 @@ fn parse_entry_source(entry: &serde_json::Value, index: usize) -> Result<EntrySo
         Some(serde_json::Value::String(path)) if !path.trim().is_empty() => {
             Ok(EntrySource::Relative(path.trim().to_string()))
         }
-        Some(serde_json::Value::String(_)) => {
-            Err(format!("plugins[{index}].source is empty"))
-        }
+        Some(serde_json::Value::String(_)) => Err(format!("plugins[{index}].source is empty")),
         Some(serde_json::Value::Object(map)) => {
             let url = map
                 .get("url")
@@ -304,7 +302,7 @@ pub fn read_mcp_config(root: &Path) -> Result<serde_json::Map<String, serde_json
 /// Implemented here rather than pulled in as a dependency: the digest is a non-security-critical
 /// integrity check, and adding a crate would edit the root manifest's third-party pin set — the edit
 /// that flips the m8 release-surface staleness gate. The known-answer tests below are the proof it is
-/// correct, and they are why this is not an unverified reimplementation.
+/// correct, and they are why this is not an unverified stand-in.
 pub fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex(&sha256(bytes)))
 }
@@ -416,8 +414,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    // Cast each arm, not the `if`: `if .. {} else {} as u32` would cast only the else branch.
-    let m: u32 = if mp < 10 { (mp + 3) as u32 } else { (mp - 9) as u32 }; // [1, 12]
+                                                   // Cast each arm, not the `if`: `if .. {} else {} as u32` would cast only the else branch.
+    let m: u32 = if mp < 10 {
+        (mp + 3) as u32
+    } else {
+        (mp - 9) as u32
+    }; // [1, 12]
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
@@ -431,9 +433,8 @@ mod tests {
 
     #[test]
     fn parses_the_observed_catalog_shape() {
-        let body = catalog(
-            r#"{"name":"squire","source":"./plugin","version":"0.9.3","description":"d"}"#,
-        );
+        let body =
+            catalog(r#"{"name":"squire","source":"./plugin","version":"0.9.3","description":"d"}"#);
         let parsed = parse_catalog(&body).expect("parses");
         assert_eq!(parsed.name, "squire");
         assert_eq!(parsed.plugins.len(), 1);

@@ -101,8 +101,8 @@ mod plugin_cmd;
 // home. UNCONDITIONAL — std + serde_json only, so the default rustc-1.87 build stays green. Its
 // clean-room exception is confined to the reader: the captured on-disk names by which a plugin and
 // a marketplace are recognised, and nothing of how another product behaves.
-mod plugin_interop;
 mod plugin_install;
+mod plugin_interop;
 // The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
 // UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
 // the default rustc-1.87 build stays green.
