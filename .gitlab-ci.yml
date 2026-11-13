@@ -442,6 +442,43 @@ worktree-gc-gate:
     - python3 conformance/gates/worktree-gc/check.py --self-test
     - python3 conformance/gates/worktree-gc/check.py
 
+# The LIVE half of #550: the gate above grades a MODEL and a text page, so on its own it would stay
+# green while the shipped command did not exist — the capability-present / surface-absent family.
+# This job builds the real binary and drives it through `check.py --cmd`, which runs every mode
+# against a throwaway repo with DRYRUN unset and fails if a dry run changes the worktree list or
+# refs/heads. It also proves the sweep stays out of `--help` (it is a hidden maintenance verb).
+worktree-gc-live:
+  extends: .cargo-job
+  stage: test
+  # No persisted cache: this job exists to prove the SWEEP works, not to keep a warm target/.
+  cache: { key: "worktree-gc-live", paths: [] }
+  rules:
+    - changes:
+        - "crates/jack-cli/**/*"
+        - "conformance/gates/worktree-gc/**/*"
+        - "docs/spec/agents/worktree-gc.md"
+        - ".gitlab-ci.yml"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    # `git` is already in rust:1-bookworm but python3 is NOT; the gate is python, so install it.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
+    # The shim refuses to run without JACK_BIN, so the binary must exist before the audit — assert it
+    # explicitly rather than let the gate report a harness-only PASS.
+    - cargo build -p jack-cli
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "worktree-gc-live: no binary at target/debug/jack — refusing a harness-only PASS" >&2
+        exit 1
+      fi
+    # Hidden surface: the sweep is fleet maintenance, not user-facing CLI, so `--help` must not
+    # list it. A visible verb here would break the pinned command surface.
+    - |
+      if "$CI_PROJECT_DIR/target/debug/jack" --help 2>&1 | grep -q "worktree-gc"; then
+        echo "worktree-gc-live: 'worktree-gc' is visible in --help — it must stay hidden" >&2
+        exit 1
+      fi
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" python3 conformance/gates/worktree-gc/check.py --cmd "$CI_PROJECT_DIR/conformance/gates/worktree-gc/jack-sweep"
+
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description (and it is evaluated against the MERGE COMMIT GitLab generates
 # from the MR), so a closing keyword next to an issue reference auto-closes that issue on merge,
