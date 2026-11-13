@@ -1413,6 +1413,13 @@ pub struct Agent {
     /// path would have no judge at all, and a test of the gate would pass while gating nothing.
     /// With both off it stays unarmed, so the turn path is byte-identical to before #549.
     dynmem_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #549: the sufficiency gate switch, resolved **once** at construction from
+    /// `JACK_DYN_MEM_SUFFICIENCY_GATE` (default OFF). A field rather than a per-fold env read for
+    /// two reasons: a process that changed its environment mid-session must not start and stop
+    /// gating partway through a turn, and the resolved value is what the contract's verdict tests
+    /// can drive directly — a gate whose only input is the global environment is exactly as
+    /// untestable as the `--debug`-conditioned one #549 §2.2 removed.
+    sufficiency_gate: bool,
     /// #297: the between-attempt sleeper for a transient model-call failure. A function pointer,
     /// not a trait object: the production default is the runtime-agnostic thread sleep, and a
     /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
@@ -1537,6 +1544,7 @@ impl Agent {
             report_back_gate: None,
             dynmem_debug: None,
             dynmem_judge: None,
+            sufficiency_gate: jack_dynmem::sufficiency_gate_enabled(),
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
             dispatch_state: DispatchState::default(),
@@ -1913,10 +1921,7 @@ impl Agent {
         // #549: ...**or** when the sufficiency gate is switched on. The gate needs the judge even
         // with no debug sink: the sink governs where a verdict is *reported*, never whether it is
         // *consulted* (spec §2.2). A gate that only exists under `--debug` is not a gate.
-        if Self::sufficiency_judge_armed(
-            sink_path.is_some(),
-            jack_dynmem::sufficiency_gate_enabled(),
-        ) {
+        if Self::sufficiency_judge_armed(sink_path.is_some(), agent.sufficiency_gate) {
             agent.dynmem_judge = Some(judges.transport());
         }
         agent
@@ -4755,10 +4760,7 @@ impl Agent {
         // continuing fold is already vouched for by the verdict that let the prefix be built
         // (#434), and a sub-agent fold is not judged (#346). With the flag off this is skipped
         // entirely and the turn path is byte-identical to #225.
-        let gate_verdict = if plan.engage
-            && thread.is_main()
-            && jack_dynmem::sufficiency_gate_enabled()
-        {
+        let gate_verdict = if plan.engage && thread.is_main() && self.sufficiency_gate {
             // Judge the attachment the model WOULD be shown — the freshly built one, or the cached
             // prefix a refold would reuse — so the verdict is about real bytes, not a stand-in.
             let attachment = prefix
@@ -12584,6 +12586,158 @@ mod tests {
         ) -> Option<std::collections::BTreeMap<String, f64>> {
             None
         }
+    }
+
+    /// #549 spec §3.1 — the gate driven through **all three** verdicts with the doubles already in
+    /// this module, asserting on the assembled request. No network, no model call.
+    ///
+    /// The load-bearing half is the *absent* column. A refused fold's wire bytes differ from a
+    /// legitimately unfolded request only by the stale prefix, so "no `<recalled-memory>` after an
+    /// insufficient or unmeasured verdict" is the assertion that can actually fail; and the oldest
+    /// message (`ANCIENT-ASK`) is the positive half — it must survive a refusal and be released by
+    /// a fold.
+    ///
+    /// **What makes this red:** read the verdict after `fold_history` commits (the #225 shape) and
+    /// the insufficient arm keeps the folded request; treat `None` as consent and the unmeasured
+    /// arm folds; drop the gate and the insufficient arm folds.
+    #[test]
+    fn the_sufficiency_gate_keeps_the_full_history_unless_the_judge_says_sufficient() {
+        struct OneHitRecall;
+        impl jack_dynmem::RecallDeps for OneHitRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:1".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        /// A transcript well past the 16k fold budget, so the gate has a real fold to refuse.
+        fn over_budget_history() -> Vec<Message> {
+            let read = "filler line that stands in for a large file read\n".repeat(120);
+            let mut history = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "ANCIENT-ASK: the oldest turn in this session".into(),
+                }],
+                is_meta: false,
+            }];
+            for i in 0..12 {
+                let id = format!("read-{i}");
+                history.push(Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: id.clone(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "report.md" }),
+                    }],
+                    is_meta: false,
+                });
+                history.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: Value::String(read.clone()),
+                        tool_use_result: None,
+                        is_error: false,
+                    }],
+                    is_meta: false,
+                });
+            }
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "now summarise the twelve reports".into(),
+                }],
+                is_meta: false,
+            });
+            history
+        }
+
+        /// The gate armed with a scripted judge. `context_window` is pinned (#385) so this fixture
+        /// keeps the 16k budget the history above is sized against.
+        fn armed_agent(judge: Arc<dyn jack_dynmem::JudgeTransport>) -> Agent {
+            let mut agent = Agent::new(
+                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    session_id: Some("sess-549-gate".into()),
+                    context_window: Some(32_000),
+                    ..Default::default()
+                },
+            );
+            agent.recall = Some(Box::new(OneHitRecall));
+            agent.sufficiency_gate = true;
+            agent.dynmem_judge = Some(judge);
+            agent
+        }
+
+        fn has_recalled_block(out: &[Message]) -> bool {
+            out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            })
+        }
+        fn carries_ancient(out: &[Message]) -> bool {
+            out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("ANCIENT-ASK"))
+                })
+            })
+        }
+
+        // (1) SUFFICIENT — the recalled block is present and the fold released the oldest turn.
+        let sufficient = armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&over_budget_history());
+        assert!(
+            has_recalled_block(&sufficient),
+            "a sufficient verdict must permit the fold: the recalled attachment is carried"
+        );
+        assert!(
+            !carries_ancient(&sufficient),
+            "a committed fold must release the oldest turn; carrying it means nothing folded and \
+             the other assertions here are vacuous"
+        );
+
+        // (2) INSUFFICIENT — the full history, unmarked. The oldest turn is still there.
+        let insufficient =
+            armed_agent(Arc::new(FixedJudge(0.1))).request_messages(&over_budget_history());
+        assert!(
+            !has_recalled_block(&insufficient),
+            "an insufficient verdict MUST NOT fold — a recalled block here is the single failure \
+             this page prohibits"
+        );
+        assert!(
+            carries_ancient(&insufficient),
+            "an insufficient verdict keeps the full context, including the oldest turn"
+        );
+
+        // (3) UNMEASURED — identical to insufficient. A check that did not happen is not a pass.
+        let unmeasured =
+            armed_agent(Arc::new(UnreachableJudge)).request_messages(&over_budget_history());
+        assert!(
+            !has_recalled_block(&unmeasured),
+            "None (unreachable/timeout) MUST NOT fold — an unmeasured verdict is not consent"
+        );
+        assert!(
+            carries_ancient(&unmeasured),
+            "an unmeasured verdict keeps the full context"
+        );
     }
 
     fn text_turn(text: &str) -> Vec<Event> {
