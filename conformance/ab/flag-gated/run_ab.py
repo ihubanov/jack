@@ -60,6 +60,10 @@ TURN_KINDS = ("plant", "filler", "probe")
 #: the tree treats as off; writing `FLAG=0` would be a *different* env, and a weaker test.
 FALSY_UNSET = ("", "0", "false", "no", "off")
 
+#: Jack's own name for the config directory. It is also where Jack bootstraps its SAGE node, so it
+#: is the store-location knob: an inherited value means both arms read one store.
+CONFIG_DIR_ENV = "JACK_CONFIG_DIR"
+
 
 # --------------------------------------------------------------------------- io helpers
 def now() -> str:
@@ -464,6 +468,12 @@ def cmd_run(args):
     # Scrub any inherited value of the flag so the control is genuinely absent.
     for name in (args.flag,) + tuple(KNOWN_FLAGS):
         base_env.pop(name, None)
+    # Scrub the inherited config dir too. JACK_CONFIG_DIR decides where the SAGE store lives, so
+    # inheriting one hands every arm and every session the SAME store — and a store that persists
+    # across runs is a store that already holds the answers. Observed: a run read back a port that
+    # appears in no fixture, and saw "two committed" copies of the same record, because earlier
+    # runs had written there. The harness owns this path (env_with_store) and nothing inherits it.
+    base_env.pop(CONFIG_DIR_ENV, None)
 
     env_a, env_b, diff = build_arm_envs(base_env, args.flag, args.arm)
     assert_single_variable(env_a, env_b, args.flag)
@@ -675,6 +685,48 @@ class HeldSession:
         return self.proc.returncode
 
 
+def state_dir_for(run_dir, session):
+    """Where one session's Jack state (and therefore its SAGE store) lives.
+
+    Per **session**, not per arm and not per run. A store shared between sessions is a store in
+    which session 1's writes are session 2's starting conditions; a fixture that replays several
+    long sessions is only comparable if each one starts from nothing.
+    """
+    return os.path.join(run_dir, "state", session)
+
+
+def env_with_store(env, run_dir, session):
+    """`env` with a private, freshly-created config dir for this session.
+
+    Jack bootstraps its own SAGE node inside whatever `JACK_CONFIG_DIR` names, so pointing it at a
+    new directory is what gives the session an empty store. The directory is created but never
+    emptied here: reusing a dir is the bug this exists to prevent, not a convenience.
+    """
+    out = dict(env)
+    out[CONFIG_DIR_ENV] = state_dir_for(run_dir, session)
+    os.makedirs(out[CONFIG_DIR_ENV], exist_ok=True)
+    return out
+
+
+def trust_workspace(jack, env, cwd):
+    """Best-effort `--trust-workspace` in a fresh config dir.
+
+    A new config dir trusts nothing, and Jack refuses to start a session in an untrusted
+    directory. Best-effort because an already-trusted cwd exits non-zero without being an error.
+    """
+    try:
+        subprocess.run(
+            [jack, "--trust-workspace"],
+            env=env,
+            cwd=cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
     results_path = os.path.join(run_dir, "results.jsonl")
     turns_path = os.path.join(run_dir, "turns.jsonl")
@@ -687,7 +739,11 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
         session = rec["session"]
         stderr_path = os.path.join(run_dir, "logs", f"{session}.stderr")
         debug_path = os.path.join(run_dir, "logs", f"{session}.debug")
-        sess = HeldSession(jack, env, os.getcwd(), stderr_path, debug_path, jack_args)
+        # Each session gets its own empty SAGE store, so a later session never starts from an
+        # earlier one's writes (#456's whole measurement is "what does recall return now").
+        sess_env = env_with_store(env, run_dir, session)
+        trust_workspace(jack, sess_env, os.getcwd())
+        sess = HeldSession(jack, sess_env, os.getcwd(), stderr_path, debug_path, jack_args)
         outputs = {}
         try:
             for turn in rec["turns"]:
