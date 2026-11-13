@@ -60,6 +60,10 @@ pub mod done;
 pub mod edges;
 pub mod embed;
 pub mod groups;
+/// #545 layer 3: the **resolver** — redeeming a recall id back to the bytes it replaced, verbatim.
+/// Same crate and same gating rationale as [`recall`]: no provider type appears here, so the
+/// redeem path is unit-testable without the `provider-msg` adapter.
+pub mod handle;
 pub mod hybrid;
 pub mod judge;
 /// #455: the debug-only request capture that unblocks the bundled-Hunch bump — one JSONL line per
@@ -95,6 +99,10 @@ pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use groups::{
     head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,
     MAX_OBJECTIVES, REFERENT_OVERLAP_TH, SUPPRESS_TURNS, SWITCH_MARGIN,
+};
+pub use handle::{
+    looks_like_handle, malformed_id_message, redeem as redeem_recall, render_redeemed, Redeemed,
+    RECALL_TOOL_NAME,
 };
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{

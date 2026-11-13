@@ -1382,6 +1382,12 @@ pub struct Agent {
     /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
     /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
     fold_cache: Mutex<jack_dynmem::FoldCache<Message>>,
+    /// #545 layer 2: the turn's **shed store** — where a released tool payload's original bytes go,
+    /// keyed by the recall id its stub names. One per `Agent`, so a handle stays redeemable for as
+    /// long as the stub sits in the history. Disk-spooled by default: `#277` releases a payload to
+    /// stop retaining it, and a RAM store would free nothing (see [`jack_dynmem::RecallStore`]).
+    /// Lazily built, because `Agent::new` has no config home to point a spool at.
+    recall_shed: std::sync::OnceLock<jack_dynmem::RecallStore>,
     /// #220 slice 3 (#235): the dynmem **write** seam — the store recorder. `None` until
     /// [`Self::with_dynmem_store`] arms it. Main-thread only (invariant 1): a sub-agent never writes
     /// the user's store. Shares the recall source's memory, so a chunk written this session is
@@ -1527,6 +1533,7 @@ impl Agent {
             prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
+            recall_shed: std::sync::OnceLock::new(),
             sink: None,
             thread_state: None,
             thread_judge: None,
@@ -1714,6 +1721,35 @@ impl Agent {
     pub fn with_dynmem_recall(mut self, store: crate::dynmem::DynmemStore) -> Self {
         self.recall = Some(store.recall_deps(self.recall_scope()));
         self
+    }
+
+    /// #545 layer 2: the turn's shed store, built on first use.
+    ///
+    /// Spooled beside the fold's spill (`<config-home>/dynmem/shed/<pid>-<n>/`), resolved the same
+    /// way [`crate::elide::spill_dir`] resolves `tool-output` — one config home, not two (#153) — and
+    /// not under `/tmp`, which is RAM-backed on this fleet and would defeat the release it serves.
+    /// One directory per process and store, so two sessions never collide on an id (ids are
+    /// content-derived, so the same payload mints the same id in both) and cleanup is one remove.
+    ///
+    /// Falls back to a RAM-backed store when no config home resolves: a release that cannot spool
+    /// must still keep what it shed redeemable, so it loses the memory win rather than the handle.
+    pub(crate) fn shed_store(&self) -> &jack_dynmem::RecallStore {
+        self.recall_shed.get_or_init(|| {
+            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let config = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
+            match home {
+                Some(home) => {
+                    let dir = jack_config::resolve_config_home(config.as_deref(), &home)
+                        .join("dynmem")
+                        .join("shed")
+                        .join(format!("{}-{seq}", std::process::id()));
+                    jack_dynmem::RecallStore::with_dir(dir)
+                }
+                None => jack_dynmem::RecallStore::new(),
+            }
+        })
     }
 
     /// Arm the **dynmem store** (#220 slice 3, #235): both the fold's recall source and the request
@@ -2313,7 +2349,7 @@ impl Agent {
         // release will use, so `pre` and the pass's own accounting are one quantity.
         let pre_bytes = stats_kib
             .map(|_| jack_dynmem::retained_payload_bytes(&messages, limits.stub_head_bytes));
-        let stats = crate::dynmem::release_resident_with(&mut messages, limits);
+        let stats = crate::dynmem::release_resident_into(&mut messages, limits, self.shed_store());
         if let Some(pre) = pre_bytes {
             let line = crate::dynmem::resident_stats_line(stats_kib, pre, stats.after_bytes);
             if let Some(line) = line {
@@ -3097,7 +3133,11 @@ impl Agent {
                     // long turn. Same byte budget and same oldest-first pass as the run-entry
                     // release; `keep_recent` protects the working set the model is using now.
                     if obs.tool_rounds_are_journaled() {
-                        let stats = crate::dynmem::release_resident_with(&mut messages, limits);
+                        let stats = crate::dynmem::release_resident_into(
+                            &mut messages,
+                            limits,
+                            self.shed_store(),
+                        );
                         if stats.evicted_bytes > 0 {
                             jack_provider::debug::log(&format!(
                                 "jack-resident: mid-run evicted={} messages={} after={} turn={}",
@@ -3405,6 +3445,33 @@ impl Agent {
         cancel: Option<&CancelToken>,
         hinted: &mut std::collections::HashMap<String, u32>,
     ) -> ToolOutput {
+        // #545 layer 3: the resolver is served HERE, at the one dispatch seam, against this agent's
+        // own shed store. That is what makes a layer-2 stub redeemable on every launch surface —
+        // one-shot, interactive, sub-agent — with no second wiring path to keep in step.
+        //
+        // It is answered before the permission engine on purpose, and that is the whole reason it
+        // is not a registered tool: redemption is a pure in-memory read of bytes this turn already
+        // had, so it grants no new capability — but `ToolRuntime::invoke` maps `Decision::Ask` to
+        // `Denied` when there is no approver, which is every `-p` turn. Routing a redeem through the
+        // engine would therefore make every shed stub a dead end in exactly the non-interactive
+        // launches where long histories are most likely. A permission rule cannot gate it.
+        //
+        // The removal still does, which is the part that must not be lost: `--disallowed-tools
+        // recall_shed` keeps the name out of `self.tools` (`surface::advertised_tool_definitions`
+        // filters on the removal set), so membership in our own advertised list is the deny test.
+        // A hook or the engine could not otherwise refuse it, because it never reaches them.
+        if name == crate::dynmem::RECALL_SHED_TOOL_NAME {
+            if !self.tools.iter().any(|def| def.name == name) {
+                return ToolOutput {
+                    content: format!("No such tool available: {name}"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                };
+            }
+            return crate::dynmem::recall_shed_tool_output(self.shed_store(), input);
+        }
         // #388: the environment's own guard runs FIRST — a `PreToolUse` hook that refuses this
         // tool outranks every in-process policy (auto-dispatch, the selector). The refusal is a
         // normal `is_error` tool_result, so the model sees the hook's reason and the transcript
@@ -18143,6 +18210,91 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text }
                     if text.contains(crate::preflight::MEMORY_TRUNCATED_TAG)))),
             "nothing was narrowed, so no truncation marker may appear on the wire"
+        );
+    }
+
+    /// #545 layer 3: the resolver is served at the dispatch seam, and the ONE policy that must
+    /// still reach it is a launch removal. The intercept runs before the permission engine (a
+    /// `Decision::Ask` is `Denied` when no approver exists, which is every `-p` turn), so without
+    /// the membership test in `run_tool_guarded` a `--disallowed-tools recall_shed` turn would
+    /// still redeem. This drives both arms through the real seam.
+    #[tokio::test]
+    async fn the_resolver_is_served_by_dispatch_except_when_removed() {
+        use serde_json::json;
+
+        struct UnusedProvider;
+
+        impl Provider for UnusedProvider {
+            fn name(&self) -> &str {
+                "unused"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                Ok(Box::pin(futures_util::stream::empty()))
+            }
+        }
+
+        let agent = Agent::new(Box::new(UnusedProvider), AgentConfig::default());
+        // Seed the AGENT's own store — the same one the dispatch seam reads.
+        let id = agent.shed_store().stash("the shed original");
+
+        // REMOVED arm: `--disallowed-tools` keeps the name out of the advertised list, and the
+        // membership test turns that into the runtime's own "no such tool" wording.
+        let removed = Agent::new(Box::new(UnusedProvider), AgentConfig::default())
+            .with_tools(Vec::new(), Box::new(StubToolRunner::returning("ok")));
+        let mut hint_removed = std::collections::HashMap::new();
+        let refused = removed
+            .run_tool_guarded(
+                "call-1",
+                crate::dynmem::RECALL_SHED_TOOL_NAME,
+                &json!({ "id": id }),
+                None,
+                None,
+                None,
+                &mut hint_removed,
+            )
+            .await;
+        assert!(
+            refused.is_error,
+            "a removed resolver must not redeem: {}",
+            refused.content
+        );
+        assert!(
+            refused.content.contains("No such tool available"),
+            "the refusal uses the runtime's wording: {}",
+            refused.content
+        );
+
+        // ADVERTISED arm: the same id redeems the seeded original verbatim.
+        let served = agent.with_tools(
+            vec![crate::dynmem::recall_shed_tool_definition()],
+            Box::new(StubToolRunner::returning("ok")),
+        );
+        let mut hint_served = std::collections::HashMap::new();
+        let ok = served
+            .run_tool_guarded(
+                "call-1",
+                crate::dynmem::RECALL_SHED_TOOL_NAME,
+                &json!({ "id": id }),
+                None,
+                None,
+                None,
+                &mut hint_served,
+            )
+            .await;
+        assert!(
+            !ok.is_error,
+            "an advertised resolver redeems: {}",
+            ok.content
+        );
+        assert!(
+            ok.content.contains("the shed original"),
+            "the redeemed bytes come back verbatim: {}",
+            ok.content
         );
     }
 }

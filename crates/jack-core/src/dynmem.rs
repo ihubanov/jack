@@ -459,8 +459,9 @@ pub fn store_recall(config_home: impl AsRef<Path>) -> Box<dyn RecallDeps + Send 
 /// #277: bound the **resident** conversation's memory. The fold shrinks the wire with a copy; the
 /// live `Vec<Message>` keeps every past tool result (text, a Read tool's base64 image, a document
 /// Read's transcript-only binary) until the process exits, so RSS climbs per turn. This releases
-/// old payloads to small stubs in place — the full content is already in the session transcript —
-/// and is called at the top of every **run** ([`crate::Agent::run_with`]), after the previous run
+/// old payloads to small stubs in place — and since #545 layer 2 each stub carries a recall id that
+/// redeems its original, so a release is recoverable rather than merely small — and is called at the
+/// top of every **run** ([`crate::Agent::run_with`]), after the previous run
 /// was persisted and before this run adds anything, so no on-disk record is ever stubbed.
 ///
 /// Per **run**, not per turn, is deliberate: the interactive driver persists only the messages a
@@ -476,13 +477,124 @@ pub fn release_resident(messages: &mut [Message]) -> jack_dynmem::ResidentStats 
 }
 
 /// [`release_resident`] with an explicit policy — the seam the `--resident-stats` witness uses to
-/// lower the budget so the release is reachable in a bounded number of prompts. The shipped path
-/// passes [`jack_dynmem::ResidentLimits::default`].
+/// lower the budget so the release is reachable in a bounded number of prompts.
+///
+/// **Measurement seam, not the live path.** It mints a throwaway RAM store, so what it sheds cannot
+/// be redeemed afterwards; that is the right trade for a witness run (it must not litter a spool)
+/// and the wrong one for a turn, which uses [`release_resident_into`] with the agent's own store.
 pub fn release_resident_with(
     messages: &mut [Message],
     limits: jack_dynmem::ResidentLimits,
 ) -> jack_dynmem::ResidentStats {
-    jack_dynmem::evict_resident_payloads(messages, limits)
+    jack_dynmem::evict_resident_payloads(messages, limits, &jack_dynmem::RecallStore::new())
+}
+
+/// The model-facing name of the resolver (#545 layer 3). The stub text names it, so the two must
+/// come from one constant rather than two literals that can drift.
+pub const RECALL_SHED_TOOL_NAME: &str = jack_dynmem::RECALL_TOOL_NAME;
+
+/// The resolver as advertised to the model (#545 layer 3).
+///
+/// Layer 2 made every shed stub name a recall id; without this tool the id is a citation of
+/// something unreachable — the same defect the old "session transcript" stub had, only dressed as a
+/// handle. The description carries the contract the model must not violate: the result is the
+/// original **verbatim**, and an unknown id errors rather than returning nothing.
+#[must_use]
+pub fn recall_shed_tool_definition() -> jack_provider::ToolDefinition {
+    jack_provider::ToolDefinition {
+        name: RECALL_SHED_TOOL_NAME.into(),
+        description: format!(
+            "Redeem a recall id from a shed tool result. When an old tool result has been \
+             replaced by a stub naming a recall id (`{prefix}…`), call this tool with that id to \
+             get the original content back *verbatim*. The result is the exact bytes that were \
+             shed — never a summary. An id this turn never shed is an error naming it, not an \
+             empty result: do not read a failure as 'the original was empty'. Redeem only when \
+             you need the full content; the stub plus the original query usually suffices.",
+            prefix = jack_dynmem::RECALL_ID_PREFIX
+        ),
+        input_schema: serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "id": {
+                    "description": "The recall id exactly as it appears in the stub.",
+                    "type": "string"
+                }
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Redeem a recall id against the session's shed store, verbatim (#545 layer 3).
+///
+/// Returns the [`ToolOutput`] the model sees. The success path hands back the original bytes behind
+/// a one-line locator; the failure paths are loud and say which failure it is, because "unknown id",
+/// "malformed id" and "spool unreadable" need different recoveries from the model.
+///
+/// This lives in core rather than the CLI because the dispatch seam is here
+/// ([`crate::Agent::run_tool_guarded`]) and the store belongs to the agent; the CLI therefore needs
+/// no second wiring path, which is what keeps the resolver working on every launch surface (one-shot,
+/// interactive, and sub-agent) for free.
+#[must_use]
+pub fn recall_shed_tool_output(
+    store: &jack_dynmem::RecallStore,
+    input: &serde_json::Value,
+) -> crate::ToolOutput {
+    let Some(id) = input.get("id").and_then(serde_json::Value::as_str) else {
+        return crate::ToolOutput {
+            content: format!(
+                "InputValidationError: `{RECALL_SHED_TOOL_NAME}` needs a string `id` — the recall \
+                 id printed in the shed stub."
+            ),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+            outcome: None,
+        };
+    };
+    let id = id.trim();
+    if !jack_dynmem::looks_like_handle(id) {
+        return crate::ToolOutput {
+            content: jack_dynmem::malformed_id_message(id),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+            outcome: None,
+        };
+    }
+    match jack_dynmem::redeem_recall(store, id) {
+        Ok(redeemed) => crate::ToolOutput {
+            content: jack_dynmem::render_redeemed(&redeemed),
+            blocks: None,
+            transcript: None,
+            is_error: false,
+            outcome: None,
+        },
+        Err(error) => crate::ToolOutput {
+            content: format!("{RECALL_SHED_TOOL_NAME}: {error}"),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+            outcome: None,
+        },
+    }
+}
+
+/// [`release_resident_into`] against a **caller-owned** store (#545 layer 2).
+///
+/// The release banks every original it sheds, and the handle the model reads must resolve for as
+/// long as the stub sits in the history — which is the session, not the call. So the live turn keeps
+/// the store and hands it here on every pass, and the resolver tool redeems through that same
+/// handle. The convenience form above mints a throwaway RAM store; it stays for callers that only
+/// measure (the `--resident-stats` witness), not for the turn that must be able to redeem.
+pub fn release_resident_into(
+    messages: &mut [Message],
+    limits: jack_dynmem::ResidentLimits,
+    recall: &jack_dynmem::RecallStore,
+) -> jack_dynmem::ResidentStats {
+    jack_dynmem::evict_resident_payloads(messages, limits, recall)
 }
 
 /// The per-process run counter the witness line carries, so one interactive session's samples are
@@ -576,7 +688,11 @@ mod resident_growth_tests {
         let mut per_turn = Vec::with_capacity(TURNS);
         for turn in 0..TURNS {
             history.extend(turn_messages(turn));
-            jack_dynmem::evict_resident_payloads(&mut history, limits);
+            jack_dynmem::evict_resident_payloads(
+                &mut history,
+                limits,
+                &jack_dynmem::RecallStore::new(),
+            );
             per_turn.push(retained_payload_bytes(&history, limits.stub_head_bytes));
         }
         (per_turn, history)
@@ -677,7 +793,11 @@ mod resident_growth_tests {
         let mut per_turn = Vec::with_capacity(TURNS);
         for turn in 0..TURNS {
             history.extend(write_turn(turn));
-            jack_dynmem::evict_resident_payloads(&mut history, limits);
+            jack_dynmem::evict_resident_payloads(
+                &mut history,
+                limits,
+                &jack_dynmem::RecallStore::new(),
+            );
             per_turn.push(retained_payload_bytes(&history, limits.stub_head_bytes));
         }
         per_turn
@@ -1130,6 +1250,99 @@ mod tests {
         eprintln!(
             "WITNESS #303-M1b stored=supersedes badge=superseded-by-newer ordinal={ordinal} of={} conflict_on_either_side=none",
             items.len()
+        );
+    }
+
+    /// #545 layer 3: the resolver's `ToolOutput` path, not just the pure helpers. A shed payload
+    /// redeemed through the dispatch helper comes back `is_error: false` and carries the original
+    /// verbatim; an unknown id comes back `is_error: true` with a message — never an empty success.
+    #[test]
+    fn the_resolver_returns_the_original_verbatim_and_errors_loudly() {
+        let store = jack_dynmem::RecallStore::new();
+        let original = "the full tool result\nwith  spaces and\na second line";
+        let id = store.stash(original);
+
+        let ok = recall_shed_tool_output(&store, &json!({ "id": id }));
+        assert!(
+            !ok.is_error,
+            "a known handle is not an error: {}",
+            ok.content
+        );
+        assert!(
+            ok.content.contains(original),
+            "the original appears verbatim in the result: {}",
+            ok.content
+        );
+
+        let unknown = recall_shed_tool_output(&store, &json!({ "id": "rc-0000000000000000" }));
+        assert!(unknown.is_error, "an unknown id must be an error");
+        assert!(
+            !unknown.content.is_empty(),
+            "an error is never empty content — that is the silent lie the contract forbids"
+        );
+
+        let malformed = recall_shed_tool_output(&store, &json!({ "id": "not-a-handle" }));
+        assert!(malformed.is_error);
+        assert!(
+            malformed.content.contains("16 hex"),
+            "the malformed-id message teaches the shape: {}",
+            malformed.content
+        );
+
+        let missing = recall_shed_tool_output(&store, &json!({}));
+        assert!(
+            missing.is_error,
+            "a missing id is an input-validation error"
+        );
+        assert!(
+            missing.content.contains("InputValidationError"),
+            "the failure is named as a schema problem: {}",
+            missing.content
+        );
+    }
+
+    /// The guard that keeps a layer-2 stub honest: everything the release sheds is redeemable
+    /// through the resolver, using only the id printed in the stub the model actually receives.
+    #[test]
+    fn every_shed_payload_in_a_history_resolves_through_the_resolver() {
+        let store = jack_dynmem::RecallStore::new();
+        let mut history = vec![Message {
+            role: jack_provider::Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: json!([{ "type": "text", "text": "R".repeat(64 * 1024) }]),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }];
+        let stats =
+            release_resident_into(&mut history, jack_dynmem::ResidentLimits::default(), &store);
+        assert!(stats.evicted_bytes > 0, "the payload sheds: {stats:?}");
+
+        let ContentBlock::ToolResult { content, .. } = &history[0].content[0] else {
+            panic!("structure preserved");
+        };
+        let stub = content[0]["text"].as_str().expect("text survives");
+        let id = stub
+            .split('`')
+            .find(|part| jack_dynmem::is_recall_id(part))
+            .expect("the stub names a handle");
+        let output = recall_shed_tool_output(&store, &json!({ "id": id }));
+        assert!(
+            !output.is_error,
+            "the stub's own id resolves: {}",
+            output.content
+        );
+        assert_eq!(
+            output
+                .content
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "R".repeat(64 * 1024),
+            "the redeemed body is the original bytes, behind only the one-line locator"
         );
     }
 }
