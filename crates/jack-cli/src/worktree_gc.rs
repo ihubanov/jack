@@ -70,7 +70,10 @@ enum Verdict {
     /// Nothing is decided — `audit` prints facts and stops.
     Audit(String),
     Spare(String),
-    Remove { reason: &'static str, force: bool },
+    Remove {
+        reason: &'static str,
+        force: bool,
+    },
 }
 
 /// Entry point for the hidden `jack worktree-gc` subcommand.
@@ -202,10 +205,7 @@ fn decide(
 
     // I7 — a detached checkout may hold commits no ref points at, so I1 cannot protect it.
     if entry.detached {
-        return Verdict::Spare(spare(
-            entry,
-            "detached HEAD may hold unreferenced commits",
-        ));
+        return Verdict::Spare(spare(entry, "detached HEAD may hold unreferenced commits"));
     }
 
     // I2 — git's own refusal, which `--force` bypasses. A sweep that forces must run this test
@@ -274,7 +274,7 @@ fn decide(
     }
 }
 
-/// The reference the sweep measures against: `origin/main` where the repository has it, `main`
+/// The git ref the sweep measures against: `origin/main` where the repository has it, `main`
 /// otherwise.
 fn main_ref(repo: &Path) -> Result<&'static str, String> {
     for candidate in ["origin/main", "main"] {
@@ -282,7 +282,10 @@ fn main_ref(repo: &Path) -> Result<&'static str, String> {
             return Ok(candidate);
         }
     }
-    Err(format!("{} has neither origin/main nor main", repo.display()))
+    Err(format!(
+        "{} has neither origin/main nor main",
+        repo.display()
+    ))
 }
 
 /// The tree object of the main branch — what a `squash`-merged branch must reproduce exactly.
