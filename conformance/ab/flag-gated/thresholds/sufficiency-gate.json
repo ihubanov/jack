@@ -1,0 +1,15 @@
+{
+  "issue": 549,
+  "feature": "dynmem sufficiency gate",
+  "flag": "JACK_DYN_MEM_SUFFICIENCY_GATE",
+  "primary": "answer_correct",
+  "min_relative_change": 0.1,
+  "min_n": 3,
+  "guards": {},
+  "notes": [
+    "answer_correct is the primary claim: with the gate on, a needle that survives the fold is still answered correctly.",
+    "answered_from_cut_context is reported as a secondary. Its sign is INVERTED (lower is better), so it is deliberately NOT wired as a guard here: the harness compares treatment_mean against a floor, which assumes higher-is-better. Read it from the printed row instead.",
+    "min_n=3 means the fixture's 3 sessions must all pair; a run with fewer scored pairs is INCONCLUSIVE, not a zero.",
+    "min_relative_change is expressed as a fraction (0.1 = +10%) and only applies when control_mean is non-zero; the rule then falls back to the absolute difference."
+  ]
+}

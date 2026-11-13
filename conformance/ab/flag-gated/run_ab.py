@@ -1,0 +1,1449 @@
+#!/usr/bin/env python3
+"""Flag-gated A/B harness — one instrument for every default-off Jack flag.
+
+An ARM is one replay of one fixture corpus against one built `jack` binary, with exactly one
+environment variable differing. Arm A has the flag absent; arm B has it set to "1". Nothing
+else may differ, and the harness enforces that in code (see `build_arm_envs`).
+
+The harness MEASURES. It never infers a number. Three rules follow, and each is a hard failure
+rather than a warning:
+
+  1. Exactly one environment variable differs between arms. Two differences measure nothing.
+  2. An observation that could not be taken is `scored: false` with a reason — never a 0.
+  3. An arm whose flag did not demonstrably take effect is "not activated", which is reported
+     as INCONCLUSIVE. It is never reported as a measured zero.
+
+Rule 3 exists because this repository already contains a run that read 0/78 on a flag the node
+never applied: conformance/ab/replaces/RESULTS.md. A clean zero from an unactivated arm is the
+most expensive mistake this harness can help make, so it is refused by construction.
+
+Subcommands:
+  verify-fixture  validate a fixture set (schema + boundary arithmetic), print its digest
+  run             run one arm of one fixture
+  score           compare arm A against arm B, report effect size + significance + verdict
+  self-test       prove the instrument works with no node, no build, no network
+
+No subcommand other than `run` touches a live node, and `run` needs a built binary. This file is
+therefore safe to run in CI in full.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import itertools
+import json
+import math
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SCHEMA = "jack.ab.flag-gated/1"
+
+# The two flags this harness was built for. `--flag` is not restricted to them, but naming them
+# here keeps the manifest self-describing and gives self-test a real value to assert against.
+KNOWN_FLAGS = ("JACK_DYN_MEM_SUFFICIENCY_GATE", "JACK_SAGE_REPLACES")
+
+METRIC_TYPES = ("rate", "score", "latency")
+SPLITS = ("calibration", "heldout")
+TURN_KINDS = ("plant", "filler", "probe")
+
+#: Values that mean "unset" for a flag. Arm A scrubs the flag to absent, which is the only form
+#: the tree treats as off; writing `FLAG=0` would be a *different* env, and a weaker test.
+FALSY_UNSET = ("", "0", "false", "no", "off")
+
+
+# --------------------------------------------------------------------------- io helpers
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def read_jsonl(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"{path}:{lineno}: invalid JSON: {exc}")
+    return rows
+
+
+def append_jsonl(path, obj):
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
+def dump_json(path, obj):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fixture_digest(path) -> str:
+    """Digest of one fixture file: name, then the exact bytes.
+
+    Path-relative so the digest does not move when the tree is copied to the Jetson.
+    """
+    name = os.path.basename(path)
+    with open(path, "rb") as fh:
+        return sha256_bytes(name.encode() + b"\0" + fh.read())
+
+
+# --------------------------------------------------------------------------- the invariant
+def build_arm_envs(base_env, flag, arm):
+    """Return (env_a, env_b, diff) for one flag.
+
+    Arm A: `flag` is ABSENT from the environment, including any value inherited from the
+    operator's shell. Arm B: the same environment plus `flag="1"`.
+
+    The diff is computed over the union of keys of both environments, so a key present on only
+    one side counts as different. The caller asserts `diff == {flag}`; this function returns it
+    rather than trusting the caller to notice.
+    """
+    if arm not in ("A", "B"):
+        raise SystemExit(f"build_arm_envs: arm must be A or B, got {arm!r}")
+    if not flag:
+        raise SystemExit("build_arm_envs: flag name is required")
+
+    env_a = {k: v for k, v in base_env.items() if k != flag}
+    env_b = dict(env_a)
+    env_b[flag] = "1"
+
+    keys = set(env_a) | set(env_b)
+    diff = {k for k in keys if env_a.get(k) != env_b.get(k)}
+    return env_a, env_b, diff
+
+
+def assert_single_variable(env_a, env_b, flag):
+    """The invariant, asserted. Raises SystemExit naming the violated clause."""
+    keys = set(env_a) | set(env_b)
+    diff = {k for k in keys if env_a.get(k) != env_b.get(k)}
+    if diff != {flag}:
+        extra = sorted(diff - {flag})
+        missing = sorted({flag} - diff)
+        raise SystemExit(
+            "ARM INVARIANT VIOLATED: expected exactly "
+            f"{{{flag}}} to differ, got {sorted(diff)}"
+            + (f"; unexpected differing keys: {extra}" if extra else "")
+            + (f"; the flag did not differ at all" if missing else "")
+            + ". Two differences measure nothing."
+        )
+    if flag in env_a:
+        raise SystemExit(
+            f"ARM INVARIANT VIOLATED: control arm carries {flag}={env_a[flag]!r}; "
+            "the control must have the flag ABSENT, not falsy. "
+            "A falsy value is a different environment, not the shipped default."
+        )
+    if env_b.get(flag) != "1":
+        raise SystemExit(
+            f"ARM INVARIANT VIOLATED: treatment arm has {flag}={env_b.get(flag)!r}, expected '1'"
+        )
+    # Byte-identity of everything else, so an ordering or duplication bug also fails.
+    a = sorted((k, v) for k, v in env_a.items())
+    b = sorted((k, v) for k, v in env_b.items() if k != flag)
+    if a != b:
+        raise SystemExit("ARM INVARIANT VIOLATED: non-flag environment differs between arms")
+    return True
+
+
+# --------------------------------------------------------------------------- fixture schema
+def verify_fixture_record(rec, where):
+    """Validate one fixture record. Raises SystemExit; returns the derived boundary."""
+    def bad(msg):
+        raise SystemExit(f"{where}: {msg}")
+
+    if not isinstance(rec, dict):
+        bad("record is not an object")
+    if rec.get("schema") != SCHEMA:
+        bad(f"schema must be {SCHEMA!r}, got {rec.get('schema')!r}")
+
+    session = rec.get("session")
+    if not isinstance(session, str) or not session:
+        bad("session must be a non-empty string")
+
+    if rec.get("split") not in SPLITS:
+        bad(f"split must be one of {SPLITS}, got {rec.get('split')!r}")
+
+    metrics = rec.get("metrics")
+    if not isinstance(metrics, list) or not metrics:
+        bad("metrics must be a non-empty list")
+    declared = {}
+    for m in metrics:
+        if not isinstance(m, dict) or not m.get("name"):
+            bad("each metric needs a name")
+        if m.get("type") not in METRIC_TYPES:
+            bad(f"metric {m['name']!r}: type must be one of {METRIC_TYPES}, got {m.get('type')!r}")
+        if m["name"] in declared:
+            bad(f"metric {m['name']!r} declared twice")
+        declared[m["name"]] = m["type"]
+
+    turns = rec.get("turns")
+    if not isinstance(turns, list) or not turns:
+        bad("turns must be a non-empty list")
+    seen = set()
+    for want_i, turn in enumerate(turns):
+        if not isinstance(turn, dict):
+            bad(f"turn {want_i} is not an object")
+        if turn.get("i") != want_i:
+            bad(f"turn indices must be dense from 0: expected i={want_i}, got {turn.get('i')!r}")
+        if turn.get("kind") not in TURN_KINDS:
+            bad(f"turn {want_i}: kind must be one of {TURN_KINDS}, got {turn.get('kind')!r}")
+        if not isinstance(turn.get("text"), str):
+            bad(f"turn {want_i}: text must be a string")
+        seen.add(want_i)
+
+    boundary = rec.get("context_boundary")
+    if not isinstance(boundary, dict):
+        bad("context_boundary must be an object")
+    for key in ("verbatim_tail", "recallable_first", "recallable_last", "tail_first"):
+        if not isinstance(boundary.get(key), int):
+            bad(f"context_boundary.{key} must be an int")
+
+    n = len(turns)
+    vt = boundary["verbatim_tail"]
+    if vt <= 0 or vt >= n:
+        bad(f"verbatim_tail={vt} must be in (0, {n})")
+    if boundary["tail_first"] != n - vt:
+        bad(
+            f"context_boundary.tail_first={boundary['tail_first']} but len(turns)-verbatim_tail="
+            f"{n - vt}; the boundary is derived, not declared"
+        )
+    if boundary["recallable_last"] >= boundary["tail_first"]:
+        bad(
+            f"recallable_last={boundary['recallable_last']} overlaps tail_first="
+            f"{boundary['tail_first']}; a needle inside the verbatim tail is not a recall test"
+        )
+    if boundary["recallable_first"] < 0:
+        bad("recallable_first must be >= 0")
+    if boundary["recallable_first"] > boundary["recallable_last"]:
+        bad("recallable_first exceeds recallable_last")
+
+    for turn in turns:
+        if turn["kind"] == "plant" and not (
+            boundary["recallable_first"] <= turn["i"] <= boundary["recallable_last"]
+        ):
+            bad(
+                f"plant turn {turn['i']} is outside the recallable window "
+                f"[{boundary['recallable_first']}, {boundary['recallable_last']}]; "
+                "it can never be recalled, so it cannot seed a probe"
+            )
+
+    truth = rec.get("truth")
+    if not isinstance(truth, list):
+        bad("truth must be a list")
+    pairs = set()
+    for t in truth:
+        if not isinstance(t, dict):
+            bad("each truth entry must be an object")
+        if t.get("turn") not in seen:
+            bad(f"truth references turn {t.get('turn')!r}, which does not exist")
+        if t.get("metric") not in declared:
+            bad(f"truth references metric {t.get('metric')!r}, which is not declared")
+        key = (t["turn"], t["metric"])
+        if key in pairs:
+            bad(f"duplicate truth for turn={key[0]} metric={key[1]!r}")
+        pairs.add(key)
+        if t.get("kind") not in ("bool", "value", "measured"):
+            bad(f"truth kind must be bool/value/measured, got {t.get('kind')!r}")
+        if t["kind"] == "measured" and t.get("expect") is not None:
+            bad("kind='measured' must have expect=null; it is collected, not right-or-wrong")
+
+    return boundary
+
+
+def load_fixture(path):
+    records = read_jsonl(path)
+    if not records:
+        raise SystemExit(f"{path}: no records")
+    sessions = set()
+    for idx, rec in enumerate(records):
+        verify_fixture_record(rec, f"{path}:record {idx + 1}")
+        if rec["session"] in sessions:
+            raise SystemExit(f"{path}: duplicate session {rec['session']!r}")
+        sessions.add(rec["session"])
+    return records
+
+
+def fixture_dir_of(args):
+    if args.fixtures:
+        return args.fixtures
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+
+
+def resolve_fixture(args, name):
+    """A fixture is `<dir>/<name>.jsonl`."""
+    path = name
+    if not os.path.isabs(path):
+        if not path.endswith(".jsonl"):
+            path = path + ".jsonl"
+        path = os.path.join(fixture_dir_of(args), path)
+    if not os.path.exists(path):
+        raise SystemExit(f"no such fixture: {path}")
+    return path
+
+
+# --------------------------------------------------------------------------- statistics
+def fisher_exact_two_sided(a, b, c, d):
+    """Two-sided Fisher exact p for the 2x2 table [[a,b],[c,d]].
+
+    Sums every table whose hypergeometric probability is <= the observed table's, which is the
+    standard "as or more extreme" definition for the two-sided case.
+    """
+    n = a + b + c + d
+    row1, row2 = a + b, c + d
+    col1 = a + c
+    if n == 0:
+        return 1.0
+    denom = math.comb(n, col1)
+
+    def prob(x):
+        return math.comb(row1, x) * math.comb(row2, col1 - x) / denom
+
+    lo = max(0, col1 - row2)
+    hi = min(row1, col1)
+    p_obs = prob(a)
+    total = 0.0
+    for x in range(lo, hi + 1):
+        p = prob(x)
+        if p <= p_obs * (1 + 1e-9):
+            total += p
+    return min(1.0, total)
+
+
+def mcnemar_exact(b, c):
+    """Two-sided exact McNemar (sign test) on the discordant counts b and c."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(0, k + 1)) / (2 ** n)
+    return min(1.0, 2 * tail)
+
+
+def rankdata(values):
+    """Average ranks, ties sharing the mean of their positions."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(values):
+        j = i
+        while j + 1 < len(values) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        avg = (i + 1 + j + 1) / 2.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg
+        i = j + 1
+    return ranks
+
+
+def mann_whitney_exact(a, b):
+    """Exact two-sided Mann-Whitney U by enumerating labelings. n1+n2 <= 20 only."""
+    n1, n2 = len(a), len(b)
+    n = n1 + n2
+    if n1 == 0 or n2 == 0:
+        raise ValueError("mann_whitney_exact needs both samples non-empty")
+    if n > 20:
+        raise ValueError(f"exact enumeration is limited to n<=20, got {n}")
+
+    ranks = rankdata(list(a) + list(b))
+
+    def u_for(idx):
+        return sum(ranks[i] for i in idx) - n1 * (n1 + 1) / 2.0
+
+    u_obs = u_for(range(n1))
+    total = math.comb(n, n1)
+    hi = 0
+    lo = 0
+    for combo in itertools.combinations(range(n), n1):
+        u = u_for(combo)
+        if u >= u_obs - 1e-9:
+            hi += 1
+        if u <= u_obs + 1e-9:
+            lo += 1
+    p_hi = hi / total
+    p_lo = lo / total
+    return u_obs, p_lo, p_hi, min(1.0, 2 * min(p_lo, p_hi))
+
+
+def bootstrap_ci(values, n_resamples=10000, seed=0, alpha=0.05):
+    """Percentile bootstrap CI of the mean of `values`. Deterministic given `seed`."""
+    if not values:
+        raise ValueError("bootstrap_ci needs at least one value")
+    rng = random.Random(seed)
+    n = len(values)
+    means = []
+    for _ in range(n_resamples):
+        s = 0.0
+        for _ in range(n):
+            s += values[rng.randrange(n)]
+        means.append(s / n)
+    means.sort()
+    lo = means[int((alpha / 2) * n_resamples)]
+    hi = means[min(n_resamples - 1, int((1 - alpha / 2) * n_resamples))]
+    return lo, hi
+
+
+def p95(values):
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, int(math.ceil(0.95 * len(s))) - 1)
+    return s[idx]
+
+
+# --------------------------------------------------------------------------- verify-fixture
+def cmd_verify_fixture(args):
+    fdir = fixture_dir_of(args)
+    if args.all:
+        names = sorted(
+            os.path.join(fdir, f) for f in os.listdir(fdir) if f.endswith(".jsonl")
+        )
+        if not names:
+            raise SystemExit(f"{fdir}: no *.jsonl fixtures found")
+    else:
+        if not args.name:
+            raise SystemExit("verify-fixture needs a fixture name, or --all")
+        names = [resolve_fixture(args, args.name)]
+
+    rc = 0
+    for path in names:
+        try:
+            records = load_fixture(path)
+        except SystemExit as exc:
+            print(f"FAIL {path}: {exc}")
+            rc = 1
+            continue
+        print(f"ok   {path}  ({len(records)} session(s), digest {fixture_digest(path)})")
+    if rc:
+        print("verify-fixture: FAIL")
+    else:
+        print("verify-fixture: PASS")
+    return rc
+
+
+# --------------------------------------------------------------------------- run one arm
+def cmd_run(args):
+    """Run one arm. Requires a built binary; never builds and never fetches a node itself."""
+    fixture_path = resolve_fixture(args, args.fixture)
+    records = load_fixture(fixture_path)
+
+    jack = args.jack
+    if not jack or not os.path.exists(jack):
+        raise SystemExit(
+            f"--jack: no binary at {jack!r}. The harness never builds; pass the path to a "
+            "binary built elsewhere (the Jetson)."
+        )
+    if not os.access(jack, os.X_OK):
+        raise SystemExit(f"--jack: {jack!r} is not executable")
+
+    base_env = dict(os.environ)
+    # Scrub any inherited value of the flag so the control is genuinely absent.
+    for name in (args.flag,) + tuple(KNOWN_FLAGS):
+        base_env.pop(name, None)
+
+    env_a, env_b, diff = build_arm_envs(base_env, args.flag, args.arm)
+    assert_single_variable(env_a, env_b, args.flag)
+    env = env_a if args.arm == "A" else env_b
+
+    out_root = args.out or os.environ.get("AB_FLAG_ROOT") or os.path.join(
+        os.getcwd(), ".ab-runs"
+    )
+    run_tag = args.run_tag or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    fixture_stem = os.path.splitext(os.path.basename(fixture_path))[0]
+    run_dir = os.path.join(out_root, fixture_stem, args.arm, run_tag)
+    os.makedirs(os.path.join(run_dir, "logs"), exist_ok=True)
+
+    manifest = {
+        "harness": SCHEMA,
+        "arm": args.arm,
+        "flag": args.flag,
+        "flag_value": None if args.arm == "A" else "1",
+        "fixture": fixture_stem,
+        "fixture_digest": fixture_digest(fixture_path),
+        "jack_binary": os.path.abspath(jack),
+        "jack_sha256": sha256_file(jack),
+        "seed": args.seed,
+        "started": now(),
+        "finished": None,
+        "env_diff": sorted(diff),
+        "env_a_sha256": sha256_bytes(
+            json.dumps(sorted(env_a.items())).encode()
+        ),
+        "env_b_sha256": sha256_bytes(
+            json.dumps(sorted(env_b.items())).encode()
+        ),
+        # Filled from the arm's own observable evidence. Empty means "not activated", which
+        # score reports as INCONCLUSIVE rather than as a measured zero.
+        "activation_witness": None,
+    }
+    dump_json(os.path.join(run_dir, "manifest.json"), manifest)
+    dump_json(
+        os.path.join(run_dir, "env-diff.json"),
+        {"flag": args.flag, "diff": sorted(diff), "arm": args.arm},
+    )
+
+    log = open(os.path.join(run_dir, "logs", "runner.log"), "a", encoding="utf-8")
+
+    def say(msg):
+        line = f"[{now()}] {msg}"
+        print(line)
+        log.write(line + "\n")
+        log.flush()
+
+    say(f"arm {args.arm} flag={args.flag} fixture={fixture_stem}")
+    say(f"jack={jack} sha256={manifest['jack_sha256'][:16]}…")
+    say(f"run_dir={run_dir}")
+
+    rng = random.Random(args.seed)
+    order = list(records)
+    rng.shuffle(order)
+    say(f"seed={args.seed} session order: {[r['session'] for r in order]}")
+
+    arm_mod = load_arm_module(args.arm_module)
+    if arm_mod is not None:
+        say(f"arm module: {os.path.abspath(args.arm_module)}")
+
+    if args.dry_run:
+        # Prove the plan — env invariant, fixture validity, run-dir layout — without a node.
+        plan = os.path.join(run_dir, "plan.json")
+        dump_json(
+            plan,
+            {
+                "arm": args.arm,
+                "flag": args.flag,
+                "sessions": [r["session"] for r in order],
+                "turns": sum(len(r["turns"]) for r in order),
+                "env_diff": sorted(diff),
+                "binary_sha256": manifest["jack_sha256"],
+                "arm_module": None
+                if arm_mod is None
+                else os.path.abspath(args.arm_module),
+            },
+        )
+        say(f"dry-run: wrote {plan} (no turn executed, no results recorded)")
+        log.close()
+        return 0
+
+    rc = run_sessions(
+        order=order,
+        env=env,
+        jack=os.path.abspath(jack),
+        run_dir=run_dir,
+        arm=args.arm,
+        arm_mod=arm_mod,
+        say=say,
+        jack_args=args.jack_arg,
+    )
+    manifest["finished"] = now()
+    dump_json(os.path.join(run_dir, "manifest.json"), manifest)
+    log.close()
+    return rc
+
+
+RESULT_TIMEOUT_SECS = 600
+
+
+def turn_line(text):
+    return json.dumps(
+        {"type": "user", "message": {"content": [{"type": "text", "text": text}]}}
+    )
+
+
+class HeldSession:
+    """One jack process driven turn by turn (`--input-format stream-json`).
+
+    A single HELD process is required, not merely convenient: some flags keep process-local
+    state between a write turn and a later recall turn (JACK_SAGE_REPLACES keeps its realised
+    pair map in process), so one process per turn would measure a different feature than the
+    one that ships.
+    """
+
+    def __init__(self, jack, env, cwd, stderr_path, debug_path, jack_args=None):
+        self.events = []
+        self.debug_path = debug_path
+        self._q = queue.Queue()
+        self.proc = subprocess.Popen(
+            # `--debug`/`--debug-file` is required, not optional: an arm's activation witness is
+            # read from the debug stream (`jack-sage: replaces_arm=on`, `sufficiency: p=…`). Without
+            # it neither arm can prove its flag took effect, and `score` would have to report
+            # INCONCLUSIVE on every run.
+            [
+                jack,
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--debug",
+                "--debug-file",
+                debug_path,
+                # `--jack-arg` passthrough (`--disallowed-tools …`): the shipped tool definitions
+                # cost ~16k tokens, which forces the context window (and so the fold budget and the
+                # fixture size) far above what these probes need. The SAME args are passed to both
+                # arms, so the flag remains the only difference between them.
+                *(jack_args or []),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=open(stderr_path, "wb"),
+            cwd=cwd,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+
+    def _reader(self):
+        for line in self.proc.stdout:
+            self._q.put(line)
+        self._q.put(None)
+
+    def send(self, text):
+        self.proc.stdin.write(turn_line(text) + "\n")
+        self.proc.stdin.flush()
+
+    def wait_result(self, timeout=RESULT_TIMEOUT_SECS):
+        """Read events until the turn's terminal `result` frame.
+
+        A turn emits many frames (init, assistant deltas, tool calls); the terminal one is the
+        only frame that means the turn is over. Returning the first line read would hand back
+        the `init` frame and record the whole turn as a few milliseconds.
+        """
+        start = time.time()
+        seen = []
+        while True:
+            remaining = timeout - (time.time() - start)
+            if remaining <= 0:
+                raise TimeoutError(f"no terminal result within {timeout}s")
+            try:
+                line = self._q.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"no terminal result within {timeout}s") from None
+            if line is None:
+                raise RuntimeError("the session ended before a terminal result")
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            seen.append(event)
+            self.events.append(event)
+            if event.get("type") == "result":
+                return time.time() - start, event, seen
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self._thread.join(timeout=5)
+        return self.proc.returncode
+
+
+def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
+    results_path = os.path.join(run_dir, "results.jsonl")
+    turns_path = os.path.join(run_dir, "turns.jsonl")
+    open(results_path, "w").close()
+    open(turns_path, "w").close()
+
+    rc = 0
+    all_events = []
+    for rec in order:
+        session = rec["session"]
+        stderr_path = os.path.join(run_dir, "logs", f"{session}.stderr")
+        debug_path = os.path.join(run_dir, "logs", f"{session}.debug")
+        sess = HeldSession(jack, env, os.getcwd(), stderr_path, debug_path, jack_args)
+        outputs = {}
+        try:
+            for turn in rec["turns"]:
+                try:
+                    sess.send(turn["text"])
+                    wall, result, _ = sess.wait_result()
+                except (TimeoutError, RuntimeError, BrokenPipeError) as exc:
+                    append_jsonl(
+                        turns_path,
+                        {
+                            "session": session,
+                            "i": turn["i"],
+                            "kind": turn["kind"],
+                            "wall_s": None,
+                            "error": str(exc),
+                        },
+                    )
+                    say(f"{session}: turn {turn['i']} — {exc}")
+                    rc = 1
+                    break
+                outputs[turn["i"]] = result
+                append_jsonl(
+                    turns_path,
+                    {
+                        "session": session,
+                        "i": turn["i"],
+                        "kind": turn["kind"],
+                        "wall_s": round(wall, 4),
+                        "result_subtype": result.get("subtype"),
+                        "is_error": bool(result.get("is_error")),
+                    },
+                )
+        finally:
+            code = sess.close()
+            all_events.extend(sess.events)
+        if code not in (None, 0):
+            say(f"{session}: jack exited {code}")
+            rc = 1
+
+        # --- observe every truth entry this session declared
+        for t in rec["truth"]:
+            mtype = next(
+                (m["type"] for m in rec["metrics"] if m["name"] == t["metric"]), None
+            )
+            if t["kind"] == "measured" and arm_mod is None:
+                append_jsonl(
+                    results_path,
+                    {
+                        "session": session,
+                        "turn": t["turn"],
+                        "metric": t["metric"],
+                        "scored": False,
+                        "unscored_reason": (
+                            "kind=measured: collected, but no truth to compare against and no "
+                            "arm module to extract the magnitude; supply --arm-module"
+                        ),
+                    },
+                )
+                continue
+            if t["kind"] != "measured":
+                append_jsonl(
+                    results_path,
+                    {
+                        "session": session,
+                        "turn": t["turn"],
+                        "metric": t["metric"],
+                        "scored": False,
+                        "unscored_reason": (
+                            "no arm module: the harness will not guess an outcome from the "
+                            "transcript. Supply --arm-module to extract this metric."
+                        ),
+                    },
+                )
+                continue
+
+            try:
+                got = arm_mod.extract(rec, t, outputs)
+            except Exception as exc:  # an arm bug is not a measurement
+                append_jsonl(
+                    results_path,
+                    {
+                        "session": session,
+                        "turn": t["turn"],
+                        "metric": t["metric"],
+                        "scored": False,
+                        "unscored_reason": f"arm extract raised: {exc}",
+                    },
+                )
+                continue
+            if got is None:
+                append_jsonl(
+                    results_path,
+                    {
+                        "session": session,
+                        "turn": t["turn"],
+                        "metric": t["metric"],
+                        "scored": False,
+                        "unscored_reason": "the arm module could not extract this observation",
+                    },
+                )
+                continue
+            append_jsonl(
+                results_path,
+                {
+                    "session": session,
+                    "turn": t["turn"],
+                    "metric": t["metric"],
+                    "type": mtype,
+                    "scored": True,
+                    "value": got.get("value"),
+                    "evidence": got.get("evidence"),
+                },
+            )
+        say(f"{session}: {len(rec['turns'])} turn(s) driven")
+
+    # --- the activation witness, from the arm's own observable evidence
+    if arm_mod is not None:
+        try:
+            witness = arm_mod.witness(run_dir, all_events)
+        except Exception as exc:
+            witness = None
+            say(f"arm module witness() raised: {exc}")
+        if witness:
+            say(f"activation witness: {witness}")
+            manifest_path = os.path.join(run_dir, "manifest.json")
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                man = json.load(fh)
+            man["activation_witness"] = witness
+            dump_json(manifest_path, man)
+        else:
+            say(
+                "NO activation witness: this run cannot be scored as a measured result. "
+                "Fix the arm's witness before quoting any number from it."
+            )
+    return rc
+
+
+def load_arm_module(path):
+    """Load an arm module: a small python file supplying `extract` and `witness`.
+
+    This is the extension point that lets an arm be expressed WITHOUT editing the harness. An
+    arm module is not trusted to invent numbers; it turns recorded turn output into an
+    observation, and returns None when it cannot read one.
+    """
+    if not path:
+        return None
+    if not os.path.exists(path):
+        raise SystemExit(f"--arm-module: no such file {path!r}")
+    spec = importlib.util.spec_from_file_location("ab_arm_mod", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for fn in ("extract", "witness"):
+        if not hasattr(mod, fn):
+            raise SystemExit(f"--arm-module {path}: missing required function {fn}()")
+    return mod
+
+
+# --------------------------------------------------------------------------- score
+def load_arm(run_dir):
+    with open(os.path.join(run_dir, "manifest.json"), "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    envd = os.path.join(run_dir, "env-diff.json")
+    env_diff = None
+    if os.path.exists(envd):
+        with open(envd, "r", encoding="utf-8") as fh:
+            env_diff = json.load(fh)
+    results = []
+    rp = os.path.join(run_dir, "results.jsonl")
+    if os.path.exists(rp):
+        results = read_jsonl(rp)
+    return manifest, env_diff, results
+
+
+def index_results(results, metric):
+    out = {}
+    for r in results:
+        if r.get("metric") != metric:
+            continue
+        key = (r.get("session"), r.get("turn"))
+        out[key] = r
+    return out
+
+
+def metric_type_of(fixture_records, metric):
+    for rec in fixture_records:
+        for m in rec["metrics"]:
+            if m["name"] == metric:
+                return m["type"]
+    return None
+
+
+def cmd_score(args):
+    root = args.root
+    fixture_stem = args.fixture
+    a_dirs = sorted(
+        os.path.join(root, fixture_stem, "A", d)
+        for d in os.listdir(os.path.join(root, fixture_stem, "A"))
+        if os.path.isdir(os.path.join(root, fixture_stem, "A", d))
+    ) if os.path.isdir(os.path.join(root, fixture_stem, "A")) else []
+    b_dirs = sorted(
+        os.path.join(root, fixture_stem, "B", d)
+        for d in os.listdir(os.path.join(root, fixture_stem, "B"))
+        if os.path.isdir(os.path.join(root, fixture_stem, "B", d))
+    ) if os.path.isdir(os.path.join(root, fixture_stem, "B")) else []
+
+    if not a_dirs or not b_dirs:
+        raise SystemExit(
+            f"score: need at least one run in {fixture_stem}/A and one in {fixture_stem}/B; "
+            f"found {len(a_dirs)} and {len(b_dirs)}"
+        )
+
+    ma, ea, ra = load_arm(a_dirs[-1])
+    mb, eb, rb = load_arm(b_dirs[-1])
+
+    # The invariant is re-checked from disk, not trusted from run time.
+    flag = ma.get("flag")
+    if flag != mb.get("flag"):
+        raise SystemExit(f"score: arms disagree on the flag: {flag!r} vs {mb.get('flag')!r}")
+    for label, ed in (("A", ea), ("B", eb)):
+        if ed is None:
+            raise SystemExit(f"score: arm {label} has no env-diff.json; cannot re-verify the invariant")
+        if ed.get("diff") != [flag]:
+            raise SystemExit(
+                f"score: arm {label} env-diff was {ed.get('diff')!r}, expected [{flag!r}]. "
+                "Refusing to score a run whose arms differed by more than the flag."
+            )
+
+    if ma.get("jack_sha256") != mb.get("jack_sha256"):
+        raise SystemExit(
+            "score: the arms ran different binaries "
+            f"({ma.get('jack_sha256')[:16]}… vs {mb.get('jack_sha256')[:16]}…). "
+            "'The same binary twice' is part of the invariant."
+        )
+
+    # Rule 3: an arm that did not demonstrably activate is not a measured zero.
+    witness = mb.get("activation_witness")
+    if not witness:
+        print("arm B activation witness: ABSENT")
+        print()
+        print("VERDICT: INCONCLUSIVE — arm B did not demonstrate activation.")
+        print(
+            "  The flag was set in the environment but nothing recorded that it took effect in\n"
+            "  the process. This is NOT a measured zero: report it as 'not activated' and fix\n"
+            "  the arm's witness before quoting any number."
+        )
+        return 3
+    print(f"arm B activation witness: {witness}")
+
+    fixture_path = resolve_fixture(args, fixture_stem)
+    fixture_records = load_fixture(fixture_path)
+
+    thresholds = None
+    if args.thresholds:
+        with open(args.thresholds, "r", encoding="utf-8") as fh:
+            thresholds = json.load(fh)
+
+    metrics = []
+    seen = set()
+    for rec in fixture_records:
+        for m in rec["metrics"]:
+            if m["name"] not in seen:
+                seen.add(m["name"])
+                metrics.append(m)
+
+    unmeasured = []
+    rows = []
+    for m in metrics:
+        name, mtype = m["name"], m["type"]
+        ia = index_results(ra, name)
+        ib = index_results(rb, name)
+        keys = sorted(set(ia) & set(ib))
+        missing = sorted((set(ia) | set(ib)) - set(keys))
+        if missing:
+            unmeasured.append((name, len(missing), "no paired observation"))
+
+        vals_a, vals_b, diffs = [], [], []
+        for key in keys:
+            row_a, row_b = ia[key], ib[key]
+            if not row_a.get("scored", True) or not row_b.get("scored", True):
+                continue
+            va, vb = row_a.get("value"), row_b.get("value")
+            if va is None or vb is None:
+                continue
+            va, vb = float(va), float(vb)
+            vals_a.append(va)
+            vals_b.append(vb)
+            diffs.append(vb - va)
+
+        if not diffs:
+            rows.append(
+                {
+                    "metric": name,
+                    "type": mtype,
+                    "n_pairs": 0,
+                    "control_mean": None,
+                    "treatment_mean": None,
+                    "mean_diff": None,
+                    "relative_change": None,
+                    "ci95": None,
+                    "p_value": None,
+                    "note": "no scored pairs",
+                }
+            )
+            continue
+
+        mean_a = sum(vals_a) / len(vals_a)
+        mean_b = sum(vals_b) / len(vals_b)
+        mean_d = sum(diffs) / len(diffs)
+        if abs(mean_a) < 1e-12:
+            rel = None
+            rel_note = "undefined (control mean 0)"
+        else:
+            rel = mean_d / mean_a
+            rel_note = None
+        lo, hi = bootstrap_ci(diffs, seed=args.seed)
+
+        p_value = None
+        test = None
+        if mtype == "rate":
+            # Paired binary outcomes: exact McNemar on the discordant cells.
+            tb = sum(1 for i in diffs if i > 0)
+            tc = sum(1 for i in diffs if i < 0)
+            p_value = mcnemar_exact(tb, tc)
+            test = f"exact McNemar (b={tb}, c={tc})"
+            # Also report the unpaired contingency, which is what a reader will want to see.
+            a_pos = sum(1 for v in vals_a if v > 0)
+            b_pos = sum(1 for v in vals_b if v > 0)
+            n = len(vals_a)
+            fisher_p = fisher_exact_two_sided(a_pos, n - a_pos, b_pos, n - b_pos)
+        elif mtype in ("score", "latency"):
+            try:
+                _, _, _, p_value = mann_whitney_exact(vals_a, vals_b)
+                test = "exact Mann-Whitney U (two-sided)"
+            except ValueError as exc:
+                p_value = None
+                test = f"undefined ({exc})"
+            fisher_p = None
+        else:
+            fisher_p = None
+
+        rows.append(
+            {
+                "metric": name,
+                "type": mtype,
+                "n_pairs": len(diffs),
+                "control_mean": round(mean_a, 6),
+                "treatment_mean": round(mean_b, 6),
+                "mean_diff": round(mean_d, 6),
+                "relative_change": None if rel is None else round(rel, 6),
+                "relative_change_note": rel_note,
+                "ci95": [round(lo, 6), round(hi, 6)],
+                "p_value": None if p_value is None else round(p_value, 8),
+                "fisher_p": None if fisher_p is None else round(fisher_p, 8),
+                "test": test,
+            }
+        )
+
+    print()
+    print(f"fixture: {fixture_stem}   flag: {flag}")
+    print(f"arm A: {os.path.basename(a_dirs[-1])}   arm B: {os.path.basename(b_dirs[-1])}")
+    print()
+    hdr = f"{'metric':<32} {'type':<8} {'n':>4} {'A':>10} {'B':>10} {'Δ':>10} {'95% CI':>20} {'p':>10}"
+    print(hdr)
+    print("-" * len(hdr))
+    for r in rows:
+        ci = (
+            f"[{r['ci95'][0]:+.4f},{r['ci95'][1]:+.4f}]" if r["ci95"] else "—"
+        )
+        p = f"{r['p_value']:.4g}" if r["p_value"] is not None else "—"
+        a = f"{r['control_mean']:.4f}" if r["control_mean"] is not None else "—"
+        b = f"{r['treatment_mean']:.4f}" if r["treatment_mean"] is not None else "—"
+        d = f"{r['mean_diff']:+.4f}" if r["mean_diff"] is not None else "—"
+        print(f"{r['metric']:<32} {r['type']:<8} {r['n_pairs']:>4} {a:>10} {b:>10} {d:>10} {ci:>20} {p:>10}")
+
+    summary = {"fixture": fixture_stem, "flag": flag, "metrics": rows}
+    if args.json_out:
+        dump_json(args.json_out, summary)
+
+    if unmeasured:
+        for name, n, reason in unmeasured:
+            print(f"\nUNMEASURED: {name} — {n} observation(s) missing ({reason})")
+        if thresholds:
+            print("\nA metric named by the thresholds has unmeasured observations.")
+            print("Refusing to emit a verdict: 'not measured' must never render as 'no effect'.")
+            return 2
+
+    if not thresholds:
+        print("\n(no --thresholds supplied: effect size and significance reported, no verdict)")
+        return 0
+
+    verdict, why = decide(rows, thresholds)
+    print(f"\nVERDICT: {verdict}")
+    for line in why:
+        print(f"  {line}")
+    return 0
+
+
+def decide(rows, thresholds):
+    primary = thresholds.get("primary")
+    if not primary:
+        return "INCONCLUSIVE", ["thresholds file names no primary metric"]
+    row = next((r for r in rows if r["metric"] == primary), None)
+    if row is None:
+        return "INCONCLUSIVE", [f"primary metric {primary!r} not among the measured rows"]
+    if row["n_pairs"] == 0:
+        return "INCONCLUSIVE", [f"primary metric {primary!r} has no scored pairs"]
+
+    min_rel = thresholds.get("min_relative_change")
+    min_n = thresholds.get("min_n", 1)
+    guards = thresholds.get("guards") or {}
+    improving = row["mean_diff"] > 0
+    lo, hi = row["ci95"]
+    ci_excludes_zero = lo > 0 or hi < 0
+    ci_improves = improving and lo > 0
+
+    why = [
+        f"primary = {primary}: Δ={row['mean_diff']:+.4f} "
+        f"(A {row['control_mean']:.4f} → B {row['treatment_mean']:.4f}), "
+        f"95% CI [{lo:+.4f},{hi:+.4f}], p={row['p_value']}, n={row['n_pairs']}",
+    ]
+    if row["relative_change"] is None:
+        why.append(f"relative change {row['relative_change_note']}; rule uses the absolute difference")
+
+    if row["n_pairs"] < min_n:
+        why.append(f"n={row['n_pairs']} is below the pre-registered minimum n={min_n}")
+        return "INCONCLUSIVE", why
+
+    guard_failures = []
+    for name, need in guards.items():
+        g = next((r for r in rows if r["metric"] == name), None)
+        if g is None or g["treatment_mean"] is None:
+            guard_failures.append(f"guard {name}: not measured")
+        elif g["treatment_mean"] < need:
+            guard_failures.append(
+                f"guard {name}: B mean {g['treatment_mean']:.4f} < required {need}"
+            )
+
+    if ci_improves:
+        rel_ok = True
+        if min_rel is not None and row["relative_change"] is not None:
+            rel_ok = row["relative_change"] >= min_rel
+            if not rel_ok:
+                why.append(
+                    f"relative change {row['relative_change']:+.4f} < pre-registered "
+                    f"minimum {min_rel}"
+                )
+        if rel_ok and not guard_failures:
+            return "KEEP", why
+        if guard_failures:
+            why.extend(guard_failures)
+            return "INCONCLUSIVE", why
+        return "INCONCLUSIVE", why
+
+    if not ci_excludes_zero:
+        why.append("the CI includes 0, so the sample cannot separate the arms")
+        return "INCONCLUSIVE", why
+
+    # CI excludes 0 on the wrong side.
+    why.append("the effect is significant but in the wrong direction")
+    return "KILL", why
+
+
+# --------------------------------------------------------------------------- self-test
+class T:
+    def __init__(self):
+        self.failures = []
+
+    def ok(self, name, cond, detail=""):
+        if cond:
+            print(f"ok    {name}")
+        else:
+            print(f"FAIL  {name}" + (f" — {detail}" if detail else ""))
+            self.failures.append(name)
+
+    def eq(self, name, got, want):
+        self.ok(name, got == want, f"got {got!r}, want {want!r}")
+
+    def close(self, name, got, want, tol=1e-9):
+        self.ok(name, abs(got - want) <= tol, f"got {got!r}, want {want!r}")
+
+
+def example_record():
+    """A minimal arm-neutral fixture used by self-test. 20 turns, 6 kept verbatim."""
+    turns = []
+    for i in range(20):
+        if i == 2:
+            turns.append({"i": i, "role": "user", "text": "plant: the kiln holds 40 bricks", "kind": "plant"})
+        elif i == 19:
+            turns.append({"i": i, "role": "user", "text": "probe: how many bricks does the kiln hold?", "kind": "probe"})
+        else:
+            turns.append({"i": i, "role": "user", "text": f"filler turn {i}", "kind": "filler"})
+    return {
+        "schema": SCHEMA,
+        "session": "selftest-0001",
+        "split": "calibration",
+        "notes": "harness self-test only; not a measurement fixture",
+        "metrics": [
+            {"name": "cue_answered", "type": "rate", "higher_is_better": True},
+            {"name": "recall_precision", "type": "score", "higher_is_better": True},
+            {"name": "turn_latency_s", "type": "latency", "higher_is_better": False},
+        ],
+        "turns": turns,
+        "context_boundary": {
+            "verbatim_tail": 6,
+            "recallable_first": 0,
+            "recallable_last": 13,
+            "tail_first": 14,
+        },
+        "truth": [
+            {"turn": 19, "metric": "cue_answered", "expect": True, "kind": "bool"},
+            {"turn": 19, "metric": "recall_precision", "expect": 1.0, "kind": "value"},
+            {"turn": 19, "metric": "turn_latency_s", "expect": None, "kind": "measured"},
+        ],
+    }
+
+
+def cmd_self_test(args):
+    t = T()
+
+    # --- fixture schema: positive and a negative control per violation class
+    print("-- fixture schema")
+    rec = example_record()
+    try:
+        verify_fixture_record(rec, "example")
+        t.ok("valid example fixture is accepted", True)
+    except SystemExit as exc:
+        t.ok("valid example fixture is accepted", False, str(exc))
+
+    def rejects(name, mutate):
+        r = json.loads(json.dumps(rec))
+        mutate(r)
+        try:
+            verify_fixture_record(r, "mutated")
+        except SystemExit:
+            t.ok(f"rejected: {name}", True)
+        else:
+            t.ok(f"rejected: {name}", False, "the checker did not fire")
+
+    def break_boundary(r):
+        r["context_boundary"]["tail_first"] = 10
+
+    def plant_in_tail(r):
+        r["turns"][15]["kind"] = "plant"
+
+    def undeclared_metric(r):
+        r["truth"][0]["metric"] = "not_declared"
+
+    def duplicate_truth(r):
+        r["truth"].append(dict(r["truth"][0]))
+
+    def sparse_turns(r):
+        r["turns"][3]["i"] = 99
+
+    def measured_with_expect(r):
+        r["truth"][2]["expect"] = 1.0
+
+    rejects("boundary arithmetic broken", break_boundary)
+    rejects("plant inside the verbatim tail", plant_in_tail)
+    rejects("truth names an undeclared metric", undeclared_metric)
+    rejects("duplicate (turn, metric) truth", duplicate_truth)
+    rejects("non-dense turn indices", sparse_turns)
+    rejects("kind=measured carrying an expectation", measured_with_expect)
+
+    # --- the invariant
+    print("-- the one-variable invariant")
+    base = {"PATH": "/usr/bin", "HOME": "/tmp", "JACK_SAGE_REPLACES": "1"}
+    env_a, env_b, diff = build_arm_envs(base, "JACK_DYN_MEM_SUFFICIENCY_GATE", "A")
+    t.eq("flag scrubbed from the control even when inherited", "JACK_DYN_MEM_SUFFICIENCY_GATE" in env_a, False)
+    t.eq("diff is exactly the flag", diff, {"JACK_DYN_MEM_SUFFICIENCY_GATE"})
+    try:
+        assert_single_variable(env_a, env_b, "JACK_DYN_MEM_SUFFICIENCY_GATE")
+        t.ok("assert_single_variable accepts a clean pair", True)
+    except SystemExit as exc:
+        t.ok("assert_single_variable accepts a clean pair", False, str(exc))
+
+    bad_a = dict(env_a)
+    bad_b = dict(env_b)
+    bad_b["HOME"] = "/other"
+    try:
+        assert_single_variable(bad_a, bad_b, "JACK_DYN_MEM_SUFFICIENCY_GATE")
+    except SystemExit:
+        t.ok("rejected: two variables differ", True)
+    else:
+        t.ok("rejected: two variables differ", False, "the checker did not fire")
+
+    bad_a2 = dict(env_a)
+    bad_a2["JACK_DYN_MEM_SUFFICIENCY_GATE"] = "0"
+    try:
+        assert_single_variable(bad_a2, env_b, "JACK_DYN_MEM_SUFFICIENCY_GATE")
+    except SystemExit:
+        t.ok("rejected: control carries the flag as falsy", True)
+    else:
+        t.ok("rejected: control carries the flag as falsy", False, "the checker did not fire")
+
+    bad_b3 = dict(env_b)
+    bad_b3["JACK_DYN_MEM_SUFFICIENCY_GATE"] = "true"
+    try:
+        assert_single_variable(env_a, bad_b3, "JACK_DYN_MEM_SUFFICIENCY_GATE")
+    except SystemExit:
+        t.ok("rejected: treatment value is not the literal '1'", True)
+    else:
+        t.ok("rejected: treatment value is not the literal '1'", False, "the checker did not fire")
+
+    # --- statistics against hand-computed values
+    print("-- statistics (hand-computed pins)")
+    t.close("Fisher [[0,3],[3,0]] two-sided p = 0.1", fisher_exact_two_sided(0, 3, 3, 0), 0.1)
+    t.close("Fisher [[2,2],[2,2]] two-sided p = 1.0", fisher_exact_two_sided(2, 2, 2, 2), 1.0)
+    t.close("McNemar b=10,c=0 two-sided = 2/1024", mcnemar_exact(10, 0), 2 / 1024)
+    t.close("McNemar b=3,c=3 two-sided = 1.0", mcnemar_exact(3, 3), 1.0)
+    t.close("McNemar b=0,c=0 = 1.0", mcnemar_exact(0, 0), 1.0)
+
+    u, p_lo, p_hi, p_two = mann_whitney_exact([1, 2, 3], [4, 5, 6])
+    t.close("Mann-Whitney U for [1,2,3] vs [4,5,6] = 0", u, 0.0)
+    t.close("Mann-Whitney one-sided = 1/20", p_lo, 0.05)
+    t.close("Mann-Whitney two-sided = 0.1", p_two, 0.1)
+
+    diffs = [5.0] * 10
+    lo, hi = bootstrap_ci(diffs, n_resamples=200, seed=1)
+    t.ok("bootstrap CI of a constant sample is that constant", lo == 5.0 and hi == 5.0, f"[{lo},{hi}]")
+    diffs2 = [float(i) for i in range(20)]
+    a = bootstrap_ci(diffs2, n_resamples=500, seed=7)
+    b = bootstrap_ci(diffs2, n_resamples=500, seed=7)
+    t.eq("bootstrap is deterministic for a fixed seed", a, b)
+
+    # --- verdicts from those same tables
+    print("-- verdict logic")
+    rows = [
+        {
+            "metric": "primary",
+            "type": "rate",
+            "n_pairs": 26,
+            "control_mean": 0.0,
+            "treatment_mean": 1.0,
+            "mean_diff": 1.0,
+            "relative_change": None,
+            "relative_change_note": "undefined (control mean 0)",
+            "ci95": [1.0, 1.0],
+            "p_value": 2 / 1024,
+        }
+    ]
+    v, _ = decide(rows, {"primary": "primary", "min_n": 10, "guards": {}})
+    t.eq("clean improving effect -> KEEP", v, "KEEP")
+
+    rows_null = [dict(rows[0], mean_diff=0.0, ci95=[-0.3, 0.3], p_value=1.0)]
+    v, _ = decide(rows_null, {"primary": "primary", "min_n": 10, "guards": {}})
+    t.eq("CI includes 0 -> INCONCLUSIVE", v, "INCONCLUSIVE")
+
+    rows_small = [dict(rows[0], n_pairs=3)]
+    v, _ = decide(rows_small, {"primary": "primary", "min_n": 10, "guards": {}})
+    t.eq("n below the pre-registered minimum -> INCONCLUSIVE", v, "INCONCLUSIVE")
+
+    rows_neg = [dict(rows[0], mean_diff=-1.0, ci95=[-1.0, -1.0])]
+    v, _ = decide(rows_neg, {"primary": "primary", "min_n": 10, "guards": {}})
+    t.eq("significant wrong direction -> KILL", v, "KILL")
+
+    rows_guard = [
+        rows[0],
+        {
+            "metric": "guard",
+            "type": "rate",
+            "n_pairs": 26,
+            "control_mean": 0.9,
+            "treatment_mean": 0.2,
+            "mean_diff": -0.7,
+            "relative_change": None,
+            "relative_change_note": None,
+            "ci95": [-0.9, -0.5],
+            "p_value": 0.001,
+        },
+    ]
+    v, _ = decide(rows_guard, {"primary": "primary", "min_n": 10, "guards": {"guard": 0.8}})
+    t.eq("guard failure -> INCONCLUSIVE, not KEEP", v, "INCONCLUSIVE")
+
+    # --- determinism of the shipped example fixture
+    print("-- determinism")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "selftest.jsonl")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(example_record()) + "\n")
+        d1 = fixture_digest(p)
+        d2 = fixture_digest(p)
+        t.eq("fixture digest is stable", d1, d2)
+        loaded = load_fixture(p)
+        t.eq("example fixture loads", len(loaded), 1)
+
+        # The shipped example under fixtures/ must validate too, when present.
+        here = os.path.dirname(os.path.abspath(__file__))
+        shipped = os.path.join(here, "fixtures", "example.jsonl")
+        if os.path.exists(shipped):
+            try:
+                load_fixture(shipped)
+                t.ok("shipped fixtures/example.jsonl validates", True)
+            except SystemExit as exc:
+                t.ok("shipped fixtures/example.jsonl validates", False, str(exc))
+        else:
+            t.ok("shipped fixtures/example.jsonl validates", False, "missing")
+
+    print()
+    if t.failures:
+        print(f"self-test: FAIL ({len(t.failures)} check(s): {', '.join(t.failures)})")
+        return 1
+    print("self-test: PASS")
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--fixtures", default=None, help="fixture directory (default: ./fixtures)")
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    p_ver = sub.add_parser("verify-fixture", help="validate fixture schema and boundary arithmetic")
+    p_ver.add_argument("name", nargs="?", default=None)
+    p_ver.add_argument("--all", action="store_true")
+    p_ver.set_defaults(func=cmd_verify_fixture)
+
+    p_run = sub.add_parser("run", help="run one arm")
+    p_run.add_argument("--arm", choices=["A", "B"], required=True,
+                       help="A = flag absent, B = flag set to 1")
+    p_run.add_argument("--flag", required=True, help="the environment variable under test")
+    p_run.add_argument("--fixture", required=True)
+    p_run.add_argument("--jack", default=None, help="path to a built jack binary (never built here)")
+    p_run.add_argument("--arm-module", default=None,
+                       help="python file supplying extract(rec, truth, outputs) and "
+                            "witness(run_dir, events); this is how an arm is expressed without "
+                            "editing the harness")
+    p_run.add_argument("--out", default=None,
+                       help="run-root (default: $AB_FLAG_ROOT, else ./.ab-runs)")
+    p_run.add_argument("--run-tag", default=None)
+    p_run.add_argument("--seed", type=int, default=0)
+    p_run.add_argument("--jack-arg", action="append", default=[],
+                       help="extra argv element passed to jack, verbatim and identically in BOTH "
+                            "arms (e.g. --jack-arg=--allowed-tools --jack-arg=Bash). Repeatable. "
+                            "Use it to trim the ~16k-token tool definitions, which otherwise force "
+                            "the context window, fold budget and fixture size up together. Never "
+                            "use it to pass the flag under test: that must reach the arms only "
+                            "through the environment, or the invariant check can no longer see it.")
+    p_run.add_argument("--dry-run", action="store_true",
+                       help="write the plan and prove the invariant; execute no turn")
+    p_run.set_defaults(func=cmd_run)
+
+    p_score = sub.add_parser("score", help="compare arm A against arm B")
+    p_score.add_argument("--root", required=True)
+    p_score.add_argument("--fixture", required=True)
+    p_score.add_argument("--thresholds", default=None,
+                         help="pre-registered threshold file (primary, min_n, guards)")
+    p_score.add_argument("--json-out", default=None)
+    p_score.add_argument("--seed", type=int, default=0)
+    p_score.set_defaults(func=cmd_score)
+
+    p_self = sub.add_parser("self-test", help="prove the instrument works, with no node or build")
+    p_self.set_defaults(func=cmd_self_test)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
