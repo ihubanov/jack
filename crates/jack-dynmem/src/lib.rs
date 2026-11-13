@@ -66,6 +66,10 @@ pub mod judge;
 /// `judge()` request, local-only and size-capped, written at the transport seam.
 pub mod judge_capture;
 pub mod judge_child;
+/// #545: the **recall-by-id handle** — the turn's store of shed payloads plus the stable id that
+/// redeems one. Ungated: `std`-only and names no provider type, so the mechanism is testable
+/// without the `provider-msg` adapter.
+pub mod recall;
 /// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
 #[cfg(feature = "provider-msg")]
@@ -104,6 +108,9 @@ pub use resident::{
     block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,
     ResidentLimits, ResidentStats, DEFAULT_RESIDENT_BUDGET_BYTES, DEFAULT_RESIDENT_KEEP_RECENT,
     DEFAULT_RESIDENT_STUB_HEAD_BYTES, MIN_EVICT_BYTES, RESIDENT_EVICTED_TAG,
+};
+pub use recall::{
+    is_recall_id, mint as mint_recall_id, RecallEntry, RecallError, RecallStore, RECALL_ID_PREFIX,
 };
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
