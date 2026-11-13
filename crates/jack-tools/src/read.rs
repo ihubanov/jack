@@ -63,6 +63,47 @@ impl Read {
     }
 }
 
+/// The outcome of a `Read` on an image path, bounded by `budget` (#546).
+///
+/// Under the budget this is the pre-existing behaviour: `read_image` base64-encodes the file into
+/// the as-is `image` block the send site carries (#94). Over the budget the payload is **not
+/// encoded at all** — the model gets a marker naming the path and a recall handle, and `data` is
+/// `None` so no part of the payload can reach the wire.
+///
+/// The budget is a parameter rather than read from the environment so a test can drive both
+/// branches without mutating process-wide state (tests run in parallel).
+fn image_outcome(display: &str, path: &std::path::Path, budget: u64) -> Outcome {
+    let decoded = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if jack_context::excess_over_budget(decoded, budget).is_some() {
+        let media = jack_bridge::image_media_type(path).unwrap_or("image");
+        // An image's payload is ALREADY the file the operator owns, so there is no copy to write:
+        // the marker names that path plus a recall handle, and says plainly that re-reading it
+        // meets this same budget instead of implying a way back (spec §3).
+        let handle = jack_context::recall_handle(
+            &path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".to_string()),
+        );
+        let location = format!(
+            "The image file is at {} (recall handle {handle}) — it is the payload, so re-reading \
+             it meets this same budget. To inspect it, shrink it first and Read the smaller file.",
+            path.display()
+        );
+        return Outcome::Ok {
+            content: jack_context::spill_marker(media, decoded, budget, &location),
+            data: None,
+        };
+    }
+    match jack_bridge::read_image(path) {
+        Ok(block) => Outcome::Ok {
+            content: format!("image file read: {display} ({decoded} bytes)"),
+            data: Some(block),
+        },
+        Err(err) => Outcome::error(format!("Read: {err}")),
+    }
+}
+
 #[async_trait]
 impl Tool for Read {
     fn name(&self) -> &str {
@@ -139,20 +180,20 @@ impl Tool for Read {
         // §2 (bridge OFF default): an image is not read as text. Emit the **as-is base64 `image`
         // content block** the send site carries (#94) instead of failing on the binary — and fail
         // loudly if it can't be read, so a read that produced no image can never look like one.
+        //
+        // #546: an over-budget payload is **not** base64-encoded at all — the size is checked from
+        // the file's metadata BEFORE `read_image` runs, so refusing costs nothing and no part of
+        // the payload reaches the wire. The decision lives in `image_outcome` so a test can inject
+        // a budget without touching process-wide env.
         if jack_bridge::is_image_path(&path) {
-            return match jack_bridge::read_image(&path) {
-                Ok(block) => {
-                    ledger::record(&self.ledger, &path);
-                    let size = std::fs::metadata(&path)
-                        .map(|m| m.len() as usize)
-                        .unwrap_or(0);
-                    Outcome::Ok {
-                        content: format!("image file read: {display} ({size} bytes)"),
-                        data: Some(block),
-                    }
-                }
-                Err(err) => Outcome::error(format!("Read: {err}")),
-            };
+            let outcome = image_outcome(&display, &path, jack_context::payload_budget_from_env());
+            // The ledger records a read only when an image block was ACTUALLY produced — the
+            // pre-existing rule. A bounded payload produced a marker, not the content, so it does
+            // not license a later `Edit` the way a real read does.
+            if matches!(&outcome, Outcome::Ok { data: Some(_), .. }) {
+                ledger::record(&self.ledger, &path);
+            }
+            return outcome;
         }
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -430,6 +471,68 @@ mod tests {
                 assert!(
                     content.contains("showing lines 1-10 of 51"),
                     "the true length is named, not just the window: {content}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #546 §4: an over-budget image is neither base64-encoded nor silently dropped — the model
+    /// gets a marker naming the path and a recall handle, and `data` is `None`, which is what
+    /// keeps the payload off the wire. Under the budget the block is built exactly as before.
+    #[test]
+    fn an_over_budget_image_is_marked_and_not_encoded() {
+        // A real image path (extension decides the media type) whose bytes are over the budget
+        // we pass in.
+        let path = temp_file("budget.png", "not-really-a-png-but-bytes-are-what-matter");
+        let decoded = std::fs::metadata(&path).unwrap().len();
+
+        let over = image_outcome("budget.png", &path, decoded - 1);
+        match over {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    data.is_none(),
+                    "no image block may reach the wire: {data:?}"
+                );
+                assert!(
+                    content.contains(jack_context::PAYLOAD_SPILL_TAG),
+                    "the cut is visible: {content}"
+                );
+                assert!(
+                    content.contains(&path.display().to_string()),
+                    "the marker names where it came from: {content}"
+                );
+                assert!(
+                    content.contains("jack-payload://"),
+                    "the marker carries a recall handle: {content}"
+                );
+                assert!(
+                    content.contains(&format!("{decoded} bytes decoded")),
+                    "the marker names how big it was: {content}"
+                );
+                assert!(
+                    content.contains("re-reading it meets this same budget"),
+                    "an image's source file is provenance, not a way back: {content}"
+                );
+                assert!(
+                    !content.contains("base64"),
+                    "nothing was encoded, so nothing may be described as encoded: {content}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // Just under the budget: the pre-existing behaviour is untouched.
+        let under = image_outcome("budget.png", &path, decoded);
+        match under {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    data.is_some(),
+                    "a payload exactly at the budget fits, so the block is built"
+                );
+                assert!(
+                    content.starts_with("image file read:"),
+                    "the under-budget wording is unchanged: {content}"
                 );
             }
             other => panic!("expected Ok, got {other:?}"),
