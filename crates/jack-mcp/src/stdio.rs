@@ -418,7 +418,9 @@ async fn answer_request(
         Ok(Err(err)) => Reply::Err(err.to_rpc_error()),
         // The blocking task panicked (a bug in the handler, not in the request). Say so on the
         // server's id rather than leaving it waiting.
-        Err(join) => Reply::Err(SamplingError::Failed(format!("the sampling handler panicked: {join}")).to_rpc_error()),
+        Err(join) => Reply::Err(
+            SamplingError::Failed(format!("the sampling handler panicked: {join}")).to_rpc_error(),
+        ),
     }
 }
 

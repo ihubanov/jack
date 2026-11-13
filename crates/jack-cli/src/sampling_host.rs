@@ -41,9 +41,8 @@ use std::sync::Arc;
 
 use jack_mcp::{
     vision_override_from_env, vision_support_with, ProbeCache, SamplingContent, SamplingError,
-    SamplingHandler,
-    SamplingMessage, SamplingRequest, SamplingResult, SamplingRole, VisionKey, VisionProbe,
-    VisionSupport, RED_SQUARE_ANSWER, RED_SQUARE_PNG_B64, RED_SQUARE_QUESTION,
+    SamplingHandler, SamplingMessage, SamplingRequest, SamplingResult, SamplingRole, VisionKey,
+    VisionProbe, VisionSupport, RED_SQUARE_ANSWER, RED_SQUARE_PNG_B64, RED_SQUARE_QUESTION,
 };
 // #561: `Stream` is in scope only so `poll_next` can be called on the provider's `EventStream`.
 // No executor is involved: both shipped decoders answer `Poll::Ready` from an already-open reader,
@@ -279,10 +278,8 @@ impl ProviderSamplingHandler {
             // the server would treat as an answer.
             return Err(SamplingError::Failed(format!(
                 "the model returned no text (stop reason: {})",
-                turn.stop_reason.map_or_else(
-                    || "none".to_string(),
-                    |reason| format!("{reason:?}")
-                )
+                turn.stop_reason
+                    .map_or_else(|| "none".to_string(), |reason| format!("{reason:?}"))
             )));
         }
         Ok(SamplingResult {
@@ -514,7 +511,9 @@ fn message_to_provider(message: &SamplingMessage) -> Message {
                 ..
             } => Some(ContentBlock::Image {
                 data: data.clone(),
-                media_type: media_type.clone().unwrap_or_else(|| "image/png".to_string()),
+                media_type: media_type
+                    .clone()
+                    .unwrap_or_else(|| "image/png".to_string()),
             }),
             SamplingContent::Image { data: None, .. } => None,
         })
@@ -607,7 +606,12 @@ mod tests {
         }
 
         fn last(&self) -> Request {
-            self.seen.lock().unwrap().last().cloned().expect("a request")
+            self.seen
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a request")
         }
     }
 
@@ -704,7 +708,12 @@ mod tests {
         }
 
         fn last(&self) -> Request {
-            self.seen.lock().unwrap().last().cloned().expect("a request")
+            self.seen
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a request")
         }
     }
 
@@ -777,7 +786,11 @@ mod tests {
         assert!(format!("{err:?}").contains("text-only"), "{err:?}");
         // The control and the probe ran; the sampling request itself never did, and the vision
         // question did not charge the sampling budget.
-        assert_eq!(provider.requests(), 2, "control + probe, and no answer attempt");
+        assert_eq!(
+            provider.requests(),
+            2,
+            "control + probe, and no answer attempt"
+        );
         assert_eq!(handler.answered(), 0);
     }
 
@@ -800,9 +813,7 @@ mod tests {
         let result = handler.sample(request_with_images(1)).unwrap();
         assert_eq!(result.text, "row 2 column 1");
         // The image reached the model as a real block, not text and not a drop.
-        let images = provider
-            .last()
-            .messages[0]
+        let images = provider.last().messages[0]
             .content
             .iter()
             .filter(|b| matches!(b, ContentBlock::Image { .. }))
@@ -863,8 +874,8 @@ mod tests {
     #[test]
     fn the_budget_refuses_once_it_is_spent() {
         let provider = Arc::new(StubProvider::answering("ok"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into())
-            .with_budget(2);
+        let handler =
+            ProviderSamplingHandler::new(provider.clone(), "test-model".into()).with_budget(2);
         assert!(handler.sample(request_with_images(0)).is_ok());
         assert!(handler.sample(request_with_images(0)).is_ok());
         let err = handler.sample(request_with_images(0)).unwrap_err();

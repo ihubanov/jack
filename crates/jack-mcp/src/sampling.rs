@@ -518,7 +518,8 @@ pub trait SamplingHandler: Send + Sync {
 /// **First-wins and never fatal**, exactly like the debug sink: a second [`install`] is a no-op
 /// returning `false`, and no installation at all is a normal state (a test probe, a session
 /// launched without `live-transport`) in which a sampling request is refused by name.
-static HANDLER: std::sync::OnceLock<std::sync::Arc<dyn SamplingHandler>> = std::sync::OnceLock::new();
+static HANDLER: std::sync::OnceLock<std::sync::Arc<dyn SamplingHandler>> =
+    std::sync::OnceLock::new();
 
 /// Install the process-wide [`SamplingHandler`]. Returns `false` if one is already installed.
 ///
@@ -558,8 +559,14 @@ mod tests {
     #[test]
     fn an_explicit_override_wins_over_the_probe() {
         // The override is a stated deployment fact, so it settles the question without any probe.
-        assert_eq!(vision_support("test-model", Some("no")), VisionSupport::TextOnly);
-        assert_eq!(vision_support("test-model", Some("yes")), VisionSupport::Images);
+        assert_eq!(
+            vision_support("test-model", Some("no")),
+            VisionSupport::TextOnly
+        );
+        assert_eq!(
+            vision_support("test-model", Some("yes")),
+            VisionSupport::Images
+        );
         // An unreadable override is not "yes": with no provider, nothing can establish the answer.
         assert!(matches!(
             vision_support("test-model", Some("maybe")),
@@ -572,7 +579,12 @@ mod tests {
         // The vendor-neutral point of deleting the table: a model name that looks like a
         // vision model is NOT answered from its name. With no provider there is nothing to ask,
         // so it must be Unknown — refusing — not Images.
-        for model in ["vision-model", "test-model", "some-local-gguf", "any-other-name"] {
+        for model in [
+            "vision-model",
+            "test-model",
+            "some-local-gguf",
+            "any-other-name",
+        ] {
             assert!(
                 matches!(vision_support(model, None), VisionSupport::Unknown(_)),
                 "`{model}` must be Unknown without a probe, never assumed"
@@ -605,7 +617,10 @@ mod tests {
         // §11.7 rule 2: the third answer must exist and must not become "yes".
         let key = VisionKey::new("test-model", "ep");
         let unknown = vision_support_with("test-model", None, &key, &FailProbe);
-        assert!(!unknown.sees_images(), "a failed probe must not claim vision");
+        assert!(
+            !unknown.sees_images(),
+            "a failed probe must not claim vision"
+        );
         assert!(matches!(unknown, VisionSupport::Unknown(_)));
     }
 
@@ -703,7 +718,10 @@ mod tests {
         let frame = SamplingError::Refused("the model is text-only".into()).to_rpc_error();
         assert_eq!(frame["code"], -32603);
         let message = frame["message"].as_str().unwrap();
-        assert!(message.starts_with("sampling/createMessage refused: "), "{message}");
+        assert!(
+            message.starts_with("sampling/createMessage refused: "),
+            "{message}"
+        );
         let frame = SamplingError::Failed("HTTP 500".into()).to_rpc_error();
         assert!(frame["message"]
             .as_str()
@@ -731,7 +749,11 @@ mod tests {
         // run failed outright because `role` was missing — every answer was thrown away and the
         // grid was never solved. A client is entitled to a complete reply, so the fields are
         // asserted as a set rather than one at a time: a helper that drops one must fail here.
-        for stop_reason in [None, Some("endTurn".to_string()), Some("maxTokens".to_string())] {
+        for stop_reason in [
+            None,
+            Some("endTurn".to_string()),
+            Some("maxTokens".to_string()),
+        ] {
             let frame = result_frame(&SamplingResult {
                 model: "test-model".into(),
                 text: "square 3".into(),
