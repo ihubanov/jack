@@ -2378,16 +2378,37 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         # Prove the child actually judges before trusting it for 22 questions, and record the
         # probe: a child that starts but returns no verdict would otherwise look like a Hunch that
         # abstained on every question.
+        #
+        # **Probe the `sort` shape the picker actually sends, not a `yesno`.** A `yesno` probe
+        # returns a verdict on a child that cannot answer the picker at all, so the run proceeds
+        # and every pick silently falls back to the plain path — which is exactly what happened on
+        # 2026-11-13: the installed zipapp was v1.6.2, whose engine accepts `yesno, pick, scale`
+        # and refuses `sort`, so 0 of 27 arm-B rows got a pick and the A/B quietly became A-vs-A.
+        # The `yesno` probe passed throughout and reported nothing. A probe that cannot fail for
+        # the reason the picker fails is not a probe of the picker.
         probe = hunch.judge(
             {"q": "cgroup v2 controls memory and cpu"},
-            {"relevant": {"question": "Is this about cgroup v2?", "kind": "yesno"}})
+            {"relevant": {"question": "Is this about cgroup v2?", "kind": "yesno"},
+             "pick_shape": {"question": "Rank these results by how well each answers the question, "
+                                       "best first.",
+                            "kind": "sort",
+                            "items": {"r0": "cgroup v2 controls memory and cpu (kernel docs)",
+                                      "r1": "unrelated page"}}})
+        results = (probe or {}).get("results") or {}
+        pickable = isinstance(((results.get("pick_shape") or {}).get("order")), list)
         evidence["hunch_child_probe"] = {
             "path": hunch.path, "python": hunch.python, "model": hunch.model,
-            "verdict": (probe or {}).get("results"), "error": hunch.error}
+            "verdict": results, "pick_shape_ok": pickable, "error": hunch.error}
         if probe is None:
             hunch_missing = f"the bundled child answered no verdict ({hunch.error})"
+        elif not pickable:
+            # Name the build, because the fix is to run the pinned one, not to change the check.
+            hunch_missing = (
+                f"the bundled child cannot answer the picker's `sort` check "
+                f"(replied {json.dumps(results.get('pick_shape'))[:160]}); arm B would degrade to "
+                f"the plain path on every question. Check the child's build against bundle.lock")
         else:
-            print(f"Hunch child judges: {json.dumps((probe or {}).get('results'))[:120]} "
+            print(f"Hunch child judges and sorts: {json.dumps(results)[:120]} "
                   f"({hunch.path})")
     if hunch_missing:
         print(f"arm B will DEGRADE to the plain path: {hunch_missing}")
