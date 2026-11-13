@@ -411,18 +411,12 @@ fn percent_encode(text: &str) -> String {
 
 /// Whether `url`'s host is `domain` or a subdomain of it (`example.com` covers `docs.example.com`).
 fn host_matches(url: &str, domain: &str) -> bool {
-    let domain = domain
-        .trim()
-        .trim_start_matches("*.")
-        .trim_start_matches('.');
+    let domain = normalise_domain(domain);
     if domain.is_empty() {
         return false;
     }
     match crate::webfetch::host_of(url) {
-        Some(host) => {
-            let domain = domain.to_ascii_lowercase();
-            host == domain || host.ends_with(&format!(".{domain}"))
-        }
+        Some(host) => host == domain || host.ends_with(&format!(".{domain}")),
         None => false,
     }
 }
@@ -455,6 +449,76 @@ fn filter_hits(hits: Vec<Hit>, allowed: &[String], blocked: &[String]) -> (Vec<H
         .collect();
     let total = kept.len();
     (kept.into_iter().take(MAX_RESULTS).collect(), total)
+}
+
+/// The domain as a `site:` term names it — no wildcard, no leading dot, lower case.
+///
+/// This is the same trimming [`host_matches`] applies to the *filter* side, kept as one rule so the
+/// operator the query carries and the post-filter that backstops it cannot disagree about what
+/// `*.example.com` means.
+fn normalise_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Whether `engine` accepts more than one `OR` in a query.
+///
+/// DuckDuckGo's documented syntax allows a single `OR`, so a multi-domain allow-list cannot be
+/// spelled `(site:a OR site:b)` there. **This is reasoned from its documented syntax, not measured
+/// on a live page**, and the consequence is bounded either way: the query simply carries no domain
+/// operator on that engine and [`filter_hits`] applies the restriction after the page is read, so
+/// the failure mode is "filtered later", never "wrong results".
+fn multi_or_supported(engine: Engine) -> bool {
+    !matches!(engine, Engine::DuckDuckGo)
+}
+
+/// The query actually submitted to `engine`: the model's query, with the domain filters translated
+/// into that engine's own operator syntax.
+///
+/// Two reasons this exists rather than filtering only afterwards:
+///
+/// 1. **It is what a person does.** `site:docs.python.org` narrows the page the engine reads, so
+///    the broad fetch-and-discard that a post-filter implies never happens.
+/// 2. **The post-filter alone loses recall silently.** With `MAX_RESULTS` = 8, a filtered list can
+///    come back short because the *unfiltered* page spent its slots on the domains the model
+///    excluded.
+///
+/// The model's query text is **never rewritten**: quoting, `site:`, `filetype:`, `intitle:`,
+/// `inurl:`, `-term`, `OR`, `before:`/`after:` all pass through byte for byte, because
+/// [`percent_encode`] escapes them and the engine decodes them back. Only the operator *syntax for
+/// domains* is this function's business; it appends, and it never edits what came in.
+///
+/// The post-filter in [`filter_hits`] is **kept** as the safety net: an engine that misparses an
+/// operator still cannot return a domain the model excluded.
+fn operator_query(engine: Engine, query: &str, allowed: &[String], blocked: &[String]) -> String {
+    let allowed: Vec<String> = allowed
+        .iter()
+        .map(|domain| normalise_domain(domain))
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    let blocked: Vec<String> = blocked
+        .iter()
+        .map(|domain| normalise_domain(domain))
+        .filter(|domain| !domain.is_empty())
+        .collect();
+
+    let mut out = query.to_string();
+    if allowed.len() == 1 {
+        out.push_str(&format!(" site:{}", allowed[0]));
+    } else if allowed.len() > 1 && multi_or_supported(engine) {
+        let terms: Vec<String> = allowed.iter().map(|d| format!("site:{d}")).collect();
+        out.push_str(&format!(" ({})", terms.join(" OR ")));
+    }
+    // A multi-domain allow-list on an engine with a single `OR` emits nothing: an operator the
+    // engine cannot honour is dropped rather than sent as a query that would come back empty.
+    for domain in &blocked {
+        out.push_str(&format!(" -site:{domain}"));
+    }
+    out
 }
 
 /// The domain-filter clause a bare "no results" carries, so a filter is never mistaken for an
@@ -568,6 +632,11 @@ impl Tool for WebSearch {
         }
         let allowed = domain_list(&input, "allowed_domains");
         let blocked = domain_list(&input, "blocked_domains");
+        // The submitted query is built PER ENGINE inside the loop below: `site:`/`-site:` are
+        // spelled the same by Google and Bing, but DuckDuckGo documents a single `OR`, so the
+        // translation is a per-engine decision rather than one string reused everywhere. `query`
+        // itself stays the model's own text: it is what the model-facing render shows, and what a
+        // person wrote.
 
         let mut record: Vec<Attempt> = Vec::new();
         // Why an earlier engine was abandoned, for the sentence the model reads (§4.4).
@@ -577,11 +646,13 @@ impl Tool for WebSearch {
 
         for (index, engine) in WebSearch::engines().into_iter().enumerate() {
             let fallback = index > 0;
+            // Per engine, so a fallback engine receives the operator syntax it can actually honour.
+            let sent = operator_query(engine, query, &allowed, &blocked);
             if let Some(wait) = self.pace.charge(engine) {
                 Self::log_record(&record);
                 return Outcome::error(Pace::refusal(engine, wait));
             }
-            match self.host.search(engine, query).await {
+            match self.host.search(engine, &sent).await {
                 Answer::Results(hits) => {
                     record.push(Attempt {
                         engine,
@@ -606,7 +677,7 @@ impl Tool for WebSearch {
                         SolveOutcome::Succeeded => {
                             // The same engine is read again. Nothing about the solve is assumed:
                             // the re-read is what decides whether it worked.
-                            match self.host.search(engine, query).await {
+                            match self.host.search(engine, &sent).await {
                                 Answer::Results(hits) => {
                                     record.push(Attempt {
                                         engine,
@@ -735,6 +806,9 @@ impl Tool for WebSearch {
         );
         let data = json!({
             "query": query,
+            // The string the ANSWERING engine was given, so an operator the render never shows is
+            // still visible to a caller debugging why results were narrow.
+            "sent_query": operator_query(engine, query, &allowed, &blocked),
             "engine": engine.as_str(),
             "fallback": abandoned.is_some(),
             "count": shown.len(),
@@ -2314,6 +2388,120 @@ mod tests {
             "https://www.google.com/search?q=rust%20release"
         );
         assert_eq!(percent_encode("a+b&c=d/é"), "a%2Bb%26c%3Dd%2F%C3%A9");
+    }
+
+    /// The model writes operators, and every one of them must reach the engine **intact**.
+    ///
+    /// This is the test that makes operator support a property rather than a hope: the URL is
+    /// percent-encoded, but the engine decodes `q` before parsing it, so the decoded value is what
+    /// the engine searches for. It is compared byte for byte against the model's own string —
+    /// including the quotes, the `OR`, the leading `-` and the `before:` bound.
+    #[test]
+    fn the_models_operators_reach_the_engine_byte_for_byte() {
+        let operators = r#""exact phrase" site:docs.python.org filetype:pdf -noise OR other before:2024-01-01 intitle:async inurl:tutorial"#;
+        let url = Engine::Google.query_url(operators);
+        let encoded = url
+            .strip_prefix("https://www.google.com/search?q=")
+            .expect("the Google results URL keeps its `q=` parameter");
+        assert_eq!(
+            percent_decode(encoded),
+            operators,
+            "§2: quoting, site:, filetype:, intitle:, inurl:, -term, OR and before: all survive"
+        );
+        // And the same bytes go to every engine, not just the primary.
+        for engine in FALLBACK_ENGINES {
+            assert!(
+                percent_decode(
+                    engine
+                        .query_url(operators)
+                        .split_once("q=")
+                        .expect("every engine takes a `q=`")
+                        .1
+                ) == operators,
+                "{:?} receives the identical operator string",
+                engine
+            );
+        }
+    }
+
+    /// The domain filters are translated into the query, so the engine reads a narrower page
+    /// instead of a broad one that is mostly discarded afterwards.
+    #[test]
+    fn domains_become_engine_operators() {
+        let q = "cgroup v2 memory";
+        assert_eq!(operator_query(Engine::Google, q, &[], &[]), q, "no filters, no operators");
+
+        // One allowed domain is a bare `site:` — no pointless `OR` group of one.
+        assert_eq!(
+            operator_query(Engine::Google, q, &["docs.python.org".into()], &[]),
+            "cgroup v2 memory site:docs.python.org"
+        );
+
+        // Several become one source-restricting group.
+        assert_eq!(
+            operator_query(
+                Engine::Google,
+                q,
+                &["docs.python.org".into(), "peps.python.org".into()],
+                &[]
+            ),
+            "cgroup v2 memory (site:docs.python.org OR site:peps.python.org)"
+        );
+
+        // Blocked domains are negated, one term each, and can be combined with an allow-list.
+        assert_eq!(
+            operator_query(Engine::Google, q, &[], &["pinterest.com".into()]),
+            "cgroup v2 memory -site:pinterest.com"
+        );
+        assert_eq!(
+            operator_query(
+                Engine::Google,
+                q,
+                &["docs.python.org".into()],
+                &["pinterest.com".into(), "quora.com".into()]
+            ),
+            "cgroup v2 memory site:docs.python.org -site:pinterest.com -site:quora.com"
+        );
+
+        // A wildcard or a leading dot names the same site as the filter side means by it.
+        assert_eq!(
+            operator_query(Engine::Google, q, &["*.Example.COM".into(), ".".into()], &[]),
+            "cgroup v2 memory site:example.com",
+            "normalised, and an empty domain contributes no operator"
+        );
+    }
+
+    /// DuckDuckGo documents a single `OR`, so a multi-domain allow-list emits no operator there
+    /// and the post-filter carries the restriction. The point is that the *failure mode* is
+    /// "filtered later", never a query the engine cannot honour.
+    #[test]
+    fn a_multi_domain_allow_list_is_dropped_where_the_engine_has_one_or() {
+        let many = vec!["a.example".to_string(), "b.example".to_string()];
+        assert_eq!(
+            operator_query(Engine::DuckDuckGo, "q", &many, &[]),
+            "q",
+            "no operator invented for an engine that cannot express it"
+        );
+        // A single allowed domain needs no `OR`, so it is honoured everywhere.
+        assert_eq!(
+            operator_query(Engine::DuckDuckGo, "q", &["a.example".into()], &[]),
+            "q site:a.example"
+        );
+        // A blocked list is `-site:` per domain and needs no `OR` at all.
+        assert_eq!(
+            operator_query(Engine::DuckDuckGo, "q", &[], &many),
+            "q -site:a.example -site:b.example"
+        );    }
+
+    /// The translation appends; it never edits the model's text. A query that already carries
+    /// operators keeps them exactly as written.
+    #[test]
+    fn translation_appends_and_never_rewrites_the_models_query() {
+        let written = r#""memory.max" site:kernel.org -freebsd"#;
+        assert_eq!(
+            operator_query(Engine::Google, written, &["docs.kernel.org".into()], &[]),
+            r#""memory.max" site:kernel.org -freebsd site:docs.kernel.org"#
+        );
     }
 
     #[test]

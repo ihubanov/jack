@@ -94,6 +94,12 @@ MAX_RESULTS = 8
 # picks", which is exactly the trade §10.5 exists to detect, not to launder.
 PLAIN_OPEN = 3
 
+# #555: what counts as a THIN first page — few enough results that a refined query is worth one
+# more §5 query. It is deliberately below `MAX_RESULTS` (8): a page that already fills the cap has
+# nothing to gain from a refinement, and refining anyway would spend a query per question to learn
+# that. Half the cap is the line between "the engine understood" and "the engine guessed".
+THIN_RESULTS = MAX_RESULTS // 2
+
 # How much of an opened page's text the answerer sees. Big enough to hold an argument, small
 # enough that three pages fit a context; the crate cap is the authority (PAGE_CHARS_TO_MODEL is the
 # instrument's own trim, not a product behaviour).
@@ -934,6 +940,65 @@ def self_test():
           abs(s["A"]["pages_per_question"] - 1.5) < 1e-9)
     check("A queries issued is the mean", abs(s["A"]["queries_issued"] - 1.5) < 1e-9)
 
+    print("== #555 operator constraints and mechanical cross-check ==")
+    # The operator parser must read what a person writes, including the forms the description now
+    # teaches. A miss here would report 0% mechanical precision for a query that IS satisfied.
+    cons = operator_constraints('site:docs.kernel.org "memory.max" cgroup v2')
+    check("site: is read out of the query", cons["sites"] == ["docs.kernel.org"])
+    check("a wildcard site: is normalised", operator_constraints("site:*.Example.COM x")["sites"]
+          == ["example.com"])
+    check("filetype: is read out of the query",
+          operator_constraints("cgroup memory.max filetype:pdf")["filetypes"] == ["pdf"])
+    check("negotiation is not a filetype",
+          operator_constraints("site:a.example x")["filetypes"] == [])
+    # -site: means EXCLUDE, so it must not be read as a positive pin. Reading it as one would
+    # demand the top-5 land on the domain the query excluded.
+    check("a -site: term is not a positive site pin",
+          operator_constraints("io_uring -site:medium.com")["sites"] == [])
+
+    check("a pinned domain is satisfied by the domain itself",
+          mechanically_satisfies("https://docs.kernel.org/admin-guide/cgroup.html", cons) is True)
+    check("a pinned domain is satisfied by a SUBdomain",
+          mechanically_satisfies("https://x.docs.kernel.org/a", cons) is True)
+    check("a pinned domain is not satisfied by a lookalike host",
+          mechanically_satisfies("https://docs.kernel.org.evil.example/a", cons) is False)
+    check("a pinned domain is not satisfied by another site",
+          mechanically_satisfies("https://reddit.com/r/linux", cons) is False)
+    check("a filetype pin checks the path extension",
+          mechanically_satisfies("https://kernel.org/doc.pdf",
+                                 operator_constraints("x filetype:pdf")) is True)
+    check("a filetype pin rejects the wrong extension",
+          mechanically_satisfies("https://kernel.org/doc.html",
+                                 operator_constraints("x filetype:pdf")) is False)
+    check("an unconstrained query has no mechanical verdict",
+          mechanically_satisfies("https://any.example/a", operator_constraints("plain query"))
+          is None)
+
+    print("== #555 precision@5: unjudged is not zero, and abstaining is not a win ==")
+    pr = precision_at_5([
+        {"arm": "A", "relevant": [True, True, False, None, False],
+         "top5_urls": ["https://docs.kernel.org/a", "https://docs.kernel.org/b", "https://x/c",
+                       "https://x/d", "https://x/e"],
+         "constraints": {"sites": ["docs.kernel.org"], "filetypes": []}},
+    ])
+    check("precision counts the judged relevant results over 5",
+          abs(pr["A"]["precision_at_5"] - (2 / 5)) < 1e-9)
+    check("every result is cross-checked when a constraint is pinned",
+          pr["A"]["mechanical_checked"] == 5)
+    check("the mechanical check catches the 3 results off the pinned domain",
+          abs(pr["A"]["mechanical_precision"] - (2 / 5)) < 1e-9)
+    # A row whose judge was unreachable is UNJUDGED — it must not enter the ratio as a zero.
+    pr2 = precision_at_5([
+        {"arm": "A", "relevant": None, "top5_urls": [], "constraints": {}},
+        {"arm": "A", "relevant": [True, False, False, False, False],
+         "top5_urls": ["u1", "u2", "u3", "u4", "u5"], "constraints": {}},
+    ])
+    check("an unjudged row is excluded from the ratio, not scored 0.0",
+          abs(pr2["A"]["precision_at_5"] - (1 / 5)) < 1e-9 and pr2["A"]["rows_unjudged"] == 1)
+    # An arm that judged nothing reports None, never 1.0 and never 0.0.
+    pr3 = precision_at_5([{"arm": "B", "relevant": None, "top5_urls": [], "constraints": {}}])
+    check("an arm with no verdicts reports None, not a number", pr3["B"]["precision_at_5"] is None)
+
     print("== §10.5 'bigger than the noise' — the paired gap must fire BOTH ways ==")
     # A real, consistent win: B is better on every question by the same amount. The sign test is
     # unanimous and t is enormous. If this does NOT register, the test can only pass things.
@@ -1107,6 +1172,105 @@ def _binom(n, k):
     return comb(n, k)
 
 
+def operator_constraints(query):
+    """The constraints an operator query states that can be checked WITHOUT a model.
+
+    `site:x` pins the domain and `filetype:pdf` pins the extension, so a top-5 result either
+    satisfies them or does not — a fact, not an opinion. That is what keeps `precision_at_5` from
+    resting entirely on Hunch's judgement: on these rows there is a mechanical answer to compare it
+    against.
+
+    Returns `{"sites": [...], "filetypes": [...]}`, both possibly empty.
+    """
+    # `(?<!-)` is load-bearing: `-site:x` is an EXCLUSION, and reading it as a positive pin would
+    # demand the top 5 land on the very domain the query asked to exclude.
+    sites = [m.group(1).lower() for m in re.finditer(r"(?<!-)\bsite:([^\s)\"]+)", query or "")]
+    sites = [s.lstrip("*.").lstrip(".") for s in sites]
+    filetypes = [m.group(1).lower().lstrip(".")
+                 for m in re.finditer(r"\bfiletype:([^\s)\"]+)", query or "")]
+    return {"sites": sites, "filetypes": filetypes}
+
+
+def _url_host_and_path(url):
+    try:
+        p = urllib.parse.urlparse(url or "")
+    except Exception:
+        return "", ""
+    return (p.hostname or "").lower(), (p.path or "").lower()
+
+
+def mechanically_satisfies(url, constraints):
+    """Does `url` satisfy the constraints the query pins? `None` when the query pins none.
+
+    A `None` is meaningful: it says "this row cannot be cross-checked mechanically", which keeps the
+    cross-check honest instead of reporting a pass for rows it never examined.
+    """
+    sites = constraints.get("sites") or []
+    filetypes = constraints.get("filetypes") or []
+    if not sites and not filetypes:
+        return None
+    host, path = _url_host_and_path(url)
+    if not host:
+        return False
+    if sites and not any(host == s or host.endswith("." + s) for s in sites):
+        return False
+    if filetypes and not any(path.endswith("." + f) for f in filetypes):
+        return False
+    return True
+
+
+def precision_at_5(rows):
+    """§10.5's precision axis: of the top 5 results an arm was shown, how many answer the question.
+
+    `relevant` is Hunch's verdict per shown result (`True`/`False`/`None` for "no verdict"). A row
+    with no judgement at all is counted in `unjudged` and excluded from the ratio — an arm is never
+    scored 0.0 because the judge was unreachable, and never scored 1.0 by abstaining on everything.
+
+    `mechanical` is the cross-check on operator rows: where the query pinned a domain or filetype,
+    how often top-5 results actually satisfied it. Reported beside the judged number so a reader can
+    see whether the judge and the constraint agree.
+    """
+    per_arm = {}
+    for r in rows:
+        relevant = r.get("relevant")
+        if relevant is None:
+            per_arm.setdefault(r["arm"], {"judged": 0, "hits": 0, "unjudged": 0,
+                                          "mech_judged": 0, "mech_hits": 0})
+            per_arm[r["arm"]]["unjudged"] += 1
+            continue
+        shown = relevant[:5]
+        known = [v for v in shown if v is not None]
+        a = per_arm.setdefault(r["arm"], {"judged": 0, "hits": 0, "unjudged": 0,
+                                          "mech_judged": 0, "mech_hits": 0})
+        if not known:
+            a["unjudged"] += 1
+            continue
+        a["judged"] += 1
+        a["hits"] += sum(1 for v in known if v)
+        # The mechanical cross-check, over the same top 5 and INDEPENDENT of the judged verdict:
+        # whether a result satisfies a constraint is a fact about the URL, so it is checked even
+        # where Hunch gave no opinion. Correlating the two would make the cross-check useless —
+        # it could only ever confirm the judge on the rows the judge already spoke about.
+        cons = r.get("constraints") or {}
+        for url in (r.get("top5_urls") or [])[:5]:
+            mech = mechanically_satisfies(url, cons)
+            if mech is not None:
+                a["mech_judged"] += 1
+                a["mech_hits"] += 1 if mech else 0
+
+    out = {}
+    for arm, a in per_arm.items():
+        out[arm] = {
+            "precision_at_5": (a["hits"] / (a["judged"] * 5)) if a["judged"] else None,
+            "rows_judged": a["judged"],
+            "rows_unjudged": a["unjudged"],
+            "mechanical_precision": ((a["mech_hits"] / a["mech_judged"])
+                                     if a["mech_judged"] else None),
+            "mechanical_checked": a["mech_judged"],
+        }
+    return out
+
+
 def score(rows):
     """§10.5's three numbers per arm. `answer_quality` is the fraction of claims carrying a URL
     (§3: a claim with no URL does not ship)."""
@@ -1157,6 +1321,26 @@ QUESTIONS = [
     "how to find which process holds a deleted file handle",
     "asynchronous io io_uring tutorial linux",
     "what is the netem network emulator",
+    # The operator questions (#555). Deliberately ONE per operator the tool now teaches, because a
+    # single "write an operator" question would measure whether a model happened to think of one
+    # operator rather than whether the tool supports the family. Each is a question a person would
+    # genuinely ask, phrased with the operator that answers it, so `operator_constraints` can also
+    # cross-check the top 5 mechanically.
+    'site:docs.kernel.org "memory.max" cgroup v2',
+    '"out of memory" killer oom_score_adj explained',
+    "cgroup v2 memory.max filetype:pdf",
+    "io_uring tutorial -site:medium.com -site:reddit.com",
+    "numa balancing documentation after:2023-01-01 site:kernel.org",
+]
+
+# Which of the questions above are the OPERATOR set — reported separately, because mixing them into
+# the mean would hide the one thing they measure. Membership, not index, so reordering is safe.
+OPERATOR_QUESTIONS = [
+    'site:docs.kernel.org "memory.max" cgroup v2',
+    '"out of memory" killer oom_score_adj explained',
+    "cgroup v2 memory.max filetype:pdf",
+    "io_uring tutorial -site:medium.com -site:reddit.com",
+    "numa balancing documentation after:2023-01-01 site:kernel.org",
 ]
 
 # §7/§10.5: the gateway the session's own model uses. Answer generation is how "claims carrying a
@@ -1565,6 +1749,88 @@ def hunch_pick(child, question, candidates, want):
     return out or None
 
 
+def hunch_relevance(child, question, candidates):
+    """Which of `candidates` actually help answer `question` — one yesno check each.
+
+    This is the relevance judgement `precision_at_5` needs, and it is asked of **Hunch**, not of the
+    model that wrote the query: a model scoring its own query's results would report what it hoped
+    for. `yesno` returns `p_yes`, thresholded at 0.5, and a candidate Hunch had no verdict on comes
+    back `None` — never counted as relevant, never silently counted as irrelevant either.
+
+    Returns a list of `True`/`False`/`None`, one per candidate, or `None` when the child gave no
+    verdict at all (the caller then records "unjudged" rather than a zero).
+    """
+    if not candidates:
+        return []
+    items = {}
+    for i, c in enumerate(candidates):
+        items[f"r{i}"] = ((c.get("shown") or c.get("url") or "") + " — "
+                          + (c.get("snippet") or ""))[:400]
+    result = child.judge(
+        {"q": question},
+        {f"r{i}": {"kind": "yesno",
+                   "question": ("Does this search result help answer the question, or is it "
+                                "off-topic, a link farm, or the wrong subject?"),
+                   "yes_if": "it is about the same subject and would contribute to an answer",
+                   "no_if": "it is about something else, is a listing/login/aggregator page, or "
+                            "merely repeats the query words"}
+         for i in range(len(candidates))})
+    if not result:
+        return None
+    got = result.get("results") or {}
+    out = []
+    for i in range(len(candidates)):
+        r = got.get(f"r{i}")
+        if not isinstance(r, dict) or not isinstance(r.get("p_yes"), (int, float)):
+            out.append(None)
+        else:
+            out.append(float(r["p_yes"]) >= 0.5)
+    return None if all(v is None for v in out) else out
+
+
+def hunch_next_query(chat_url, chat_model, question, issued, tried, timeout=120):
+    """Ask for a **better-worded** next query — operator-bearing, not a paraphrase.
+
+    The step the operator asked for: when a search comes back thin, the fix is usually a *sharper*
+    query (`site:`, a quoted phrase, `filetype:`), not the same words in a different order. The
+    prompt forbids paraphrase, because "rephrase it" is what a model does by default and it is
+    precisely what does not help.
+
+    **This asks the chat completion endpoint, not Hunch.** Hunch's check kinds are
+    `yesno`/`pick`/`scale`/`tags`/`sort` — there is no `text` check, so Hunch cannot *generate* a
+    query; asking it for one returned no verdict. Hunch remains the judge for relevance, where a
+    probabilistic yes/no is exactly the right instrument.
+
+    Returns the refined query string, or `None` for "no refinement" (the caller keeps the original).
+    A refinement that only repeats a query already issued is discarded: re-running it would spend a
+    query of §5's budget to receive the same page.
+    """
+    prompt = (
+        "You are refining a web search query that returned thin results.\n"
+        f"Question: {question}\n"
+        "Queries already tried: " + "; ".join(issued) + "\n\n"
+        "Write ONE better search query that would find the answer faster. Use search operators: "
+        'a quoted "exact phrase", site:<domain> for an authoritative source, filetype:pdf for '
+        "documentation, or -site:<domain> to exclude noise. Do NOT paraphrase an existing query — "
+        "make it NARROWER or MORE PRECISE. Reply with the query only, no explanation, no quotes "
+        "around the whole thing.")
+    try:
+        text = _ask_model(chat_url, chat_model, prompt, timeout=timeout, max_tokens=200)
+    except Exception as e:
+        print(f"  refine: no query ({type(e).__name__}: {e})")
+        return None
+    text = (text or "").strip().strip("`").strip()
+    if text.startswith('"') and text.endswith('"') and len(text) > 2:
+        text = text[1:-1].strip()
+    # A model that answers with a sentence instead of a query is not a refinement. The length cap
+    # is a shape check, not a quality one: a real query with operators stays well under 300 chars.
+    if not text or len(text) > 300 or "\n" in text:
+        return None
+    if text.lower() in {t.lower() for t in tried}:
+        return None
+    return text
+
+
 def model_listing(results):
     """The exact text the model is shown. Extracted so the cite-vs-open rule is testable.
 
@@ -1754,6 +2020,41 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
             paced_secs["google"] = paced_secs.get("google", 0) + waited
         queries += 1
         _, probe, err = search_engine(sq, "google", q, None)
+
+        # #555 refinement: when the first query comes back thin, ask for ONE operator-bearing
+        # refinement and spend a second query on it — before the captcha/fallback path, because a
+        # thin list is a different failure from a blocked engine. §4.1's own guidance is that the
+        # next query should be sharper, not that the same words should be re-tried; §5's cap still
+        # applies, so the refinement is a real second attempt and is counted as one.
+        sent_queries = [q]
+        refined = None
+        if not err and probe is not None and len(probe.get("results") or []) < THIN_RESULTS:
+            waited = cap.wait_for_slot("google")
+            if waited:
+                paced_secs["google"] = paced_secs.get("google", 0) + waited
+            refined = hunch_next_query(chat_url, chat_model, q, sent_queries, sent_queries)
+            if refined:
+                queries += 1
+                sent_queries.append(refined)
+                _, probe_r, err_r = search_engine(sq, "google", refined, None)
+                evidence.setdefault("refinements", []).append(
+                    {"question": q, "refined": refined,
+                     "results_before": len(probe.get("results") or []),
+                     "results_after": len((probe_r or {}).get("results") or [])})
+                print(f"  refined: {q!r} -> {refined!r} "
+                      f"({len(probe.get('results') or [])} -> "
+                      f"{len((probe_r or {}).get('results') or [])} results)")
+                # A refinement is adopted only when it actually widened the list: a sharper query
+                # that finds LESS is not an improvement, and silently trading a workable list for
+                # a thinner one would make the arm look better on refinement count while answering
+                # from worse evidence.
+                if probe_r is not None and not err_r and \
+                        len(probe_r.get("results") or []) > len(probe.get("results") or []):
+                    probe = probe_r
+                elif probe_r is not None and not err_r and not (probe.get("results") or []):
+                    probe = probe_r
+            else:
+                print(f"  refine: none for {q!r}")
         if err:
             err_text = err
             print(err)
@@ -1840,6 +2141,20 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
                 arm_idx["B"] = plain_idx
                 pick_note["B"] = f"plain — no verdict ({hunch.error or 'empty pick'})"
 
+        # #555 precision axis: both arms are shown the SAME top-5 (the shared result list is §10.5's
+        # held-fixed condition), so the list is judged once per question and attached to both rows.
+        # Judged by Hunch, never by the model that wrote the query, and `None` when there is no
+        # verdict — a row with no judgement is reported as unjudged, not as zero precision.
+        constraints = operator_constraints(q)
+        top5 = shown[:5]
+        top5_urls = [(r.get("url") or r.get("shown") or "") for r in top5]
+        relevant = None
+        if top5 and not hunch_missing:
+            relevant = hunch_relevance(hunch, q, top5)
+            if relevant is None:
+                print(f"  precision: no relevance verdict ({hunch.error or 'empty'})")
+        judged_n = "" if relevant is None else f" relevant={sum(1 for v in relevant if v)}/5"
+
         # One fetch per URL per question, shared by both arms: the same browser profile opening the
         # same URL twice in the same minute would fetch the same bytes, so re-opening it would
         # double the wall time and buy no evidence. Pages opened is still counted PER ARM (§10.4
@@ -1896,10 +2211,20 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
                 "carried_cites": carried,
                 "opened": [landed for landed, _ in bodies],
                 "pick": pick_note.get(arm, "plain"),
+                # #555 precision axis, and the mechanical cross-check that keeps it from resting
+                # entirely on a model's opinion.
+                "relevant": relevant,
+                "top5_urls": top5_urls,
+                "constraints": constraints,
+                "operator_question": q in OPERATOR_QUESTIONS,
+                # What was ACTUALLY sent, when a refinement changed it. `query` stays the original
+                # question so the two arms still pair on it; this is the evidence of what happened.
+                "queries_sent": sent_queries,
+                "refined": refined,
             })
             print(f"[{arm}] {q!r}: engine={engine_used} results={len(results)} "
                   f"opened={len(bodies)} pick={pick_note.get(arm, 'plain')} "
-                  f"claims={claims} with_url={with_url}")
+                  f"claims={claims} with_url={with_url}{judged_n}")
         all_records.extend(records)
 
     evidence["records"] = all_records
@@ -1908,6 +2233,16 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
     evidence["rows"] = rows
     evidence["score"] = score(rows)
     evidence["paired_gap"] = paired_gap(rows)
+    evidence["precision_at_5"] = precision_at_5(rows)
+    # The operator questions are also scored ON THEIR OWN. Rolled into the mean they would be
+    # diluted by the 22 general questions, and the whole point of the operator work is whether a
+    # precise query lands precise results — a number that has to be readable on its own.
+    op_rows = [r for r in rows if r.get("operator_question")]
+    evidence["operator_subset"] = {
+        "questions": len({r["question"] for r in op_rows}),
+        "answer_quality": score(op_rows) if op_rows else {},
+        "precision_at_5": precision_at_5(op_rows) if op_rows else {},
+    }
     evidence["truncations"] = truncations
     # Every page open that was ATTEMPTED and failed, with its reason. Without this a low
     # `pages_per_question` is unattributable, and an unattributable number is not a measurement.
@@ -1939,6 +2274,10 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
 
     print("\n== §10.5 numbers (both arms) ==")
     print(json.dumps(evidence["score"], indent=2))
+    print("\n== #555 precision@5 (relevant results in the top 5, Hunch-judged) ==")
+    print(json.dumps(evidence["precision_at_5"], indent=2))
+    print("\n== #555 operator questions, scored on their own ==")
+    print(json.dumps(evidence["operator_subset"], indent=2))
     print("\n== is the gap bigger than the noise? ==")
     print(json.dumps(evidence["paired_gap"], indent=2))
     print(f"§4.3 record ordered: {evidence['records_ordered']}")

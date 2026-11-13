@@ -27,6 +27,11 @@
       "why": "#534: the captured ListPeers warning says a stock session's conversation is sent to the vendor's API inside a sentence about off-machine egress; shipping the vendor literal would red the voice gate (#153), and the sentence's meaning is the egress, not the provider's name"
     },
     {
+      "observed": "  - Domain filtering is supported to include or block specific websites",
+      "shipped": "  - Domain filtering works two ways: pass `allowed_domains` / `blocked_domains`, or write\n    `site:` and `-site:` into the query yourself. Either is translated into each engine's own\n    operator syntax, so the narrower query is what the engine searches for.\n  - Use search operators whenever the question is specific. They are passed to the engine exactly\n    as you write them, so a precise query beats a broad one:\n    - exact phrase: \"memory.max is not writable\"   (quotes require those words together)\n    - one site: site:docs.kernel.org cgroup v2   (or allowed_domains: [\"docs.kernel.org\"])\n    - docs or PDFs: filetype:pdf cgroup v2 memory.max\n    - exclude noise: io_uring tutorial -site:medium.com -site:reddit.com\n  - Operators supported: \"phrase\", site:, filetype:, intitle:, inurl:, -term, OR, before:, after:",
+      "why": "#555: the capture tells the model that domain filtering exists but never that a query may carry operators, so searches were phrased broadly and most results discarded. This row teaches the operators the engines accept, with one example per use the operator named (exact phrase, a specific site, docs/PDFs, excluding noise). It replaces the capture's bare domain-filter sentence rather than adding beside it, because `allowed_domains` and `site:` are the same lever."
+    },
+    {
       "observed": "Web search is only available in the US",
       "shipped": "Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)\n  - Follow up with WebFetch on the best results to read the page and answer from it",
       "why": "#316: Jack searches a SearXNG instance it is configured with, not a US-only service — this line states the setting and carries the follow-up-with-WebFetch guidance the description owes the model"
