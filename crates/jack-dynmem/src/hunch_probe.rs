@@ -3,15 +3,21 @@
 //! Jack must decide *how* the Hunch judge runs from what the provider **actually** supports — are
 //! there logprobs, is a JSON-schema constraint honoured, does the model only "think", how many
 //! `top_logprobs` does the endpoint accept — rather than from a hard-coded table of provider
-//! assumptions. The reliable way to learn that is to **ask Hunch**: Hunch v2.3.0 proposes
-//! `hunch probe --json`, which reports exactly those capabilities for one
+//! assumptions. The reliable way to learn that is to **ask Hunch**: the bundled Hunch ships
+//! `hunch probe --json` (schema `hunch.probe/1`, present since v2.2.0 — the `HUNCH_TAG` pinned in
+//! `bundle.lock`), which reports exactly those capabilities for one
 //! `(backend_url, model, hunch_version)`.
 //!
+//! The payload nests the capability booleans under `capabilities` (`logprobs`,
+//! `constraint_enforced`, `thinks_first`) while `max_top_logprobs` and `chat_url` are top level.
+//! [`ProbeResult::from_json_object`] reads that real shape; reading it top level instead finds
+//! nothing and reports every capability as `false`, which silently disables the whole decision.
+//!
 //! That ask costs a model round trip, so it is done **once per key** and the answer is cached here.
-//! This module is the scaffold and the seam: v2.3.0 does not exist yet, so [`CommandProbe`] has to
-//! cope with a Hunch that has no `probe` subcommand at all. It reports that as
-//! [`Unsupported`] — **not** a failure and never a panic — and the caller keeps its static
-//! defaults.
+//! [`CommandProbe`] still has to cope with a Hunch that has no `probe` subcommand at all (an older
+//! or vendored build), and reports that as [`Unsupported`] — **not** a failure and never a panic —
+//! so the caller keeps its static defaults. That is a fallback, not the expected outcome: the
+//! pinned bundle answers `probe`.
 //!
 //! # The contract
 //!
@@ -24,8 +30,8 @@
 //!   [`ProbeResult::raw`] instead of failing the parse, and every named field is `#[serde(default)]`
 //!   so a v2.4.0 that drops one still deserialises.
 //! * **No invented wire vocabulary.** This module knows the args (`probe --json`) and nothing else:
-//!   what v2.3.0 reads from the environment is the call site's business, passed through
-//!   [`ProbeRequest::extra_env`]. That keeps v2.3.0 a drop-in instead of a redesign.
+//!   what Hunch reads from the environment is the call site's business, passed through
+//!   [`ProbeRequest::extra_env`]. That keeps the surface free of any env knowledge.
 //!
 //! # Where the cache lives
 //!
@@ -72,7 +78,7 @@ pub const MAX_ENTRIES: usize = 64;
 /// in this long is killed, because a probe must never hold up a turn indefinitely.
 pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 30_000;
 
-/// The subcommand v2.3.0 must answer: `jack-hunch probe --json`.
+/// The subcommand the child must answer: `jack-hunch probe --json`.
 pub const PROBE_ARGS: [&str; 2] = ["probe", "--json"];
 
 /// The stderr fragments a CLI emits when it does not know the `probe` subcommand, lowercased.
@@ -182,6 +188,10 @@ impl ProbeResult {
 
     /// Read a result out of any JSON **object**, tolerantly.
     ///
+    /// The payload is the real `hunch.probe/1` schema, not this struct's shape: the three
+    /// capability booleans live under `capabilities` (`logprobs`, `constraint_enforced`,
+    /// `thinks_first`) while `max_top_logprobs` and `chat_url` are top level.
+    ///
     /// The derive parse is strict about types (`max_top_logprobs: 1000` is not a `u8`); a provider
     /// that reports something unexpected must still yield a usable result rather than a parse
     /// failure, so each field is taken only when it has the right shape. The named keys are then
@@ -191,20 +201,28 @@ impl ProbeResult {
     #[must_use]
     pub fn from_json_object(value: &Value) -> Option<Self> {
         let mut extras = value.as_object()?.clone();
-        // Take each field only when it has the shape this struct expects; a value of the wrong type
-        // is not invented into a default, it is simply not interpreted.
-        let logprobs = extras
-            .get("logprobs")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let constraint_honoured = extras
-            .get("constraint_honoured")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let thinks_only = extras
-            .get("thinks_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // The three capability booleans arrive NESTED, under `capabilities`, per the real probe's
+        // `hunch.probe/1` schema (`hunch/probe.py` return dict): `logprobs`, `constraint_enforced`,
+        // `thinks_first`. Reading them from the top level (as this struct first did) found nothing
+        // and defaulted all three to `false`, which is not "unmeasured" but a confident wrong answer:
+        // row (c) — logprobs without a constraint, the OpenRouter case — could never be selected and
+        // every hosted backend fell through to row (e), Hunch off.
+        //
+        // `constraint_enforced` is a real bool on every path in the probe (step 1 always assigns it,
+        // including `false` when `structured_outputs` was refused by name, which is why the separate
+        // `structured_outputs_refused` flag exists). It is never null in a real payload.
+        let caps = extras.get("capabilities").and_then(Value::as_object);
+        let cap_bool = |name: &str| {
+            caps.and_then(|caps| caps.get(name))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let logprobs = cap_bool("logprobs");
+        let constraint_honoured = cap_bool("constraint_enforced");
+        // Same polarity as the probe's `thinks_first`: true = the model opens a scratchpad instead
+        // of answering, so it maps across with no negation.
+        let thinks_only = cap_bool("thinks_first");
+        // These two ARE top level in the real payload (`chat_url`, `max_top_logprobs`).
         let max_top_logprobs = extras
             .get("max_top_logprobs")
             .and_then(Value::as_u64)
@@ -235,10 +253,10 @@ impl ProbeResult {
 
 /// Why a Hunch cannot be probed at all.
 ///
-/// This is deliberately **not** an error: it is the expected answer from every bundled Hunch before
-/// v2.3.0, and from any deployment whose child is not the bundled zipapp. The caller proceeds with
-/// its static defaults and asks again on a later turn, so a Hunch upgrade is picked up without
-/// touching the cache.
+/// This is deliberately **not** an error: it is the answer from an older or vendored Hunch whose
+/// `probe` subcommand is absent (the pinned bundle answers it), and from any deployment whose child
+/// is not the bundled zipapp. The caller proceeds with its static defaults and asks again on a later
+/// turn, so a Hunch upgrade is picked up without touching the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unsupported {
     /// No child path was configured, so there was nothing to ask. The scaffold's default.
@@ -274,7 +292,8 @@ impl Unsupported {
 pub enum ProbeOutcome {
     /// The child answered `probe --json` with a result.
     Ok(ProbeResult),
-    /// This Hunch does not support probing. Expected before v2.3.0; never an error.
+    /// This Hunch does not support probing — an older or vendored build whose
+    /// `hunch --help` does not list `probe`. Never an error.
     Unsupported(Unsupported),
     /// The child claims to support `probe` but produced nothing usable (non-JSON, empty, timeout).
     /// The cache is left untouched so the next turn asks again.
@@ -336,9 +355,9 @@ impl ProbeKey {
 
 /// Everything the probe invocation needs.
 ///
-/// `extra_env` is where the call site passes whatever v2.3.0 reads — `HUNCH_CONSTRAINED`,
+/// `extra_env` is where the call site passes whatever Hunch reads — `HUNCH_CONSTRAINED`,
 /// `HUNCH_MAX_TOP_LOGPROBS`, `HUNCH_EXTRA_BODY`, `HUNCH_CHAT_URL`, the backend URL and key. Keeping
-/// them out of this module means the v2.3.0 surface can land without editing it.
+/// them out of this module means Hunch's env surface can change without editing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeRequest {
     /// The key this request answers, and the one the result is cached under.
@@ -378,7 +397,7 @@ pub trait ProbeChild: Send + Sync {
 /// A [`ProbeChild`] that has no child: every call is [`Unsupported::NoChild`].
 ///
 /// This is what a caller gets before provisioning names a `jack-hunch`, so the scaffold can be
-/// wired in today and start answering the moment v2.3.0 lands.
+/// wired in today and answer from the pinned bundle's `probe`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoProbeChild;
 
@@ -525,8 +544,8 @@ pub fn classify(output: &Output) -> ProbeOutcome {
 /// 1. **The subcommand is named and rejected** — `argparse`'s `invalid choice: 'probe'` / clap's
 ///    `unrecognized subcommand`. Requires both a marker **and** the literal `probe`, so a
 ///    different argument error on a probe-capable Hunch is not misread.
-/// 2. **The child printed the inventory it DOES support** — the bundled pre-v2.3.0 zipapp treats
-///    any unrecognised invocation as a request for help: exit 2, empty stdout, its shipped modes on
+/// 2. **The child printed the inventory it DOES support** — an older zipapp treats any
+///    unrecognised invocation as a request for help: exit 2, empty stdout, its shipped modes on
 ///    stderr. The outer CLI never sees the word `probe` (the inner `hunch` parser absorbs it), so
 ///    arm 1 cannot fire. Recognised by exit **2** — Python's `argparse` error status and the
 ///    zipapp's own help-exit — together with a non-empty stderr. A probe that genuinely broke exits
@@ -534,7 +553,7 @@ pub fn classify(output: &Output) -> ProbeOutcome {
 ///
 /// Exit **0** with no JSON is deliberately *not* `Unsupported`: a Hunch that claims success and
 /// prints nothing usable is broken, and reporting that as "cannot be probed" would hide a real
-/// fault behind the pre-v2.3.0 answer.
+/// fault behind the no-probe answer.
 fn unsupported_from(output: &Output, stdout: &str, stderr: &str) -> Option<Unsupported> {
     let haystack = format!("{stdout}\n{stderr}").to_lowercase();
     let named_probe = haystack.contains("probe")
@@ -1255,7 +1274,10 @@ mod tests {
     fn a_payload_carrying_an_unknown_field_keeps_it_in_raw() {
         // Parsed the way a probe answer is parsed (through the tolerant reader), so the known field
         // is also REMOVED from raw instead of being emitted twice.
-        let payload = json!({"logprobs": true, "thinking_budget": "unsupported"});
+        let payload = json!({
+            "capabilities": {"logprobs": true},
+            "thinking_budget": "unsupported",
+        });
         let parsed = ProbeResult::from_json_object(&payload).expect("readable");
         assert!(parsed.logprobs);
         assert_eq!(
@@ -1295,7 +1317,11 @@ mod tests {
 
     #[test]
     fn an_out_of_range_number_is_salvaged_rather_than_failing_the_probe() {
-        let payload = json!({"logprobs": true, "max_top_logprobs": 1000, "vendor_note": "wide"});
+        let payload = json!({
+            "capabilities": {"logprobs": true},
+            "max_top_logprobs": 1000,
+            "vendor_note": "wide",
+        });
         let parsed = ProbeResult::from_json_object(&payload).expect("an object is always readable");
         assert!(parsed.logprobs);
         assert_eq!(
@@ -1319,9 +1345,11 @@ mod tests {
         // the extras. A duplicate key here would make the cache entry unreadable — a write that
         // silently never lands.
         let payload = json!({
-            "logprobs": true,
-            "constraint_honoured": false,
-            "thinks_only": false,
+            "capabilities": {
+                "logprobs": true,
+                "constraint_enforced": false,
+                "thinks_first": false,
+            },
             "max_top_logprobs": 5,
             "chat_url": "http://x/v1/chat/completions",
             "vendor_note": "extra",
@@ -1329,14 +1357,103 @@ mod tests {
         let parsed = ProbeResult::from_json_object(&payload).expect("readable");
         let written = serde_json::to_value(&parsed).expect("serialisable");
         let object = written.as_object().expect("an object");
+        // Five named fields, plus two extras: `vendor_note` and `capabilities`. The probe's nested
+        // `capabilities` object is NOT a named field of this struct (only the three booleans it
+        // carries are), so it is preserved verbatim in `raw` and written back inline — which is the
+        // forward-compatibility behaviour we want: a future Hunch adding a capability keeps it.
         assert_eq!(
             object.len(),
-            6,
-            "five named fields plus one extra, no duplicates: {written}"
+            7,
+            "five named fields plus two extras, no duplicates: {written}"
         );
         assert_eq!(object["vendor_note"], "extra");
+        assert_eq!(
+            object["capabilities"]["constraint_enforced"], false,
+            "the nested capabilities object survives verbatim"
+        );
         let reread: ProbeResult = serde_json::from_value(written).expect("round trip");
         assert_eq!(reread, parsed);
+    }
+
+    #[test]
+    fn the_real_probe_schema_is_read_from_its_nested_capabilities() {
+        // Regression for the defect that made row (c) unreachable: the payload is the REAL
+        // `hunch.probe/1` object from `hunch/probe.py`, with the three capability booleans nested
+        // under `capabilities`. Reading them top level found nothing and defaulted all three to
+        // false — a wrong answer stated confidently, which sent every hosted backend to row (e).
+        let payload = json!({
+            "schema": "hunch.probe/1",
+            "hunch_version": "2.2.0",
+            "backend_url": "https://openrouter.ai/api/v1",
+            "chat_url": "https://openrouter.ai/api/v1/chat/completions",
+            "model": "google/gemma-4-31b",
+            "mode": "one_token",
+            "constrained": false,
+            "max_top_logprobs": 20,
+            "env": {"HUNCH_MODE": "one_token", "HUNCH_CONSTRAINED": "0"},
+            "capabilities": {
+                "constraint_enforced": false,
+                "structured_outputs_refused": true,
+                "logprobs": true,
+                "label_mass": 0.98,
+                "thinks_first": false,
+                "votes_answer": null,
+            },
+            "dropped_fields": ["structured_outputs"],
+            "calls": 3,
+            "errors": [],
+            "reason": "logprobs come back but the answer is not enforced",
+        });
+        let parsed = ProbeResult::from_json_object(&payload).expect("the real payload is readable");
+        // This is row (c): logprobs true, constraint not enforced, model answers first.
+        assert!(parsed.logprobs, "logprobs must come from capabilities");
+        assert!(
+            !parsed.constraint_honoured,
+            "a refused constraint is read as not honoured, not as unmeasured"
+        );
+        assert!(
+            !parsed.thinks_only,
+            "thinks_first maps to thinks_only with the same polarity"
+        );
+        assert_eq!(parsed.max_top_logprobs, Some(20));
+        assert_eq!(
+            parsed.chat_url.as_deref(),
+            Some("https://openrouter.ai/api/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn a_thinking_model_is_read_as_thinks_only_from_the_nested_capabilities() {
+        // The other direction, so the mapping cannot pass by always yielding `false`.
+        let payload = json!({
+            "capabilities": {
+                "constraint_enforced": true,
+                "logprobs": true,
+                "thinks_first": true,
+            },
+            "max_top_logprobs": 5,
+            "chat_url": "http://x/v1/chat/completions",
+        });
+        let parsed = ProbeResult::from_json_object(&payload).expect("readable");
+        assert!(parsed.logprobs);
+        assert!(
+            parsed.constraint_honoured,
+            "an enforced constraint is honoured"
+        );
+        assert!(parsed.thinks_only, "thinks_first true must map to true");
+    }
+
+    #[test]
+    fn a_payload_without_capabilities_reads_as_all_false_rather_than_failing() {
+        // A Hunch whose shape we do not know must still yield a usable, all-default result. It is
+        // the caller's job to treat three falses as "decide nothing", not as measurements.
+        let parsed = ProbeResult::from_json_object(&json!({"schema": "hunch.probe/1"}))
+            .expect("an object with no capabilities is still readable");
+        assert!(!parsed.logprobs);
+        assert!(!parsed.constraint_honoured);
+        assert!(!parsed.thinks_only);
+        assert_eq!(parsed.max_top_logprobs, None);
+        assert_eq!(parsed.chat_url, None);
     }
 
     #[test]
@@ -1364,7 +1481,7 @@ mod tests {
         let child = scratch_child(
             &scratch,
             "hunch-ok",
-            r#"echo '{"logprobs":true,"constraint_honoured":false,"thinks_only":false,"max_top_logprobs":5,"chat_url":"http://x/v1/chat/completions"}'"#,
+            r#"echo '{"schema":"hunch.probe/1","capabilities":{"logprobs":true,"constraint_enforced":false,"thinks_first":false},"max_top_logprobs":5,"chat_url":"http://x/v1/chat/completions"}'"#,
         );
         let cache = scratch.cache();
         let request = ProbeRequest::new(key(), Some(child));
