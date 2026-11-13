@@ -1086,8 +1086,50 @@ pub struct HttpSageTransport {
     /// `JACK_SAGE_REPLACES` is on. It is intentionally not persisted: after a restart the map is
     /// empty and the node-side `status_filter = committed` is the only supersession guarantee.
     applied_replacements: Arc<Mutex<Vec<ReplacementPair>>>,
+    /// #456: the injected supersession decision. `None` when the caller wired no judge — the
+    /// pre-#456 behaviour, where a model-named replacement id is trusted. A decider is consulted
+    /// only when the arm is on **and** the request names an old record.
+    decider: Option<ReplacementDecider>,
     /// #345: the seeded source of the additive jitter on held-retry sleeps.
     jitter: RetryJitter,
+}
+
+/// The caller's decision function, named to keep `ReplacementDecider`'s field type readable
+/// (`clippy::type_complexity`).
+type DecideFn = Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
+
+/// The injected **supersession decision** (#456): given the OLD record's text and the NEW write's
+/// text, `Some(true)` to supersede, `Some(false)` to keep both, `None` when the judgment did not
+/// happen.
+///
+/// The decision belongs to the model, and `jack-sage` cannot reach one: it has no judge and must
+/// not depend on the crate that does. So the caller fills this in — `jack-cli` passes
+/// `jack_dynmem::should_replace_via` over the session's transport — and the wire only acts on the
+/// answer. An absent decider is the pre-#456 behaviour exactly: a named id is trusted.
+///
+/// Realised replacement is still decided **only** by the witness read of the old record as
+/// `deprecated`; this is the decision to *attempt* (spec §9.5).
+#[derive(Clone)]
+pub struct ReplacementDecider(DecideFn);
+
+impl ReplacementDecider {
+    /// Wrap the caller's decision function.
+    #[must_use]
+    pub fn new(decide: impl Fn(&str, &str) -> Option<bool> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(decide))
+    }
+
+    /// Ask whether NEW supersedes OLD, or `None` when the judgment did not happen.
+    #[must_use]
+    pub fn decide(&self, old: &str, new: &str) -> Option<bool> {
+        (self.0)(old, new)
+    }
+}
+
+impl std::fmt::Debug for ReplacementDecider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplacementDecider")
+    }
 }
 
 /// One accepted REPLACES pair (#456): the record a write superseded and the record that replaced
@@ -1132,6 +1174,14 @@ pub enum ReplacementOutcome {
         /// What the witness read observed instead.
         reason: String,
     },
+    /// The REPLACES check did not approve the supersession, so the protocol never started and the
+    /// node was not touched beyond the precondition read. This is **not** a failed write: the
+    /// caller falls through to the ordinary submit, so the NEW fact is still recorded and both
+    /// records are kept.
+    Declined {
+        /// Why the check declined.
+        reason: String,
+    },
 }
 
 impl ReplacementOutcome {
@@ -1144,6 +1194,7 @@ impl ReplacementOutcome {
             Self::NewNotCommitted { .. } => "new_not_committed",
             Self::ChallengeRefused { .. } => "challenge_refused",
             Self::NotObserved { .. } => "not_observed",
+            Self::Declined { .. } => "declined",
         }
     }
 
@@ -1155,7 +1206,8 @@ impl ReplacementOutcome {
             Self::Skipped { reason }
             | Self::NewNotCommitted { reason }
             | Self::ChallengeRefused { reason }
-            | Self::NotObserved { reason } => Some(reason),
+            | Self::NotObserved { reason }
+            | Self::Declined { reason } => Some(reason),
         }
     }
 
@@ -1347,8 +1399,21 @@ impl HttpSageTransport {
             write_lock: Arc::new(Mutex::new(())),
             staged: Arc::new(Mutex::new(Vec::new())),
             applied_replacements: Arc::new(Mutex::new(Vec::new())),
+            decider: None,
             jitter: RetryJitter::system(),
         })
+    }
+
+    /// Install the supersession decision (#456), consulted before any four-call protocol runs.
+    ///
+    /// Without this the arm is unchanged: a model-named replacement id is trusted, exactly as
+    /// before the check existed. `jack-cli` fills it with
+    /// `jack_dynmem::should_replace_via` over the session's judge — this crate cannot, because it
+    /// has no judge and must not depend on the crate that does.
+    #[must_use]
+    pub fn with_replacement_decider(mut self, decider: ReplacementDecider) -> Self {
+        self.decider = Some(decider);
+        self
     }
 
     /// Enable the REPLACES write audit (#456) for this transport.
@@ -2064,6 +2129,18 @@ impl HttpSageTransport {
             )));
         }
 
+        // (a2) #456: the decision itself. The node performs no equivalence check — challenging the
+        // NEWER record also returns 200 and deprecates it (spec §4) — so "does NEW really replace
+        // OLD?" is entirely Jack's, and it is answered BEFORE the submit. Declining stops the
+        // protocol here; the caller then writes the NEW fact ordinarily, so both records are kept.
+        if let Some(reason) = self.supersession_refusal(request, old_id, &old) {
+            return Ok(ReplacementRun {
+                outcome: ReplacementOutcome::Declined { reason },
+                accepted: None,
+                readback: crate::write_audit::Readback::default(),
+            });
+        }
+
         // (b) The ordinary submit — no replacement field is sent.
         let accepted = self.submit_capturing("sage_remember", request, schedule)?;
         let Some(new_id) = accepted
@@ -2312,6 +2389,57 @@ impl HttpSageTransport {
         Ok(readback)
     }
 
+    /// Whether the injected REPLACES check refuses this supersession (#456): `None` means approved
+    /// (or no decider installed), `Some(reason)` means do **not** supersede.
+    ///
+    /// With no decider the pre-check behaviour stands and the model-named id is trusted. A judge
+    /// that declined, could not be reached, or answered nothing refuses: superseding is the
+    /// destructive direction, the node will not check it (spec §4), and an older fact superseding a
+    /// newer one is the very lost-update the guardrail forbids (§6.1). Keeping both records on a
+    /// doubt is recoverable; destroying the current fact is not.
+    fn supersession_refusal(
+        &self,
+        request: &RememberRequest,
+        old_id: &str,
+        old: &Value,
+    ) -> Option<String> {
+        let decider = self.decider.as_ref()?;
+        // The check is a CONTENT judgement, and step (a) already read the record, so its text
+        // comes from that read rather than a second one (the protocol stays four calls, §9.4).
+        let old_content = old.get("content").and_then(Value::as_str).unwrap_or("");
+        let reason = match decider.decide(old_content, &request.content) {
+            Some(true) => return None,
+            Some(false) => {
+                "the REPLACES check found that NEW does not supersede OLD, so both records are \
+                 kept"
+                    .to_string()
+            }
+            None => {
+                "the REPLACES check did not answer, so the replacement was NOT attempted and both \
+                 records are kept"
+                    .to_string()
+            }
+        };
+        self.audit_declined(old_id, &reason);
+        Some(reason)
+    }
+
+    /// Audit a supersession the check declined (#456), so an A/B counts declines apart from
+    /// realised replacements and apart from writes that never named an old record.
+    ///
+    /// Written here, at the moment of the refusal, because no submit happens on this path;
+    /// [`Self::audit_replacement`] skips `Declined` for the same reason, so the event appears
+    /// exactly once.
+    fn audit_declined(&self, old_id: &str, reason: &str) {
+        let Some(path) = self.config.write_audit_path.as_deref() else {
+            return;
+        };
+        crate::write_audit::append(
+            Some(path),
+            &crate::write_audit::replacement_record(old_id, None, "declined", Some(reason)),
+        );
+    }
+
     /// The old record a REPLACES request names, or `None` when it names none (#456).
     ///
     /// Only with the flag on. A supplied id must be non-empty: a blank id names nothing and is a
@@ -2358,6 +2486,17 @@ impl HttpSageTransport {
                 }
                 Ok(run.readback)
             }
+            // The check declined the supersession: the protocol never started and nothing on the
+            // node was touched. The NEW fact must still be recorded, so this falls through to the
+            // ordinary audited submit — a declined supersession is not a failed write.
+            ReplacementOutcome::Declined { reason } => {
+                eprintln!(
+                    "sage-remember: supersession declined ({reason}); the fact was written anyway"
+                );
+                let (_accepted, readback) =
+                    self.submit_audited("sage_remember", request, &self.held_schedule())?;
+                Ok(readback)
+            }
             // Nothing was submitted: there is no write to report as successful.
             ReplacementOutcome::Skipped { reason } => Err(SageError::Rejected {
                 tool: "sage_remember".into(),
@@ -2384,6 +2523,12 @@ impl HttpSageTransport {
         let Some(path) = self.config.write_audit_path.as_deref() else {
             return;
         };
+        // A `declined` attempt already wrote its replacement event when the check refused it, and
+        // no submit happened, so there is no write to record — emitting here would double-count the
+        // decline and attribute a write the node never saw.
+        if matches!(run.outcome, ReplacementOutcome::Declined { .. }) {
+            return;
+        }
         let accepted_id = run
             .accepted
             .as_ref()
@@ -5754,6 +5899,167 @@ mod egress_tests {
             "200 OK",
             &format!(r#"{{"memory_id":"new-1","status":"{status}"}}"#),
         )
+    }
+
+    fn old_record_with_content(status: &str, domain: &str, content: &str) -> String {
+        http_response(
+            "200 OK",
+            &serde_json::json!({
+                "memory_id": "old-1",
+                "status": status,
+                "domain_tag": domain,
+                "content": content,
+            })
+            .to_string(),
+        )
+    }
+
+    /// #456: the check runs BEFORE the submit, on step (a)'s own read. A decline stops the
+    /// protocol there — no submit, no challenge, and nothing else on the node touched.
+    #[test]
+    fn a_declined_supersession_stops_before_the_submit() {
+        let (endpoint, seen) = serve_scripted(vec![old_record("committed", "facts")]);
+        let t = replaces_transport(&endpoint, true)
+            .with_replacement_decider(ReplacementDecider::new(|_old, _new| Some(false)));
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+            .expect("a decline is a decision, not an error");
+
+        let ReplacementOutcome::Declined { reason } = &run.outcome else {
+            panic!("expected Declined, got {:?}", run.outcome);
+        };
+        assert!(reason.contains("does not supersede"), "{reason}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only the precondition read ran: {:?}",
+            seen.iter()
+                .map(|r| r.lines().next().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A judge that never answered is a decline, never a supersession: a confident *no* also has
+    /// to keep both records, so an absent answer cannot be allowed to destroy the current fact.
+    #[test]
+    fn an_unanswered_check_declines_rather_than_superseding() {
+        let (endpoint, _seen) = serve_scripted(vec![old_record("committed", "facts")]);
+        let t = replaces_transport(&endpoint, true)
+            .with_replacement_decider(ReplacementDecider::new(|_old, _new| None));
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+            .expect("an unanswered check is a decision, not an error");
+
+        let ReplacementOutcome::Declined { reason } = &run.outcome else {
+            panic!("expected Declined, got {:?}", run.outcome);
+        };
+        assert!(reason.contains("did not answer"), "{reason}");
+    }
+
+    /// The check is asked about the OLD record's text, and that text comes from step (a)'s read —
+    /// so installing the decider does not add a fifth request to a four-call protocol (§9.4).
+    #[test]
+    fn the_check_reads_the_old_content_from_the_precondition_read() {
+        let asked = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let sink = Arc::clone(&asked);
+        let (endpoint, seen) = serve_scripted(vec![old_record_with_content(
+            "committed",
+            "facts",
+            "the port is 6432",
+        )]);
+        let t = replaces_transport(&endpoint, true).with_replacement_decider(
+            ReplacementDecider::new(move |old, new| {
+                sink.lock()
+                    .unwrap()
+                    .push((old.to_string(), new.to_string()));
+                Some(false)
+            }),
+        );
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+
+        let _ = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+            .expect("the protocol reaches the node");
+
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "the check is asked exactly once");
+        assert_eq!(
+            asked[0].0, "the port is 6432",
+            "OLD is the old record's text"
+        );
+        assert_eq!(asked[0].1, "the port is 6433", "NEW is the write's text");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the content came from the read step (a) already made"
+        );
+    }
+
+    /// An approved supersession runs the whole protocol and is `Realised` only on the witness.
+    #[test]
+    fn an_approved_supersession_runs_the_four_calls() {
+        let (endpoint, _seen) = serve_scripted(vec![
+            old_record_with_content("committed", "facts", "the port is 6432"),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
+            new_record("proposed"),
+            new_record("committed"),
+            http_response("200 OK", r#"{"message":"ok","tx_hash":"tx"}"#),
+            old_record("deprecated", "facts"),
+        ]);
+        let t = replaces_transport(&endpoint, true)
+            .with_replacement_decider(ReplacementDecider::new(|_old, _new| Some(true)));
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale value".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO, Duration::ZERO])
+            .expect("the protocol reaches the node");
+
+        assert_eq!(run.outcome, ReplacementOutcome::Realised);
+        assert!(run.readback.is_applied(), "only the witness proves it");
+    }
+
+    /// With no decider installed the pre-check behaviour stands: the model-named id is trusted.
+    /// (This is the shape the arm had before the check existed, and it must not silently change.)
+    #[test]
+    fn without_a_decider_a_named_id_is_still_trusted() {
+        let (endpoint, _seen) = serve_scripted(vec![
+            old_record("committed", "facts"),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
+            new_record("committed"),
+            http_response("200 OK", r#"{"message":"ok","tx_hash":"tx"}"#),
+            old_record("deprecated", "facts"),
+        ]);
+        let t = replaces_transport(&endpoint, true);
+        let mut request = RememberRequest::new("the port is 6433");
+        request.domain = Some("facts".into());
+        request.replaces_memory_id = Some("old-1".into());
+        request.replacement_reason = Some("stale value".into());
+
+        let run = t
+            .run_replacement(&request, "old-1", &[], &[Duration::ZERO])
+            .expect("the protocol reaches the node");
+
+        assert_eq!(run.outcome, ReplacementOutcome::Realised);
     }
 
     /// #456 (i): the four calls are issued in the specified order — old read, submit, poll the
