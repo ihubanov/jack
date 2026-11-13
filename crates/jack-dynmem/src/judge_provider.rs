@@ -251,6 +251,14 @@ pub trait ProviderProbe {
     fn mode_name(&self) -> Option<&str> {
         None
     }
+    /// Whether the probe found **no usable mode at all** (`mode == "unsupported"`).
+    ///
+    /// #562 requires Hunch be switched off **visibly** in that case. Defaults to `false`: a probe
+    /// that never measured anything has not reported an unsupported endpoint, and claiming it had
+    /// would turn Hunch off on no evidence.
+    fn is_unsupported(&self) -> bool {
+        false
+    }
 }
 
 /// A probe that has measured **nothing**. It is what the spawn uses until the probe cache lands,
@@ -897,16 +905,28 @@ impl ProviderChoice {
 pub fn choose_provider(provision: Provision, probe: Option<&dyn ProviderProbe>) -> ProviderChoice {
     match probe {
         None => ProviderChoice::Unmeasured,
-        Some(probe) => match choose_mode(provision, probe) {
-            JudgeDecision::Run { .. } => match plan_for(provision, probe) {
-                Some(plan) => ProviderChoice::Run(plan),
-                // `plan_for` and `choose_mode` read the same probe, so this arm is unreachable;
-                // it is written as `Unmeasured` rather than a panic because a diagnostic path must
-                // never be able to take the judge down.
-                None => ProviderChoice::Unmeasured,
-            },
-            JudgeDecision::Off { reason } => ProviderChoice::Off(reason),
-        },
+        Some(probe) => {
+            // #562: the probe measured nothing this endpoint can do. Switching Hunch off here — as
+            // an explicit `Off` carrying the reason, never a silent `Unmeasured` — is the
+            // requirement that gated behaviour is visible. Left unchecked, the decision table below
+            // would fall through to its last row and run a mode the endpoint cannot support, paying
+            // for judgements that can only fail.
+            if probe.is_unsupported() {
+                return ProviderChoice::Off(OffReason::new(
+                    "the Hunch probe found no judging mode this endpoint supports",
+                ));
+            }
+            match choose_mode(provision, probe) {
+                JudgeDecision::Run { .. } => match plan_for(provision, probe) {
+                    Some(plan) => ProviderChoice::Run(plan),
+                    // `plan_for` and `choose_mode` read the same probe, so this arm is unreachable;
+                    // it is written as `Unmeasured` rather than a panic because a diagnostic path
+                    // must never be able to take the judge down.
+                    None => ProviderChoice::Unmeasured,
+                },
+                JudgeDecision::Off { reason } => ProviderChoice::Off(reason),
+            }
+        }
     }
 }
 
@@ -984,6 +1004,9 @@ impl ProviderProbe for Measured {
     }
     fn mode_name(&self) -> Option<&str> {
         self.result.mode()
+    }
+    fn is_unsupported(&self) -> bool {
+        self.result.is_unsupported()
     }
 }
 

@@ -437,15 +437,26 @@ pub struct LibraryTransport {
     /// budget. Defaults to [`DEFAULT_SPAWN_TIMEOUT_MS`]; a test (or an embedding host with a
     /// measured startup) may set it. Warm calls never use it.
     spawn_timeout_ms: u64,
-    /// #562 piece B: the Hunch provider selection, resolved **once** per transport (= once per
-    /// session). `Disabled`/`Unmeasured` are inert, so a flag-off session is unchanged.
-    selection: crate::judge_provider::ProviderChoice,
+    /// #562 piece B: the Hunch provider selection, resolved **on first use** rather than at
+    /// construction.
+    ///
+    /// Resolution now runs the capability probe, so it must not happen on a transport that is never
+    /// used: construction has to stay inert, the same promise the lazily-spawned child keeps. It
+    /// also must not happen before the child is provisioned. `OnceLock` gives exactly one
+    /// resolution per transport — the first judgement measures and caches, every later one reads
+    /// the answer and never spawns again.
+    ///
+    /// `Disabled`/`Unmeasured` are inert, so a flag-off session is unchanged.
+    selection: std::sync::OnceLock<crate::judge_provider::ProviderChoice>,
     /// #562 piece B: the admission bound that selection implies, **consumed** on every judgement.
     /// A hosted backend admits at most [`crate::judge_provider::DEFAULT_HOSTED_MAX_CONCURRENCY`]
     /// callers to wait for the one serialized child; a self-hosted one (or an inert selection) is
     /// unbounded. Without it, a burst of judge sites queues without limit — the request pile-up
     /// #514 describes (`stdin` pipe fill, then a wedged child).
-    gate: crate::judge_provider::AdmissionGate,
+    ///
+    /// Resolved together with `selection` on first use, so the bound and the fragments it applies
+    /// come from one decision.
+    gate: std::sync::OnceLock<crate::judge_provider::AdmissionGate>,
 }
 
 impl LibraryTransport {
@@ -453,12 +464,10 @@ impl LibraryTransport {
     /// the first judgement, so an unused judge costs nothing.
     #[must_use]
     pub fn new(cfg: JudgeConfig, provision: JudgeProvision) -> Self {
-        // #562 piece B: the provider selection is a per-session decision, so it is resolved here
-        // and read by both the spawn (env fragments, off) and the gate (admission bound). With
-        // `JACK_JUDGE_PROVIDER_AUTO` off this is `Disabled`, which injects nothing and admits
-        // unbounded — byte-identical to the pre-#562 transport.
-        let selection = crate::judge_provider::provider_choice_from_env();
-        let gate = crate::judge_provider::AdmissionGate::new(selection.max_concurrency());
+        // #562 piece B: the provider selection is a per-session decision, but resolving it now
+        // would run the capability probe — a child spawn — on a transport that may never judge.
+        // Construction stays inert (the same promise the lazily-spawned child keeps); the first
+        // judgement resolves it exactly once, via `resolved()`.
         Self {
             cfg,
             provision,
@@ -472,8 +481,83 @@ impl LibraryTransport {
             // `with_debug_sink` (a caller with no session) still honours JACK_JUDGE_CAPTURE.
             capture: crate::judge_capture::capture_path(false),
             spawn_timeout_ms: DEFAULT_SPAWN_TIMEOUT_MS,
-            selection,
-            gate,
+            selection: std::sync::OnceLock::new(),
+            gate: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The provider selection, resolved on first use.
+    ///
+    /// #562: resolution **is** the measurement. With the flag on it runs the capability probe once
+    /// per `(backend_url, model, hunch_version)` — through the cache, so a second session on the
+    /// same key spawns nothing — and turns the answer into a mode decision. With the flag off it is
+    /// `Disabled` without touching the network or the filesystem.
+    fn resolved(&self) -> &crate::judge_provider::ProviderChoice {
+        self.selection.get_or_init(|| self.resolve_selection())
+    }
+
+    /// The admission bound the resolved selection implies. Resolved with the selection so the two
+    /// can never disagree — the env fragments and the gate both read this one decision.
+    fn gate(&self) -> &crate::judge_provider::AdmissionGate {
+        self.gate.get_or_init(|| {
+            crate::judge_provider::AdmissionGate::new(self.resolved().max_concurrency())
+        })
+    }
+
+    /// Measure (or read the cached measurement of) this backend, then decide.
+    ///
+    /// The probe is asked **once per key**: `cached_or_probe` returns a stored result without
+    /// spawning when one exists, and writes a fresh one back. A probe that cannot run — no child,
+    /// no `probe` subcommand, a failed run — leaves the selection `Unmeasured`, which injects
+    /// nothing and keeps Hunch's own default. It never becomes an `Off`: absence of a measurement
+    /// is not evidence the endpoint is unsupported, and turning Hunch off on no evidence would
+    /// disable a judge that works.
+    fn resolve_selection(&self) -> crate::judge_provider::ProviderChoice {
+        use crate::hunch_probe;
+        use crate::judge_provider;
+
+        if !judge_provider::provider_auto_enabled() {
+            return judge_provider::ProviderChoice::Disabled;
+        }
+        let getter = |key: &str| std::env::var(key).ok();
+        let Some(url) = jack_config::first_set(&getter, jack_config::BASE_URL_KEYS) else {
+            return judge_provider::ProviderChoice::Unmeasured;
+        };
+        let model = self
+            .cfg
+            .model
+            .clone()
+            .or_else(|| self.session_model.clone())
+            .or_else(|| jack_config::first_set(&getter, jack_config::MODEL_KEYS))
+            .unwrap_or_default();
+        let provision = judge_provider::classify_provision(&url, &model);
+        let Some(cache) = hunch_probe::ProbeCache::from_env() else {
+            return judge_provider::ProviderChoice::Unmeasured;
+        };
+        // The `hunch_version` in the key is the release the session is locked to, so a bundle
+        // upgrade re-measures instead of reusing an answer from the previous Hunch.
+        let key = hunch_probe::ProbeKey::new(&url, &model, self.locked_ref());
+        let request = hunch_probe::ProbeRequest::new(key, self.provision.child.clone());
+        match hunch_probe::cached_or_probe(&cache, &hunch_probe::CommandProbe, &request) {
+            hunch_probe::ProbeLookup::Cached(result)
+            | hunch_probe::ProbeLookup::Probed(result) => {
+                let measured = judge_provider::Measured::new(result, &model);
+                judge_provider::choose_provider(provision, Some(&measured))
+            }
+            hunch_probe::ProbeLookup::Unsupported(why) => {
+                self.emit(&format!(
+                    "[hunch] provider-auto: on, but this child cannot be probed ({why:?}) — \
+                     Hunch's own default mode is left in place"
+                ));
+                judge_provider::ProviderChoice::Unmeasured
+            }
+            hunch_probe::ProbeLookup::Failed(why) => {
+                self.emit(&format!(
+                    "[hunch] provider-auto: on, but the probe failed ({why}) — Hunch's own default \
+                     mode is left in place"
+                ));
+                judge_provider::ProviderChoice::Unmeasured
+            }
         }
     }
 
@@ -580,8 +664,11 @@ impl LibraryTransport {
         // rather than the environment because the zipapp assigns `HUNCH_MODE` from the config after
         // applying the environment. Flag-off or unmeasured leaves `mode_name` as `None`, so the
         // file is exactly as provisioning wrote it.
+        //
+        // Reading through `resolved()` here (rather than a field) is what makes the measurement
+        // happen at all: the spawn is the first use, so this call is the probe.
         let measured_mode = self
-            .selection
+            .resolved()
             .plan()
             .and_then(|plan| plan.mode_name.as_deref());
         if let Err(err) =
@@ -611,17 +698,18 @@ impl LibraryTransport {
         // #562 piece B: with `JACK_JUDGE_PROVIDER_AUTO` on, the same vector gains Hunch's provider
         // fragments (`HUNCH_CONSTRAINED` / `_MAX_TOP_LOGPROPS` / `_EXTRA_BODY` / `_CHAT_URL`).
         // Off, it is exactly the #511 vector — see [`child_env`].
-        // #562 piece B: the selection was resolved once at construction (it is a per-session
-        // decision, and the gate is sized from it), so the spawn reads it rather than re-resolving
-        // — otherwise the env could disagree with the admission bound. A flag-off selection emits
-        // no line at all, so a flag-off session's debug file is byte-identical too.
-        emit_provider_line(self.debug_sink.as_deref(), &self.selection);
-        for (name, value) in child_env(|key| std::env::var(key).ok(), &self.selection) {
+        // #562 piece B: the selection is resolved once per transport and cached in a `OnceLock`, so
+        // the spawn reads the same decision the gate was sized from — the env and the admission
+        // bound can never disagree. A flag-off selection emits no line at all, so a flag-off
+        // session's debug file is byte-identical too.
+        let selection = self.resolved();
+        emit_provider_line(self.debug_sink.as_deref(), selection);
+        for (name, value) in child_env(|key| std::env::var(key).ok(), selection) {
             command.env(name, value);
         }
         // #562 row (e): the selection can turn Hunch OFF. That is a clean, visible failure of the
         // spawn — recorded as its cause and emitted — never a silent child that answers nothing.
-        if let Some(reason) = self.selection.off_reason() {
+        if let Some(reason) = selection.off_reason() {
             let cause = format!("provider-auto: Hunch is off: {}", reason.as_str());
             self.record_spawn_attempt(Some(cause.clone()));
             self.emit(&format!("spawn: {cause}"));
@@ -697,10 +785,11 @@ impl JudgeTransport for LibraryTransport {
         // admitted to *wait* for it. A caller that cannot be admitted inside its own judgement
         // budget is refused and says so — the judge is fail-open, so a refusal is a quiet no-op
         // rather than the unbounded queue that fills `stdin` and wedges the child (#514).
-        let _admission = match self.gate.acquire(timeout_ms) {
+        let gate = self.gate();
+        let _admission = match gate.acquire(timeout_ms) {
             Some(slot) => slot,
             None => {
-                let limit = self.gate.limit();
+                let limit = gate.limit();
                 self.emit(&format!(
                     "verdict: unavailable (admission refused: {limit} callers already waiting for \
                      the judge child, a hosted-backend bound from #562)"
