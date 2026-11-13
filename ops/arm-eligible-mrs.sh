@@ -182,7 +182,19 @@ def draft_state_at(iid, when):
     marker cannot be read as 'Draft'; only the timestamp can say which regime the pipeline ran."""
     if not when:
         return None
-    state, last = "ready", ""      # an MR that never toggled was readied on creation
+    # THE SEED IS NOT UNCONDITIONALLY "ready". GitLab emits a system note when you DRAFT an
+    # existing MR, but NO note at all for an MR CREATED as a Draft — the only draft-related note
+    # such an MR will ever carry is the `ready` when someone undrafts it. So the FIRST draft note
+    # also reports the regime BEFORE it: `ready` first means created-as-Draft, `draft` first means
+    # created-ready. Seeding "ready" unconditionally read a created-as-Draft MR as ready for its
+    # whole pre-undraft life, which would arm a Draft-scoped pipeline — #411 failing OPEN, the
+    # mirror of the !1018 case #427 was filed for. Measured: !1347 was created as a Draft, and its
+    # pipeline 9633 (created 01:51:14Z) correctly carried no `build` job — `build`'s rule 1
+    # suppresses only on CI_MERGE_REQUEST_DRAFT == "true" and its `changes:` list matches
+    # `crates/**/*`, which the diff touched — yet draft_state_at said "ready".
+    # A never-toggled MR still yields "ready": an unauthored Draft is unreachable through this
+    # path, because a created-as-Draft MR can only become armable by being undrafted first.
+    state, first, last = "ready", None, ""
     for page in range(1, NOTES_PAGE_CAP + 1):
         notes = j.gl("/merge_requests/%s/notes?per_page=100&page=%d&sort=asc&order_by=created_at"
                      % (iid, page))
@@ -195,14 +207,29 @@ def draft_state_at(iid, when):
             if not n.get("system") or not ts:
                 continue
             last = ts
-            if ts > when:
-                return state                               # everything after `when` is irrelevant
             m = DRAFT_RX.search(n.get("body") or "")
             if m:
-                state = m.group(1).lower()
+                v = m.group(1).lower()
+                if first is None:
+                    first = v
+                    # The regime BEFORE the first draft note. `ready` first means the MR was
+                    # created as a Draft; `draft` first means it was created ready (the seed).
+                    if v == "ready":
+                        state = "draft"
+                if ts > when:
+                    # `when` falls before this note, and the seed is now known — decided.
+                    return state
+                state = v
+                continue
+            # A non-draft note after `when` is only conclusive once the seed is known. While
+            # `first` is None the seed is still unknown, so we must keep scanning: a created-as-
+            # Draft MR has NO pre-undraft draft note, and stopping here would return the "ready"
+            # seed for a window that was really a Draft.
+            if first is not None and ts > when:
+                return state                               # everything after `when` is irrelevant
         if len(notes) < 100:
             return state
-        if last and last > when:
+        if first is not None and last and last > when:
             return state
     return None      # never reached `when` or the end within the cap: cannot say, so refuse
 
@@ -308,14 +335,58 @@ if "--self-test" in sys.argv:
         # returns page 2, which made every window read "ready" and hid the Draft path.
         return NOTES if int(re.search(r"[?&]page=(\d+)", path).group(1)) == 1 else []
 
+    # CREATED AS A DRAFT. GitLab writes NO note when an MR is created already-draft, so the only
+    # draft-related note such an MR carries is the `ready` when it is undrafted. Before that note
+    # the MR WAS a Draft — the seed that assumed "ready" here armed Draft-scoped pipelines
+    # (#411 failing open; measured on !1347, pipeline 9633). One note, and it is `ready`.
+    CREATED_DRAFT = [
+        {"system": True, "created_at": "2026-10-02T09:00:00.000Z",
+         "body": "marked this merge request as **ready**"},
+    ]
+    # CREATED READY, then drafted, never readied again: the mirror shape, so the seed cannot be
+    # faked a different way.
+    CREATED_READY = [
+        {"system": True, "created_at": "2026-10-02T09:00:00.000Z",
+         "body": "marked this merge request as **draft**"},
+    ]
+    NEVER_TOGGLED = [
+        {"system": True, "created_at": "2026-10-02T09:00:00.000Z",
+         "body": "added 1 commit"},
+    ]
+
+    def _stub(notes):
+        def f(path):
+            if "/notes" not in path:
+                return None
+            return notes if int(re.search(r"[?&]page=(\d+)", path).group(1)) == 1 else []
+        return f
+
     _orig_gl = j.gl
-    j.gl = _fake_gl
     try:
-        assert draft_state_at(1, "2026-09-30T00:00:00.000Z") == "ready"  # no toggle yet
+        j.gl = _fake_gl
+        assert draft_state_at(1, "2026-09-30T00:00:00.000Z") == "ready"  # created ready
         assert draft_state_at(1, "2026-10-01T12:00:00.000Z") == "draft"  # inside a Draft window
         assert draft_state_at(1, "2026-10-02T12:00:00.000Z") == "ready"  # the !1018 window
         assert draft_state_at(1, "2026-10-05T00:00:00.000Z") == "draft"  # re-drafted later
         assert draft_state_at(1, None) is None
+
+        # The created-as-Draft shape: before the single `ready` note it was a Draft; after, ready.
+        j.gl = _stub(CREATED_DRAFT)
+        assert draft_state_at(1, "2026-10-01T12:00:00.000Z") == "draft", \
+            "a created-as-Draft MR must read 'draft' before it is undrafted (#427/#411)"
+        assert draft_state_at(1, "2026-10-03T12:00:00.000Z") == "ready", \
+            "after the undraft note it is ready — the !1018 case must still arm"
+
+        # The mirror: created ready, then drafted, never readied. Must NOT flip to ready after.
+        j.gl = _stub(CREATED_READY)
+        assert draft_state_at(1, "2026-10-01T12:00:00.000Z") == "ready"
+        assert draft_state_at(1, "2026-10-03T12:00:00.000Z") == "draft"
+
+        # No draft-related note at all: unchanged, and this is the case that must still arm.
+        j.gl = _stub(NEVER_TOGGLED)
+        assert draft_state_at(1, "2026-10-03T12:00:00.000Z") == "ready"
+
+        # Unreadable is never "ready", in every fixture.
         j.gl = lambda path: None
         assert draft_state_at(1, "2026-10-02T12:00:00.000Z") is None     # unreadable != ready
     finally:
@@ -375,8 +446,11 @@ if "--self-test" in sys.argv:
           "regime is read from the MR's own history at the pipeline's creation time, so a "
           "path-filtered non-Draft pipeline (!1018, no marker, no release-input in the diff) IS "
           "armed, while a pipeline created while the MR was a Draft is refused even with a marker "
-          "(#411 / !933). No marker plus an anchor touch, or undetermined coverage, refuses. Every "
-          "unreadable field refuses.")
+          "(#411 / !933). The window BEFORE the first draft note is now read from that note's "
+          "direction, so an MR CREATED as a Draft (no draft note at all, only the undrafting "
+          "'ready') reads 'draft' for its whole pre-undraft life instead of arming a Draft-scoped "
+          "green; an MR that never toggled still reads 'ready'. No marker plus an anchor touch, or "
+          "undetermined coverage, refuses. Every unreadable field refuses.")
     raise SystemExit(0)
 
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
