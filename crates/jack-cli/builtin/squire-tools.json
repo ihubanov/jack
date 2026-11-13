@@ -80,6 +80,14 @@
             "description": "For web platform only: Whether to run the browser in headless mode. Default is true. Pass false when a person should watch, as for playwright_present.",
             "type": "boolean"
           },
+          "channel": {
+            "description": "For web platform with chromium only: the installed browser channel to launch, e.g. 'chrome' (Google Chrome stable) or 'msedge'. Default when chromium: try installed Google Chrome and fall back to Playwright's bundled Chromium (Chrome for Testing). Pass 'chrome' to require real Chrome \u2014 if it is not installed the call fails instead of falling back. The session reply says which binary actually launched.",
+            "type": "string"
+          },
+          "executablePath": {
+            "description": "For web platform with chromium only: absolute path to the browser executable. Wins over 'channel'. A missing file is an error, never a fallback to bundled Chromium.",
+            "type": "string"
+          },
           "url": {
             "description": "For web platform only: Initial URL to navigate to after launching the browser.",
             "type": "string"

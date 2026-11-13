@@ -1245,6 +1245,32 @@ pub struct SquireHost {
 /// `playwright_get_page_source`, so extraction goes through `playwright_evaluate`.
 #[cfg(feature = "webfetch")]
 const TOOL_CREATE_SESSION: &str = "create_session";
+
+/// Environment variable naming the Chromium-family binary a web session must launch.
+///
+/// Set it to fail loudly on a host without real Chrome rather than silently measuring Chrome for
+/// Testing; leave it unset and WebSearch still needs no setup. See
+/// [`SquireHost::create_session_args`].
+#[cfg(feature = "webfetch")]
+const CHROME_ENV: &str = "JACK_CHROME";
+
+/// The Chrome binary the operator pinned via [`CHROME_ENV`], if any.
+#[cfg(feature = "webfetch")]
+fn chrome_override() -> Option<String> {
+    chrome_override_from(std::env::var(CHROME_ENV).ok())
+}
+
+/// [`chrome_override`] with the raw value injected, so the blank-handling rule is testable without
+/// mutating the process environment.
+///
+/// Trimmed and treated as absent when blank, so an empty export (a common way to "unset" in a
+/// shell script) does not become the path "" and turn every session into a launch failure.
+#[must_use]
+#[cfg(feature = "webfetch")]
+fn chrome_override_from(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
 /// Navigate the session to a URL.
 #[cfg(feature = "webfetch")]
 const TOOL_NAVIGATE: &str = "playwright_navigate";
@@ -1436,6 +1462,21 @@ impl SquireHost {
             .next()?
             .trim_end_matches(['.', ',']);
         (!token.is_empty()).then(|| token.to_string())
+    }
+
+    /// The binary `create_session` says it launched, from its "Browser: …" line.
+    ///
+    /// Squire 1.34.12 renders `Browser: <engine> — <binary>` (`create-session.js:747`), where the
+    /// suffix is `channel chrome` for a pinned channel, the custom path for `executablePath`, or
+    /// `bundled Chromium (Chrome for Testing) — fallback`. Older builds print only the engine and
+    /// carry no suffix, so this returns `None` there and the caller has nothing to report.
+    #[must_use]
+    #[cfg(any(feature = "webfetch", test))]
+    fn launched_binary(text: &str) -> Option<String> {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("Browser:"))
+            .map(|rest| rest.trim().to_owned())
+            .filter(|rest| !rest.is_empty())
     }
 
     /// The probe expression: the page's own address, title and leading text, which is what §4.1
@@ -1748,6 +1789,13 @@ impl SquireHost {
         let text = self
             .call_tool(client, TOOL_CREATE_SESSION, Self::create_session_args())
             .await?;
+        // The reply names the binary it actually launched (Squire 1.34.12+). Recorded so a fallback
+        // to Chrome for Testing cannot pass silently: on an unpinned host that is the difference
+        // between "measured a browser" and "measured the wrong browser", and it is otherwise
+        // invisible behind a log line nobody reads (#555).
+        if let Some(binary) = Self::launched_binary(&text) {
+            jack_provider::debug::log(&format!("websearch: web session launched on {binary}"));
+        }
         Self::session_id(&text)
             .ok_or_else(|| format!("{TOOL_CREATE_SESSION} returned no session id: {text}"))
     }
@@ -1758,9 +1806,38 @@ impl SquireHost {
     /// Squire's side, so flipping or dropping that field turns the browser headless and no unit test
     /// would see it without this seam. `new_session` itself cannot be exercised without a live
     /// server, and the ruling it encodes is too easy to undo by accident to leave unpinned.
+    ///
+    /// **Binary identity is the second load-bearing field.** Since Squire 1.34.12 an explicit
+    /// `channel`/`executablePath` *throws* instead of falling back (`create-session.js:472` and
+    /// `:518`), while omitting both leaves the pre-1.34.12 behaviour: try installed Chrome, and on
+    /// failure fall back to bundled Chromium — i.e. Chrome for Testing, which sites detect and which
+    /// prints the "for automated testing" infobar. That fallback is silent apart from a log line, so
+    /// a host with no Chrome measures a different browser without anything failing. The operator hit
+    /// exactly this on the Jetson (#555): every measurement ran on Chrome for Testing.
+    ///
+    /// So when [`CHROME_ENV`] names a binary the request **pins** it — a stale or missing path is a
+    /// loud error, which is the point. When it is unset nothing is pinned, because the standing
+    /// #555 ruling is that WebSearch works on any machine with no setup; requiring Chrome everywhere
+    /// would break that. The caller logs which binary the session reply named, so an unpinned host
+    /// that silently fell back is visible in the result rather than invisible.
     #[must_use]
     fn create_session_args() -> serde_json::Value {
-        json!({ "platform": "web", "headless": false })
+        Self::create_session_args_for(chrome_override().as_deref())
+    }
+
+    /// [`SquireHost::create_session_args`] with the binary injected.
+    ///
+    /// The environment is a parameter here rather than read inside, because a test that called
+    /// `set_var` would race every other test in the same binary — the reason `debug_sink` and
+    /// `spill` avoid mutating the process environment too. This keeps the seam pure, so the
+    /// pinning rule can be asserted without touching global state.
+    #[must_use]
+    fn create_session_args_for(chrome: Option<&str>) -> serde_json::Value {
+        let mut args = json!({ "platform": "web", "headless": false });
+        if let Some(chrome) = chrome {
+            args["executablePath"] = Value::String(chrome.to_owned());
+        }
+        args
     }
 
     /// The session to act in, creating one only when there is none.
@@ -3468,6 +3545,83 @@ mod tests {
         assert_eq!(
             args["headless"], false,
             "headless must be explicitly false: Squire defaults it to true"
+        );
+    }
+
+    // Binary identity, pinned for the same reason as `headless`: with no explicit binary Squire
+    // tries installed Chrome and falls back to bundled Chromium (Chrome for Testing), and that
+    // fallback is invisible except for a log line — which is how #555's first measurements came to
+    // be taken on the wrong browser. An explicit `executablePath` makes a missing browser an error
+    // instead, and the tests below hold that seam in place.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_pinned_chrome_is_sent_as_an_explicit_executable_path() {
+        let args = SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"));
+        assert_eq!(
+            args["executablePath"], "/usr/bin/google-chrome-stable",
+            "a pinned binary must be an explicit executablePath, never a silent fallback"
+        );
+        assert_eq!(args["headless"], false, "pinning must not disturb headedness");
+        assert_eq!(args["platform"], "web", "pinning must not disturb the platform");
+    }
+
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn an_absent_chrome_pins_nothing() {
+        let args = SquireHost::create_session_args_for(None);
+        assert!(
+            args.get("executablePath").is_none(),
+            "with no override nothing is pinned: WebSearch must work on a host with no Chrome"
+        );
+        assert_eq!(args["headless"], false, "the heading ruling still holds");
+    }
+
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn a_blank_chrome_override_is_treated_as_absent() {
+        // An empty export is a common way to "unset" in a shell script; if it became the path "",
+        // every session would die on launch instead of searching.
+        assert_eq!(
+            chrome_override_from(Some("   ".to_owned())),
+            None,
+            "a whitespace-only variable must not become an executable path"
+        );
+        assert_eq!(chrome_override_from(Some(String::new())), None);
+        assert_eq!(
+            chrome_override_from(None),
+            None,
+            "an unset variable pins nothing"
+        );
+        assert_eq!(
+            chrome_override_from(Some(" /usr/bin/google-chrome \n".to_owned())).as_deref(),
+            Some("/usr/bin/google-chrome"),
+            "a real path is trimmed, not discarded"
+        );
+    }
+
+    // The reply line that makes a fallback visible. Both shapes are real: 1.34.12 appends the
+    // binary, and older builds print the engine alone.
+    #[test]
+    fn the_launched_binary_is_read_from_the_session_reply() {
+        assert_eq!(
+            SquireHost::launched_binary(
+                "WEB session created successfully with ID: abc\nPlatform: Web (Playwright)\n\
+                 Browser: chromium — bundled Chromium (Chrome for Testing) — fallback\nHeadless: false"
+            )
+            .as_deref(),
+            Some("chromium — bundled Chromium (Chrome for Testing) — fallback"),
+            "a Chrome-for-Testing fallback must be readable from the reply"
+        );
+        assert_eq!(
+            SquireHost::launched_binary("Platform: Web\nBrowser: chromium\nHeadless: false")
+                .as_deref(),
+            Some("chromium"),
+            "a pre-1.34.12 reply names only the engine, and that is not an error"
+        );
+        assert_eq!(
+            SquireHost::launched_binary("WEB session created with ID: abc"),
+            None,
+            "a reply with no Browser line reports nothing rather than guessing"
         );
     }
 
