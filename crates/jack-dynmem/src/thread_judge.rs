@@ -1032,11 +1032,178 @@ pub fn reportback_enabled() -> bool {
     reportback_enabled_from(jack_config::env_first_set)
 }
 
+/// The bar that turns a sufficiency probability into a verdict (#549).
+///
+/// **Deliberately NOT `JUDGE_BAR`** (`crates/jack-core/src/dispatch.rs`). That constant is the
+/// report-back gate's bar for a different question — "did the model report its outcome" — and
+/// borrowing a number tuned for one question to answer another is how the two silently drift
+/// apart. They share a value today; they are not the same decision and must stay free to move
+/// independently.
+///
+/// **The value is UNMEASURED.** No calibration exists in the tree for "how likely is this recalled
+/// context to answer this cue". What this constant pins is the *direction*: high enough that a
+/// false **sufficient** is rare, because a false sufficient lets Jack answer from cut context while
+/// a false insufficient only keeps too much. A future calibration replaces this one number.
+pub const SUFFICIENCY_BAR: f64 = 0.7;
+
+/// The three outcomes of the sufficiency gate (#549), named once so the decision is a value rather
+/// than an `if` repeated at each call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SufficiencyVerdictKind {
+    /// The recalled context can answer the cue — shedding is permitted.
+    Sufficient,
+    /// It cannot — keep the full context.
+    Insufficient,
+    /// Not measured (judge unreachable, timed out, or malformed) — keep the full context.
+    Unmeasured,
+}
+
+/// Decide the gate's verdict from the judge's probability (#549).
+///
+/// **`None` is `Unmeasured`, and `Unmeasured` is NOT `Sufficient`.** That is the whole point of the
+/// page: `None` means the check did not happen, and treating a check that did not happen as a pass
+/// converts "we failed to verify" into "we verified it was fine" — the exact substitution the
+/// context-window contract forbids. The cost is asymmetric and silent: a false sufficient lets the
+/// model answer from context that was cut, and nothing downstream notices.
+///
+/// Pure, so both directions are testable with no network and no model call.
+#[must_use]
+pub fn sufficiency_verdict(p: Option<f64>, bar: f64) -> SufficiencyVerdictKind {
+    match p {
+        Some(p) if p >= bar => SufficiencyVerdictKind::Sufficient,
+        Some(_) => SufficiencyVerdictKind::Insufficient,
+        None => SufficiencyVerdictKind::Unmeasured,
+    }
+}
+
+/// Whether a verdict permits the fold to commit (#549). Sufficient, and nothing else.
+#[must_use]
+pub fn verdict_permits_fold(kind: SufficiencyVerdictKind) -> bool {
+    kind == SufficiencyVerdictKind::Sufficient
+}
+
+/// Whether the **sufficiency gate** is enabled (#549). **Default OFF**: absent or empty is off, and
+/// only an explicit truthy value arms it. Pure over the getter, so the default is testable with no
+/// environment. See [`jack_config::DYN_MEM_SUFFICIENCY_GATE_KEYS`] for why this one inverts the
+/// dynmem default.
+#[must_use]
+pub fn sufficiency_gate_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_SUFFICIENCY_GATE_KEYS) {
+        Some(v) if !v.trim().is_empty() => !crate::thread::falsy(Some(v.as_str())),
+        _ => false,
+    }
+}
+
+/// Whether the sufficiency gate is enabled, read from the process environment (#549).
+#[must_use]
+pub fn sufficiency_gate_enabled() -> bool {
+    sufficiency_gate_enabled_from(jack_config::env_first_set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::thread::{ThreadState, ThreadUpdate};
     use std::sync::{Arc, Mutex};
+
+    /// #549 §1: the three verdicts from the probability, with the bar as a boundary rather than a
+    /// round number. `p == bar` is **sufficient** (`>=`), so a judge pinned exactly at the bar is
+    /// not a random failure the day a deployment lands there.
+    #[test]
+    fn the_verdict_is_sufficient_insufficient_or_unmeasured() {
+        assert_eq!(
+            sufficiency_verdict(Some(0.9), SUFFICIENCY_BAR),
+            SufficiencyVerdictKind::Sufficient
+        );
+        assert_eq!(
+            sufficiency_verdict(Some(SUFFICIENCY_BAR), SUFFICIENCY_BAR),
+            SufficiencyVerdictKind::Sufficient,
+            "the bar is inclusive — p == bar is sufficient"
+        );
+        assert_eq!(
+            sufficiency_verdict(Some(0.1), SUFFICIENCY_BAR),
+            SufficiencyVerdictKind::Insufficient
+        );
+        assert_eq!(
+            sufficiency_verdict(Some(0.0), SUFFICIENCY_BAR),
+            SufficiencyVerdictKind::Insufficient,
+            "a measured zero is insufficient, never unmeasured"
+        );
+    }
+
+    /// #549 §1, the load-bearing half: **`None` is not `Sufficient`.** `None` means the check did
+    /// not happen — unreachable judge, timeout, or malformed answer — and a check that did not
+    /// happen must never be read as consent. This is the assertion that keeps a silent-shed
+    /// pipeline from becoming indistinguishable from one with no gate.
+    #[test]
+    fn a_judge_that_did_not_answer_never_permits_shedding() {
+        let kind = sufficiency_verdict(None, SUFFICIENCY_BAR);
+        assert_eq!(
+            kind,
+            SufficiencyVerdictKind::Unmeasured,
+            "None is the honest 'not measured', not a fabricated zero"
+        );
+        assert!(
+            !verdict_permits_fold(kind),
+            "an unmeasured verdict keeps the full context"
+        );
+        assert!(
+            !verdict_permits_fold(SufficiencyVerdictKind::Insufficient),
+            "an insufficient verdict keeps the full context"
+        );
+        assert!(
+            verdict_permits_fold(SufficiencyVerdictKind::Sufficient),
+            "sufficient and only sufficient permits the fold"
+        );
+    }
+
+    /// #549: the gate is **off by default**, the opposite of the other dynmem switches. Read
+    /// through the getter seam so the default is asserted with no environment and no bare
+    /// `set_var` (the process environment is global to the test binary).
+    #[test]
+    fn the_sufficiency_gate_is_off_unless_explicitly_armed() {
+        assert!(
+            !sufficiency_gate_enabled_from(|_| None),
+            "absent means OFF — a flag that can withhold context must win an A/B first"
+        );
+        assert!(
+            !sufficiency_gate_enabled_from(|_| Some(String::new())),
+            "an empty value is unset, which is still OFF"
+        );
+        assert!(
+            !sufficiency_gate_enabled_from(|_| Some("0".to_string())),
+            "an explicit falsy value is OFF"
+        );
+        assert!(
+            !sufficiency_gate_enabled_from(|_| Some("off".to_string())),
+            "an explicit falsy value is OFF"
+        );
+        assert!(
+            sufficiency_gate_enabled_from(|_| Some("1".to_string())),
+            "an explicit truthy value arms the gate"
+        );
+        assert!(
+            sufficiency_gate_enabled_from(|_| Some("true".to_string())),
+            "an explicit truthy value arms the gate"
+        );
+        // The inversion is the point: report-back defaults ON and the gate defaults OFF, from the
+        // same getter shape.
+        assert!(
+            reportback_enabled_from(|_| None),
+            "contrast: report-back defaults ON, so the two defaults genuinely differ"
+        );
+    }
+
+    /// #549: `SUFFICIENCY_BAR` is not `JUDGE_BAR` (which lives in jack-core). They agree today; the
+    /// assertion is that this crate owns its own number, so a future calibration could move one
+    /// without silently moving the other. Documented here so the coincidence is visible.
+    #[test]
+    fn the_sufficiency_bar_is_its_own_constant() {
+        assert_eq!(
+            SUFFICIENCY_BAR, 0.7,
+            "the shipped value; UNMEASURED, and a future calibration replaces it"
+        );
+    }
 
     /// #221 arming regression (`held_session`, !431): the live judge owns a private `Runtime`, and
     /// the `Agent` that holds it is dropped **inside** the session's async runtime at process
