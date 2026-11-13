@@ -1,0 +1,21 @@
+#!/bin/sh
+# The subject shim for `conformance/gates/worktree-gc/check.py --cmd` (#550).
+#
+# WHY A SHIM. `--cmd` takes ONE executable path and invokes it as `[cmd, mode, repo]`
+# (`check.py`: `subprocess.run([cmd, mode, repo])`). The real entry point is a SUBCOMMAND —
+# `jack worktree-gc <mode> [repo]` — so pointing `--cmd` at the `jack` binary would hand `audit`
+# to the prompt positional and never reach the sweep. This file is the one-line adapter.
+#
+# WHY THE `JACK_BIN` GUARD. Without it the shim would exec whatever `worktree-gc` happened to be on
+# PATH, or nothing at all, and the gate would grade a no-op GREEN — the vacuous pass this contract
+# exists to deny. A missing binary is a refusal (exit 2), never a quiet success.
+set -eu
+if [ -z "${JACK_BIN:-}" ]; then
+    echo "jack-sweep: JACK_BIN is unset — refusing to grade nothing" >&2
+    exit 2
+fi
+if [ ! -x "$JACK_BIN" ]; then
+    echo "jack-sweep: JACK_BIN=$JACK_BIN is not executable — refusing to grade nothing" >&2
+    exit 2
+fi
+exec "$JACK_BIN" worktree-gc "$@"

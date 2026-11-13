@@ -203,7 +203,34 @@ fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
 /// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
 /// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
 /// panic. Text that merely contains `[pasted #` without a valid tail is also passed through.
+///
+/// #546: the composer's [`PASTE_INLINE_MAX_CHARS`] gate bounds **what the operator sees**, never
+/// what the model receives — this function put the whole blob back, so a 5 MB paste was stored out
+/// of band, expanded in full and sent. The expansion is therefore where the payload budget is
+/// enforced: a blob over the budget is written to disk and replaced by a marker naming that file,
+/// so the excess is never silently dropped and never waits for the provider to reject the request.
 fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
+    let spill_dir = jack_config::resolve_config_home(config.as_deref(), &home).join("tool-output");
+    expand_pastes_with(
+        text,
+        store,
+        jack_context::payload_budget_from_env(),
+        &spill_dir,
+    )
+}
+
+/// [`expand_pastes`] with the budget and the spill directory injected, so the bound is testable
+/// without mutating process-wide environment state (which tests run in parallel would race).
+fn expand_pastes_with(
+    text: &str,
+    store: &HashMap<u32, String>,
+    budget: u64,
+    spill_dir: &Path,
+) -> String {
     const PREFIX: &str = "[pasted #";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -213,7 +240,10 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
         match parse_paste_placeholder(tail) {
             Some((id, len)) => {
                 match store.get(&id) {
-                    Some(blob) => out.push_str(blob),
+                    Some(blob) => match bound_paste(blob, budget, spill_dir) {
+                        Some(marker) => out.push_str(&marker),
+                        None => out.push_str(blob),
+                    },
                     None => out.push_str(&tail[..len]), // dangling id: keep placeholder as typed
                 }
                 rest = &tail[len..];
@@ -227,6 +257,60 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// Bound one expanded paste blob (#546), or `None` when it fits and travels whole.
+///
+/// The spilled file is **plain text**, so unlike an image it genuinely can be redeemed: `Read`
+/// accepts `offset`/`limit` and the blob is not the source `Read` would re-measure against this
+/// budget. So `redeemable` is `true`, and the marker may say "use Read on that path".
+fn bound_paste(blob: &str, budget: u64, spill_dir: &Path) -> Option<String> {
+    let decoded = blob.len() as u64;
+    jack_context::excess_over_budget(decoded, budget)?;
+    // CONTENT-ADDRESSED, not `paste-<id>.txt`: the paste id is a PER-SESSION counter starting at 0,
+    // so two sessions alive at once would both write `paste-0.txt` and the marker would name a file
+    // holding another session's bytes. Addressing by content fixes that, and makes the same blob
+    // pasted twice resolve to one file instead of two copies.
+    let name = format!(
+        "paste-{}.txt",
+        jack_tools::ContentHash::of(blob.as_bytes()).to_hex()
+    );
+    let path = spill_dir.join(&name);
+    let wrote = jack_context::spill_payload(&path, blob.as_bytes());
+    let handle = jack_context::recall_handle(&name);
+    let location = format!(
+        "{} Recall handle: {handle}",
+        jack_context::spill_location(&path, wrote, true)
+    );
+    Some(jack_context::spill_marker(
+        "pasted text",
+        decoded,
+        budget,
+        &location,
+    ))
+}
+
+/// Every payload marker inside `text`, each cut at its trailer (#546, spec §3 operator side).
+///
+/// The marker is emitted into the text the model receives, so the operator's notice is a QUOTE of
+/// it rather than a second computation of the same size — two arithmetics would drift. A marker
+/// whose trailer is missing (should not happen; the constants are emitted together) is dropped
+/// rather than quoted to the end of the buffer, so a malformed text cannot paste a whole prompt into
+/// a notice row.
+fn bounded_markers(text: &str) -> Vec<String> {
+    const TAG: &str = jack_context::PAYLOAD_SPILL_TAG;
+    const TRAILER: &str = jack_context::PAYLOAD_SPILL_TRAILER;
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(TAG) {
+        let tail = &rest[start..];
+        let Some(end) = tail.find(TRAILER) else {
+            break;
+        };
+        out.push(tail[..end + TRAILER.len()].to_string());
+        rest = &tail[end + TRAILER.len()..];
+    }
     out
 }
 
@@ -290,45 +374,115 @@ struct Screen {
     /// Whether stdout is a terminal. When it is not, the alternate screen and mouse reporting are
     /// never emitted (#200) — a redirected run must not hijack or track a non-terminal.
     is_tty: bool,
-    /// Whether the keyboard-enhancement protocol was successfully **pushed** (T-11), so `drop`
-    /// knows whether it owes a matching pop. A terminal that does not speak the protocol ignores
-    /// the sequence, and a refused write leaves this false: either way the composer keeps working
-    /// and `shift+Enter` simply stays unreachable — the fallback is today's behaviour, never a
-    /// failed launch.
-    kbd_enhanced: bool,
 }
+
+/// **Every terminal mode `Screen::enter` switches on, in one off-sequence** (#557 §3, form 1):
+/// mouse reporting (1006/1002/1000 — #343), bracketed paste (2004 — T-14), the alternate screen
+/// (1049), and the cursor (25h). There is deliberately ONE definition, written by both the `Drop`
+/// path and the signal path, so a mode added to one path can never be forgotten in the other —
+/// the divergence this constant makes structurally impossible.
+///
+/// The order is reverse-of-enable, and it is copied from the bytes the `Drop` path has emitted
+/// since #343, so a restore is unchanged in everything but its source.
+const TERMINAL_MODES_OFF: &[u8] =
+    b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+
+/// The keyboard-enhancement pop (T-11), emitted **only** when a level was pushed. It is written as
+/// a raw sequence rather than through `PopKeyboardEnhancementFlags` because that call is not
+/// async-signal-safe — the sequence is, which is what lets the pop leave signal context (#557 §4).
+const KBD_POP: &[u8] = b"\x1b[<1u";
 
 /// The terminal line settings from just before raw mode was enabled — what a signal-path restore
 /// returns to. Stored in atomics because a signal handler cannot lock or allocate.
+///
+/// Unix-only: there is no termios to capture on Windows, where the restore goes through crossterm
+/// instead. Gating them here keeps `#[allow(dead_code)]` off the Windows build.
+#[cfg(unix)]
 static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(unix)]
 static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(unix)]
 static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether this process has TAKEN the terminal and not yet given it back (#557). Set for BOTH
+/// platforms — unlike `SAVED_SET`, which records only "the unix termios was captured" — so the
+/// one guard means the same thing everywhere, and the restore runs at most once per session.
+static SCREEN_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the keyboard-enhancement protocol was successfully **pushed** (T-11), so every restore
+/// path knows whether it owes a matching pop (#557 §4). This replaces the former `Screen` field:
+/// the fact now lives in an atomic, which is the only kind of state a signal handler can read.
+/// Swapped to `false` before the pop is written, so a second restore (panic hook, then `Drop`)
+/// cannot pop a level twice.
+static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Restore `ECHO`/`ICANON` and leave the alternate screen. Unix uses **async-signal-safe** calls
-/// only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has no
-/// signal context, so `sage_node`'s console-control handler calls this from its own thread.
-pub(crate) fn restore_line_settings() {
-    use std::sync::atomic::Ordering;
-    if !SAVED_SET.load(Ordering::SeqCst) {
+/// Set once the panic hook is installed, so a second `Screen::enter` in the same process does not
+/// chain the restore hook onto itself and recurse.
+static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the terminal back **before the process dies of a panic** (#557).
+///
+/// A panic is an exit path like any other, and it is the one where `Drop` cannot be relied on: a
+/// panic on the key-reader thread (`std::thread::spawn`, whose `JoinHandle` is never joined) does
+/// not unwind the `run_interactive` frame at all, so `Screen::drop` never runs and the terminal is
+/// left in the alternate screen with raw mode on. A hook runs on the panicking thread *before* the
+/// unwind begins, which is the only point common to both the main-thread and the spawned-thread
+/// cases.
+///
+/// It restores rather than only logging, and chains to whatever hook was installed before it so the
+/// panic message is still printed. Every write it does is idempotent through [`SCREEN_TAKEN`] and
+/// the [`KBD_PUSHED`] swap, so a later `Drop` from a main-thread unwind cannot emit a second
+/// restore.
+fn install_panic_restore_hook() {
+    if PANIC_HOOK_ARMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    // Leave the alternate screen and show the cursor (#200). Mouse reporting (#343) is switched
-    // back off first, so a signal-restored tty is left exactly as the enter found it.
-    let seq = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_line_settings();
+        previous(info);
+    }));
+}
+
+/// Restore `ECHO`/`ICANON` and give every terminal mode back. Unix uses **async-signal-safe**
+/// calls only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has
+/// no signal context, so `sage_node`'s console-control handler calls this from its own thread.
+///
+/// It writes the same [`TERMINAL_MODES_OFF`] constant the `Drop` path writes (#557 §3), so the two
+/// paths cannot drift apart, and it pops the keyboard level from [`KBD_PUSHED`] — the fact a
+/// `Screen` field could not put within a signal handler's reach (#557 §4).
+pub(crate) fn restore_line_settings() {
+    use std::sync::atomic::Ordering;
+    // Swapped rather than merely loaded: the restore must run AT MOST ONCE. Two exit paths can
+    // now reach it for one session (a panic hook, then the `Drop` of a frame that unwound), and a
+    // second `?1049l` on a terminal already out of the alternate screen is harmless only by luck —
+    // on some terminals it pushes a screen. Taking the flag is what makes the repetition a no-op.
+    if !SCREEN_TAKEN.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // T-11: pop the keyboard-enhancement level, but only if `enter` pushed one — popping a level
+    // that was never pushed would strip a flag set by the shell or a parent program. The atomic is
+    // swapped first, so a second restore (a panic hook followed by `Drop`) cannot pop twice.
+    if KBD_PUSHED.swap(false, Ordering::SeqCst) {
+        write_stdout(KBD_POP);
+    }
     // Unix puts the line settings back with `tcsetattr` and writes the sequence with the raw
     // `write(2)` — both async-signal-safe, which is the whole reason this is not `println!`.
     #[cfg(unix)]
     unsafe {
-        let mut tio: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
-            tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
-            tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+        // `SAVED_SET` asks a DIFFERENT question from `SCREEN_TAKEN`: whether the pre-launch termios
+        // was successfully captured. If `tcgetattr` failed in `enter` there is nothing to put back,
+        // and writing zeros into the tty would be worse than leaving it.
+        if SAVED_SET.load(Ordering::SeqCst) {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+                tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+                tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+            }
         }
         libc::write(
             libc::STDOUT_FILENO,
-            seq.as_ptr() as *const libc::c_void,
-            seq.len(),
+            TERMINAL_MODES_OFF.as_ptr() as *const libc::c_void,
+            TERMINAL_MODES_OFF.len(),
         );
     }
     // Windows runs this from the console-control thread, not a real signal context, so the
@@ -337,7 +491,25 @@ pub(crate) fn restore_line_settings() {
     #[cfg(windows)]
     {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), seq);
+        write_stdout(TERMINAL_MODES_OFF);
+    }
+}
+
+/// Write raw bytes to stdout with `write(2)` — async-signal-safe, so it is valid both from the
+/// signal handler and from the panic hook. A short or failed write is ignored on purpose: the
+/// terminal must be given back on a best-effort basis, and the caller is already on its way out.
+fn write_stdout(bytes: &[u8]) {
+    #[cfg(unix)]
+    unsafe {
+        libc::write(
+            libc::STDOUT_FILENO,
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), bytes);
     }
 }
 
@@ -358,14 +530,15 @@ impl Screen {
         // Only take over a REAL terminal (#200): a redirected/piped run must not emit the
         // alternate-screen or mouse-reporting sequences, and must install no signal handler.
         if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
-            return Ok(Self {
-                is_tty: false,
-                kbd_enhanced: false,
-            });
+            return Ok(Self { is_tty: false });
         }
         use crossterm::cursor::Hide;
         use crossterm::event::EnableBracketedPaste;
         use crossterm::terminal::EnterAlternateScreen;
+        // #557: a panic is an exit path too, and it is the one `Drop` cannot cover — a panic on the
+        // key-reader thread never unwinds this frame. Arm the hook before anything is switched on,
+        // so no window exists in which a panic leaves the terminal taken.
+        install_panic_restore_hook();
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
         // Unix only: Windows has no termios, and its Ctrl+C path is the console-control handler
         // `sage_node` already arms (the raw-mode restore there goes through crossterm).
@@ -377,15 +550,18 @@ impl Screen {
                 SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
                 SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            libc::signal(
-                libc::SIGTERM,
-                restore_on_signal as *const () as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGINT,
-                restore_on_signal as *const () as libc::sighandler_t,
-            );
+            // #557 §5: SIGHUP is a real exit path (the terminal or shell closes, an SSH link
+            // drops) and used to restore NOTHING, because no arm existed for it at all. One loop
+            // over the three terminating signals is the whole fix, and it is one place so a fourth
+            // cannot be added to two arms and forgotten in the third.
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(sig, restore_on_signal as *const () as libc::sighandler_t);
+            }
         }
+        // #557: mark the terminal as TAKEN before anything is switched on, so every exit path from
+        // here on (panic hook, signal, `Drop`) knows a restore is owed. Set on BOTH platforms —
+        // `SAVED_SET` records only that the unix termios was captured, which is a different fact.
+        SCREEN_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
         crossterm::terminal::enable_raw_mode()?;
         // Take the alternate screen and hide the cursor.
         //
@@ -418,19 +594,20 @@ impl Screen {
         // which would stall every pty gate and swallow the first keystroke. A terminal that does
         // not speak the protocol IGNORES the sequence, so pushing is safe. A refused write (the
         // Windows legacy console returns Unsupported) must never fail the launch: it leaves
-        // `kbd_enhanced` false and the session behaves exactly as it does today.
-        let kbd_enhanced = crossterm::execute!(
+        // `KBD_PUSHED` false and the session behaves exactly as it does today.
+        let pushed = crossterm::execute!(
             out,
             crossterm::event::PushKeyboardEnhancementFlags(
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             )
         )
         .is_ok();
+        // #557 §4: record that a pop is owed in the ATOMIC, not a `Screen` field, so the fact is
+        // reachable from signal context (and from the panic hook) — the whole reason the level used
+        // to leak on a signal death.
+        KBD_PUSHED.store(pushed, std::sync::atomic::Ordering::SeqCst);
         out.flush()?;
-        Ok(Self {
-            is_tty: true,
-            kbd_enhanced,
-        })
+        Ok(Self { is_tty: true })
     }
 }
 
@@ -439,24 +616,15 @@ impl Drop for Screen {
         if !self.is_tty {
             return;
         }
-        use crossterm::cursor::Show;
-        use crossterm::event::DisableBracketedPaste;
-        use crossterm::terminal::LeaveAlternateScreen;
-        use std::io::Write as _;
+        // The normal path can use crossterm, so it puts the WHOLE termios back (raw mode also
+        // clears `OPOST`, which the async-signal-safe subset cannot restore). That is the one thing
+        // this path does that the signal path cannot — everything else is the shared call below.
         let _ = crossterm::terminal::disable_raw_mode();
-        let mut out = std::io::stdout();
-        // Undo exactly what `enter` set (#343): mouse reporting 1006/1002/1000 off, bracketed paste
-        // off (T-14), then leave the alternate screen — so the shell is left as it was found.
-        // T-11: pop the keyboard-enhancement level we pushed, and only if we pushed one — popping a
-        // level that was never pushed would strip a flag set by the shell or a parent program.
-        // The marker goes first so a failure below still cannot leave the pop owed twice.
-        if self.kbd_enhanced {
-            self.kbd_enhanced = false;
-            let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
-        }
-        let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
-        let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
-        let _ = out.flush();
+        // #557 §3: the SAME function every other path runs, so a mode added to one cannot be
+        // forgotten in the others. It writes the TERMINAL_MODES_OFF constant and pops the keyboard
+        // level only if one was pushed; its at-most-once guard makes this a no-op when a panic hook
+        // already restored, which is exactly the repetition this used to emit.
+        restore_line_settings();
     }
 }
 
@@ -2007,6 +2175,19 @@ pub async fn run_interactive(
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
                     continue;
+                }
+                // #546 (§3, the operator side): a paste or image bounded by the payload budget is
+                // announced **at submit time**, before the turn runs on content the model never
+                // saw. A paste that silently proceeded would leave the operator believing the
+                // model read what they pasted. The marker is already in `text` (that is what the
+                // model will read), so this quotes it back rather than reconstructing the size —
+                // one source of truth, no second arithmetic to drift.
+                for marker in bounded_markers(&text) {
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Warn,
+                        message: marker,
+                    })
+                    .await;
                 }
                 // T-42 (§9.2): a leading `!` runs the rest of the line as a SHELL command in the
                 // session, and its output is inserted into the transcript — Jack handles it
@@ -3916,7 +4097,22 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     // #329 item 4: the blocking `crossterm::event::read()` runs HERE, on its own OS thread, never
     // on the async runtime — a blocked read parks a thread, not a worker, so it cannot stall the
     // agent turn draining the same channel. Do not "fix" this by awaiting a read in the driver.
+    //
+    // #557: a panic on a thread whose `JoinHandle` is never joined is the exit path `Drop` cannot
+    // cover — the frame that owns `Screen` never unwinds, so `Screen::drop` never runs and the
+    // terminal stays taken. Nothing outside the process can make that happen on demand, so the pty
+    // suite opts in through this variable and the restore is then PROVED, not asserted. The panic
+    // runs on a DETACHED thread on purpose: a panicking reader would tear the session down and the
+    // restore could then have come from `Drop`, which is the one explanation this must exclude.
+    //
+    // Fired on the FIRST key, not at reader start: this thread is spawned while `Screen::enter` may
+    // still be running its own setup, and a panic that beat it would restore a terminal that had
+    // not been taken yet — the gate would then be measuring a no-op. Waiting for a key makes the
+    // hook fire only once the session is demonstrably live (a key can only arrive after the screen
+    // is up). Unset in every ordinary run, and read once so the check costs nothing per event.
+    let panic_thread = std::env::var_os("JACK_TUI_TEST_PANIC_THREAD").is_some();
     std::thread::spawn(move || {
+        let mut panic_injected = !panic_thread;
         let mut composer = jack_tui::Composer::new();
         // T-15: the session-local paste store. A large paste is kept HERE, out of the editable
         // buffer, which shows only `[pasted #<id>, <N> lines]`; the blob is expanded back on submit.
@@ -3974,6 +4170,17 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     // On Unix reads are presses; ignore any release/repeat delivery.
                     if key.kind == KeyEventKind::Release {
                         continue;
+                    }
+                    // #557: the test hook fires HERE, on the first key, so the panic can never race
+                    // `Screen::enter` — a key only arrives once the screen is up. The panic goes to
+                    // a DETACHED thread whose handle nothing joins, which is the exit path `Drop`
+                    // cannot cover; the reader itself keeps running, so a restore observed after
+                    // this point cannot have come from an unwind.
+                    if !panic_injected {
+                        panic_injected = true;
+                        std::thread::spawn(|| {
+                            panic!("JACK_TUI_TEST_PANIC_THREAD: injected panic (#557)")
+                        });
                     }
                     // #247: a MODAL owns the keyboard while it is open. Before any composer
                     // handling, offer the key to the open permission dialog / rewind picker; it
@@ -4590,6 +4797,153 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #546 §4: an over-budget paste is spilled to disk and replaced by a marker, so the blob is
+    /// ABSENT from the request text — the load-bearing assertion, because the pre-existing
+    /// `expand_pastes` put the whole blob back and that is the defect this closes.
+    #[test]
+    fn an_over_budget_paste_is_spilled_and_marked_not_sent() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-spill-{}", std::process::id()));
+        let mut store: HashMap<u32, String> = HashMap::new();
+        let blob = "Z".repeat(500);
+        store.insert(7, blob.clone());
+
+        let text = expand_pastes_with("[pasted #7, 4 lines] explain this", &store, 100, &dir);
+
+        assert!(
+            !text.contains(&blob),
+            "the blob must not reach the request: {text}"
+        );
+        assert!(
+            text.contains(jack_context::PAYLOAD_SPILL_TAG),
+            "the cut is visible to the model: {text}"
+        );
+        assert!(
+            text.contains("500 bytes decoded"),
+            "the marker names how big it was: {text}"
+        );
+        assert!(
+            text.contains("over the 100-byte payload budget"),
+            "the marker names the budget: {text}"
+        );
+        assert!(
+            text.contains("jack-payload://paste-"),
+            "the marker carries a recall handle: {text}"
+        );
+        assert!(
+            text.contains("use Read on that path"),
+            "a plain-text spill genuinely can be paged back: {text}"
+        );
+        assert!(
+            text.ends_with(" explain this"),
+            "the surrounding prompt is preserved: {text}"
+        );
+
+        // The bytes really are on disk — a marker naming a file with nothing behind it would be
+        // the silent loss this contract forbids.
+        let spilled: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(spilled.len(), 1, "exactly one spill, whatever it is named");
+        let written = std::fs::read_to_string(&spilled[0]).unwrap();
+        assert_eq!(written, blob, "the full payload is recoverable from disk");
+        assert!(
+            text.contains(&spilled[0].display().to_string()),
+            "the marker names the file that actually holds the bytes: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The paste id is a per-session counter starting at 0, so two live sessions would both write
+    /// `paste-0.txt` and one marker would name a file holding the other's bytes. Addressing the
+    /// spill by content makes that impossible, and collapses a repeated paste to one file.
+    ///
+    /// The assertion is on the DIRECTORY, not on parsing a path out of the marker text: the property
+    /// under test is "two bodies of bytes, two files, neither clobbered", and reading the directory
+    /// tests exactly that without depending on marker wording.
+    #[test]
+    fn two_sessions_pasting_different_blobs_never_share_a_spill_file() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-collide-{}", std::process::id()));
+        let budget = 10;
+
+        let mut a: HashMap<u32, String> = HashMap::new();
+        a.insert(0, "A".repeat(100));
+        let mut b: HashMap<u32, String> = HashMap::new();
+        b.insert(0, "B".repeat(100)); // same id, different content — the collision case
+
+        let spill_text = |store: &HashMap<u32, String>| {
+            expand_pastes_with("[pasted #0, 1 lines]", store, budget, &dir)
+        };
+        spill_text(&a);
+        spill_text(&b);
+
+        let mut bodies: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        bodies.sort();
+        let mut expected = vec![a[&0].clone(), b[&0].clone()];
+        expected.sort();
+        assert_eq!(
+            bodies, expected,
+            "each session's bytes must be in their OWN file, neither overwritten"
+        );
+
+        // The same blob twice resolves to ONE file rather than a second copy.
+        spill_text(&a);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "re-pasting identical content must not add a third file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under the budget the paste expands whole, exactly as before — the bound must not quietly
+    /// re-write ordinary prompts.
+    #[test]
+    fn an_under_budget_paste_still_expands_whole() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-fit-{}", std::process::id()));
+        let mut store: HashMap<u32, String> = HashMap::new();
+        let blob = "0123456789".to_string();
+        store.insert(3, blob.clone());
+
+        let text = expand_pastes_with("[pasted #3, 1 lines] tail", &store, 10, &dir);
+        assert_eq!(text, format!("{blob} tail"));
+        assert!(!text.contains(jack_context::PAYLOAD_SPILL_TAG));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// §3 operator side: the notice quotes the marker the model reads, and stops at its trailer so
+    /// a malformed text cannot paste a whole prompt into a notice row.
+    #[test]
+    fn the_operator_notice_quotes_each_marker_and_stops_at_its_trailer() {
+        let marker = jack_context::spill_marker(
+            "pasted text",
+            500,
+            100,
+            "The full payload is at /tmp/paste-7.txt.",
+        );
+        let text = format!("before {marker} after");
+        let found = bounded_markers(&text);
+        assert_eq!(found.len(), 1, "one marker, quoted once");
+        assert_eq!(found[0], marker, "the notice quotes the marker verbatim");
+
+        // Two markers stay two; the text between them is not swallowed.
+        let two = format!("{marker}\n\n{marker}");
+        assert_eq!(bounded_markers(&two).len(), 2);
+
+        // A tag with no trailer yields nothing rather than the rest of the buffer.
+        assert!(bounded_markers(&format!(
+            "{} with no trailer",
+            jack_context::PAYLOAD_SPILL_TAG
+        ))
+        .is_empty());
+        // Ordinary text yields nothing at all.
+        assert!(bounded_markers("just a prompt").is_empty());
+    }
 
     /// #552: a burst still coalesces. Wakes arriving inside the quiet window restart it, so the
     /// helper returns a full quiet window after the LAST arrival rather than one window after the

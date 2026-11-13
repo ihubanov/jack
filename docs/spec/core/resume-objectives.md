@@ -30,17 +30,18 @@ and the **done ledger** (dynmem side). Each row is what the tree shows.
 | **YES** — replayed in full | The transcript: every user, assistant and tool record of the prior session | `crates/jack-core/src/session.rs:477-479` (`history()`); `crates/jack-cli/src/session.rs:192` (`resume` opens the existing transcript); `crates/jack-cli/src/turn.rs:257-268` (`let mut messages = history`, **no truncation**); contract at `turn.rs:205-208`; interactive path `crates/jack-cli/src/interactive.rs:1459-1461` |
 | **YES** — newest 12 for this sid | The done ledger (`ThreadState::resolved`) | `crates/jack-core/src/agent.rs:1880-1884` (cold-start constructor, before the first request); `crates/jack-dynmem/src/thread.rs:411-428`; `crates/jack-dynmem/src/done.rs:129-146` |
 | **YES** — append-only, no prune | The done **file** on disk, which accumulates every retire for the project | `done.rs:112-124` (`append_done`: `create(true).append(true)`); `done.rs:133` (read-only open). No prune, truncate or rotate path exists for this file |
-| **NO** — starts empty | **Live pins** | `thread.rs:322-338`, `pins: Vec::new()` at `:331`; `restore_done` writes **only** `resolved` (`:418`) |
-| **NO** — starts empty | **Standing slots** | `thread.rs:330`; `restore_done` does not touch them |
-| **NO** — starts empty | **Seen set** (the at-most-once-per-turn guard) | `thread.rs:333`; `restore_done` does not touch it |
+| **YES** — newest 8 for this sid | **Live pins** (the *unfinished* objectives) | `thread.rs:453-466` (`restore_open`); armed at `agent.rs:1881-1884`, restored at `agent.rs:1892`; `open.rs:186-210` |
+| **NO** — starts empty | **Standing slots** | `thread.rs:330`; neither restore touches them |
+| **NO** — starts empty | **Seen set** (the at-most-once-per-turn guard) | `thread.rs:333`; neither restore touches it |
 | **NO** — reset to 0 | The turn counter | `thread.rs:334` |
 | **NO** — newest 12 kept | Done records beyond `MAX_RESOLVED` | `thread.rs:69` (`MAX_RESOLVED = 12`); `done.rs:142-144` (`drain` the older) |
 | **NO** — cut at write time | A done text longer than 1500 chars | `done.rs:28` (`DONE_TEXT_CAP`), applied in `DoneRecord::from_pin` |
 | **NO** — reconstructed empty | `topic` / `turn` / `touched` on a restored pin | `done.rs:62-71` (`to_pin`: `topic: String::new()`, `turn: 0`, `touched: 0`) |
 | **NO** — cut at render time | Any injected done line past 160 chars, at a word boundary | `thread.rs:73` (`RESOLVED_WIDTH`); `format_resolved` |
 
-**The line to hold on to:** of the pin collections the tier injects, the cold start restores exactly
-**one** — `resolved` — and it restores it as the **done** collection. Nothing else comes back.
+**The line to hold on to:** of the pin collections the tier injects, the cold start restores **two**,
+and they never swap sides — `resolved` comes from the **done** file (finished work, context only) and
+`pins` comes from the **open** file (unfinished work, live). No third collection is restored.
 
 ---
 
@@ -55,11 +56,42 @@ exactly **one** write to state: `self.resolved = restored` (`:418`). It does not
 `standing` or `seen`, and structurally cannot: `restored` comes from `DoneLog::restore`
 (`done.rs:105-107` → `done.rs:129-146`), which returns `Vec<Pin>` assigned wholesale to `resolved`.
 
-**Invariant point 2 — the live pin set starts empty and is filled only from a live turn.**
-`ThreadState::new` (`thread.rs:322-338`) starts `standing`, `pins`, `resolved` and `seen` all empty
-(`:330-333`). The **only** writer of `pins` on a live path is `observe_turn`'s
-`self.pins.push(pin.clone())` (`thread.rs:658`), from a judge-confirmed objective turn. A resume is a
-new state; until a turn is judged there is no live pin.
+**Invariant point 2 — a *finished* objective never enters the live pin set.** `ThreadState::new`
+(`thread.rs:322-338`) starts `standing`, `pins`, `resolved` and `seen` all empty (`:330-333`). After
+#556 the cold start restores **two** collections, and the split between them is the invariant:
+
+- `restore_done` (`thread.rs:426-443`) fills `resolved` only.
+- `restore_open` (`thread.rs:453-466`) fills `pins` only, from the **open** file, capped at `MAX_PINS`.
+
+The `pins` writer on a live path remains `observe_turn`'s `self.pins.push(pin.clone())`
+(`thread.rs:696`); a restored pin arrives through `restore_open` and nowhere else. The rule that keeps
+the two apart is enforced at restore time: `open.rs:186-210` filters the open records against the
+**done ids** (`open.rs:213-226`), so an objective that reached the done file is dropped even if it also
+sits in the open file.
+
+**Which retirements write done, and which do not.** `observe_turn` has four ways a pin leaves the live
+set, and only the first one is a *finish*:
+
+| Retirement | Done write? | Open remove? | Correct, because |
+|---|---|---|---|
+| Completion-supersede (the reply delivered it) | **yes** — `record_resolved` at `:653` | yes, `:716` | it is finished, so it belongs in the done ledger |
+| Topic switch (`:658-663`) | no | yes, `:716` | it was not finished, only made irrelevant; the done ledger must not claim it was delivered |
+| Abandonment past `stale_turns` (`:665-672`) | no | yes, `:716` | same — untouched is not delivered |
+| Cap eviction via `evict_one` (`:759`) | no | yes, `:716` | same — displaced by relevance, not finished |
+
+So only the supersede path has two writes to order, and it orders them done-first: `record_resolved`
+(`:653`) appends to the done file (`:731`) before the same turn removes the id from the open file
+(`:716`). That ordering makes a crash between the two writes a **duplicate** (filtered at restore)
+rather than a **loss**. The other three retire a pin from the open file with **no** done write, which is
+why a crash there cannot resurrect finished work: the pin simply leaves both files, and nothing in the
+done ledger claims it was delivered.
+
+The prior rule — "the live pin set starts empty and is filled only from a live turn" — was true before
+#556 and is **no longer** the contract. The replacement, so a future change cannot quietly break it:
+
+> A restored **done** objective is rendered only through `done_ledger`; a restored **open** objective
+> is a live pin and may be rendered through `rank_pins`. The boundary is the done file: anything in it
+> is context, anything not in it and still open is live work.
 
 **Two further supports a regression would also have to defeat:**
 
@@ -142,6 +174,34 @@ contract for "once a second", does not repeat it, and does not cite it as a fact
 
 ---
 
+## 4a. The interrupt stops a resumed turn at once — the chain, and why no re-entry follows
+
+The third acceptance point is that Ctrl+C ends a resumed turn immediately rather than letting it run —
+or re-run — to completion. The chain is in the interactive driver, and it is one keystroke wide:
+
+| Step | Where |
+|---|---|
+| The interrupt races the in-flight turn future | `interactive.rs:2487` (the `Interrupt`/`Quit`/`None` arm) |
+| The lead's own model call is **dropped**, not awaited | `turn_cancel.cancel()` at `:2500` |
+| Every foreground child and its in-flight tool call is cancelled | `cancel_foreground_tasks(&tasks)` at `:2528` |
+| The lead's own foreground shell group is signalled | `jack_tools::kill_foreground_children()` at `:2547` |
+| The turn loop **breaks** — the turn is over | `break None` at `:2549` |
+| A prompt folded into the dead turn is un-marked delivered, so it gets its own turn rather than being lost with the abandoned one | `queued_prompts.clear_delivered()` at `:2710` |
+
+**Why the interruption is not followed by an automatic re-run.** After `break None` the outer loop
+(`:1909`) picks its next turn from exactly two sources: a prompt the user queued
+(`take_queued_turn`, `:1916`) or a finished background report (`:1923`). Neither is repopulated by the
+turn that was just abandoned — the cancel path only *clears* the delivered marks (`:2710`), and it
+writes no prompt into the queue. So there is nothing for the loop to seize, and it waits on the input
+channel. A resumed session therefore stops when the operator presses Ctrl+C and stays stopped.
+
+**What this does not claim.** This is a reading of the interrupt path, not a driven keystroke on this
+machine (§7). The evidence that the operator's own loop stopped is the same pane transcript §6 names;
+what is contracted here is that the *mechanism* to stop it exists and leaves nothing behind that would
+restart a turn by itself.
+
+---
+
 ## 5. (e) Done-when 5 — the repro, measured on this machine
 
 Both logs were **measured here**, not taken from the report. The measurement corrects the issue's own
@@ -207,11 +267,14 @@ replayed ask. An old ask can reach the model **only** through the transcript.
 One bound: the fold engages above `DEFAULT_BUDGET` = `DEFAULT_CONTEXT_WINDOW / 2` = 100 000 tokens
 (`crates/jack-dynmem/src/virtualize.rs:30`, `:35`); below it the replay is verbatim and complete.
 
-**H2 — empty live pin at cold start: CONFIRMED as a state fact, narrower than supposed.** Pins start
-empty (`thread.rs:332`) and the restore fills only `resolved` (`:418`), so the resumed session's
-opening request carries **no live pin** beside a done ledger that says "NOT pending work". Nothing
-names a current objective. But `record_tier` runs at the end-of-iteration seam and pins the new prompt,
-so the empty-pin window is the **opening request only** — still exactly the `#470` shape.
+**H2 — empty live pin at cold start: the state fact was CONFIRMED, and #556 closes it.** Before the
+change, pins started empty (`thread.rs:332`) and the restore filled only `resolved` (`:418`), so the
+resumed session's opening request carried **no live pin** beside a done ledger that says "NOT pending
+work" — nothing named a current objective, which is exactly the `#470` shape. `restore_open`
+(`thread.rs:453-466`, called at `agent.rs:1892`) now restores the session's **unfinished** objectives
+into `pins` before the first request, so the opening request carries a live objective again. The
+empty-pin window is gone for a session that had open work; a session with **no** open objectives still
+starts empty, which is correct rather than a gap.
 
 **Verdict this page records.** H1 is the vector that *can* re-serve an old ask; H2 is the vector that
 removes the counterweight that would stop it. **Both are mechanically live; neither is observed

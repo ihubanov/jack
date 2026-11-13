@@ -1878,10 +1878,18 @@ impl Agent {
         }
         let store = config_home.as_ref().join("dynmem");
         let done_log = jack_dynmem::DoneLog::new(&store, sid);
-        let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
+        let open_log = jack_dynmem::OpenLog::new(&store, sid);
+        let mut state = jack_dynmem::ThreadState::new(true)
+            .with_done_log(done_log)
+            .with_open_log(open_log);
         // Cold start: restore the newest finished objectives for this session before any new
-        // turn is judged (the done ledger, slice 6).
+        // turn is judged (the done ledger, slice 6). They are **context**, never live work.
         state.restore_done(sink_path.as_deref());
+        // #556: and restore the session's **unfinished** objectives into the live pin set, so a
+        // resumed session restarts with its own open work armed rather than leaving the transcript
+        // replay as the only thing naming a current objective (#470 shape). `restore_open` filters
+        // out anything already in the done file, so finished work never returns as live work.
+        state.restore_open(sink_path.as_deref());
         // #303 S2b: the `session_start` capture point. Armed on the same store as the done
         // ledger; the record is written here, before the first model request, and a shadow whose
         // session or phase does not match this one is discarded first (`begin_shadow`). The
