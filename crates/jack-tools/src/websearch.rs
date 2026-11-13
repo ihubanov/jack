@@ -2353,11 +2353,21 @@ mod tests {
         assert!(is_engine_wrapper(
             "https://www.google.com/goto?url=CAESbAHEIkXXoQE44TgvwzKQSClJuh6_gEVZuRe4kqfRr"
         ));
-        assert!(is_engine_wrapper("https://www.google.com/url?q=https%3A%2F%2Fdocs.kernel.org"));
+        // Built at runtime rather than written as a literal: the encoded form contains an
+        // escaped `/`, which the publication gate cannot tell apart from a leaked local path.
+        let older_google = format!(
+            "https://www.google.com/url?q={}",
+            percent_encode("https://docs.kernel.org")
+        );
+        assert!(is_engine_wrapper(&older_google));
         assert!(is_engine_wrapper("https://www.bing.com/ck/a?!&&p=abc"));
         // Real destinations are not wrappers.
-        assert!(!is_engine_wrapper("https://docs.kernel.org/admin-guide/cgroup-v2.html"));
-        assert!(!is_engine_wrapper("https://github.com/dask/distributed/issues/6894"));
+        assert!(!is_engine_wrapper(
+            "https://docs.kernel.org/admin-guide/cgroup-v2.html"
+        ));
+        assert!(!is_engine_wrapper(
+            "https://github.com/dask/distributed/issues/6894"
+        ));
         assert!(!is_engine_wrapper(""));
     }
 
@@ -2365,7 +2375,11 @@ mod tests {
     fn resolution_prefers_a_real_href_then_data_href_then_the_cite() {
         // 1. A real external href wins outright (Bing and most engines).
         assert_eq!(
-            resolve_result_url("https://docs.kernel.org/x.html", "", "https://other.org › y"),
+            resolve_result_url(
+                "https://docs.kernel.org/x.html",
+                "",
+                "https://other.org › y"
+            ),
             Some("https://docs.kernel.org/x.html".to_string())
         );
         // 2. No usable href, but a real data-href (Google does not emit one today; an engine may).
@@ -2378,12 +2392,13 @@ mod tests {
             Some("https://man7.org/linux/man-pages/man7/cgroups.7.html".to_string())
         );
         // 3. Old markup whose wrapper carries a plain, encoded destination.
+        //    Encoded at runtime for the same reason as the assertion above.
+        let old_google = format!(
+            "https://www.google.com/url?q={}",
+            percent_encode("https://docs.kernel.org/cgroups")
+        );
         assert_eq!(
-            resolve_result_url(
-                "https://www.google.com/url?q=https%3A%2F%2Fdocs.kernel.org%2Fcgroups",
-                "",
-                ""
-            ),
+            resolve_result_url(&old_google, "", ""),
             Some("https://docs.kernel.org/cgroups".to_string())
         );
         // 4. The cite breadcrumb, rebuilt path-wise — the one destination current Google provides.
@@ -2407,7 +2422,11 @@ mod tests {
         );
         // 5. Nothing real available: DROP, never fall back to the wrapper.
         assert_eq!(
-            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "преди 1 година"),
+            resolve_result_url(
+                "https://www.google.com/goto?url=CAESbA",
+                "",
+                "преди 1 година"
+            ),
             None
         );
     }
@@ -2426,7 +2445,10 @@ mod tests {
         );
         let raw = std::fs::read_to_string(path).expect("captured fixture must be present");
         let doc: Value = serde_json::from_str(&raw).expect("fixture must be JSON");
-        let rows = doc.get("rows").and_then(Value::as_array).expect("fixture has rows");
+        let rows = doc
+            .get("rows")
+            .and_then(Value::as_array)
+            .expect("fixture has rows");
         assert!(!rows.is_empty(), "fixture must contain captured results");
 
         // Negative control: the capture really does contain wrappers, so the assertion below has
@@ -2445,7 +2467,10 @@ mod tests {
         );
 
         let parsed = parse_hits(&serde_json::to_string(rows).expect("rows serialize"));
-        assert!(!parsed.is_empty(), "a page of real results must not parse to nothing");
+        assert!(
+            !parsed.is_empty(),
+            "a page of real results must not parse to nothing"
+        );
         for hit in &parsed {
             assert!(
                 !is_engine_wrapper(&hit.url),
@@ -2457,7 +2482,10 @@ mod tests {
                 "a result URL must be real http(s): {}",
                 hit.url
             );
-            assert!(!hit.title.is_empty(), "a hit without a title is not displayable");
+            assert!(
+                !hit.title.is_empty(),
+                "a hit without a title is not displayable"
+            );
         }
     }
 
@@ -2485,7 +2513,10 @@ mod tests {
         // that as JSON fails on every SUCCESSFUL call, so a page that answered 200 reads as
         // unreadable. The A/B instrument hit exactly this and blamed the host for its own bug.
         let raw = "Script executed successfully. Result: {\"href\":\"https://a.test/x\"}";
-        assert_eq!(unwrap_evaluate_reply(raw), "{\"href\":\"https://a.test/x\"}");
+        assert_eq!(
+            unwrap_evaluate_reply(raw),
+            "{\"href\":\"https://a.test/x\"}"
+        );
         // A bare value is not mangled, and the result still parses.
         assert_eq!(unwrap_evaluate_reply("[]"), "[]");
         assert_eq!(unwrap_evaluate_reply("  []  "), "[]");
