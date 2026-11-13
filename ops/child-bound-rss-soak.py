@@ -373,6 +373,10 @@ MARK_MID = "PROBE-MID"
 # A short/mid child finishes with an ordinary EndTurn after this many calls: the incident's six
 # normal terminations, which cost nothing.
 SHORT_CALLS = 3
+# What a SHORT/MID child's tool round returns. Small on purpose — see `child_script`: these are the
+# children that must end on their own before the wall clock trips, and a payload as large as the
+# long child's makes them trip it too, which destroys the arm's only discriminator.
+SHORT_RESULT_KIB = 4
 
 
 def child_marker(body):
@@ -554,13 +558,20 @@ class BackgroundGateway:
                     "description": "emit a big result",
                 },
             )
+        # The short/mid children are the incident's SIX NORMAL TERMINATIONS: they cost nothing, and
+        # that is what makes the long child's cost attributable. Their payload must therefore be
+        # CHEAP, not the same size as the long child's — at --result-kib 4000 the first scaled run
+        # had all three children trip the wall clock (trips=3), so the arm lost the discriminator it
+        # exists to measure: "one child that reached ChildBound" against "two that ended normally".
+        # 4 KiB keeps each round near-instant, so these two finish inside SHORT_CALLS well before the
+        # bound, whatever --wall-secs the long child is given.
         if self.child_turns[marker] > SHORT_CALLS:
             return text_turn("%s: done after a few calls" % marker)
         return tool_turn(
             "Bash",
             {
-                "command": "python3 -c 'print(\"R\"*%d)'" % (self.args.result_kib * 1024),
-                "description": "emit a big result",
+                "command": "python3 -c 'print(\"r\"*%d)'" % (SHORT_RESULT_KIB * 1024),
+                "description": "emit a small result",
             },
         )
 
@@ -704,12 +715,20 @@ def trip_wall_time(log_lines):
 def classify_background(result):
     text = "\n".join(result["log"])
     trips = len(re.findall(r"jack-child-bound: tripped", text))
+    # WHICH children tripped, not merely how many. The arm exists to compare a child that reached the
+    # bound against children that ended normally; if every child trips, there is no control and the
+    # cost cannot be attributed to the finalisation. The trip line names its agent, so the
+    # distinction is read from the line rather than inferred from the count.
+    tripped_agents = sorted(
+        set(re.findall(r"jack-child-bound: tripped agent=([\w-]+)", text))
+    )
     # `--resident-stats` writes to STDERR (a plain `eprintln!`), not to the debug sink. Reading the
     # debug file alone would report "the release never engaged" for a run where it did, so both
     # streams are searched here — the harness concatenates stderr and the debug file into `log`.
     stats = re.findall(r"RESIDENT-STATS turn=(\d+) pre=(\d+) post=(\d+)", text)
     return {
         "tripped": trips,
+        "tripped_agents": tripped_agents,
         "bg_end": len(re.findall(r"subagent-bg-end", text)),
         "peak_kb": max((kb for _, kb in result["samples"]), default=0),
         "samples": len(result["samples"]),
@@ -737,8 +756,13 @@ def report_background(result):
     turns = ", ".join("%s=%d" % (k, v) for k, v in f["child_turns"].items())
     print("               child requests: %s" % (turns or "none"))
     print(
-        "               child-bound trips=%d bg_end_lines=%d report_folded=%s"
-        % (f["tripped"], f["bg_end"], f["bound_report_folded"])
+        "               child-bound trips=%d agents=%s bg_end_lines=%d report_folded=%s"
+        % (
+            f["tripped"],
+            ",".join(f["tripped_agents"]) or "none",
+            f["bg_end"],
+            f["bound_report_folded"],
+        )
     )
     if f["resident_stats"]:
         # pre > post is the only evidence the release actually FREED bytes rather than finding
@@ -815,6 +839,18 @@ def report_background(result):
             "FAIL: no child tripped the wall-clock bound, so this arm proves nothing. Check "
             "JACK_CHILD_MAX_WALL_SECS (%ss) against how long the long child actually ran."
             % result.get("wall_secs", "?")
+        )
+        ok = False
+    elif f["bg_end"] and len(f["tripped_agents"]) >= f["bg_end"]:
+        # EVERY child that ended also tripped: the arm has no control, so "the child that reached
+        # the bound cost X" has nothing to be measured against, and a peak could belong to any of
+        # them. This is a HARNESS defect (a child's payload too expensive to finish before the
+        # wall clock), not a product finding, and it must fail rather than report a confident peak.
+        print(
+            "FAIL: all %d children tripped the bound (%s) — there is no normally-ending child left "
+            "to attribute the cost to. Lower --result-kib or raise --wall-secs so the short/mid "
+            "children finish first."
+            % (f["bg_end"], ",".join(f["tripped_agents"]))
         )
         ok = False
     elif not f["bound_report_folded"]:
@@ -995,6 +1031,25 @@ def self_test():
             bg_res(trip, [(0, 10_000)]),
             "PARTIAL",
             0,
+        ),
+        (
+            # No control left: three children ended, all three tripped. A peak measured here cannot
+            # be attributed to the finalisation, so it is a harness failure, not a green.
+            "bg: every child tripped",
+            bg_res(
+                [
+                    "jack-child-bound: tripped agent=subagent-0 tag=wall-clock calls=3 elapsed=7s",
+                    "jack-child-bound: tripped agent=subagent-1 tag=wall-clock calls=3 elapsed=7s",
+                    "jack-child-bound: tripped agent=subagent-2 tag=wall-clock calls=3 elapsed=7s",
+                    "subagent-bg-end spawn_id=1 outcome=ok",
+                    "subagent-bg-end spawn_id=2 outcome=ok",
+                    "subagent-bg-end spawn_id=3 outcome=ok",
+                ],
+                [(0, 10_000), (1, 90_000)],
+                folded=True,
+            ),
+            "no normally-ending child left",
+            1,
         ),
     ):
         text, rc = bg(res)
