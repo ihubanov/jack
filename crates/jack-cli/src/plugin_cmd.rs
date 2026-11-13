@@ -352,22 +352,11 @@ pub fn plugin_dir_refused() -> ExitCode {
     ))
 }
 
-/// The manifest directory name every plugin root carries (spec §2) — the on-disk format name the
-/// load path opens. Defined once: the value is a captured identifier, not prose, and the publish
-/// voice allowlist excuses exactly this line.
-const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
-
-/// The manifest directory name, for the interop reader (#159/#160). A function, not a second
-/// constant: the literal stays defined once, so the voice allowlist excuses exactly one line.
-pub(crate) fn plugin_manifest_dir() -> &'static str {
-    PLUGIN_MANIFEST_DIR
-}
-
 /// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
 ///
 /// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
 /// occurrence names **one plugin root**: a directory that holds the manifest directory (the
-/// child `PLUGIN_MANIFEST_DIR`, carrying `plugin.json`) and, beside it, the payload `agents/`.
+/// child `MANIFEST_DIR`, carrying `PLUGIN_FILE`) and, beside it, the payload `agents/`.
 /// The plugin name is the manifest `name`; an agent renders as
 /// `<plugin>:<agent>`. Roots are read in **argument order**, and a name collision is namespace
 /// disjointness: nothing shadows, replaces, or de-duplicates (§2.6).
@@ -535,7 +524,11 @@ fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
 pub(crate) fn plugin_name(root: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json")).ok()?;
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = manifest.get("name")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
@@ -845,7 +838,11 @@ mod tests {
     #[test]
     fn agent_file_frontmatter_body_and_tools_are_parsed() {
         let root = ScratchRoot::new("parse");
-        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
         root.write(&manifest, r#"{"name":"jack-dev"}"#);
         root.write("agents/jack-core.md", AGENT_MD);
 
@@ -881,7 +878,11 @@ mod tests {
     #[test]
     fn missing_tools_list_means_every_tool() {
         let root = ScratchRoot::new("notools");
-        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
         root.write(&manifest, r#"{"name":"demo"}"#);
         root.write("agents/helper.md", HELPER_MD);
         let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));

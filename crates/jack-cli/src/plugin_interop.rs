@@ -8,32 +8,18 @@
 //! version a lockfile must pin, and turns a payload into the digest the lockfile records. It writes
 //! nothing and fetches nothing — [`crate::plugin_install`] owns writing.
 //!
-//! **The clean-room exception is confined to this reader** (spec §5): the directory and file names
-//! below are the on-disk format names the reader must open to recognise a plugin or a marketplace.
-//! The exception buys **names, not implementation** — nothing about how another product *behaves* is
-//! claimed, and no source is consulted. Each literal is one captured identifier, defined once, so
-//! the voice allowlist excuses a handful of exact lines rather than every use site.
-//!
-//! **Why the manifest directory constant is not redeclared here.** [`crate::plugin_cmd`] already
-//! defines `PLUGIN_MANIFEST_DIR` — the same captured identifier, already allowlisted. A second
-//! definition would be a second allowlist line for one concept, which is exactly what the
-//! "one captured identifier per concept" rule forbids. This module reuses it.
+//! **The clean-room exception is confined to one ident module** (spec §5): the directory and file
+//! names the reader must open to recognise a plugin or a marketplace live in
+//! [`crate::plugin_ident`], one identifier per concept. The exception buys **names, not
+//! implementation** — nothing about how another product *behaves* is claimed, and no source is
+//! consulted. Because each literal is defined there exactly once, the voice allowlist excuses one
+//! exact line per concept rather than one per use site, and this module refers to the constants.
 
 use std::path::Path;
 
-/// The marketplace catalog's file name, inside the manifest directory. Captured identifier.
-pub const INTEROP_CATALOG_FILE: &str = "marketplace.json";
-
-/// A plugin root's manifest file name, inside the manifest directory. Captured identifier.
-pub const INTEROP_PLUGIN_FILE: &str = "plugin.json";
-
-/// A plugin root's MCP-server declaration. Captured identifier (spec §4.4).
-///
-/// Gated with its only reader: MCP bridging lives in `turn.rs`, itself behind `live-transport`
-/// because `jack-mcp` is an optional dependency. The identifier is still the captured one — the
-/// file name that format writes is not ours to rename.
+use crate::plugin_ident::{CATALOG_FILE, MANIFEST_DIR, PLUGIN_FILE};
 #[cfg(feature = "live-transport")]
-pub const INTEROP_MCP_FILE: &str = ".mcp.json";
+use crate::plugin_ident::MCP_FILE;
 
 /// One entry of an interop marketplace catalog (`plugins[]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,11 +232,11 @@ pub fn parse_manifest(body: &str) -> Result<InteropManifest, String> {
     })
 }
 
-/// Read and parse a catalog from `<manifest dir>/<INTEROP_CATALOG_FILE>` under `root`.
+/// Read and parse a catalog from `<manifest dir>/<CATALOG_FILE>` under `root`.
 pub fn read_catalog(root: &Path) -> Result<InteropCatalog, String> {
     let path = root
-        .join(crate::plugin_cmd::plugin_manifest_dir())
-        .join(INTEROP_CATALOG_FILE);
+        .join(MANIFEST_DIR)
+        .join(CATALOG_FILE);
     let body = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     parse_catalog(&body)
@@ -259,8 +245,8 @@ pub fn read_catalog(root: &Path) -> Result<InteropCatalog, String> {
 /// Read and parse the plugin manifest of the root at `root`.
 pub fn read_manifest(root: &Path) -> Result<InteropManifest, String> {
     let path = root
-        .join(crate::plugin_cmd::plugin_manifest_dir())
-        .join(INTEROP_PLUGIN_FILE);
+        .join(MANIFEST_DIR)
+        .join(PLUGIN_FILE);
     let body = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     parse_manifest(&body)
@@ -280,7 +266,7 @@ pub fn read_manifest(root: &Path) -> Result<InteropManifest, String> {
 /// into a default build, where `jack-mcp` is absent, so an ungated reader would be dead code.
 #[cfg(feature = "live-transport")]
 pub fn read_mcp_config(root: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let path = root.join(INTEROP_MCP_FILE);
+    let path = root.join(MCP_FILE);
     let Ok(body) = std::fs::read_to_string(&path) else {
         return Ok(serde_json::Map::new());
     };
@@ -560,6 +546,6 @@ mod tests {
         let err = read_manifest(Path::new("/nonexistent-plugin-root-xyz"))
             .expect_err("must name the file it could not read");
         assert!(err.contains("cannot read"), "{err}");
-        assert!(err.contains("plugin.json"), "{err}");
+        assert!(err.contains(PLUGIN_FILE), "{err}");
     }
 }

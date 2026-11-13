@@ -96,6 +96,10 @@ mod mcp_cmd;
 // `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
 // spawns a process.
 mod plugin_cmd;
+// The plugin-format captured literals (#159/#160): the manifest directory and file names, each
+// defined exactly once so the voice allowlist excuses one line per concept rather than one per
+// use site. Mirrors `takeover::ident` (#558, spec §8).
+mod plugin_ident;
 // The plugin-format interop reader + installer (#159/#160): catalog and manifest parsing, version
 // resolution, the lockfile digest, and the verbs that write a resolved payload into the config
 // home. UNCONDITIONAL — std + serde_json only, so the default rustc-1.87 build stays green. Its

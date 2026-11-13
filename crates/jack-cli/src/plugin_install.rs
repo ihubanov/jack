@@ -1083,10 +1083,10 @@ mod tests {
 
     /// Build a marketplace with one plugin, returning the marketplace root.
     fn marketplace(root: &Path, plugin: &str, version: &str, with_commands: bool) -> PathBuf {
-        let manifest_dir = root.join(crate::plugin_cmd::plugin_manifest_dir());
+        let manifest_dir = root.join(crate::plugin_ident::MANIFEST_DIR);
         std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
         std::fs::write(
-            manifest_dir.join("marketplace.json"),
+            manifest_dir.join(crate::plugin_ident::CATALOG_FILE),
             format!(
                 r#"{{"name":"mkt","owner":{{"name":"x"}},"plugins":[
                     {{"name":"{plugin}","source":"./plugin","version":"{version}"}}]}}"#
@@ -1094,12 +1094,12 @@ mod tests {
         )
         .expect("catalog");
         let plugin_root = root.join("plugin");
-        std::fs::create_dir_all(plugin_root.join(crate::plugin_cmd::plugin_manifest_dir()))
+        std::fs::create_dir_all(plugin_root.join(crate::plugin_ident::MANIFEST_DIR))
             .expect("plugin manifest dir");
         std::fs::write(
             plugin_root
-                .join(crate::plugin_cmd::plugin_manifest_dir())
-                .join("plugin.json"),
+                .join(crate::plugin_ident::MANIFEST_DIR)
+                .join(crate::plugin_ident::PLUGIN_FILE),
             format!(r#"{{"name":"{plugin}","version":"{version}"}}"#),
         )
         .expect("manifest");
@@ -1135,7 +1135,7 @@ mod tests {
         let cached = plugins_dir(home.path()).join(&entry.install_path);
         assert!(cached.join("skills/demo/SKILL.md").is_file());
         // install does not enable: nothing was executed and no `.mcp.json` was registered.
-        assert!(!cached.join(".mcp.json").exists());
+        assert!(!cached.join(crate::plugin_ident::MCP_FILE).exists());
     }
 
     #[test]
@@ -1231,8 +1231,8 @@ mod tests {
             source
                 .path()
                 .join("plugin")
-                .join(crate::plugin_cmd::plugin_manifest_dir())
-                .join("plugin.json"),
+                .join(crate::plugin_ident::MANIFEST_DIR)
+                .join(crate::plugin_ident::PLUGIN_FILE),
             r#"{"name":"other","version":"1.0.0"}"#,
         )
         .expect("manifest");
