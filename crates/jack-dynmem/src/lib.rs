@@ -69,6 +69,10 @@ pub mod judge_child;
 /// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
 /// while the done file keeps the finished ones context-only.
 pub mod open;
+/// #545: the **recall-by-id handle** — the turn's store of shed payloads plus the stable id that
+/// redeems one. Ungated: `std`-only and names no provider type, so the mechanism is testable
+/// without the `provider-msg` adapter.
+pub mod recall;
 /// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
 #[cfg(feature = "provider-msg")]
@@ -103,6 +107,9 @@ pub use judge_child::{
     JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
 };
 pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
+pub use recall::{
+    is_recall_id, mint as mint_recall_id, RecallEntry, RecallError, RecallStore, RECALL_ID_PREFIX,
+};
 #[cfg(feature = "provider-msg")]
 pub use resident::{
     block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,
