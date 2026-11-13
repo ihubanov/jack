@@ -808,7 +808,13 @@ def report_background(result):
                 else "unplaceable (no trip)",
             )
         )
-        if trip and len(peak_times) > 1:
+        # SPANNING means the plateau CONTAINS the trip: one sample at or above the maximum before
+        # it and one after. More than one sample at the maximum is NOT enough — a plateau that lies
+        # wholly before the trip can have many samples at the maximum and still be entirely
+        # BEFORE. Testing `len(peak_times) > 1` printed "SPANS the trip" directly under a correct
+        # "peak BEFORE the trip" on a real run, which is how the first version of this line was
+        # wrong.
+        if trip and peak_times[0] < trip <= peak_times[-1]:
             print(
                 "               the peak is reached at t+%.2fs..t+%.2fs, so it SPANS the trip and "
                 "is not attributable to one side of it"
@@ -1100,6 +1106,29 @@ def self_test():
     ):
         print("%-32s %s" % (label, "ok" if needle in text else "MISSING: " + needle))
         if needle not in text:
+            ok = False
+
+    # A PLATEAU wholly before the trip: several samples at the maximum, none of them after the
+    # trip. This is the exact shape soak5 had (plateau t+5.82s..t+6.82s, trip t+6.95s) and the
+    # first version of the spanning test called it "SPANS the trip" because it counted samples at
+    # the maximum instead of asking whether the trip fell INSIDE the plateau. One sample at the
+    # maximum — the `early` arm above — cannot catch that, so this arm has three.
+    plateau = bg_res(
+        trip, [(0, 10_000), (2, 30_000), (4, 30_000), (6, 30_000), (20, 10_000)], folded=True
+    )
+    plateau["started_at"] = 0
+    plateau["trip_at"] = 10
+    text, _ = bg(plateau)
+    for label, needle in (
+        ("bg: pre-trip plateau is BEFORE", "peak BEFORE the trip"),
+        ("bg: pre-trip plateau does not span", "3 sample(s) at or above it"),
+    ):
+        # The plateau's three samples all sit before the trip at t+10s, so the verdict must be
+        # BEFORE and the spanning line must NOT appear. Both halves matter: the bug being guarded
+        # against printed a true BEFORE and a false SPANS on the same run.
+        good = needle in text and "SPANS the trip" not in text
+        print("%-32s %s" % (label, "ok" if good else "MISSING: " + needle))
+        if not good:
             ok = False
 
     notrip = bg_res(trip, [(0, 10_000)])
