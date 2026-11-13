@@ -225,7 +225,7 @@ _TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳�
 # boxed component (e.g. a permission prompt framed with ╭) is not swallowed as a banner.
 _BANNER_REF_START = re.compile(r"^\s*╭")
 _BANNER_REF_END = re.compile(r"^\s*╰")
-_BANNER_JACK = re.compile(r"^jack · |^jack─+\s*$")
+_BANNER_JACK = re.compile(r"^jack · ")
 # The #319 launch WORDMARK is brand art, not UI: six block-glyph rows above the header (a
 # one-line ` ░ JACK ░` at or below 60 columns), drawn only while the transcript is EMPTY — i.e. on
 # the `paint`/`type` steps, which ARE grid-compared (`banner_lines` in
@@ -1419,12 +1419,29 @@ def self_test():
         bad(f"the launcher preamble must be dropped whole: {normalise(pre)}")
     # ...but a grid with NO launcher keeps its transcript above the composer. Slicing at the first
     # `❯` unconditionally made a rendered turn look like an empty screen (measured on Jack).
-    uut = "jack · m · /x · main\njack────\n  you ▸ hello world\n jack ▸ PARITYOK\n\n❯ \n↑↓ scroll"
+    uut = "jack · m · /x · main\n  you ▸ hello world\n jack ▸ PARITYOK\n\n❯ \n↑↓ scroll"
     if normalise(uut) == ["<BANNER>", "  you ▸ hello world",
                           " jack ▸ PARITYOK", "❯", "<HINTS>"]:
         ok("a grid without a launcher keeps its transcript above the composer")
     else:
         bad(f"a unit's transcript must not be sliced away: {normalise(uut)}")
+
+    # #295/U5: Jack's header must never fuse into a rule, and the gate must be able to SAY so.
+    # The old mask collapsed `jack────…` to `<BANNER>` alongside the identity header, which made
+    # this gate blind to exactly the shape the issue measured — a regression would have been
+    # normalised away and stayed green. Only the `jack · …` header is masked now, so a fused rule
+    # survives into the compared grid and a divergence below it is a real red.
+    fused = "jack · m · /x · main\njack────\n  you ▸ hello world\n❯ \n↑↓ scroll"
+    normalised_fused = normalise(fused)
+    if "jack────" in normalised_fused:
+        ok("a header fused into a rule is NOT masked away (the #295/U5 regression stays visible)")
+    else:
+        bad(f"a fused `jack────…` rule must reach the compared grid: {normalised_fused}")
+    if diff_steps([("paint", "jack · m · /x\n❯ \n↑↓ scroll")],
+                  [("paint", fused)], None, None):
+        ok("the fused rule diverges from a clean header")
+    else:
+        bad("a rule fused into the header was swallowed by normalisation")
 
     # The startup banner is a DECLARED non-comparison region: framed welcome box on the reference,
     # one-line identity header on Jack. Each collapses to one marker so the rows below align.
@@ -1434,7 +1451,7 @@ def self_test():
     else:
         bad(f"the reference welcome box must collapse to <BANNER>: {normalise(ref_banner)}")
     # A boxed component that is NOT row 0 (a permission prompt drawn with ╭) must not be swallowed.
-    prompt = "jack · m · /x · main\njack────\n╭─ Allow? ─╮\n│ [1] Yes  │\n╰──────────╯\n❯ "
+    prompt = "jack · m · /x · main\n╭─ Allow? ─╮\n│ [1] Yes  │\n╰──────────╯\n❯ "
     if normalise(prompt) == ["<BANNER>", "╭─ Allow? ─╮", "│ [1] Yes  │", "╰──────────╯", "❯"]:
         ok("a later boxed prompt is not swallowed as a banner")
     else:
@@ -1445,7 +1462,7 @@ def self_test():
         ok("masking the banner still compares the grid below it")
     else:
         bad("a grid difference below the banner was swallowed")
-    if diff_steps([("paint", ref_banner)], [("paint", "jack · x\njack────\n❯ \n↑↓ scroll")], None, None) == []:
+    if diff_steps([("paint", ref_banner)], [("paint", "jack · x\n❯ \n↑↓ scroll")], None, None) == []:
         ok("two different product banners with the same grid are parity")
     else:
         bad("declared banner divergence must not fail parity")

@@ -7274,6 +7274,58 @@ mod tests {
         );
     }
 
+    /// #295/U5: the header must never fuse into a rule.
+    ///
+    /// The anti-fusion assertion beside `a_fresh_renderer_paints_an_initial_frame` holds on a frame
+    /// whose header was **never set** — `TuiUi::new` leaves `header` empty and only
+    /// [`TuiUi::set_header`] fills it — so it passed vacuously and could never have caught the
+    /// regression it names. This test sets a real header first: that row must be drawn (the
+    /// precondition the old pin lacked), it must carry no rule glyph, and the row directly beneath
+    /// it must not be a bare rule. The `jack────…` shape the issue measured was the transcript's
+    /// top border **titled** with the header; #295/U5 removed the border, so nothing may re-grow in
+    /// its place — the composer already draws a rule above and below itself (#200), and a third
+    /// here would stack two.
+    #[test]
+    fn a_populated_header_never_fuses_into_a_rule() {
+        let ui = TuiUi::new(TestBackend::new(60, 20));
+        // A session with content: this is the shape the issue measured (`jack──────…` was the
+        // transcript's top border, titled with the header), and it also clears the startup banner
+        // so the header sits at the top of the frame.
+        ui.push_line("hello-transcript");
+        ui.set_header("jack \u{b7} test-model \u{b7} ~/w \u{b7} main");
+        let text = frame(&ui);
+        // The precondition that makes the assertions below mean anything: both rows really drew.
+        // Without it this is the same vacuous pass the old pin was.
+        assert!(
+            text.contains("test-model") && text.contains("hello-transcript"),
+            "header and transcript must both be drawn to witness the layout: {text:?}"
+        );
+        assert!(
+            !text.contains("jack\u{2500}"),
+            "the header must not fuse into a rule: {text:?}"
+        );
+        let rows: Vec<&str> = text.lines().collect();
+        let header_at = rows
+            .iter()
+            .position(|r| r.contains("test-model"))
+            .expect("the drawn header row must be locatable by its own text");
+        assert!(
+            !rows[header_at].contains('\u{2500}'),
+            "the header row must carry no rule glyph: {:?}",
+            rows[header_at]
+        );
+        // The transcript begins on the very next row: no rule may sit between the header and the
+        // content. A rule there would be the removed top border returning — the composer already
+        // draws one above and below itself (#200), so a third would stack two.
+        let below = rows
+            .get(header_at + 1)
+            .expect("the transcript row must follow the header");
+        assert!(
+            below.contains("hello-transcript"),
+            "no rule or gap may sit between the header and the transcript: {below:?}"
+        );
+    }
+
     /// T-44: the full-screen transcript view is a **render mode**, not a second terminal —
     /// toggling swaps the frame (the prompt chrome is replaced by the transcript view's title) and
     /// toggling again restores the prompt screen. This is the renderer-level pin; the END-TO-END
