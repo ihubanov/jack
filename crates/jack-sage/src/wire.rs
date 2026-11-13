@@ -1094,6 +1094,10 @@ pub struct HttpSageTransport {
     jitter: RetryJitter,
 }
 
+/// The caller's decision function, named to keep `ReplacementDecider`'s field type readable
+/// (`clippy::type_complexity`).
+type DecideFn = Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
+
 /// The injected **supersession decision** (#456): given the OLD record's text and the NEW write's
 /// text, `Some(true)` to supersede, `Some(false)` to keep both, `None` when the judgment did not
 /// happen.
@@ -1106,13 +1110,13 @@ pub struct HttpSageTransport {
 /// Realised replacement is still decided **only** by the witness read of the old record as
 /// `deprecated`; this is the decision to *attempt* (spec §9.5).
 #[derive(Clone)]
-pub struct ReplacementDecider(std::sync::Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>);
+pub struct ReplacementDecider(DecideFn);
 
 impl ReplacementDecider {
     /// Wrap the caller's decision function.
     #[must_use]
     pub fn new(decide: impl Fn(&str, &str) -> Option<bool> + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(decide))
+        Self(Arc::new(decide))
     }
 
     /// Ask whether NEW supersedes OLD, or `None` when the judgment did not happen.
