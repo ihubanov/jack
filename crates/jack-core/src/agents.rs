@@ -3821,50 +3821,51 @@ mod tests {
             let done = self.done.lock_ok().clone();
             // #563: a thread that cannot be created is a REFUSED start, not a panic. `Builder::spawn`
             // returns the OS error, so this seam can say so instead of unwinding.
-            std::thread::Builder::new().spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .expect("a child runtime");
-                let messages = vec![Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text {
-                        text: job.prompt.clone(),
-                    }],
-                    is_meta: false,
-                }];
-                let run = runtime.block_on(run_child_for_report(
-                    &job.child,
-                    &job.handle.description,
-                    messages,
-                    None,
-                ));
-                let (report, is_error) = match run {
-                    Ok(result) => (final_report(&result), false),
-                    Err(err) => (format!("background subagent failed: {err}"), true),
-                };
-                // #303 S1: close the registry entry at the JOIN, on the thread that ran it.
-                if let Some(tasks) = &job.tasks {
-                    tasks.finish(
-                        &job.handle.id,
-                        if is_error {
-                            crate::TaskStatus::Failed
-                        } else {
-                            crate::TaskStatus::Completed
-                        },
-                    );
-                }
-                job.channel.notify(CompletionNotification {
-                    handle: job.handle,
-                    report: report.clone(),
-                    is_error,
-                    terminal: true,
-                });
-                let _ = done.send(report);
-            })
-            // The handle is deliberately not awaited: starting the thread IS the dispatch, and the
-            // child's own completion reaches the lead through `channel`/the registry (#174).
-            .map(|_join| ())
-            .map_err(|err| DispatchError::new(format!("could not start a child thread: {err}")))
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("a child runtime");
+                    let messages = vec![Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: job.prompt.clone(),
+                        }],
+                        is_meta: false,
+                    }];
+                    let run = runtime.block_on(run_child_for_report(
+                        &job.child,
+                        &job.handle.description,
+                        messages,
+                        None,
+                    ));
+                    let (report, is_error) = match run {
+                        Ok(result) => (final_report(&result), false),
+                        Err(err) => (format!("background subagent failed: {err}"), true),
+                    };
+                    // #303 S1: close the registry entry at the JOIN, on the thread that ran it.
+                    if let Some(tasks) = &job.tasks {
+                        tasks.finish(
+                            &job.handle.id,
+                            if is_error {
+                                crate::TaskStatus::Failed
+                            } else {
+                                crate::TaskStatus::Completed
+                            },
+                        );
+                    }
+                    job.channel.notify(CompletionNotification {
+                        handle: job.handle,
+                        report: report.clone(),
+                        is_error,
+                        terminal: true,
+                    });
+                    let _ = done.send(report);
+                })
+                // The handle is deliberately not awaited: starting the thread IS the dispatch, and the
+                // child's own completion reaches the lead through `channel`/the registry (#174).
+                .map(|_join| ())
+                .map_err(|err| DispatchError::new(format!("could not start a child thread: {err}")))
         }
     }
 
