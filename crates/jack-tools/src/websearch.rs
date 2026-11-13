@@ -1634,12 +1634,11 @@ fn percent_decode(value: &str) -> String {
 /// Choose the real destination for one extracted row, or `None` when there isn't one.
 ///
 /// Order is deliberate, and it is measured against live Google markup rather than assumed:
-///   1. a real external `href`              — the ordinary case on Bing and most engines;
-///   2. a real external `data-href`         — absent on current Google (0 of 10 anchors), but an
-///                                            engine may add it later;
-///   3. the wrapper's `url`/`q` parameter   — oldest markup only; fails on current Google;
-///   4. the `<cite>` breadcrumb's first URL — the ONE thing current Google does provide
-///                                            (`https://github.com › dask › issues`).
+///
+/// 1. a real external `href` — the ordinary case on Bing and most engines;
+/// 2. a real external `data-href` — absent on current Google (0 of 10 anchors), but an engine may add it later;
+/// 3. the wrapper's `url`/`q` parameter — oldest markup only, and fails on current Google;
+/// 4. the `<cite>` breadcrumb's first URL — the only destination current Google does provide, e.g. `https://github.com › dask › issues`.
 ///
 /// A wrapper is never returned: if none of these yields a real URL the row is dropped, because a
 /// hit nobody can open is worse than one fewer hit.

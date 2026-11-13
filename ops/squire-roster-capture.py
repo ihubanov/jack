@@ -20,6 +20,21 @@ import sys
 
 PROTOCOL_VERSION = "2025-06-18"
 
+# Declared renames for CAPTURED prose (#242 voice gate), applied on the way in so a re-capture
+# cannot reintroduce the vendor word. This is prose, not a wire identifier: ruling 2 allows a
+# protocol name in code and says "no prose around them", so the description is RENAMED here
+# rather than excused with an allowlist pin. Squire resolves its vision endpoint from its own
+# Hunch config, which is what the sentence is actually describing.
+VOICE_SUBSTITUTIONS = (
+    ("the claude-local hunch config", "Squire's own Hunch config"),
+)
+
+
+def apply_voice_substitutions(text: str) -> str:
+    for observed, shipped in VOICE_SUBSTITUTIONS:
+        text = text.replace(observed, shipped)
+    return text
+
 
 def rpc(proc, msg):
     proc.stdin.write(json.dumps(msg) + "\n")
@@ -71,6 +86,9 @@ def capture(version: str):
     tools = (listed.get("result") or {}).get("tools") or []
     if not tools:
         raise SystemExit("tools/list returned no tools — refusing to write an empty manifest")
+    for tool in tools:
+        if isinstance(tool.get("description"), str):
+            tool["description"] = apply_voice_substitutions(tool["description"])
     # Shape must match the checked-in file exactly (`"server": "squire"`), or running this script
     # rewrites the descriptor metadata and produces a diff that is not the roster. The release is
     # NOT recorded here: the Squire owner confirms `serverInfo.version` is hardcoded, so it is
