@@ -86,7 +86,6 @@ rather than a **loss**. The other three retire a pin from the open file with **n
 why a crash there cannot resurrect finished work: the pin simply leaves both files, and nothing in the
 done ledger claims it was delivered.
 
-
 The prior rule — "the live pin set starts empty and is filled only from a live turn" — was true before
 #556 and is **no longer** the contract. The replacement, so a future change cannot quietly break it:
 
