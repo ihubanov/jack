@@ -129,11 +129,22 @@ impl Engine {
     }
 
     /// The results URL a query is submitted to, as a person would.
+    ///
+    /// **Google gets `udm=14` (web-only results), and it is not cosmetic.** Without it Google
+    /// answers on its AI/"results from the web" surface, which does **not** apply `site:` — a
+    /// pinned query came back entirely off-site while the search box still showed the operator, so
+    /// the query was not rewritten, only the widget that answered it. Measured on real Chrome
+    /// 157 (not Chrome for Testing) with the same query and profile: `site:docs.kernel.org cgroup`
+    /// → 0/9 results on the pinned host without `udm=14`, **10/10** with it; `site:docs.kernel.org
+    /// memory.max` → 0/9 without, **10/10** with. That is why [`honours_operators`] can credit
+    /// Google: the operator works on the surface this URL actually reaches.
     #[must_use]
     pub fn query_url(self, query: &str) -> String {
         let encoded = percent_encode(query);
         match self {
-            Engine::Google => format!("https://www.google.com/search?q={encoded}"),
+            Engine::Google => {
+                format!("https://www.google.com/search?q={encoded}&udm=14")
+            }
             Engine::Bing => format!("https://www.bing.com/search?q={encoded}"),
             Engine::Brave => format!("https://search.brave.com/search?q={encoded}"),
             Engine::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
@@ -566,25 +577,41 @@ fn multi_or_supported(engine: Engine) -> bool {
 
 /// Whether `engine` honours `site:` on a **results page** in an automated session.
 ///
-/// Measured, not assumed (2026-11-13, live through Squire on the Jetson):
+/// Measured, not assumed, and the Google row below corrects an earlier wrong reading. The first
+/// measurement (2026-11-13) submitted Google **without `udm=14`** and saw nothing on the pinned
+/// host, and that was written down as "Google ignores `site:` in automation". It does not. The
+/// surface reached by the bare URL — Google's AI/"results from the web" answer — does not apply the
+/// operator, while the search box still echoes it verbatim, so the query looked honoured and was
+/// not. On that surface the organic list is simply absent, and `#rso` returns other blocks:
+///
+/// | Google, real Chrome 157, same query + profile | `#rso` on pinned host | verdict |
+/// |---|---|---|
+/// | `site:docs.kernel.org cgroup`, bare URL | **0/9** (hacktricks, lwn, manning) | operator ignored |
+/// | `site:docs.kernel.org cgroup`, `&udm=14` | **10/10** | honoured |
+/// | `site:docs.kernel.org memory.max`, bare URL | **0/9** (strategyquant, tiktok, amazon.de) | operator ignored |
+/// | `site:docs.kernel.org memory.max`, `&udm=14` | **10/10** | honoured |
+///
+/// Same browser, same profile, same query: the only variable is `udm=14`, so the defect was the URL
+/// we built, not Google. [`Engine::query_url`] now sends it, which is what lets Google be credited
+/// here rather than treated as incapable and routed around.
 ///
 /// | engine | `site:github.com rust async` | verdict |
 /// |---|---|---|
-/// | Google | nothing on github.com, while the qbox echoes the operator verbatim | **ignored** |
+/// | Google (with `udm=14`) | organic list, operator applied | **honoured** |
 /// | Bing | "One last step / Please solve the challenge" | **unmeasurable** — a bot challenge |
 /// | Brave | 28/40 result links on github.com vs **0/40** on the bare query | **honoured** |
 /// | DuckDuckGo | every external link `github.com`/`gist.github.com`, flips the same way | **honoured** |
 ///
 /// Brave's `0/40` on the bare query is what makes this a restriction rather than a coincidence of
-/// ranking, and Brave prints its own "Only showing results from …" chip. So the escalation order is
+/// ranking, and Brave prints its own "Only showing results from …" chip. The escalation order stays
 /// the §3 set **filtered down to the engines that can actually honour the operator**, keeping §3's
-/// relative order: Brave, then DuckDuckGo.
+/// relative order, and Google is no longer excluded from it.
 ///
 /// Bing is deliberately absent rather than merely untested: it served a challenge instead of a
 /// results page, so it has no measured answer to give. An engine is not credited on the grounds
 /// that its failure was uninformative.
 fn honours_operators(engine: Engine) -> bool {
-    matches!(engine, Engine::Brave | Engine::DuckDuckGo)
+    matches!(engine, Engine::Google | Engine::Brave | Engine::DuckDuckGo)
 }
 
 /// The constraints a query states about its **results**, which are a fact about each URL.
@@ -2893,7 +2920,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn google_ignoring_site_moves_to_brave_and_says_so() {
+    async fn an_engine_that_ignores_the_operator_moves_to_the_next_one_and_says_so() {
+        // The mechanism, exercised with a Google that returns off-site results. Google is *not*
+        // expected to do that any more — `query_url` sends `udm=14`, which is what makes the
+        // operator bind (see `honours_operators`) — but a surface can start ignoring it again, and
+        // then this is what must happen: report the engine change and move to one that honours it.
+        // So the fake keeps answering for Google even though `honours_operators(Google)` is now
+        // true; the violation is detected from the results, not assumed from the engine name.
         let off_site = vec![Hit {
             title: "elsewhere".to_string(),
             url: "https://example.com/x".to_string(),
@@ -3029,7 +3062,8 @@ mod tests {
         );
         assert_eq!(
             Engine::Google.query_url("rust release"),
-            "https://www.google.com/search?q=rust%20release"
+            "https://www.google.com/search?q=rust%20release&udm=14",
+            "the web-only surface is what applies `site:` — see `Engine::query_url`"
         );
         assert_eq!(percent_encode("a+b&c=d/é"), "a%2Bb%26c%3Dd%2F%C3%A9");
     }
@@ -3046,7 +3080,10 @@ mod tests {
         let url = Engine::Google.query_url(operators);
         let encoded = url
             .strip_prefix("https://www.google.com/search?q=")
-            .expect("the Google results URL keeps its `q=` parameter");
+            .expect("the Google results URL keeps its `q=` parameter")
+            .split_once("&udm=14")
+            .expect("the Google URL carries the web-only surface after `q=`")
+            .0;
         assert_eq!(
             percent_decode(encoded),
             operators,
@@ -3561,8 +3598,14 @@ mod tests {
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
         );
-        assert_eq!(args["headless"], false, "pinning must not disturb headedness");
-        assert_eq!(args["platform"], "web", "pinning must not disturb the platform");
+        assert_eq!(
+            args["headless"], false,
+            "pinning must not disturb headedness"
+        );
+        assert_eq!(
+            args["platform"], "web",
+            "pinning must not disturb the platform"
+        );
     }
 
     #[cfg(feature = "webfetch")]

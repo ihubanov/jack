@@ -82,6 +82,15 @@ page requires appears in `content`.
 A query is submitted to **Google**, through the browser, as a person would. Google is the default and
 primary engine. A configured rule may change this for locale or region; nothing else may.
 
+The Google URL carries **`udm=14`**, which restricts the answer to web results. It is required, not
+cosmetic: the surface served without it does not apply `site:` (and the other result operators),
+while its search box still echoes them, so an operator looks honoured and is not. Measured on real
+Chrome 157 with one query and one profile, `site:docs.kernel.org cgroup` returned **0 of 9** results
+on the pinned host through the bare URL and **10 of 10** with `udm=14`; `site:docs.kernel.org
+memory.max` behaved identically (0/9 without, 10/10 with). The same mistake read as "Google ignores
+`site:` in automation" once, and it is not true — dropping `udm=14` breaks operator support on the
+primary engine and is how that misreading happens.
+
 The fallback set is **Bing, Brave, DuckDuckGo** — in that order, chosen deterministically so a run is
 reproducible. To add a fourth engine is a new decision, not a silent extension.
 
