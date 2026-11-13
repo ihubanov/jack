@@ -11,8 +11,9 @@
 //!
 //! Squire is a Node MCP server that drives a real browser (Playwright/Appium). Jack is Rust. The
 //! honest seam between them is the protocol Squire already speaks — MCP over HTTP — so the bundled
-//! host supervises a child process rather than reimplementing a browser. It also means the *same*
-//! [`SquireHost`] code drives both the bundled and the remote case: only the endpoint differs.
+//! host supervises a child process instead of building a browser of its own. It also means the
+//! *same* [`SquireHost`] code drives both the bundled and the remote case: only the endpoint
+//! differs.
 //!
 //! ## What this module owns, and what it deliberately does not
 //!
