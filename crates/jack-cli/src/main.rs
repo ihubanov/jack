@@ -1177,10 +1177,11 @@ async fn run(cli: Cli) -> ExitCode {
         return plugin_cmd::plugin_dir_refused();
     }
 
-    // #160: a SESSION loads both halves — the roots `--plugin-dir` names (session-scoped, no
-    // records) AND the roots the lockfile pins. Without the second half an install is inert:
-    // `jack plugin install` would write a payload no session ever loads. Kept out of the `--dump-*`
-    // arms above, which stay record-free by contract (`plugin-load-path.md` §2.4).
+    // #160: a SESSION loads both halves — the roots `--plugin-dir` names (session-scoped: the flag
+    // registers nothing persistently, `plugin-load-path.md` §2.4) AND the roots the lockfile pins.
+    // Without the second half an install is inert: `jack plugin install` would write a payload no
+    // session ever loads. The payload `--dump-*` surfaces below read the same `roots`, so an
+    // inspection cannot disagree with what a session actually sees.
     let roots: Vec<std::path::PathBuf> = {
         let mut roots = cli.plugin_dir.clone();
         roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
@@ -1487,17 +1488,21 @@ async fn run(cli: Cli) -> ExitCode {
     if cli.dump_mcp {
         return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);
     }
+    // These five read the SAME `roots` a session loads: a `--dump-*` surface answers "what would a
+    // session see", so if it read only `--plugin-dir` it would contradict the session for every
+    // installed plugin (#160). Measured: with squire@squire installed, `--dump-skills` reported no
+    // plugin skills while the session had them.
     if cli.dump_skills {
-        return dump::dump_skills(cli.json, &cli.plugin_dir);
+        return dump::dump_skills(cli.json, &roots);
     }
     if cli.dump_hooks {
-        return dump::dump_hooks(cli.json, &cli.plugin_dir);
+        return dump::dump_hooks(cli.json, &roots);
     }
     if cli.dump_commands {
-        return dump::dump_commands(cli.json, &cli.plugin_dir);
+        return dump::dump_commands(cli.json, &roots);
     }
     if cli.dump_output_styles {
-        return dump::dump_output_styles(cli.json, &cli.plugin_dir);
+        return dump::dump_output_styles(cli.json, &roots);
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
