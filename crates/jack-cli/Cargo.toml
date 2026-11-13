@@ -46,6 +46,11 @@ jack-provider.workspace = true
 # manifest needs no edit (and touching it would flip the m8 release-surface staleness gate).
 jack-tasks = { path = "../jack-tasks" }
 jack-tools.workspace = true
+# The payload budget (#546): the composer expands a bracketed paste into the request, so the
+# expansion site is where an over-budget blob must be spilled and marked. The number and the
+# marker text live in jack-context (one definition), so this crate reads them rather than
+# restating them. Dep-light leaf (jack-provider + serde_json).
+jack-context = { path = "../jack-context" }
 jack-perm.workspace = true
 # Jack's compiled-in **bundled** skills (#176): `--dump-skills` accounts the `bundled` layer.
 jack-skills.workspace = true

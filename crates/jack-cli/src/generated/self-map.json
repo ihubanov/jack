@@ -835,6 +835,7 @@
           ],
           "name": "jack-cli",
           "path_deps": [
+            "../jack-context",
             "../jack-dynmem",
             "../jack-herdr",
             "../jack-hooks",
@@ -960,6 +961,7 @@
           "path_deps": [
             "../jack-bridge",
             "../jack-config",
+            "../jack-context",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"

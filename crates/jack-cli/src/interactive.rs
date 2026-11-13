@@ -203,7 +203,29 @@ fn take_queued_turn(queued: &jack_core::PromptQueue) -> Option<String> {
 /// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
 /// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
 /// panic. Text that merely contains `[pasted #` without a valid tail is also passed through.
+///
+/// #546: the composer's [`PASTE_INLINE_MAX_CHARS`] gate bounds **what the operator sees**, never
+/// what the model receives — this function put the whole blob back, so a 5 MB paste was stored out
+/// of band, expanded in full and sent. The expansion is therefore where the payload budget is
+/// enforced: a blob over the budget is written to disk and replaced by a marker naming that file,
+/// so the excess is never silently dropped and never waits for the provider to reject the request.
 fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
+    let spill_dir = jack_config::resolve_config_home(config.as_deref(), &home).join("tool-output");
+    expand_pastes_with(text, store, jack_context::payload_budget_from_env(), &spill_dir)
+}
+
+/// [`expand_pastes`] with the budget and the spill directory injected, so the bound is testable
+/// without mutating process-wide environment state (which tests run in parallel would race).
+fn expand_pastes_with(
+    text: &str,
+    store: &HashMap<u32, String>,
+    budget: u64,
+    spill_dir: &Path,
+) -> String {
     const PREFIX: &str = "[pasted #";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -213,7 +235,10 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
         match parse_paste_placeholder(tail) {
             Some((id, len)) => {
                 match store.get(&id) {
-                    Some(blob) => out.push_str(blob),
+                    Some(blob) => match bound_paste(blob, id, budget, spill_dir) {
+                        Some(marker) => out.push_str(&marker),
+                        None => out.push_str(blob),
+                    },
                     None => out.push_str(&tail[..len]), // dangling id: keep placeholder as typed
                 }
                 rest = &tail[len..];
@@ -227,6 +252,53 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
         }
     }
     out.push_str(rest);
+    out
+}
+
+/// Bound one expanded paste blob (#546), or `None` when it fits and travels whole.
+///
+/// The spilled file is **plain text**, so unlike an image it genuinely can be redeemed: `Read`
+/// accepts `offset`/`limit` and the blob is not the source `Read` would re-measure against this
+/// budget. So `redeemable` is `true`, and the marker may say "use Read on that path".
+fn bound_paste(blob: &str, id: u32, budget: u64, spill_dir: &Path) -> Option<String> {
+    let decoded = blob.len() as u64;
+    jack_context::excess_over_budget(decoded, budget)?;
+    let name = format!("paste-{id}.txt");
+    let path = spill_dir.join(&name);
+    let wrote = jack_context::spill_payload(&path, blob.as_bytes());
+    let handle = jack_context::recall_handle(&name);
+    let location = format!(
+        "{} Recall handle: {handle}",
+        jack_context::spill_location(&path, wrote, true)
+    );
+    Some(jack_context::spill_marker(
+        "pasted text",
+        decoded,
+        budget,
+        &location,
+    ))
+}
+
+/// Every payload marker inside `text`, each cut at its trailer (#546, spec §3 operator side).
+///
+/// The marker is emitted into the text the model receives, so the operator's notice is a QUOTE of
+/// it rather than a second computation of the same size — two arithmetics would drift. A marker
+/// whose trailer is missing (should not happen; the constants are emitted together) is dropped
+/// rather than quoted to the end of the buffer, so a malformed text cannot paste a whole prompt into
+/// a notice row.
+fn bounded_markers(text: &str) -> Vec<String> {
+    const TAG: &str = jack_context::PAYLOAD_SPILL_TAG;
+    const TRAILER: &str = jack_context::PAYLOAD_SPILL_TRAILER;
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(TAG) {
+        let tail = &rest[start..];
+        let Some(end) = tail.find(TRAILER) else {
+            break;
+        };
+        out.push(tail[..end + TRAILER.len()].to_string());
+        rest = &tail[end + TRAILER.len()..];
+    }
     out
 }
 
@@ -2007,6 +2079,19 @@ pub async fn run_interactive(
                 // there is no user message to echo, journal, or record as the "last prompt".
                 if !autonomous && text.trim().is_empty() {
                     continue;
+                }
+                // #546 (§3, the operator side): a paste or image bounded by the payload budget is
+                // announced **at submit time**, before the turn runs on content the model never
+                // saw. A paste that silently proceeded would leave the operator believing the
+                // model read what they pasted. The marker is already in `text` (that is what the
+                // model will read), so this quotes it back rather than reconstructing the size —
+                // one source of truth, no second arithmetic to drift.
+                for marker in bounded_markers(&text) {
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Warn,
+                        message: marker,
+                    })
+                    .await;
                 }
                 // T-42 (§9.2): a leading `!` runs the rest of the line as a SHELL command in the
                 // session, and its output is inserted into the transcript — Jack handles it
@@ -4590,6 +4675,95 @@ mod tests {
     use super::*;
     use jack_core::testing::StubProvider;
     use jack_provider::{Event, Quirks};
+
+    /// #546 §4: an over-budget paste is spilled to disk and replaced by a marker, so the blob is
+    /// ABSENT from the request text — the load-bearing assertion, because the pre-existing
+    /// `expand_pastes` put the whole blob back and that is the defect this closes.
+    #[test]
+    fn an_over_budget_paste_is_spilled_and_marked_not_sent() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-spill-{}", std::process::id()));
+        let mut store: HashMap<u32, String> = HashMap::new();
+        let blob = "Z".repeat(500);
+        store.insert(7, blob.clone());
+
+        let text = expand_pastes_with("[pasted #7, 4 lines] explain this", &store, 100, &dir);
+
+        assert!(
+            !text.contains(&blob),
+            "the blob must not reach the request: {text}"
+        );
+        assert!(
+            text.contains(jack_context::PAYLOAD_SPILL_TAG),
+            "the cut is visible to the model: {text}"
+        );
+        assert!(
+            text.contains("500 bytes decoded"),
+            "the marker names how big it was: {text}"
+        );
+        assert!(
+            text.contains("over the 100-byte payload budget"),
+            "the marker names the budget: {text}"
+        );
+        assert!(
+            text.contains("jack-payload://paste-7.txt"),
+            "the marker carries a recall handle: {text}"
+        );
+        assert!(
+            text.contains("use Read on that path"),
+            "a plain-text spill genuinely can be paged back: {text}"
+        );
+        assert!(
+            text.ends_with(" explain this"),
+            "the surrounding prompt is preserved: {text}"
+        );
+
+        // The bytes really are on disk — a marker naming a file with nothing behind it would be
+        // the silent loss this contract forbids.
+        let written = std::fs::read_to_string(dir.join("paste-7.txt")).unwrap();
+        assert_eq!(written, blob, "the full payload is recoverable from disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under the budget the paste expands whole, exactly as before — the bound must not quietly
+    /// re-write ordinary prompts.
+    #[test]
+    fn an_under_budget_paste_still_expands_whole() {
+        let dir = std::env::temp_dir().join(format!("jack-paste-fit-{}", std::process::id()));
+        let mut store: HashMap<u32, String> = HashMap::new();
+        let blob = "0123456789".to_string();
+        store.insert(3, blob.clone());
+
+        let text = expand_pastes_with("[pasted #3, 1 lines] tail", &store, 10, &dir);
+        assert_eq!(text, format!("{blob} tail"));
+        assert!(!text.contains(jack_context::PAYLOAD_SPILL_TAG));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// §3 operator side: the notice quotes the marker the model reads, and stops at its trailer so
+    /// a malformed text cannot paste a whole prompt into a notice row.
+    #[test]
+    fn the_operator_notice_quotes_each_marker_and_stops_at_its_trailer() {
+        let marker = jack_context::spill_marker(
+            "pasted text",
+            500,
+            100,
+            "The full payload is at /tmp/paste-7.txt.",
+        );
+        let text = format!("before {marker} after");
+        let found = bounded_markers(&text);
+        assert_eq!(found.len(), 1, "one marker, quoted once");
+        assert_eq!(found[0], marker, "the notice quotes the marker verbatim");
+
+        // Two markers stay two; the text between them is not swallowed.
+        let two = format!("{marker}\n\n{marker}");
+        assert_eq!(bounded_markers(&two).len(), 2);
+
+        // A tag with no trailer yields nothing rather than the rest of the buffer.
+        assert!(bounded_markers(&format!("{} with no trailer", jack_context::PAYLOAD_SPILL_TAG))
+            .is_empty());
+        // Ordinary text yields nothing at all.
+        assert!(bounded_markers("just a prompt").is_empty());
+    }
 
     /// #552: a burst still coalesces. Wakes arriving inside the quiet window restart it, so the
     /// helper returns a full quiet window after the LAST arrival rather than one window after the
