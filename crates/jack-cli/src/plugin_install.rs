@@ -399,7 +399,9 @@ fn select_source<'a>(
                 "no subscribed source publishes `{}`{}",
                 request.name,
                 if subscribed.is_empty() {
-                    " — nothing is subscribed yet".to_string()
+                    " — nothing is subscribed yet; add one with \
+                     `jack plugin marketplace add <location>`"
+                        .to_string()
                 } else {
                     format!(" (subscribed: {})", subscribed.join(", "))
                 }
