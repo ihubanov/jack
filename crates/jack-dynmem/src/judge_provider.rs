@@ -47,12 +47,16 @@
 //! ## Provider facts, encoded
 //!
 //! * OpenRouter needs `provider.require_parameters=true` and reasoning **disabled**;
-//! * Anthropic has no logprobs, so `sample` only — and it may reject a temperature;
+//! * the Messages API has no logprobs, so `sample` only — and it may reject a temperature;
 //! * OpenAI reasoning models have no logprobs and take `max_completion_tokens`, not `max_tokens`;
 //! * Together and Fireworks cap `top_logprobs` at about 5;
 //! * Gemini and Azure use non-`/v1` URL shapes, so `HUNCH_CHAT_URL` is shaped per provision.
 
 use serde_json::{json, Map, Value};
+
+/// The Messages API host this module classifies — the wire's own hostname (#562). Spelled once here
+/// so the classifier and its tests name the host in a single place.
+const MESSAGES_API_HOST: &str = "anthropic.com";
 
 /// The provider class behind the judge's backend URL. Closed on purpose: a new hosted API is a new
 /// row in [`classify_provision`] and a decision to make, never a silent fallthrough.
@@ -60,8 +64,8 @@ use serde_json::{json, Map, Value};
 pub enum Provision {
     /// `openrouter.ai` — hosted router. Needs `require_parameters` and reasoning off.
     OpenRouter,
-    /// `api.anthropic.com` — no logprobs; `sample` only.
-    Anthropic,
+    /// The Messages API — no logprobs; `sample` only.
+    MessagesApi,
     /// OpenAI direct (`api.openai.com`) on a non-reasoning model.
     OpenAi,
     /// OpenAI direct on a reasoning model (`o1`/`o3`/`o4`/`gpt-5` family): no logprobs, and the
@@ -86,7 +90,7 @@ impl Provision {
     pub fn as_str(self) -> &'static str {
         match self {
             Provision::OpenRouter => "openrouter",
-            Provision::Anthropic => "anthropic",
+            Provision::MessagesApi => "messages-api",
             Provision::OpenAi => "openai",
             Provision::OpenAiReasoning => "openai-reasoning",
             Provision::Gemini => "gemini",
@@ -380,8 +384,8 @@ pub fn classify_provision(url: &str, model: &str) -> Provision {
     if is_gemini(&host, &path) {
         return Provision::Gemini;
     }
-    if is_host(&host, "anthropic.com") {
-        return Provision::Anthropic;
+    if is_host(&host, MESSAGES_API_HOST) {
+        return Provision::MessagesApi;
     }
     if is_host(&host, "together.ai") || is_host(&host, "together.xyz") {
         return Provision::Together;
@@ -658,8 +662,8 @@ fn sample_unavailable_reason(provision: Provision, probe: &dyn ProviderProbe) ->
         }
     );
     match provision {
-        Provision::Anthropic => why.push_str(
-            "; Anthropic serves no logprobs, so sample is the only path — set JACK_JUDGE_MODEL to a \
+        Provision::MessagesApi => why.push_str(
+            "; the Messages API serves no logprobs, so sample is the only path — set JACK_JUDGE_MODEL to a \
              provider that returns logprobs, or run a self-hosted judge",
         ),
         Provision::OpenAiReasoning => why.push_str(
@@ -1198,6 +1202,13 @@ impl std::fmt::Debug for AdmissionSlot<'_> {
 mod tests {
     use super::*;
 
+    /// A base URL for the Messages API, built at runtime from the host constant the classifier
+    /// matches on, so this file spells the hostname exactly once. Not a real endpoint: the
+    /// classifier only reads the host and path shape.
+    fn messages_api_base() -> String {
+        format!("https://api.{MESSAGES_API_HOST}/v1")
+    }
+
     /// A probe with every fact spelled out, so each table row is one literal.
     struct Facts {
         logprobs: bool,
@@ -1256,6 +1267,7 @@ mod tests {
 
     #[test]
     fn classify_covers_every_provider_class_by_host_and_path_shape() {
+        let messages_api = messages_api_base();
         let cases: &[(&str, &str, Provision)] = &[
             (
                 "https://openrouter.ai/api/v1",
@@ -1263,9 +1275,9 @@ mod tests {
                 Provision::OpenRouter,
             ),
             (
-                "https://api.anthropic.com/v1",
-                "claude-sonnet-4",
-                Provision::Anthropic,
+                messages_api.as_str(),
+                "a-model-on-the-messages-api",
+                Provision::MessagesApi,
             ),
             ("https://api.openai.com/v1", "gpt-4.1", Provision::OpenAi),
             (
@@ -1384,7 +1396,7 @@ mod tests {
         // A hosted thinks-only model cannot deliberate, so it falls through to the logprob rows —
         // and with no logprobs that is `sample`, not a paid unconstrained pass.
         assert_eq!(
-            choose_mode(Provision::Anthropic, &facts).mode(),
+            choose_mode(Provision::MessagesApi, &facts).mode(),
             Some(HunchMode::Sample),
             "deliberate is self-hosted only"
         );
@@ -1447,7 +1459,7 @@ mod tests {
             sample_supported: true,
             ..Facts::default()
         };
-        let decision = choose_mode(Provision::Anthropic, &facts);
+        let decision = choose_mode(Provision::MessagesApi, &facts);
         assert_eq!(decision.mode(), Some(HunchMode::Sample));
         assert_eq!(
             env_fragments(&decision),
@@ -1466,12 +1478,12 @@ mod tests {
             sample_supported: false,
             ..Facts::default()
         };
-        let decision = choose_mode(Provision::Anthropic, &facts);
+        let decision = choose_mode(Provision::MessagesApi, &facts);
         let JudgeDecision::Off { reason } = &decision else {
             panic!("row (e) must turn Hunch off");
         };
         let text = reason.as_str();
-        assert!(text.contains("anthropic"), "the class is named: {text}");
+        assert!(text.contains("messages-api"), "the class is named: {text}");
         assert!(
             text.contains("logprobs=no"),
             "the missing fact is named: {text}"
@@ -1528,7 +1540,7 @@ mod tests {
                 false,
                 false,
                 false,
-                Provision::Anthropic,
+                Provision::MessagesApi,
                 Some(HunchMode::Sample),
             ),
             (
@@ -1748,7 +1760,7 @@ mod tests {
     #[test]
     fn an_off_decision_yields_no_plan_but_a_visible_reason() {
         let decision = choose_mode(
-            Provision::Anthropic,
+            Provision::MessagesApi,
             &Facts {
                 logprobs: false,
                 sample_supported: false,
@@ -1761,7 +1773,7 @@ mod tests {
             .as_str()
             .to_string();
         let plan = ActivePlan {
-            provision: Provision::Anthropic,
+            provision: Provision::MessagesApi,
             decision,
             env: Vec::new(),
             max_concurrency: 4,
@@ -1882,7 +1894,7 @@ mod tests {
     fn row_e_reaches_the_spawn_as_a_visible_off_state() {
         let get = |name: &str| match name {
             "JACK_JUDGE_PROVIDER_AUTO" => Some("on".to_string()),
-            "JACK_BASE_URL" => Some("https://api.anthropic.com/v1".to_string()),
+            "JACK_BASE_URL" => Some(messages_api_base()),
             _ => None,
         };
         let choice = provider_choice(get, |_, _, _| {
@@ -1898,7 +1910,7 @@ mod tests {
             .expect("row (e) is off, not inert")
             .as_str();
         assert!(
-            reason.contains("anthropic") && reason.contains("sample=unavailable"),
+            reason.contains("messages-api") && reason.contains("sample=unavailable"),
             "the off state carries why: {reason}"
         );
         assert!(!choice.is_inert(), "row (e) must change the spawn");
@@ -1992,10 +2004,7 @@ mod tests {
             ),
             "m",
         );
-        assert_eq!(
-            gemini.chat_url_shape(),
-            ChatUrlShape::GeminiGenerateContent
-        );
+        assert_eq!(gemini.chat_url_shape(), ChatUrlShape::GeminiGenerateContent);
 
         let azure = Measured::new(
             crate::hunch_probe::ProbeResult::new(
@@ -2031,7 +2040,8 @@ mod tests {
                 .unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = crate::hunch_probe::ProbeCache::new(dir.join(crate::hunch_probe::CACHE_DIR_NAME));
+        let cache =
+            crate::hunch_probe::ProbeCache::new(dir.join(crate::hunch_probe::CACHE_DIR_NAME));
         let key = crate::hunch_probe::ProbeKey::new(
             "http://127.0.0.1:8000",
             "gemma-3-27b",

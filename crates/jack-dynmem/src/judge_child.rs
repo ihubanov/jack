@@ -191,9 +191,10 @@ fn ensure_judging_mode(body: &mut Map<String, Value>, mode: Option<&str>) {
     // there — it is the answer to "what can this endpoint actually do", which no static default can
     // know. `library` is still refused: it is Jack's transport word, not a judging mode, and writing
     // it made the child answer nothing at all (#443).
-    if let Some(mode) = mode.map(str::trim).filter(|mode| {
-        !mode.is_empty() && !mode.eq_ignore_ascii_case("library")
-    }) {
+    if let Some(mode) = mode
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("library"))
+    {
         body.insert("mode".to_string(), Value::String(mode.to_string()));
         return;
     }
@@ -539,8 +540,7 @@ impl LibraryTransport {
         let key = hunch_probe::ProbeKey::new(&url, &model, self.locked_ref());
         let request = hunch_probe::ProbeRequest::new(key, self.provision.child.clone());
         match hunch_probe::cached_or_probe(&cache, &hunch_probe::CommandProbe, &request) {
-            hunch_probe::ProbeLookup::Cached(result)
-            | hunch_probe::ProbeLookup::Probed(result) => {
+            hunch_probe::ProbeLookup::Cached(result) | hunch_probe::ProbeLookup::Probed(result) => {
                 let measured = judge_provider::Measured::new(result, &model);
                 judge_provider::choose_provider(provision, Some(&measured))
             }
@@ -1844,7 +1844,7 @@ done"#
         ];
         let get = env_from(&fresh);
 
-        // The reference: the pre-#562 vector, and the flag-off vector must equal it exactly.
+        // The baseline: the pre-#562 vector, and the flag-off vector must equal it exactly.
         let reference = inherited_backend_env(env_from(&fresh));
         let disabled = crate::judge_provider::ProviderChoice::Disabled;
         assert_eq!(
@@ -2508,7 +2508,8 @@ done"#,
     }
 
     #[test]
-    fn a_stale_managed_model_is_removed_when_jack_has_none() {        let dir = temp_dir("stale-model");
+    fn a_stale_managed_model_is_removed_when_jack_has_none() {
+        let dir = temp_dir("stale-model");
         std::fs::write(dir.join("managed.json"), r#"{"model":"stale","other":1}"#).unwrap();
         let child = child_script(
             &dir,

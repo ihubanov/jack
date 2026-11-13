@@ -24,7 +24,7 @@ BUNDLE_SAGE_LOCK=sage-version.lock
 # `python -m hunch probe [model] --json` that answers, from what the endpoint actually does, which
 # judging mode it supports and which settings to use (schema `hunch.probe/1`). That is the whole
 # reason for this bump: #562's rule is to ask Hunch how it should run rather than carry a second,
-# hand-maintained mode table. It also adds direct hosted providers (OpenAI, Anthropic, Together).
+# hand-maintained mode table. It also adds more direct hosted providers, the Messages API among them.
 # The v2.2.0 `constrained = false` option, the v2.2.0 token-logprob reading and the v2.1.0
 # `answer`/`probability`/`reasoned` result keys are unchanged, so this is an additive bump.
 # The candidate modes are `one_token` / `deliberate` / `sample` / `unsupported`.
