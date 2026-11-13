@@ -759,19 +759,37 @@ def report_background(result):
         # WHEN the peak happened, against the bound trip. The incident's claim is that the burst is
         # BRACKETED BY the finalisation — a peak anywhere else is a different phenomenon, and a
         # run-length report that hides the timing would call both of them the same shape.
-        peak_at = max(series, key=lambda s: s[1])[0]
+        #
+        # The peak is reported over EVERY sample that reached it, not the first one. RSS that hits
+        # its maximum twice — once before the trip and again after it — is not "BEFORE" in any
+        # sense a reader would act on, and `max(series, key=...)` silently kept only the first
+        # occurrence, so a run whose post-trip window plainly printed the same maximum was labelled
+        # with the earlier instant. Both instants are named when they differ.
+        peak_kb = f["peak_kb"]
+        peak_times = [t for t, kb in series if kb >= peak_kb]
+        started = result.get("started_at", peak_times[0])
+        trip = result.get("trip_at")
         print(
-            "               peak at t+%.2fs; trip at t+%s; peak %s the trip"
+            "               peak %d KiB first reached at t+%.2fs, %d sample(s) at or above it"
+            % (peak_kb, peak_times[0] - started, len(peak_times))
+        )
+        print(
+            "               trip at t+%s; peak %s the trip"
             % (
-                peak_at - result.get("started_at", peak_at),
-                ("%.2fs" % (result["trip_at"] - result["started_at"]))
-                if result.get("trip_at")
-                else "never",
+                ("%.2fs" % (trip - started)) if trip else "never",
                 "AFTER"
-                if result.get("trip_at") and peak_at >= result["trip_at"]
-                else "BEFORE",
+                if trip and peak_times[0] >= trip
+                else "BEFORE"
+                if trip
+                else "unplaceable (no trip)",
             )
         )
+        if trip and len(peak_times) > 1:
+            print(
+                "               the peak is reached at t+%.2fs..t+%.2fs, so it SPANS the trip and "
+                "is not attributable to one side of it"
+                % (peak_times[0] - started, peak_times[-1] - started)
+            )
         if result.get("trip_at"):
             # The window that matters: did RSS grow across the finalisation itself?
             around = [kb for t, kb in series if t >= result["trip_at"]]
@@ -1013,6 +1031,22 @@ def self_test():
     if "peak BEFORE the trip" not in text:
         ok = False
 
+    # A peak attained on BOTH sides of the trip must be called what it is. The first real soaked run
+    # hit its maximum twice and this comparator reported only the earlier instant while the post-trip
+    # window printed the same maximum — a verdict that read as "the finalisation cost nothing" over a
+    # run where the post-trip window had grown. The spanning case is therefore its own arm.
+    spanning = bg_res(trip, [(0, 10_000), (10, 30_000), (20, 20_000), (25, 30_000)], folded=True)
+    spanning["started_at"] = 0
+    spanning["trip_at"] = 15
+    text, _ = bg(spanning)
+    for label, needle in (
+        ("bg: peak spans the trip", "SPANS the trip"),
+        ("bg: spanning peak is not one-sided", "reached at t+10.00s..t+25.00s"),
+    ):
+        print("%-32s %s" % (label, "ok" if needle in text else "MISSING: " + needle))
+        if needle not in text:
+            ok = False
+
     notrip = bg_res(trip, [(0, 10_000)])
     text, _ = bg(notrip)
     print(
@@ -1020,6 +1054,15 @@ def self_test():
         % ("bg: no trip instant", "ok" if "trip at t+never" in text else "MISSING: never")
     )
     if "trip at t+never" not in text:
+        ok = False
+    print(
+        "%-32s %s"
+        % (
+            "bg: no trip is unplaceable",
+            "ok" if "unplaceable (no trip)" in text else "MISSING: unplaceable",
+        )
+    )
+    if "unplaceable (no trip)" not in text:
         ok = False
 
     print("\nself-test:", "ok" if ok else "FAILED")
