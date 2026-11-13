@@ -145,14 +145,14 @@ pub fn restore_done(dir: &Path, sid: &str, n: usize) -> Vec<Pin> {
     records.iter().map(DoneRecord::to_pin).collect()
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn truncate_chars(s: &str, cap: usize) -> String {
+pub(crate) fn truncate_chars(s: &str, cap: usize) -> String {
     s.chars().take(cap).collect()
 }
 

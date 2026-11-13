@@ -66,6 +66,9 @@ pub mod judge;
 /// `judge()` request, local-only and size-capped, written at the transport seam.
 pub mod judge_capture;
 pub mod judge_child;
+/// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
+/// while the done file keeps the finished ones context-only.
+pub mod open;
 /// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
 #[cfg(feature = "provider-msg")]
@@ -99,6 +102,7 @@ pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
     JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
 };
+pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 #[cfg(feature = "provider-msg")]
 pub use resident::{
     block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,

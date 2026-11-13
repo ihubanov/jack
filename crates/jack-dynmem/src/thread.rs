@@ -304,6 +304,11 @@ pub struct ThreadState {
     /// a restart. `None` = in-memory only (the pre-slice-6 behaviour). The per-project done file is
     /// written on the retire-as-done path and restored on cold start ([`Self::restore_done`]).
     done_log: Option<crate::done::DoneLog>,
+    /// #556: where the **open** (unfinished) objectives are persisted, so a resumed session restarts
+    /// with its live work still armed — not just its finished work as context. The separation is
+    /// enforced in [`crate::open`]: an objective that reaches the done file is filtered out of the
+    /// open restore, so a finished objective can never come back as live work.
+    open_log: Option<crate::open::OpenLog>,
     /// #303 S2b: the per-session **active-turn shadow** gate ([`crate::active::ShadowPhase`]).
     /// `None` = no shadow is armed for this session.
     shadow: Option<crate::active::ShadowPhase>,
@@ -333,6 +338,7 @@ impl ThreadState {
             seen: HashSet::new(),
             turn: 0,
             done_log: None,
+            open_log: None,
             shadow: None,
         }
     }
@@ -342,6 +348,15 @@ impl ThreadState {
     #[must_use]
     pub fn with_done_log(mut self, log: crate::done::DoneLog) -> Self {
         self.done_log = Some(log);
+        self
+    }
+
+    /// #556: arm the per-project **open file** ([`crate::open::OpenLog`]) so *unfinished* objectives
+    /// are persisted as they are pinned and restored into the live pin set on a cold start
+    /// ([`Self::restore_open`]).
+    #[must_use]
+    pub fn with_open_log(mut self, log: crate::open::OpenLog) -> Self {
+        self.open_log = Some(log);
         self
     }
 
@@ -423,6 +438,29 @@ impl ThreadState {
                 "main",
                 &format!("done-restore: {n} finished objectives"),
             ),
+        );
+        n
+    }
+
+    /// #556: on a cold start, restore the newest [`Self::max_pins`] **unfinished** objectives for this
+    /// session into the live pin set, before any new turn is judged. This is the half the done restore
+    /// was missing: a resumed session restarts with its own open work armed, so the transcript replay
+    /// is no longer the only thing naming a current objective.
+    ///
+    /// An objective that is already in the done file is filtered out by [`crate::open::restore_open`],
+    /// so **finished work can never come back as live work** however the two writes were interrupted.
+    /// A no-op with no open log armed. Emits `open-restore: N open objectives` through `sink`.
+    pub fn restore_open(&mut self, sink: Option<&std::path::Path>) -> usize {
+        let Some(log) = &self.open_log else {
+            return 0;
+        };
+        let restored = log.restore(self.max_pins);
+        let n = restored.len();
+        let sid = log.sid().to_string();
+        self.pins = restored;
+        debug::emit(
+            sink,
+            &debug::thread_line(&sid, "main", &format!("open-restore: {n} open objectives")),
         );
         n
     }
@@ -656,12 +694,26 @@ impl ThreadState {
             touched: now,
         };
         self.pins.push(pin.clone());
+        // #556: persist the live objective so a resumed session restarts with its open work armed.
+        // Best-effort — a filesystem failure is a durability miss, never an error off the turn path.
+        if let Some(log) = &self.open_log {
+            let _ = log.append(&pin);
+        }
         while self.pins.len() > self.max_pins {
             if let Some(victim) = self.evict_one(turn_text) {
                 retired.push(victim);
             } else {
                 break;
             }
+        }
+
+        // #556: every pin that left the live set — superseded to done (step 2), dropped by a topic
+        // switch or abandonment (steps 3-4), or evicted at the cap — is no longer open. Removing it
+        // keeps the open file a set of *unfinished* work only. The done write already happened above
+        // for the superseded ones, so `restore_open`'s done filter has the final say on the boundary.
+        if let Some(log) = &self.open_log {
+            let ids: Vec<String> = retired.iter().map(|p| p.id.clone()).collect();
+            let _ = log.remove(&ids);
         }
 
         ThreadUpdate::Pinned { pin, retired }
@@ -1331,6 +1383,77 @@ mod tests {
         assert_eq!(st.standing().len(), 1, "the standing slot is never evicted");
         let out = inject_pins_first("objective 8", st.standing(), st.pins(), &[], &[], 8);
         assert_eq!(out[0].id, "thread://standing");
+    }
+
+    /// #556: a resumed session restarts with its **open** objectives armed as live pins and its
+    /// **finished** ones as done context only — never the reverse. This is the regression guard for
+    /// the whole issue: finished work must not come back as live work.
+    #[test]
+    fn a_cold_start_restores_open_work_live_and_done_work_as_context() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "jack-dynmem-resume-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A prior process leaves one open objective and one retired one on disk.
+        let open = crate::open::OpenLog::new(&dir, "s1");
+        let done = crate::done::DoneLog::new(&dir, "s1");
+        open.append(&Pin {
+            id: "u-open".into(),
+            text: "still to do".into(),
+            topic: "t".into(),
+            kind: PinKind::Objective,
+            turn: 1,
+            touched: 1,
+        })
+        .unwrap();
+        done.append(&Pin {
+            id: "u-done".into(),
+            text: "already merged".into(),
+            topic: "t".into(),
+            kind: PinKind::Objective,
+            turn: 1,
+            touched: 1,
+        })
+        .unwrap();
+
+        // The cold start: both restores run, as the product constructor does.
+        let mut st = ThreadState::new(true)
+            .with_done_log(crate::done::DoneLog::new(&dir, "s1"))
+            .with_open_log(crate::open::OpenLog::new(&dir, "s1"));
+        let n_done = st.restore_done(None);
+        let n_open = st.restore_open(None);
+
+        assert_eq!(n_open, 1, "the unfinished objective is restored");
+        assert_eq!(n_done, 1, "the finished objective is restored as context");
+        assert_eq!(st.pins().len(), 1, "only open work is live");
+        assert_eq!(st.pins()[0].id, "u-open", "the live pin is the OPEN one");
+        assert!(
+            !st.pins().iter().any(|p| p.id == "u-done"),
+            "a finished objective must never be a live pin"
+        );
+        assert_eq!(st.resolved().len(), 1, "the finished one is done context");
+        assert_eq!(st.resolved()[0].id, "u-done");
+
+        // And the injection split holds: the done ledger renders as `thread://done`, not a pin.
+        let out = inject_pins_first("", st.standing(), st.pins(), st.resolved(), &[], 8);
+        assert!(
+            out.iter().any(|r| r.id == "thread://done"),
+            "the finished objective is context: {out:?}"
+        );
+        for r in &out {
+            assert_ne!(
+                r.text, "already merged",
+                "the finished objective never renders as a live objective"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
