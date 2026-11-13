@@ -191,7 +191,35 @@ impl Solve {
     }
 }
 
-/// One record line: one engine attempt, and the three facts §4.2 requires of it.
+/// Why an attempt was abandoned (§4.2's optional `reason` field).
+///
+/// Adds the one abandonment §4.3 could not previously express: a page that **loaded normally** and
+/// returned results which did not satisfy the query's own operators. §4.3 legalises a fallback
+/// behind `solve=attempted` or `challenge=hard-block`, and neither describes this — the page was
+/// fine, the *results* were wrong. Without a third reason the operator escalation would have to
+/// either misreport `fallback` or fail the invariant, and the invariant passing vacuously is the
+/// quiet weakening `docs/provenance/tools/555-websearch-solver-gap.md` forbids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The attempt was not abandoned for a reason this field records.
+    None,
+    /// The engine returned results, but none satisfied the query's own `site:`/`-site:`/
+    /// `filetype:` operators — the engine ignored them.
+    OperatorViolation,
+}
+
+impl Reason {
+    /// The fixed spelling the record uses.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::None => "none",
+            Reason::OperatorViolation => "operator-violation",
+        }
+    }
+}
+
+/// One record line: one engine attempt, and the facts §4.2 requires of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attempt {
     /// Which engine this attempt used.
@@ -202,26 +230,44 @@ pub struct Attempt {
     pub solve: Solve,
     /// Whether this attempt is a fallback from an earlier engine.
     pub fallback: bool,
+    /// Why this attempt was abandoned, when it was (§4.2's optional field).
+    pub reason: Reason,
 }
 
 impl Attempt {
     /// The record line: the named prefix, then space-separated `key=value` in §4.2's order.
+    ///
+    /// `reason=` is emitted **only when it has a value**, so an ordinary attempt's line stays
+    /// byte-identical to the one §4.4 asserts on. A field appended to every line would change the
+    /// shape the spec pins; a field that appears when it applies does not.
     #[must_use]
     pub fn line(&self) -> String {
-        format!(
+        let base = format!(
             "{RECORD_PREFIX}engine={} challenge={} solve={} fallback={}",
             self.engine.as_str(),
             self.challenge.as_str(),
             self.solve.as_str(),
             if self.fallback { "yes" } else { "no" }
-        )
+        );
+        match self.reason {
+            Reason::None => base,
+            other => format!("{base} reason={}", other.as_str()),
+        }
     }
 }
 
 /// §4.3's invariant, as a pure function of the record list.
 ///
 /// > An attempt with `fallback=yes` is legal **only if** some earlier attempt in the same call
-/// > carries `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+/// > carries `solve=attempted` (whatever its outcome), `challenge=hard-block`, or
+/// > `reason=operator-violation`.
+///
+/// The third clause is the #555 operator ruling of 2026-11-13 and it is deliberately narrow: it
+/// admits exactly one abandonment that is neither a solve attempt nor a block, and only where the
+/// record names it. Without it, escalating off Google because Google ignored `site:` would produce a
+/// `fallback=yes` with nothing legalising it — and the two dishonest alternatives were to report
+/// `fallback=no` (false by §4.2's own definition of the field) or to stop escalating (not what was
+/// decided).
 ///
 /// This is the whole of "fallback is the exception path", which is why the inversion is testable
 /// without a live Google (§4.4's ABSENT arm, §9.1).
@@ -236,7 +282,9 @@ pub fn fallback_is_legal(record: &[Attempt]) -> bool {
     record.iter().enumerate().all(|(index, attempt)| {
         !attempt.fallback
             || record[..index].iter().any(|prior| {
-                prior.solve == Solve::Attempted || prior.challenge == Challenge::HardBlock
+                prior.solve == Solve::Attempted
+                    || prior.challenge == Challenge::HardBlock
+                    || prior.reason == Reason::OperatorViolation
             })
     })
 }
@@ -436,19 +484,59 @@ fn domain_list(input: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Apply the allowed/blocked domain filters, then the cap.
+/// What the filters left, and what they had to go through.
 ///
-/// Returns the **shown** hits and how many survived the filters. The second number is what makes
-/// §6.1's marker true of the thing that was cut: "showing 8 of 23" requires knowing there were 23,
-/// and a marker that cannot know its total must not invent one (§6.2).
-fn filter_hits(hits: Vec<Hit>, allowed: &[String], blocked: &[String]) -> (Vec<Hit>, usize) {
+/// A struct rather than a tuple because the operator stage's count has to reach the model-facing
+/// text: a silently dropped result would let the model believe the engine obeyed an operator it
+/// ignored, which is the defect this stage exists to fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filtered {
+    /// The hits that survived every filter, capped at [`MAX_RESULTS`].
+    pub shown: Vec<Hit>,
+    /// How many survived every filter **before** the cap — what makes §6.1's marker true of the
+    /// thing that was cut: "showing 8 of 23" requires knowing there were 23, and a marker that
+    /// cannot know its total must not invent one (§6.2).
+    pub total: usize,
+    /// How many the operator stage alone dropped, for the sentence the model reads.
+    pub operator_dropped: usize,
+    /// How many results the engine returned, before the operator stage — the denominator of that
+    /// sentence, so "3 of 8" cannot be misread as "3 of everything".
+    pub total_before_operators: usize,
+}
+
+/// Apply the domain filters, then the query's own operator constraints, then the cap.
+///
+/// **Two filter stages, and they are not the same thing.** The domain stage enforces the caller's
+/// structured `allowed_domains`/`blocked_domains`; the operator stage enforces what the *model*
+/// wrote into `query` with `site:`/`-site:`. Keeping them separate is what lets the second one
+/// report its own count: a structured field the caller set is not a surprise to be explained, a
+/// model-written operator the engine ignored is.
+fn filter_hits(
+    hits: Vec<Hit>,
+    allowed: &[String],
+    blocked: &[String],
+    constraints: &Constraints,
+) -> Filtered {
     let kept: Vec<Hit> = hits
         .into_iter()
         .filter(|hit| allowed.is_empty() || allowed.iter().any(|d| host_matches(&hit.url, d)))
         .filter(|hit| !blocked.iter().any(|d| host_matches(&hit.url, d)))
         .collect();
+    let total_before_operators = kept.len();
+    let mut kept = kept;
+    let mut operator_dropped = 0usize;
+    if !constraints.is_empty() {
+        let before = kept.len();
+        kept.retain(|hit| constraints.satisfied_by(&hit.url));
+        operator_dropped = before - kept.len();
+    }
     let total = kept.len();
-    (kept.into_iter().take(MAX_RESULTS).collect(), total)
+    Filtered {
+        shown: kept.into_iter().take(MAX_RESULTS).collect(),
+        total,
+        operator_dropped,
+        total_before_operators,
+    }
 }
 
 /// The domain as a `site:` term names it — no wildcard, no leading dot, lower case.
@@ -474,6 +562,186 @@ fn normalise_domain(domain: &str) -> String {
 /// the failure mode is "filtered later", never "wrong results".
 fn multi_or_supported(engine: Engine) -> bool {
     !matches!(engine, Engine::DuckDuckGo)
+}
+
+/// Whether `engine` honours `site:` on a **results page** in an automated session.
+///
+/// Measured, not assumed (2026-11-13, live through Squire on the Jetson):
+///
+/// | engine | `site:github.com rust async` | verdict |
+/// |---|---|---|
+/// | Google | nothing on github.com, while the qbox echoes the operator verbatim | **ignored** |
+/// | Bing | "One last step / Please solve the challenge" | **unmeasurable** — a bot challenge |
+/// | Brave | 28/40 result links on github.com vs **0/40** on the bare query | **honoured** |
+/// | DuckDuckGo | every external link `github.com`/`gist.github.com`, flips the same way | **honoured** |
+///
+/// Brave's `0/40` on the bare query is what makes this a restriction rather than a coincidence of
+/// ranking, and Brave prints its own "Only showing results from …" chip. So the escalation order is
+/// the §3 set **filtered down to the engines that can actually honour the operator**, keeping §3's
+/// relative order: Brave, then DuckDuckGo.
+///
+/// Bing is deliberately absent rather than merely untested: it served a challenge instead of a
+/// results page, so it has no measured answer to give. An engine is not credited on the grounds
+/// that its failure was uninformative.
+fn honours_operators(engine: Engine) -> bool {
+    matches!(engine, Engine::Brave | Engine::DuckDuckGo)
+}
+
+/// The constraints a query states about its **results**, which are a fact about each URL.
+///
+/// Read out of the model's operators without ever writing to them: this is a read-only derivation,
+/// which is what makes it different from editing the query. The model's text is passed through
+/// intact; this struct only lets the tool *check* what came back against what was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Constraints {
+    /// Hosts every result must be on (`site:x`), lower-cased and wildcard-stripped.
+    pub sites: Vec<String>,
+    /// Hosts no result may be on (`-site:x`).
+    pub excluded_sites: Vec<String>,
+}
+
+impl Constraints {
+    /// Whether any constraint was stated at all.
+    ///
+    /// An unconstrained query has **no** verdict about its results, which is why this is asked
+    /// before [`Self::satisfied_by`] is used: reporting "satisfied" for a query that pins nothing
+    /// would turn a cross-check into a free pass.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.excluded_sites.is_empty()
+    }
+
+    /// Derive the constraints from a query's operator text.
+    ///
+    /// `site:` and `-site:` only. `filetype:` and the date bounds are **not** derived here even
+    /// though they are the same kind of fact: their rows carry no domain pin, so this branch has no
+    /// measured verdict for them, and inventing a parser for an unmeasured operator is how an
+    /// untested rule ships. `site:` is the one the domain filter depends on and the one that was
+    /// measured.
+    #[must_use]
+    pub fn from_query(query: &str) -> Self {
+        let mut constraints = Constraints::default();
+        for term in query.split_whitespace() {
+            let (negated, bare) = match term.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, term),
+            };
+            // A grouped spelling `(site:a OR site:b)` reaches here as `(site:a` — the bracket is
+            // part of the term, not of the domain. Stripping it is what stops the first arm of a
+            // model-written OR group being silently missed.
+            let bare = bare.trim_start_matches(['(', '[', '{']);
+            let Some(value) = bare.strip_prefix("site:") else {
+                continue;
+            };
+            // A `site:` value stops at a quote, bracket or pipe: the operator ends with its token,
+            // and `site:("a" OR "b")` is not a domain pin this branch can check mechanically.
+            let value = value
+                .trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | '(' | ')' | '|' | '[' | ']' | '{' | '}')
+                })
+                .trim_end_matches(',');
+            let domain = normalise_domain(value);
+            if domain.is_empty() {
+                continue;
+            }
+            if negated {
+                constraints.excluded_sites.push(domain);
+            } else {
+                constraints.sites.push(domain);
+            }
+        }
+        constraints
+    }
+
+    /// Fold the structured domain fields in, so a constraint reaches the filter even where the
+    /// engine's syntax could not carry it.
+    ///
+    /// This is the "whether from `allowed_domains`/`blocked_domains` or written by the model" half
+    /// of the operator ruling: on DuckDuckGo a multi-domain allow-list emits **no** operator, so a
+    /// derivation that read only the sent text would silently claim the query pinned nothing.
+    #[must_use]
+    pub fn with_domains(mut self, allowed: &[String], blocked: &[String]) -> Self {
+        let allowed: Vec<String> = allowed
+            .iter()
+            .map(|domain| normalise_domain(domain))
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        let blocked: Vec<String> = blocked
+            .iter()
+            .map(|domain| normalise_domain(domain))
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        // Only add a domain that is not already present, so the model writing `site:x` and the
+        // caller also passing `allowed_domains: ["x"]` do not double-count in the record.
+        for domain in allowed {
+            if !self.sites.contains(&domain) {
+                self.sites.push(domain);
+            }
+        }
+        for domain in blocked {
+            if !self.excluded_sites.contains(&domain) {
+                self.excluded_sites.push(domain);
+            }
+        }
+        self
+    }
+
+    /// Whether `url` satisfies every constraint the query stated.
+    ///
+    /// Every result must be on an allowed site (when any was pinned) and on no excluded one.
+    /// `-site:` alone is a real constraint: it was the row that returned `scribd.com` and
+    /// `slideshare.net` while asking to exclude medium and reddit.
+    #[must_use]
+    pub fn satisfied_by(&self, url: &str) -> bool {
+        let Some(host) = crate::webfetch::host_of(url) else {
+            return false;
+        };
+        if !self.sites.is_empty()
+            && !self
+                .sites
+                .iter()
+                .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        {
+            return false;
+        }
+        !self
+            .excluded_sites
+            .iter()
+            .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+    }
+
+    /// How many of `hits` satisfy the constraints — and, separately, how many there were.
+    ///
+    /// Two numbers because both are load-bearing: zero of zero is "nothing came back", and zero of
+    /// eight is "the engine ignored the operator". Collapsing them would report an empty page as an
+    /// operator violation.
+    #[must_use]
+    pub fn count_satisfied(&self, hits: &[Hit]) -> (usize, usize) {
+        (
+            hits.iter()
+                .filter(|hit| self.satisfied_by(&hit.url))
+                .count(),
+            hits.len(),
+        )
+    }
+
+    /// The constraints as a person would read them back, for the sentence that says what was
+    /// enforced. `None`-safe: an empty constraint set describes itself as `none`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.sites.is_empty() {
+            parts.push(format!("site:{}", self.sites.join(" | site:")));
+        }
+        for domain in &self.excluded_sites {
+            parts.push(format!("-site:{domain}"));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
 }
 
 /// The query actually submitted to `engine`: the model's query, with the domain filters translated
@@ -637,15 +905,30 @@ impl Tool for WebSearch {
         // translation is a per-engine decision rather than one string reused everywhere. `query`
         // itself stays the model's own text: it is what the model-facing render shows, and what a
         // person wrote.
+        //
+        // The constraints are derived READ-ONLY from the operators — the model's query is never
+        // edited, and the structured fields are folded in so a restriction the engine's syntax
+        // could not carry (DuckDuckGo's single `OR`) still reaches the filter.
+        let constraints = Constraints::from_query(query).with_domains(&allowed, &blocked);
 
         let mut record: Vec<Attempt> = Vec::new();
         // Why an earlier engine was abandoned, for the sentence the model reads (§4.4).
         let mut abandoned: Option<(Engine, String)> = None;
+        // Set once an engine's results were rejected for ignoring the query's operators, so the
+        // remaining engines that do not honour operators are skipped rather than asked the same
+        // question with the same answer. Google-first stays true: this only ever skips a *later*
+        // engine, and only after Google has actually been read.
+        let mut escalated_on_operators = false;
 
         let mut chosen: Option<(Engine, Vec<Hit>)> = None;
 
         for (index, engine) in WebSearch::engines().into_iter().enumerate() {
             let fallback = index > 0;
+            if escalated_on_operators && !honours_operators(engine) {
+                // Measured above: this engine does not honour `site:`, so asking it the same
+                // operator-bearing query would spend a page to learn what is already known.
+                continue;
+            }
             // Per engine, so a fallback engine receives the operator syntax it can actually honour.
             let sent = operator_query(engine, query, &allowed, &blocked);
             if let Some(wait) = self.pace.charge(engine) {
@@ -654,11 +937,46 @@ impl Tool for WebSearch {
             }
             match self.host.search(engine, &sent).await {
                 Answer::Results(hits) => {
+                    // The operator check, and it is a fact about the URLs rather than an opinion
+                    // about the page: when the query pinned `site:`/`-site:` and NOT ONE result
+                    // satisfies it while some engines in the set are measured to honour it, this
+                    // engine ignored the operator. Escalating on that is the operator ruling of
+                    // 2026-11-13; the record names the reason, which is what makes the `fallback`
+                    // below legal under §4.3 rather than a quiet weakening of it.
+                    let violated = !constraints.is_empty()
+                        && !hits.is_empty()
+                        && constraints.count_satisfied(&hits).0 == 0;
+                    let escalation_available = WebSearch::engines()
+                        .into_iter()
+                        .skip(index + 1)
+                        .any(honours_operators);
+                    if violated && escalation_available {
+                        record.push(Attempt {
+                            engine,
+                            challenge: Challenge::None,
+                            solve: Solve::NotNeeded,
+                            fallback,
+                            reason: Reason::OperatorViolation,
+                        });
+                        escalated_on_operators = true;
+                        abandoned.get_or_insert_with(|| {
+                            (
+                                engine,
+                                format!(
+                                    "returned {} result(s) and not one satisfied the query's own \
+                                     operators, so this engine ignored them",
+                                    hits.len()
+                                ),
+                            )
+                        });
+                        continue;
+                    }
                     record.push(Attempt {
                         engine,
                         challenge: Challenge::None,
                         solve: Solve::NotNeeded,
                         fallback,
+                        reason: Reason::None,
                     });
                     chosen = Some((engine, hits));
                     break;
@@ -672,6 +990,7 @@ impl Tool for WebSearch {
                         challenge: Challenge::Captcha,
                         solve: Solve::Attempted,
                         fallback,
+                        reason: Reason::None,
                     });
                     match self.host.solve(engine, Block::Captcha).await {
                         SolveOutcome::Succeeded => {
@@ -684,6 +1003,7 @@ impl Tool for WebSearch {
                                         challenge: Challenge::None,
                                         solve: Solve::NotNeeded,
                                         fallback,
+                                        reason: Reason::None,
                                     });
                                     chosen = Some((engine, hits));
                                     break;
@@ -709,6 +1029,7 @@ impl Tool for WebSearch {
                                 challenge: Challenge::Captcha,
                                 solve: Solve::Failed,
                                 fallback,
+                                reason: Reason::None,
                             });
                             abandoned.get_or_insert_with(|| {
                                 (
@@ -726,6 +1047,7 @@ impl Tool for WebSearch {
                         challenge: Challenge::HardBlock,
                         solve: Solve::NotNeeded,
                         fallback,
+                        reason: Reason::None,
                     });
                     abandoned
                         .get_or_insert_with(|| (engine, "the engine served a block page".into()));
@@ -787,7 +1109,11 @@ impl Tool for WebSearch {
             ));
         };
 
-        let (shown, total) = filter_hits(hits, &allowed, &blocked);
+        let filtered = filter_hits(hits, &allowed, &blocked, &constraints);
+        // The §4.4 sentence a failed solve or a block earns. Kept separate from the operator
+        // escalation because they are different findings and §4.4 forbids reporting the engine
+        // change as though it were the result of the search: on an operator escalation the result
+        // list is real and is shown, with the reason stated beside it rather than instead of it.
         let fell_back = abandoned.as_ref().map(|(from, why)| {
             format!(
                 "Fell back to {} — {} {}.",
@@ -796,14 +1122,47 @@ impl Tool for WebSearch {
                 why
             )
         });
-        let content = render(
-            query,
-            &shown,
-            total,
-            &allowed,
-            &blocked,
-            fell_back.as_deref(),
-        );
+        // The operator post-filter's own sentence. A read-only filter is not an edit to the
+        // model's query — the model wrote the operator, this honours it — but a silently dropped
+        // result would let the model believe the engine obeyed, so the count is stated.
+        let operator_sentence = (filtered.operator_dropped > 0 && !filtered.shown.is_empty()).then(|| {
+            format!(
+                "{} of {} result(s) did not satisfy the query's own operator(s) {} and were dropped.",
+                filtered.operator_dropped,
+                filtered.total_before_operators,
+                constraints.describe()
+            )
+        });
+        let content = if filtered.shown.is_empty() && filtered.operator_dropped > 0 {
+            // The engine DID return results and the query's own operators rejected every one.
+            // Reporting "No results for …" here would state an empty web for a page that was not
+            // empty — §6.1's failure mode, and §6.2 forbids inventing a total to justify it.
+            let mut out = format!(
+                "0 usable result(s) for `{query}` on {}: it returned {} result(s) and none \
+                 satisfied the query's own operator(s) {}.",
+                engine.as_str(),
+                filtered.total_before_operators,
+                constraints.describe()
+            );
+            if let Some(sentence) = fell_back.as_deref() {
+                out.push(' ');
+                out.push_str(sentence);
+            }
+            out
+        } else {
+            render(
+                query,
+                &filtered.shown,
+                filtered.total,
+                &allowed,
+                &blocked,
+                fell_back.as_deref(),
+            )
+        };
+        let content = match operator_sentence {
+            Some(sentence) => format!("{sentence}\n\n{content}"),
+            None => content,
+        };
         let data = json!({
             "query": query,
             // The string the ANSWERING engine was given, so an operator the render never shows is
@@ -811,9 +1170,13 @@ impl Tool for WebSearch {
             "sent_query": operator_query(engine, query, &allowed, &blocked),
             "engine": engine.as_str(),
             "fallback": abandoned.is_some(),
-            "count": shown.len(),
-            "total": total,
-            "results": shown
+            "count": filtered.shown.len(),
+            "total": filtered.total,
+            // The operator stage's own numbers, so a caller can tell "the engine returned little"
+            // from "the engine returned plenty and the operator dropped it".
+            "operator": constraints.describe(),
+            "operator_dropped": filtered.operator_dropped,
+            "results": filtered.shown
                 .iter()
                 .map(|hit| json!({
                     "title": hit.title.clone(),
@@ -1918,6 +2281,7 @@ mod tests {
         let mut challenge = None;
         let mut solve = None;
         let mut fallback = None;
+        let mut reason = None;
         for field in body.split_whitespace() {
             let (key, value) = field.split_once('=')?;
             match key {
@@ -1953,6 +2317,13 @@ mod tests {
                         _ => return None,
                     })
                 }
+                "reason" => {
+                    reason = Some(match value {
+                        "none" => Reason::None,
+                        "operator-violation" => Reason::OperatorViolation,
+                        _ => return None,
+                    })
+                }
                 _ => return None,
             }
         }
@@ -1961,6 +2332,9 @@ mod tests {
             challenge: challenge?,
             solve: solve?,
             fallback: fallback?,
+            // Absent `reason=` is `Reason::None`: the field appears only when it applies, so its
+            // absence must parse rather than make the line a miss.
+            reason: reason.unwrap_or(Reason::None),
         })
     }
 
@@ -1999,6 +2373,7 @@ mod tests {
             challenge: Challenge::Captcha,
             solve: Solve::Attempted,
             fallback: false,
+            reason: Reason::None,
         }
         .line();
         assert_eq!(
@@ -2021,12 +2396,14 @@ mod tests {
                 challenge: Challenge::None,
                 solve: Solve::NotNeeded,
                 fallback: false,
+                reason: Reason::None,
             },
             Attempt {
                 engine: Engine::Bing,
                 challenge: Challenge::None,
                 solve: Solve::NotNeeded,
                 fallback: true,
+                reason: Reason::None,
             },
         ];
         assert!(
@@ -2040,12 +2417,14 @@ mod tests {
                 challenge: Challenge::Captcha,
                 solve: Solve::Attempted,
                 fallback: false,
+                reason: Reason::None,
             },
             Attempt {
                 engine: Engine::Bing,
                 challenge: Challenge::None,
                 solve: Solve::NotNeeded,
                 fallback: true,
+                reason: Reason::None,
             },
         ];
         assert!(
@@ -2059,12 +2438,14 @@ mod tests {
                 challenge: Challenge::HardBlock,
                 solve: Solve::NotNeeded,
                 fallback: false,
+                reason: Reason::None,
             },
             Attempt {
                 engine: Engine::Bing,
                 challenge: Challenge::None,
                 solve: Solve::NotNeeded,
                 fallback: true,
+                reason: Reason::None,
             },
         ];
         assert!(fallback_is_legal(&hard_blocked));
@@ -2149,18 +2530,19 @@ mod tests {
 
     #[test]
     fn a_capped_result_list_marks_its_cut_and_counts_truly() {
-        let (shown, total) = filter_hits(hits(23), &[], &[]);
-        assert_eq!(shown.len(), MAX_RESULTS);
-        assert_eq!(total, 23, "the marker's total is the real one");
-        let out = render("rust", &shown, total, &[], &[], None);
+        let none = Constraints::default();
+        let filtered = filter_hits(hits(23), &[], &[], &none);
+        assert_eq!(filtered.shown.len(), MAX_RESULTS);
+        assert_eq!(filtered.total, 23, "the marker's total is the real one");
+        let out = render("rust", &filtered.shown, filtered.total, &[], &[], None);
         assert!(
             out.contains("showing 8 of 23 results; 15 more results omitted"),
             "{out}"
         );
 
         // A list under the cap says nothing about omissions: an invented marker is a false cut.
-        let (small, small_total) = filter_hits(hits(3), &[], &[]);
-        let out = render("rust", &small, small_total, &[], &[], None);
+        let small = filter_hits(hits(3), &[], &[], &none);
+        let out = render("rust", &small.shown, small.total, &[], &[], None);
         assert!(!out.contains("omitted"), "{out}");
         assert!(out.starts_with("3 result(s) for `rust`:"), "{out}");
     }
@@ -2362,18 +2744,198 @@ mod tests {
                 snippet: String::new(),
             },
         ];
-        let (kept, total) = filter_hits(all.clone(), &["example.com".into()], &[]);
-        assert_eq!(kept.len(), 1, "only the example.com mirror: {kept:?}");
-        assert_eq!(total, 1);
-        assert_eq!(kept[0].title, "Docs mirror");
+        let none = Constraints::default();
+        let filtered = filter_hits(all.clone(), &["example.com".into()], &[], &none);
+        assert_eq!(
+            filtered.shown.len(),
+            1,
+            "only the example.com mirror: {:?}",
+            filtered.shown
+        );
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.shown[0].title, "Docs mirror");
 
-        let (blocked, _) = filter_hits(all.clone(), &[], &["example.net".into()]);
-        assert_eq!(blocked.len(), 2);
-        assert!(blocked.iter().all(|h| !h.url.contains("example.net")));
+        let filtered = filter_hits(all.clone(), &[], &["example.net".into()], &none);
+        assert_eq!(filtered.shown.len(), 2);
+        assert!(filtered
+            .shown
+            .iter()
+            .all(|h| !h.url.contains("example.net")));
 
-        let (both, total) = filter_hits(all, &["example.com".into()], &["docs.example.com".into()]);
-        assert!(both.is_empty(), "blocked-domain wins over allowed");
-        assert_eq!(total, 0, "the marker's total is post-filter");
+        let filtered = filter_hits(
+            all,
+            &["example.com".into()],
+            &["docs.example.com".into()],
+            &none,
+        );
+        assert!(
+            filtered.shown.is_empty(),
+            "blocked-domain wins over allowed"
+        );
+        assert_eq!(filtered.total, 0, "the marker's total is post-filter");
+    }
+
+    // ---- the query's own operators, read not edited (#555 operator ruling) --------------------
+
+    #[test]
+    fn the_queries_own_operators_are_derived_without_being_edited() {
+        let c = Constraints::from_query("rust async site:github.com -site:gist.github.com");
+        assert_eq!(c.sites, vec!["github.com".to_string()]);
+        assert_eq!(c.excluded_sites, vec!["gist.github.com".to_string()]);
+        assert!(!c.is_empty());
+
+        // A grouped spelling is what a model writes when it pins two sites: the bracket and the
+        // `OR` must not hide either arm, or half the constraint would go unchecked.
+        let grouped = Constraints::from_query("(site:a.example OR site:b.example) rust");
+        assert_eq!(
+            grouped.sites,
+            vec!["a.example".to_string(), "b.example".to_string()]
+        );
+
+        // A query that pins nothing states nothing: no operator is not a free pass.
+        assert!(Constraints::from_query("rust release").is_empty());
+    }
+
+    #[test]
+    fn a_result_satisfies_the_operators_only_on_the_pinned_host() {
+        let c = Constraints::from_query("site:github.com -site:gist.github.com");
+        assert!(c.satisfied_by("https://github.com/rust-lang/rust"));
+        assert!(
+            c.satisfied_by("https://docs.github.com/x"),
+            "a subdomain of the pinned host still satisfies site:"
+        );
+        assert!(
+            !c.satisfied_by("https://gist.github.com/x"),
+            "an excluded subdomain loses to the inclusion — -site: is a real constraint"
+        );
+        assert!(!c.satisfied_by("https://example.com/x"));
+        assert!(
+            !c.satisfied_by("not a url"),
+            "an unparseable URL cannot satisfy anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn google_ignoring_site_moves_to_brave_and_says_so() {
+        let off_site = vec![Hit {
+            title: "elsewhere".to_string(),
+            url: "https://example.com/x".to_string(),
+            snippet: String::new(),
+        }];
+        let on_site = vec![Hit {
+            title: "rust".to_string(),
+            url: "https://github.com/rust-lang/rust".to_string(),
+            snippet: String::new(),
+        }];
+        let host = FakeHost::new(
+            vec![Answer::Results(off_site), Answer::Results(on_site)],
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool
+            .call(json!({ "query": "rust async site:github.com" }), &ctx())
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("Brave honoured the operator, so the search succeeded: {out:?}");
+        };
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google, Engine::Brave],
+            "Bing has no measured verdict on site:, so it is skipped rather than asked"
+        );
+        assert!(
+            content.contains("github.com"),
+            "the answer is the on-site result: {content}"
+        );
+        assert!(
+            content.contains("ignored"),
+            "the engine change is reported as an engine change, with why: {content}"
+        );
+        let record = FakeHost::records(&out);
+        assert!(
+            record
+                .iter()
+                .any(|a| a.engine == Engine::Google && a.reason == Reason::OperatorViolation),
+            "the abandonment is named in the record: {record:?}"
+        );
+        assert!(fallback_is_legal(&record), "{record:?}");
+    }
+
+    #[tokio::test]
+    async fn a_result_that_ignores_the_operator_is_dropped_and_counted() {
+        let mixed = vec![
+            Hit {
+                title: "rust".to_string(),
+                url: "https://github.com/rust-lang/rust".to_string(),
+                snippet: String::new(),
+            },
+            Hit {
+                title: "elsewhere".to_string(),
+                url: "https://example.com/x".to_string(),
+                snippet: String::new(),
+            },
+        ];
+        let host = FakeHost::new(vec![Answer::Results(mixed)], Vec::new());
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool
+            .call(json!({ "query": "rust site:github.com" }), &ctx())
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google],
+            "one satisfying result means Google did not ignore the operator"
+        );
+        assert!(
+            content.contains("1 of 2 result(s) did not satisfy"),
+            "a dropped result is never silent: {content}"
+        );
+        assert!(
+            !content.contains("example.com"),
+            "the violating row is not shown: {content}"
+        );
+    }
+
+    #[tokio::test]
+    async fn when_every_engine_ignores_the_operator_it_is_not_reported_as_no_results() {
+        let off = || {
+            vec![Hit {
+                title: "elsewhere".to_string(),
+                url: "https://example.com/x".to_string(),
+                snippet: String::new(),
+            }]
+        };
+        let host = FakeHost::new(
+            vec![
+                Answer::Results(off()),
+                Answer::Results(off()),
+                Answer::Results(off()),
+            ],
+            Vec::new(),
+        );
+        let tool = WebSearch::with_host(&DescriptionEnv::captured(), host.clone());
+        let out = tool
+            .call(json!({ "query": "rust site:github.com" }), &ctx())
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("a page that returned results is an answer, not an error: {out:?}");
+        };
+        assert_eq!(
+            host.asked(),
+            vec![Engine::Google, Engine::Brave, Engine::DuckDuckGo],
+            "the escalation walks the measured-honouring engines in §3 order"
+        );
+        assert!(
+            content.starts_with("0 usable result(s)"),
+            "the page WAS non-empty, so this must not read as an empty web: {content}"
+        );
+        assert!(
+            !content.contains("No results"),
+            "§6.1: an empty web is not the same finding as ignored operators: {content}"
+        );
+        assert!(content.contains("github.com"), "{content}");
     }
 
     #[test]

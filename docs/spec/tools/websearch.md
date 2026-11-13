@@ -228,6 +228,7 @@ Every search attempt emits **one record line per engine attempt**, carrying at m
 | `challenge` | `none`, `captcha`, `hard-block` | what the page was |
 | `solve` | `not-needed`, `attempted`, `failed` | whether the solver ran, and how it ended |
 | `fallback` | `no`, `yes` | whether this attempt is a fallback from an earlier engine |
+| `reason` | `operator-violation` | **optional** — emitted only when it applies. Why the attempt was abandoned. |
 
 The line is matchable by a **named constant prefix**, following the tree's standing precedent
 (`RESIDENT_EVICTED_TAG`, `crates/jack-dynmem/src/resident.rs:89`, matched by a test rather than by
@@ -236,13 +237,26 @@ table's order. The exact spelling of each value is core's choice **only** for va
 `engine`, `challenge`, `solve` and `fallback` values are fixed exactly as tabled, because §4.4
 asserts on them.
 
+`reason=` is **emitted only when it has a value**, so an ordinary attempt's line stays byte-identical
+to the one §4.4 asserts on. A field appended to every line would change the shape this section pins;
+a field that appears only when it applies does not. The one value defined is
+`operator-violation`: the engine returned results and **not one** satisfied the query's own
+`site:`/`-site:`, so it ignored them (see §4.5).
+
 ### 4.3 The invariant a reviewer and a test both check
 
 > An attempt with `fallback=yes` is legal **only if** some earlier attempt in the same call carries
-> `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+> `solve=attempted` (whatever its outcome), `challenge=hard-block`, or
+> `reason=operator-violation`.
 
 That is the whole of "fallback is the exception path". It is a statement about the record, which is
 why it is testable without a live Google.
+
+The third clause is deliberately narrow: it admits exactly one abandonment that is neither a solve
+attempt nor a block, and only where the record **names** it. Without it, moving off Google because
+Google ignored an operator would emit a `fallback=yes` with nothing legalising it, and the only
+alternatives would be to report `fallback=no` — false by §4.2's own definition of the field — or to
+stop escalating. Its being absent from the record is what keeps the first two clauses exclusive.
 
 ### 4.4 The observation
 
@@ -251,12 +265,60 @@ why it is testable without a live Google.
 - **Present:** for a call where solving was made to fail, that line, **followed by** a line with
   `fallback=yes` and a different `engine`.
 - **ABSENT:** any line with `fallback=yes` and `engine!=google` where **no earlier line in the same
-  call** has `solve=attempted` or `challenge=hard-block`. This is the inversion §4 forbids, and it is
-  the assertion that fails when someone "simplifies" the ordering.
+  call** has `solve=attempted`, `challenge=hard-block`, or `reason=operator-violation`. This is the
+  inversion §4 forbids, and it is the assertion that fails when someone "simplifies" the ordering.
 - **ABSENT:** an engine change reported to the model as though it were the result of the search.
 
 §4.4's first two arms need a real captcha and therefore a live run (§9.2). The **third** arm is a
-pure function of the record list and must be a unit test.
+pure function of the record list and must be a unit test — including the third clause, whose absence
+would make the escalation in §4.5 illegal.
+
+### 4.5 The operator ruling — ignored operators, and the escalation it earns
+
+Measured on the live browser (Squire on the Jetson, the run recorded at `results/fixed-0928` in the
+A/B evidence, asking `site:github.com rust async`):
+
+| engine | what came back | verdict |
+|---|---|---|
+| Google | nothing on `github.com`, while the search box echoed the operator verbatim | **ignored** |
+| Bing | "One last step / Please solve the challenge" | **unmeasurable** — a bot challenge |
+| Brave | 28 of 40 result links on `github.com`, against **0 of 40** on the bare query | **honoured** |
+| DuckDuckGo | every external link `github.com`/`gist.github.com`, flipping the same way | **honoured** |
+
+Brave's 0-of-40 on the bare query is what makes this a restriction rather than a coincidence of
+ranking, and Brave prints its own "Only showing results from …" chip. Bing is absent from this table's
+verdicts deliberately: it served a challenge rather than a results page, so it has no measured answer
+to give, and an engine is not credited on the grounds that its failure was uninformative.
+
+The ruling, from those measurements:
+
+1. **Derive the constraints read-only.** When the query carries `site:`/`-site:` — whether written by
+   the model or passed as `allowed_domains`/`blocked_domains` — derive a constraint set from the
+   operator text. The model's query is **passed through intact**; parsing it to filter results is not
+   editing it. Filtering results against what was asked for is honouring the query, not rewriting it.
+2. **Filter the results against them.** A result that violates a stated constraint is dropped, and
+   **the count is stated** to the model — a silently dropped result would let it believe the engine
+   obeyed.
+3. **Escalate when nothing survives.** If a `site:`-bearing query returns results and **not one**
+   satisfies it, that engine ignored the operator. Move to the next engine that honours operators,
+   **in §3's relative order** (Brave, then DuckDuckGo), record the abandonment as
+   `reason=operator-violation`, and say so in the result.
+4. **An empty page is a different finding.** If the engine returned **no** results, the operator was
+   not ignored — there was nothing to violate. Only a non-empty page can be an operator violation,
+   and the two must never be reported as each other (§6.1, §6.2).
+
+**ABSENT:** a result list that reports "No results" for a page that returned results which the
+query's own operators rejected. **ABSENT:** an operator the model wrote being silently stripped from
+the query or silently dropped from the results.
+
+`filetype:` and date bounds **do not trigger the escalation**, and the tool derives **only**
+`site:`/`-site:` into its post-filter (`Constraints::from_query`): no row above carries a measured
+verdict on whether an engine honours `filetype:`, and escalating on an unmeasured operator would
+spend a second engine's request on a guess. `filetype:` is a fact about a URL's extension, so it is
+*mechanically checkable* and the A/B instrument does check it (§10.6) — but a date bound is not
+checkable from a URL at all, so both are carried into the relevance question rather than turned into
+a tool-side filter that would have to guess. Widening the tool's filter to `filetype:` is a
+follow-up, not a claim this page makes.
 
 ---
 
@@ -470,7 +532,8 @@ invisible by going headless would trade one forbidden property for the other.
 
 | Observation | Kind |
 |---|---|
-| §4.3's record invariant: no `fallback=yes` without a prior `solve=attempted` or `challenge=hard-block` | **unit** — a function of the record list |
+| §4.3's record invariant: no `fallback=yes` without a prior `solve=attempted`, `challenge=hard-block`, or `reason=operator-violation` | **unit** — a function of the record list |
+| §4.5's escalation: a non-empty page that violates every stated `site:` moves to the next honouring engine, and an empty page does not (§4.5) | **unit** — a fake host serving a fixed page per engine |
 | The rate refusal carries engine, cap and wait seconds, and is an error not an empty list (§5) | **unit** |
 | A capped result list carries `showing N of M results` (§6.1) | **unit** |
 | A failed load carries status+engine+URL and is not `No results` (§6.1) | **unit** |
@@ -620,6 +683,57 @@ requirements, all observable:
 recorded as the result**, not passed by default and not omitted.
 
 An A/B reported as "looked better" without those three numbers has not been measured.
+
+### 10.6 Precision@5, and the relevance question the judge is actually asked
+
+A fourth number is recorded per arm: **precision@5** — of the five results the arm was shown, how
+many help answer the question. It is judged by **Hunch, never by the model that wrote the query**
+(a model scoring its own query reports what it hoped for), and each result gets its own `yesno`
+check.
+
+Two rules make the number mean something, and both were violated in the first implementation:
+
+1. **The check must carry the result.** A `yesno` check sees only its own question. Building the
+   candidate text into a separate `items` map and sending the generic question instead makes every
+   check in a call byte-identical, so the judge scores the *question*, not the results. Measured on
+   the recorded operator rows: the old judge returned 5-of-5 on every one of five questions —
+   uniform by construction. **The candidate's URL and snippet belong in the question.**
+2. **The check must carry the query's constraints.** A result on the wrong domain can be topically
+   perfect, so a judge told only "does this help answer the question" answers topicality while the
+   row is filed under operators. The constraints the query states — `site:`, `-site:`,
+   `filetype:`, a date bound — are put into the question, and a result breaking any of them is
+   judged **not relevant** even when on topic.
+
+**Their absence is not "unjudged".** A result the judge had no verdict for counts as `None`, is
+excluded from the ratio, and is never scored as irrelevant; an arm with no verdicts reports `None`
+rather than 0.0 or 1.0.
+
+**The mechanical cross-check is the ground truth on operator rows.** Where the query pins a domain,
+an exclusion or a filetype, whether a URL satisfies it is a fact, so it is checked independently of
+the judge and reported beside it. It is checked even where Hunch gave no opinion, because
+correlating the two would let the cross-check only ever confirm the judge on the rows it already
+spoke about. A **date bound is not mechanically checkable** from a URL — it is a fact about a page —
+so it never manufactures a verdict, and the rows that pin only a date report no mechanical number
+rather than a guessed one.
+
+**Re-measured after the fix**, on the same recorded top-5s (`results/fixed-0928`, 5 operator
+questions, both arms shown the identical list):
+
+| | relevant | of 25 shown | pinned rows (15) |
+|---|---|---|---|
+| old judge (no result, no constraints) | 15 | 0.60 | 5/15 |
+| **new judge (result + constraints)** | **3** | **0.12** | **0/15** |
+| mechanical cross-check | 5 | 5 of 20 checked | **0/15** |
+
+The mechanical column is over the **20** rows with a mechanical verdict, not all 25: the
+unconstrained question pins nothing, so it gets no verdict and is not silently counted as a pass.
+
+The new judge now **agrees with the mechanical check on the pinned rows — 0 of 15**, where the old
+one claimed 5 of 15 relevant. The old 0.60 was the judge's prior on the question text; the 0.12 is
+a verdict about the results. Neither number is engine precision: the underlying failure is that
+Google did not restrict on the operator (§4.5), which is why these rows are reported as the trigger
+for the escalation rather than as a quality score.
+
 
 ---
 

@@ -1004,6 +1004,43 @@ def self_test():
     # demand the top-5 land on the domain the query excluded.
     check("a -site: term is not a positive site pin",
           operator_constraints("io_uring -site:medium.com")["sites"] == [])
+    check("a -site: term is read as an exclusion",
+          operator_constraints("io_uring -site:medium.com")["excluded"] == ["medium.com"])
+    check("a pinned row on an excluded domain is refused",
+          mechanically_satisfies("https://medium.com/x",
+                                 operator_constraints("io_uring -site:medium.com")) is False)
+    check("an exclusion alone still gives a mechanical verdict",
+          mechanically_satisfies("https://kernel.org/x",
+                                 operator_constraints("io_uring -site:medium.com")) is True)
+    check("a date bound is captured for the judge",
+          operator_constraints("numa after:2023-01-01 site:kernel.org")["dates"]
+          == ["after:2023-01-01"])
+    check("a date bound alone is NOT mechanically checkable from a URL",
+          mechanically_satisfies("https://kernel.org/x",
+                                 operator_constraints("numa after:2023-01-01")) is None)
+
+    # #555 (2): the constraints go INTO the judge's question. Without this the judge answers "is it
+    # about the subject", which a result on the wrong domain can pass — precision@5 would then
+    # report topicality on a row filed under operators.
+    pins = constraint_sentence(operator_constraints("x site:docs.kernel.org -site:a.example "
+                                                    "filetype:pdf after:2023-01-01"))
+    check("the judge is told each pinned domain", "docs.kernel.org" in pins)
+    check("the judge is told each exclusion", "a.example" in pins)
+    check("the judge is told the filetype", ".pdf" in pins)
+    check("the judge is told the date bound", "2023 01 01" in pins)
+    check("a violation is stated to outrank topicality",
+          "NOT relevant" in pins)
+    check("an unconstrained query tells the judge nothing extra",
+          constraint_sentence(operator_constraints("plain query")) == "")
+    # The bug that made every relevance verdict meaningless: the candidate text was built into an
+    # `items` dict and never sent, so all checks were the same question with no result in it.
+    chks = relevance_checks("cgroup v2", [{"url": "https://docs.kernel.org/a", "snippet": "mem"}],
+                            operator_constraints("site:docs.kernel.org"))
+    check("each relevance check carries its own candidate text",
+          "https://docs.kernel.org/a" in chks["r0"]["question"])
+    check("each relevance check carries the constraints",
+          "docs.kernel.org" in chks["r0"]["question"])
+    check("the relevance check is a yesno", chks["r0"]["kind"] == "yesno")
 
     check("a pinned domain is satisfied by the domain itself",
           mechanically_satisfies("https://docs.kernel.org/admin-guide/cgroup.html", cons) is True)
@@ -1229,15 +1266,110 @@ def operator_constraints(query):
     resting entirely on Hunch's judgement: on these rows there is a mechanical answer to compare it
     against.
 
-    Returns `{"sites": [...], "filetypes": [...]}`, both possibly empty.
+    `dates` is carried for the **judge**, not for the mechanical check: `after:2023-01-01` is a fact
+    about when a page was written, which a URL cannot show and a fetched page can only sometimes.
+    So it is not mechanically checkable here, and inventing a mechanical verdict for it would be a
+    guess wearing a fact's clothes.
+
+    Returns `{"sites": [...], "excluded": [...], "filetypes": [...], "dates": [...]}`, all possibly
+    empty.
     """
     # `(?<!-)` is load-bearing: `-site:x` is an EXCLUSION, and reading it as a positive pin would
     # demand the top 5 land on the very domain the query asked to exclude.
     sites = [m.group(1).lower() for m in re.finditer(r"(?<!-)\bsite:([^\s)\"]+)", query or "")]
     sites = [s.lstrip("*.").lstrip(".") for s in sites]
+    excluded = [m.group(1).lower().lstrip("*.").lstrip(".")
+                for m in re.finditer(r"-site:([^\s)\"]+)", query or "")]
     filetypes = [m.group(1).lower().lstrip(".")
                  for m in re.finditer(r"\bfiletype:([^\s)\"]+)", query or "")]
-    return {"sites": sites, "filetypes": filetypes}
+    dates = [m.group(0) for m in
+             re.finditer(r"\b(?:after|before):\d{4}-\d{2}-\d{2}", query or "")]
+    return {"sites": sites, "excluded": excluded, "filetypes": filetypes, "dates": dates}
+
+
+def constraint_sentence(constraints):
+    """The constraints as a judge should read them, or `""` when the query pins nothing.
+
+    This exists because a judge told only "does this help answer the question" answers a *different*
+    question on an operator row: a result on the wrong domain can be topically perfect, so it is
+    judged relevant, and precision@5 then reports a number about topicality while the row is filed
+    under operators. Stating the pins in the question is what makes the verdict about the query that
+    was actually asked.
+    """
+    parts = []
+    sites = constraints.get("sites") or []
+    if sites:
+        parts.append("it must be on " + " or ".join(sites))
+    for d in constraints.get("excluded") or []:
+        parts.append(f"it must NOT be on {d}")
+    for f in constraints.get("filetypes") or []:
+        parts.append(f"it must be a .{f} file")
+    for d in constraints.get("dates") or []:
+        parts.append(f"it must be published {d.replace('-', ' ')}")
+    if not parts:
+        return ""
+    return ("The query itself requires that " + "; ".join(parts)
+            + ". A result that breaks any of those is NOT relevant, even if it is on topic.")
+
+
+def relevance_checks(question, candidates, constraints=None):
+    """The yesno checks the relevance judge is asked — one per candidate, with the candidate's text.
+
+    **Pure**, so the prompt is testable without a child and without a browser: the thing that was
+    wrong here was invisible to every offline check, because the candidate text was assembled into
+    an `items` dict and then never sent. Each check now carries its own candidate in its question,
+    which is the only way a `yesno` check can see it at all.
+    """
+    pins = constraint_sentence(constraints or {})
+    checks = {}
+    for i, c in enumerate(candidates):
+        text = ((c.get("shown") or c.get("url") or "") + " — "
+                + (c.get("snippet") or ""))[:400]
+        q = ("Does this search result help answer the question, or is it off-topic, a link farm, "
+             "or the wrong subject?")
+        if pins:
+            q = q + " " + pins
+        checks[f"r{i}"] = {
+            "kind": "yesno",
+            "question": q + f"\n\nQuestion: {question}\n\nResult: {text}",
+            "yes_if": "it is about the same subject and would contribute to an answer",
+            "no_if": ("it is about something else, is a listing/login/aggregator page, merely "
+                      "repeats the query words, or breaks one of the constraints the query "
+                      "states"),
+        }
+    return checks
+
+
+def hunch_relevance(child, question, candidates, constraints=None):
+    """Which of `candidates` actually help answer `question` — one yesno check each.
+
+    This is the relevance judgement `precision_at_5` needs, and it is asked of **Hunch**, not of the
+    model that wrote the query: a model scoring its own query's results would report what it hoped
+    for. `yesno` returns `p_yes`, thresholded at 0.5, and a candidate Hunch had no verdict on comes
+    back `None` — never counted as relevant, never silently counted as irrelevant either.
+
+    `constraints` is what the query pins (`site:`, `-site:`, `filetype:`, a date bound). Passing it
+    is what makes the verdict about the query asked rather than about the topic alone.
+
+    Returns a list of `True`/`False`/`None`, one per candidate, or `None` when the child gave no
+    verdict at all (the caller then records "unjudged" rather than a zero).
+    """
+    if not candidates:
+        return []
+    result = child.judge({"q": question},
+                         relevance_checks(question, candidates, constraints))
+    if not result:
+        return None
+    got = result.get("results") or {}
+    out = []
+    for i in range(len(candidates)):
+        r = got.get(f"r{i}")
+        if not isinstance(r, dict) or not isinstance(r.get("p_yes"), (int, float)):
+            out.append(None)
+        else:
+            out.append(float(r["p_yes"]) >= 0.5)
+    return None if all(v is None for v in out) else out
+
 
 
 def _url_host_and_path(url):
@@ -1252,16 +1384,21 @@ def mechanically_satisfies(url, constraints):
     """Does `url` satisfy the constraints the query pins? `None` when the query pins none.
 
     A `None` is meaningful: it says "this row cannot be cross-checked mechanically", which keeps the
-    cross-check honest instead of reporting a pass for rows it never examined.
+    cross-check honest instead of reporting a pass for rows it never examined. A date bound is such a
+    case — it is a fact about a page, not about its URL — so it never manufactures a verdict here.
     """
     sites = constraints.get("sites") or []
+    excluded = constraints.get("excluded") or []
     filetypes = constraints.get("filetypes") or []
-    if not sites and not filetypes:
+    if not sites and not excluded and not filetypes:
         return None
     host, path = _url_host_and_path(url)
     if not host:
         return False
     if sites and not any(host == s or host.endswith("." + s) for s in sites):
+        return False
+    # An exclusion is as much a constraint as a pin: a row on an excluded domain breaks the query.
+    if any(host == e or host.endswith("." + e) for e in excluded):
         return False
     if filetypes and not any(path.endswith("." + f) for f in filetypes):
         return False
@@ -1798,45 +1935,6 @@ def hunch_pick(child, question, candidates, want):
     return out or None
 
 
-def hunch_relevance(child, question, candidates):
-    """Which of `candidates` actually help answer `question` — one yesno check each.
-
-    This is the relevance judgement `precision_at_5` needs, and it is asked of **Hunch**, not of the
-    model that wrote the query: a model scoring its own query's results would report what it hoped
-    for. `yesno` returns `p_yes`, thresholded at 0.5, and a candidate Hunch had no verdict on comes
-    back `None` — never counted as relevant, never silently counted as irrelevant either.
-
-    Returns a list of `True`/`False`/`None`, one per candidate, or `None` when the child gave no
-    verdict at all (the caller then records "unjudged" rather than a zero).
-    """
-    if not candidates:
-        return []
-    items = {}
-    for i, c in enumerate(candidates):
-        items[f"r{i}"] = ((c.get("shown") or c.get("url") or "") + " — "
-                          + (c.get("snippet") or ""))[:400]
-    result = child.judge(
-        {"q": question},
-        {f"r{i}": {"kind": "yesno",
-                   "question": ("Does this search result help answer the question, or is it "
-                                "off-topic, a link farm, or the wrong subject?"),
-                   "yes_if": "it is about the same subject and would contribute to an answer",
-                   "no_if": "it is about something else, is a listing/login/aggregator page, or "
-                            "merely repeats the query words"}
-         for i in range(len(candidates))})
-    if not result:
-        return None
-    got = result.get("results") or {}
-    out = []
-    for i in range(len(candidates)):
-        r = got.get(f"r{i}")
-        if not isinstance(r, dict) or not isinstance(r.get("p_yes"), (int, float)):
-            out.append(None)
-        else:
-            out.append(float(r["p_yes"]) >= 0.5)
-    return None if all(v is None for v in out) else out
-
-
 def hunch_next_query(chat_url, chat_model, question, issued, tried, timeout=120):
     """Ask for a **better-worded** next query — operator-bearing, not a paraphrase.
 
@@ -2199,7 +2297,7 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         top5_urls = [(r.get("url") or r.get("shown") or "") for r in top5]
         relevant = None
         if top5 and not hunch_missing:
-            relevant = hunch_relevance(hunch, q, top5)
+            relevant = hunch_relevance(hunch, q, top5, constraints)
             if relevant is None:
                 print(f"  precision: no relevance verdict ({hunch.error or 'empty'})")
         judged_n = "" if relevant is None else f" relevant={sum(1 for v in relevant if v)}/5"

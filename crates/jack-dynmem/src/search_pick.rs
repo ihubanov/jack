@@ -190,6 +190,40 @@ impl Solve {
     }
 }
 
+/// Why an attempt was abandoned — §4.2's optional `reason` field.
+///
+/// It exists for the one abandonment §4.3 could not otherwise express: a page that loaded normally
+/// and returned results which did not satisfy the query's own operators. The page was fine, the
+/// *results* were wrong, so neither `solve=attempted` nor `challenge=hard-block` describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// Not abandoned for a reason this field records.
+    None,
+    /// The engine returned results and not one satisfied the query's own `site:`/`-site:`.
+    OperatorViolation,
+}
+
+impl Reason {
+    /// The §4.2 wire spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::OperatorViolation => "operator-violation",
+        }
+    }
+
+    /// Parse the §4.2 wire spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "operator-violation" => Some(Self::OperatorViolation),
+            _ => None,
+        }
+    }
+}
+
 /// One §4.2 record line: one **engine attempt**, and the four fields §4.4 asserts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchAttempt {
@@ -201,6 +235,8 @@ pub struct SearchAttempt {
     pub solve: Solve,
     /// Whether this attempt is a fallback from an earlier engine.
     pub fallback: bool,
+    /// Why it was abandoned, when §4.3 needs to name it.
+    pub reason: Reason,
 }
 
 impl SearchAttempt {
@@ -212,28 +248,48 @@ impl SearchAttempt {
             challenge,
             solve,
             fallback,
+            reason: Reason::None,
         }
     }
 
+    /// The same record, carrying the reason it was abandoned.
+    #[must_use]
+    pub fn with_reason(mut self, reason: Reason) -> Self {
+        self.reason = reason;
+        self
+    }
+
     /// The full record line, prefix included, in the §4.2 field order.
+    ///
+    /// `reason=` is appended **only when it has a value**, so an ordinary attempt's line stays
+    /// byte-identical to the one §4.4 asserts on — the same rule `jack-tools`' writer follows, and
+    /// the two must agree exactly or a line one writes the other would not read back.
     #[must_use]
     pub fn render(&self) -> String {
-        format!(
+        let base = format!(
             "{SEARCH_RECORD_PREFIX}engine={} challenge={} solve={} fallback={}",
             self.engine.as_str(),
             self.challenge.as_str(),
             self.solve.as_str(),
             if self.fallback { "yes" } else { "no" }
-        )
+        );
+        match self.reason {
+            Reason::None => base,
+            other => format!("{base} reason={}", other.as_str()),
+        }
     }
 
-    /// Parse a record line. `None` unless the line carries the prefix and all four fields parse —
-    /// a partially-readable record is a miss, never a guessed default, because §4.4 asserts on
-    /// absent lines and a guessed default would manufacture the invariant.
+    /// Parse a record line. `None` unless the line carries the prefix and all four required fields
+    /// parse — a partially-readable record is a miss, never a guessed default, because §4.4 asserts
+    /// on absent lines and a guessed default would manufacture the invariant.
+    ///
+    /// `reason=` is **optional and absent-defaulting**: its absence means [`Reason::None`], since
+    /// only the abandonment cases emit it.
     #[must_use]
     pub fn parse(line: &str) -> Option<Self> {
         let rest = line.trim().strip_prefix(SEARCH_RECORD_PREFIX)?;
-        let (mut engine, mut challenge, mut solve, mut fallback) = (None, None, None, None);
+        let (mut engine, mut challenge, mut solve, mut fallback, mut reason) =
+            (None, None, None, None, None);
         for field in rest.split_whitespace() {
             let (key, value) = field.split_once('=')?;
             match key {
@@ -247,17 +303,28 @@ impl SearchAttempt {
                         _ => return None,
                     });
                 }
+                "reason" => reason = Some(Reason::parse(value)?),
                 _ => {}
             }
         }
-        Some(Self::new(engine?, challenge?, solve?, fallback?))
+        Some(
+            Self::new(engine?, challenge?, solve?, fallback?)
+                .with_reason(reason.unwrap_or(Reason::None)),
+        )
     }
 }
 
 /// §4.3's invariant over the record list of **one call**.
 ///
 /// > An attempt with `fallback=yes` is legal **only if** some earlier attempt in the same call
-/// > carries `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+/// > carries `solve=attempted` (whatever its outcome), `challenge=hard-block`, or
+/// > `reason=operator-violation`.
+///
+/// The third clause is #555's operator ruling: Google ignores `site:` in automation, so a
+/// `site:`-bearing query must move on to an engine that honours it (Brave, then DuckDuckGo). That
+/// abandonment is neither a solve attempt nor a block — the page loaded fine and the *results* were
+/// wrong — so §4.3 had no clause to express it, and the two dishonest alternatives were to report
+/// `fallback=no` (false by §4.2's own definition) or to stop escalating.
 ///
 /// This is the assertion that fails when someone "simplifies" the ordering (§4.4's third arm, which
 /// the spec requires to be a unit test). It is a pure function of the record list — that is *why*
@@ -269,7 +336,9 @@ pub fn fallback_is_ordered(records: &[SearchAttempt]) -> bool {
             return true;
         }
         records[..i].iter().any(|earlier| {
-            earlier.solve == Solve::Attempted || earlier.challenge == Challenge::HardBlock
+            earlier.solve == Solve::Attempted
+                || earlier.challenge == Challenge::HardBlock
+                || earlier.reason == Reason::OperatorViolation
         })
     })
 }
