@@ -111,6 +111,11 @@ pub struct Launch<'a> {
     /// outside one, and every report is inert on failure. The interactive launch takes this
     /// separately; the two non-interactive entry points report a turn's start and end from it.
     pub herdr: Option<&'a jack_herdr::state::StateHandle>,
+    /// #350: the publisher for the advertised herdr stream, when this launch promoted one. The
+    /// session's emitted `stream-json` lines are published through it so a connected client
+    /// receives frames instead of only `ready`. `None` outside a herdr pane, or in a mode that
+    /// does not emit `stream-json` (which therefore does not advertise the stream).
+    pub herdr_stream: Option<&'a crate::herdr_launch::StreamPublisher>,
 }
 
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
@@ -227,6 +232,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         max_turns,
         plugin_dirs,
         herdr,
+        herdr_stream,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -462,6 +468,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     started.elapsed().as_millis() as u64,
                     verdict.subtype(),
                     &mut frame_seq,
+                    herdr_stream,
                 );
             } else {
                 emit(&result, format, &prep.session_id, verdict);
@@ -593,6 +600,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         max_turns,
         plugin_dirs,
         herdr,
+        herdr_stream,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -837,6 +845,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     // the observed success shape.
                     TurnVerdict::Success.subtype(),
                     &mut seq,
+                    herdr_stream,
                 );
                 messages = result.messages;
                 if abandoned {
@@ -1871,6 +1880,7 @@ pub(crate) fn stream_init_slash_commands() -> Vec<String> {
 /// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
 /// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
 /// one (`TurnVerdict`, #193); the frame shape itself is unchanged.
+#[allow(clippy::too_many_arguments)]
 fn emit_turn(
     prep: &Prepared,
     result: &RunResult,
@@ -1879,6 +1889,7 @@ fn emit_turn(
     duration_ms: u64,
     terminal_subtype: &str,
     seq: &mut u64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
 ) {
     let mut init = SessionInit::new(
         prep.cwd.display().to_string(),
@@ -1903,6 +1914,7 @@ fn emit_turn(
     init.uuid = next_event_id(seq);
     if let Ok(line) = stream_json::system_init(&init) {
         println!("{line}");
+        publish(&line, herdr_stream);
     }
 
     let assistant = AssistantEvent::text(
@@ -1913,6 +1925,7 @@ fn emit_turn(
     );
     if let Ok(line) = serde_json::to_string(&assistant) {
         println!("{line}");
+        publish(&line, herdr_stream);
     }
 
     let stop_reason = match result.outcome {
@@ -1944,6 +1957,19 @@ fn emit_turn(
     .with_subtype(terminal_subtype);
     if let Ok(line) = serde_json::to_string(&terminal) {
         println!("{line}");
+        publish(&line, herdr_stream);
+    }
+}
+
+/// Publish one emitted `stream-json` line to the advertised herdr stream, when this session
+/// promoted one (#350).
+///
+/// The line IS the frame payload (§10.1: byte-for-byte the `--output-format stream-json` shape), so
+/// the wire is already correct and nothing is re-shaped. A no-op when no stream was advertised,
+/// which is every launch outside a herdr pane and every non-`stream-json` format.
+fn publish(line: &str, herdr_stream: Option<&crate::herdr_launch::StreamPublisher>) {
+    if let Some(publisher) = herdr_stream {
+        publisher.publish_line(line);
     }
 }
 

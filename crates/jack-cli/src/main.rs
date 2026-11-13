@@ -1687,11 +1687,23 @@ async fn run(cli: Cli) -> ExitCode {
     // the TTL; each refresh re-checks the pane first. A no-op (returns `None`) outside a herdr
     // pane, and never a reason to refuse a launch. The handle lives until `run` returns, which is
     // what removes the socket.
-    let _herdr = herdr_launch::attach(&plan.id);
+    //
+    // #350: scheme A is advertised only when this launch will actually publish the `stream-json`
+    // messages it carries. Two conditions, both necessary:
+    //   * `--output-format stream-json` — the only format whose lines ARE whole `stream-json`
+    //     messages, the exact `frame.msg` shape §10.1 pins;
+    //   * a path that emits them — held mode (which REQUIRES that format, validated above) or
+    //     `-p`. The interactive TUI renders through its own seam and never calls the emitter, so
+    //     it advertises scheme B alone rather than promising a stream nothing would write to.
+    let held = cli.input_format.as_deref() == Some("stream-json");
+    let serve_stream = format == "stream-json" && (held || cli.prompt.is_some());
+    let _herdr = herdr_launch::attach(&plan.id, serve_stream);
     // #531: the lifecycle handle. Read here, unconditionally, so the accessor is live on every
     // build; the leading underscore keeps a build without the interactive/held paths warning-free.
     // `None` outside a herdr pane. Dropping `_herdr` reports the final `unknown`.
     let _herdr_state = _herdr.as_ref().map(herdr_launch::Advertisement::state);
+    // #350: the stream publisher, when one was advertised. Held for the session's lifetime.
+    let _herdr_stream = _herdr.as_ref().and_then(herdr_launch::Advertisement::publisher);
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
@@ -1725,6 +1737,7 @@ async fn run(cli: Cli) -> ExitCode {
                     max_turns: cli.max_turns,
                     plugin_dirs: &cli.plugin_dir,
                     herdr: _herdr_state,
+                    herdr_stream: _herdr_stream.as_ref(),
                 },
             )
             .await;
@@ -1882,6 +1895,7 @@ async fn run(cli: Cli) -> ExitCode {
                 max_turns: cli.max_turns,
                 plugin_dirs: &cli.plugin_dir,
                 herdr: _herdr_state,
+                herdr_stream: _herdr_stream.as_ref(),
             },
         )
         .await
