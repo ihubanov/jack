@@ -243,6 +243,14 @@ pub trait ProviderProbe {
     fn model(&self) -> &str {
         ""
     }
+    /// The mode the probe named, verbatim (#562), for the managed config's `mode` key.
+    ///
+    /// Defaults to `None`, so a probe written before this method existed keeps working and keeps
+    /// today's behaviour. `None` means "the probe did not say", which leaves provisioning's mode
+    /// alone rather than inventing one.
+    fn mode_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A probe that has measured **nothing**. It is what the spawn uses until the probe cache lands,
@@ -734,6 +742,13 @@ pub struct ActivePlan {
     pub env: Vec<(&'static str, String)>,
     /// The admission bound consumed by the transport's gate (0 = unbounded).
     pub max_concurrency: usize,
+    /// The mode **as the probe spelled it** (#562), for the managed config's `mode` key.
+    ///
+    /// This is the probe's own word, not [`HunchMode::as_str`]: a future Hunch that names a mode
+    /// Jack has never heard of must still be runnable, and re-deriving the spelling would be the
+    /// second decision table [`crate::hunch_probe::ProbeResult::env`] warns against. `None` leaves
+    /// provisioning's `mode` in place, which is the flag-off and unmeasured behaviour.
+    pub mode_name: Option<String>,
 }
 
 impl ActivePlan {
@@ -801,6 +816,7 @@ pub fn plan_for(provision: Provision, probe: &dyn ProviderProbe) -> Option<Activ
         provision,
         env: env_fragments(&decision),
         max_concurrency: provision.default_max_concurrency(),
+        mode_name: probe.mode_name().map(str::to_string),
         decision,
     })
 }
@@ -965,6 +981,9 @@ impl ProviderProbe for Measured {
     }
     fn model(&self) -> &str {
         &self.model
+    }
+    fn mode_name(&self) -> Option<&str> {
+        self.result.mode()
     }
 }
 
@@ -1723,6 +1742,7 @@ mod tests {
             decision,
             env: Vec::new(),
             max_concurrency: 4,
+            mode_name: None,
         };
         assert!(plan.mode().is_none());
         assert!(

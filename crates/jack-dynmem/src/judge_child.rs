@@ -186,7 +186,17 @@ pub const JUDGE_CHILD_MODE: &str = "one_token";
 /// `library` value is replaced with [`JUDGE_CHILD_MODE`]; a valid provisioning choice
 /// (`one_token`, `deliberate`, `auto`, …) is preserved, because the #224 contract keeps behaviour
 /// in the file.
-fn ensure_judging_mode(body: &mut Map<String, Value>) {
+fn ensure_judging_mode(body: &mut Map<String, Value>, mode: Option<&str>) {
+    // #562: a mode the probe measured is written first, and wins over whatever provisioning put
+    // there — it is the answer to "what can this endpoint actually do", which no static default can
+    // know. `library` is still refused: it is Jack's transport word, not a judging mode, and writing
+    // it made the child answer nothing at all (#443).
+    if let Some(mode) = mode.map(str::trim).filter(|mode| {
+        !mode.is_empty() && !mode.eq_ignore_ascii_case("library")
+    }) {
+        body.insert("mode".to_string(), Value::String(mode.to_string()));
+        return;
+    }
     let valid = body
         .get("mode")
         .and_then(Value::as_str)
@@ -210,7 +220,11 @@ fn ensure_judging_mode(body: &mut Map<String, Value>) {
 /// (`http`/`library`). The zipapp maps it straight onto `HUNCH_MODE`; writing Jack's `library` here
 /// made the child answer nothing at all (#443).
 #[must_use]
-pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Value {
+pub fn managed_config_value(
+    model: Option<&str>,
+    child_ref: Option<&str>,
+    mode: Option<&str>,
+) -> Value {
     let mut body = Map::new();
     if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
         body.insert("model".to_string(), Value::String(model.to_string()));
@@ -218,7 +232,7 @@ pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Val
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
     }
-    ensure_judging_mode(&mut body);
+    ensure_judging_mode(&mut body, mode);
     Value::Object(body)
 }
 
@@ -232,10 +246,16 @@ pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Val
 /// mode (see [`JUDGE_CHILD_MODE`]), because Hunch otherwise reaches an inherited `HUNCH_MODE` and
 /// the invalid `library` makes every call fail silently (#454). A valid mode provisioning wrote is
 /// preserved; Jack's transport mode carries the same name but a different meaning (#443).
+///
+/// `mode` (#562) is the mode the **probe measured**, and it outranks both provisioning's value and
+/// the `one_token` default. It travels through this file rather than the child's environment because
+/// the zipapp assigns `HUNCH_MODE` from the config *after* applying the environment, so an env
+/// fragment would be overwritten — see [`crate::hunch_probe::ProbeResult::env`].
 fn write_managed_config(
     path: &Path,
     model: Option<&str>,
     child_ref: Option<&str>,
+    mode: Option<&str>,
 ) -> std::io::Result<()> {
     let mut body = std::fs::read_to_string(path)
         .ok()
@@ -256,7 +276,7 @@ fn write_managed_config(
     if let Some(child_ref) = child_ref {
         body.insert("ref".to_string(), Value::String(child_ref.to_string()));
     }
-    ensure_judging_mode(&mut body);
+    ensure_judging_mode(&mut body, mode);
     let bytes = serde_json::to_vec_pretty(&Value::Object(body)).map_err(std::io::Error::other)?;
     std::fs::write(path, bytes)
 }
@@ -556,7 +576,17 @@ impl LibraryTransport {
         let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
         // #443: the child's judging mode (`one_token`) is provisioning's key in this same file and
         // is deliberately left untouched. The transport writes only what IT owns.
-        if let Err(err) = write_managed_config(config_path, model, child_ref.as_deref()) {
+        // #562: what the transport now owns is the *probe measured* mode — it goes in this file
+        // rather than the environment because the zipapp assigns `HUNCH_MODE` from the config after
+        // applying the environment. Flag-off or unmeasured leaves `mode_name` as `None`, so the
+        // file is exactly as provisioning wrote it.
+        let measured_mode = self
+            .selection
+            .plan()
+            .and_then(|plan| plan.mode_name.as_deref());
+        if let Err(err) =
+            write_managed_config(config_path, model, child_ref.as_deref(), measured_mode)
+        {
             self.record_spawn_attempt(Some(format!("config-write: {err}")));
             self.emit(&format!("spawn: config-write failed: {err}"));
             return None;
@@ -2347,20 +2377,49 @@ done"#,
 
     #[test]
     fn the_managed_config_never_hardcodes_a_model() {
-        let body = managed_config_value(None, Some("v1"));
+        let body = managed_config_value(None, Some("v1"), None);
         assert!(
             body.get("model").is_none(),
             "no model name is invented: {body}"
         );
         assert_eq!(body["ref"], "v1");
-        let body = managed_config_value(Some("session-main"), None);
+        let body = managed_config_value(Some("session-main"), None, None);
         assert_eq!(body["model"], "session-main");
         assert!(body.get("ref").is_none());
     }
 
+    /// #562: the probe's own mode wins, and an unmeasured probe leaves the default in place.
+    ///
+    /// This is the link that makes a measured mode real. It is asserted through
+    /// `managed_config_value` — the value actually written — so a regression in either the
+    /// precedence or the `library` guard fails here.
     #[test]
-    fn a_stale_managed_model_is_removed_when_jack_has_none() {
-        let dir = temp_dir("stale-model");
+    fn a_measured_mode_outranks_the_default_and_an_absent_one_does_not() {
+        // A measured mode is written as the probe spelled it, even when the default differs.
+        let body = managed_config_value(Some("m"), None, Some("deliberate"));
+        assert_eq!(body["mode"], "deliberate");
+
+        // `sample` is a real probe mode (bundle.lock: the candidates are one_token / deliberate /
+        // sample / unsupported) and must survive untouched.
+        let body = managed_config_value(Some("m"), None, Some("sample"));
+        assert_eq!(body["mode"], "sample");
+
+        // No measurement keeps the established default, so flag-off and unmeasured are unchanged.
+        let body = managed_config_value(Some("m"), None, None);
+        assert_eq!(body["mode"], JUDGE_CHILD_MODE);
+
+        // `library` is Jack's transport word, never a judging mode (#443) — a bad probe answer must
+        // not be able to silence the child, so it falls back to the default.
+        let body = managed_config_value(Some("m"), None, Some("library"));
+        assert_eq!(body["mode"], JUDGE_CHILD_MODE);
+
+        // An empty or whitespace answer is likewise not a mode.
+        let body = managed_config_value(Some("m"), None, Some("  "));
+        assert_eq!(body["mode"], JUDGE_CHILD_MODE);
+    }
+
+    #[test]
+    fn a_stale_managed_model_is_removed_when_jack_has_none() {        let dir = temp_dir("stale-model");
         std::fs::write(dir.join("managed.json"), r#"{"model":"stale","other":1}"#).unwrap();
         let child = child_script(
             &dir,
