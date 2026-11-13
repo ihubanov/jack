@@ -4,7 +4,7 @@
 #   ops/build-hunch-zipapp.sh [--out PATH] [--source DIR]
 #
 # Pinned source (immutable — NEVER main head, NEVER a floating branch):
-#   tag v2.1.0 -> commit ebf197407efbc2a1b405366d36ae00b3f98d1f56  (2026-11-03)
+#   tag v2.2.0 -> commit a429392e0a1ac7f9a9c572db00464d7bbda62b6d  (2026-11-09)
 # HUNCH_TAG / HUNCH_SHA may override the pair, but the script refuses unless the tag actually
 # resolves to that commit in the source repository.
 #
@@ -28,8 +28,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-TAG=${HUNCH_TAG:-v2.1.0}
-SHA=${HUNCH_SHA:-ebf197407efbc2a1b405366d36ae00b3f98d1f56}
+TAG=${HUNCH_TAG:-v2.2.0}
+SHA=${HUNCH_SHA:-a429392e0a1ac7f9a9c572db00464d7bbda62b6d}
 SOURCE=${HUNCH_SOURCE:-}
 GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihubanov/hunch.git}
 OUT="$ROOT/dist/hunch.pyz"
