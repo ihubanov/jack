@@ -40,7 +40,7 @@
         "readOnlyHint": false,
         "openWorldHint": false
       },
-      "description": "Create a new session with Android, iOS, Web (Playwright), or any device/driver Appium supports.\n      WORKFLOW FOR LOCAL SERVERS (no remoteServerUrl):\n      - Use select_platform tool FIRST to ask the user which platform they want\n      - Then optionally use select_device tool if multiple devices are available\n      - Finally call create_session with the selected platform and device\n      - DO NOT assume or default to any platform\n      WORKFLOW FOR WEB (Playwright):\n      - Use select_platform with platform='web' first\n      - Then call create_session with platform='web'\n      - Optionally specify browser (chromium, firefox, webkit) and headless mode\n      - When AI_COLLEAGUE_CDP_ENDPOINT / APPIUM_MCP_CDP_ENDPOINT is set, this attaches to the user's already-running Chromium window (the one they can see); focus/protected-tab guards apply there. Otherwise Playwright launches a fresh browser fully detached from any Chrome/Chromium the user already has open (own process/profile/window class, own CDP debug port chosen to be free \u2014 APPIUM_MCP_CDP_PORT sets the preferred port, 0/none disables); no focus guards apply to a detached browser. Either way it's a real browser \u2014 full JavaScript, cookies, redirects, captchas all behave like for a human user.\n      WORKFLOW FOR REMOTE SERVERS (remoteServerUrl provided):\n      - SKIP select_platform tool entirely\n      - Infer the platform from the user's request (e.g., 'ios', 'android', or 'general')\n      - If platform is 'general', treat the provided capabilities as a pass-through W3C/Appium capability set (useful for non-Android/iOS drivers like Windows, macOS, or custom drivers)\n      - Infer device type from context when possible (e.g., 'simulator', 'real device')\n      - Call create_session directly with platform, remoteServerUrl, and any other capabilities from the user's request\n      - Example: User says 'start session with http://localhost:4723 for ios with iphone 17' \u2192 infer platform='ios' and call create_session with remoteServerUrl and platform parameters\n      ",
+      "description": "Create a new session with Android, iOS, Web (Playwright), or any device/driver Appium supports.\n      WORKFLOW FOR LOCAL SERVERS (no remoteServerUrl):\n      - Use select_platform tool FIRST to ask the user which platform they want\n      - Then optionally use select_device tool if multiple devices are available\n      - Finally call create_session with the selected platform and device\n      - DO NOT assume or default to any platform\n      WORKFLOW FOR WEB (Playwright):\n      - Use select_platform with platform='web' first\n      - Then call create_session with platform='web'\n      - Optionally specify browser (chromium, firefox, webkit), channel ('chrome' for installed Google Chrome stable), executablePath, and headless mode. Chromium defaults to installed Google Chrome and falls back to bundled Chromium (Chrome for Testing); pass channel: 'chrome' to require real Chrome instead of falling back.\n      - When AI_COLLEAGUE_CDP_ENDPOINT / APPIUM_MCP_CDP_ENDPOINT is set, this attaches to the user's already-running Chromium window (the one they can see); focus/protected-tab guards apply there. Otherwise Playwright launches a fresh browser fully detached from any Chrome/Chromium the user already has open (own process/profile/window class, own CDP debug port chosen to be free \u2014 APPIUM_MCP_CDP_PORT sets the preferred port, 0/none disables); no focus guards apply to a detached browser. Either way it's a real browser \u2014 full JavaScript, cookies, redirects, captchas all behave like for a human user.\n      WORKFLOW FOR REMOTE SERVERS (remoteServerUrl provided):\n      - SKIP select_platform tool entirely\n      - Infer the platform from the user's request (e.g., 'ios', 'android', or 'general')\n      - If platform is 'general', treat the provided capabilities as a pass-through W3C/Appium capability set (useful for non-Android/iOS drivers like Windows, macOS, or custom drivers)\n      - Infer device type from context when possible (e.g., 'simulator', 'real device')\n      - Call create_session directly with platform, remoteServerUrl, and any other capabilities from the user's request\n      - Example: User says 'start session with http://localhost:4723 for ios with iphone 17' \u2192 infer platform='ios' and call create_session with remoteServerUrl and platform parameters\n      ",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -68,17 +68,14 @@
             "type": "string"
           },
           "browser": {
-            "description": "For web platform only: Browser engine to use. Default is 'chromium'. Options: 'chromium', 'firefox', 'webkit' (Safari engine).",
+            "description": "For web platform only: Browser engine to use. Default is 'chromium'. Options: 'chromium', 'firefox', 'webkit' (Safari engine), 'patchright' (chromium family driven by the optional patchright engine, which avoids the automation-detectable CDP calls stock Playwright makes and never sets navigator.webdriver; requires npm install patchright and npx patchright install chromium). A DataDome hard-block on the initial url automatically retries once with patchright; set APPIUM_MCP_DATADOME_FALLBACK=0 to disable that.",
             "type": "string",
             "enum": [
               "chromium",
               "firefox",
-              "webkit"
+              "webkit",
+              "patchright"
             ]
-          },
-          "headless": {
-            "description": "For web platform only: Whether to run the browser in headless mode. Default is true. Pass false when a person should watch, as for playwright_present.",
-            "type": "boolean"
           },
           "channel": {
             "description": "For web platform with chromium only: the installed browser channel to launch, e.g. 'chrome' (Google Chrome stable) or 'msedge'. Default when chromium: try installed Google Chrome and fall back to Playwright's bundled Chromium (Chrome for Testing). Pass 'chrome' to require real Chrome \u2014 if it is not installed the call fails instead of falling back. The session reply says which binary actually launched.",
@@ -87,6 +84,10 @@
           "executablePath": {
             "description": "For web platform with chromium only: absolute path to the browser executable. Wins over 'channel'. A missing file is an error, never a fallback to bundled Chromium.",
             "type": "string"
+          },
+          "headless": {
+            "description": "For web platform only: Whether to run the browser in headless mode. Default is true. Pass false when a person should watch, as for playwright_present.",
+            "type": "boolean"
           },
           "url": {
             "description": "For web platform only: Initial URL to navigate to after launching the browser.",
@@ -1291,7 +1292,7 @@
             "maximum": 9007199254740991
           },
           "vision": {
-            "description": "Solve image grids with the configured vision endpoint (or MCP sampling when no endpoint is configured) instead of returning them as `needs_answer`. Default: on when APPIUM_MCP_CAPTCHA_VLM_URL, Squire's own Hunch config, or a sampling-capable MCP client is present; this option set to false disables both. A caller-supplied `tiles`/`tilesScript` still wins.",
+            "description": "Solve image grids with the configured vision endpoint (or MCP sampling when no endpoint is configured) instead of returning them as `needs_answer`. Default: on when APPIUM_MCP_CAPTCHA_VLM_URL, Squire's own Hunch config, or a sampling-capable MCP client is present; this option set to false disables them. With APPIUM_MCP_CAPTCHA_HUNCH=1 the hunch judge runs first and falls back to the vision path. A caller-supplied `tiles`/`tilesScript` still wins.",
             "type": "boolean"
           },
           "visionMs": {
