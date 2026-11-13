@@ -915,8 +915,66 @@ pub fn provider_choice(
     choose_provider(provision, probe.as_deref())
 }
 
-/// The probe cache's lookup shape, as a plain function pointer so it can live in a `OnceLock`.
-pub type ProbeIndex = fn(Provision, &str, &str) -> Option<Box<dyn ProviderProbe>>;
+/// A cached [`crate::hunch_probe::ProbeResult`] projected onto [`ProviderProbe`] — the last link in
+/// #562's chain: measure once, cache, then let the decision table read the measurement.
+///
+/// This is an **adapter, not a policy**: every accessor returns the measured fact verbatim, and the
+/// only thing derived here is [`ProviderProbe::chat_url_shape`], which the probe reports as a
+/// resolved URL rather than an enum. Deriving it from the URL the probe returned (rather than from
+/// the provision) keeps the probe's own answer authoritative — a self-hosted box behind a proxy
+/// that really does use `:generateContent` is described by what it said, not by its hostname.
+///
+/// It lives here, not in `hunch_probe`, because the dependency runs one way: `hunch_probe` is
+/// forbidden `judge_provider` (its module docs say so), while the decision table may read a probe.
+#[derive(Debug, Clone)]
+pub struct Measured {
+    result: crate::hunch_probe::ProbeResult,
+    model: String,
+}
+
+impl Measured {
+    /// Wrap a measured result. `model` is used only to shape a non-`/v1` chat URL.
+    #[must_use]
+    pub fn new(result: crate::hunch_probe::ProbeResult, model: impl Into<String>) -> Self {
+        Self {
+            result,
+            model: model.into(),
+        }
+    }
+}
+
+impl ProviderProbe for Measured {
+    fn logprobs(&self) -> bool {
+        self.result.logprobs
+    }
+    fn constraint_honoured(&self) -> bool {
+        self.result.constraint_honoured
+    }
+    fn thinks_only(&self) -> bool {
+        self.result.thinks_only
+    }
+    fn max_top_logprobs(&self) -> Option<u8> {
+        self.result.max_top_logprobs
+    }
+    fn chat_url_shape(&self) -> ChatUrlShape {
+        match self.result.chat_url.as_deref() {
+            Some(url) if url.contains(":generateContent") => ChatUrlShape::GeminiGenerateContent,
+            Some(url) if url.contains("/openai/deployments/") => ChatUrlShape::AzureDeployment,
+            _ => ChatUrlShape::OpenAiCompatible,
+        }
+    }
+    fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+/// The probe cache's lookup shape: a boxed closure so it can live in a `OnceLock`.
+///
+/// It is **not** a bare `fn` pointer because the lookup has to capture the cache root and the
+/// installed Hunch version — both are per-process state, and a `fn` pointer can capture neither.
+/// The trait object is `Send + Sync` so the `OnceLock` remains usable from any thread.
+pub type ProbeIndex =
+    Box<dyn Fn(Provision, &str, &str) -> Option<Box<dyn ProviderProbe>> + Send + Sync>;
 
 /// Where the probe cache **registers** itself.
 ///
@@ -930,6 +988,32 @@ static PROBE_INDEX: std::sync::OnceLock<ProbeIndex> = std::sync::OnceLock::new()
 /// registered — the first registration wins, and the caller can report that honestly.
 pub fn register_probe_index(index: ProbeIndex) -> bool {
     PROBE_INDEX.set(index).is_ok()
+}
+
+/// Register a [`crate::hunch_probe::ProbeCache`] as the source of measurements, so a cached probe
+/// result reaches the decision table.
+///
+/// This is the call the transport makes once, at construction, when the flag is on. It closes the
+/// chain the earlier commits left open: without it `PROBE_INDEX` is empty, `provider_choice_from_env`
+/// resolves `Unmeasured` forever, and flag-on selects nothing at all — a mode decision never
+/// reached because no measurement was ever offered to it.
+///
+/// `hunch_version` is part of the cache key, so it must be the version of the child actually
+/// installed. `None` is its own bucket (see [`crate::hunch_probe::ProbeKey`]): an unknown version
+/// must not be conflated with a specific one. The lookup is read-only — it never spawns, never
+/// writes, and never blocks, because the spawn belongs to the probe step, not to a mode decision.
+///
+/// Returns `false` when a lookup is already registered, matching [`register_probe_index`].
+pub fn register_probe_cache(
+    cache: crate::hunch_probe::ProbeCache,
+    hunch_version: Option<String>,
+) -> bool {
+    register_probe_index(Box::new(move |_provision, url, model| {
+        let key = crate::hunch_probe::ProbeKey::new(url, model, hunch_version.clone());
+        cache
+            .get(&key)
+            .map(|result| Box::new(Measured::new(result, model)) as Box<dyn ProviderProbe>)
+    }))
 }
 
 /// The selection for the **current** process environment, consulting the registered probe cache
@@ -1818,5 +1902,118 @@ mod tests {
     fn the_unprobed_probe_never_selects_a_mode() {
         assert_eq!(choose_mode(Provision::SelfHosted, &Unprobed).mode(), None);
         assert_eq!(plan_for(Provision::OpenRouter, &Unprobed), None);
+    }
+
+    /// A stored probe result reaches the decision table through `Measured`.
+    ///
+    /// This is the link that was missing: the cache could store and the table could decide, but
+    /// nothing joined them, so flag-on resolved `Unmeasured` and silently selected nothing. The
+    /// assertion is on the **decision**, not just the adapter, so a future change that breaks the
+    /// join (a key mismatch, a shape regression) fails here rather than in a live session.
+    #[test]
+    fn a_measured_result_reaches_the_decision_table() {
+        let result = crate::hunch_probe::ProbeResult::new(
+            true,  // logprobs
+            false, // constraint not honoured
+            false, // not think-only
+            Some(5),
+            None,
+        );
+        let measured = Measured::new(result, "gemma-3-27b");
+        // logprobs + unconstrained + not-thinking on a self-hosted box is row (c): one_token.
+        assert_eq!(
+            choose_mode(Provision::SelfHosted, &measured).mode(),
+            Some(HunchMode::OneToken)
+        );
+        // The same measurement on a provider that ignores the constraint still uses it.
+        assert_eq!(
+            choose_mode(Provision::OpenRouter, &measured).mode(),
+            Some(HunchMode::OneToken)
+        );
+        // And the facts are passed through verbatim, not reinterpreted.
+        assert_eq!(measured.max_top_logprobs(), Some(5));
+        assert_eq!(measured.chat_url_shape(), ChatUrlShape::OpenAiCompatible);
+    }
+
+    /// The shape is derived from the URL the probe returned, not from the hostname, so a proxy
+    /// fronting a Gemini-shaped endpoint is described by what it answered.
+    #[test]
+    fn a_measured_result_carries_its_own_url_shape() {
+        let gemini = Measured::new(
+            crate::hunch_probe::ProbeResult::new(
+                false,
+                false,
+                false,
+                None,
+                Some("https://h/v1beta/models/m:generateContent".into()),
+            ),
+            "m",
+        );
+        assert_eq!(
+            gemini.chat_url_shape(),
+            ChatUrlShape::GeminiGenerateContent
+        );
+
+        let azure = Measured::new(
+            crate::hunch_probe::ProbeResult::new(
+                false,
+                false,
+                false,
+                None,
+                Some("https://h/openai/deployments/d/chat/completions".into()),
+            ),
+            "m",
+        );
+        assert_eq!(azure.chat_url_shape(), ChatUrlShape::AzureDeployment);
+
+        let plain = Measured::new(
+            crate::hunch_probe::ProbeResult::new(false, false, false, None, None),
+            "m",
+        );
+        assert_eq!(plain.chat_url_shape(), ChatUrlShape::OpenAiCompatible);
+    }
+
+    /// The registered cache is what `provider_choice_with` consults — end to end, in this process.
+    ///
+    /// It runs in its own test binary process because `PROBE_INDEX` is a `OnceLock`: the first
+    /// registration wins for the whole process, so this must not race another test that registers.
+    #[test]
+    fn a_registered_cache_feeds_the_environment_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-562-probecache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = crate::hunch_probe::ProbeCache::new(dir.join(crate::hunch_probe::CACHE_DIR_NAME));
+        let key = crate::hunch_probe::ProbeKey::new(
+            "http://127.0.0.1:8000",
+            "gemma-3-27b",
+            Some("2.3.0".into()),
+        );
+        // A self-hosted measurement that makes row (c) reachable: logprobs, constraint ignored.
+        let result = crate::hunch_probe::ProbeResult::new(true, false, false, Some(5), None);
+        cache.store(&key, &result).expect("store the probe");
+
+        assert!(
+            register_probe_cache(cache, Some("2.3.0".into())),
+            "the first registration in this process must succeed"
+        );
+
+        let choice = provider_choice_with(|k| match k {
+            "JACK_JUDGE_PROVIDER_AUTO" => Some("1".to_string()),
+            "JACK_BASE_URL" => Some("http://127.0.0.1:8000".to_string()),
+            "JACK_MODEL" => Some("gemma-3-27b".to_string()),
+            _ => None,
+        });
+        let ProviderChoice::Run(plan) = choice else {
+            panic!("a stored measurement must select a plan, got {choice:?}");
+        };
+        assert_eq!(plan.decision.mode(), Some(HunchMode::OneToken));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
