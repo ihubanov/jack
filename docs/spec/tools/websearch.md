@@ -170,8 +170,18 @@ register `playwright_captcha_solve`, so the solver is present — but 1.34.5's o
 Asked to solve `https://www.google.com/recaptcha/api2/demo`, it returned an **empty reply with no
 error**: no challenge it recognises. So on this host a Google reCAPTCHA is a recorded solve failure
 and §4's mandatory fallback is what runs — which is the contract working, not a defect. The
-reCAPTCHA solver and the `provider` switch arrived in **1.34.6** and **1.34.7** is the release that
+reCAPTCHA solver and the `provider` switch arrived in **1.34.6**, and **1.34.7** is the release that
 is pinned as the floor, verified in that release's own package.
+
+**Unresolved, and flagged for the operator.** The briefing says 1.34.6 is the release that solves
+reCAPTCHA; the floor enforces 1.34.7. Those differ by one patch, and the difference is not a
+formality: the floor is now checked at launch (`bundled_squire::meets_solver_floor`), so an operator
+who pins exactly 1.34.6 — the version the briefing named — is **refused**, with a message telling
+them to pin 1.34.7 or newer. The floor was set to 1.34.7 rather than 1.34.6 because 1.34.7 is the
+release whose package was actually inspected here, so it cannot be wrong about the solver being
+present, whereas 1.34.6's solver rests on the briefing alone. If 1.34.6 is sufficient, the constant,
+its tests and this section all lower together; that is a one-line change and a decision, not a
+discovery. Until then the stricter floor stands, and its cost is that one legitimate pin is refused.
 
 Two consequences a reader must not have to infer:
 
