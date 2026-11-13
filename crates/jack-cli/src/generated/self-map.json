@@ -226,6 +226,10 @@
           "path": "crates/jack-core/src/child_bound.rs"
         },
         {
+          "name": "JACK_CHROME",
+          "path": "crates/jack-tools/src/websearch.rs"
+        },
+        {
           "name": "JACK_CMT_P2P_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
