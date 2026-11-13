@@ -3582,10 +3582,7 @@ mod tests {
         }
         fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
             match detail {
-                Some(reason) => self
-                    .0
-                    .lock_ok()
-                    .push(format!("finish:{id}:{ok}:{reason}")),
+                Some(reason) => self.0.lock_ok().push(format!("finish:{id}:{ok}:{reason}")),
                 None => self.0.lock_ok().push(format!("finish:{id}:{ok}")),
             }
         }
