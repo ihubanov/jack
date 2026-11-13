@@ -20,17 +20,22 @@ BUNDLE_SAGE_LOCK=sage-version.lock
 
 # Hunch — the dynmem judge (#224, #271). Shipped as a prebuilt zipapp:
 # `<prefix>/lib/jack/hunch.pyz`, invoked as `python3 <path>` (no shebang, no exec bit).
-# v2.2.0 is the release-tag commit (2026-11-09), the release that adds the per-model
-# `constrained = false` option for hosted APIs that return token logprobs but cannot constrain the
-# answer (OpenRouter et al.), reads the probability from the first token's `top_logprobs` and
-# renormalises it, and fails the call as `off_label` rather than guessing when the label mass is
-# below `min_label_mass` (default 0.5). The v2.1.0 `answer`/`probability`/`reasoned` result keys
-# are unchanged. #224's rule is "latest release + an offline fallback ref", and the pin is by TAG
-# **and** full sha, so ops/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at
-# another commit.
+# v2.3.0 is the release-tag commit, the release that adds **`hunch probe`** — the capability probe
+# `python -m hunch probe [model] --json` that answers, from what the endpoint actually does, which
+# judging mode it supports and which settings to use (schema `hunch.probe/1`). That is the whole
+# reason for this bump: #562's rule is to ask Hunch how it should run rather than carry a second,
+# hand-maintained mode table. It also adds direct hosted providers (OpenAI, Anthropic, Together).
+# The v2.2.0 `constrained = false` option, the v2.2.0 token-logprob reading and the v2.1.0
+# `answer`/`probability`/`reasoned` result keys are unchanged, so this is an additive bump.
+# The candidate modes are `one_token` / `deliberate` / `sample` / `unsupported`.
+# #224's rule is "latest release + an offline fallback ref", and the pin is by TAG **and** full
+# sha, so ops/build-hunch-zipapp.sh refuses a moved tag rather than rebuilding at another commit.
+#
+# The SHA is the PEELED commit (`v2.3.0^{commit}`), not the tag object — the same convention the
+# v2.2.0 pin used. `git rev-parse v2.3.0` is the tag object 9bbb9181 and must not be pinned here.
 HUNCH_REPO=https://github.com/ihubanov/hunch
-HUNCH_TAG=v2.2.0
-HUNCH_SHA=a429392e0a1ac7f9a9c572db00464d7bbda62b6d
+HUNCH_TAG=v2.3.0
+HUNCH_SHA=30c0b9245f32888c53937c6dc5d657cf9ad846f8
 HUNCH_LICENCE=MIT
 
 # The memory gate (#436 S3) is SAGE's OWN (route (a), operator ruling 23955): the pinned
