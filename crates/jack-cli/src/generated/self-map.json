@@ -566,6 +566,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_PAYLOAD_BUDGET_BYTES",
+          "path": "crates/jack-context/src/budget.rs"
+        },
+        {
           "name": "JACK_PERMISSION_MODE",
           "path": "crates/jack-core/src/session.rs"
         },
