@@ -83,6 +83,11 @@ libc = "0.2"
 clap.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
+# #561: the sampling host drives a provider `EventStream` to its end with a no-op waker. The
+# decoders answer `Poll::Ready` from an already-open reader, so the trait must be in scope but no
+# executor is involved — and `block_on` is forbidden here (the MCP transport owns its own runtime
+# by design, #392, and nesting one inside it would panic). Same pin jack-provider itself uses.
+futures-core.workspace = true
 # `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
 # the observed exit behavior (the M6 gate teardown asserts the socket is gone).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }

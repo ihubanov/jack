@@ -1,0 +1,641 @@
+//! The **sampling host** (#561): the piece that answers an MCP server's `sampling/createMessage`
+//! with Jack's own model.
+//!
+//! `jack-mcp` owns the contract — the [`SamplingHandler`] trait and the wire shapes — but it cannot
+//! call a model: adding a `jack-provider` edge there would invert the layering (`jack-mcp` is a
+//! consumer of `jack-tools`, nothing more) and risk a cycle. This module is the other half, exactly
+//! as `jack-dynmem`'s `JudgeTransport` is implemented by whoever holds the judge: it lives in
+//! jack-cli, which owns the session's provider, its budget, and the `--debug` sink, and it is
+//! installed **once at startup** through [`jack_mcp::install`] so every transport spawned
+//! afterwards answers sampling without the connect path threading a parameter through callers that
+//! never ask for one.
+//!
+//! ## What it decides, in order
+//!
+//! 1. **A URL-only image is refused** before any model is involved. Jack will not fetch a
+//!    third-party host from inside its adapter: that is an egress the operator never approved, and
+//!    a server could use it to probe the network on Jack's behalf.
+//! 2. **Vision gate** — a request carrying inline image blocks is answered **only** if
+//!    [`jack_mcp::vision_support_from_env`] says the configured model accepts images. `TextOnly`
+//!    and `Unknown` both **refuse**, naming the cause and the override knob. An image is never
+//!    dropped and never silently downgraded to text: a captcha grid answered blind is a wrong
+//!    answer the server cannot detect.
+//! 3. **Budget** — every answered request is counted against a session cap
+//!    ([`SAMPLING_BUDGET_ENV`]). A spent budget refuses rather than silently continuing, because an
+//!    MCP server in a retry loop can otherwise bill a model indefinitely.
+//! 4. **The call** — one non-streaming provider turn on the session's own adapter and model.
+//! 5. **The log** — one `--debug` line per request (counted, model, image count, outcome). The line
+//!    carries no prompt text and no image bytes: the debug file is readable by anyone with the
+//!    account, and a captcha screenshot is a credential-shaped artifact.
+//!
+//! ## Model preferences are not honoured
+//!
+//! A request may carry `modelPreferences` (the server's *hint* about which model it wants). Jack
+//! answers on **the operator's configured model**, always: the operator pays for the session, and a
+//! server choosing its own model is a cost and a trust decision the operator never made. That
+//! choice is recorded in `docs/spec/mcp/sampling.md` §3.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use jack_mcp::{
+    vision_support_from_env, SamplingContent, SamplingError, SamplingHandler, SamplingMessage,
+    SamplingRequest, SamplingResult, SamplingRole,
+};
+// #561: `Stream` is in scope only so `poll_next` can be called on the provider's `EventStream`.
+// No executor is involved: both shipped decoders answer `Poll::Ready` from an already-open reader,
+// and `block_on` is forbidden here (nesting a runtime inside the MCP transport's own would panic).
+use futures_core::Stream;
+use jack_provider::{ContentBlock, Message, Provider, Request, Role, StopReason};
+
+/// The session cap on answered sampling requests (`JACK_SAMPLING_BUDGET`).
+///
+/// The issue requires every sampling request to be **budgeted**, and this is the budget: a count,
+/// because a sampling answer's token cost is `max_tokens`-bounded and a count is what an operator
+/// can reason about. Read once per handler construction; an unreadable or zero value falls back to
+/// [`DEFAULT_SAMPLING_BUDGET`] rather than disabling the cap, because "the limit did not parse"
+/// must never mean "no limit".
+pub const SAMPLING_BUDGET_ENV: &str = "JACK_SAMPLING_BUDGET";
+
+/// The default session cap on answered sampling requests.
+///
+/// Chosen for the motivating case: a captcha solver asks per grid, a few dozen grids per page in
+/// the worst case, and a session that needs thousands is a server in a loop, not a session. An
+/// operator who needs more sets the env knob.
+pub const DEFAULT_SAMPLING_BUDGET: u64 = 200;
+
+/// The output-token cap for a sampling answer, when the server did not send `maxTokens`.
+///
+/// A sampling answer is a sentence or two ("square 3", "the bus is at row 2 column 1"), so a large
+/// cap only buys the chance of a runaway bill.
+const DEFAULT_SAMPLING_TOKENS: u32 = 256;
+
+/// The largest `maxTokens` a sampling request may ask for.
+///
+/// A server must not be able to talk the client into a 32k-token generation on the operator's
+/// account, so its `maxTokens` is honoured only up to this ceiling.
+const MAX_SAMPLING_TOKENS: u32 = 4_096;
+
+/// The real [`SamplingHandler`]: answers on the session's provider, model, and budget.
+pub struct ProviderSamplingHandler {
+    provider: Arc<dyn Provider>,
+    /// The model that answers, resolved the same way the turn resolves it.
+    model: String,
+    /// How many answers this session has already given.
+    answered: AtomicU64,
+    /// The most it may give.
+    budget: u64,
+}
+
+impl ProviderSamplingHandler {
+    /// Build the handler the session installs.
+    ///
+    /// `provider` and `model` come from the same resolution the turn itself uses, so a sampling
+    /// answer is produced by exactly the adapter and model the operator configured — never a second
+    /// selection that could drift from the session's.
+    #[must_use]
+    pub fn new(provider: Arc<dyn Provider>, model: String) -> Self {
+        Self {
+            provider,
+            model,
+            answered: AtomicU64::new(0),
+            budget: budget_from_env(),
+        }
+    }
+
+    /// How many answers have been given this session.
+    #[must_use]
+    pub fn answered(&self) -> u64 {
+        self.answered.load(Ordering::SeqCst)
+    }
+
+    /// The cap this handler enforces.
+    #[must_use]
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
+    /// Override the budget. Test-only seam; the production value always comes from the env knob.
+    #[cfg(test)]
+    fn with_budget(mut self, budget: u64) -> Self {
+        self.budget = budget;
+        self
+    }
+}
+
+/// Resolve the budget from [`SAMPLING_BUDGET_ENV`], falling back to the default.
+///
+/// An unreadable value ("abc", "-3") and an explicit `0` both fall back to
+/// [`DEFAULT_SAMPLING_BUDGET`]: a zero cap would silently disable sampling for a session whose
+/// operator probably meant "unlimited", and unlimited is the one thing this budget exists to
+/// prevent. The fallback is deliberate and is stated in the spec.
+fn budget_from_env() -> u64 {
+    std::env::var(SAMPLING_BUDGET_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_SAMPLING_BUDGET)
+}
+
+/// The first image block that carries **only** a URL, if any.
+///
+/// Those are refused rather than fetched (see [`ProviderSamplingHandler::sample`]).
+fn url_only_image(request: &SamplingRequest) -> Option<&str> {
+    request.messages.iter().find_map(|message| {
+        message.content.iter().find_map(|block| match block {
+            SamplingContent::Image {
+                data: None,
+                url: Some(url),
+                ..
+            } => Some(url.as_str()),
+            _ => None,
+        })
+    })
+}
+
+impl SamplingHandler for ProviderSamplingHandler {
+    fn sample(&self, request: SamplingRequest) -> Result<SamplingResult, SamplingError> {
+        // 0. A URL-only image is refused before any model is involved: Jack does not fetch a
+        //    third-party host from inside its adapter.
+        if let Some(url) = url_only_image(&request) {
+            let why = format!(
+                "an image block references `{url}` by URL; this client only accepts inline \
+                 (base64 `data`) images, because fetching an arbitrary host would be net egress \
+                 the operator never approved"
+            );
+            jack_provider::debug::log(&format!("sampling: refused — url-only image `{url}`"));
+            return Err(SamplingError::Refused(why));
+        }
+        // 1. The vision gate. It runs BEFORE the budget is charged: a request this client will
+        //    never answer must not consume the session's allowance.
+        if request.images > 0 {
+            let support = vision_support_from_env(&self.model);
+            if let Some(why) = support.refusal() {
+                jack_provider::debug::log(&format!(
+                    "sampling: refused — {} image block(s) for model `{}`",
+                    request.images, self.model
+                ));
+                return Err(SamplingError::Refused(why));
+            }
+        }
+        // 2. The budget. Charged for every answer actually attempted, so a server that then fails
+        //    on the wire still spends its allowance — the request did reach the model.
+        let spent = self.answered.fetch_add(1, Ordering::SeqCst);
+        if spent >= self.budget {
+            let why = format!(
+                "this session's sampling budget is spent ({0}/{0} answered); set {SAMPLING_BUDGET_ENV} \
+                 to allow more",
+                self.budget
+            );
+            jack_provider::debug::log(&format!(
+                "sampling: refused — budget spent ({}/{}) model=`{}`",
+                self.budget, self.budget, self.model
+            ));
+            return Err(SamplingError::Refused(why));
+        }
+        // 3-4. Build on the session's adapter and run one non-streaming turn.
+        let answer = self.run(build_request(&self.model, &request));
+        // 5. One debug line per request, whether it answered or failed.
+        match &answer {
+            Ok(result) => jack_provider::debug::log(&format!(
+                "sampling: answered #{} images={} model={} stop={} chars={}",
+                spent + 1,
+                request.images,
+                result.model,
+                result.stop_reason.as_deref().unwrap_or("none"),
+                result.text.chars().count()
+            )),
+            Err(err) => jack_provider::debug::log(&format!(
+                "sampling: failed #{} images={} model={} error={err}",
+                spent + 1,
+                request.images,
+                self.model
+            )),
+        }
+        answer
+    }
+}
+
+impl ProviderSamplingHandler {
+    /// Run the request and assemble the answer.
+    ///
+    /// Both wire decoders are synchronous (they answer `Poll::Ready` from an already-open reader),
+    /// so the stream is driven with a no-op waker and no async runtime. That is deliberate: the
+    /// transport that will carry this answer back owns its own runtime by design (#392), and
+    /// nesting a second `block_on` inside it would panic.
+    fn run(&self, request: Request) -> Result<SamplingResult, SamplingError> {
+        let mut stream = self
+            .provider
+            .stream(request)
+            .map_err(|e| SamplingError::Failed(e.to_string()))?;
+        let mut assembler = jack_provider::TurnAssembler::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return Err(SamplingError::Failed(err.to_string()))
+                }
+                std::task::Poll::Ready(None) => break,
+                // The shipped decoders never return `Pending`; stop rather than spin if one ever
+                // does, and let the empty-text check below name the failure.
+                std::task::Poll::Pending => break,
+            }
+        }
+        let turn = assembler.finish();
+        let text: String = turn
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        if text.trim().is_empty() {
+            // A sampling answer with no text is useless to the server, and `createMessage` has no
+            // way to say "the model said nothing" — say it as a failure instead of an empty string
+            // the server would treat as an answer.
+            return Err(SamplingError::Failed(format!(
+                "the model returned no text (stop reason: {})",
+                turn.stop_reason.map_or_else(
+                    || "none".to_string(),
+                    |reason| format!("{reason:?}")
+                )
+            )));
+        }
+        Ok(SamplingResult {
+            model: turn.model.unwrap_or_else(|| self.model.clone()),
+            text,
+            stop_reason: turn.stop_reason.map(stop_reason_str),
+        })
+    }
+}
+
+/// Project the parsed request onto one provider [`Request`].
+///
+/// The server's `systemPrompt` becomes the turn's system prompt; its `maxTokens` is honoured but
+/// clamped by [`MAX_SAMPLING_TOKENS`]; `modelPreferences`, `temperature`, `stopSequences` and
+/// `metadata` are **not** applied (see the module note and spec §3).
+fn build_request(model: &str, request: &SamplingRequest) -> Request {
+    Request {
+        model: model.to_string(),
+        system: request.system_prompt.clone(),
+        messages: request
+            .messages
+            .iter()
+            .map(message_to_provider)
+            .collect::<Vec<_>>(),
+        // A sampling answer is plain text. Offering tools would let a server drive Jack's tool set
+        // through a sampling request — a privilege the MCP contract does not grant and this client
+        // does not volunteer.
+        tools: Vec::new(),
+        max_tokens: request
+            .max_tokens
+            .unwrap_or(DEFAULT_SAMPLING_TOKENS)
+            .clamp(1, MAX_SAMPLING_TOKENS),
+        // A single frame is the whole answer; a half-streamed one has nowhere to go.
+        stream: false,
+        effort: None,
+        logprobs: false,
+        top_logprobs: None,
+    }
+}
+
+/// One parsed sampling message → one provider [`Message`].
+///
+/// A text block becomes [`ContentBlock::Text`]; an inline image becomes [`ContentBlock::Image`],
+/// which the wire adapters project onto their own image shape. A URL-only image never reaches here
+/// (`sample` refuses it first); the `None` arm is the belt to that braces.
+fn message_to_provider(message: &SamplingMessage) -> Message {
+    let role = match message.role {
+        SamplingRole::User => Role::User,
+        SamplingRole::Assistant => Role::Assistant,
+    };
+    let content = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            SamplingContent::Text(text) => Some(ContentBlock::Text { text: text.clone() }),
+            SamplingContent::Image {
+                data: Some(data),
+                media_type,
+                ..
+            } => Some(ContentBlock::Image {
+                data: data.clone(),
+                media_type: media_type.clone().unwrap_or_else(|| "image/png".to_string()),
+            }),
+            SamplingContent::Image { data: None, .. } => None,
+        })
+        .collect();
+    Message {
+        role,
+        content,
+        is_meta: false,
+    }
+}
+
+/// Map the provider's stop reason onto the MCP `stopReason` spelling.
+fn stop_reason_str(reason: StopReason) -> String {
+    match reason {
+        StopReason::EndTurn => "endTurn",
+        StopReason::MaxTokens => "maxTokens",
+        StopReason::StopSequence => "stopSequence",
+        StopReason::ToolUse => "toolUse",
+        StopReason::Other(_) => "endTurn",
+    }
+    .to_string()
+}
+
+/// Install the process-wide sampling handler for this session (#561).
+///
+/// Called once from the entry path that has both the provider and the resolved model. **Never
+/// fatal**: a second call is a no-op (the first installation wins for the process) and an empty
+/// model id leaves the seam uninstalled, so a sampling request is refused by name — "no handler" —
+/// rather than by a provider call that would fail for a missing model.
+pub fn install(provider: Arc<dyn Provider>, model: String) {
+    if model.trim().is_empty() {
+        return;
+    }
+    let handler = Arc::new(ProviderSamplingHandler::new(provider, model));
+    jack_mcp::install(handler);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jack_provider::{Event, ProviderError, Quirks};
+    use std::sync::Mutex;
+
+    /// A provider that replays a fixed frame list and records the requests it saw.
+    struct StubProvider {
+        /// Held behind a `Mutex` so `stream` can *move* the frames out: `Event` is not `Clone`, and
+        /// a provider is asked for one stream per call.
+        frames: Mutex<Vec<Result<Event, ProviderError>>>,
+        seen: Mutex<Vec<Request>>,
+    }
+
+    impl StubProvider {
+        fn answering(text: &str) -> Self {
+            Self {
+                frames: Mutex::new(vec![
+                    Ok(Event::MessageStart {
+                        id: "m1".into(),
+                        role: Role::Assistant,
+                        model: Some("stub-model".into()),
+                    }),
+                    Ok(Event::TextDelta {
+                        text: text.to_string(),
+                    }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                frames: Mutex::new(vec![Err(ProviderError::Protocol("boom".into()))]),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn silent() -> Self {
+            Self {
+                frames: Mutex::new(vec![Ok(Event::MessageStop {
+                    stop_reason: StopReason::MaxTokens,
+                })]),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
+        fn last(&self) -> Request {
+            self.seen.lock().unwrap().last().cloned().expect("a request")
+        }
+    }
+
+    impl Provider for StubProvider {
+        fn name(&self) -> &str {
+            "stub"
+        }
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+        fn stream(&self, request: Request) -> Result<jack_provider::EventStream, ProviderError> {
+            self.seen.lock().unwrap().push(request);
+            // Drained, not cloned: a stream owns its frames and `Event` is not `Clone`.
+            let frames = std::mem::take(&mut *self.frames.lock().unwrap());
+            Ok(Box::pin(FixedStream(frames.into())))
+        }
+    }
+
+    /// A minimal [`futures_core::Stream`] over a fixed frame list. The providers' real decoders
+    /// behave the same way: every poll is `Ready`.
+    struct FixedStream(std::collections::VecDeque<Result<Event, ProviderError>>);
+
+    impl futures_core::Stream for FixedStream {
+        type Item = Result<Event, ProviderError>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn request_with_images(images: usize) -> SamplingRequest {
+        let mut content = vec![SamplingContent::Text("which square?".into())];
+        for _ in 0..images {
+            content.push(SamplingContent::Image {
+                data: Some("iVBORw0KGgo=".into()),
+                media_type: Some("image/png".into()),
+                url: None,
+            });
+        }
+        SamplingRequest {
+            messages: vec![SamplingMessage {
+                role: SamplingRole::User,
+                content,
+            }],
+            system_prompt: None,
+            max_tokens: None,
+            images,
+        }
+    }
+
+    #[test]
+    fn a_text_request_is_answered_on_the_session_model() {
+        let provider = Arc::new(StubProvider::answering("square 3"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let result = handler.sample(request_with_images(0)).unwrap();
+        assert_eq!(result.text, "square 3");
+        // The provider reported its own effective model id; it is echoed, not the requested one.
+        assert_eq!(result.model, "stub-model");
+        assert_eq!(result.stop_reason.as_deref(), Some("endTurn"));
+        let sent = provider.last();
+        // No tools are advertised to a sampling answer: a server must not drive Jack's tool set.
+        assert!(sent.tools.is_empty());
+        // The answer is a single non-streamed frame.
+        assert!(!sent.stream);
+        assert_eq!(sent.model, "claude-sonnet-4");
+    }
+
+    #[test]
+    fn an_image_request_is_refused_when_the_model_is_text_only() {
+        // The table answers `TextOnly` for a 3.5-family model; no override needed.
+        let provider = Arc::new(StubProvider::answering("never reached"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "gpt-3.5-turbo".into());
+        let err = handler.sample(request_with_images(1)).unwrap_err();
+        assert!(matches!(err, SamplingError::Refused(_)), "got {err:?}");
+        assert!(format!("{err:?}").contains("text-only"), "{err:?}");
+        // The model was never called, and the refusal did not spend the budget.
+        assert_eq!(provider.requests(), 0);
+        assert_eq!(handler.answered(), 0);
+    }
+
+    #[test]
+    fn an_unknown_model_refuses_an_image_request_by_name() {
+        let provider = Arc::new(StubProvider::answering("never reached"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "mystery-gguf".into());
+        let err = handler.sample(request_with_images(1)).unwrap_err();
+        let message = format!("{err:?}");
+        assert!(message.contains("not established"), "{message}");
+        assert!(message.contains("JACK_SAMPLING_VISION"), "{message}");
+        assert_eq!(provider.requests(), 0);
+    }
+
+    #[test]
+    fn an_image_request_passes_when_the_family_sees_images() {
+        let provider = Arc::new(StubProvider::answering("row 2 column 1"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let result = handler.sample(request_with_images(1)).unwrap();
+        assert_eq!(result.text, "row 2 column 1");
+        // The image reached the model as a real block, not text and not a drop.
+        let images = provider
+            .last()
+            .messages[0]
+            .content
+            .iter()
+            .filter(|b| matches!(b, ContentBlock::Image { .. }))
+            .count();
+        assert_eq!(images, 1);
+    }
+
+    #[test]
+    fn a_url_only_image_is_refused_rather_than_fetched() {
+        let provider = Arc::new(StubProvider::answering("never reached"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let request = SamplingRequest {
+            messages: vec![SamplingMessage {
+                role: SamplingRole::User,
+                content: vec![SamplingContent::Image {
+                    data: None,
+                    media_type: None,
+                    url: Some("https://example.invalid/x.png".into()),
+                }],
+            }],
+            system_prompt: None,
+            max_tokens: None,
+            images: 1,
+        };
+        let err = handler.sample(request).unwrap_err();
+        assert!(matches!(err, SamplingError::Refused(_)), "got {err:?}");
+        assert!(format!("{err:?}").contains("inline"), "{err:?}");
+        assert_eq!(provider.requests(), 0);
+    }
+
+    #[test]
+    fn max_tokens_is_clamped_so_a_server_cannot_set_the_bill() {
+        let provider = Arc::new(StubProvider::answering("ok"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let mut request = request_with_images(0);
+        request.max_tokens = Some(1_000_000);
+        handler.sample(request).unwrap();
+        assert_eq!(provider.last().max_tokens, MAX_SAMPLING_TOKENS);
+        // A server asking for nothing in particular gets the small default.
+        provider.last();
+        let mut request = request_with_images(0);
+        request.max_tokens = None;
+        handler.sample(request).unwrap();
+        assert_eq!(provider.last().max_tokens, DEFAULT_SAMPLING_TOKENS);
+    }
+
+    #[test]
+    fn the_budget_refuses_once_it_is_spent() {
+        let provider = Arc::new(StubProvider::answering("ok"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into())
+            .with_budget(2);
+        assert!(handler.sample(request_with_images(0)).is_ok());
+        assert!(handler.sample(request_with_images(0)).is_ok());
+        let err = handler.sample(request_with_images(0)).unwrap_err();
+        assert!(matches!(err, SamplingError::Refused(_)), "got {err:?}");
+        assert!(format!("{err:?}").contains("budget"), "{err:?}");
+        // Two answers reached the model; the third never did.
+        assert_eq!(provider.requests(), 2);
+    }
+
+    #[test]
+    fn a_failed_call_is_a_failure_not_an_empty_answer() {
+        let provider = Arc::new(StubProvider::failing());
+        let handler = ProviderSamplingHandler::new(provider, "claude-sonnet-4".into());
+        let err = handler.sample(request_with_images(0)).unwrap_err();
+        assert!(matches!(err, SamplingError::Failed(_)), "got {err:?}");
+        assert!(format!("{err:?}").contains("boom"), "{err:?}");
+    }
+
+    #[test]
+    fn a_turn_with_no_text_is_a_failure_naming_the_stop_reason() {
+        let provider = Arc::new(StubProvider::silent());
+        let handler = ProviderSamplingHandler::new(provider, "claude-sonnet-4".into());
+        let err = handler.sample(request_with_images(0)).unwrap_err();
+        let message = format!("{err:?}");
+        assert!(message.contains("no text"), "{message}");
+        assert!(message.contains("MaxTokens"), "{message}");
+    }
+
+    #[test]
+    fn the_budget_falls_back_to_the_default_when_unreadable() {
+        // "abc" and "0" are the two ways a knob is meant but not spelled; both must cap, not disable.
+        assert_eq!(budget_from_env_for(Some("abc")), DEFAULT_SAMPLING_BUDGET);
+        assert_eq!(budget_from_env_for(Some("0")), DEFAULT_SAMPLING_BUDGET);
+        assert_eq!(budget_from_env_for(Some("  ")), DEFAULT_SAMPLING_BUDGET);
+        assert_eq!(budget_from_env_for(Some("7")), 7);
+        assert_eq!(budget_from_env_for(None), DEFAULT_SAMPLING_BUDGET);
+    }
+
+    /// The pure heart of [`budget_from_env`], so the test need not touch the process environment
+    /// (which is shared with every other test in this binary).
+    fn budget_from_env_for(raw: Option<&str>) -> u64 {
+        raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_SAMPLING_BUDGET)
+    }
+
+    #[test]
+    fn the_stop_reason_spellings_match_the_mcp_contract() {
+        assert_eq!(stop_reason_str(StopReason::EndTurn), "endTurn");
+        assert_eq!(stop_reason_str(StopReason::MaxTokens), "maxTokens");
+        assert_eq!(stop_reason_str(StopReason::StopSequence), "stopSequence");
+        assert_eq!(stop_reason_str(StopReason::ToolUse), "toolUse");
+        assert_eq!(stop_reason_str(StopReason::Other("x".into())), "endTurn");
+    }
+
+    #[test]
+    fn the_request_keeps_the_servers_system_prompt() {
+        let provider = Arc::new(StubProvider::answering("ok"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let mut request = request_with_images(0);
+        request.system_prompt = Some("You solve captchas.".into());
+        handler.sample(request).unwrap();
+        assert_eq!(
+            provider.last().system.as_deref(),
+            Some("You solve captchas.")
+        );
+    }
+}

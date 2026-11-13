@@ -34,6 +34,9 @@ use serde_json::{json, Value};
 use jack_tools::{Outcome, Tool, ToolContext};
 
 pub mod client;
+// #561: the server→client `sampling/createMessage` contract. `jack-mcp` owns the *seam*
+// (`SamplingHandler`) and the wire shapes; the caller that holds a provider implements it.
+pub mod sampling;
 pub mod stdio;
 // The remote (SSE/HTTP) transports are the only reqwest users; gated off by default so a plain
 // build does not pull reqwest's rustc-≥1.88 tree (icu_*), keeping the DEFAULT 1.87 workspace
@@ -42,6 +45,11 @@ pub mod stdio;
 pub mod transports;
 
 pub use client::{connect, read_resource, ServerSession, SessionServers};
+pub use sampling::{
+    install, installed, result_frame, vision_support, vision_support_from_env, SamplingContent,
+    SamplingError, SamplingHandler, SamplingMessage, SamplingRequest, SamplingResult, SamplingRole,
+    VisionSupport, SAMPLING_METHOD,
+};
 pub use stdio::StdioTransport;
 #[cfg(feature = "remote-transport")]
 pub use transports::{transport_from_config, HttpTransport, SseTransport};

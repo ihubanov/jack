@@ -127,6 +127,12 @@ mod worktree_gc;
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
 mod shell_jobs;
+// #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
+// server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
+// with the turn: without a provider there is nothing to answer with, and the seam stays
+// uninstalled so a request is refused by name.
+#[cfg(feature = "live-transport")]
+mod sampling_host;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
 /// string. Legacy vendor-model fallbacks are not consulted (#153 class 2).
@@ -242,6 +248,12 @@ fn provider_replay(name: &str, file: &std::path::Path) -> ExitCode {
             jack_provider::ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
                 json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error })
             }
+            // #561: an inline image block. Only a sampling answer builds one, and this diagnostic
+            // path reads a provider turn, so it is unreachable here — emitted faithfully anyway so
+            // an unexpected block is never silently null.
+            jack_provider::ContentBlock::Image { data, media_type } => json!({
+                "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data }
+            }),
             // #328: typed resume events are transcript-only; a provider turn never carries one,
             // so this arm is unreachable on this diagnostic path.
             jack_provider::ContentBlock::Event(_) => Value::Null,
