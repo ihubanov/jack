@@ -39,10 +39,6 @@ use crate::{Outcome, Tool, ToolContext};
 /// the setting exists, it names the Squire endpoint, and §7's failure text names it **verbatim**.
 pub const SETTING: &str = "JACK_SQUIRE_ENDPOINT";
 
-/// The default Squire endpoint: the tunnel port the laptop dials (Squire binds loopback on the
-/// Jetson, so a forwarded port is the remote path — #559 note 28972 item 5).
-pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:18477/sse";
-
 /// How many results one search returns at most. The cap is real and it **marks its cut** (§6.2).
 pub const MAX_RESULTS: usize = 8;
 
@@ -265,6 +261,15 @@ pub enum Answer {
     /// The endpoint itself could not be reached (§7): refused, timed out, or DNS.
     Unreachable {
         /// The transport error, verbatim, so the three cases are distinguishable.
+        detail: String,
+    },
+    /// The browser is detectable as headless (#555), so the search was refused rather than sent.
+    ///
+    /// Its own variant, not [`Answer::PageFailed`]: the page may be perfectly fine and the site's
+    /// own fault is irrelevant. This is Jack's browser being wrong, and it is a refusal — the
+    /// operator's rule is that a headless footprint must never reach a site.
+    Headless {
+        /// The signals that gave it away, each named.
         detail: String,
     },
 }
@@ -663,13 +668,26 @@ impl Tool for WebSearch {
                     ));
                 }
                 Answer::Unreachable { detail } => {
-                    // §7: the endpoint, the setting that changes it, and the transport error.
+                    // §7: the endpoint, how it is chosen, and the transport error.
+                    //
+                    // The message names the endpoint actually dialled rather than advertising a
+                    // fixed default: with no `SETTING` that endpoint is Jack's own bundled browser,
+                    // started on a free local port, so printing a fixed tunnel address here would
+                    // send the operator looking at a port nothing is listening on.
                     Self::log_record(&record);
                     return Outcome::error(format!(
-                        "WebSearch: could not reach Squire at {} ({detail}). Set {SETTING} to a \
-                         reachable Squire endpoint (default {DEFAULT_ENDPOINT}).",
+                        "WebSearch: could not reach its browser server at {} ({detail}). With no \
+                         {SETTING} set, Jack starts and runs that server itself; set {SETTING} to \
+                         use a Squire already running somewhere you control.",
                         self.host.endpoint()
                     ));
+                }
+                Answer::Headless { detail } => {
+                    // #555: the browser is Jack's own, and it is Jack's fault. Never retried on
+                    // another engine — every engine would be searched with the same browser, so
+                    // the fallback would leak the same footprint three more times.
+                    Self::log_record(&record);
+                    return Outcome::error(detail);
                 }
             }
         }
@@ -751,18 +769,36 @@ impl WebSearch {
 ///
 /// The browser, its virtual display and its persistent profile live on the remote host (§7, §8);
 /// this side only sends requests and receives extracted text.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SquireHost {
-    endpoint: String,
+    /// The configured endpoint, or `None` when Jack must start its own bundled browser.
+    ///
+    /// `None` is the **default** (#555 operator ruling): WebSearch works on any machine Jack runs
+    /// on, with no tunnel and no config. A remote Squire is the option, set by [`SETTING`].
+    endpoint: Option<String>,
+    /// The bundled server once `npx` has started it, resolved on first use.
+    ///
+    /// Lazily, because starting a browser is expensive and most sessions never search — a host
+    /// built at startup must not pay `npx` and an Xvfb for a tool that is never called. Held here
+    /// (not in a local) so the child and its private display live as long as the host.
+    #[cfg(feature = "webfetch")]
+    bundled: tokio::sync::Mutex<Option<Arc<crate::bundled_squire::BundledSquire>>>,
     /// See [`SquireHost::session`]: Squire's web tools address the server's *active* session. One
     /// session is carried for the life of the host and reused by every call, so the page a search
     /// opened is still in front of the solver when it is asked to solve that page's captcha.
     #[cfg(feature = "webfetch")]
     session: Arc<Mutex<Option<String>>>,
-    /// The picker consulted for a `needs_answer` grid, when one is wired and the Hunch flag is on.
-    /// `None` is the shipping state: with no picker, a grid is a fallback, exactly as §4 allows.
-    #[cfg(any(feature = "webfetch", test))]
-    picker: Option<Arc<dyn TilePicker>>,
+    /// Set once the page has confirmed it sees no headless tells (#555), so the probe runs once per
+    /// host rather than on every engine. A refusal is deliberately not cached: it returns early.
+    #[cfg(feature = "webfetch")]
+    headless_checked: std::sync::OnceLock<bool>,
+    /// The endpoint actually dialled, once one has been resolved.
+    ///
+    /// Needed because with no [`SETTING`] the bundled browser picks a free port at start, so the
+    /// configured value (`None`) is not an address. A failure message that printed the default
+    /// constant instead would name a port nothing is listening on — see [`SquireHost::endpoint`].
+    #[cfg(feature = "webfetch")]
+    resolved: std::sync::OnceLock<String>,
 }
 
 /// The Squire tool that creates the browser session.
@@ -793,7 +829,11 @@ const CAPTCHA_ROUNDS: u32 = 4;
 
 /// Read Squire's solver reply as an outcome.
 ///
-/// The statuses are the solver's own, taken from the 1.34.6 source rather than guessed:
+/// The statuses are the solver's own, taken from its source rather than guessed. The reCAPTCHA
+/// solver ships in **1.34.7** — the floor this tool requires — and the **v2 checkbox is the
+/// live-proven path**. The image grid is **EXPERIMENTAL**: its live proof is disputed and only unit
+/// tests cover it, so a grid outcome is reported by what actually happened and never described as
+/// proven. The **v3** path returns an **unverified token**, which is a token and never a pass.
 /// **`pass`** is success (`captcha-recaptcha.js:801`); **`Solved`** is the dial solver's success
 /// (`captcha.js:622`); **`needs_answer`** means the grid was captured but could not be classified —
 /// no vision endpoint configured, or a selection the model would not make — and it carries tile
@@ -877,138 +917,28 @@ fn is_tool_absent(reason: &str) -> bool {
         || lower.contains("method not found")
 }
 
-/// A captcha image grid the solver captured but could not classify — the `needs_answer` reply.
-///
-/// It is the second chance the operator's #555 ruling describes: instead of falling back the moment
-/// the host's own vision step declines, the grid and its tile boxes come back here, and a model that
-/// **actually sees images** can pick the tiles and the solve can be retried once.
-#[cfg(any(feature = "webfetch", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GridChallenge {
-    /// The grid image exactly as Squire returned it (a `data:` URL), passed back verbatim.
-    pub image: String,
-    /// The instruction above the grid ("select all squares with traffic lights").
-    pub prompt: String,
-    /// The **real** tile indices, row-major, as the solver emitted them (`challenge.tiles[].index`).
-    ///
-    /// This is not `0..tiles.len()`: Squire skips a tile it cannot measure (`captcha-recaptcha.js`
-    /// `if (!b) continue`), so a row's indices can skip a value. It hands the caller's `tiles`
-    /// straight to the page as the indices to press, and its own vision path maps a *position* back
-    /// through `challenge.tiles[k].index` first — so a position passed as an index would press the
-    /// wrong square. Keeping the emitted indices here removes that whole class of error.
-    pub tiles: Vec<u32>,
-}
-
-/// Who answers a [`GridChallenge`] — the picker seam, and the only thing a test has to fake.
-///
-/// It is a trait rather than a call into the judge so that this crate keeps its dependency
-/// direction: `jack-tools` never depends on the dynamic-memory layer, which is where the judge
-/// lives. The production wiring plugs a picker in; with none plugged in, a grid is a fallback.
-///
-/// **Implementing this is not enough to enable it.** The picker is consulted only when the
-/// `JACK_WEBSEARCH_HUNCH_PICK` flag is set (§10.2 rule 1, off by default) *and* the configured model
-/// has been detected as able to see images. A model that cannot must still search successfully, so
-/// the absent/undetermined capability takes the plain path silently.
-///
-/// **What does not exist yet, stated plainly:** Jack's provider adapters cannot send an image to a
-/// model (`crates/jack-provider/src/openai.rs:231` refuses a non-text tool-result block by name,
-/// and the local adapter passes image blocks through only when they already exist). So no
-/// production picker can be wired until that mechanism lands; this seam is what it will plug into,
-/// and until then every grid challenge takes the fallback. It is not a placeholder for a detection
-/// that was faked — it is the honest state.
-#[cfg(any(feature = "webfetch", test))]
-pub trait TilePicker: Send + Sync + std::fmt::Debug {
-    /// Pick the tiles to press for `grid`, or `None` when the model declines or cannot see it.
-    ///
-    /// The values are **grid indices** (from [`GridChallenge::tiles`]), not positions in the reply
-    /// array: they are passed to the solver verbatim, which presses exactly those. A picker may
-    /// return any subset, including an empty one — the caller treats nothing-picked as a decline.
-    fn pick(&self, grid: &GridChallenge) -> Option<Vec<u32>>;
-}
-
-/// Recover a [`GridChallenge`] from a `needs_answer` reply.
-///
-/// Squire appends its payload as pretty-printed JSON after the log (`captcha-recaptcha.js:800`), so
-/// the challenge is read from the last object in the text that carries `challenge.tiles`. Returning
-/// `None` — a reply that does not carry one — is the caller's cue to fall back rather than retry.
-#[cfg(any(feature = "webfetch", test))]
-#[must_use]
-pub fn parse_grid_challenge(text: &str) -> Option<GridChallenge> {
-    for (index, _) in text.match_indices('{') {
-        let Ok(value) = serde_json::from_str::<Value>(&text[index..]) else {
-            continue;
-        };
-        let Some(challenge) = value.get("challenge") else {
-            continue;
-        };
-        let Some(tiles) = challenge.get("tiles").and_then(Value::as_array) else {
-            continue;
-        };
-        // The solvers's own `index` field is the value it presses, so it is carried through as-is
-        // rather than reconstructed from the array position (which skips a tile it could not box).
-        let tiles: Vec<u32> = tiles
-            .iter()
-            .filter_map(|tile| {
-                let index = tile.get("index").and_then(Value::as_u64)?;
-                u32::try_from(index).ok()
-            })
-            .collect();
-        // No usable index means nothing can be pressed, so this is not a recoverable challenge:
-        // the caller falls back rather than retrying a selection it cannot express.
-        if tiles.is_empty() {
-            return None;
-        }
-        return Some(GridChallenge {
-            image: challenge
-                .get("image")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            prompt: challenge
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            tiles,
-        });
-    }
-    None
-}
-
-/// Whether the search picker's own flag is set (`JACK_WEBSEARCH_HUNCH_PICK`, §10.2 rule 1).
-///
-/// The flag is the dynamic-memory layer's (`jack-dynmem/src/search_pick.rs:56`), and it is read
-/// here by name rather than by depending on that crate, which would invert the dependency graph.
-/// Off unless explicitly enabled: `1`/`true`/`yes`, anything else (including unset) is off.
-#[cfg(any(feature = "webfetch", test))]
-#[must_use]
-pub fn hunch_pick_enabled() -> bool {
-    std::env::var("JACK_WEBSEARCH_HUNCH_PICK")
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 impl SquireHost {
-    /// The host for the configured endpoint.
+    /// The host for a configured endpoint, or Jack's own bundled browser when none is set.
+    ///
+    /// **The bundled browser is the default** (#555 operator ruling): a remote Squire is the
+    /// option. Nothing here starts the browser — see [`SquireHost::resolve_endpoint`], which
+    /// resolves the bundled server on first use so a session that never searches pays nothing.
     #[must_use]
     pub fn from_env() -> Self {
         let configured = std::env::var(SETTING)
             .ok()
-            .filter(|value| !value.trim().is_empty());
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| value.trim_end_matches('/').to_string());
         Self {
-            endpoint: configured
-                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
-                .trim_end_matches('/')
-                .to_string(),
+            endpoint: configured,
+            #[cfg(feature = "webfetch")]
+            bundled: tokio::sync::Mutex::new(None),
             #[cfg(feature = "webfetch")]
             session: Arc::new(Mutex::new(None)),
-            #[cfg(any(feature = "webfetch", test))]
-            picker: None,
+            #[cfg(feature = "webfetch")]
+            headless_checked: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            resolved: std::sync::OnceLock::new(),
         }
     }
 
@@ -1017,24 +947,39 @@ impl SquireHost {
     #[cfg(test)]
     pub fn with_endpoint(endpoint: impl Into<String>) -> Self {
         Self {
-            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            endpoint: Some(endpoint.into().trim_end_matches('/').to_string()),
+            #[cfg(feature = "webfetch")]
+            bundled: tokio::sync::Mutex::new(None),
             #[cfg(feature = "webfetch")]
             session: Arc::new(Mutex::new(None)),
-            #[cfg(any(feature = "webfetch", test))]
-            picker: None,
+            #[cfg(feature = "webfetch")]
+            headless_checked: std::sync::OnceLock::new(),
+            #[cfg(feature = "webfetch")]
+            resolved: std::sync::OnceLock::new(),
         }
     }
 
-    /// The same host, consulting `picker` for a `needs_answer` grid (the production wiring seam).
+    /// The endpoint to dial, starting the bundled browser on first use when none is configured.
     ///
-    /// Nothing calls this in the shipped binary yet — no provider adapter can send an image, so
-    /// there is no picker to wire until that lands. It exists so the wiring is a one-line change at
-    /// that point, and the tests use it to prove the retry path behaves.
-    #[must_use]
-    #[cfg(test)]
-    pub fn with_picker(mut self, picker: Arc<dyn TilePicker>) -> Self {
-        self.picker = Some(picker);
-        self
+    /// The failure text names what is missing (no `npx`, no Xvfb, no free port) and is returned as
+    /// §7's unreachable detail, so a broken bundled browser reads as the loud, named failure the
+    /// ruling requires — never as an empty result list.
+    #[cfg(feature = "webfetch")]
+    async fn resolve_endpoint(&self) -> Result<String, String> {
+        if let Some(endpoint) = &self.endpoint {
+            return Ok(endpoint.clone());
+        }
+        // Held across the await so two concurrent searches start one browser, not two.
+        let mut slot = self.bundled.lock().await;
+        if let Some(server) = slot.as_ref() {
+            return Ok(server.endpoint().to_string());
+        }
+        let server = crate::bundled_squire::start(None, &[]).await?;
+        let endpoint = server.endpoint().to_string();
+        *slot = Some(Arc::new(server));
+        // Best effort: a second racer losing the set is harmless, it wrote the same address.
+        let _ = self.resolved.set(endpoint.clone());
+        Ok(endpoint)
     }
 
     /// A fresh session id from `create_session`'s message ("… created successfully with ID: …").
@@ -1057,12 +1002,74 @@ impl SquireHost {
           text: document.body ? document.body.innerText.slice(0, 4000) : '' })"
     }
 
+    /// The expression that reports the headless tells a page can see (#555).
+    ///
+    /// This is the operator's "live check that the page sees no headless signs", asked of the page
+    /// itself rather than inferred from how the browser was launched. A launched-headed browser on
+    /// the wrong display (or one that quietly fell back to headless) is invisible from the launch
+    /// arguments and obvious here.
+    ///
+    /// Field names match [`crate::headless_signals::HeadlessSignals`] one-for-one so the Rust check
+    /// and the Python instrument assert the same set; the `??` defaults keep an old page from
+    /// throwing and reading as a failure for the wrong reason.
+    ///
+    /// Available to tests without `webfetch`: it is a constant string, and the test that pins its
+    /// fields against the parser is exactly the kind that must run in the default build too.
+    #[cfg(any(feature = "webfetch", test))]
+    fn headless_expression() -> &'static str {
+        "({ webdriver: navigator.webdriver === true, \
+           userAgent: navigator.userAgent || '', \
+           plugins: (navigator.plugins ? navigator.plugins.length : 0), \
+           languages: (navigator.languages ? navigator.languages.length : 0), \
+           outerWidth: window.outerWidth || 0, \
+           outerHeight: window.outerHeight || 0 })"
+    }
+
     /// The extraction expression: the result anchors' link text and resolved URLs.
     #[cfg(feature = "webfetch")]
     fn hits_expression() -> &'static str {
         "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => ({ \
           title: h.textContent || '', url: (h.closest('a') || {}).href || '' }))"
     }
+}
+
+/// Read the page's headless self-report into [`crate::headless_signals::HeadlessSignals`].
+///
+/// The expression is evaluated in the page, so the reply is JSON text of an object whose fields
+/// mirror the struct — this is the one place the two names are matched, which keeps the Rust check
+/// and the Python instrument from drifting apart. A missing or unparseable field is treated as its
+/// **worst** value (webdriver true, no plugins, no languages), so a garbled reply refuses the
+/// search instead of quietly passing as a clean headed browser.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+pub fn parse_headless_signals(text: &str) -> crate::headless_signals::HeadlessSignals {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_default();
+    let user_agent = value
+        .get("userAgent")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    crate::headless_signals::HeadlessSignals {
+        // A missing field means the check could not be read: refuse rather than assume clean.
+        webdriver: value
+            .get("webdriver")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true),
+        user_agent_headless: user_agent.contains("HeadlessChrome"),
+        plugins: u32_of(&value, "plugins"),
+        languages: u32_of(&value, "languages"),
+        outer_width: u32_of(&value, "outerWidth"),
+        outer_height: u32_of(&value, "outerHeight"),
+    }
+}
+
+/// A non-negative integer field, or 0 when absent — and 0 is a tell, never a silent pass.
+#[cfg(any(feature = "webfetch", test))]
+fn u32_of(value: &serde_json::Value, key: &str) -> u32 {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
 }
 
 /// Classify a page from its own address, title and leading text (§4.1).
@@ -1146,6 +1153,44 @@ fn result_text(result: &Value) -> String {
 
 #[cfg(feature = "webfetch")]
 impl SquireHost {
+    /// Ask the page which headless tells it can see, once per session (#555).
+    ///
+    /// Returns the refusal text when the browser looks headless, and `None` when it looks like the
+    /// headed browser it is supposed to be. **A check that cannot be performed is not a pass**: if
+    /// the browser cannot be asked at all, that is reported as a refusal with its own reason,
+    /// because "we could not verify we are invisible" and "we are invisible" are different claims
+    /// and only the second is safe to search with.
+    #[cfg(feature = "webfetch")]
+    async fn check_headless(&self, client: &reqwest::Client, session: &str) -> Option<String> {
+        // Only the first page pays: this is a property of the browser, not of the page, so
+        // re-asking on every engine would turn a one-off launch fault into a repeated cost.
+        if self.headless_checked.get().is_some() {
+            return None;
+        }
+        let text = match self
+            .evaluate(client, session, Self::headless_expression())
+            .await
+        {
+            Ok(text) => text,
+            Err(status) => {
+                return Some(format!(
+                    "WebSearch could not verify that its browser is not detectable as headless \
+                     (the check failed: {status}). It will not send a search it cannot vouch for. \
+                     Jack runs a real headed browser behind a private display and never spoofs \
+                     headers."
+                ))
+            }
+        };
+        let signals = parse_headless_signals(&text);
+        let refusal = signals.failure();
+        // Remember a clean answer so later engines skip the probe. A refusal returns early and is
+        // never cached, so a rebuilt browser gets re-checked.
+        if refusal.is_none() {
+            self.headless_checked.set(true).ok();
+        }
+        refusal
+    }
+
     /// One JSON-RPC request over the MCP HTTP framing, returning its `result`.
     async fn rpc(
         &self,
@@ -1154,8 +1199,9 @@ impl SquireHost {
         params: Value,
     ) -> Result<Value, String> {
         let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let endpoint = self.resolve_endpoint().await?;
         let response = client
-            .post(&self.endpoint)
+            .post(&endpoint)
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream")
             .json(&frame)
@@ -1208,9 +1254,25 @@ impl SquireHost {
     }
 
     /// Create a browser session and return its id.
+    ///
+    /// **The two arguments are load-bearing and were both wrong.** `platform` is the field the tool
+    /// actually declares (`create-session.js:545`) and it is required; the older code sent
+    /// `sessionType`, which is not in the schema, so Squire ignored it and the call came back empty
+    /// — measured on the live host, where `{"sessionType":"WEB"}` produced `''` and no error.
+    ///
+    /// `headless: false` is the operator's ruling: **never a visible window, never headless**. It
+    /// is not a preference — Squire defaults `headless` to *true* (`create-session.js:189`,
+    /// `opts.headless !== false`), so omitting it is what produced a headless browser, with its
+    /// `HeadlessChrome` user agent and empty plugin list. The browser is headed and made invisible
+    /// by its display (a private Xvfb on Linux, off-screen placement elsewhere), never by
+    /// `--headless`.
     async fn new_session(&self, client: &reqwest::Client) -> Result<String, String> {
         let text = self
-            .call_tool(client, TOOL_CREATE_SESSION, json!({ "sessionType": "WEB" }))
+            .call_tool(
+                client,
+                TOOL_CREATE_SESSION,
+                json!({ "platform": "web", "headless": false }),
+            )
             .await?;
         Self::session_id(&text)
             .ok_or_else(|| format!("{TOOL_CREATE_SESSION} returned no session id: {text}"))
@@ -1262,42 +1324,6 @@ impl SquireHost {
         )
         .await
     }
-
-    /// Answer a captured grid once and re-solve, or `None` when that is not possible.
-    ///
-    /// `None` covers every honest reason to give up: the reply carried no recoverable challenge, the
-    /// picker declined, or the re-solve did not pass — the caller then keeps the original failure, so
-    /// the record still says the attempt failed and §4's fallback stays legal.
-    #[cfg(feature = "webfetch")]
-    async fn retry_grid(
-        &self,
-        client: &reqwest::Client,
-        picker: &Arc<dyn TilePicker>,
-        text: &str,
-        rounds: u32,
-    ) -> Option<SolveOutcome> {
-        let grid = parse_grid_challenge(text)?;
-        let tiles = picker.pick(&grid)?;
-        if tiles.is_empty() {
-            return None;
-        }
-        let reply = self
-            .call_tool(
-                client,
-                TOOL_CAPTCHA_SOLVE,
-                json!({
-                    "provider": "auto",
-                    "maxAttempts": rounds,
-                    "tiles": tiles,
-                }),
-            )
-            .await
-            .ok()?;
-        match classify_solve(&reply) {
-            SolveOutcome::Succeeded => Some(SolveOutcome::Succeeded),
-            SolveOutcome::Failed(_) => None,
-        }
-    }
 }
 
 #[async_trait]
@@ -1322,6 +1348,14 @@ impl BrowserHost for SquireHost {
         let url = engine.query_url(query);
         if let Err(detail) = self.navigate(&client, &session, &url).await {
             return Answer::Unreachable { detail };
+        }
+        // #555: ask the page whether it can see this is a robot, BEFORE spending an engine on it.
+        // A headless-looking browser is refused rather than sent: the site would block it, and
+        // `--headless` is precisely what the operator ruled out. The check runs on the first page
+        // only — the browser does not change mid-session, and re-asking every engine would turn a
+        // one-off launch fault into a repeated cost.
+        if let Some(detail) = self.check_headless(&client, &session).await {
+            return Answer::Headless { detail };
         }
         let probe = match self
             .evaluate(&client, &session, Self::probe_expression())
@@ -1358,12 +1392,14 @@ impl BrowserHost for SquireHost {
 
     /// Ask Squire's solver to clear the captcha on the page it is showing.
     ///
-    /// Three things here are measured facts about Squire 1.34.6, not styling:
+    /// Three things here are measured facts about Squire's solver, not styling:
     ///
     /// 1. **`provider: "auto"`** is passed explicitly (it is also the default) so the solver
     ///    dispatches on what is actually on the page: a Google reCAPTCHA widget goes to the
     ///    reCAPTCHA solver, and a rotation dial to the dial solver when `dial` is supplied. No
     ///    provider is hardcoded, because this side does not know which challenge it is looking at.
+    ///    The reCAPTCHA solver ships in **1.34.7**, which is the floor this tool requires; there is
+    ///    no separate `playwright_captcha_recaptcha` tool — one tool, one `provider` switch.
     /// 2. **No `sessionId`** — the web tools take none. `solve()` therefore runs in the session the
     ///    search created and left active; see [`SquireHost::session`].
     /// 3. **The success token is `pass`, not "passed"** (`captcha-recaptcha.js:801` emits
@@ -1398,28 +1434,13 @@ impl BrowserHost for SquireHost {
                 json!({ "provider": "auto", "maxAttempts": CAPTCHA_ROUNDS }),
             )
             .await;
+        // ONE call. There is deliberately no second chance (operator ruling for #555, from the
+        // verified logs: a grid pass costs ~50 s, a failure ~70 s ending in `retry_cap` with no
+        // token). Squire already caps its own rounds via `maxAttempts`; retrying from this side
+        // would spend another ~70 s to learn the same thing, and would turn a bounded failure into
+        // an unbounded one. **No token means the fallback engine**, which is §4's mandatory path.
         match first {
-            Ok(text) => {
-                let outcome = classify_solve(&text);
-                // The one second chance (§4, operator ruling for #555): a grid the host could not
-                // classify comes back with its image and tile boxes, and a model that really sees
-                // images may pick the tiles. Only behind the Hunch flag, and only with a picker
-                // wired — otherwise this is exactly the fallback it would have been anyway.
-                if matches!(&outcome, SolveOutcome::Failed(reason) if reason.contains("needs_answer"))
-                {
-                    if let Some(picker) = &self.picker {
-                        if hunch_pick_enabled() {
-                            if let Some(retried) = self
-                                .retry_grid(&client, picker, &text, CAPTCHA_ROUNDS)
-                                .await
-                            {
-                                return retried;
-                            }
-                        }
-                    }
-                }
-                outcome
-            }
+            Ok(text) => classify_solve(&text),
             Err(reason) => SolveOutcome::Failed(if is_tool_absent(&reason) {
                 // The captcha tools register only when APPIUM_MCP_CAPTCHA=1 is set on the Squire
                 // server. An unregistered solver means "this host cannot solve a captcha", which
@@ -1441,7 +1462,21 @@ impl BrowserHost for SquireHost {
     }
 
     fn endpoint(&self) -> String {
-        self.endpoint.clone()
+        // The address to name in §7's failure text, in order of how real it is: the endpoint that
+        // was actually dialled, then the configured one, and — before a bundled start has happened
+        // — an honest label rather than a port Jack is not listening on yet.
+        //
+        // A fixed tunnel address is deliberately NOT that label: the bundled browser picks a free
+        // port in its own range, so printing one would point the operator at a dead address.
+        // Nothing here starts a browser to compose an error message; a start that failed reports
+        // its own named reason, which is the detail printed alongside this.
+        #[cfg(feature = "webfetch")]
+        if let Some(resolved) = self.resolved.get() {
+            return resolved.clone();
+        }
+        self.endpoint
+            .clone()
+            .unwrap_or_else(|| "the bundled browser server (not started yet)".to_string())
     }
 }
 
@@ -2092,7 +2127,6 @@ mod tests {
             "http://host:8477/sse",
             "a trailing slash is normalised so a path is not doubled"
         );
-        assert!(DEFAULT_ENDPOINT.starts_with("http://"));
     }
 
     // ---- #555: reading Squire 1.34.6's solver replies -----------------------------------------
@@ -2218,118 +2252,90 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_captured_grid_is_recovered_from_the_solver_payload() {
-        // `needs_answer` carries the tiles so the caller can answer them; that is the second
-        // chance #555's ruling describes.
-        let reply = "Captcha recaptcha v2: needs_answer (8s)\n\
-                     log line\n\
-                     {\"provider\":\"recaptcha\",\"status\":\"needs_answer\",\"challenge\":\
-                     {\"image\":\"data:image/png;base64,AAAA\",\"prompt\":\"traffic lights\",\
-                     \"tiles\":[{\"index\":0},{\"index\":1},{\"index\":2},{\"index\":3}]}}";
-        let grid = parse_grid_challenge(reply).expect("a recoverable grid");
-        assert_eq!(grid.tiles.len(), 4);
-        assert_eq!(grid.tiles, vec![0, 1, 2, 3]);
-        assert_eq!(grid.prompt, "traffic lights");
-        assert_eq!(grid.image, "data:image/png;base64,AAAA");
-        // A reply with no such payload means "fall back", not "retry blindly".
-        assert!(parse_grid_challenge("Captcha recaptcha v2: retry_cap (61s)").is_none());
-    }
+    // --- #555: the browser must not be detectable as headless -------------------------------
 
     #[test]
-    fn a_skipped_tile_keeps_its_emitted_index_rather_than_its_position() {
-        // Squire skips a tile it cannot measure, so the emitted indices can skip a value. It presses
-        // the caller's `tiles` verbatim, and its own vision path maps a position through
-        // `challenge.tiles[k].index` first — so passing a position here would press the wrong
-        // square. The recovered indices must be the solver's, not `0..len`.
-        let reply = "Captcha recaptcha v2: needs_answer (8s)\n\
-                     {\"status\":\"needs_answer\",\"challenge\":{\"image\":\"data:,\",\
-                     \"prompt\":\"buses\",\"tiles\":[{\"index\":0},{\"index\":3},{\"index\":4}]}}";
-        let grid = parse_grid_challenge(reply).expect("a recoverable grid");
-        assert_eq!(grid.tiles.len(), 3);
-        assert_eq!(
-            grid.tiles,
-            vec![0, 3, 4],
-            "the solver's own indices, not the array positions 0,1,2"
-        );
-        assert!(!grid.tiles.is_empty());
-        // A challenge whose tiles carry no index is not answerable, so it is not recovered.
-        assert!(parse_grid_challenge(
-            "{\"challenge\":{\"image\":\"data:,\",\"prompt\":\"x\",\"tiles\":[{},{}]}}"
-        )
-        .is_none());
+    fn a_headed_browser_report_is_accepted() {
+        // What a real headed Chrome behind Xvfb reports. Shaped exactly like the page expression's
+        // reply, because the parser and the expression are two halves of one contract.
+        // A raw string does NOT honour `\` continuations — a trailing backslash is literal, so the
+        // JSON is assembled from parts rather than wrapped, which keeps it valid and readable.
+        let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+                  (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let signals = parse_headless_signals(&format!(
+            r#"{{"webdriver":false,"userAgent":"{ua}","plugins":5,"languages":2,"outerWidth":1920,"outerHeight":1080}}"#
+        ));
+        assert!(!signals.webdriver);
+        assert!(!signals.user_agent_headless);
+        assert_eq!(signals.plugins, 5);
+        assert_eq!(signals.languages, 2);
+        assert_eq!((signals.outer_width, signals.outer_height), (1920, 1080));
+        assert!(signals.problems().is_empty(), "{:?}", signals.problems());
+        assert!(signals.failure().is_none());
     }
 
     #[test]
-    fn the_hunch_picker_is_off_unless_its_flag_says_on() {
-        let flag = "JACK_WEBSEARCH_HUNCH_PICK";
-        for off in [None, Some(""), Some("0"), Some("no"), Some("off")] {
-            match off {
-                None => std::env::remove_var(flag),
-                Some(value) => std::env::set_var(flag, value),
-            }
-            assert!(!hunch_pick_enabled(), "should be off for {off:?}");
-        }
-        for on in ["1", "true", "yes", "on"] {
-            std::env::set_var(flag, on);
-            assert!(hunch_pick_enabled(), "should be on for {on:?}");
-        }
-        std::env::remove_var(flag);
-    }
-
-    // ---- #555: the grid second chance, proven through the seam --------------------------------
-
-    /// A picker that answers with a fixed selection, and records that it was asked.
-    #[derive(Debug)]
-    struct FixedPicker {
-        answer: Option<Vec<u32>>,
-        asked: std::sync::atomic::AtomicUsize,
-    }
-
-    impl TilePicker for FixedPicker {
-        fn pick(&self, grid: &GridChallenge) -> Option<Vec<u32>> {
-            assert_eq!(
-                grid.tiles,
-                vec![0, 1, 2, 3],
-                "the picker sees the real tiles"
+    fn a_headless_chrome_report_is_refused() {
+        // The real shape of a Playwright headless Chromium: webdriver set, HeadlessChrome token,
+        // no plugins, no languages, and the 800x600 default window. Assembled from parts because a
+        // raw string keeps a trailing `\` literally, which would make the JSON invalid.
+        let ua = "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/131.0.0.0 Safari/537.36";
+        let signals = parse_headless_signals(&format!(
+            r#"{{"webdriver":true,"userAgent":"{ua}","plugins":0,"languages":0,"outerWidth":800,"outerHeight":600}}"#
+        ));
+        let failure = signals
+            .failure()
+            .expect("a headless browser must be refused");
+        for expected in [
+            "navigator.webdriver is true",
+            "HeadlessChrome",
+            "navigator.plugins is empty",
+            "navigator.languages is empty",
+            "headless default",
+        ] {
+            assert!(
+                failure.contains(expected),
+                "missing `{expected}` in: {failure}"
             );
-            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.answer.clone()
+        }
+        // The refusal must say whose fault it is and what Jack will not do about it.
+        assert!(failure.contains("never spoofs"), "{failure}");
+    }
+
+    #[test]
+    fn a_garbled_report_is_refused_rather_than_read_as_clean() {
+        // The dangerous failure mode: a check that could not be read must not pass as "no
+        // signals". Every absent field takes its worst value.
+        for garbled in ["", "{}", "not json", "null", r#"{"userAgent":7}"#] {
+            let signals = parse_headless_signals(garbled);
+            assert!(
+                signals.failure().is_some(),
+                "`{garbled}` must not be read as a clean headed browser: {signals:?}"
+            );
         }
     }
 
     #[test]
-    fn the_picker_seam_is_wired_and_the_flag_gates_it() {
-        // Proves the seam carries a challenge from `parse_grid_challenge` to a picker and back,
-        // which is what a production picker will plug into once an adapter can send an image.
-        // What this does NOT prove is that any such picker exists: none can, until Jack's provider
-        // can send an image, and the flag stays off by default so a grid means a fallback.
-        let grid = parse_grid_challenge(
-            "Captcha recaptcha v2: needs_answer (8s)\n\
-             {\"status\":\"needs_answer\",\"challenge\":{\"image\":\"data:,\",\
-             \"prompt\":\"traffic lights\",\"tiles\":[{\"index\":0},{\"index\":1},\
-             {\"index\":2},{\"index\":3}]}}",
-        )
-        .expect("a recoverable grid");
-        let picker = Arc::new(FixedPicker {
-            answer: Some(vec![0, 2]),
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let host = SquireHost::with_endpoint("http://host:8477/sse").with_picker(picker.clone());
-        assert!(host.picker.is_some(), "the picker is carried on the host");
-        assert_eq!(host.picker.as_ref().unwrap().pick(&grid), Some(vec![0, 2]));
-        assert_eq!(
-            picker.asked.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the picker is consulted exactly once per grid"
+    fn the_page_expression_asks_for_exactly_the_fields_the_parser_reads() {
+        // The expression is a string the page evaluates; a rename on either side would silently
+        // stop the check from working, so both halves are pinned against each other here.
+        let expression = SquireHost::headless_expression();
+        for field in [
+            "webdriver",
+            "userAgent",
+            "plugins",
+            "languages",
+            "outerWidth",
+            "outerHeight",
+        ] {
+            assert!(
+                expression.contains(field),
+                "the expression must ask for `{field}`: {expression}"
+            );
+        }
+        assert!(
+            expression.contains("navigator.webdriver"),
+            "webdriver is read from navigator: {expression}"
         );
-
-        // A picker that declines turns the grid back into a plain fallback, not a false success.
-        let declining =
-            SquireHost::with_endpoint("http://host:8477/sse").with_picker(Arc::new(FixedPicker {
-                answer: None,
-                asked: std::sync::atomic::AtomicUsize::new(0),
-            }));
-        assert_eq!(declining.picker.as_ref().unwrap().pick(&grid), None);
     }
 }

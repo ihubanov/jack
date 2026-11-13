@@ -112,20 +112,48 @@ because a challenge was classified as a hard block without evidence that it was.
 The ordering above is confirmed for reCAPTCHA, with one addition that is part of the contract:
 
 1. **The Squire solver is asked first**, with `provider: auto`, which dispatches to the reCAPTCHA
-   solver for a Google widget and to the dial solver otherwise. Squire 1.34.6 solves both.
+   solver for a Google widget and to the dial solver otherwise. **1.34.7 is the release that
+   contains the reCAPTCHA solver**, so that is the floor Jack requires; `@latest` will only be
+   newer. There is **no separate `playwright_captcha_recaptcha` tool** — one tool,
+   `playwright_captcha_solve`, with `provider: auto` (or an explicit `v2`/`v3`).
 2. **The fallback stays mandatory.** A solve that fails, or a host that has no solver registered
    (`APPIUM_MCP_CAPTCHA` unset, §11.1), falls back to another engine. A failure never means "give up
    on this search".
 3. **`provider: auto` fits this tree's unsolved-provider problem**: this side does not know which
    challenge it is looking at, so it never hardcodes one.
 
-**The second chance, and its limit.** When the solver returns `needs_answer` — the grid was captured
-but its own vision step could not classify it — the grid and its tile indices come back in the reply.
-A model that **really sees images** may pick the tiles, and the solve is retried **once**; the retry
-carries the solver's own tile indices, not their array positions (§11.8). This is gated behind the
-§10.2 Hunch flag *and* a wired picker, and **neither exists in the shipped binary yet** (§11.7,
-§11.8): Jack's provider adapters cannot send an image to a model, so no picker can be built. Until
-one can, `needs_answer` is a solve failure and takes the fallback, exactly as §4 requires.
+**What the solver accepts.** `playwright_captcha_solve` takes `provider` (`auto`/`v2`/`v3`), the
+grid `tiles` argument, `vision` and `visionMs` for the grid, and `action`/`enterprise` for v3.
+**Audio is not used**: it needs an external transcript script, which would be a dependency Jack does
+not ship and a step that leaves the browser doing something a person would not.
+
+**What is proven, and what is not.** The **v2 checkbox was verified live**. The **image grid is
+EXPERIMENTAL**, and its record is now measured rather than disputed: from Squire's own run logs the
+grid **passed live on Google's demo in 2 of 4 runs**, each pass taking about **50 s**; a failure
+takes about **70 s** and ends in `retry_cap` with **no token**. Those runs were **headless**, and
+Jack's browser is headed on Xvfb, so **Jack measures its own rate** in the live run rather than
+inheriting theirs. A v3 call returns an **unverified token**: a token, never a claimed pass.
+
+### 4.0.1 One solve call, no grid retry (operator ruling, 2026-11)
+
+The policy is exactly one `playwright_captcha_solve` call, with Squire's **own internal round cap**
+(`maxAttempts`). Then:
+
+- **A token means the solve succeeded.**
+- **No token means go straight to the fallback engine.** The grid is **not retried** from this side.
+
+A retry would spend another ~70 s to learn the same thing and would turn a bounded failure into an
+unbounded one. There is consequently **no second chance path in this tree**: the tile-picker seam
+that used to answer a `needs_answer` grid once has been **removed**, because the no-retry ruling
+supersedes it and nothing in the shipped binary ever wired it (no provider adapter can send an image,
+§11.7). The live run records, per challenge, the **solve outcome and its elapsed seconds**, so our
+headed rate is a measurement rather than an assumption.
+
+**The earlier "second chance", superseded.** A prior draft retried a `needs_answer` grid once, with
+tiles chosen by a vision-capable model under the §10.2 Hunch flag. That is withdrawn by the ruling
+above. What remains true is the reason it never shipped: Jack sets no vision endpoint on Squire and
+its provider adapters cannot send an image, so a grid returns `needs_answer` and is a solve failure —
+which now takes the fallback immediately.
 
 **The vision-endpoint caveat, stated plainly.** A grid challenge is classified by the Squire server
 only when *it* has a vision endpoint: `APPIUM_MCP_CAPTCHA_VLM_URL`, or a claude-local hunch config it
@@ -142,7 +170,8 @@ register `playwright_captcha_solve`, so the solver is present — but 1.34.5's o
 Asked to solve `https://www.google.com/recaptcha/api2/demo`, it returned an **empty reply with no
 error**: no challenge it recognises. So on this host a Google reCAPTCHA is a recorded solve failure
 and §4's mandatory fallback is what runs — which is the contract working, not a defect. The
-reCAPTCHA solver and the `provider` switch are **1.34.6**, verified in that release's own package.
+reCAPTCHA solver and the `provider` switch arrived in **1.34.6** and **1.34.7** is the release that
+is pinned as the floor, verified in that release's own package.
 
 Two consequences a reader must not have to infer:
 
@@ -288,12 +317,27 @@ there were 23. A marker that cannot know its total must not invent one — it sa
 
 ---
 
-## 7. The Jetson host is remote — an unreachable host is named, never empty
+## 7. The browser is bundled with Jack — a remote host is optional
 
-The browser, its Xvfb display and its profile live on the **Jetson**. The laptop sends requests and
-receives extracted text. Nothing about the browser runs on the laptop.
+> **Spec deviation (operator ruling, 2026-11).** This section previously said the browser, its
+> display and its profile live on the **Jetson**, and that the laptop only sends requests. That is
+> wrong for the product and is superseded here. The default is a Squire that **Jack starts itself**,
+> on the machine Jack runs on, needing no tunnel, no second host and no configuration. A remote
+> Squire is an **option**, selected by the setting in §7.2, and our Jetson is only the live test host
+> that exercises that optional path. The rules below about naming an unreachable endpoint all still
+> apply — to the remote case.
 
-When the Jetson (or the Squire endpoint) is unreachable, the tool **names the failure**:
+**Default (no setting):** Jack starts its own bundled Squire on a free loopback port and speaks MCP
+to it. The browser, its private display and its profile all live on this machine, and nothing has to
+be configured for a search to work.
+
+**Remote (setting present):** Jack dials the named endpoint instead, and never starts a local one.
+
+**A local browser that will not start fails just as loudly as an unreachable one** — naming what is
+missing (`npx`/Node, `Xvfb` and its package, a free port, a child that exited). It never degrades to
+an empty list, and it never silently falls back to a remote host the operator did not name.
+
+When the configured remote endpoint is unreachable, the tool **names the failure**:
 
 1. the **endpoint it tried**, in full;
 2. the **setting that changes it**, named verbatim;
@@ -301,21 +345,53 @@ When the Jetson (or the Squire endpoint) is unreachable, the tool **names the fa
 
 This preserves the shape #316 already established for SearXNG, which is the model to copy:
 `websearch.rs:379-383` names the base URL *and* `SETTING`, and `:386-391` does the same for a non-2xx
-answer. The only thing that changes is the setting and the endpoint.
+answer.
 
-**ABSENT:** an empty result list, `No results for …`, or a partial set, on an unreachable host. An
-unreachable host is a failure, and §6.1's second case is the form it takes.
+**ABSENT:** an empty result list, `No results for …`, or a partial set, on an unreachable host or a
+browser that will not start. Either is a failure, and §6.1's second case is the form it takes.
 
-### 7.1 The setting name is one naming decision this page leaves open
+### 7.1 The display is private, and never the operator's screen
 
-The issue retires `JACK_SEARCH_URL` and its `http://localhost:8484` default
-(`websearch.rs:27-30`). The replacement must name the **Squire endpoint on the Jetson**.
+This is an operator ruling, and it holds **even on a machine that has a display**:
 
-**`JACK_SQUIRE_ENDPOINT` is proposed here, not decided.** Naming a config key is user-facing and
-hard to change once documented, so it is flagged for the operator rather than fixed silently. What
-*is* pinned: a setting exists, it names the Squire endpoint, and **the failure text of §7 names it
-verbatim** — a failure message that names a stale or wrong key is the exact defect this section
-prevents. Core must not ship this section with the key left implicit.
+- **Linux:** always a **private Xvfb that Jack starts**, on a display number chosen by probing for a
+  free socket. **Never `$DISPLAY` and never `:0`** — a developer laptop has `DISPLAY=:0`, and using
+  it would open the window on the screen the operator is looking at.
+- **macOS and Windows:** no Xvfb exists, so the browser is **headed** and its window is placed
+  **off-screen** (negative coordinates) and **never focused**.
+- **Never `--headless`** (old or new), and **never a spoofed header** (§8.2).
+- **Xvfb missing on Linux is a loud failure**, naming the package (`xvfb`, with `apt`/`dnf`/`pacman`
+  forms). There is **no fallback** to a visible window and none to headless.
+
+### 7.2 The setting names a remote Squire endpoint
+
+`JACK_SQUIRE_ENDPOINT` names a Squire to use **instead of** the bundled one. Unset or empty means
+"start our own", which is the default and the only path that needs no configuration.
+
+Naming a config key is user-facing and hard to change once documented, so the *name* stays flagged
+for the operator rather than fixed silently. What **is** pinned: the setting exists, it names a
+remote Squire endpoint, unset means bundled, and **the failure text of §7 names it verbatim** — a
+failure message that names a stale or wrong key is the exact defect this section prevents.
+
+### 7.3 The live check: the page must see no headless signs
+
+The launch arguments cannot prove the browser is invisible-and-headed — a headed browser on the
+wrong display, or one that quietly fell back to headless, looks identical from outside. So the page
+is asked what it sees, **before an engine is spent**, and the search is **refused** if it can tell:
+
+| signal | required |
+| --- | --- |
+| `navigator.webdriver` | `false` |
+| `navigator.userAgent` | contains no `HeadlessChrome` |
+| `navigator.plugins.length` | `> 0` |
+| `navigator.languages.length` | `> 0` |
+| `window.outerWidth/outerHeight` | non-zero, and not the 800×600 headless default |
+
+**A check that cannot be performed is not a pass.** A probe that fails or returns something
+unparseable refuses the search with that reason; it never reads as a clean browser. The refusal is
+its own outcome, is never retried on another engine (the browser would be the same), and never
+becomes an empty list.
+
 
 ---
 
@@ -343,7 +419,8 @@ legitimately accumulates cookies.
 
 The profile survives a full stop and start of the browser: cookies and history are present on both
 sides of a restart. That is done-when (2) and (f), and it is the reason `headless` stays `false` — a
-headed browser on a virtual display is the point, because headless Chrome is what engines detect.
+headed browser on a private display is the point, because headless Chrome is what engines detect.
+The profile lives in Jack's own home directory, one per Jack installation (§7).
 
 ### 8.2 Headed, one profile, no disguise
 
@@ -351,6 +428,10 @@ headed browser on a virtual display is the point, because headless Chrome is wha
 a browser"** — it is a browser. This is not a stylistic preference: §1's intent is that a person's
 traffic and Jack's are not distinguishable, and a spoofed user-agent is precisely the signal that
 distinguishes automation.
+
+"Never visible" and "never headless" are **not in tension** and are both satisfied by §7.1: the
+browser is genuinely headed, and the display it runs on is one the operator cannot see. Making it
+invisible by going headless would trade one forbidden property for the other.
 
 ---
 
@@ -636,13 +717,16 @@ either: it maps a position `k` back through `challenge.tiles[k].index` before se
 
 Any caller feeding a selection back therefore has to carry the **emitted `index`**, not the offset in
 the reply array. Passing `0..len` would press the wrong squares whenever a tile was skipped. This
-page's `GridChallenge` carries the indices for that reason, and a test pins the skipped-index case.
+matters to anyone who reintroduces a tile-feeding path: the solver takes indices, and it takes them
+verbatim.
 
-**The picker seam ships empty.** `TilePicker` is the trait a production picker implements; nothing
-implements it in this tree, and `with_picker` is `#[cfg(test)]`. That is the honest state: §11.7's
-capability probe is unimplemented, and — the harder blocker — **no Jack provider adapter can send an
-image to a model**, so there is no way to ask a model about a grid even with a probe. The seam exists
-so the wiring is a one-line change when that lands, not to imply it works now.
+**The picker seam has been removed.** It used to be `TilePicker` plus `parse_grid_challenge`, a
+test-only `with_picker`, and a `retry_grid` that answered a `needs_answer` grid once. §4.0.1's
+no-retry ruling supersedes it, and it was never wired in production — no Jack provider adapter can
+send an image to a model (§11.7), so nothing could implement it. Carrying a tested-but-unreachable
+seam would leave a reader to wonder why a retry exists that the contract forbids, so the code and its
+tests are gone rather than left disabled. The tile-index rule above is kept because it is a fact
+about Squire's API, not about the removed code.
 
 ---
 
@@ -661,8 +745,8 @@ so the wiring is a one-line change when that lands, not to imply it works now.
 | §8 profile / no operator logins | **absent** — no browser profile exists yet | — |
 | §8.1 persistence, §8.2 headed | **absent** | — |
 | §10.1 Hunch picks / code counts | **absent** — no picker in the search tool; the judge itself is provisioned separately | `crates/jack-dynmem/src/judge.rs`; no search-side caller |
-| §10.2 flag, off by default | **implemented** — `JACK_WEBSEARCH_HUNCH_PICK`, off unless `1`/`true`/`yes`/`on` | `hunch_pick_enabled` `websearch.rs`; unit test pins every off spelling |
-| §10.3 vision detection from the configured model | **absent, and blocked** — and now blocked a second way | §11.7: no probe; §11.8: no adapter can send an image, so a `TilePicker` cannot be built |
+| §10.2 flag, off by default | **implemented** — `JACK_WEBSEARCH_HUNCH_PICK`, off unless `1`/`true`/`yes`/`on` | `search_pick.rs` (`SEARCH_PICK_KEYS`) owns the flag; the search tool no longer reads it (§4.0.1 removed the picker) |
+| §10.3 vision detection from the configured model | **absent, and blocked** — and now blocked a second way | §11.7: no probe; §11.8: no adapter can send an image, and the tile-picker seam is removed |
 | §10.3 page screenshot tool | **absent** | §11.7 — only `appium_screenshot` / `appium_element_screenshot` |
 | §10.3 screenshots charged to the §5 pace budget | **absent** — depends on §5, which is also absent | — |
 | §10.4 the page-opened unit | **defined here, not implemented** | this page; unit-testable without a browser (§9.1) |

@@ -61,6 +61,13 @@ encoding_rs = { version = ">=0.8, <0.8.40", optional = true }
 # stays 1.87-clean (same pattern as jack-provider's `live-transport`). With the feature off,
 # WebFetch still enforces the denylist but cannot fetch.
 reqwest = { workspace = true, optional = true }
+# #555: the bundled-Squire start probe waits between readiness attempts. `tokio` is already in the
+# dep graph through reqwest (which drives its I/O on a tokio reactor), so naming it adds no
+# compilation; `time` is the only module needed. `sync` is here for the lazy bundled-server slot:
+# starting a browser awaits, so the slot is a tokio Mutex held across that await (a std one would
+# not be `Send`). Optional and tied to `webfetch`, because a build with no HTTP client has no host
+# to wait for.
+tokio = { version = "1", features = ["time", "sync"], optional = true }
 
 # #396: `kill(-pgid, SIGKILL)` for a shell's process group, so a command a background agent
 # started cannot outlive Jack's exit or a tool timeout. Unix only — the bounded pipe drain (the
@@ -71,7 +78,7 @@ libc = "0.2"
 [features]
 default = []
 # Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.
-webfetch = ["dep:reqwest"]
+webfetch = ["dep:reqwest", "dep:tokio"]
 # Enables the `Grep` tool (and its ripgrep dependencies). See the note above.
 grep-tool = ["dep:grep", "dep:ignore", "dep:globset", "dep:encoding_rs"]
 # Forwards jack-sandbox's native Linux backend to `Bash`'s confinement path (#428). Named

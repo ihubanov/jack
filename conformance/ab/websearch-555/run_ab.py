@@ -22,6 +22,13 @@ SUCCESS, not an error** (§10.1: "If Hunch is unavailable … the counting still
 still works"). The run records which path actually ran, so a degraded arm is visible as a recorded
 fact rather than an assumed one.
 
+**The captcha policy is one call, then the fallback (§4.0.1, operator ruling 2026-11).** A single
+`playwright_captcha_solve` with Squire's internal round cap; a token means solved, and **no token
+goes straight to the fallback engine**. The grid is **never retried** from this side: a pass costs
+~50 s and a failure ~70 s ending in `retry_cap`, so a retry would spend another ~70 s to learn the
+same thing. The grid is EXPERIMENTAL (passed live in 2 of 4 runs, headless) and the run records its
+**outcome and elapsed seconds** so Jack's own headed-on-Xvfb rate is measured, not inherited.
+
 The record this script emits is the §4.2 line the Rust seam parses, byte for byte:
 
     jack:websearch engine=google challenge=captcha solve=attempted fallback=no
@@ -428,6 +435,56 @@ def classify(text):
     return v
 
 
+HEADLESS_EXPRESSION = (
+    "({ webdriver: navigator.webdriver === true,"
+    " userAgent: navigator.userAgent || '',"
+    " plugins: (navigator.plugins ? navigator.plugins.length : 0),"
+    " languages: (navigator.languages ? navigator.languages.length : 0),"
+    " outerWidth: window.outerWidth || 0,"
+    " outerHeight: window.outerHeight || 0 })"
+)
+
+
+def headless_signals(sq):
+    """What the page itself can see about the browser (#555).
+
+    Field names mirror crates/jack-tools/src/browser_display.rs::HeadlessSignals one-for-one, so
+    the live check and the Rust unit check assert the same set. A probe that fails returns the
+    signals dict that FAILS every check, never an empty dict — "we could not ask" is not "it is
+    clean", and only the second is safe to search with.
+    """
+    text, err = sq.call("playwright_evaluate", {"script": HEADLESS_EXPRESSION}, wait=60)
+    if err or not text:
+        return {"error": str(err or "no reply")}
+    parsed = as_json(text)
+    return parsed if isinstance(parsed, dict) else {"error": f"unparseable probe: {text[:200]}"}
+
+
+def headless_problems(signals):
+    """Every headless tell in `signals`, ordered by how strongly it identifies headless.
+
+    Mirrors browser_display::HeadlessSignals::problems so a disagreement between the Rust check
+    and this instrument shows up as a failing live run rather than as a silently weaker test.
+    """
+    if "error" in signals:
+        return [f"the check could not be performed ({signals['error']})"]
+    problems = []
+    if signals.get("webdriver"):
+        problems.append("navigator.webdriver is true")
+    if "HeadlessChrome" in (signals.get("userAgent") or ""):
+        problems.append("the user agent contains HeadlessChrome")
+    if not signals.get("plugins"):
+        problems.append("navigator.plugins is empty")
+    if not signals.get("languages"):
+        problems.append("navigator.languages is empty")
+    w, h = signals.get("outerWidth") or 0, signals.get("outerHeight") or 0
+    if not w or not h:
+        problems.append("the window reports no size")
+    elif (w, h) == (800, 600):
+        problems.append("the window is the 800x600 headless default")
+    return problems
+
+
 def search_engine(sq, engine, query, session_urls):
     """One engine attempt. Returns (record_line, probe, error_text_or_None)."""
     url = ENGINE_URLS[engine].format(q=urllib.parse.quote_plus(query.replace(" ", "+")))
@@ -453,6 +510,35 @@ def search_engine(sq, engine, query, session_urls):
 SOLVE_SUCCESS = (": pass", '"status":"pass"', "solved in ")
 SOLVE_NEGATED = ("not solved",)
 
+# The grid is EXPERIMENTAL (operator ruling, 2026-11): its live proof is disputed and only unit
+# tests cover it. So the live run records what ACTUALLY happened, never an implication that a
+# unit-tested path was proven live. The three outcomes are mutually exclusive and all three are
+# legitimate evidence — "never appeared" is not a failure of the run.
+GRID_NEVER = "never-appeared"
+GRID_PASSED = "passed"
+GRID_FAILED = "failed"
+
+
+def grid_outcome(challenge, reply):
+    """Which grid outcome this solve attempt produced, named honestly.
+
+    `challenge` is the classification from the page (`captcha`, `captcha:recaptcha`, ...) and
+    `reply` is the solver's own wording. A run where no grid appeared is `never-appeared` — the
+    common case on a checkbox page — and must not be reported as either a pass or a failure.
+    """
+    low = (reply or "").lower()
+    saw_grid = "grid" in low or "tiles" in low or "needs_answer" in low
+    if not saw_grid and "recaptcha" not in (challenge or "").lower():
+        return GRID_NEVER
+    if not saw_grid:
+        # A reCAPTCHA page that produced no grid wording at all: the checkbox path, not the grid.
+        return GRID_NEVER
+    if "needs_answer" in low or "not solved" in low:
+        return GRID_FAILED
+    if any(ok in low for ok in SOLVE_SUCCESS):
+        return GRID_PASSED
+    return GRID_FAILED
+
 
 def classify_solve(reply):
     """`attempted` (cleared), `failed` (ran, did not clear), or `absent` (no solver registered)."""
@@ -474,13 +560,22 @@ def classify_solve(reply):
 
 
 def solve_captcha(sq, challenge):
-    """Ask Squire's solver, first and once. Returns (solve_value, detail).
+    """ONE solve call, then the caller takes §4's mandatory fallback. Never a retry.
 
-    `provider: auto` is passed so the solver dispatches on what is really on the page: a Google
-    reCAPTCHA goes to the reCAPTCHA solver, a rotation dial to the dial solver. Rounds are capped
-    (1-4) so a stuck grid cannot become an unbounded loop, and a failure is reported so the caller
-    takes §4's mandatory fallback.
+    Operator ruling (2026-11), from the verified run logs:
+
+      - Squire's reCAPTCHA **image grid** passed live on Google's demo in **2 of 4** runs.
+      - A pass takes about **50 s**; a failure takes about **70 s** and ends in `retry_cap` with
+        **no token**.
+      - Those runs were **headless**; ours is headed on Xvfb, so our own rate is measured here
+        rather than assumed from theirs.
+
+    So the policy is one call with **Squire's own internal round cap** (`maxAttempts`), and then:
+    a token means the solve succeeded, and **no token means go straight to the fallback engine**.
+    The grid is not retried from this side — a second call would spend another ~70 s to learn the
+    same thing, and would turn a bounded failure into an unbounded one.
     """
+    started = time.monotonic()
     try:
         reply, err = sq.call(
             "playwright_captcha_solve",
@@ -488,12 +583,13 @@ def solve_captcha(sq, challenge):
             wait=SOLVE_TIMEOUT_SECS,
         )
     except Exception as e:
-        return "failed", f"solver unreachable: {e}"
+        return "failed", f"solver unreachable: {e}", round(time.monotonic() - started, 1)
+    elapsed = round(time.monotonic() - started, 1)
     if err:
-        return classify_solve(err), f"solver error: {err[:120]}"
+        return classify_solve(err), f"solver error: {err[:120]}", elapsed
     outcome = classify_solve(reply)
     head = (reply or "").strip().splitlines()[:1]
-    return outcome, (head[0][:120] if head else "no reply")
+    return outcome, (head[0][:120] if head else "no reply"), elapsed
 
 
 # ---------------------------------------------------------------------------------------------
@@ -507,6 +603,86 @@ def self_test():
         print(("  ok:   " if cond else "  FAIL: ") + name)
         if not cond:
             fails.append(name)
+
+    print("== #555 the browser must not be detectable as headless ==")
+    # The live run refuses to search when the page can tell it is a robot, so this check must be
+    # shown to FIRE — a headless check that cannot fail is worse than none, because it reads as
+    # proof that the browser is clean.
+    headed = {"webdriver": False, "userAgent": "Mozilla/5.0 (X11; Linux x86_64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "plugins": 5, "languages": 2, "outerWidth": 1920, "outerHeight": 1080}
+    headless = {"webdriver": True, "userAgent": "Mozilla/5.0 (X11; Linux x86_64) "
+                "HeadlessChrome/131.0.0.0 Safari/537.36",
+                "plugins": 0, "languages": 0, "outerWidth": 800, "outerHeight": 600}
+    check("a headed browser passes", headless_problems(headed) == [])
+    check("a headless browser is caught on every tell",
+          len(headless_problems(headless)) == 5)
+    check("it names navigator.webdriver", any("webdriver" in p
+          for p in headless_problems(headless)))
+    check("it names HeadlessChrome", any("HeadlessChrome" in p
+          for p in headless_problems(headless)))
+    check("it names the empty plugin list", any("plugins" in p
+          for p in headless_problems(headless)))
+    check("it names the empty languages", any("languages" in p
+          for p in headless_problems(headless)))
+    check("it names the 800x600 default window", any("headless default" in p
+          for p in headless_problems(headless)))
+    # One tell at a time must still be caught, or a single regression slips through.
+    for field, value, needle in (("webdriver", True, "webdriver"),
+                                 ("plugins", 0, "plugins"),
+                                 ("languages", 0, "languages"),
+                                 ("outerWidth", 0, "no size")):
+        one = dict(headed)
+        one[field] = value
+        check(f"a lone `{field}` tell is caught",
+              any(needle in p for p in headless_problems(one)))
+    check("a lone HeadlessChrome token is caught",
+          any("HeadlessChrome" in p for p in
+              headless_problems({**headed, "userAgent": "Mozilla/5.0 HeadlessChrome/131.0"})))
+    check("a lone 800x600 window is caught",
+          any("headless default" in p for p in
+              headless_problems({**headed, "outerWidth": 800, "outerHeight": 600})))
+    # A real monitor can be 1024x768; only the specific headless default is a tell.
+    check("a real 1024x768 window is not mistaken for headless",
+          headless_problems({**headed, "outerWidth": 1024, "outerHeight": 768}) == [])
+    # The dangerous one: a probe that could not run must REFUSE, not pass as clean.
+    check("a probe that could not run refuses the search",
+          headless_problems({"error": "timeout"}) != [])
+    check("an empty reply refuses the search", headless_problems({}) != [])
+
+    print("== #555 the grid outcome is reported honestly (it is EXPERIMENTAL) ==")
+    # Operator ruling: the grid's live proof is disputed and only unit tests cover it. So the run
+    # must be able to say "passed", "failed" or "never appeared", and must never let a unit-tested
+    # path read as live-proven. These cases pin all three, because a classifier that can only
+    # return one of them would hide a grid that never ran.
+    check("a checkbox page with no grid wording never appeared",
+          grid_outcome("captcha", "Captcha recaptcha v2: pass (49s)") == GRID_NEVER)
+    check("a non-reCAPTCHA challenge never appeared",
+          grid_outcome("captcha", "Solved in 12s.") == GRID_NEVER)
+    check("a unit-tested grid pass is reported as passed",
+          grid_outcome("captcha", '{"status":"pass","tiles":[0,2],"attempts":2}') == GRID_PASSED)
+    check("a grid pass with no grid wording is not a grid pass",
+          grid_outcome("captcha", '{"status":"pass"}') == GRID_NEVER)
+    check("a needs_answer grid is reported as failed",
+          grid_outcome("captcha", '{"status":"needs_answer"}') == GRID_FAILED)
+    check("an unsolved grid is reported as failed",
+          grid_outcome("captcha", "not solved: tiles could not be classified") == GRID_FAILED)
+    check("the three outcomes are distinct",
+          len({GRID_NEVER, GRID_PASSED, GRID_FAILED}) == 3)
+
+    print("== #555 no-token means the fallback, not a grid retry ==")
+    # Operator ruling, from the verified logs: a pass takes ~50 s, a failure takes ~70 s and ends in
+    # `retry_cap` with no token. One call is the policy; a retry would spend another ~70 s to learn
+    # the same thing, so the call site must have no loop. This pins the classification that decides
+    # it: only a real token reads as `attempted`, and everything else hands over to the fallback.
+    check("a retry_cap with no token is a failure, so the fallback runs",
+          classify_solve("Captcha recaptcha v2: retry_cap\nno token") == "failed")
+    check("a retry_cap is never read as a pass",
+          classify_solve("retry_cap") == "failed")
+    check("a token-less grid reply is a failure",
+          classify_solve('{"status":"needs_answer","challenge":{}}') == "failed")
+    check("a real token is the only attempt value",
+          classify_solve('{"status":"pass","token":"03AOLTBL..."}') == "attempted")
 
     print("== §4.2 record round-trip ==")
     line = record("google", "captcha", "attempted", False)
@@ -789,6 +965,27 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
     print(f"Hunch provisioned: {ok} ({url} — {why})")
 
     sq.call("create_session", {"platform": "web", "headless": False}, wait=120)
+
+    # #555 operator ruling: never headless, never a visible window, never spoofed headers. The
+    # launch arguments cannot prove any of that — a headed browser on the wrong display, or one
+    # that quietly fell back to headless, looks identical from the outside. So ask the PAGE what
+    # it sees, before spending an engine on it, and refuse to search if it can tell.
+    signals = headless_signals(sq)
+    evidence["headless_signals"] = signals
+    problems = headless_problems(signals)
+    evidence["headless_problems"] = problems
+    if problems:
+        msg = ("the browser is detectable as headless, so the live run is refused: "
+               + "; ".join(problems))
+        evidence["headless_refused"] = msg
+        print(msg)
+        with open(os.path.join(out_dir, "run.json"), "w") as f:
+            json.dump(evidence, f, indent=2)
+        return 3
+    print(f"browser looks headed: webdriver={signals.get('webdriver')}, "
+          f"plugins={signals.get('plugins')}, languages={signals.get('languages')}, "
+          f"window={signals.get('outerWidth')}x{signals.get('outerHeight')}")
+
     cap = RateCap()
     rows, visits, all_records, truncations = [], [], [], []
 
@@ -821,9 +1018,22 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
                 # `solve=attempted` on the dial path without ever asking the solver — a record
                 # claiming an attempt that never happened, and the one thing §4.2's record exists
                 # to prevent. Whether reCAPTCHA clears is now measured, not assumed.
-                solve, detail = solve_captcha(sq, ch)
+                solve, detail, solve_secs = solve_captcha(sq, ch)
                 records.append(record("google", "captcha", solve, False))
-                print(f"  solve: {solve} ({detail})")
+                print(f"  solve: {solve} ({detail}) in {solve_secs}s")
+                # #555 operator ruling: the grid is EXPERIMENTAL and its live proof is disputed, so
+                # report the outcome honestly — "passed", "failed" and "never-appeared" are all
+                # legitimate, and none of them may be described as proven. Time is recorded because
+                # the reference numbers (pass ~50 s, failure ~70 s ending in retry_cap) were measured
+                # on a HEADLESS browser, and ours is headed on Xvfb, so our rate is measured, not
+                # inherited.
+                grid = grid_outcome(ch, detail)
+                evidence.setdefault("grid_outcomes", []).append(
+                    {"question": q, "outcome": grid, "seconds": solve_secs, "detail": detail})
+                print(f"  grid: {grid} in {solve_secs}s (experimental — unit tests only; "
+                      f"no live pass claimed)")
+                # NO RETRY. One call, then §4's mandatory fallback: a second call would spend
+                # another ~70 s to learn the same thing.
                 if solve != "attempted":
                     fallback_used = True
                     queries += 1
