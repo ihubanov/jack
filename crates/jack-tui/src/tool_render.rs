@@ -856,7 +856,9 @@ pub fn card_header(
     result: Option<&str>,
 ) -> (String, Tone) {
     let head = summary;
-    let secs = elapsed.as_secs_f64();
+    // #295 span form: a call that ran for minutes says `2m03s`, not `123.4s` — the same span the
+    // status row beside it draws. Sub-minute spans keep the `0.1s` shape every pinned frame uses.
+    let span = crate::status::fmt_span(elapsed.as_secs_f64(), 1);
     // #358: the result phrase rides between the verdict and the pinned `· N lines` volume, so the
     // one visible line says what the call *returned* as well as how much of it there was. Absent a
     // phrase the header is byte-for-byte the #319 shape.
@@ -866,7 +868,7 @@ pub fn card_header(
     };
     match outcome {
         ToolOutcome::Ok { .. } => (
-            format!("{head}  \u{2714} ok {secs:.1}s{mid} \u{b7} {lines} lines"),
+            format!("{head}  \u{2714} ok {span}{mid} \u{b7} {lines} lines"),
             Tone::Success,
         ),
         ToolOutcome::Error { message } => {
@@ -1006,6 +1008,8 @@ fn run_plural(verb: &str, n: usize) -> String {
 pub fn run_summary(members: &[(String, Duration, bool)]) -> (String, Tone) {
     let failed = members.iter().filter(|(_, _, failed)| *failed).count();
     let secs: f64 = members.iter().map(|(_, d, _)| d.as_secs_f64()).sum();
+    // #295 span form: a run whose members add up to minutes sums to `2m03s`, not `123.4s`.
+    let span = crate::status::fmt_span(secs, 1);
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     for (name, _, _) in members {
         let verb = run_verb(name);
@@ -1020,10 +1024,10 @@ pub fn run_summary(members: &[(String, Duration, bool)]) -> (String, Tone) {
         .collect();
     let mut out = format!("\u{25b8} {}", parts.join(" \u{b7} "));
     if failed > 0 {
-        out.push_str(&format!(" \u{b7} {failed} failed  \u{2718} {secs:.1}s"));
+        out.push_str(&format!(" \u{b7} {failed} failed  \u{2718} {span}"));
         (out, Tone::Error)
     } else {
-        out.push_str(&format!("  \u{2714} ok {secs:.1}s"));
+        out.push_str(&format!("  \u{2714} ok {span}"));
         (out, Tone::Dim)
     }
 }
@@ -1714,6 +1718,27 @@ mod tests {
         );
         assert_eq!(denied, "$ rm  \u{2298} denied");
         assert_eq!(tone, Tone::Warning);
+    }
+
+    /// #295: a card whose call ran for minutes names the span the way the status row does. Before
+    /// this the header printed `123.4s` while the live row beside it printed `2m03s`, so one span
+    /// read two ways in a single frame. Sub-minute spans are covered by the pinned shapes above.
+    #[test]
+    fn a_long_call_names_its_span_in_the_minute_form() {
+        let ok = ToolOutcome::Ok {
+            content: "a\nb\nc".into(),
+            data: None,
+        };
+        let (header, _) = card_header("$ cargo test", &ok, Duration::from_millis(123_400), 3, None);
+        assert_eq!(header, "$ cargo test  \u{2714} ok 2m03s \u{b7} 3 lines");
+
+        // A run sums its members, so three calls of 100 s read `5m00s`, not `300.0s`.
+        let (summary, _) = run_summary(&[
+            ("Read".into(), Duration::from_secs(100), false),
+            ("Read".into(), Duration::from_secs(100), false),
+            ("Read".into(), Duration::from_secs(100), false),
+        ]);
+        assert_eq!(summary, "\u{25b8} 3 reads  \u{2714} ok 5m00s");
     }
 
     /// #358: the result phrase is the kind's own decisive row, and a kind with no single decisive

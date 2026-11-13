@@ -661,6 +661,25 @@ pub fn fmt_elapsed(ms: u64) -> String {
     }
 }
 
+/// A span held as **fractional seconds**, sharing [`fmt_elapsed`]'s minute form: `2m03s` once it
+/// reaches a minute, otherwise the caller's own decimal count (`12.4s`, `42s`).
+///
+/// The surfaces that print a duration — this status row, a tool card's header
+/// ([`crate::tool_render`]) and the reasoning pill in `crate::tui` — must not disagree about the
+/// same span. Before this they did: a five-minute call drew `300.4s` on its card and `300s` on its
+/// pill, while the status row beside them already drew `5m00s`. Each caller keeps its own
+/// sub-minute decimals, so only long spans change and every short-span frame stays byte-identical.
+#[must_use]
+pub fn fmt_span(secs: f64, decimals: usize) -> String {
+    let total = secs.max(0.0);
+    if total >= 60.0 {
+        let whole = total.floor() as u64;
+        format!("{}m{:02}s", whole / 60, whole % 60)
+    } else {
+        format!("{:.*}s", decimals, total)
+    }
+}
+
 /// The pinned effort token (interactive.md §4), unchanged — kept until `/effort` is dispatchable.
 #[must_use]
 pub fn effort_status_token(effort_level: &str) -> String {
@@ -1067,6 +1086,29 @@ mod tests {
     fn elapsed_formatting() {
         assert_eq!(fmt_elapsed(1200), "1.2s");
         assert_eq!(fmt_elapsed(123_000), "2m03s");
+    }
+
+    /// #295: the three surfaces that print a duration agree about it. A span under a minute keeps
+    /// each caller's own decimals (`12.4s` on a card, `42s` on a pill); a span of a minute or more
+    /// switches to the status row's minute form, so a five-minute call can no longer read `300.4s`
+    /// on its card and `300s` on its pill while the row beside it says `5m00s`.
+    #[test]
+    fn span_formatting_agrees_across_the_surfaces() {
+        // Sub-minute: the caller's decimals survive, which is what keeps every pinned frame.
+        assert_eq!(fmt_span(0.2, 1), "0.2s");
+        assert_eq!(fmt_span(1.5, 1), "1.5s");
+        assert_eq!(fmt_span(42.0, 0), "42s");
+        assert_eq!(fmt_span(59.9, 1), "59.9s");
+        // A minute and over: one minute form, identical to `fmt_elapsed`'s.
+        assert_eq!(fmt_span(60.0, 1), "1m00s");
+        assert_eq!(fmt_span(123.4, 1), "2m03s");
+        assert_eq!(fmt_span(123.0, 0), "2m03s");
+        assert_eq!(fmt_span(300.4, 1), "5m00s");
+        assert_eq!(fmt_span(300.0, 0), "5m00s");
+        // The row's own path already had this shape; the two must not drift apart.
+        assert_eq!(fmt_span(123.0, 1), fmt_elapsed(123_000));
+        // A negative span (a clock that went backwards) is not a `-0.0s`.
+        assert_eq!(fmt_span(-5.0, 1), "0.0s");
     }
 
     #[test]
