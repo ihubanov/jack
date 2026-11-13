@@ -691,14 +691,14 @@ mod tests {
         }
     }
 
-    /// The captcha solver is part of the bundled WebSearch out of the box, not a host opt-in.
+    /// The captcha solver is offered as part of Jack's bundled WebSearch, not left to the host.
     ///
-    /// Operator ruling for #555: Squire registers its captcha tools by default (opt-out with
-    /// `APPIUM_MCP_CAPTCHA=0`), and Jack must be able to FIND the solver before the server
-    /// connects — which is what this manifest is, since nothing reaches the model until a
-    /// descriptor exists here. Pinned because the previous roster omitted it entirely, and a
-    /// missing descriptor is indistinguishable from a host that never registered the tool: both
-    /// silently degrade every captcha to an engine fallback.
+    /// Operator ruling for #555: the solver must be findable before the server connects, and this
+    /// manifest is what makes that true — nothing reaches the model until a descriptor exists here.
+    /// Whether the running Squire actually exposes the tool is Squire's side: on the bundled
+    /// release (1.34.7) that needs `APPIUM_MCP_CAPTCHA=1`, which Jack never sets. Pinned because
+    /// the previous roster omitted it entirely, and a missing descriptor is indistinguishable from
+    /// a host that never registered the tool: both silently degrade every captcha to a fallback.
     #[test]
     fn the_manifest_offers_the_captcha_solver_by_default() {
         let builtin = squire();
