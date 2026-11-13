@@ -13372,3 +13372,233 @@ fn gate95_enter_on_a_busy_pane_queues_with_no_submit_row_in_the_table() {
          delivered (#553); requests: {bodies:#?}"
     );
 }
+
+// ---- #557: the terminal comes back on EVERY exit path ------------------------
+
+/// The restore bytes the contract pins (`docs/spec/tui/terminal-restore.md` §1), in the order
+/// `TERMINAL_MODES_OFF` writes them: mouse reporting 1006/1002/1000 (#343), bracketed paste (T-14),
+/// the alternate screen, then the cursor.
+const RESTORE_MODES: [&[u8]; 6] = [
+    b"\x1b[?1006l",
+    b"\x1b[?1002l",
+    b"\x1b[?1000l",
+    b"\x1b[?2004l",
+    b"\x1b[?1049l",
+    b"\x1b[?25h",
+];
+
+/// Assert the full restore for one session, and say WHICH path failed in the message.
+///
+/// It starts the ordering check at the first `1006l`, not at the first byte of the stream: `?25h`
+/// is emitted by ordinary frames (#145 shows the cursor while the TUI is up), so a whole-stream
+/// search would find a frame's cursor-show and read the order backwards.
+fn expect_full_restore(sess: &Session, path: &str) {
+    let raw = sess.raw_bytes();
+    let start = find_bytes(&raw, RESTORE_MODES[0]).unwrap_or_else(|| {
+        fail_blocked(&format!(
+            "{path}: mouse reporting was never turned off — no ESC[?1006l; raw tail = {:?}",
+            String::from_utf8_lossy(&raw)
+                .chars()
+                .rev()
+                .take(600)
+                .collect::<String>()
+        ))
+    });
+    let tail = &raw[start..];
+    let mut at = 0usize;
+    for needle in RESTORE_MODES {
+        let pos = find_bytes(&tail[at..], needle).unwrap_or_else(|| {
+            fail_blocked(&format!(
+                "{path}: {:?} is missing from (or out of order in) the restore — the terminal is \
+                 left partially taken; restore bytes = {:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&tail[..tail.len().min(200)])
+            ))
+        });
+        at += pos + needle.len();
+    }
+    assert!(
+        contains(&raw, b"\x1b[<1u"),
+        "{path}: the keyboard-enhancement level was never popped (ESC[<1u) — it leaks into the \
+         parent shell (#557 §4)"
+    );
+    let (_, after) = sess.line_flags().expect("tcgetattr on the pty");
+    let (_, pre) = sess.pre.expect("pre-launch termios");
+    assert_eq!(
+        after & (libc::ECHO | libc::ICANON),
+        pre & (libc::ECHO | libc::ICANON),
+        "{path}: ECHO/ICANON do not match pre-launch (after lflag={after:#x}, pre={pre:#x}) — raw \
+         mode is still on and the shell is unusable"
+    );
+}
+
+/// GATE 96 (#557) — a terminating signal restores **every** flag, and SIGHUP is no longer the
+/// path that restores nothing.
+///
+/// Before this, `Screen::enter` armed SIGTERM and SIGINT only. A closed terminal or a dropped SSH
+/// link arrives as SIGHUP, which had no arm at all, so the handler that gives the terminal back
+/// never ran: the operator's shell was left in the alternate screen with mouse reporting on. The
+/// signal path also could not clear the keyboard-enhancement level, because "a pop is owed" lived
+/// in a `Screen` field the handler could not reach — that is the second half this pins.
+#[test]
+fn gate96_a_terminating_signal_restores_every_flag_including_sighup() {
+    let _serial = pty_lock();
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let sess = boot();
+        // Let raw mode engage and the keyboard level be pushed, so this measures the restore
+        // rather than a no-op on a terminal that was never taken.
+        std::thread::sleep(Duration::from_millis(1200));
+        let (_, before) = sess.line_flags().expect("tcgetattr on the pty");
+        assert!(
+            before & libc::ICANON == 0 && before & libc::ECHO == 0,
+            "precondition: raw mode should be ON before signal {sig} (lflag={before:#x})"
+        );
+        assert!(
+            contains(&sess.raw_bytes(), b"\x1b[>1u"),
+            "precondition: the keyboard-enhancement level should have been pushed before signal \
+             {sig} — a pop that is owed for no reason proves nothing"
+        );
+        unsafe {
+            libc::kill(sess.pid, sig);
+        }
+        assert!(
+            sess.wait_exit(6),
+            "the session did not exit on signal {sig} (#557 §5: SIGHUP must be an exit path, not a \
+             wedged one)"
+        );
+        expect_full_restore(&sess, &format!("signal {sig}"));
+    }
+}
+
+/// GATE 97 (#557) — a **panic** restores the terminal, and it is the hook that does it.
+///
+/// A panic is the exit path `Drop` cannot cover: the key reader runs on a `JoinHandle` nothing
+/// joins, so a panic there kills that thread without ever unwinding the frame that owns `Screen`.
+/// The session therefore KEEPS RUNNING, which is what makes this gate proof rather than a
+/// restatement: the restore cannot have come from `Drop`, because there is no unwind.
+///
+/// Nothing outside the process can panic a thread on demand, so the child opts in through
+/// `JACK_TUI_TEST_PANIC_THREAD` (read once at reader start; unset in every ordinary run).
+#[test]
+fn gate97_a_panic_on_an_unjoined_thread_restores_the_terminal() {
+    let _serial = pty_lock();
+    let base_url = serve_sse("ACK_PANIC_557");
+    let home = temp_home();
+    let sess = Session::start_full(
+        &base_url,
+        &home,
+        &[],
+        true,
+        &[("JACK_TUI_TEST_PANIC_THREAD", "1")],
+        true,
+        None,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+    // The injected panic fires on the FIRST key (the child waits for one so the panic cannot race
+    // `Screen::enter`). Send one now, after the composer is proven up.
+    sess.send(b"x");
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "a panic on an unjoined thread left the terminal taken — no ESC[?1049l was emitted \
+         (#557); raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    expect_full_restore(&sess, "panic");
+    // The decisive half: the process is STILL ALIVE. A `Drop`-based restore would have exited.
+    assert!(
+        !sess.wait_exit(2),
+        "the session died, so this proves nothing about the panic hook — the restore could have \
+         come from the Drop path (#557)"
+    );
+    sess.quit();
+}
+
+/// GATE 98 (#557) — a **fatal error after the screen is owned** restores the terminal.
+///
+/// `run_interactive` has failure arms that run long after `Screen::enter` took the terminal — the
+/// peer inbox bind, the transcript open, the resume. Each returns `ExitCode::from(1)` through the
+/// `Screen` guard, and the operator's shell must come back exactly as it does on a clean exit.
+/// A socket path whose parent is a regular file makes the bind fail deterministically, without a
+/// network or a second process.
+#[test]
+fn gate98_a_fatal_error_after_the_screen_is_owned_restores_the_terminal() {
+    let _serial = pty_lock();
+    let base_url = serve_sse("ACK_FATAL_557");
+    let home = temp_home();
+    // A regular file cannot be a socket's parent: `create_dir_all` fails, the bind errors, and the
+    // launch returns exit 1 AFTER the alternate screen was entered.
+    let blocker = home.join("blocker");
+    std::fs::write(&blocker, b"not a directory").expect("write the blocking file");
+    let sock_arg = blocker.join("inbox.sock").to_string_lossy().to_string();
+    let sess = Session::start_full(
+        &base_url,
+        &home,
+        &["--messaging-socket-path", sock_arg.as_str()],
+        true,
+        &[],
+        true,
+        None,
+    );
+    assert_eq!(
+        sess.wait_exit_code(30),
+        Some(1),
+        "a fatal peer-inbox error must exit 1; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(1200)
+            .collect::<String>()
+    );
+    expect_full_restore(&sess, "fatal error");
+}
+
+/// GATE 99 (#557) — the **normal return** clears all five, byte for byte, through the same path the
+/// signal and panic arms use.
+///
+/// Contract §2 calls the normal return the one path that already restored everything, and
+/// gate2/gate92 cover pieces of it (alt-screen leave, keyboard pop). What was never asserted is the
+/// full ordered set on one exit — and that is exactly what changed here: `Drop` no longer writes its
+/// own sequence, it calls the shared restore. A gate that checks only the alt-screen leave would
+/// pass even if `Drop` stopped emitting the mouse off-flags, so this pins all of them together.
+#[test]
+fn gate99_a_normal_return_restores_every_flag() {
+    let _serial = pty_lock();
+    let sess = boot();
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+    let sock_off = b"\x1b[?1006l";
+    assert!(
+        !contains(&sess.raw_bytes(), sock_off),
+        "the mouse off-sequence was emitted while the TUI was still running — this gate needs an \
+         exit to measure"
+    );
+    // `/exit` is the observed command name (#171) and a local dispatch, so the session ends without
+    // a model call and without a signal: the clean return this path is about.
+    for b in b"/exit" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| contains(&s.raw_bytes(), sock_off)),
+        "`/exit` did not restore the terminal — no ESC[?1006l; raw tail = {:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<String>()
+    );
+    assert!(sess.wait_exit(10), "the `/exit` return never completed");
+    expect_full_restore(&sess, "normal return");
+}
