@@ -1268,14 +1268,21 @@ impl SquireHost {
     /// `--headless`.
     async fn new_session(&self, client: &reqwest::Client) -> Result<String, String> {
         let text = self
-            .call_tool(
-                client,
-                TOOL_CREATE_SESSION,
-                json!({ "platform": "web", "headless": false }),
-            )
+            .call_tool(client, TOOL_CREATE_SESSION, Self::create_session_args())
             .await?;
         Self::session_id(&text)
             .ok_or_else(|| format!("{TOOL_CREATE_SESSION} returned no session id: {text}"))
+    }
+
+    /// The `create_session` arguments, named so a test can pin them.
+    ///
+    /// Split out because the failure mode is a one-token edit: `headless` defaults to *true* on
+    /// Squire's side, so flipping or dropping that field turns the browser headless and no unit test
+    /// would see it without this seam. `new_session` itself cannot be exercised without a live
+    /// server, and the ruling it encodes is too easy to undo by accident to leave unpinned.
+    #[must_use]
+    fn create_session_args() -> serde_json::Value {
+        json!({ "platform": "web", "headless": false })
     }
 
     /// The session to act in, creating one only when there is none.
@@ -2272,6 +2279,21 @@ mod tests {
         assert_eq!((signals.outer_width, signals.outer_height), (1920, 1080));
         assert!(signals.problems().is_empty(), "{:?}", signals.problems());
         assert!(signals.failure().is_none());
+    }
+
+    // The ruling's central value, pinned because nothing else can see it: Squire defaults
+    // `headless` to true, so a flipped or dropped field here is a headless browser with a
+    // `HeadlessChrome` user agent and an empty plugin list — and no other unit test would notice,
+    // because creating a session needs a live server.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_browser_session_is_created_headed_and_never_headless() {
+        let args = SquireHost::create_session_args();
+        assert_eq!(args["platform"], "web", "the web platform is required");
+        assert_eq!(
+            args["headless"], false,
+            "headless must be explicitly false: Squire defaults it to true"
+        );
     }
 
     #[test]

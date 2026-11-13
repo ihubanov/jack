@@ -357,8 +357,12 @@ This is an operator ruling, and it holds **even on a machine that has a display*
 - **Linux:** always a **private Xvfb that Jack starts**, on a display number chosen by probing for a
   free socket. **Never `$DISPLAY` and never `:0`** — a developer laptop has `DISPLAY=:0`, and using
   it would open the window on the screen the operator is looking at.
-- **macOS and Windows:** no Xvfb exists, so the browser is **headed** and its window is placed
-  **off-screen** (negative coordinates) and **never focused**.
+- **macOS and Windows:** no Xvfb exists, so the browser is **headed**, and its window is to be
+  placed **off-screen** (negative coordinates) and **never focused**.
+  **This half is not implemented yet** — Squire's `create_session` accepts no window position, so
+  nothing applies the placement and a macOS/Windows host currently runs headed and visible. It is
+  stated here as the intended behaviour, not a claim about the code; see `browser_display.rs`'s
+  "Known gap" note. On those hosts there is no `--headless` fallback either.
 - **Never `--headless`** (old or new), and **never a spoofed header** (§8.2).
 - **Xvfb missing on Linux is a loud failure**, naming the package (`xvfb`, with `apt`/`dnf`/`pacman`
   forms). There is **no fallback** to a visible window and none to headless.
