@@ -1695,8 +1695,15 @@ async fn run(cli: Cli) -> ExitCode {
     //   * a path that emits them — held mode (which REQUIRES that format, validated above) or
     //     `-p`. The interactive TUI renders through its own seam and never calls the emitter, so
     //     it advertises scheme B alone rather than promising a stream nothing would write to.
-    let held = cli.input_format.as_deref() == Some("stream-json");
-    let serve_stream = format == "stream-json" && (held || cli.prompt.is_some());
+    //
+    // #350: a build WITHOUT the live transport cannot run a turn at all — both branches below
+    // refuse with "compiled without the live provider transport" — so it can never publish a
+    // line. Advertising scheme A there would be the original defect under a new name: the client
+    // completes the handshake and then waits on a session that has already exited. `cfg!` keeps
+    // this `false` in that build without leaving a dead `held` behind.
+    let serve_stream = cfg!(feature = "live-transport")
+        && format == "stream-json"
+        && (cli.input_format.as_deref() == Some("stream-json") || cli.prompt.is_some());
     let _herdr = herdr_launch::attach(&plan.id, serve_stream);
     // #531: the lifecycle handle. Read here, unconditionally, so the accessor is live on every
     // build; the leading underscore keeps a build without the interactive/held paths warning-free.
