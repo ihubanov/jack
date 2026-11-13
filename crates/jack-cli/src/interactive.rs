@@ -290,45 +290,115 @@ struct Screen {
     /// Whether stdout is a terminal. When it is not, the alternate screen and mouse reporting are
     /// never emitted (#200) — a redirected run must not hijack or track a non-terminal.
     is_tty: bool,
-    /// Whether the keyboard-enhancement protocol was successfully **pushed** (T-11), so `drop`
-    /// knows whether it owes a matching pop. A terminal that does not speak the protocol ignores
-    /// the sequence, and a refused write leaves this false: either way the composer keeps working
-    /// and `shift+Enter` simply stays unreachable — the fallback is today's behaviour, never a
-    /// failed launch.
-    kbd_enhanced: bool,
 }
+
+/// **Every terminal mode `Screen::enter` switches on, in one off-sequence** (#557 §3, form 1):
+/// mouse reporting (1006/1002/1000 — #343), bracketed paste (2004 — T-14), the alternate screen
+/// (1049), and the cursor (25h). There is deliberately ONE definition, written by both the `Drop`
+/// path and the signal path, so a mode added to one path can never be forgotten in the other —
+/// the divergence this constant makes structurally impossible.
+///
+/// The order is reverse-of-enable, and it is copied from the bytes the `Drop` path has emitted
+/// since #343, so a restore is unchanged in everything but its source.
+const TERMINAL_MODES_OFF: &[u8] =
+    b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h";
+
+/// The keyboard-enhancement pop (T-11), emitted **only** when a level was pushed. It is written as
+/// a raw sequence rather than through `PopKeyboardEnhancementFlags` because that call is not
+/// async-signal-safe — the sequence is, which is what lets the pop leave signal context (#557 §4).
+const KBD_POP: &[u8] = b"\x1b[<1u";
 
 /// The terminal line settings from just before raw mode was enabled — what a signal-path restore
 /// returns to. Stored in atomics because a signal handler cannot lock or allocate.
+///
+/// Unix-only: there is no termios to capture on Windows, where the restore goes through crossterm
+/// instead. Gating them here keeps `#[allow(dead_code)]` off the Windows build.
+#[cfg(unix)]
 static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(unix)]
 static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(unix)]
 static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether this process has TAKEN the terminal and not yet given it back (#557). Set for BOTH
+/// platforms — unlike `SAVED_SET`, which records only "the unix termios was captured" — so the
+/// one guard means the same thing everywhere, and the restore runs at most once per session.
+static SCREEN_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the keyboard-enhancement protocol was successfully **pushed** (T-11), so every restore
+/// path knows whether it owes a matching pop (#557 §4). This replaces the former `Screen` field:
+/// the fact now lives in an atomic, which is the only kind of state a signal handler can read.
+/// Swapped to `false` before the pop is written, so a second restore (panic hook, then `Drop`)
+/// cannot pop a level twice.
+static KBD_PUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Restore `ECHO`/`ICANON` and leave the alternate screen. Unix uses **async-signal-safe** calls
-/// only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has no
-/// signal context, so `sage_node`'s console-control handler calls this from its own thread.
-pub(crate) fn restore_line_settings() {
-    use std::sync::atomic::Ordering;
-    if !SAVED_SET.load(Ordering::SeqCst) {
+/// Set once the panic hook is installed, so a second `Screen::enter` in the same process does not
+/// chain the restore hook onto itself and recurse.
+static PANIC_HOOK_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the terminal back **before the process dies of a panic** (#557).
+///
+/// A panic is an exit path like any other, and it is the one where `Drop` cannot be relied on: a
+/// panic on the key-reader thread (`std::thread::spawn`, whose `JoinHandle` is never joined) does
+/// not unwind the `run_interactive` frame at all, so `Screen::drop` never runs and the terminal is
+/// left in the alternate screen with raw mode on. A hook runs on the panicking thread *before* the
+/// unwind begins, which is the only point common to both the main-thread and the spawned-thread
+/// cases.
+///
+/// It restores rather than only logging, and chains to whatever hook was installed before it so the
+/// panic message is still printed. Every write it does is idempotent through [`SCREEN_TAKEN`] and
+/// the [`KBD_PUSHED`] swap, so a later `Drop` from a main-thread unwind cannot emit a second
+/// restore.
+fn install_panic_restore_hook() {
+    if PANIC_HOOK_ARMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    // Leave the alternate screen and show the cursor (#200). Mouse reporting (#343) is switched
-    // back off first, so a signal-restored tty is left exactly as the enter found it.
-    let seq = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?25h";
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_line_settings();
+        previous(info);
+    }));
+}
+
+/// Restore `ECHO`/`ICANON` and give every terminal mode back. Unix uses **async-signal-safe**
+/// calls only (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler; Windows has
+/// no signal context, so `sage_node`'s console-control handler calls this from its own thread.
+///
+/// It writes the same [`TERMINAL_MODES_OFF`] constant the `Drop` path writes (#557 §3), so the two
+/// paths cannot drift apart, and it pops the keyboard level from [`KBD_PUSHED`] — the fact a
+/// `Screen` field could not put within a signal handler's reach (#557 §4).
+pub(crate) fn restore_line_settings() {
+    use std::sync::atomic::Ordering;
+    // Swapped rather than merely loaded: the restore must run AT MOST ONCE. Two exit paths can
+    // now reach it for one session (a panic hook, then the `Drop` of a frame that unwound), and a
+    // second `?1049l` on a terminal already out of the alternate screen is harmless only by luck —
+    // on some terminals it pushes a screen. Taking the flag is what makes the repetition a no-op.
+    if !SCREEN_TAKEN.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // T-11: pop the keyboard-enhancement level, but only if `enter` pushed one — popping a level
+    // that was never pushed would strip a flag set by the shell or a parent program. The atomic is
+    // swapped first, so a second restore (a panic hook followed by `Drop`) cannot pop twice.
+    if KBD_PUSHED.swap(false, Ordering::SeqCst) {
+        write_stdout(KBD_POP);
+    }
     // Unix puts the line settings back with `tcsetattr` and writes the sequence with the raw
     // `write(2)` — both async-signal-safe, which is the whole reason this is not `println!`.
     #[cfg(unix)]
     unsafe {
-        let mut tio: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
-            tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
-            tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+        // `SAVED_SET` asks a DIFFERENT question from `SCREEN_TAKEN`: whether the pre-launch termios
+        // was successfully captured. If `tcgetattr` failed in `enter` there is nothing to put back,
+        // and writing zeros into the tty would be worse than leaving it.
+        if SAVED_SET.load(Ordering::SeqCst) {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+                tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+                tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+            }
         }
         libc::write(
             libc::STDOUT_FILENO,
-            seq.as_ptr() as *const libc::c_void,
-            seq.len(),
+            TERMINAL_MODES_OFF.as_ptr() as *const libc::c_void,
+            TERMINAL_MODES_OFF.len(),
         );
     }
     // Windows runs this from the console-control thread, not a real signal context, so the
@@ -337,7 +407,25 @@ pub(crate) fn restore_line_settings() {
     #[cfg(windows)]
     {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), seq);
+        write_stdout(TERMINAL_MODES_OFF);
+    }
+}
+
+/// Write raw bytes to stdout with `write(2)` — async-signal-safe, so it is valid both from the
+/// signal handler and from the panic hook. A short or failed write is ignored on purpose: the
+/// terminal must be given back on a best-effort basis, and the caller is already on its way out.
+fn write_stdout(bytes: &[u8]) {
+    #[cfg(unix)]
+    unsafe {
+        libc::write(
+            libc::STDOUT_FILENO,
+            bytes.as_ptr() as *const libc::c_void,
+            bytes.len(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), bytes);
     }
 }
 
@@ -358,14 +446,15 @@ impl Screen {
         // Only take over a REAL terminal (#200): a redirected/piped run must not emit the
         // alternate-screen or mouse-reporting sequences, and must install no signal handler.
         if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
-            return Ok(Self {
-                is_tty: false,
-                kbd_enhanced: false,
-            });
+            return Ok(Self { is_tty: false });
         }
         use crossterm::cursor::Hide;
         use crossterm::event::EnableBracketedPaste;
         use crossterm::terminal::EnterAlternateScreen;
+        // #557: a panic is an exit path too, and it is the one `Drop` cannot cover — a panic on the
+        // key-reader thread never unwinds this frame. Arm the hook before anything is switched on,
+        // so no window exists in which a panic leaves the terminal taken.
+        install_panic_restore_hook();
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
         // Unix only: Windows has no termios, and its Ctrl+C path is the console-control handler
         // `sage_node` already arms (the raw-mode restore there goes through crossterm).
@@ -377,15 +466,18 @@ impl Screen {
                 SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
                 SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            libc::signal(
-                libc::SIGTERM,
-                restore_on_signal as *const () as libc::sighandler_t,
-            );
-            libc::signal(
-                libc::SIGINT,
-                restore_on_signal as *const () as libc::sighandler_t,
-            );
+            // #557 §5: SIGHUP is a real exit path (the terminal or shell closes, an SSH link
+            // drops) and used to restore NOTHING, because no arm existed for it at all. One loop
+            // over the three terminating signals is the whole fix, and it is one place so a fourth
+            // cannot be added to two arms and forgotten in the third.
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(sig, restore_on_signal as *const () as libc::sighandler_t);
+            }
         }
+        // #557: mark the terminal as TAKEN before anything is switched on, so every exit path from
+        // here on (panic hook, signal, `Drop`) knows a restore is owed. Set on BOTH platforms —
+        // `SAVED_SET` records only that the unix termios was captured, which is a different fact.
+        SCREEN_TAKEN.store(true, std::sync::atomic::Ordering::SeqCst);
         crossterm::terminal::enable_raw_mode()?;
         // Take the alternate screen and hide the cursor.
         //
@@ -418,19 +510,20 @@ impl Screen {
         // which would stall every pty gate and swallow the first keystroke. A terminal that does
         // not speak the protocol IGNORES the sequence, so pushing is safe. A refused write (the
         // Windows legacy console returns Unsupported) must never fail the launch: it leaves
-        // `kbd_enhanced` false and the session behaves exactly as it does today.
-        let kbd_enhanced = crossterm::execute!(
+        // `KBD_PUSHED` false and the session behaves exactly as it does today.
+        let pushed = crossterm::execute!(
             out,
             crossterm::event::PushKeyboardEnhancementFlags(
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             )
         )
         .is_ok();
+        // #557 §4: record that a pop is owed in the ATOMIC, not a `Screen` field, so the fact is
+        // reachable from signal context (and from the panic hook) — the whole reason the level used
+        // to leak on a signal death.
+        KBD_PUSHED.store(pushed, std::sync::atomic::Ordering::SeqCst);
         out.flush()?;
-        Ok(Self {
-            is_tty: true,
-            kbd_enhanced,
-        })
+        Ok(Self { is_tty: true })
     }
 }
 
@@ -439,24 +532,15 @@ impl Drop for Screen {
         if !self.is_tty {
             return;
         }
-        use crossterm::cursor::Show;
-        use crossterm::event::DisableBracketedPaste;
-        use crossterm::terminal::LeaveAlternateScreen;
-        use std::io::Write as _;
+        // The normal path can use crossterm, so it puts the WHOLE termios back (raw mode also
+        // clears `OPOST`, which the async-signal-safe subset cannot restore). That is the one thing
+        // this path does that the signal path cannot — everything else is the shared call below.
         let _ = crossterm::terminal::disable_raw_mode();
-        let mut out = std::io::stdout();
-        // Undo exactly what `enter` set (#343): mouse reporting 1006/1002/1000 off, bracketed paste
-        // off (T-14), then leave the alternate screen — so the shell is left as it was found.
-        // T-11: pop the keyboard-enhancement level we pushed, and only if we pushed one — popping a
-        // level that was never pushed would strip a flag set by the shell or a parent program.
-        // The marker goes first so a failure below still cannot leave the pop owed twice.
-        if self.kbd_enhanced {
-            self.kbd_enhanced = false;
-            let _ = crossterm::execute!(out, crossterm::event::PopKeyboardEnhancementFlags);
-        }
-        let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
-        let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
-        let _ = out.flush();
+        // #557 §3: the SAME function every other path runs, so a mode added to one cannot be
+        // forgotten in the others. It writes the TERMINAL_MODES_OFF constant and pops the keyboard
+        // level only if one was pushed; its at-most-once guard makes this a no-op when a panic hook
+        // already restored, which is exactly the repetition this used to emit.
+        restore_line_settings();
     }
 }
 
@@ -3916,7 +4000,22 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
     // #329 item 4: the blocking `crossterm::event::read()` runs HERE, on its own OS thread, never
     // on the async runtime — a blocked read parks a thread, not a worker, so it cannot stall the
     // agent turn draining the same channel. Do not "fix" this by awaiting a read in the driver.
+    //
+    // #557: a panic on a thread whose `JoinHandle` is never joined is the exit path `Drop` cannot
+    // cover — the frame that owns `Screen` never unwinds, so `Screen::drop` never runs and the
+    // terminal stays taken. Nothing outside the process can make that happen on demand, so the pty
+    // suite opts in through this variable and the restore is then PROVED, not asserted. The panic
+    // runs on a DETACHED thread on purpose: a panicking reader would tear the session down and the
+    // restore could then have come from `Drop`, which is the one explanation this must exclude.
+    //
+    // Fired on the FIRST key, not at reader start: this thread is spawned while `Screen::enter` may
+    // still be running its own setup, and a panic that beat it would restore a terminal that had
+    // not been taken yet — the gate would then be measuring a no-op. Waiting for a key makes the
+    // hook fire only once the session is demonstrably live (a key can only arrive after the screen
+    // is up). Unset in every ordinary run, and read once so the check costs nothing per event.
+    let panic_thread = std::env::var_os("JACK_TUI_TEST_PANIC_THREAD").is_some();
     std::thread::spawn(move || {
+        let mut panic_injected = !panic_thread;
         let mut composer = jack_tui::Composer::new();
         // T-15: the session-local paste store. A large paste is kept HERE, out of the editable
         // buffer, which shows only `[pasted #<id>, <N> lines]`; the blob is expanded back on submit.
@@ -3974,6 +4073,17 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V, W, C, X, Y, Z, A, B, Q, E, 
                     // On Unix reads are presses; ignore any release/repeat delivery.
                     if key.kind == KeyEventKind::Release {
                         continue;
+                    }
+                    // #557: the test hook fires HERE, on the first key, so the panic can never race
+                    // `Screen::enter` — a key only arrives once the screen is up. The panic goes to
+                    // a DETACHED thread whose handle nothing joins, which is the exit path `Drop`
+                    // cannot cover; the reader itself keeps running, so a restore observed after
+                    // this point cannot have come from an unwind.
+                    if !panic_injected {
+                        panic_injected = true;
+                        std::thread::spawn(|| {
+                            panic!("JACK_TUI_TEST_PANIC_THREAD: injected panic (#557)")
+                        });
                     }
                     // #247: a MODAL owns the keyboard while it is open. Before any composer
                     // handling, offer the key to the open permission dialog / rewind picker; it
