@@ -12701,9 +12701,9 @@ mod tests {
         }
         fn carries_ancient(out: &[Message]) -> bool {
             out.iter().any(|m| {
-                m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text } if text.contains("ANCIENT-ASK"))
-                })
+                m.content.iter().any(
+                    |b| matches!(b, ContentBlock::Text { text } if text.contains("ANCIENT-ASK")),
+                )
             })
         }
 
