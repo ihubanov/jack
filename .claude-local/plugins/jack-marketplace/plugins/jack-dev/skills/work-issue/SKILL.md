@@ -37,3 +37,35 @@ description: The full work loop for a claimed issue — implement in Rust from t
    `EARLY-RED` (it names the job and id), not on the pipeline badge — a blocking job can be red
    for 15+ minutes before the pipeline terminalises (#477).
 8. When CI is green and review is approved, the **Architect** merges and closes the issue.
+
+## Batch your pushes (#563)
+
+**One push per round of fixes.** A push restarts the full pipeline on a shared, throttled runner
+and queues every other lane behind it. The overnight fleet pushed three and four times in fifteen
+minutes, which is four full builds for one change.
+
+- Read the **first red** before pushing again: `ops/ci-watch.py --pipeline <id>` names the job and
+  its id on `EARLY-RED`, so you can fix everything it reports in one pass.
+- Collect every fix you can see — the compile error, the fmt diff, the clippy lint — and push them
+  **together**. A push to catch a red you have not read is a wasted build.
+- The `push-storm-guard.sh` PostToolUse hook warns from the second push to the same branch inside
+  10 minutes (`JACK_PUSH_WINDOW_SECS`, `JACK_PUSH_MAX`). It **warns, never denies**: a genuine red
+  fix must still be able to land. If it fires, the question is "what else can I fix before I push
+  again?", not "how do I silence this?".
+
+## Do not stop and announce (#563)
+
+An unattended lane that writes "next is X, Y, Z" and ends its turn has **delivered nothing**. The
+supervisor is not watching in real time, and a turn that ends cannot be resumed by wishing.
+
+- If you have a clear next step and the tools to take it, **take it in this turn**. Do not narrate
+  the plan as a substitute for doing the work.
+- Ending a turn is for a real boundary only: the task is done, you are blocked on a **human**
+  decision you have actually asked for, or you are waiting on CI and will be woken (a `Monitor`, not
+  a promise).
+- Never end a turn saying you will continue later. Nothing wakes you. Either arm a monitor that
+  will, or say plainly that you are stopping and who must resume it.
+- The same rule covers delegation: if you write "dispatching N sub-agents", those spawns must
+  actually have started. #563 makes a refused spawn a visible error — never claim work in flight
+  that you have not seen start.
+

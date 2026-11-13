@@ -96,7 +96,7 @@ impl RuntimeDispatcher {
 }
 
 impl BackgroundDispatcher for RuntimeDispatcher {
-    fn dispatch(&self, job: BackgroundJob) {
+    fn dispatch(&self, job: BackgroundJob) -> Result<(), jack_core::DispatchError> {
         let tree = job.tree.clone();
         // #501 A: the START half of the background-child lifecycle line, emitted HERE (at dispatch,
         // before the task is spawned) rather than inside it. A child whose task is dropped before
@@ -249,6 +249,14 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 );
             }
         });
+        // #563: this dispatcher cannot refuse a start, and must not pretend it can. `Handle::spawn`
+        // returns a `JoinHandle`, never a `Result`, and tokio 1.x exposes no shutdown query on
+        // `Handle` — so a spawn into a shut-down runtime is unobservable HERE. `Ok(())` therefore
+        // means "handed to the executor", not "provably running": the shutdown case is closed at
+        // the task's true exit by `TaskExitGuard` (#462), which marks the entry and lets the stall
+        // watcher see it. Returning a fabricated error here would be worse than the honesty gap —
+        // it would tell the lead a spawn failed when it had not.
+        Ok(())
     }
 }
 
@@ -1653,16 +1661,18 @@ mod tests {
             ])),
             AgentConfig::default(),
         );
-        RuntimeDispatcher::new(tokio::runtime::Handle::current()).dispatch(BackgroundJob {
-            handle: jack_core::SpawnHandle::new("bg-agent-id", "probe"),
-            child,
-            prompt: "Reply with exactly: BGOK".into(),
-            channel: channel.clone(),
-            hooks: Some(seam),
-            agent_type: "general-purpose".into(),
-            tasks: None,
-            tree: None,
-        });
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .dispatch(BackgroundJob {
+                handle: jack_core::SpawnHandle::new("bg-agent-id", "probe"),
+                child,
+                prompt: "Reply with exactly: BGOK".into(),
+                channel: channel.clone(),
+                hooks: Some(seam),
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("handing the job to an open runtime cannot be refused");
 
         // The join is asynchronous. The dispatcher fires `SubagentStop` and *then* deposits the
         // report, so an observed report means the hook has already run.
