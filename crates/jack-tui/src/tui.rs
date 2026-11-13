@@ -7314,16 +7314,22 @@ mod tests {
             "the header row must carry no rule glyph: {:?}",
             rows[header_at]
         );
-        // The transcript begins on the very next row: no rule may sit between the header and the
-        // content. A rule there would be the removed top border returning — the composer already
-        // draws one above and below itself (#200), so a third would stack two.
-        let below = rows
-            .get(header_at + 1)
-            .expect("the transcript row must follow the header");
-        assert!(
-            below.contains("hello-transcript"),
-            "no rule or gap may sit between the header and the transcript: {below:?}"
-        );
+        // Nothing may sit between the header and the transcript except the pane's own blank band.
+        // A rule here would be the removed top border returning — the composer already draws one
+        // above and below itself (#200), so a third would stack two.
+        //
+        // Deliberately "not a rule" rather than "the content": #472 bottom-anchors a conversation
+        // shorter than its chunk, so a one-line session is padded DOWN to touch the activity pane
+        // and the rows directly under the header are legitimately blank. Asserting the content sat
+        // at `header_at + 1` would pin that padding, not U5.
+        if let Some(below) = rows.get(header_at + 1) {
+            let trimmed = below.trim();
+            let is_rule = !trimmed.is_empty() && trimmed.chars().all(|c| c == '\u{2500}');
+            assert!(
+                !is_rule,
+                "a rule must not sit between the header and the transcript: {below:?}"
+            );
+        }
     }
 
     /// T-44: the full-screen transcript view is a **render mode**, not a second terminal —
