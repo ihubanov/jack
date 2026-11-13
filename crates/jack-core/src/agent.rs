@@ -4785,7 +4785,8 @@ impl Agent {
                 ));
                 return (messages.to_vec(), false);
             }
-        }        // #333/#339: the tail cap is a target, not a licence to drop the reads the turn is working
+        }
+        // #333/#339: the tail cap is a target, not a licence to drop the reads the turn is working
         // on. When the kept tail lands above the cap, the overtake is the read window held
         // verbatim — the step in flight (#333) plus the recent rounds it is combined with (#339) —
         // which a trim would drop and the model would re-read. Name the condition in `--debug`;
@@ -12703,7 +12704,8 @@ mod tests {
         }
 
         // (1) SUFFICIENT — the recalled block is present and the fold released the oldest turn.
-        let sufficient = armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&over_budget_history());
+        let sufficient =
+            armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&over_budget_history());
         assert!(
             has_recalled_block(&sufficient),
             "a sufficient verdict must permit the fold: the recalled attachment is carried"
