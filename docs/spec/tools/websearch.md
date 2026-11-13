@@ -721,9 +721,15 @@ questions, both arms shown the identical list):
 
 | | relevant | of 25 shown | pinned rows (15) |
 |---|---|---|---|
-| old judge (no result, no constraints) | 15 | 0.60 | 5/15 |
-| **new judge (result + constraints)** | **3** | **0.12** | **0/15** |
+| old judge (candidate built, never sent) | 15 | 0.60 | 5/15 |
+| **new judge (result + constraints)** | **3–4** | **0.12–0.16** | **0/15** |
 | mechanical cross-check | 5 | 5 of 20 checked | **0/15** |
+
+Two things to read correctly here. The **old** number is exactly stable across runs (15, three
+times) because its checks are byte-identical: the same question gets the same answer, and a
+per-question 5/5 is a coin landing the same way five times. The **new** number varies by one verdict
+between runs (3, 4, 3) — it is a real judgement of five different results, so it has real variance,
+and reporting a single value would overstate its precision. The range is what is claimed.
 
 The mechanical column is over the **20** rows with a mechanical verdict, not all 25: the
 unconstrained question pins nothing, so it gets no verdict and is not silently counted as a pass.
