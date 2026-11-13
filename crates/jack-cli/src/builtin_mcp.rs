@@ -675,8 +675,8 @@ mod tests {
         assert_eq!(builtin.name, "squire");
         assert_eq!(
             builtin.defs.len(),
-            33,
-            "the shipped roster (1.31.6, web-only)"
+            34,
+            "the shipped roster (web-only + the captcha solver registered by default)"
         );
         let mut seen = std::collections::HashSet::new();
         for def in &builtin.defs {
@@ -689,6 +689,35 @@ mod tests {
             );
             assert_eq!(def.input_schema["type"], "object", "{}", def.name);
         }
+    }
+
+    /// The captcha solver is part of the bundled WebSearch out of the box, not a host opt-in.
+    ///
+    /// Operator ruling for #555: Squire registers its captcha tools by default (opt-out with
+    /// `APPIUM_MCP_CAPTCHA=0`), and Jack must be able to FIND the solver before the server
+    /// connects — which is what this manifest is, since nothing reaches the model until a
+    /// descriptor exists here. Pinned because the previous roster omitted it entirely, and a
+    /// missing descriptor is indistinguishable from a host that never registered the tool: both
+    /// silently degrade every captcha to an engine fallback.
+    #[test]
+    fn the_manifest_offers_the_captcha_solver_by_default() {
+        let builtin = squire();
+        let def = builtin
+            .defs
+            .iter()
+            .find(|d| d.name == "mcp__squire__playwright_captcha_solve")
+            .expect("the shipped roster must offer the captcha solver");
+        assert!(
+            !def.description.is_empty(),
+            "a descriptor with no description is not discoverable"
+        );
+        // The dispatcher is the reason the solver is useful out of the box: it picks reCAPTCHA or
+        // the rotation dial from what is on the page, so Jack does not have to know which it faces.
+        let props = &def.input_schema["properties"];
+        assert!(
+            props.get("provider").is_some(),
+            "the solver must declare the `provider` switch: {props}"
+        );
     }
 
     /// The user's switch and an override both win over the shipped default.

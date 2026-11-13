@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A local, offline stand-in for the built-in Squire MCP server (#431).
 
-Purpose: `crates/jack-cli/builtin/squire-tools.json` ships 32 browser-driving tool descriptors
+Purpose: `crates/jack-cli/builtin/squire-tools.json` ships 34 browser-driving tool descriptors
 and `crates/jack-cli/src/builtin_mcp.rs` launches them with `npx -y @sniffski/squire@1.31.2`. No
 CI job ever started that launch, so Squire was UNMEASURED: the manifest's presence proved nothing
 about whether a session advertises or can call one of its tools. This server is the half that

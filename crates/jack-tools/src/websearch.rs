@@ -814,9 +814,11 @@ const TOOL_NAVIGATE: &str = "playwright_navigate";
 /// Evaluate a JavaScript expression in the page and return its value.
 #[cfg(feature = "webfetch")]
 const TOOL_EVALUATE: &str = "playwright_evaluate";
-/// Squire's captcha solver. Absent from the committed roster and registered only with
-/// `APPIUM_MCP_CAPTCHA=1` on the host — so calling it is the **attempt**, and a "no such tool"
-/// answer is the attempt's recorded failure, exactly as the operator's ruling allows.
+/// Squire's captcha solver, registered by default in the shipped roster since the operator ruling
+/// for #555 that the solver must be part of the bundled WebSearch out of the box. Squire registers
+/// its captcha tools unless `APPIUM_MCP_CAPTCHA=0`; Jack never sets Squire's env, so the solver is
+/// found here without configuration. A host that predates the default (or opts out) answers
+/// "no such tool", which is the attempt's recorded failure and falls back to another engine.
 #[cfg(feature = "webfetch")]
 const TOOL_CAPTCHA_SOLVE: &str = "playwright_captcha_solve";
 
@@ -1033,7 +1035,7 @@ impl SquireHost {
     /// that does not decode to a URL (0 of 5). The readable destination is the `<cite>` breadcrumb.
     /// So this reports all three candidates and [`resolve_result_url`] decides — the previous
     /// expression returned `href` alone, which is how wrappers reached the result list.
-    #[cfg(feature = "webfetch")]
+    #[cfg(any(feature = "webfetch", test))]
     fn hits_expression() -> &'static str {
         "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => { \
           const a = h.closest('a'); \
@@ -1163,6 +1165,26 @@ fn result_text(result: &Value) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
+}
+
+/// Strip the prose Squire wraps around an evaluate reply.
+///
+/// Measured live: `playwright_evaluate` returns
+/// `Script executed successfully. Result: {"href":…,"results":[…]}` rather than the bare value, so
+/// parsing the reply as JSON is a parse miss on every SUCCESSFUL call. That failure mode is
+/// indistinguishable from a page that returned nothing, which is how a healthy page reads as
+/// "unreadable" — the A/B instrument hit exactly this and blamed the host for its own bug.
+///
+/// Anything without the marker is returned unchanged, so a reply that is already the value (or an
+/// empty one) is not mangled here; a non-JSON remainder stays a parse miss downstream rather than
+/// being defaulted into a fake result.
+#[cfg(any(feature = "webfetch", test))]
+fn unwrap_evaluate_reply(text: &str) -> &str {
+    let trimmed = text.trim();
+    match trimmed.split_once("Result: ") {
+        Some((_, value)) => value.trim(),
+        None => trimmed,
+    }
 }
 
 #[cfg(feature = "webfetch")]
@@ -1332,18 +1354,32 @@ impl SquireHost {
     }
 
     /// Evaluate `expression` in `session` and return its textual result.
+    ///
+    /// Two measured facts about Squire's reply shape, both required for this to work at all:
+    ///
+    /// 1. **The argument is `script`, not `expression`.** Measured live against Squire: sending
+    ///    `{"expression": …}` returns EMPTY text with no error, while `{"script": …}` returns the
+    ///    value. The roster (`squire-tools.json`) declares `script`, and the A/B instrument sends
+    ///    `script`. An ignored argument is the worst kind of failure — it is silent, so every
+    ///    search read as an unreadable page rather than as a broken call.
+    /// 2. **The reply is wrapped in prose**, not the bare value:
+    ///    `Script executed successfully. Result: {"href":…}`. `parse_hits` parses raw JSON, so
+    ///    parsing the reply as-is is a parse miss on every successful call. The prefix is stripped
+    ///    here so every caller (probe, headless check, extraction) gets the value.
     async fn evaluate(
         &self,
         client: &reqwest::Client,
         session: &str,
         expression: &str,
     ) -> Result<String, String> {
-        self.call_tool(
-            client,
-            TOOL_EVALUATE,
-            json!({ "sessionId": session, "expression": expression }),
-        )
-        .await
+        let text = self
+            .call_tool(
+                client,
+                TOOL_EVALUATE,
+                json!({ "sessionId": session, "script": expression }),
+            )
+            .await?;
+        Ok(unwrap_evaluate_reply(&text).to_string())
     }
 }
 
@@ -2423,6 +2459,49 @@ mod tests {
     }
 
     // ---- #555: reading Squire 1.34.6's solver replies -----------------------------------------
+
+    // ---- #555: the evaluate wire contract ------------------------------------------------
+    //
+    // Both of these were live bugs against Squire 1.34.7, and BOTH fail SILENTLY — which is why
+    // they are pinned here rather than left to the live run. Either one alone makes every search
+    // read as an unreadable page, so the symptom named the host instead of the call.
+
+    #[test]
+    fn an_evaluate_reply_has_its_result_prose_stripped() {
+        // Measured: `{"script": …}` answers `Script executed successfully. Result: {...}`. Parsing
+        // that as JSON fails on every SUCCESSFUL call, so a page that answered 200 reads as
+        // unreadable. The A/B instrument hit exactly this and blamed the host for its own bug.
+        let raw = "Script executed successfully. Result: {\"href\":\"https://a.test/x\"}";
+        assert_eq!(unwrap_evaluate_reply(raw), "{\"href\":\"https://a.test/x\"}");
+        // A bare value is not mangled, and the result still parses.
+        assert_eq!(unwrap_evaluate_reply("[]"), "[]");
+        assert_eq!(unwrap_evaluate_reply("  []  "), "[]");
+        // Surrounding whitespace/newlines from the joined content blocks are trimmed.
+        let multi = "Script executed successfully.\nResult: [{\"title\":\"t\"}]\n";
+        assert_eq!(unwrap_evaluate_reply(multi), "[{\"title\":\"t\"}]");
+        // An EMPTY reply stays empty — it must read as "nothing came back", never as a value.
+        assert_eq!(unwrap_evaluate_reply(""), "");
+        assert_eq!(
+            unwrap_evaluate_reply("playwright_evaluate reported an error"),
+            "playwright_evaluate reported an error"
+        );
+    }
+
+    #[test]
+    fn the_extraction_expression_reads_the_destination_the_resolver_resolves() {
+        // The resolver (`resolve_result_url`) reads href/dataHref/cite, so the expression must
+        // ASK FOR those three. A rename on either side would silently revive the wrapper bug:
+        // the field would be absent, every row would resolve to nothing, and the search would
+        // report no results rather than a broken contract.
+        let js = SquireHost::hits_expression();
+        for field in ["href", "dataHref", "cite", "title"] {
+            assert!(
+                js.contains(field),
+                "the extraction expression no longer reports `{field}`, which \
+                 resolve_result_url reads: {js}"
+            );
+        }
+    }
 
     #[test]
     fn a_real_recaptcha_pass_is_read_as_success() {
