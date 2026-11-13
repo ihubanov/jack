@@ -124,7 +124,8 @@ pub use recall::{
 };
 pub use replaces::{
     both_true_check, replaces_check, replaces_request, same_thing_check, should_replace,
-    should_replace_via, BOTH_TRUE_ID, REPLACES_BAR, REPLACES_ID, REPLACES_TIMEOUT_MS, SAME_THING_ID,
+    should_replace_via, BOTH_TRUE_ID, REPLACES_BAR, REPLACES_ID, REPLACES_TIMEOUT_MS,
+    SAME_THING_ID,
 };
 #[cfg(feature = "provider-msg")]
 pub use resident::{

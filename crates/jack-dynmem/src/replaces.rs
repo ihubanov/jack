@@ -155,18 +155,9 @@ pub fn should_replace(verdicts: &BTreeMap<String, f64>) -> Option<bool> {
 /// `None` — the judge was unreachable or answered nothing — is the same fail-open as
 /// [`should_replace`]'s. The caller keeps both records and does not challenge anything.
 #[must_use]
-pub fn should_replace_via(
-    transport: &dyn JudgeTransport,
-    old: &str,
-    new: &str,
-) -> Option<bool> {
+pub fn should_replace_via(transport: &dyn JudgeTransport, old: &str, new: &str) -> Option<bool> {
     let (context, checks) = replaces_request(old, new);
-    let verdicts = transport.judge(
-        &context,
-        &checks,
-        Some(Effort::High),
-        REPLACES_TIMEOUT_MS,
-    )?;
+    let verdicts = transport.judge(&context, &checks, Some(Effort::High), REPLACES_TIMEOUT_MS)?;
     should_replace(&verdicts)
 }
 
