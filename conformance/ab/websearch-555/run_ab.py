@@ -611,6 +611,55 @@ def headless_problems(signals):
     return problems
 
 
+# The marker Squire prints when it fell back to its own bundled browser. Copied from
+# `crates/jack-tools/src/websearch.rs::CHROME_FOR_TESTING_MARKER` so the instrument and the tool
+# agree on what the fallback is called.
+CHROME_FOR_TESTING_MARKER = "Chrome for Testing"
+
+
+def launched_binary(reply):
+    """The binary `create_session` says it launched, from its "Browser: …" line.
+
+    Squire 1.34.12+ renders `Browser: <engine> — <binary>` in the session reply, where the suffix
+    is `channel chrome`, an `executablePath`, or `bundled Chromium (Chrome for Testing) — fallback`.
+    Older builds print only the engine, so this returns None there and the caller reports that it
+    could not tell.
+
+    **This is asserted rather than logged, and that is the whole point.** #555's first measurements
+    were taken on Chrome for Testing because the fallback was a log line nobody read: a headed,
+    clean-fingerprint browser that is still the wrong browser, so the numbers looked healthy and
+    measured the wrong thing. A run that cannot name its binary, or that names the fallback, must
+    not produce a precision figure at all.
+    """
+    for line in (reply or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Browser:"):
+            rest = stripped[len("Browser:"):].strip()
+            return rest or None
+    return None
+
+
+def is_chrome_for_testing(binary):
+    """Whether a `Browser:` line names the bundled Chrome for Testing fallback."""
+    return CHROME_FOR_TESTING_MARKER.lower() in (binary or "").lower()
+
+
+def browser_problems(reply):
+    """Why this run's browser is not fit to measure on — an empty list when it is.
+
+    Mirrors `crates/jack-tools/src/websearch.rs::new_session`, which refuses the search outright on
+    the same marker. The refusal is on the *result* (the reply line), never on how the process was
+    launched: `--headless` arguments and the actual browser are different claims, and only the
+    reply says which binary actually served the page.
+    """
+    binary = launched_binary(reply)
+    if binary is None:
+        return ["the session reply carries no `Browser:` line, so the binary is unknown"]
+    if is_chrome_for_testing(binary):
+        return [f"the browser is Chrome for Testing ({binary}), which sites treat as automation"]
+    return []
+
+
 def engine_url(engine, query):
     """The results URL for `query`, encoded ONCE.
 
@@ -743,10 +792,37 @@ def self_test():
         if not cond:
             fails.append(name)
 
-    print("== #555 the browser must not be detectable as headless ==")
+    print("== #555 every run names the browser it measured on ==")
+    # The fallback was silent once: the session reply said Chrome for Testing, nothing read it, and
+    # 15 operator rows were measured on a browser sites detect. So this is asserted, and the
+    # negative arms are shown to fire — a check that cannot fail would reproduce the same silence.
+    cft = ("WEB session created with ID: abc\n"
+           "Platform: Web\n"
+           "Browser: chromium — bundled Chromium (Chrome for Testing) — fallback\n"
+           "Headless: false")
+    real = ("WEB session created with ID: abc\nPlatform: Web\n"
+            "Browser: chrome — channel chrome\nHeadless: false")
+    plain = "WEB session created with ID: abc\nPlatform: Web\nHeadless: false"
+    check("a Chrome for Testing session is caught",
+          browser_problems(cft) and "Chrome for Testing" in browser_problems(cft)[0])
+    check("a real Chrome session passes", browser_problems(real) == [])
+    check("a reply with no Browser: line is a refusal, not a pass",
+          browser_problems(plain) and "no `Browser:` line" in browser_problems(plain)[0])
+    check("an empty reply is a refusal too", browser_problems("") != [])
+    check("the binary is read back for the record, not just the verdict",
+          launched_binary(real) == "chrome — channel chrome")
+    check("an older build's engine-only line is still read",
+          launched_binary("Browser: chromium") == "chromium")
+    check("is_chrome_for_testing matches the marker however it is cased",
+          is_chrome_for_testing("CHROME FOR TESTING fallback"))
+    check("is_chrome_for_testing does not match a real Chrome",
+          not is_chrome_for_testing("chrome — channel chrome"))
+
     # The live run refuses to search when the page can tell it is a robot, so this check must be
     # shown to FIRE — a headless check that cannot fail is worse than none, because it reads as
     # proof that the browser is clean.
+    print()
+    print("== #555 the browser must not be detectable as headless ==")
     headed = {"webdriver": False, "userAgent": "Mozilla/5.0 (X11; Linux x86_64) "
               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
               "plugins": 5, "languages": 2, "outerWidth": 1920, "outerHeight": 1080}
@@ -2090,7 +2166,24 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         print("§10.3 note: the model sees images but the roster offers no screenshot tool, so the "
               "vision channel cannot be entered this run")
 
-    sq.call("create_session", {"platform": "web", "headless": False}, wait=120)
+    session_reply, session_err = sq.call(
+        "create_session", {"platform": "web", "headless": False}, wait=120)
+    # #555: assert the binary, do not log it. A run on Chrome for Testing measures a browser sites
+    # treat as automation, so its precision figures describe the wrong machine — which is exactly
+    # how the first operator-subset measurement came out as 0.0 against a Google that was fine.
+    evidence["browser_reply"] = session_reply if not session_err else f"error: {session_reply}"
+    evidence["browser"] = launched_binary(session_reply)
+    browser_issues = browser_problems(session_reply)
+    evidence["browser_problems"] = browser_issues
+    print(f"browser: {evidence['browser'] or 'UNKNOWN (no Browser: line in the session reply)'}")
+    if browser_issues:
+        msg = ("the browser is not fit to measure on, so the live run is refused: "
+               + "; ".join(browser_issues))
+        evidence["browser_refused"] = msg
+        print(msg)
+        with open(os.path.join(out_dir, "run.json"), "w") as f:
+            json.dump(evidence, f, indent=2)
+        return 4
 
     # #555 operator ruling: never headless, never a visible window, never spoofed headers. The
     # launch arguments cannot prove any of that — a headed browser on the wrong display, or one
