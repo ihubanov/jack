@@ -7106,9 +7106,17 @@ mod tests {
     fn edge_scroll_speed_grows_with_distance_past_the_edge() {
         // Distance counts from the FIRST row past the edge, not from the edge row itself: a drag
         // that has only just left the pane must still creep at one row per event.
-        assert_eq!(edge_distance(true, 10, 20, 9), 0, "first row past the top edge");
+        assert_eq!(
+            edge_distance(true, 10, 20, 9),
+            0,
+            "first row past the top edge"
+        );
         assert_eq!(edge_distance(true, 10, 20, 8), 1);
-        assert_eq!(edge_distance(false, 10, 20, 21), 0, "first row past the bottom");
+        assert_eq!(
+            edge_distance(false, 10, 20, 21),
+            0,
+            "first row past the bottom"
+        );
         assert_eq!(edge_distance(false, 10, 20, 22), 1);
 
         assert_eq!(edge_scroll_step(0), 1, "the boundary scrolls a single row");
@@ -7116,7 +7124,10 @@ mod tests {
         let mut prev = edge_scroll_step(0);
         for d in 1..=4u16 {
             let step = edge_scroll_step(d);
-            assert!(step > prev, "step must grow at distance {d}: {step} vs {prev}");
+            assert!(
+                step > prev,
+                "step must grow at distance {d}: {step} vs {prev}"
+            );
             prev = step;
         }
         // Never shrinks as the drag goes further out, and never exceeds the cap.
@@ -7126,10 +7137,17 @@ mod tests {
                 edge_scroll_step(d + 1) >= edge_scroll_step(d),
                 "step must not shrink at distance {d}"
             );
-            assert!(edge_scroll_step(d) <= CAP, "step must stay capped at distance {d}");
+            assert!(
+                edge_scroll_step(d) <= CAP,
+                "step must stay capped at distance {d}"
+            );
         }
         assert_eq!(edge_scroll_step(9), CAP, "cap reached a few rows out");
-        assert_eq!(edge_scroll_step(u16::MAX), CAP, "a far-flung pointer is capped");
+        assert_eq!(
+            edge_scroll_step(u16::MAX),
+            CAP,
+            "a far-flung pointer is capped"
+        );
     }
 
     /// #351: the selection names transcript content, so scrolling the view does not change what is
