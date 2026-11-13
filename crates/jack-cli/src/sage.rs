@@ -926,7 +926,30 @@ impl SageSurface {
             ))
         }));
         live.with_replacement_decider(jack_sage::ReplacementDecider::new(move |old, new| {
-            jack_dynmem::should_replace_via(transport.as_ref(), old, new)
+            // The judge's HTTP arm `block_on`s a private runtime (`LiveTransport::judge`,
+            // thread_judge.rs), while this decision is reached on the session's ASYNC turn path
+            // (`run_with_impl` → `MemoryCapture::finish_turn` → `commit_staged` → `commit_now` →
+            // `run_replacement` → here). Calling it inline panics with "Cannot start a runtime
+            // from within a runtime" — the same hazard `deferred.rs` documents for the tool gate.
+            // The transport's own contract is that the caller runs the judge OFF the async
+            // runtime, so hand it to a plain OS thread and join it: this decider is a sync `Fn`,
+            // so there is no `.await` seam to hand it through. The turn-end commit path is
+            // already blocking (the wire's own `TcpStream` round-trips), so the join introduces
+            // no new kind of stall.
+            //
+            // A panicking or unreachable judge closes the join to `None`, which is the fail-open
+            // `None` the decider reads as "do not supersede" — both records are kept, and the
+            // live fact is never destroyed on a doubt.
+            let transport = Arc::clone(&transport);
+            let (old_text, new_text) = (old.to_string(), new.to_string());
+            std::thread::Builder::new()
+                .name("jack-replaces-judge".to_string())
+                .spawn(move || {
+                    jack_dynmem::should_replace_via(transport.as_ref(), &old_text, &new_text)
+                })
+                .ok()
+                .and_then(|handle| handle.join().ok())
+                .flatten()
         }))
     }
 
