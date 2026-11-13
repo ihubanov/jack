@@ -904,10 +904,11 @@ fn first_line(text: &str) -> String {
 
 /// Whether a tool error means the tool **is not registered** rather than "it ran and failed".
 ///
-/// The captcha tools are opt-in on the Squire server (`APPIUM_MCP_CAPTCHA=1`), so "no such tool" is
-/// an expected answer on a default host, not a fault in this call. The MCP layer spells it several
-/// ways depending on transport — a JSON-RPC `-32601`, or a plain "not found"/"unknown tool" message
-/// — so all of them are matched, and the caller turns the case into a fallback.
+/// The captcha tools register by DEFAULT on the Squire server (opt-out with
+/// `APPIUM_MCP_CAPTCHA=0`), so "no such tool" means the host predates that default or deliberately
+/// opted out — an expected answer on such a host, not a fault in this call. The MCP layer spells it
+/// several ways depending on transport — a JSON-RPC `-32601`, or a plain "not found"/"unknown tool"
+/// message — so all of them are matched, and the caller turns the case into a fallback.
 #[cfg(any(feature = "webfetch", test))]
 fn is_tool_absent(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
@@ -1499,12 +1500,14 @@ impl BrowserHost for SquireHost {
         match first {
             Ok(text) => classify_solve(&text),
             Err(reason) => SolveOutcome::Failed(if is_tool_absent(&reason) {
-                // The captcha tools register only when APPIUM_MCP_CAPTCHA=1 is set on the Squire
-                // server. An unregistered solver means "this host cannot solve a captcha", which
-                // is a failure of *this attempt* — so the search falls back to another engine
-                // rather than failing. Said plainly, with the setting that fixes it.
-                "the host has no captcha solver registered (the captcha tools appear only when \
-                 APPIUM_MCP_CAPTCHA=1 is set on the Squire server) — treating the captcha as \
+                // Squire registers its captcha tools by DEFAULT and they are opt-out with
+                // `APPIUM_MCP_CAPTCHA=0` (operator ruling for #555), so an absent solver means the
+                // host either predates that default or deliberately opted out. Either way it is
+                // "this host cannot solve a captcha" — a failure of *this attempt*, so the search
+                // falls back to another engine rather than failing. Said plainly, naming the
+                // setting that would bring the tools back.
+                "the host has no captcha solver registered (Squire registers its captcha tools \
+                 by default; only APPIUM_MCP_CAPTCHA=0 opts out) — treating the captcha as \
                  unsolvable on this host and falling back"
                     .to_string()
             } else {
@@ -2384,12 +2387,20 @@ mod tests {
         // 4. The cite breadcrumb, rebuilt path-wise — the one destination current Google provides.
         //    `https://docs.kernel.org › cgroups` becomes `https://docs.kernel.org/cgroups`.
         assert_eq!(
-            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "https://docs.kernel.org › cgroups"),
+            resolve_result_url(
+                "https://www.google.com/goto?url=CAESbA",
+                "",
+                "https://docs.kernel.org › cgroups"
+            ),
             Some("https://docs.kernel.org/cgroups".to_string())
         );
         //    A trailing ellipsis means the engine truncated the path: keep the real prefix.
         assert_eq!(
-            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "https://github.com › issues › …"),
+            resolve_result_url(
+                "https://www.google.com/goto?url=CAESbA",
+                "",
+                "https://github.com › issues › …"
+            ),
             Some("https://github.com/issues".to_string())
         );
         // 5. Nothing real available: DROP, never fall back to the wrapper.
@@ -2607,7 +2618,8 @@ mod tests {
 
     #[test]
     fn an_unregistered_solver_is_recognised_so_the_captcha_falls_back() {
-        // The captcha tools only register under APPIUM_MCP_CAPTCHA=1. A default host must read as
+        // Squire registers the captcha tools by default (opt-out with APPIUM_MCP_CAPTCHA=0), so an
+        // absent solver means a host that predates that default or opted out. It must read as
         // "cannot solve here" (fallback), not as a failed search.
         for absent in [
             "no such tool: playwright_captcha_solve",
