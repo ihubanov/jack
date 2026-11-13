@@ -757,6 +757,13 @@ pub async fn run_interactive(
         }
     };
 
+    // #561: install the sampling handler HERE, before the MCP servers connect below (line 1157),
+    // because a transport resolves its handler once, at spawn — a server connected before this
+    // point could never answer `sampling/createMessage`. `resolve_model` is a config/env read with
+    // no I/O, so resolving it here as well as later for the turn is free and cannot drift; the
+    // handler must name the session's model or it leaves the seam uninstalled and refuses by name.
+    crate::sampling_host::install(provider.clone(), crate::resolve_model(model));
+
     // 1b. (#442) The per-tier startup notices are NOT computed here any more. Computing them
     //     waits on the SAGE node: `startup_notice` builds the session surface, whose own-node path
     //     is `sage_node::ensure` — attach, or START the node — and since #436/!1041 that start
@@ -3113,6 +3120,18 @@ pub async fn run_interactive(
         }
     }
 
+    // #329: the fatal cause must REACH the user, not only decide a status. `failed` was read twice —
+    // as the coarse lifecycle label below and as the exit-code switch — so a session that ended
+    // because its terminal died exited 1 with the operator told nothing: the reason this value
+    // exists was carried, formatted, and then dropped on the floor. Print it AFTER leaving the
+    // alternate screen, in the same order as the trust-refusal paths above (#290): a write while the
+    // screen is held lands in the alternate buffer and the restore discards it.
+    if let Some(reason) = failed.as_deref() {
+        drop(screen);
+        crate::sage_node::set_screen_owned(false);
+        eprintln!("error: {reason}");
+    }
+
     // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
     // fail-soft like every other write. The reason is a function of *why* the loop left: a fatal
     // input event is not a quit, and recording it as one would say the human chose to end a session
@@ -3457,10 +3476,11 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
-    fn subagent_finished(&self, id: &str, ok: bool) {
+    fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
         self.send(UiEvent::AgentFinished {
             agent_id: id.to_string(),
             ok,
+            detail: detail.map(str::to_string),
         });
     }
 
@@ -3663,6 +3683,10 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                             .await;
                         }
                         ContentBlock::ToolResult { .. } => {}
+                        // #561: an inline image block. Only a sampling answer carries one, and a
+                        // restored transcript can replay it; it has no text to render as a turn,
+                        // so it is skipped rather than shown as an empty bubble.
+                        ContentBlock::Image { .. } => {}
                         // #328: a typed resume event is transcript-only; nothing to render.
                         ContentBlock::Event(_) => {}
                     }

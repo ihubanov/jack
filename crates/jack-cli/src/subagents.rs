@@ -220,6 +220,10 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     report.chars().count(),
                 ),
             );
+            // #295 U3, one layer out: on a failed child the report IS the reason, so the tree
+            // header can say why instead of a bare `failed`. Captured BEFORE the report is moved
+            // into the completion notification below; the clone only happens on the error path.
+            let fail_detail = is_error.then(|| report.clone());
             // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
             // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
             // reversing these two would let the driver wake, find nothing, and sleep past the
@@ -232,7 +236,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             });
             // #319: the tree row closes at the same join that fires `SubagentStop`.
             if let Some(tree) = tree {
-                tree.subagent_finished(&job.handle.id, !is_error);
+                tree.subagent_finished(&job.handle.id, !is_error, fail_detail.as_deref());
             }
             // #303 S1: close the registry entry the dispatch opened — a background child that
             // never joins would hold the worker cap down forever.

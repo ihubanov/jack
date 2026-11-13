@@ -105,6 +105,24 @@ pub enum ContentBlock {
         /// Whether the tool reported failure.
         is_error: bool,
     },
+    /// An image the **model** receives inline in a user message (#561).
+    ///
+    /// This exists for exactly one path: MCP **sampling**. A server may ask the client's model to
+    /// look at a picture — Squire hands over a captcha grid — and the picture has to travel beside
+    /// the text of a user message. A tool *result* already carries images as raw JSON in
+    /// [`Self::ToolResult::content`] (#94) and needs no variant of its own; a user message has no
+    /// such escape hatch, so without this arm an image-bearing sampling request could only be
+    /// **dropped**, which the no-silent-truncation rule forbids.
+    ///
+    /// Inline bytes only. A referenced URL would need a fetch inside the adapter, and an adapter
+    /// that quietly fetched a third-party host would be an egress the operator never approved —
+    /// so a URL-bearing sampling block is refused one layer up, by name, rather than carried here.
+    Image {
+        /// The base64 payload, verbatim as the server sent it.
+        data: String,
+        /// The MIME type of that payload (`image/png`, `image/jpeg`, …).
+        media_type: String,
+    },
     /// A typed Jack resume event (#328), carried by the transcript beside the human-readable
     /// marker text the model sees.
     ///

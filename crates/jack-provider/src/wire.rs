@@ -151,6 +151,13 @@ fn block_json(block: &ContentBlock) -> Option<Value> {
             "content": tool_result_content(content),
             "is_error": is_error,
         })),
+        // #561: an inline image in a USER message (an MCP sampling request). The Messages wire
+        // takes it as a `base64` source. Only the sampling path builds this block — a tool result
+        // carries its images inside `content` instead (#94) — so nothing else reaches here.
+        ContentBlock::Image { data, media_type } => Some(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": media_type, "data": data },
+        })),
         // #328: a typed resume event is transcript-only — the model never sees it, exactly like
         // `tool_use_result` above.
         ContentBlock::Event(_) => None,

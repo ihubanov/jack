@@ -138,6 +138,12 @@ mod worktree_gc;
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
 mod shell_jobs;
+// #561: the sampling host — the `jack-mcp` `SamplingHandler` implementation that answers an MCP
+// server's `sampling/createMessage` on the session's own provider, model, and budget. Compiled
+// with the turn: without a provider there is nothing to answer with, and the seam stays
+// uninstalled so a request is refused by name.
+#[cfg(feature = "live-transport")]
+mod sampling_host;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
 /// string. Legacy vendor-model fallbacks are not consulted (#153 class 2).
@@ -253,6 +259,12 @@ fn provider_replay(name: &str, file: &std::path::Path) -> ExitCode {
             jack_provider::ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
                 json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error })
             }
+            // #561: an inline image block. Only a sampling answer builds one, and this diagnostic
+            // path reads a provider turn, so it is unreachable here — emitted faithfully anyway so
+            // an unexpected block is never silently null.
+            jack_provider::ContentBlock::Image { data, media_type } => json!({
+                "type": "image", "source": { "type": "base64", "media_type": media_type, "data": data }
+            }),
             // #328: typed resume events are transcript-only; a provider turn never carries one,
             // so this arm is unreachable on this diagnostic path.
             jack_provider::ContentBlock::Event(_) => Value::Null,
@@ -440,6 +452,16 @@ struct Cli {
     /// Stop the run after this many turns (default: unbounded).
     #[arg(long = "max-turns", value_name = "n")]
     max_turns: Option<u32>,
+
+    // #329: OPT-IN wall-clock bound on a `-p` run, sibling of `--max-turns` and its twin in
+    // intent: absent — the shipped default — the run is unbounded, so the R5 contract ("Ctrl-C is
+    // the operator's escape", `turn.rs`) and every existing invocation keep the behaviour they
+    // have today. HIDDEN like the other test-only surfaces (#56) because no observation pins it: it
+    // is Jack's own escape for a driven deployment, and an unobserved flag must not enter `--help`
+    // (the §3 surface is pinned). A run that hits the bound is a FAILURE and exits non-zero — an
+    // elapsed deadline is not an answer.
+    #[arg(long = "timeout", value_name = "secs", hide = true)]
+    timeout: Option<u32>,
 
     // #277: the state surface `--max-turns` is read back from, sibling of `--dump-effort`. Hidden,
     // test-only: it proves the flag resolves without a live model.
@@ -1432,7 +1454,16 @@ async fn run(cli: Cli) -> ExitCode {
             None
         };
         if let Some(parent) = parent {
-            let _ = std::fs::create_dir_all(parent);
+            // #329 item 5: the cause must reach the user. Swallowing this leaves every later
+            // `debug::line` write failing with a bare "No such file or directory" and no statement of
+            // WHY the directory could not be made (a permission, a full disk, a file in the way). The
+            // run continues — a debug sink is diagnostics, not the work — but it says so.
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "warning: could not create the debug-log directory {}: {err}",
+                    parent.display()
+                );
+            }
         }
         let filter = cli
             .debug
@@ -1475,7 +1506,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is
-    // not dispatched here: it rides into the interactive agent's config, where the release runs.
+    // NOT among them: it does not dispatch a dump here, it rides into the agent's config — on all
+    // three launch paths (`--resident-stats` is read at the held and `-p` `Launch` sites and at
+    // `interactive::run_interactive`) — where the release runs.
     if cli.dump_effort {
         return dump::dump_effort(&effort, cli.json);
     }
@@ -1715,11 +1748,32 @@ async fn run(cli: Cli) -> ExitCode {
     // the TTL; each refresh re-checks the pane first. A no-op (returns `None`) outside a herdr
     // pane, and never a reason to refuse a launch. The handle lives until `run` returns, which is
     // what removes the socket.
-    let _herdr = herdr_launch::attach(&plan.id);
+    //
+    // #350: scheme A is advertised only when this launch will actually publish the `stream-json`
+    // messages it carries. Two conditions, both necessary:
+    //   * `--output-format stream-json` — the only format whose lines ARE whole `stream-json`
+    //     messages, the exact `frame.msg` shape §10.1 pins;
+    //   * a path that emits them — held mode (which REQUIRES that format, validated above) or
+    //     `-p`. The interactive TUI renders through its own seam and never calls the emitter, so
+    //     it advertises scheme B alone rather than promising a stream nothing would write to.
+    //
+    // #350: a build WITHOUT the live transport cannot run a turn at all — both branches below
+    // refuse with "compiled without the live provider transport" — so it can never publish a
+    // line. Advertising scheme A there would be the original defect under a new name: the client
+    // completes the handshake and then waits on a session that has already exited. `cfg!` keeps
+    // this `false` in that build without leaving a dead `held` behind.
+    let serve_stream = cfg!(feature = "live-transport")
+        && format == "stream-json"
+        && (cli.input_format.as_deref() == Some("stream-json") || cli.prompt.is_some());
+    let _herdr = herdr_launch::attach(&plan.id, serve_stream);
     // #531: the lifecycle handle. Read here, unconditionally, so the accessor is live on every
     // build; the leading underscore keeps a build without the interactive/held paths warning-free.
     // `None` outside a herdr pane. Dropping `_herdr` reports the final `unknown`.
     let _herdr_state = _herdr.as_ref().map(herdr_launch::Advertisement::state);
+    // #350: the stream publisher, when one was advertised. Held for the session's lifetime.
+    let _herdr_stream = _herdr
+        .as_ref()
+        .and_then(herdr_launch::Advertisement::publisher);
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
@@ -1751,8 +1805,10 @@ async fn run(cli: Cli) -> ExitCode {
                     fallback_model: cli.fallback_model.as_deref(),
                     resident_stats: cli.resident_stats,
                     max_turns: cli.max_turns,
+                    timeout: cli.timeout,
                     plugin_dirs: &roots,
                     herdr: _herdr_state,
+                    herdr_stream: _herdr_stream.as_ref(),
                 },
             )
             .await;
@@ -1908,8 +1964,10 @@ async fn run(cli: Cli) -> ExitCode {
                 fallback_model: cli.fallback_model.as_deref(),
                 resident_stats: cli.resident_stats,
                 max_turns: cli.max_turns,
+                timeout: cli.timeout,
                 plugin_dirs: &roots,
                 herdr: _herdr_state,
+                herdr_stream: _herdr_stream.as_ref(),
             },
         )
         .await
@@ -1967,6 +2025,12 @@ fn announce_interactive_ignores(cli: &Cli) {
     }
     if cli.fallback_model.is_some() {
         eprintln!("ignored: --fallback-model applies to print and held sessions only");
+    }
+    // #329: the bound is armed by the `-p` driver, which is the path that ends by itself. An
+    // interactive session ends when the user leaves it, so a wall-clock bound would mean a cap on
+    // how long someone may work — silence here would be the same defect this issue is about.
+    if cli.timeout.is_some() {
+        eprintln!("ignored: --timeout applies to print sessions only");
     }
 }
 

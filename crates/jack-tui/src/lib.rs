@@ -388,6 +388,13 @@ pub enum UiEvent {
         agent_id: String,
         /// Whether the child run succeeded.
         ok: bool,
+        /// Why a failed child failed, in one plain-English line (#295 U3, one layer out).
+        ///
+        /// The join has always known this — `run_child_for_report` returns the `Err`, and
+        /// `subagent_error` renders it — but only `run.is_ok()` crossed the seam, so the header
+        /// could say nothing but `failed`. `None` on success and wherever no reason was
+        /// captured, so a healthy child's header reads exactly as it did before this field.
+        detail: Option<String>,
     },
     /// A sub-agent's model loop has stopped (#433): it will ask the model nothing further, but
     /// the dispatcher's `AgentFinished` — the row's outcome — cannot fire until the child's §13

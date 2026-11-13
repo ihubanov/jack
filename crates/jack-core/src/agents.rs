@@ -1361,6 +1361,38 @@ where
 /// to the teammate inbox exactly as it does for a name this session never spawned.
 const CONTINUABLE_AGENTS: usize = 8;
 
+/// #564: how many **bytes** of continuable child transcripts this session keeps alive.
+///
+/// `CONTINUABLE_AGENTS` bounds how MANY named spawns survive; it says nothing about how BIG they
+/// are. A child that surveyed a large tree keeps every tool result it saw, and `record` is called
+/// with a **clone** of the transcript the child ended on — so eight entries can hold far more than
+/// their count suggests, and the count bound alone would never evict any of them.
+///
+/// The byte budget is the second bound: a session stays continuable up to a size, not just up to a
+/// count. It is deliberately generous, and the LAST entry is never evicted for size — a single
+/// large spawn stays addressable, which is what `SendMessage` to that name needs.
+const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
+/// The bytes one continuable child holds, measured the same way the resident fold measures a live
+/// transcript.
+fn one_entry_bytes(agent: &SpawnedAgent) -> usize {
+    match agent {
+        SpawnedAgent::Idle { messages, .. } => jack_dynmem::retained_payload_bytes(
+            messages,
+            jack_dynmem::DEFAULT_RESIDENT_STUB_HEAD_BYTES,
+        ),
+        SpawnedAgent::Busy => 0,
+    }
+}
+
+/// The bytes every currently-continuable child holds together.
+fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
+    entries
+        .iter()
+        .map(|(_, agent)| one_entry_bytes(agent))
+        .sum()
+}
+
 /// The named spawns this session can continue (#420).
 ///
 /// The captured `Agent` description promises two separate behaviours a lead must not confuse:
@@ -1408,16 +1440,34 @@ impl SpawnedAgents {
     /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
     /// newest spawn is the one a bare name addresses.
     pub fn record(&self, name: &str, child: Agent, messages: Vec<Message>) {
+        self.record_within(name, child, messages, MAX_RETAINED_BYTES);
+    }
+
+    /// [`Self::record`] with an explicit byte budget, so a test can prove the budget without
+    /// allocating the shipping 32 MiB.
+    fn record_within(&self, name: &str, child: Agent, messages: Vec<Message>, max_bytes: usize) {
         let mut entries = self.entries.lock_ok();
         entries.retain(|(existing, _)| existing != name);
-        entries.push((
+        let entry = (
             name.to_owned(),
             SpawnedAgent::Idle {
                 child: Arc::new(child),
                 messages,
             },
-        ));
-        if entries.len() > CONTINUABLE_AGENTS {
+        );
+        // A single spawn larger than the whole budget is not kept continuable at all. Recording it
+        // first would evict every older spawn that DOES fit, to make room for one the budget cannot
+        // hold anyway. Its report already reached the lead; what is lost is `SendMessage`-by-name,
+        // which the caller already scores as "not one of this session's children".
+        if one_entry_bytes(&entry.1) > max_bytes {
+            return;
+        }
+        entries.push(entry);
+        // Evict oldest-first until BOTH bounds hold. The entry just pushed is never evicted: it fits
+        // (the check above), and a bare name addresses it.
+        while entries.len() > CONTINUABLE_AGENTS
+            || (entries.len() > 1 && retained_bytes(&entries) > max_bytes)
+        {
             entries.remove(0);
         }
     }
@@ -1603,6 +1653,10 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// runner built without a session — tests, embedders), and every name then behaves exactly as
     /// before.
     spawned: Option<Arc<SpawnedAgents>>,
+    /// #564: the memory ceiling this runner enforces. `None` (the default, and every shipping
+    /// path) reads the process's real ceiling via [`crate::mem_ceiling::evaluate`]; a test pins a
+    /// verdict here so the gate is provable without mutating the process environment.
+    ceiling: Option<crate::mem_ceiling::Ceiling>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1618,7 +1672,16 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             tasks: None,
             observer: None,
             spawned: None,
+            ceiling: None,
         }
+    }
+
+    /// #564: pin the memory-ceiling verdict for this runner (tests only). A shipping runner
+    /// leaves this `None` and reads the process's real ceiling at each spawn.
+    #[must_use]
+    pub fn with_ceiling(mut self, ceiling: crate::mem_ceiling::Ceiling) -> Self {
+        self.ceiling = Some(ceiling);
+        self
     }
 
     /// Keep named spawns addressable (#420): hand the **same** registry to the
@@ -1683,6 +1746,27 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
 #[async_trait]
 impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
     async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        // #564: a session already at its operator ceiling must not multiply itself. Both spawn
+        // paths (foreground here, background below) funnel through this one check, so a runaway
+        // session is stopped at the same boundary whichever kind of child it is trying to make.
+        let ceiling = self.ceiling.unwrap_or_else(crate::mem_ceiling::evaluate);
+        if let Some(refusal) = ceiling.refusal() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        if let Some(warning) = ceiling.warning() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&warning);
+            }
+        }
         if spec.run_in_background {
             return self.spawn_background(spec);
         }
@@ -1757,7 +1841,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Err(err) => subagent_error(err),
         };
         if let Some(observer) = &self.observer {
-            observer.subagent_finished(&agent_id, run.is_ok());
+            // #295 U3, one layer out: on a failed run `last_message` IS the `subagent_error`
+            // text, so hand it on instead of the bare bool. A successful run passes `None` —
+            // its `last_message` is the child's report, which is not a failure reason and must
+            // not be stored as one.
+            let detail = run.is_err().then_some(last_message.as_str());
+            observer.subagent_finished(&agent_id, run.is_ok(), detail);
         }
         if let Some(hooks) = &self.hooks {
             hooks.stop(
@@ -1916,10 +2005,12 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             // registered `Running` above), the tree row is closed, and `SubagentStop` fires — a
             // `SubagentStart` with no matching stop is the phantom in hook terms.
             self.finish_task(&handle.id, crate::tasks::TaskStatus::Failed);
-            if let Some(observer) = &self.observer {
-                observer.subagent_finished(&handle.id, false);
-            }
             let note = format!("background subagent failed to start: {err}");
+            if let Some(observer) = &self.observer {
+                // #295 U3, one layer out: the reason is built just above, so the header can say
+                // why the child never started instead of a bare `failed`.
+                observer.subagent_finished(&handle.id, false, Some(note.as_str()));
+            }
             if let Some(hooks) = &self.hooks {
                 hooks.stop(&handle.id, agent_type, None, &note);
             }
@@ -2850,6 +2941,119 @@ mod tests {
         }
     }
 
+    /// #564: at the memory ceiling, the spawn is REFUSED — and the proof is that the factory is
+    /// never called. A child that was built and then silently dropped would still have paid for its
+    /// construction, which is the cost the ceiling exists to avoid.
+    ///
+    /// The ceiling is pinned through [`SubagentRunner::with_ceiling`] rather than by setting
+    /// `JACK_MEMORY_CEILING_MIB`: the process environment is global and the parallel test harness
+    /// shares it, so a raw write would change the verdict for every concurrent spawn test.
+    #[tokio::test]
+    async fn a_spawn_at_the_memory_ceiling_is_refused_and_builds_no_child() {
+        let factory = |_spec: &SubagentSpec| -> Agent {
+            panic!("the ceiling must refuse BEFORE the child factory runs");
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Refuse {
+                rss_mib: 14_000,
+                ceiling_mib: 4096,
+            },
+        ));
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                // The lead still gets to answer after reading the refusal, so the turn ends
+                // normally rather than looking like a transport failure.
+                .with_script(text_turn("the spawn was refused")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        // user → assistant(Agent tool_use) → user(tool_result = refusal) → assistant
+        assert_eq!(result.messages.len(), 4);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    is_error,
+                    "a refused spawn is an error result, not a silent success"
+                );
+                // `content` is the wire shape (`Value`); a refusal is plain text, so read it as
+                // such rather than depending on how the block happens to be serialised.
+                let text = content.as_str().unwrap_or_default();
+                assert!(text.contains("14000 MiB"), "{text}");
+                assert!(text.contains("4096 MiB"), "{text}");
+                assert!(
+                    text.contains(crate::mem_ceiling::MEM_CEILING_ENV),
+                    "the refusal names the knob: {text}"
+                );
+                assert!(text.contains("No child was started"), "{text}");
+            }
+            other => panic!("expected the refusal as a tool result, got {other:?}"),
+        }
+    }
+
+    /// #564: a warning does NOT block the spawn — the child runs and answers normally.
+    #[tokio::test]
+    async fn a_spawn_over_the_warn_line_still_runs() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Warn {
+                rss_mib: 3_600,
+                ceiling_mib: 4096,
+            },
+        ));
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("found it")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "a warning must not fail the spawn");
+                assert_eq!(content, "the bug is on line 7");
+            }
+            other => panic!("expected the child's report, got {other:?}"),
+        }
+    }
+
     /// #441: drive `provider` as a bounded child with `cap` tool calls allowed, and return the
     /// `Agent` tool's result for the spawn.
     ///
@@ -3263,6 +3467,87 @@ mod tests {
         assert_eq!(text_of(&fresh[0].messages[0]), "find the lexer again");
     }
 
+    /// #564: a spawn whose transcript alone exceeds the byte budget is NOT kept continuable, and
+    /// keeping it must not cost the older spawns that do fit.
+    ///
+    /// This is the finalisation-side accumulator: `record` is handed a **clone** of the transcript
+    /// the child ended on, so an oversized child is held twice (its own run, plus this copy) for as
+    /// long as it stays continuable. The count bound alone never evicts it.
+    #[test]
+    fn an_oversized_spawn_is_dropped_without_evicting_the_spawns_that_fit() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        spawned.record_within(
+            "small",
+            stub_child(),
+            vec![tool_result_message(4 * 1024)],
+            budget,
+        );
+
+        // 8x the whole budget: unaffordable on its own.
+        spawned.record_within(
+            "huge",
+            stub_child(),
+            vec![tool_result_message(budget * 8)],
+            budget,
+        );
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["small"],
+            "the unaffordable spawn is not kept, and the spawn that fits is untouched"
+        );
+    }
+
+    /// #564: several affordable spawns that together exceed the budget evict oldest-first, and the
+    /// newest stays addressable — a bare name points at it.
+    #[test]
+    fn the_byte_budget_evicts_oldest_first_and_keeps_the_newest() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        for name in ["a", "b", "c"] {
+            spawned.record_within(
+                name,
+                stub_child(),
+                vec![tool_result_message(30 * 1024)],
+                budget,
+            );
+        }
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        // Two 30 KiB entries fit; the third pushes the total over, so the oldest leaves.
+        assert_eq!(names, vec!["b", "c"]);
+        assert!(
+            retained_bytes(&entries) <= budget,
+            "the survivor set is within the budget"
+        );
+    }
+
+    fn stub_child() -> Agent {
+        Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            crate::AgentConfig::default(),
+        )
+    }
+
+    /// A transcript holding one tool result of `bytes` bytes — the payload shape the resident fold
+    /// measures, so the budget arithmetic in these tests is the shipping arithmetic.
+    fn tool_result_message(bytes: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: serde_json::Value::String("x".repeat(bytes)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }
+    }
+
     /// Records the observer calls a live tree would receive (#319).
     #[derive(Default)]
     struct TreeLog(std::sync::Mutex<Vec<String>>);
@@ -3295,8 +3580,11 @@ mod tests {
         fn subagent_tool(&self, id: &str, call_id: &str, name: &str, _input: &Value) {
             self.0.lock_ok().push(format!("tool:{id}:{call_id}:{name}"));
         }
-        fn subagent_finished(&self, id: &str, ok: bool) {
-            self.0.lock_ok().push(format!("finish:{id}:{ok}"));
+        fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
+            match detail {
+                Some(reason) => self.0.lock_ok().push(format!("finish:{id}:{ok}:{reason}")),
+                None => self.0.lock_ok().push(format!("finish:{id}:{ok}")),
+            }
         }
         fn subagent_settled(&self, id: &str, ok: bool) {
             self.0.lock_ok().push(format!("sub-settle:{id}:{ok}"));

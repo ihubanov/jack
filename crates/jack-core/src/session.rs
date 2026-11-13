@@ -875,6 +875,12 @@ fn block_to_wire(block: &ContentBlock) -> Value {
             }
             obj
         }
+        // #561: an inline image in a sampling request. Persisted in the Messages shape, so a
+        // resumed transcript replays the exact block the model saw.
+        ContentBlock::Image { data, media_type } => json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": media_type, "data": data },
+        }),
         // #328: a typed resume event is additive transcript data. An older reader skips the
         // unknown block type (`block_from_wire`'s `_ => None`), so it never breaks resume.
         ContentBlock::Event(event) => {
@@ -919,6 +925,20 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
+        // #561: an inline sampling image, stored in the Messages shape. Both spellings of the
+        // MIME key are accepted, exactly as the sampling parser accepts them.
+        "image" => {
+            let source = value.get("source")?;
+            Some(ContentBlock::Image {
+                data: source.get("data").and_then(Value::as_str)?.to_string(),
+                media_type: source
+                    .get("media_type")
+                    .or_else(|| source.get("mimeType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png")
+                    .to_string(),
+            })
+        }
         // #328: a typed resume event. `TranscriptEvent` is serde-tagged, so the stored object is
         // the event's own fields plus `type`.
         "jack_event" => {

@@ -3,9 +3,32 @@
 //! Implements [`McpTransport`] over a child process's stdin/stdout, exactly as the M0 spec
 //! records (`docs/spec/mcp/mcp-client.md` §2): the client spawns the server and writes/reads
 //! one JSON object per line. Requests are correlated to responses by `id`; a background task
-//! reads the server's stdout and routes each response to the waiting caller. Notifications
-//! (frames without an `id`) are read and ignored for now (server→client requests/notifications
-//! are marked *not established*, spec §7).
+//! reads the server's stdout and routes each response to the waiting caller.
+//!
+//! # Inbound requests (#561): the server asks the client
+//!
+//! Until #561 this was a **caller only**: a frame with an `id` the client never registered was
+//! dropped, and a frame without one was ignored, so a server→client request
+//! (`{"jsonrpc":"2.0","id":<n>,"method":"sampling/createMessage","params":{…}}`) was silently
+//! swallowed and the server waited forever. The reader now classifies every frame:
+//!
+//! | `method` | `id` | what it is | action |
+//! |---|---|---|---|
+//! | absent | present | a **response** to one of our requests | route to the waiting caller |
+//! | present | present | a **request from the server** | dispatch (see below), answer on this transport |
+//! | present | absent | a notification | ignored (§7's other cases remain unestablished) |
+//! | absent | absent | malformed | ignored, not fatal |
+//!
+//! The only server→client request Jack answers is **`sampling/createMessage`** (#561), through the
+//! caller-supplied [`SamplingHandler`]. This is Jack **DESIGN**, not an observation: the sampled
+//! exchange was never captured in either direction (`docs/spec/mcp/mcp-client.md` §7). An unknown
+//! method answers JSON-RPC `-32601`, so a server that asks for `roots/list` or `elicitation/create`
+//! learns Jack does not serve it instead of hanging.
+//!
+//! The dispatch runs as a **separate task on this transport's own runtime**, never inline in the
+//! read loop: a model call takes seconds, and the same connection must keep routing the responses
+//! for the tool calls already in flight. The answer is written through the same `jobs` queue as
+//! every other frame, so there is one writer and no interleaving.
 //!
 //! # The transport owns its runtime (#392)
 //!
@@ -39,6 +62,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
+use crate::sampling::{result_frame, SamplingError, SamplingHandler, SamplingRequest};
 use crate::{McpError, McpTransport};
 
 /// One unit of work handed to the transport's own runtime thread.
@@ -65,10 +89,33 @@ pub struct StdioTransport {
 impl StdioTransport {
     /// Spawn `command args…` and speak JSON-RPC on its stdin/stdout.
     ///
+    /// Answers `sampling/createMessage` through the **process-wide** handler installed by
+    /// [`crate::sampling::install`] (#561), if any. A session installs it once at startup, so every
+    /// server it later spawns — from `--mcp-config`, a built-in, or a plugin manifest — answers
+    /// sampling without the connect path threading an extra parameter through its callers. With
+    /// none installed a server that asks is **refused by name** rather than left waiting.
+    ///
     /// # Errors
     ///
     /// [`McpError::Transport`] if the process cannot be spawned or its pipes are unavailable.
     pub fn spawn(command: &str, args: &[String]) -> Result<Self, McpError> {
+        Self::spawn_with_handler(command, args, crate::sampling::installed())
+    }
+
+    /// Spawn `command args…` and answer its `sampling/createMessage` through `handler` (#561).
+    ///
+    /// The handler is resolved **once, at spawn** and passed by handle, exactly as the judge path
+    /// resolves its transport: `jack-mcp` never learns what a model is, so the caller that owns a
+    /// provider supplies the answer here.
+    ///
+    /// # Errors
+    ///
+    /// [`McpError::Transport`] if the process cannot be spawned or its pipes are unavailable.
+    pub fn spawn_with_handler(
+        command: &str,
+        args: &[String],
+        handler: Option<Arc<dyn SamplingHandler>>,
+    ) -> Result<Self, McpError> {
         // Built here — on the caller's thread — so a failure to spawn the child is reported
         // *synchronously*, as callers expect ("a missing `npx` reads as such"). It is then moved
         // to the transport's own thread, where it stays for the transport's whole life.
@@ -92,6 +139,9 @@ impl StdioTransport {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
         let (jobs, incoming) = mpsc::unbounded_channel();
         let routed = pending.clone();
+        // The reader needs its own sender: a sampling answer is produced by the reader's own task
+        // and written back through the one writer, so it is queued exactly like any other frame.
+        let writer = jobs.clone();
 
         // Hand the runtime to the thread rather than capturing it in the closure: if the OS
         // refuses the thread, std drops the closure right here, in the caller's async context —
@@ -106,7 +156,18 @@ impl StdioTransport {
                     .expect("runtime hand-off lock")
                     .take()
                     .expect("runtime handed to exactly one thread");
-                serve(runtime, child, stdin, stdout, incoming, routed);
+                serve(
+                    runtime,
+                    child,
+                    Wire {
+                        inbox: incoming,
+                        stdin,
+                        stdout,
+                        pending: routed,
+                        writer,
+                    },
+                    handler,
+                );
             });
         let thread = match thread {
             Ok(thread) => thread,
@@ -175,14 +236,56 @@ fn spawn_child(
 ///
 /// Everything that touches the pipes runs inside `runtime.block_on`, so the I/O driver that
 /// serves them is this runtime — never a caller's turn.
+///
+/// # The inbound side (#561)
+///
+/// The reader classifies each frame rather than assuming it is a response:
+///
+/// - **no `method`** → a response to one of our requests; route it to the waiting `oneshot`. An
+///   unknown id is dropped (it is a response to a request we already abandoned).
+/// - **`method` + `id`** → a **request from the server**. `sampling/createMessage` is dispatched to
+///   the handler on a task of its own and answered through the same `jobs` writer; every other
+///   method answers `-32601` so a server asking for `roots/list` or `elicitation/create` learns
+///   Jack does not serve it instead of waiting forever.
+/// - **`method`, no `id`** → a notification; ignored (the other §7 cases stay unestablished).
+///
+/// Dispatch is a separate task on **this** runtime, not inline in the loop: a model call takes
+/// seconds, and the same connection must keep correlating the tool-call responses that are in
+/// flight while the server waits on its sampling answer.
+/// The five handles that make up one transport's wire, grouped so [`serve`] takes them as one
+/// argument rather than five adjacent ones (#561).
+///
+/// They always travel together and are meaningless apart: the receiver of queued writes, the two
+/// pipes, the response correlator every writer must be able to fill, and the sender the reader
+/// uses to queue its own frames. Passing them bundled also documents the invariant that there is
+/// **one** writer for this transport — `writer` is a clone of the sender `inbox` is drained from.
+struct Wire {
+    /// Writes queued by this transport's callers, drained on the runtime in `serve`.
+    inbox: mpsc::UnboundedReceiver<Job>,
+    /// The child's stdin, written under an async lock by the single writer loop.
+    stdin: ChildStdin,
+    /// The child's stdout, read by the reader task.
+    stdout: ChildStdout,
+    /// In-flight requests, keyed by id, completed by the reader when their response arrives.
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    /// A sender for the same queue `inbox` drains, held by the reader so a sampling answer is
+    /// written through the one writer instead of racing a second one onto the pipe.
+    writer: mpsc::UnboundedSender<Job>,
+}
+
 fn serve(
     runtime: tokio::runtime::Runtime,
     child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-    mut jobs: mpsc::UnboundedReceiver<Job>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    wire: Wire,
+    handler: Option<Arc<dyn SamplingHandler>>,
 ) {
+    let Wire {
+        mut inbox,
+        stdin,
+        stdout,
+        pending,
+        writer,
+    } = wire;
     runtime.block_on(async move {
         // Held for the whole loop: dropping it would end the server the transport speaks to.
         let _child = child;
@@ -193,17 +296,57 @@ fn serve(
                 let Ok(frame) = serde_json::from_str::<Value>(&line) else {
                     continue; // a non-JSON line is ignored, not fatal
                 };
-                if let Some(id) = frame.get("id").and_then(Value::as_u64) {
-                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                        let _ = tx.send(frame);
+                let id = frame.get("id");
+                match (frame.get("method").and_then(Value::as_str), id) {
+                    // A request FROM the server (#561).
+                    (Some(method), Some(id)) => {
+                        let id = id.clone();
+                        let method = method.to_string();
+                        let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                        let writer = writer.clone();
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            let reply = answer_request(&method, params, handler).await;
+                            let body = match reply {
+                                Reply::Ok(result) => json!({ "result": result }),
+                                Reply::Err(error) => json!({ "error": error }),
+                            };
+                            let mut object = serde_json::Map::new();
+                            object.insert("jsonrpc".into(), Value::String("2.0".into()));
+                            object.insert("id".into(), id);
+                            for (k, v) in body.as_object().cloned().unwrap_or_default() {
+                                object.insert(k, v);
+                            }
+                            let mut line = serde_json::to_string(&Value::Object(object))
+                                .unwrap_or_else(|e| {
+                                    // An answer that cannot be encoded must still let the server
+                                    // stop waiting: say so on the same id.
+                                    format!(
+                                        "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32603,\"message\":\"encode sampling answer: {e}\"}}}}"
+                                    )
+                                });
+                            line.push('\n');
+                            let (done, _waited) = oneshot::channel();
+                            let _ = writer.send(Job::Write { line, done });
+                        });
                     }
+                    // A notification (no id): ignored.
+                    (Some(_), None) => {}
+                    // A response to one of our requests.
+                    (None, Some(id)) => {
+                        let Some(id) = id.as_u64() else { continue };
+                        if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                            let _ = tx.send(frame);
+                        }
+                    }
+                    // Neither a method nor an id: malformed, not fatal.
+                    (None, None) => {}
                 }
-                // Frames without an id (notifications) are ignored for now (§7).
             }
         });
 
         let stdin = AsyncMutex::new(stdin);
-        while let Some(job) = jobs.recv().await {
+        while let Some(job) = inbox.recv().await {
             match job {
                 Job::Write { line, done } => {
                     let mut pipe = stdin.lock().await;
@@ -219,6 +362,66 @@ fn serve(
             }
         }
     });
+}
+
+/// The framed outcome of answering one server→client request (#561).
+///
+/// Kept as a two-armed type rather than a bare `Value` so the caller builds a **correct** JSON-RPC
+/// frame: a success populates `result`, a failure populates `error`, and neither can be mistaken
+/// for the other.
+enum Reply {
+    /// A successful answer: the `result` payload.
+    Ok(Value),
+    /// A failure: the `error` object (`code` + `message`).
+    Err(Value),
+}
+
+/// Answer one server→client request (#561).
+///
+/// `sampling/createMessage` is the only method Jack serves. Everything else answers JSON-RPC
+/// `-32601`, so a server that asks for `roots/list` or `elicitation/create` learns Jack does not
+/// serve it instead of waiting forever on a request nobody will answer.
+///
+/// The handler is **synchronous** (a model call is blocking work) and is run on tokio's blocking
+/// pool, so the reader task and the response correlator keep running while the model answers.
+async fn answer_request(
+    method: &str,
+    params: Value,
+    handler: Option<Arc<dyn SamplingHandler>>,
+) -> Reply {
+    if method != crate::sampling::SAMPLING_METHOD {
+        return Reply::Err(json!({
+            "code": -32601,
+            "message": format!(
+                "jack does not serve `{method}`; it answers only `{}`",
+                crate::sampling::SAMPLING_METHOD
+            ),
+        }));
+    }
+    let Some(handler) = handler else {
+        return Reply::Err(
+            SamplingError::Refused(
+                "this transport was started without a sampling handler, so no model is available \
+                 to answer"
+                    .into(),
+            )
+            .to_rpc_error(),
+        );
+    };
+    let request = match SamplingRequest::parse(&params) {
+        Ok(request) => request,
+        Err(why) => return Reply::Err(SamplingError::Refused(why).to_rpc_error()),
+    };
+    let answered = tokio::task::spawn_blocking(move || handler.sample(request)).await;
+    match answered {
+        Ok(Ok(result)) => Reply::Ok(result_frame(&result)),
+        Ok(Err(err)) => Reply::Err(err.to_rpc_error()),
+        // The blocking task panicked (a bug in the handler, not in the request). Say so on the
+        // server's id rather than leaving it waiting.
+        Err(join) => Reply::Err(
+            SamplingError::Failed(format!("the sampling handler panicked: {join}")).to_rpc_error(),
+        ),
+    }
 }
 
 #[async_trait]

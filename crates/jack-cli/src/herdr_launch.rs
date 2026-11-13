@@ -33,8 +33,12 @@ pub struct Advertisement {
     /// #531: the lifecycle reporter. Dropped first so its final `unknown` is queued before the
     /// socket disappears.
     state: StateHandle,
-    /// Kept for its `Drop`: removing the advertised socket file at process exit.
-    _server: Server,
+    /// Whether scheme A was advertised — i.e. whether `server`'s producer is actually served
+    /// (#350). `false` for a launch that cannot publish, which advertises scheme B only.
+    stream: bool,
+    /// Kept for its `Drop`: removing the advertised socket file at process exit. Also the bind a
+    /// publishing session reaches through [`Self::publisher`].
+    server: Server,
 }
 
 impl Advertisement {
@@ -42,6 +46,45 @@ impl Advertisement {
     #[must_use]
     pub fn state(&self) -> &StateHandle {
         &self.state
+    }
+
+    /// The publish handle for the advertised stream (#350). `None` when this launch did not
+    /// advertise one, so a caller never holds a producer it cannot serve.
+    #[must_use]
+    pub fn publisher(&self) -> Option<StreamPublisher> {
+        self.stream
+            .then(|| StreamPublisher::new(self.server.producer()))
+    }
+}
+
+/// Publishes this session's `stream-json` messages as herdr `frame`s (#350).
+///
+/// `pane-protocol.md` §5/§10.1: `frame.msg` is **one whole `stream-json` message, verbatim** — so
+/// this publishes the very line the CLI already emits, with no re-shaping. That is what makes the
+/// advertised stream real: before this, the launch promoted a socket that nothing ever wrote to,
+/// and a client that followed §4–§6 exactly got `ready` and then waited for the session's lifetime.
+// The only caller is `turn`, which is `#[cfg(feature = "live-transport")]`. In a build without
+// that feature nothing reads `producer` or calls `publish_line`, and `-D warnings` (CI's clippy)
+// makes that an error rather than a note. This is not "unused code": the type is inert but kept
+// whole so the emit path and the advertise decision live in one place. The allow is scoped to
+// exactly that build, so genuine dead code is still caught wherever a stream CAN be served.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+pub struct StreamPublisher {
+    producer: jack_herdr::server::Producer,
+}
+
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+impl StreamPublisher {
+    fn new(producer: jack_herdr::server::Producer) -> Self {
+        Self { producer }
+    }
+
+    /// Publish one emitted `stream-json` line as a `frame`. A line that does not parse is not a
+    /// message and is skipped rather than published as garbage.
+    pub fn publish_line(&self, line: &str) {
+        if let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) {
+            self.producer.publish(msg, None);
+        }
     }
 }
 
@@ -81,14 +124,17 @@ impl std::fmt::Display for Failure {
 
 /// Advertise this pane on launch, if we are inside one.
 ///
+/// `serve_stream` says whether this session will actually publish the `stream-json` messages the
+/// stream carries (#350). Only then is scheme A advertised: the transport is served, not promised.
+///
 /// Outside herdr — neither variable set — this is a silent `None`: a plain launch must not grow a
 /// stderr line, whose byte-exact shape is part of the shipped contract. When EITHER variable is
 /// present the failure is named on stderr, because that launch was supposed to advertise.
 #[must_use]
-pub fn attach(session: &str) -> Option<Advertisement> {
+pub fn attach(session: &str, serve_stream: bool) -> Option<Advertisement> {
     let pane = env_nonempty("HERDR_PANE_ID");
     let bin = env_nonempty("HERDR_BIN_PATH");
-    match attach_with(pane, bin, session, socket_path()) {
+    match attach_with(pane, bin, session, socket_path(), serve_stream) {
         Ok(ad) => ad,
         Err(failure) => {
             // The ONLY write to stderr on this path, so "one line" is one call.
@@ -108,12 +154,15 @@ fn attach_with(
     bin: Option<String>,
     session: &str,
     sock: PathBuf,
+    serve_stream: bool,
 ) -> Result<Option<Advertisement>, Failure> {
     match (pane, bin) {
         (None, None) => Ok(None),
         (None, Some(_)) => Err(Failure::NoPane),
         (Some(_), None) => Err(Failure::NoBin),
-        (Some(pane), Some(bin)) => launch(pane, PathBuf::from(bin), session, sock).map(Some),
+        (Some(pane), Some(bin)) => {
+            launch(pane, PathBuf::from(bin), session, sock, serve_stream).map(Some)
+        }
     }
 }
 
@@ -145,6 +194,7 @@ fn launch(
     bin: PathBuf,
     session: &str,
     sock: PathBuf,
+    serve_stream: bool,
 ) -> Result<Advertisement, Failure> {
     let server = Server::bind(&sock, "jack", session).map_err(|e| Failure::Bind(e.to_string()))?;
 
@@ -152,10 +202,18 @@ fn launch(
     let mut registration = PaneRegistration::new(pane, "jack");
     registration.session = Some(session.to_string());
     registration.build = Some(env!("CARGO_PKG_VERSION").to_string());
-    registration.stream = Some(StreamAdvert {
-        sock,
-        session: Some(session.to_string()),
-    });
+    // #350: scheme A is advertised ONLY when this session will actually publish a frame on the
+    // producer. Advertising it from a session that never calls `publish` is the defect — the
+    // client follows §2/§6 exactly (connect, `hello`, `ready`) and then waits forever for a
+    // `frame` that is never sent. The spec makes serving mandatory (`pane-protocol.md` §1) and
+    // the three stream tokens Required: yes (§2), so the fix is to SERVE, and to stay silent
+    // about the stream only in the modes that emit no `stream-json` to serve.
+    if serve_stream {
+        registration.stream = Some(StreamAdvert {
+            sock,
+            session: Some(session.to_string()),
+        });
+    }
     registration.ttl_ms = DEFAULT_TTL_MS;
 
     let registrar = Registrar::new(bin.clone(), registration);
@@ -201,7 +259,8 @@ fn launch(
 
     Ok(Advertisement {
         state,
-        _server: server,
+        stream: serve_stream,
+        server,
     })
 }
 
@@ -280,7 +339,7 @@ mod tests {
         let dir = tmp_dir("both");
         let bin = fake_herdr(&dir, true);
         let sock = dir.join("stream.sock");
-        let ad = launch("w1:p2H".into(), bin, "sess-1", sock.clone())
+        let ad = launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true)
             .expect("a live pane with a runnable herdr must advertise");
         let log = calls(&dir);
         assert_eq!(
@@ -338,7 +397,7 @@ mod tests {
         // first so the failure message can PRINT it — without that, a non-`PaneGone` cause (a
         // spawn error arrives as `Spawn`, a refusal as `Advertise`) is swallowed and the red cannot
         // self-classify.
-        let got = launch("w1:p2H".into(), bin, "sess-1", sock.clone()).map(|_advertised| ());
+        let got = launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true).map(|_advertised| ());
         assert!(
             matches!(got, Err(Failure::PaneGone)),
             "a launch in a gone pane names the pane: {got:?}"
@@ -358,7 +417,8 @@ mod tests {
         let dir = tmp_dir("spawn");
         let missing = dir.join("no-such-herdr");
         let sock = dir.join("stream.sock");
-        let got = launch("w1:p2H".into(), missing, "sess-1", sock.clone()).map(|_advertised| ());
+        let got =
+            launch("w1:p2H".into(), missing, "sess-1", sock.clone(), true).map(|_advertised| ());
         assert!(
             matches!(got, Err(Failure::Spawn(_))),
             "an unrunnable herdr is a spawn failure, not a refusal: {got:?}"
@@ -409,20 +469,20 @@ mod tests {
         // (it owns a live `Server`), so comparing the whole `Result` would not compile.
         assert!(
             matches!(
-                attach_with(Some("w1:p2H".into()), None, "sess-1", sock.clone()),
+                attach_with(Some("w1:p2H".into()), None, "sess-1", sock.clone(), true),
                 Err(Failure::NoBin)
             ),
             "a pane with no herdr binary is announced, and names the binary"
         );
         assert!(
             matches!(
-                attach_with(None, Some("/bin/true".into()), "sess-1", sock.clone()),
+                attach_with(None, Some("/bin/true".into()), "sess-1", sock.clone(), true),
                 Err(Failure::NoPane)
             ),
             "a binary with no pane names the pane"
         );
         assert!(
-            attach_with(None, None, "sess-1", sock.clone())
+            attach_with(None, None, "sess-1", sock.clone(), true)
                 .unwrap()
                 .is_none(),
             "neither variable set: nothing is announced"
@@ -430,6 +490,102 @@ mod tests {
         assert!(
             !sock.exists(),
             "a refused launch binds no socket and leaves nothing behind"
+        );
+    }
+
+    /// #350: the advertised stream is actually SERVED. A client that follows §§3–6 exactly —
+    /// connect, `hello`, `ready` — receives a `frame` when the session emits a `stream-json`
+    /// message. Before the publish wiring this test was unsatisfiable: the launch promoted the
+    /// socket, the client completed the handshake, and then it waited for the session's lifetime.
+    #[cfg(unix)]
+    #[test]
+    fn a_connected_client_receives_a_published_stream_json_message() {
+        use jack_herdr::{encode, AgentFrame, ClientFrame, PROTO};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = tmp_dir("publish");
+        let bin = fake_herdr(&dir, true);
+        let sock = dir.join("stream.sock");
+        let ad = launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true)
+            .expect("a live pane with a runnable herdr must advertise");
+        let publisher = ad
+            .publisher()
+            .expect("a launch that advertises scheme A must hand back a publisher");
+
+        let client = UnixStream::connect(&sock).expect("connect to the advertised socket");
+        // Bounded: a blocking read against a producer that never writes must FAIL in seconds, not
+        // hang the job until the runner reclaims it. That is the whole defect this test covers.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut writer = client.try_clone().expect("clone the client");
+        writer
+            .write_all(
+                encode(&ClientFrame::Hello {
+                    proto: PROTO,
+                    client: "herdr-web".into(),
+                    from_seq: None,
+                    id: None,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(client);
+
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read the ready frame");
+        let ready: AgentFrame = serde_json::from_str(line.trim_end()).expect("parse ready");
+        assert!(
+            matches!(ready, AgentFrame::Ready { .. }),
+            "ready leads the stream: {ready:?}"
+        );
+
+        // THE discriminator. One emitted `stream-json` line must reach the client as a `frame`
+        // whose `msg` is that message VERBATIM (§10.1) — no re-shaping, no summary.
+        let message = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]}}"#;
+        publisher.publish_line(message);
+
+        let mut line = String::new();
+        reader.read_line(&mut line).expect(
+            "read the published frame — the stream advertised a socket that nothing served",
+        );
+        match serde_json::from_str::<AgentFrame>(line.trim_end()).expect("parse frame") {
+            AgentFrame::Frame { msg, .. } => assert_eq!(
+                msg,
+                serde_json::from_str::<serde_json::Value>(message).unwrap(),
+                "frame.msg is the stream-json message verbatim (pane-protocol §10.1)"
+            ),
+            other => panic!("expected a frame carrying the emitted message, got {other:?}"),
+        }
+    }
+
+    /// The other half of #350: a launch that will NOT publish must not advertise scheme A at all.
+    /// Withdrawing the tokens is the alternative to serving them, and a launch that advertises
+    /// neither a served stream nor nothing would be the original defect under a new name.
+    #[test]
+    fn a_launch_that_will_not_publish_advertises_no_stream_tokens() {
+        let dir = tmp_dir("noserve");
+        let bin = fake_herdr(&dir, true);
+        let sock = dir.join("stream.sock");
+        let ad = launch("w1:p2H".into(), bin, "sess-1", sock.clone(), false)
+            .expect("the pane is still advertised — only the stream is withheld");
+        let log = calls(&dir);
+        let report = &log[1];
+        assert!(
+            report.starts_with("pane report-metadata"),
+            "the report still runs: {log:?}"
+        );
+        for token in ["stream_proto", "stream_sock", "stream_fmt"] {
+            assert!(
+                !report.contains(token),
+                "an unserved stream must not be advertised: {token} is in {report}"
+            );
+        }
+        assert!(
+            ad.publisher().is_none(),
+            "no publisher is handed out when no stream was advertised"
         );
     }
 
@@ -442,7 +598,7 @@ mod tests {
         let bin = fake_herdr(&dir, true);
         let sock = dir.join("stream.sock");
         std::fs::write(&sock, b"not-a-socket").unwrap();
-        let err = match launch("w1:p2H".into(), bin, "sess-1", sock.clone()) {
+        let err = match launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true) {
             Err(e) => e,
             Ok(_) => panic!("a socket path already in use must refuse"),
         };

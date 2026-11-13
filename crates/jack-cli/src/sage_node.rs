@@ -643,6 +643,38 @@ pub(crate) fn yield_termination_to_peer(sigint_registered: bool) {
     }
 }
 
+/// #329: hand a plain `-p` run's Ctrl-C owner SIGINT — and SIGINT only.
+///
+/// The print path has no socket to unlink, so `SIGTERM`/`SIGHUP` stay with the watcher (unchanged
+/// behaviour): what moves is the one signal the print driver now tears down itself. Without this
+/// handoff BOTH owners act — tokio's registration CHAINS to the recorded-signal handler (see
+/// [`PEER_OWNS_SIGTERM`]), so the watcher would `detach` and re-raise while the print arm is still
+/// running the shell-child kill (#396), and whichever thread won would decide the exit status.
+#[cfg(feature = "live-transport")]
+pub(crate) fn yield_sigint_to_print_driver() {
+    PEER_OWNS_SIGINT.store(true, Ordering::SeqCst);
+}
+
+/// Whether a peer arm owns `sig`, and so runs the teardown for it itself (#329).
+///
+/// ONE definition, because two callers must agree and a disagreement is a hang: the watcher stands
+/// down for an owned signal, and [`await_signal_shutdown`] must not wait for a teardown the watcher
+/// has deliberately declined to run.
+fn signal_is_peer_owned(sig: libc::c_int) -> bool {
+    #[cfg(unix)]
+    {
+        (sig == libc::SIGTERM && PEER_OWNS_SIGTERM.load(Ordering::SeqCst))
+            || (sig == libc::SIGINT && PEER_OWNS_SIGINT.load(Ordering::SeqCst))
+    }
+    // Windows has no `SIGTERM`/`SIGINT` to hand over: the console-control mapping above is the
+    // whole of it, and the watcher keeps every signal it records.
+    #[cfg(not(unix))]
+    {
+        let _ = sig;
+        false
+    }
+}
+
 /// #239: the **async-signal-safe** half — record which fatal signal arrived and return.
 ///
 /// The teardown cannot run HERE: [`detach_on_exit`] takes a lock and touches the filesystem, and a
@@ -675,12 +707,7 @@ pub(crate) fn install_shutdown_teardown() {
         if sig != 0 {
             // #329: a held session's peer arm owns SIGTERM/SIGINT — it runs the same teardown and
             // exits 0/130, so re-raising here would race it and die OF the signal instead.
-            #[cfg(unix)]
-            let peer_owns = (sig == libc::SIGTERM && PEER_OWNS_SIGTERM.load(Ordering::SeqCst))
-                || (sig == libc::SIGINT && PEER_OWNS_SIGINT.load(Ordering::SeqCst));
-            #[cfg(not(unix))]
-            let peer_owns = false;
-            if !peer_owns {
+            if !signal_is_peer_owned(sig) {
                 detach_on_exit();
                 // Die OF the signal — but only after the node is stopped and the sentinel removed.
                 die_of_recorded_signal(sig);
@@ -766,7 +793,16 @@ fn die_of_recorded_signal(sig: libc::c_int) {
 /// intended. On a normal (unsignalled) exit the watcher loops forever waiting for a signal, so this
 /// returns immediately rather than blocking.
 pub(crate) fn await_signal_shutdown() {
-    if FATAL_SIGNAL.load(Ordering::SeqCst) == 0 {
+    let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
+    if sig == 0 {
+        return;
+    }
+    // #329: a peer-owned signal has NO watcher teardown to wait for. The watcher stands down for it
+    // by design ([`signal_is_peer_owned`]) and then loops forever waiting for a signal that has
+    // already arrived, so joining it would block the exit permanently — the `-p` Ctrl-C hang: the
+    // run returned, named the interruption, and then never exited. Nothing is missed by returning
+    // here: the owner has already run the same teardown, and `main` calls `detach_on_exit` itself.
+    if signal_is_peer_owned(sig) {
         return;
     }
     let watcher = SHUTDOWN_WATCHER

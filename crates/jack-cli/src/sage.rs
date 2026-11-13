@@ -800,6 +800,7 @@ impl SageSurface {
                             // #456: emit the REPLACES arm assertion and, when enabled, the
                             // write-audit JSONL. Default off for both.
                             let live = live.enable_write_audit(jack_provider::debug::enabled());
+                            let live = Self::with_replaces_decider(live);
                             Self::announce_replaces_arm();
                             Self::enroll(&live, role.as_deref());
                             CliTransport::with_store(
@@ -830,6 +831,7 @@ impl SageSurface {
                                 // #456: emit the REPLACES arm assertion and, when enabled, the
                                 // write-audit JSONL. Default off for both.
                                 let live = live.enable_write_audit(jack_provider::debug::enabled());
+                                let live = Self::with_replaces_decider(live);
                                 Self::announce_replaces_arm();
                                 Self::enroll(&live, role.as_deref());
                                 CliTransport::with_store(
@@ -895,6 +897,60 @@ impl SageSurface {
                 "off"
             }
         ));
+    }
+
+    /// #456: install the Hunch supersession decision on the live transport, so a
+    /// `replaces_memory_id` the model supplied is **judged** rather than trusted.
+    ///
+    /// Off by default: with `JACK_SAGE_REPLACES` unset the transport is returned untouched, so a
+    /// plain session behaves exactly as before and pays nothing.
+    ///
+    /// Built **lazily** — the judge child is resolved on the first replacement attempt, not at
+    /// session start, so a session that never supersedes never starts it. `should_replace_via` is
+    /// one batched call; its `None` (unreachable or unanswered) declines the supersession rather
+    /// than retiring the live fact.
+    fn with_replaces_decider(live: HttpSageTransport) -> HttpSageTransport {
+        if !jack_sage::replaces_enabled() {
+            return live;
+        }
+        static TRANSPORT: std::sync::OnceLock<Arc<dyn jack_dynmem::JudgeTransport>> =
+            std::sync::OnceLock::new();
+        let transport = Arc::clone(TRANSPORT.get_or_init(|| {
+            // #272: the child is told the SESSION's model, so it can answer; `resolve_model` is
+            // gated on the live features and this path is not, so the env fallback is read here.
+            let model = jack_config::env_first_set(jack_config::MODEL_KEYS).unwrap_or_default();
+            Arc::from(jack_dynmem::live_judge_transport_with_model(
+                jack_dynmem::judge_config(),
+                jack_dynmem::JudgeProvision::from_env(),
+                Some(model.as_str()),
+            ))
+        }));
+        live.with_replacement_decider(jack_sage::ReplacementDecider::new(move |old, new| {
+            // The judge's HTTP arm `block_on`s a private runtime (`LiveTransport::judge`,
+            // thread_judge.rs), while this decision is reached on the session's ASYNC turn path
+            // (`run_with_impl` → `MemoryCapture::finish_turn` → `commit_staged` → `commit_now` →
+            // `run_replacement` → here). Calling it inline panics with "Cannot start a runtime
+            // from within a runtime" — the same hazard `deferred.rs` documents for the tool gate.
+            // The transport's own contract is that the caller runs the judge OFF the async
+            // runtime, so hand it to a plain OS thread and join it: this decider is a sync `Fn`,
+            // so there is no `.await` seam to hand it through. The turn-end commit path is
+            // already blocking (the wire's own `TcpStream` round-trips), so the join introduces
+            // no new kind of stall.
+            //
+            // A panicking or unreachable judge closes the join to `None`, which is the fail-open
+            // `None` the decider reads as "do not supersede" — both records are kept, and the
+            // live fact is never destroyed on a doubt.
+            let transport = Arc::clone(&transport);
+            let (old_text, new_text) = (old.to_string(), new.to_string());
+            std::thread::Builder::new()
+                .name("jack-replaces-judge".to_string())
+                .spawn(move || {
+                    jack_dynmem::should_replace_via(transport.as_ref(), &old_text, &new_text)
+                })
+                .ok()
+                .and_then(|handle| handle.join().ok())
+                .flatten()
+        }))
     }
 
     fn announce_join() {

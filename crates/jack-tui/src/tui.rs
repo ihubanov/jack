@@ -277,6 +277,11 @@ struct AgentRow {
     finished_at: Option<Instant>,
     /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
     finished: Option<bool>,
+    /// Why a failed child failed, in one plain-English line (#295 U3, one layer out).
+    ///
+    /// `None` on a successful child and wherever the join had no reason to give, so a healthy
+    /// header renders byte-identically to before this field existed.
+    fail_detail: Option<String>,
     /// The child's model loop has stopped (`AgentSettled`, #433), but `AgentFinished` — the
     /// outcome, which can only fire once the §13 memory capture returned — has not arrived. Such a
     /// row no longer claims to be working: it is not what the lead waits on and it is drawn without
@@ -1892,10 +1897,14 @@ impl<B: Backend> TuiUi<B> {
     }
 
     /// Extend the open selection to an absolute terminal cell (#343, auto-scroll #351). A drag
-    /// past the pane's top or bottom edge scrolls the view one row that way and parks the moving
-    /// end on the exposed row, so repeated drag events reach past a single screen. Because the
-    /// endpoints are transcript coordinates, the part of the range already scrolled out stays
-    /// selected — the tint follows the text, and the copy reads the whole span.
+    /// past the pane's top or bottom edge scrolls the view that way and parks the moving end on
+    /// the exposed row, so repeated drag events reach past a single screen. Because the endpoints
+    /// are transcript coordinates, the part of the range already scrolled out stays selected — the
+    /// tint follows the text, and the copy reads the whole span.
+    ///
+    /// The scroll step grows with how far past the edge the pointer has been dragged (#351): one
+    /// row at the boundary, more the further out, so dragging well beyond the pane crosses a long
+    /// transcript quickly instead of at a flat row per event. See [`edge_scroll_step`].
     fn selection_extend(&self, col: u16, row: u16) {
         if self.selection.lock().unwrap().is_none() {
             return;
@@ -1914,7 +1923,9 @@ impl<B: Backend> TuiUi<B> {
             None
         };
         if let Some(top) = edge {
-            self.scroll_pinned(if top { -1 } else { 1 });
+            let last = area.y + area.height - 1;
+            let step = edge_scroll_step(edge_distance(top, area.y, last, row));
+            self.scroll_pinned(if top { -step } else { step });
             self.draw();
         }
         let point = match edge {
@@ -3685,13 +3696,17 @@ impl<B: Backend> TuiUi<B> {
             return self.header.lock().unwrap().clone();
         };
         let agent = &agents[index];
+        // #295 U3, one layer out: the join knows why a child failed, so name the cause instead
+        // of drawing a bare `failed`. The same discipline the status row already keeps — the
+        // verdict word is replaced by the sentence when the sentence exists, and the header of a
+        // healthy or still-running child is byte-identical to before.
         let state = match agent.finished {
             // #433: the loop stopped but the outcome has not landed yet — neither "running" nor a
             // verdict the renderer is not entitled to give.
             None if agent.settled => "wrapping up",
             None => "running",
             Some(true) => "done",
-            Some(false) => "failed",
+            Some(false) => agent.fail_detail.as_deref().unwrap_or("failed"),
         };
         let keymap = self.keymap.lock().unwrap();
         // #387 live shape: name EVERY chord for the cycle, not only the primary — a terminal that
@@ -5228,6 +5243,31 @@ fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16)
 /// The jump-to-live pill's label (#343): short, lowercase, terminal-native.
 const PILL_LABEL: &str = "\u{2193} back to live \u{b7} ctrl+End";
 
+/// How many rows past the pane edge a drag has reached (#351): `0` for the first row outside the
+/// pane, growing by one for each row beyond that. `row` is the absolute terminal cell; `top` says
+/// which edge, and `first`/`last` are the pane's own first and last drawn rows.
+fn edge_distance(top: bool, first: u16, last: u16, row: u16) -> u16 {
+    if top {
+        // `row < first` here, so the first row past the edge (`first - 1`) is distance 0.
+        first.saturating_sub(1).saturating_sub(row)
+    } else {
+        // `row > last` here, so the first row past the edge (`last + 1`) is distance 0.
+        row.saturating_sub(last).saturating_sub(1)
+    }
+}
+
+/// The number of transcript rows one held-drag event scrolls (#351) — the speed grows with the
+/// distance past the edge, so a pointer dragged well outside the pane crosses a long transcript
+/// quickly while one resting just past the boundary still creeps a row at a time. The growth is
+/// linear and capped: drag events arrive many per second, so a faster curve would fling the
+/// transcript past the operator's intent, and a pointer parked far outside the pane must not jump
+/// the whole thing in one event.
+fn edge_scroll_step(distance: u16) -> isize {
+    const MAX_STEP: u16 = 10;
+    // `saturating_add` because the cap is reached long before the distance wraps.
+    distance.saturating_add(1).min(MAX_STEP) as isize
+}
+
 /// A selection's endpoints in reading order — top-left first — so every consumer (copy, tint)
 /// agrees which corner is the start. [`SelectionPoint`]'s derived order is exactly reading order.
 fn ordered_selection(sel: Selection) -> (SelectionPoint, SelectionPoint) {
@@ -5963,9 +6003,11 @@ fn thinking_lines(
         // #358: one dim line, not a row per `⋯`. The duration is what the operator asked for
         // (`▸ thought 42s`); the line count it replaced is no longer interesting, and the whole
         // block is one click or `tab`+`enter` away.
-        let secs = elapsed.map_or(0.0, |e| e.as_secs_f64());
+        // #295 span form: a long reasoning block says `2m03s`, not `123s` — the same span the
+        // status row and the tool cards beside it draw. Sub-minute pills keep the `42s` shape.
+        let span = crate::status::fmt_span(elapsed.map_or(0.0, |e| e.as_secs_f64()), 0);
         return vec![Line::from(Span::styled(
-            format!("  {THINK_GLYPH} thought {secs:.0}s"),
+            format!("  {THINK_GLYPH} thought {span}"),
             style,
         ))];
     }
@@ -6485,6 +6527,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
+                            fail_detail: None,
                             settled: false,
                             children: Vec::new(),
                             tools: 0,
@@ -6585,10 +6628,16 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     transcript.finish_assistant(&theme);
                 }
             }
-            UiEvent::AgentFinished { agent_id, ok } => {
+            UiEvent::AgentFinished {
+                agent_id,
+                ok,
+                detail,
+            } => {
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.finished = Some(ok);
+                    // #295 U3, one layer out: keep the join's reason so the header can say why.
+                    agent.fail_detail = detail;
                     // #370: the elapsed figure is the child's run time, so it stops here.
                     agent.finished_at = Some(Instant::now());
                 }
@@ -7024,6 +7073,26 @@ mod tests {
         );
     }
 
+    /// #295: a long reasoning block names its span the way the status row and the tool cards do.
+    /// Before this a pill read `300s` while the call card beside it read `300.4s` and the live row
+    /// `5m00s` — one span, three shapes. The sub-minute `42s` shape is pinned above.
+    #[test]
+    fn a_long_thought_names_its_span_in_the_minute_form() {
+        let theme = Theme::dark();
+        let collapsed = thinking_lines(
+            "thinking",
+            true,
+            &theme,
+            Some(std::time::Duration::from_millis(300_400)),
+        );
+        let rendered: String = collapsed[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered, format!("  {THINK_GLYPH} thought 5m00s"));
+    }
+
     /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
     #[test]
     fn base64_encode_matches_the_rfc4648_vectors() {
@@ -7066,6 +7135,57 @@ mod tests {
         let words = vec![row(0, 0, "foo", 10), row(0, 1, "bar", 10)];
         let joined = join_rows(&words, &point(0, 0, 0), &point(0, 1, 2));
         assert_eq!(joined, "foo bar");
+    }
+
+    /// #351: the auto-scroll speed grows with how far past the pane edge the drag has reached — a
+    /// row at the boundary, more the further out — and is capped, so a pointer parked far outside
+    /// the pane cannot jump the whole transcript in one event.
+    #[test]
+    fn edge_scroll_speed_grows_with_distance_past_the_edge() {
+        // Distance counts from the FIRST row past the edge, not from the edge row itself: a drag
+        // that has only just left the pane must still creep at one row per event.
+        assert_eq!(
+            edge_distance(true, 10, 20, 9),
+            0,
+            "first row past the top edge"
+        );
+        assert_eq!(edge_distance(true, 10, 20, 8), 1);
+        assert_eq!(
+            edge_distance(false, 10, 20, 21),
+            0,
+            "first row past the bottom"
+        );
+        assert_eq!(edge_distance(false, 10, 20, 22), 1);
+
+        assert_eq!(edge_scroll_step(0), 1, "the boundary scrolls a single row");
+        // Grows with the overshoot, while below the cap.
+        let mut prev = edge_scroll_step(0);
+        for d in 1..=4u16 {
+            let step = edge_scroll_step(d);
+            assert!(
+                step > prev,
+                "step must grow at distance {d}: {step} vs {prev}"
+            );
+            prev = step;
+        }
+        // Never shrinks as the drag goes further out, and never exceeds the cap.
+        const CAP: isize = 10;
+        for d in 0..1000u16 {
+            assert!(
+                edge_scroll_step(d + 1) >= edge_scroll_step(d),
+                "step must not shrink at distance {d}"
+            );
+            assert!(
+                edge_scroll_step(d) <= CAP,
+                "step must stay capped at distance {d}"
+            );
+        }
+        assert_eq!(edge_scroll_step(9), CAP, "cap reached a few rows out");
+        assert_eq!(
+            edge_scroll_step(u16::MAX),
+            CAP,
+            "a far-flung pointer is capped"
+        );
     }
 
     /// #351: the selection names transcript content, so scrolling the view does not change what is
@@ -7914,6 +8034,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         // The dispatch call also finishes (the Agent tool's report). It must not reopen or double
@@ -8252,6 +8373,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         let done = frame(&ui);
@@ -8379,6 +8501,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-quick".into(),
             ok: true,
+            detail: None,
         })
         .await;
 
@@ -8434,6 +8557,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "agent1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         let done = frame(&ui);
@@ -8603,6 +8727,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-done".into(),
             ok: true,
+            detail: None,
         })
         .await;
         assert!(
@@ -9221,6 +9346,69 @@ mod tests {
         ] {
             assert_eq!(reason.footer(), Some(label));
         }
+    }
+
+    /// #295 U3, one layer out: a *child* that failed used to close with a bare `failed` in the
+    /// per-agent header, exactly the defect #290 fixed for the lead's status row. The join has
+    /// always known the reason (`subagent_error` renders it) but passed only `run.is_ok()`, so
+    /// the header had nothing to draw. This is the witness that the reason now crosses the seam
+    /// and reaches the rendered grid — and that a child with no reason still reads `failed`,
+    /// so nothing is manufactured where the join had nothing to give.
+    #[tokio::test]
+    async fn a_failed_childs_reason_reaches_its_header() {
+        // Wide enough that the header is not clipped: the assertion below is about WHAT the row
+        // says, and a narrow terminal would truncate the sentence and fail for the wrong reason.
+        let ui = TuiUi::new(TestBackend::new(200, 10));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-fail".into(),
+            kind: "Explore".into(),
+            label: "audit".into(),
+        })
+        .await;
+
+        // Half 1: no reason captured — the old behaviour must survive byte-identically.
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-fail".into(),
+            ok: false,
+            detail: None,
+        })
+        .await;
+        ui.enter_agent("spawn-fail");
+        let bare = frame(&ui);
+        assert!(
+            bare.contains("failed"),
+            "a child with no captured reason still reads `failed`:\n{bare}"
+        );
+
+        // Half 2: a reason — the header must name the cause, not the verdict word. A fresh ui so
+        // the second event cannot be confused with the first.
+        let ui = TuiUi::new(TestBackend::new(200, 10));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-fail".into(),
+            kind: "Explore".into(),
+            label: "audit".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-fail".into(),
+            ok: false,
+            detail: Some("HTTP 504 gateway timeout".into()),
+        })
+        .await;
+        ui.enter_agent("spawn-fail");
+        let explained = frame(&ui);
+        assert!(
+            explained.contains("HTTP 504 gateway timeout"),
+            "the join's reason did not reach the child's header:\n{explained}"
+        );
+        assert!(
+            !explained.contains("failed"),
+            "the bare `failed` must not be drawn when the cause is known:\n{explained}"
+        );
+        witness(
+            "WITNESS #295 U3 (child): agent header carries the join's reason; \
+             bare_failed_replaced=true",
+        );
     }
 
     /// #290: a `TurnFinished` carrying the specific cause draws THAT sentence, not the generic
@@ -11605,6 +11793,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         assert!(
