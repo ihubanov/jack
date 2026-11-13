@@ -5,12 +5,18 @@
 //! `top_logprobs` does the endpoint accept — rather than from a hard-coded table of provider
 //! assumptions. The reliable way to learn that is to **ask Hunch** with `hunch probe --json`.
 //!
-//! **No released Hunch answers that subcommand yet.** Checked on 2026-11-13: the pinned bundle
-//! (`bundle.lock: HUNCH_TAG=v2.2.0`) and the v2.1.0 it replaced both print their help banner and
-//! exit 2 for `probe --json`, and neither ships a `probe` module — the subcommand is proposed for
-//! v2.3.0. So this module's real job today is to be **ready and inert**: [`CommandProbe`] reports
-//! [`Unsupported`] and the caller keeps its static defaults, which is a correct answer rather than
-//! a fault, and v2.3.0 drops in without a redesign.
+//! **v2.3.0 answers it; the module is live, not inert.** Until #562 bumped the pin, no released
+//! Hunch had the subcommand: the v2.2.0 bundle and the v2.1.0 it replaced both printed their help
+//! banner and exited 2 for `probe --json`, and neither shipped a `probe` module. `bundle.lock` now
+//! pins `HUNCH_TAG=v2.3.0`, which ships `hunch/probe.py` and answers with schema `hunch.probe/1`
+//! (verified: a bundled v2.3.0 returns a payload carrying `mode`, `env` and `capabilities`).
+//!
+//! One trap cost a rediscovery, and it is Jack's, not Hunch's: the zipapp's entry point is our OWN
+//! `ops/hunch-zipapp-main.py`, which dispatches a fixed list of subcommands. It did not list
+//! `probe`, so a correct v2.3.0 still fell through to the help banner and exited 2 — the upstream
+//! module was present and unreachable. Any new upstream subcommand needs an arm there. When the
+//! child genuinely has no `probe`, [`CommandProbe`] still reports [`Unsupported`] and the caller
+//! keeps its static defaults, which is a correct answer rather than a fault.
 //!
 //! Because the payload does not exist yet, [`ProbeResult::from_json_object`] accepts **both**
 //! shapes: the capability booleans under a nested `capabilities` object (`logprobs`,
@@ -1238,10 +1244,13 @@ mod tests {
 
     #[test]
     fn the_cache_root_follows_the_config_home_precedent() {
-        let home = Path::new("/home/tester");
+        // `/home/u` is the publish gate's accepted-by-construction synthetic home: a test home,
+        // not a real one. A named home (`/home/tester`) reads as somebody's actual machine and the
+        // content scan reds it (p9769 publish-surface). Keep the placeholder.
+        let home = Path::new("/home/u");
         assert_eq!(
             cache_root_from(None, Some(home)),
-            Some(PathBuf::from("/home/tester/.jack").join(CACHE_DIR_NAME)),
+            Some(PathBuf::from("/home/u/.jack").join(CACHE_DIR_NAME)),
             "no JACK_CONFIG_DIR: $HOME/.jack"
         );
         assert_eq!(
@@ -1251,7 +1260,7 @@ mod tests {
         );
         assert_eq!(
             cache_root_from(Some("   "), Some(home)),
-            Some(PathBuf::from("/home/tester/.jack").join(CACHE_DIR_NAME)),
+            Some(PathBuf::from("/home/u/.jack").join(CACHE_DIR_NAME)),
             "an empty JACK_CONFIG_DIR is not a path"
         );
         assert_eq!(cache_root_from(None, None), None, "no home, no cache");

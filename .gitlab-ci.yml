@@ -2273,6 +2273,15 @@ hunch-zipapp:
     # here it is the job artifact; inside the tarball it is the archive root (#271).
     - bash ops/build-hunch-zipapp.sh --out "$CI_PROJECT_DIR/hunch.pyz"
     - python3 hunch.pyz --version
+    # #562: this job must FAIL on a stale build, not exit 0 and let `build` catch it two stages
+    # later. Nothing above compares the artifact to the pin — `--version` only prints whatever was
+    # built — so a zipapp that disagreed with bundle.lock still passed here (p9769 printed v2.2.0
+    # while the lock pinned v2.3.0, and `build` 218973 reddened instead). The script now reads its
+    # pin from bundle.lock; this asserts the RESULT, so the invariant is checked where the artifact
+    # is made. Both must be one line: a multi-line YAML scalar would swallow the next step.
+    - lock_tag="$(sed -n 's/^HUNCH_TAG=//p' bundle.lock | head -1)"
+    - got="$(python3 hunch.pyz --version | sed -n 's/^hunch \(v[^+]*\).*/\1/p')"
+    - '[ "$got" = "$lock_tag" ] || { echo "bundled hunch is $got but bundle.lock pins $lock_tag"; exit 1; }'
     - python3 hunch.pyz --selftest
     # #436 S3 route (a): the gate is SAGE's OWN managed judge, so Jack ships no lasting-floor
     # shim and the zipapp has no `shim-selftest` subcommand to run.
