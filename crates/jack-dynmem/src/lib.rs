@@ -64,6 +64,11 @@ pub mod groups;
 /// Same crate and same gating rationale as [`recall`]: no provider type appears here, so the
 /// redeem path is unit-testable without the `provider-msg` adapter.
 pub mod handle;
+/// #562 piece C — the **Hunch capability-probe result cache**: one `hunch probe --json` per
+/// `(backend_url, model, hunch_version)`, cached at `<config_home>/hunch-probe`, with the
+/// invocation behind an injectable seam so a Hunch without the `probe` subcommand is a clean
+/// [`hunch_probe::Unsupported`] rather than a failure.
+pub mod hunch_probe;
 pub mod hybrid;
 pub mod judge;
 /// #455: the debug-only request capture that unblocks the bundled-Hunch bump — one JSONL line per
@@ -107,6 +112,12 @@ pub use groups::{
 pub use handle::{
     looks_like_handle, malformed_id_message, redeem as redeem_recall, render_redeemed, Redeemed,
     RECALL_TOOL_NAME,
+};
+pub use hunch_probe::{
+    cache_root_from, cached_or_probe, classify as classify_probe_output, CommandProbe,
+    InvalidateReason, NoProbeChild, ProbeCache, ProbeChild, ProbeKey, ProbeLookup, ProbeOutcome,
+    ProbeRequest, ProbeResult, Unsupported, CACHE_DIR_NAME, CACHE_FILE_NAME, CACHE_VERSION,
+    DEFAULT_PROBE_TIMEOUT_MS, MAX_ENTRIES, PROBE_ARGS,
 };
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
