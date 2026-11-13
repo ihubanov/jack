@@ -4779,6 +4779,10 @@ impl Agent {
             if !jack_dynmem::verdict_permits_fold(kind) {
                 cache.clear(thread);
                 self.set_prefix_ids(thread, Vec::new());
+                // #295 gap 5, the same reset the unfolded arm does: nothing was folded away, so a
+                // stale count from an earlier request must not survive. Without this the refused
+                // arm reports a folded-history figure it did not fold.
+                self.folded_older.store(0, Ordering::Relaxed);
                 jack_provider::debug::log(&format!(
                     "jack-fold: #549 gate-kept-full sid={} verdict={kind:?}",
                     thread.session_id()
