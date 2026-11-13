@@ -31,11 +31,13 @@ SCHEMA = "jack.ab.flag-gated/1"
 #
 # SIZE IS A MEASUREMENT REQUIREMENT, NOT FLAVOUR. The fold engages when history_tokens >
 # window/2 (`FoldLimits::for_window`), and the provider additionally requires fixed overhead
-# (tools + system + skills — ~22914 tokens on this build) plus history to fit inside the window.
-# Both constraints hold only when window > 2 x overhead, so the runs pin
-# JACK_CONTEXT_WINDOW=50000 and each session must carry well over 25000 history tokens
-# (~100k chars at ~4 chars/token). A short fixture folds nothing, neither flag can fire, and the
-# A/B measures the absence of the feature rather than the feature.
+# (tools + system + skills) plus history to fit inside the window. Both constraints hold only
+# when window > 2 x overhead, so the runs pin JACK_CONTEXT_WINDOW=24000 and pass
+# `--disallowed-tools`, which brings fixed overhead down to 7912 tokens (system 4988, skills
+# 1413, tools 1511 — measured on the Jetson build). Budget is therefore 12000, and ~14000
+# tokens of history sits above it while leaving ~2k tokens under the window — about 56000
+# characters at ~4 chars/token (see [`TARGET_FILLER_CHARS`]). A short fixture folds nothing,
+# neither flag can fire, and the A/B measures the absence of the feature rather than the feature.
 FILLER = [
     "We reorganised the release checklists this morning. The checklist form now lives in the "
     "shared folder, the old printed copies were recycled, and the duty rota for the week was "

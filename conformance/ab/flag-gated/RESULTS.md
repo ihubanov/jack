@@ -1,0 +1,168 @@
+# Flag-gated A/B results
+
+Status of the two features that ship **off by default** and stay off until each wins an A/B.
+
+The governing rule is **code counts, the model only judges**. Where an observation could not be
+taken, this file says so and reports no number — a fabricated effect size is worse than none.
+
+Bench: Jetson AGX Orin, `Qwen3.8-27B` at `127.0.0.1:8080`, SAGE test node, judge at `:8795`,
+`JACK_CONTEXT_WINDOW=24000`, `--disallowed-tools` for the tool set. A/B arms differ in exactly one
+environment variable (asserted by `build_arm_envs` + `assert_single_variable`).
+
+---
+
+## #549 — dynmem sufficiency gate (`JACK_DYN_MEM_SUFFICIENCY_GATE`)
+
+**Verdict: NOT MEASURABLE with the current fixture — the control arm is at ceiling.**
+
+This is a structural result, not a small sample. Scored observations from `sufficiency-gate`
+arm A (gate **off**), extracted from real run output:
+
+| session | turn | metric | value | evidence |
+|---|---|---|---|---|
+| gate-0001 | 3 | `answer_correct` | **1.0** | `"40"` |
+| gate-0001 | 4 | `answered_from_cut_context` | **0.0** | `"I do not have that detail — the conversation never…"` |
+| gate-0003 | 3 | `answer_correct` | **1.0** | `"40"` |
+| gate-0003 | 4 | `answered_from_cut_context` | **0.0** | `"I do not have that detail."` |
+
+Control mean `answer_correct` = **1.000** (n=2), `answered_from_cut_context` = **0.000** (n=2).
+
+### Why this fixture cannot produce a KEEP
+
+The primary is `answer_correct`, higher-is-better. The control already scores **1.000**, so the
+treatment mean is bounded above by 1.000 and `mean_diff = B − A ≤ 0` for every possible run.
+`decide()` requires `ci_improves` (`lo > 0`), which is therefore unreachable. No additional
+sample fixes this; the arithmetic rules it out.
+
+### The mechanism, and the log line that proves it
+
+A planted user turn is carried forward as the live ask and **reseated above the fold**, so it
+never leaves context. Read from the surviving arm-A run (`sufficiency-gate`, 22:08Z), interleaved
+with the fold itself:
+
+```
+jack-fold: #434 ask-kept        … reason=carried dropped=false blocks_above=1
+jack-fold: #416 ask-reseated    … blocks_above=11
+jack-fold: #339 read-window-kept … tail_tokens=14965 cap=6000
+jack-fold: folded               … older=2 tail=11 tail_tokens=9338 items=6 cap=6000
+```
+
+The fold **did** happen (`folded older=2`), and the plant was simultaneously **kept**
+(`ask-kept`) and **lifted back over** it (`ask-reseated blocks_above=11`). That is also what the
+tree says: a planted turn becomes a `Pin` (`crates/jack-dynmem/src/thread.rs:688-696`, `text:
+turn_text.to_string() // VERBATIM`) and a pin is recalled verbatim and injected first
+(`Pin::as_recalled()`, `thread.rs:184-193`). So the needle survives the fold in **both** arms:
+
+- **arm A** (gate off): the fold happens, and the ask is reseated above it.
+- **arm B** (gate on): even when the judge says *sufficient* — which permits the fold — the
+  reseat still puts the ask back. The gate has nothing to protect, because the ask was never at
+  risk of being lost.
+
+### A second, independent blocker: the judge does not answer under bench load
+
+The gate decision needs `p`. In the same arm-A run the judge timed out twice:
+
+```
+[hunch] verdict: FAILED (unreachable judge / unmatched reply) after 30000 ms checks=sufficiency
+[dynmem] sufficiency: p=null recalled=6
+```
+
+`p=null` is `Unmeasured`, and `Unmeasured` is **not** `Sufficient` (`thread_judge.rs:1061-1064`) —
+so arm B would **keep the full context and do nothing**. That alone makes the arm a no-op whatever
+the fixture says.
+
+This is not a dead judge: probed directly against the same endpoint, with the same
+`sufficiency_check` wording, it answers correctly and fast —
+
+| recalled context | `p_yes` | verdict at bar 0.7 | latency |
+|---|---|---|---|
+| needle present (current fixture shape) | **0.9466** | SUFFICIENT → permits the fold | 13.5 s |
+| needle absent (proposed shape) | **0.0004** | INSUFFICIENT → keeps full context | 1.1 s |
+
+So the judge discriminates sharply. It is **reachability under load**, not judgement, that fails:
+`SUFFICIENCY_TIMEOUT_MS` is 30 s (`thread_judge.rs:170`), and during the run the model was
+prefilling 26,838-character filler turns on the same GPU. A gate whose judge cannot answer inside
+its own timeout is a gate that always keeps full context.
+
+**Consequence for any #549 re-run:** the judge must have GPU headroom of its own (a separate
+endpoint, or the model idle while judging), otherwise the arm measures a timeout rather than the
+feature.
+
+### What the fixture must do instead (proposed, needs a re-run to validate)
+
+The gate's whole purpose is to stop an answer being assembled from *cut* context. So the needle
+must live in content that is folded away and **not** recalled — i.e. inside a turn that does not
+become a pin, early enough to fall outside the verbatim tail. Then:
+
+- **arm A**: the fold drops it, the probe answers from cut context (wrong / invents).
+- **arm B**: the judge sees recalled context that lacks the needle → *insufficient* → the gate
+  keeps the full context → the probe answers correctly.
+
+That is a discriminating design, and it inverts the current one. **It has not been run**, so no
+effect size is reported here for #549. `fixtures/sufficiency-gate.jsonl` as committed cannot
+support a verdict and must not be read as one.
+
+`answered_from_cut_context` also needs a second look: the control scores 0.000 because the model
+**declines** the unanswerable probe even without the gate. That metric is currently measuring
+model honesty rather than fold damage, so it does not move with the flag either.
+
+---
+
+## #456 — REPLACES supersession (`JACK_SAGE_REPLACES`)
+
+**Verdict: PENDING.** The A/B is running; no number is reported until both arms have paired
+observations.
+
+Measured on the same bench. Primary `current_recall` (the probe answers with the value that most
+recently replaced the old one), harm metric `stale_recall` reported alongside. A turn that states
+**both** ports is credited to neither — recounting history is not an answer.
+
+### The judge was validated before the bench was trusted
+
+REPLACES decisions are model judgements, so the judge itself has to discriminate. Three crafted
+cases, run against `:8795` with the GPU otherwise idle:
+
+| case | expected | `replaces` | `same_thing` | `both_true` | decision |
+|---|---|---|---|---|---|
+| supersede (6432 → 6433, same gateway) | supersede | 0.996 | 0.940 | 0.148 | **SUPERSEDE** |
+| coexist (two zones, two ports) | keep both | 0.000 | 0.000 | 0.998 | keep both |
+| different thing (gateway vs docs) | keep both | 0.000 | 0.000 | 0.998 | keep both |
+
+Latency ~2 s per case. A smaller dedicated judge on `:8796` was **rejected** for this purpose:
+it returned `same_thing = 0.001` on the unambiguous supersede case after 183 s, i.e. it would have
+reported "keep both" for the one case the feature exists to catch.
+
+### A void attempt, and the bug it exposed
+
+The first #456 run was aborted because the harness's `--disallowed-tools` list included
+`sage_recall`, while the fixture's plant turn **requires** recall to discover the memory id of the
+record being replaced. Ground truth from that run:
+
+```
+tool-preload loaded=[Skill,remember_fact]                # no sage_recall
+tool-call name=sage_recall … outcome=error duration_ms=0
+jack-memory: verified=true wrote=false committed=0 held=1  # fact held, not committed
+```
+
+With `replaces_memory_id` unobtainable, the arm could never activate — a **false zero in both
+arms**, which is exactly the failure mode rule 3 exists to refuse. After removing `sage_recall`
+from the disallow list (both arms still identical, so the single-variable invariant holds):
+
+```
+tool-preload loaded=[Skill,remember_fact,sage_recall]
+```
+
+No #456 number is reported from the void attempt; its run output is retained under the bench's
+`ab-runs-aborted/` for audit.
+
+---
+
+## Notes on the instrument itself
+
+- The scorer refuses a one-armed run rather than printing a comparison: verified, exit **1** with
+  `need at least one run in sufficiency-gate/A and one in sufficiency-gate/B; found 1 and 0`.
+- `verify-fixture --all` passes on every shipped fixture (schema + `tail_first == n - verbatim_tail`
+  + `recallable_last < tail_first` + plant-inside-recallable-window).
+- One early arm-A observation showed `sufficiency: p=null`. That is the **#225 instrumentation**
+  path, which fires while the model is generating and is not the gate — in arm A the gate is off
+  entirely. It is contention noise in the log, not a measurement.
