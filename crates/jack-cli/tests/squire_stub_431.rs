@@ -36,6 +36,9 @@
 //! `feature-live-transport` and in the named `squire-stub-gate` job.
 #![cfg(feature = "live-transport")]
 
+mod common;
+
+use common::write_executable;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -230,18 +233,7 @@ fn stub_settings(extra: &[&str]) -> serde_json::Value {
 /// Put a recording `npx` first on `PATH`, plus the real PATH behind it.
 fn fake_npx_dir(home: &Path) -> PathBuf {
     let dir = home.join("fake-bin");
-    std::fs::create_dir_all(&dir).expect("fake bin dir");
-    let npx = dir.join("npx");
-    std::fs::write(&npx, FAKE_NPX).expect("write fake npx");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&npx)
-            .expect("stat fake npx")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&npx, perms).expect("chmod fake npx");
-    }
+    write_executable(&dir.join("npx"), FAKE_NPX);
     dir
 }
 
@@ -554,11 +546,9 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
     // `npx` is never reached — which is indistinguishable, from inside this test, from the
     // fallback not being attempted at all.
     let dir = home.join("fake-bin");
-    std::fs::create_dir_all(&dir).expect("fake bin dir");
-    let npx = dir.join("npx");
-    std::fs::write(
-        &npx,
-        format!(
+    write_executable(
+        &dir.join("npx"),
+        &format!(
             "#!/bin/sh\n\
              echo \"$@\" >> \"$NPX_MARKER\"\n\
              case \"$2\" in\n\
@@ -569,19 +559,8 @@ fn a_failed_latest_falls_back_to_the_last_version_that_worked() {
             stub.display(),
             stub.display()
         ),
-    )
-    .expect("write fake npx");
-    std::fs::write(dir.join("node"), "#!/bin/sh\necho v22.12.0\n").expect("write fake node");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let node = dir.join("node");
-        for bin in [&npx, &node] {
-            let mut perms = std::fs::metadata(bin).expect("stat").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(bin, perms).expect("chmod");
-        }
-    }
+    );
+    write_executable(&dir.join("node"), "#!/bin/sh\necho v22.12.0\n");
 
     // THREE turns, not two. On the shipped `Setting::Default` path the roster is deferred, so the
     // model's first call to a squire tool is answered by `direct_call_hint` — "it has been loaded
