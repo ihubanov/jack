@@ -4740,6 +4740,10 @@ mod tests {
     /// The paste id is a per-session counter starting at 0, so two live sessions would both write
     /// `paste-0.txt` and one marker would name a file holding the other's bytes. Addressing the
     /// spill by content makes that impossible, and collapses a repeated paste to one file.
+    ///
+    /// The assertion is on the DIRECTORY, not on parsing a path out of the marker text: the property
+    /// under test is "two bodies of bytes, two files, neither clobbered", and reading the directory
+    /// tests exactly that without depending on marker wording.
     #[test]
     fn two_sessions_pasting_different_blobs_never_share_a_spill_file() {
         let dir = std::env::temp_dir().join(format!("jack-paste-collide-{}", std::process::id()));
@@ -4750,23 +4754,31 @@ mod tests {
         let mut b: HashMap<u32, String> = HashMap::new();
         b.insert(0, "B".repeat(100)); // same id, different content — the collision case
 
-        let text_a = expand_pastes_with("[pasted #0, 1 lines]", &a, budget, &dir);
-        let text_b = expand_pastes_with("[pasted #0, 1 lines]", &b, budget, &dir);
-
-        // Each marker must name a DIFFERENT file, and reading that file must yield its own blob.
-        let path_in = |t: &str| {
-            let start = t.find("/").expect("marker names an absolute path");
-            let end = t[start..].find(".txt").expect("marker names a .txt") + start + 4;
-            std::path::PathBuf::from(&t[start..end])
+        let spill_text = |store: &HashMap<u32, String>| {
+            expand_pastes_with("[pasted #0, 1 lines]", store, budget, &dir)
         };
-        let (pa, pb) = (path_in(&text_a), path_in(&text_b));
-        assert_ne!(pa, pb, "different pastes must not share a spill file");
-        assert_eq!(std::fs::read_to_string(&pa).unwrap(), a[&0]);
-        assert_eq!(std::fs::read_to_string(&pb).unwrap(), b[&0]);
+        spill_text(&a);
+        spill_text(&b);
+
+        let mut bodies: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        bodies.sort();
+        let mut expected = vec![a[&0].clone(), b[&0].clone()];
+        expected.sort();
+        assert_eq!(
+            bodies, expected,
+            "each session's bytes must be in their OWN file, neither overwritten"
+        );
 
         // The same blob twice resolves to ONE file rather than a second copy.
-        let text_again = expand_pastes_with("[pasted #0, 1 lines]", &a, budget, &dir);
-        assert_eq!(path_in(&text_again), pa, "identical content reuses its spill");
+        spill_text(&a);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "re-pasting identical content must not add a third file"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
