@@ -20,8 +20,8 @@
 //! | absent | absent | malformed | ignored, not fatal |
 //!
 //! The only server→client request Jack answers is **`sampling/createMessage`** (#561), through the
-//! caller-supplied [`SamplingHandler`]. This is Jack **DESIGN**, not an observation: the reference
-//! client's sampled exchange was never captured (`docs/spec/mcp/mcp-client.md` §7). An unknown
+//! caller-supplied [`SamplingHandler`]. This is Jack **DESIGN**, not an observation: the sampled
+//! exchange was never captured in either direction (`docs/spec/mcp/mcp-client.md` §7). An unknown
 //! method answers JSON-RPC `-32601`, so a server that asks for `roots/list` or `elicitation/create`
 //! learns Jack does not serve it instead of hanging.
 //!

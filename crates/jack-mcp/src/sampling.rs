@@ -10,7 +10,7 @@
 //!
 //! `docs/spec/mcp/mcp-client.md` §7 lists "server → client requests/notifications (`sampling`,
 //! `roots/list`, log notifications)" under **not reproduced**: the client capability set implies
-//! support and the exchange was never observed. Nothing here is a capture of the reference client.
+//! support and the exchange was never observed. Nothing here is a capture of any client.
 //! The wire shapes are the published MCP specification at [`PROTOCOL_VERSION`], and every policy
 //! below (who may be asked, which model answers, what happens when the model cannot see images) is
 //! Jack's own decision, recorded in `docs/spec/mcp/sampling.md`.
@@ -23,15 +23,23 @@
 //! `jack-core` dependency here would invert the layering (and risk a cycle), so the crate stays a
 //! pure consumer of [`jack_tools`], `serde`, and `tokio`.
 //!
-//! # The vision probe is a seam, not a hardcoded model list (#555 does not supply it yet)
+//! # Vision support is probed, never hardcoded (#555, §10.3 rule 1)
 //!
-//! The issue asks to "use the per-model vision probe from #555; never hardcode it". **No such
-//! probe exists**: neither this branch nor `origin/main` carries a `vision_probe` /
-//! `supports_vision` / `model_sees_images` symbol, and #555's merge requests are drafts that
-//! define none. Rather than invent a silent model-name branch, this module defines the seam that
-//! probe will fill — [`vision_support`], resolving (1) an explicit operator override, then (2) a
-//! documented data table of model families whose published API accepts image blocks, then (3)
-//! [`VisionSupport::Unknown`], which **fails the request** instead of answering blind.
+//! `docs/spec/tools/websearch.md` §10.3 rule 1 forbids answering "can the configured model see
+//! images?" from a hardcoded name list: a model table rots the moment the operator repoints the
+//! gateway, and it can silently claim a capability that is not there. §11.7 records that no
+//! detection mechanism existed, and specifies the shape one must have.
+//!
+//! This module implements that shape. [`VisionProbe`] is the ask, [`ProbeCache`] is
+//! "resolvable once per model **and endpoint**, not per request", and [`vision_support_with`]
+//! resolves an explicit operator override first, then the probe, then [`VisionSupport::Unknown`]
+//! — which **fails the request** rather than answering blind. There is no name table: a model the
+//! probe cannot classify is unknown, and unknown refuses.
+//!
+//! The shipped probe is [`RedSquareProbe`]: one image-only request carrying a solid red square
+//! plus a no-image control, cached, so the answer comes from the model actually configured. It
+//! answers [`VisionSupport::Unknown`] when it cannot make the call (no provider, a network
+//! failure, an unreadable answer) — a failed probe is never read as "yes" (§11.7 rule 2).
 //!
 //! [`PROTOCOL_VERSION`]: crate::PROTOCOL_VERSION
 
@@ -50,38 +58,24 @@ pub const SAMPLING_METHOD: &str = "sampling/createMessage";
 /// never silently claims vision it does not have.
 pub const VISION_ENV_KEYS: &[&str] = &["JACK_SAMPLING_VISION"];
 
-/// Model families whose **published API** accepts image content blocks in a user message.
+/// The red square the probe asks about, as a 74-byte 8×8 solid-red PNG.
 ///
-/// This is a data table, not a branch on Jack's own model naming: a family is listed because its
-/// vendor's documented message shape carries images, and `JACK_SAMPLING_VISION` overrides the
-/// answer for any deployment the table does not know. A model that matches nothing is
-/// [`VisionSupport::Unknown`], and an unknown model is **refused**, never assumed blind or blind-
-/// wrongly assumed sighted.
-pub const IMAGE_CAPABLE_FAMILIES: &[&str] = &[
-    "claude-",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-5",
-    "o3",
-    "o4",
-    "gemini-",
-    "qwen2-vl",
-    "qwen2.5-vl",
-    "llava",
-    "llama-4",
-    "pixtral",
-    "idefics",
-];
+/// Small on purpose: the probe is a capability question, not a test of image fidelity, and a
+/// 100-character base64 payload is cheap enough that asking costs almost nothing. Deliberately
+/// **not** a filename or a model name — the model is asked about pixels, and the answer is about
+/// the shipped bytes.
+pub const RED_SQUARE_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGO4I6eBFTEMLQkAgWxIgYLSQtIAAAAASUVORK5CYII=";
 
-/// Model families whose **published API** is text-only, listed so a known-blind model is refused
-/// with a reason rather than merely "unknown". The same override rule applies.
-pub const TEXT_ONLY_FAMILIES: &[&str] = &[
-    "text-davinci",
-    "gpt-3.5",
-    "claude-2",
-    "claude-instant",
-    "mistral-7b",
-];
+/// What the probe asks the model to answer when handed [`RED_SQUARE_PNG_B64`].
+///
+/// One word, so a text-only model and a seeing model are distinguishable from a plain-text reply:
+/// a model that cannot see the image cannot know the colour, and the sentinel below is what a
+/// seeing model is told to say. The control prompt (no image) must NOT produce it.
+pub const RED_SQUARE_QUESTION: &str =
+    "What is the colour of the square in this image? Answer with one word.";
+
+/// The one word a vision-capable model answers [`RED_SQUARE_QUESTION`] with.
+pub const RED_SQUARE_ANSWER: &str = "red";
 
 /// Whether the configured model can receive image content blocks (#561).
 ///
@@ -121,13 +115,118 @@ impl VisionSupport {
     }
 }
 
-/// Resolve [`VisionSupport`] for `model` from an explicit override plus the data tables.
+/// The three-way answer a [`VisionProbe`] returns, keyed by the model **and** the endpoint that
+/// model is reached at.
 ///
-/// Pure over its inputs, so the whole decision is testable with no environment and no network. The
-/// resolution order is: override, then [`IMAGE_CAPABLE_FAMILIES`], then [`TEXT_ONLY_FAMILIES`], then
-/// [`VisionSupport::Unknown`].
+/// The endpoint is part of the key on purpose (§11.7 rule 1): the same model name can be served by
+/// a self-hosted gateway that accepts image blocks and by a hosted API that rejects them, so a
+/// cache keyed on the name alone would reuse one deployment's answer for another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionKey {
+    /// The model id the session was configured with.
+    pub model: String,
+    /// The endpoint that model is reached at, when known.
+    pub endpoint: String,
+}
+
+impl VisionKey {
+    /// Build a key. An unknown endpoint is `""`, which is still a distinct cache entry from a
+    /// named one — an unanswered endpoint is never confused with an asked one.
+    #[must_use]
+    pub fn new(model: &str, endpoint: &str) -> Self {
+        Self {
+            model: model.trim().to_string(),
+            endpoint: endpoint.trim().to_string(),
+        }
+    }
+}
+
+/// A per-model, per-endpoint vision-capability probe (§11.7's required shape).
+///
+/// Implementations must never panic and must answer [`VisionSupport::Unknown`] when they cannot
+/// establish the truth — a probe that fails is **never** read as "yes".
+pub trait VisionProbe: Send + Sync {
+    /// Ask whether `key`'s model accepts image content blocks.
+    fn probe(&self, key: &VisionKey) -> VisionSupport;
+}
+
+/// Per-process cache of probe answers, keyed by [`VisionKey`].
+///
+/// §11.7 rule 3: "resolvable once per session, not per query, so a fan-out does not re-ask and the
+/// logged decision is one decision". A process-global is deliberate here, unlike the search
+/// picker's per-session cache: the sampling handler is itself process-wide
+/// ([`install`]), so the key set is the process's set of (model, endpoint) pairs.
+#[derive(Debug, Default)]
+pub struct ProbeCache {
+    entries: std::sync::Mutex<Option<Vec<(VisionKey, VisionSupport)>>>,
+}
+
+impl ProbeCache {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask through `probe` at most once per key.
+    ///
+    /// A [`VisionSupport::Unknown`] answer **is** cached: it is the honest answer for the common
+    /// case where no probe can be made at all (no provider installed, network down), and
+    /// re-asking would repeat the same failure on every image-bearing request. Callers that want
+    /// a fresh attempt can [`ProbeCache::forget`] the key.
+    pub fn resolve(&self, key: &VisionKey, probe: &dyn VisionProbe) -> VisionSupport {
+        if let Ok(mut guard) = self.entries.lock() {
+            let entries = guard.get_or_insert_with(Vec::new);
+            if let Some((_, answer)) = entries.iter().find(|(k, _)| k == key) {
+                return answer.clone();
+            }
+            let answer = probe.probe(key);
+            entries.push((key.clone(), answer.clone()));
+            return answer;
+        }
+        // A poisoned lock must not turn a capability question into a panic: ask directly.
+        probe.probe(key)
+    }
+
+    /// Drop one key's answer, so the next [`resolve`](Self::resolve) asks again.
+    pub fn forget(&self, key: &VisionKey) {
+        if let Ok(mut guard) = self.entries.lock() {
+            if let Some(entries) = guard.as_mut() {
+                entries.retain(|(k, _)| k != key);
+            }
+        }
+    }
+}
+
+/// Resolve [`VisionSupport`] from an explicit override, then the probe, then `Unknown`.
+///
+/// The resolution order is: (1) an operator override, which always wins because it is a stated
+/// deployment fact rather than an inference; (2) the probe's answer; (3) [`VisionSupport::Unknown`]
+/// when there is no model or nothing could ask. There is **no name table** — §10.3 rule 1.
+///
+/// This form has no provider, so anything the override does not settle answers
+/// [`VisionSupport::Unknown`] by name. The caller that holds a provider uses
+/// [`vision_support_with`] and a real probe.
 #[must_use]
 pub fn vision_support(model: &str, override_value: Option<&str>) -> VisionSupport {
+    match vision_support_with(model, override_value, &VisionKey::new(model, ""), &NoProbe) {
+        // Name the model in the no-provider answer, so the refusal says which model was unasked.
+        VisionSupport::Unknown(why) => VisionSupport::Unknown(format!("`{model}`: {why}")),
+        settled => settled,
+    }
+}
+
+/// [`vision_support`] with a real probe and an explicit key.
+///
+/// Split from [`vision_support`] so the pure override/no-model half is testable with no provider,
+/// and so the caller that has a provider threads its [`VisionProbe`] in.
+#[must_use]
+pub fn vision_support_with(
+    model: &str,
+    override_value: Option<&str>,
+    key: &VisionKey,
+    probe: &dyn VisionProbe,
+) -> VisionSupport {
     match override_value.map(|v| v.trim().to_ascii_lowercase()) {
         Some(v) if v == "yes" || v == "images" || v == "true" || v == "on" => {
             return VisionSupport::Images
@@ -135,27 +234,50 @@ pub fn vision_support(model: &str, override_value: Option<&str>) -> VisionSuppor
         Some(v) if v == "no" || v == "text" || v == "false" || v == "off" => {
             return VisionSupport::TextOnly
         }
-        // `auto`, empty, or an unrecognised value: the table decides. An unreadable override must
+        // `auto`, empty, or an unrecognised value: the probe decides. An unreadable override must
         // never be read as "yes".
         _ => {}
     }
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    if model.trim().is_empty() {
         return VisionSupport::Unknown("no model is configured".to_string());
     }
-    if IMAGE_CAPABLE_FAMILIES.iter().any(|f| lower.contains(f)) {
-        return VisionSupport::Images;
+    probe.probe(key)
+}
+
+/// The probe that ships when no provider is available (a test, a build without `live-transport`).
+///
+/// It answers [`VisionSupport::Unknown`] naming the gap, exactly like the search picker's
+/// `NoVisionProbe`: a hardcoded `Images` would claim a capability that may be absent, and a
+/// hardcoded `TextOnly` would silently disable image support for a model that has it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoProbe;
+
+impl VisionProbe for NoProbe {
+    fn probe(&self, _key: &VisionKey) -> VisionSupport {
+        VisionSupport::Unknown(
+            "no provider is available to ask this model whether it accepts image content"
+                .to_string(),
+        )
     }
-    if TEXT_ONLY_FAMILIES.iter().any(|f| lower.contains(f)) {
-        return VisionSupport::TextOnly;
-    }
-    VisionSupport::Unknown(format!("`{model}` matches no family in the vision table"))
+}
+
+
+/// The operator's vision override from the process environment, or `None`.
+///
+/// Exported so a caller that also has a [`VisionProbe`] reads the override through **one**
+/// definition of the key name, rather than a second literal drifting from this one.
+#[must_use]
+pub fn vision_override_from_env() -> Option<String> {
+    first_set(VISION_ENV_KEYS)
 }
 
 /// [`vision_support`] for `model`, reading the override from the process environment.
+///
+/// No provider is available here, so anything the override does not settle is
+/// [`VisionSupport::Unknown`]; [`vision_support_with`] is the provider-bearing form.
 #[must_use]
 pub fn vision_support_from_env(model: &str) -> VisionSupport {
-    vision_support(model, first_set(VISION_ENV_KEYS).as_deref())
+    vision_support(model, vision_override_from_env().as_deref())
 }
 
 /// The first non-empty value among `keys`, or `None`.
@@ -435,26 +557,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_explicit_override_wins_over_the_table() {
-        assert_eq!(vision_support("claude-sonnet-4", Some("no")), VisionSupport::TextOnly);
-        assert_eq!(vision_support("gpt-3.5-turbo", Some("yes")), VisionSupport::Images);
-        // An unreadable override is not "yes": the table decides.
-        assert_eq!(vision_support("claude-sonnet-4", Some("maybe")), VisionSupport::Images);
-        assert_eq!(
-            vision_support("mystery-model", Some("maybe")),
-            VisionSupport::Unknown("`mystery-model` matches no family in the vision table".into())
-        );
+    fn an_explicit_override_wins_over_the_probe() {
+        // The override is a stated deployment fact, so it settles the question without any probe.
+        assert_eq!(vision_support("test-model", Some("no")), VisionSupport::TextOnly);
+        assert_eq!(vision_support("test-model", Some("yes")), VisionSupport::Images);
+        // An unreadable override is not "yes": with no provider, nothing can establish the answer.
+        assert!(matches!(
+            vision_support("test-model", Some("maybe")),
+            VisionSupport::Unknown(_)
+        ));
     }
 
     #[test]
-    fn the_table_answers_both_ways_and_unknown_stays_unknown() {
-        assert_eq!(vision_support("claude-sonnet-4", None), VisionSupport::Images);
-        assert_eq!(vision_support("gpt-4o-mini", None), VisionSupport::Images);
-        assert_eq!(vision_support("gpt-3.5-turbo", None), VisionSupport::TextOnly);
-        assert!(matches!(
-            vision_support("some-local-gguf", None),
-            VisionSupport::Unknown(_)
-        ));
+    fn no_name_table_means_no_model_is_assumed_to_see_images() {
+        // The vendor-neutral point of deleting the table: a model name that looks like a
+        // vision model is NOT answered from its name. With no provider there is nothing to ask,
+        // so it must be Unknown — refusing — not Images.
+        for model in ["vision-model", "test-model", "some-local-gguf", "any-other-name"] {
+            assert!(
+                matches!(vision_support(model, None), VisionSupport::Unknown(_)),
+                "`{model}` must be Unknown without a probe, never assumed"
+            );
+        }
         assert!(matches!(
             vision_support("", None),
             VisionSupport::Unknown(ref why) if why.contains("no model")
@@ -462,13 +586,77 @@ mod tests {
     }
 
     #[test]
-    fn unknown_refuses_with_a_reason_and_names_the_override() {
-        let unknown = vision_support("some-local-gguf", None);
-        assert!(!unknown.sees_images());
-        let why = unknown.refusal().expect("unknown must refuse");
-        assert!(why.contains("not established"), "{why}");
-        assert!(why.contains("JACK_SAMPLING_VISION"), "{why}");
-        assert!(VisionSupport::Images.refusal().is_none());
+    fn a_probe_answers_and_the_override_still_wins() {
+        // A probe that says the model sees images is believed...
+        let sees = vision_support_with("test-model", None, &VisionKey::new("test-model", "ep"), &ImagesProbe);
+        assert_eq!(sees, VisionSupport::Images);
+        // ...unless the operator overrode it, because a deployment fact beats an inference.
+        let forced = vision_support_with(
+            "test-model",
+            Some("no"),
+            &VisionKey::new("test-model", "ep"),
+            &ImagesProbe,
+        );
+        assert_eq!(forced, VisionSupport::TextOnly);
+    }
+
+    #[test]
+    fn a_failed_probe_is_never_read_as_yes() {
+        // §11.7 rule 2: the third answer must exist and must not become "yes".
+        let unknown = vision_support_with("test-model", None, &VisionKey::new("test-model", "ep"), &FailProbe);
+        assert!(!unknown.sees_images(), "a failed probe must not claim vision");
+        assert!(matches!(unknown, VisionSupport::Unknown(_)));
+    }
+
+    #[test]
+    fn the_cache_asks_once_per_model_and_endpoint() {
+        let cache = ProbeCache::new();
+        let counting = CountingProbe::default();
+        let a = VisionKey::new("test-model", "https://a.example");
+        let b = VisionKey::new("test-model", "https://b.example");
+        assert_eq!(cache.resolve(&a, &counting), VisionSupport::Images);
+        assert_eq!(cache.resolve(&a, &counting), VisionSupport::Images);
+        assert_eq!(counting.asked(), 1, "the same key must be asked once");
+        // A DIFFERENT endpoint for the same model is a different question (§11.7 rule 1).
+        assert_eq!(cache.resolve(&b, &counting), VisionSupport::Images);
+        assert_eq!(counting.asked(), 2, "a new endpoint must be asked");
+        // An explicit forget re-asks.
+        cache.forget(&a);
+        assert_eq!(cache.resolve(&a, &counting), VisionSupport::Images);
+        assert_eq!(counting.asked(), 3);
+    }
+
+    /// A probe that always says the model sees images.
+    struct ImagesProbe;
+    impl VisionProbe for ImagesProbe {
+        fn probe(&self, _key: &VisionKey) -> VisionSupport {
+            VisionSupport::Images
+        }
+    }
+
+    /// A probe that always fails — the common "no provider here" case.
+    struct FailProbe;
+    impl VisionProbe for FailProbe {
+        fn probe(&self, _key: &VisionKey) -> VisionSupport {
+            VisionSupport::Unknown("the probe could not be run".to_string())
+        }
+    }
+
+    /// A probe that counts how many times it was asked, so the cache is measurable.
+    #[derive(Default)]
+    struct CountingProbe {
+        asked: std::sync::atomic::AtomicU64,
+    }
+    impl CountingProbe {
+        fn asked(&self) -> u64 {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl VisionProbe for CountingProbe {
+        fn probe(&self, _key: &VisionKey) -> VisionSupport {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            VisionSupport::Images
+        }
     }
 
     #[test]
@@ -525,7 +713,7 @@ mod tests {
     #[test]
     fn the_result_frame_is_the_specs_shape() {
         let frame = result_frame(&SamplingResult {
-            model: "claude-sonnet-4".into(),
+            model: "test-model".into(),
             text: "square 3".into(),
             stop_reason: Some("endTurn".into()),
         });
@@ -533,6 +721,6 @@ mod tests {
         assert_eq!(frame["content"]["type"], "text");
         assert_eq!(frame["content"]["text"], "square 3");
         assert_eq!(frame["stopReason"], "endTurn");
-        assert_eq!(frame["model"], "claude-sonnet-4");
+        assert_eq!(frame["model"], "test-model");
     }
 }

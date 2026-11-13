@@ -15,11 +15,12 @@
 //! 1. **A URL-only image is refused** before any model is involved. Jack will not fetch a
 //!    third-party host from inside its adapter: that is an egress the operator never approved, and
 //!    a server could use it to probe the network on Jack's behalf.
-//! 2. **Vision gate** — a request carrying inline image blocks is answered **only** if
-//!    [`jack_mcp::vision_support_from_env`] says the configured model accepts images. `TextOnly`
-//!    and `Unknown` both **refuse**, naming the cause and the override knob. An image is never
-//!    dropped and never silently downgraded to text: a captcha grid answered blind is a wrong
-//!    answer the server cannot detect.
+//! 2. **Vision gate** — a request carrying inline image blocks is answered **only** if the
+//!    configured model is established to accept images. That is asked of the model itself by
+//!    [`RedSquareProbe`], never read from a model-name table (§10.3 rule 1), and the answer is
+//!    cached per model and endpoint. `TextOnly` and `Unknown` both **refuse**, naming the cause and
+//!    the override knob. An image is never dropped and never silently downgraded to text: a captcha
+//!    grid answered blind is a wrong answer the server cannot detect.
 //! 3. **Budget** — every answered request is counted against a session cap
 //!    ([`SAMPLING_BUDGET_ENV`]). A spent budget refuses rather than silently continuing, because an
 //!    MCP server in a retry loop can otherwise bill a model indefinitely.
@@ -39,8 +40,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use jack_mcp::{
-    vision_support_from_env, SamplingContent, SamplingError, SamplingHandler, SamplingMessage,
-    SamplingRequest, SamplingResult, SamplingRole,
+    vision_override_from_env, vision_support_with, ProbeCache, SamplingContent, SamplingError,
+    SamplingHandler,
+    SamplingMessage, SamplingRequest, SamplingResult, SamplingRole, VisionKey, VisionProbe,
+    VisionSupport, RED_SQUARE_ANSWER, RED_SQUARE_PNG_B64, RED_SQUARE_QUESTION,
 };
 // #561: `Stream` is in scope only so `poll_next` can be called on the provider's `EventStream`.
 // No executor is involved: both shipped decoders answer `Poll::Ready` from an already-open reader,
@@ -85,6 +88,10 @@ pub struct ProviderSamplingHandler {
     answered: AtomicU64,
     /// The most it may give.
     budget: u64,
+    /// Per-model, per-endpoint vision answers, asked once (§11.7 rule 3).
+    vision: ProbeCache,
+    /// The endpoint the model is reached at, part of the vision cache key.
+    endpoint: String,
 }
 
 impl ProviderSamplingHandler {
@@ -100,6 +107,8 @@ impl ProviderSamplingHandler {
             model,
             answered: AtomicU64::new(0),
             budget: budget_from_env(),
+            vision: ProbeCache::new(),
+            endpoint: vision_endpoint(),
         }
     }
 
@@ -167,9 +176,21 @@ impl SamplingHandler for ProviderSamplingHandler {
             return Err(SamplingError::Refused(why));
         }
         // 1. The vision gate. It runs BEFORE the budget is charged: a request this client will
-        //    never answer must not consume the session's allowance.
+        //    never answer must not consume the session's allowance. The answer comes from the
+        //    probe, never a model-name table (§10.3 rule 1), and is cached per model+endpoint.
         if request.images > 0 {
-            let support = vision_support_from_env(&self.model);
+            let key = VisionKey::new(&self.model, &self.endpoint);
+            let probe = RedSquareProbe::new(Arc::clone(&self.provider), self.endpoint.clone());
+            let cached = CachedProbe {
+                cache: &self.vision,
+                inner: &probe,
+            };
+            let support = vision_support_with(
+                &self.model,
+                vision_override_from_env().as_deref(),
+                &key,
+                &cached,
+            );
             if let Some(why) = support.refusal() {
                 jack_provider::debug::log(&format!(
                     "sampling: refused — {} image block(s) for model `{}`",
@@ -272,11 +293,181 @@ impl ProviderSamplingHandler {
     }
 }
 
-/// Project the parsed request onto one provider [`Request`].
+/// The probe that asks the session's own provider whether it can see images (#555, §11.7).
 ///
-/// The server's `systemPrompt` becomes the turn's system prompt; its `maxTokens` is honoured but
-/// clamped by [`MAX_SAMPLING_TOKENS`]; `modelPreferences`, `temperature`, `stopSequences` and
-/// `metadata` are **not** applied (see the module note and spec §3).
+/// It sends [`RED_SQUARE_PNG_B64`] — an 8×8 solid red square — with [`RED_SQUARE_QUESTION`] and
+/// reads back one word. A **no-image control** runs first-ish alongside it: the same question with
+/// no image attached must NOT answer [`RED_SQUARE_ANSWER`], otherwise the model is guessing from
+/// the question text alone and its "red" on the real probe proves nothing.
+///
+/// Every failure path answers [`VisionSupport::Unknown`], never `Images`: a probe that could not
+/// run is not evidence of vision (§11.7 rule 2).
+pub struct RedSquareProbe {
+    provider: Arc<dyn Provider>,
+    /// The endpoint the model is reached at, so the cache key separates two deployments of one
+    /// model name (§11.7 rule 1).
+    endpoint: String,
+}
+
+impl RedSquareProbe {
+    /// Build a probe over the session's provider.
+    #[must_use]
+    pub fn new(provider: Arc<dyn Provider>, endpoint: impl Into<String>) -> Self {
+        Self {
+            provider,
+            endpoint: endpoint.into(),
+        }
+    }
+
+    /// Run one model call carrying exactly one user message, returning its text.
+    fn ask(&self, model: &str, blocks: Vec<ContentBlock>) -> Result<String, String> {
+        let request = Request {
+            model: model.to_string(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: blocks,
+                is_meta: false,
+            }],
+            tools: Vec::new(),
+            // One word is the whole answer; anything larger only costs money.
+            max_tokens: 8,
+            stream: false,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let mut stream = self.provider.stream(request).map_err(|e| e.to_string())?;
+        let mut assembler = jack_provider::TurnAssembler::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+                std::task::Poll::Ready(Some(Err(err))) => return Err(err.to_string()),
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+            }
+        }
+        Ok(assembler
+            .finish()
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>())
+    }
+}
+
+impl VisionProbe for RedSquareProbe {
+    fn probe(&self, key: &VisionKey) -> VisionSupport {
+        let model = key.model.trim();
+        if model.is_empty() {
+            return VisionSupport::Unknown("no model is configured".to_string());
+        }
+        // 1. The control: the question WITHOUT an image. A model that answers "red" here is reading
+        //    the question, not the picture, so its answer to the real probe carries no information.
+        let control = self.ask(
+            model,
+            vec![ContentBlock::Text {
+                text: RED_SQUARE_QUESTION.to_string(),
+            }],
+        );
+        if let Err(why) = &control {
+            // Without a control the real probe cannot be interpreted: "red" would not be
+            // attributable to the image. Establish nothing rather than guess.
+            return VisionSupport::Unknown(format!(
+                "the vision probe's no-image control could not be run against `{}` at `{}`: {why}",
+                key.model, self.endpoint
+            ));
+        }
+        let control_says_red = control
+            .as_deref()
+            .is_ok_and(|text| says_red(text));
+        if control_says_red {
+            return VisionSupport::Unknown(format!(
+                "the model answered `{RED_SQUARE_ANSWER}` with no image attached, so its answer \
+                 to the image probe cannot establish that it sees images"
+            ));
+        }
+        // 2. The real probe: the red square plus the same question.
+        let probe = self.ask(
+            model,
+            vec![
+                ContentBlock::Image {
+                    data: RED_SQUARE_PNG_B64.to_string(),
+                    media_type: "image/png".to_string(),
+                },
+                ContentBlock::Text {
+                    text: RED_SQUARE_QUESTION.to_string(),
+                },
+            ],
+        );
+        match probe {
+            Ok(text) if says_red(&text) => VisionSupport::Images,
+            // An EMPTY reply is not evidence the model is blind: it may have refused, or been
+            // truncated, or answered in a shape this decoder does not read. Treating that as
+            // "text-only" would silently disable images for a model that can see them — the same
+            // class of error as assuming vision it does not have.
+            Ok(text) if text.trim().is_empty() => VisionSupport::Unknown(format!(
+                "the vision probe got an empty reply from `{}` at `{}`, which establishes nothing",
+                key.model, self.endpoint
+            )),
+            // It answered the question, just not with red, while answering the no-image control
+            // sensibly. That is a model reading text and not the picture.
+            Ok(_) => VisionSupport::TextOnly,
+            // The call itself failed. That is NOT evidence of anything — least of all vision.
+            Err(why) => VisionSupport::Unknown(format!(
+                "the vision probe could not be run against `{}` at `{}`: {why}",
+                key.model, self.endpoint
+            )),
+        }
+    }
+}
+
+/// Whether a model's reply names red, tolerant of casing and surrounding punctuation.
+///
+/// Deliberately narrow: a reply that does not contain the word "red" is not evidence of vision, and
+/// a reply containing it is only taken as evidence when the no-image control did *not* also say it.
+fn says_red(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == RED_SQUARE_ANSWER)
+}
+
+/// A [`VisionProbe`] that consults a [`ProbeCache`] before asking anything.
+///
+/// The cache is the thing that makes §11.7 rule 3 true: one answer per (model, endpoint) for the
+/// life of the process, so a fan-out of image-bearing requests asks the model once, not per request.
+struct CachedProbe<'a> {
+    cache: &'a ProbeCache,
+    inner: &'a RedSquareProbe,
+}
+
+impl VisionProbe for CachedProbe<'_> {
+    fn probe(&self, key: &VisionKey) -> VisionSupport {
+        self.cache.resolve(key, self.inner)
+    }
+}
+
+/// The endpoint the configured model is reached at, for the vision cache key.
+///
+/// Best-effort on purpose: an unknown endpoint is `""`, which is a cache entry of its own rather
+/// than a wildcard, so an unconfigured endpoint never reuses another endpoint's answer. Read from
+/// the environment because `jack-mcp` has no provider and this is the only place that knows both.
+fn vision_endpoint() -> String {
+    first_set(&["JACK_BASE_URL", "JACK_ENDPOINT", "HUNCH_BACKEND_URL"]).unwrap_or_default()
+}
+
+/// The first non-empty value among `keys`.
+fn first_set(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+}
+
+/// Project the parsed request onto one provider [`Request`].
 fn build_request(model: &str, request: &SamplingRequest) -> Request {
     Request {
         model: model.to_string(),
@@ -472,7 +663,7 @@ mod tests {
     #[test]
     fn a_text_request_is_answered_on_the_session_model() {
         let provider = Arc::new(StubProvider::answering("square 3"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let result = handler.sample(request_with_images(0)).unwrap();
         assert_eq!(result.text, "square 3");
         // The provider reported its own effective model id; it is echoed, not the requested one.
@@ -483,37 +674,129 @@ mod tests {
         assert!(sent.tools.is_empty());
         // The answer is a single non-streamed frame.
         assert!(!sent.stream);
-        assert_eq!(sent.model, "claude-sonnet-4");
+        assert_eq!(sent.model, "test-model");
+    }
+
+    /// A provider that answers the red-square probe the way a given model would, and answers any
+    /// other request with `answer`.
+    ///
+    /// It is keyed on the probe's own shape — one user message, `max_tokens` of 8 — so the test can
+    /// tell the capability question apart from the sampling request whose gate it feeds.
+    struct VisionStub {
+        /// Whether this model can actually see the image.
+        sees_red: bool,
+        /// The text returned for a normal sampling request.
+        answer: String,
+        seen: Mutex<Vec<Request>>,
+    }
+
+    impl VisionStub {
+        fn new(sees_red: bool, answer: &str) -> Self {
+            Self {
+                sees_red,
+                answer: answer.to_string(),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
+        fn last(&self) -> Request {
+            self.seen.lock().unwrap().last().cloned().expect("a request")
+        }
+    }
+
+    impl Provider for VisionStub {
+        fn name(&self) -> &str {
+            "vision-stub"
+        }
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+        fn stream(&self, request: Request) -> Result<jack_provider::EventStream, ProviderError> {
+            let has_image = request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|b| matches!(b, ContentBlock::Image { .. }));
+            // The probe asks for exactly one word; a sampling answer is allowed far more.
+            let is_probe = request.max_tokens <= 8;
+            let text = if is_probe {
+                if has_image && self.sees_red {
+                    "red".to_string()
+                } else {
+                    // The no-image control, and a blind model's look at the image, both say this.
+                    "purple".to_string()
+                }
+            } else {
+                self.answer.clone()
+            };
+            self.seen.lock().unwrap().push(request);
+            Ok(Box::pin(FixedStream(
+                vec![
+                    Ok(Event::MessageStart {
+                        id: "m1".into(),
+                        role: Role::Assistant,
+                        model: Some("stub-model".into()),
+                    }),
+                    Ok(Event::TextDelta { text }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ]
+                .into(),
+            )))
+        }
+    }
+
+    /// A provider whose every call fails, so the probe cannot be run at all.
+    struct BrokenProvider;
+
+    impl Provider for BrokenProvider {
+        fn name(&self) -> &str {
+            "broken"
+        }
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+        fn stream(&self, _request: Request) -> Result<jack_provider::EventStream, ProviderError> {
+            Err(ProviderError::Protocol("boom".into()))
+        }
     }
 
     #[test]
-    fn an_image_request_is_refused_when_the_model_is_text_only() {
-        // The table answers `TextOnly` for a 3.5-family model; no override needed.
-        let provider = Arc::new(StubProvider::answering("never reached"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "gpt-3.5-turbo".into());
+    fn an_image_request_is_refused_when_the_probe_finds_the_model_text_only() {
+        // The probe answers "purple" to the image: this model does not see it. The answer comes
+        // from asking the model, not from its name — there is no name table any more.
+        let provider = Arc::new(VisionStub::new(false, "never reached"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let err = handler.sample(request_with_images(1)).unwrap_err();
         assert!(matches!(err, SamplingError::Refused(_)), "got {err:?}");
         assert!(format!("{err:?}").contains("text-only"), "{err:?}");
-        // The model was never called, and the refusal did not spend the budget.
-        assert_eq!(provider.requests(), 0);
+        // The control and the probe ran; the sampling request itself never did, and the vision
+        // question did not charge the sampling budget.
+        assert_eq!(provider.requests(), 2, "control + probe, and no answer attempt");
         assert_eq!(handler.answered(), 0);
     }
 
     #[test]
-    fn an_unknown_model_refuses_an_image_request_by_name() {
-        let provider = Arc::new(StubProvider::answering("never reached"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "mystery-gguf".into());
+    fn an_unanswerable_probe_refuses_an_image_request_by_name() {
+        // §11.7 rule 2: a probe that cannot run is NOT read as "yes".
+        let provider = Arc::new(BrokenProvider);
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let err = handler.sample(request_with_images(1)).unwrap_err();
         let message = format!("{err:?}");
         assert!(message.contains("not established"), "{message}");
         assert!(message.contains("JACK_SAMPLING_VISION"), "{message}");
-        assert_eq!(provider.requests(), 0);
+        assert!(matches!(err, SamplingError::Refused(_)), "got {err:?}");
     }
 
     #[test]
-    fn an_image_request_passes_when_the_family_sees_images() {
-        let provider = Arc::new(StubProvider::answering("row 2 column 1"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+    fn an_image_request_passes_when_the_probe_establishes_vision() {
+        let provider = Arc::new(VisionStub::new(true, "row 2 column 1"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let result = handler.sample(request_with_images(1)).unwrap();
         assert_eq!(result.text, "row 2 column 1");
         // The image reached the model as a real block, not text and not a drop.
@@ -528,9 +811,20 @@ mod tests {
     }
 
     #[test]
+    fn the_vision_probe_is_asked_once_across_many_image_requests() {
+        // §11.7 rule 3: one decision per session, not one per request.
+        let provider = Arc::new(VisionStub::new(true, "ok"));
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
+        handler.sample(request_with_images(1)).expect("first");
+        handler.sample(request_with_images(1)).expect("second");
+        // control + probe once, plus one real answer per request.
+        assert_eq!(provider.requests(), 4, "the probe must not be re-asked");
+    }
+
+    #[test]
     fn a_url_only_image_is_refused_rather_than_fetched() {
         let provider = Arc::new(StubProvider::answering("never reached"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let request = SamplingRequest {
             messages: vec![SamplingMessage {
                 role: SamplingRole::User,
@@ -553,7 +847,7 @@ mod tests {
     #[test]
     fn max_tokens_is_clamped_so_a_server_cannot_set_the_bill() {
         let provider = Arc::new(StubProvider::answering("ok"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let mut request = request_with_images(0);
         request.max_tokens = Some(1_000_000);
         handler.sample(request).unwrap();
@@ -569,7 +863,7 @@ mod tests {
     #[test]
     fn the_budget_refuses_once_it_is_spent() {
         let provider = Arc::new(StubProvider::answering("ok"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into())
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into())
             .with_budget(2);
         assert!(handler.sample(request_with_images(0)).is_ok());
         assert!(handler.sample(request_with_images(0)).is_ok());
@@ -583,7 +877,7 @@ mod tests {
     #[test]
     fn a_failed_call_is_a_failure_not_an_empty_answer() {
         let provider = Arc::new(StubProvider::failing());
-        let handler = ProviderSamplingHandler::new(provider, "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider, "test-model".into());
         let err = handler.sample(request_with_images(0)).unwrap_err();
         assert!(matches!(err, SamplingError::Failed(_)), "got {err:?}");
         assert!(format!("{err:?}").contains("boom"), "{err:?}");
@@ -592,7 +886,7 @@ mod tests {
     #[test]
     fn a_turn_with_no_text_is_a_failure_naming_the_stop_reason() {
         let provider = Arc::new(StubProvider::silent());
-        let handler = ProviderSamplingHandler::new(provider, "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider, "test-model".into());
         let err = handler.sample(request_with_images(0)).unwrap_err();
         let message = format!("{err:?}");
         assert!(message.contains("no text"), "{message}");
@@ -629,7 +923,7 @@ mod tests {
     #[test]
     fn the_request_keeps_the_servers_system_prompt() {
         let provider = Arc::new(StubProvider::answering("ok"));
-        let handler = ProviderSamplingHandler::new(provider.clone(), "claude-sonnet-4".into());
+        let handler = ProviderSamplingHandler::new(provider.clone(), "test-model".into());
         let mut request = request_with_images(0);
         request.system_prompt = Some("You solve captchas.".into());
         handler.sample(request).unwrap();
