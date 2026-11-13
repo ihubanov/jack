@@ -327,9 +327,14 @@ impl RedSquareProbe {
                 is_meta: false,
             }],
             tools: Vec::new(),
-            // One word is the whole answer; anything larger only costs money.
-            max_tokens: 8,
-            stream: false,
+            // One word is the whole answer — but a reasoning model fills its scratchpad FIRST.
+            // On the operator's gateway content is null at 64 tokens and "Red" at 512, so a
+            // budget of 8 can never observe an answer and the probe always answered Unknown.
+            max_tokens: 512,
+            // The wire adapters decode SSE only, so a non-streaming request yields zero frames
+            // and reads as "the stream ended before a stop reason". Ask for the stream, exactly
+            // as the turn path does.
+            stream: true,
             effort: None,
             logprobs: false,
             top_logprobs: None,
@@ -482,8 +487,10 @@ fn build_request(model: &str, request: &SamplingRequest) -> Request {
             .max_tokens
             .unwrap_or(DEFAULT_SAMPLING_TOKENS)
             .clamp(1, MAX_SAMPLING_TOKENS),
-        // A single frame is the whole answer; a half-streamed one has nowhere to go.
-        stream: false,
+        // Both wire adapters decode SSE ONLY: a non-streaming request yields zero frames, the
+        // stream reports EOS immediately, and the call reads as "the model returned no text".
+        // Sampling must therefore ask for the stream, exactly as the turn path does (#561).
+        stream: true,
         effort: None,
         logprobs: false,
         top_logprobs: None,
@@ -684,16 +691,91 @@ mod tests {
         let sent = provider.last();
         // No tools are advertised to a sampling answer: a server must not drive Jack's tool set.
         assert!(sent.tools.is_empty());
-        // The answer is a single non-streamed frame.
-        assert!(!sent.stream);
+        // The answer is STREAMED: both wire adapters decode SSE only, so a non-streaming request
+        // yields zero frames and reads as "no text" (#561).
+        assert!(sent.stream);
         assert_eq!(sent.model, "test-model");
+    }
+
+    /// A transport that answers the way a real gateway does: SSE when the request asks to stream,
+    /// one JSON object when it does not — and it records every encoded request.
+    ///
+    /// The difference is the point. A transport that replayed SSE regardless of what was asked
+    /// would let `stream: false` pass the test below, so it could not catch the regression that
+    /// test exists to catch.
+    #[derive(Clone)]
+    struct RecordingTransport {
+        seen: Arc<Mutex<Vec<jack_provider::WireRequest>>>,
+    }
+
+    impl jack_provider::Transport for RecordingTransport {
+        fn send(
+            &self,
+            request: &jack_provider::WireRequest,
+        ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError> {
+            self.seen.lock().unwrap().push(request.clone());
+            let streaming = serde_json::from_str::<serde_json::Value>(&request.body)
+                .ok()
+                .and_then(|body| body.get("stream").and_then(serde_json::Value::as_bool))
+                .unwrap_or(false);
+            let body: &[u8] = if streaming {
+                // A captured Messages-wire transcript, the shape the fixtures under
+                // `conformance/fixtures/provider/` carry.
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"stub-model\",\"stop_reason\":null}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"index\":0}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"},\"index\":0}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            } else {
+                // What a gateway actually returns for a non-streamed request: one JSON object,
+                // with no `data:` lines, so the SSE decoder yields zero frames.
+                br#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"stub-model","stop_reason":"end_turn"}"#
+            };
+            Ok(Box::new(std::io::Cursor::new(body.to_vec())))
+        }
+    }
+
+    #[test]
+    fn a_sampling_call_answers_through_the_real_wire_adapter() {
+        // #561 regression, at the level it actually broke. Both shipped adapters decode SSE ONLY,
+        // so a request that does not ask to stream comes back as zero frames and the call fails as
+        // "the model returned no text" — which is exactly how live sampling failed on the Jetson.
+        // This drives the REAL `AnthropicWire` over a transport that answers like a gateway, so
+        // asking for a non-streamed body fails here the same way it failed in the field.
+        let transport = RecordingTransport {
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let provider = Arc::new(jack_provider::AnthropicWire::with_transport(
+            // Never dialed: the transport replays a body. Not on the egress denylist, so the
+            // guard's fetch-otherwise branch is the one exercised.
+            "http://127.0.0.1:1",
+            Box::new(transport.clone()),
+        ));
+        let handler = ProviderSamplingHandler::new(provider, "stub-model".into());
+        let result = handler
+            .sample(request_with_images(0))
+            .expect("a sampling call must answer through the shipped adapter");
+        assert_eq!(result.text, "ok");
+        // The request that went out must ask to stream. Asserting this makes the test fail if the
+        // flag is flipped back, rather than depending on the transport's tolerance.
+        let sent = transport
+            .seen
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("one encoded request");
+        let body: serde_json::Value =
+            serde_json::from_str(&sent.body).expect("the wire body is JSON");
+        assert_eq!(
+            body.get("stream").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "a sampling request must stream: both wire adapters decode SSE only, and a \
+             non-streamed body decodes to zero frames (#561)"
+        );
     }
 
     /// A provider that answers the red-square probe the way a given model would, and answers any
     /// other request with `answer`.
     ///
-    /// It is keyed on the probe's own shape — one user message, `max_tokens` of 8 — so the test can
-    /// tell the capability question apart from the sampling request whose gate it feeds.
+    /// It is keyed on the probe's own QUESTION, so the test can tell the capability question apart
+    /// from the sampling request whose gate it feeds.
     struct VisionStub {
         /// Whether this model can actually see the image.
         sees_red: bool,
@@ -738,8 +820,14 @@ mod tests {
                 .iter()
                 .flat_map(|m| &m.content)
                 .any(|b| matches!(b, ContentBlock::Image { .. }));
-            // The probe asks for exactly one word; a sampling answer is allowed far more.
-            let is_probe = request.max_tokens <= 8;
+            // The probe is identified by its OWN QUESTION, not by a token budget. It asks for 512
+            // tokens now (a reasoning model fills its scratchpad before emitting content), which
+            // is no longer distinguishable from a sampling answer's default of 256.
+            let is_probe = request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.as_str() == RED_SQUARE_QUESTION));
             let text = if is_probe {
                 if has_image && self.sees_red {
                     "red".to_string()
