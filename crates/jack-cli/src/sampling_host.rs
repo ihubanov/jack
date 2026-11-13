@@ -382,9 +382,8 @@ impl VisionProbe for RedSquareProbe {
                 key.model, self.endpoint
             ));
         }
-        let control_says_red = control
-            .as_deref()
-            .is_ok_and(|text| says_red(text));
+        // The `Err` case returned above, so reaching here means the control produced a reply.
+        let control_says_red = control.as_ref().is_ok_and(|text| says_red(text));
         if control_says_red {
             return VisionSupport::Unknown(format!(
                 "the model answered `{RED_SQUARE_ANSWER}` with no image attached, so its answer \
@@ -439,7 +438,8 @@ fn says_red(text: &str) -> bool {
 /// A [`VisionProbe`] that consults a [`ProbeCache`] before asking anything.
 ///
 /// The cache is the thing that makes §11.7 rule 3 true: one answer per (model, endpoint) for the
-/// life of the process, so a fan-out of image-bearing requests asks the model once, not per request.
+/// life of the process, so a fan-out of image-bearing requests asks the model once, not per
+/// request.
 struct CachedProbe<'a> {
     cache: &'a ProbeCache,
     inner: &'a RedSquareProbe,

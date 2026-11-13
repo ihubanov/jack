@@ -261,7 +261,6 @@ impl VisionProbe for NoProbe {
     }
 }
 
-
 /// The operator's vision override from the process environment, or `None`.
 ///
 /// Exported so a caller that also has a [`VisionProbe`] reads the override through **one**
@@ -588,7 +587,8 @@ mod tests {
     #[test]
     fn a_probe_answers_and_the_override_still_wins() {
         // A probe that says the model sees images is believed...
-        let sees = vision_support_with("test-model", None, &VisionKey::new("test-model", "ep"), &ImagesProbe);
+        let key = VisionKey::new("test-model", "ep");
+        let sees = vision_support_with("test-model", None, &key, &ImagesProbe);
         assert_eq!(sees, VisionSupport::Images);
         // ...unless the operator overrode it, because a deployment fact beats an inference.
         let forced = vision_support_with(
@@ -603,7 +603,8 @@ mod tests {
     #[test]
     fn a_failed_probe_is_never_read_as_yes() {
         // §11.7 rule 2: the third answer must exist and must not become "yes".
-        let unknown = vision_support_with("test-model", None, &VisionKey::new("test-model", "ep"), &FailProbe);
+        let key = VisionKey::new("test-model", "ep");
+        let unknown = vision_support_with("test-model", None, &key, &FailProbe);
         assert!(!unknown.sees_images(), "a failed probe must not claim vision");
         assert!(matches!(unknown, VisionSupport::Unknown(_)));
     }
@@ -722,5 +723,30 @@ mod tests {
         assert_eq!(frame["content"]["text"], "square 3");
         assert_eq!(frame["stopReason"], "endTurn");
         assert_eq!(frame["model"], "test-model");
+    }
+
+    #[test]
+    fn every_reply_carries_role_content_and_model() {
+        // Squire 1.34.9 schema-rejects a reply that omits any of these three, and its FIRST live
+        // run failed outright because `role` was missing — every answer was thrown away and the
+        // grid was never solved. A client is entitled to a complete reply, so the fields are
+        // asserted as a set rather than one at a time: a helper that drops one must fail here.
+        for stop_reason in [None, Some("endTurn".to_string()), Some("maxTokens".to_string())] {
+            let frame = result_frame(&SamplingResult {
+                model: "test-model".into(),
+                text: "square 3".into(),
+                stop_reason,
+            });
+            let obj = frame.as_object().expect("a reply is a JSON object");
+            for required in ["role", "content", "model"] {
+                assert!(
+                    obj.contains_key(required),
+                    "the reply must carry `{required}`: {frame}"
+                );
+            }
+            assert_eq!(obj["role"], json!("assistant"), "role is always assistant");
+            assert_eq!(obj["content"]["type"], json!("text"));
+            assert_eq!(obj["content"]["text"], json!("square 3"));
+        }
     }
 }
