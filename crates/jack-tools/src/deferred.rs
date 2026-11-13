@@ -107,6 +107,14 @@ pub const EAGER_CORE: &[&str] = &[
     // it by name to load a body on demand; pooling it would refuse that first call with a "load
     // it and retry" hint, which is exactly the round trip on-demand loading exists to avoid.
     "Skill",
+    // #545: `recall_shed` is eager for the same reason as `Monitor` and `Skill`, and it is
+    // load-bearing rather than a convenience. Every shed stub names it in its own text, and the
+    // contract requires the cited handle to be redeemable mid-turn
+    // (`docs/spec/core/recall-by-id-handle.md` §2.4). Pooled, the model's first redemption would
+    // return "not loaded in this turn; retry with the same arguments" — a round trip that yields no
+    // bytes and spends the turn it was trying to save. It is the cheapest possible eager entry: one
+    // string property in the schema.
+    "recall_shed",
 ];
 
 /// One pooled tool, as the stub carries it.
