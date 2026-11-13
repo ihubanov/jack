@@ -39,14 +39,23 @@ use std::time::Instant;
 /// The Squire npm package, matching `jack-cli`'s built-in server.
 pub const SQUIRE_PACKAGE: &str = "@sniffski/squire";
 
-/// The lowest Squire that carries the reCAPTCHA solver (#555).
+/// The lowest Squire that carries the reCAPTCHA solver and the default-on captcha tools (#555).
 ///
-/// **1.34.7 is the release that contains the reCAPTCHA solver**, so it is the floor: on anything
-/// older, `playwright_captcha_solve` exists but can only address a rotation dial, and a Google
-/// widget returns an empty reply. That is not a crash — it is a solve failure that silently costs
-/// §4's mandatory engine fallback on every reCAPTCHA page — so the floor is named rather than left
-/// to be discovered from the record.
-pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 7);
+/// **1.34.9 is the floor**, for three reasons the operator settled on 2026-11:
+///
+///   * it carries the reCAPTCHA solver, which 1.34.7 introduced — on anything older,
+///     `playwright_captcha_solve` exists but can only address a rotation dial, so a Google widget
+///     returns an empty reply;
+///   * the captcha tools are **registered by default** from 1.34.9, so Jack no longer depends on
+///     the host exporting `APPIUM_MCP_CAPTCHA=1`. On 1.34.7 they are opt-in, and a host that never
+///     set the flag silently had no solver at all — a solve failure that costs §4's mandatory
+///     engine fallback on every reCAPTCHA page;
+///   * `playwright_captcha_recaptcha` is advertised from 1.34.9, which is the tool the grid path
+///     calls directly.
+///
+/// So the floor is raised from 1.34.7 to 1.34.9: it is the lowest release on which both features
+/// are guaranteed rather than hoped for, and the floor exists to guarantee, not to hope.
+pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 9);
 
 /// How long the child gets to answer its first request.
 ///
@@ -327,19 +336,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_solver_floor_is_1_34_7_and_it_is_checked_not_assumed() {
-        // 1.34.7 is the release that contains the reCAPTCHA solver (operator, 2026-11). Older
-        // releases register the tool but can only address a rotation dial.
-        assert!(meets_solver_floor("1.34.7"));
-        assert!(meets_solver_floor("1.34.8"));
+    fn the_solver_floor_is_1_34_9_and_it_is_checked_not_assumed() {
+        // 1.34.9 is the lowest release on which BOTH features are guaranteed (operator, 2026-11):
+        // it carries the reCAPTCHA solver that 1.34.7 introduced, AND registers the captcha tools
+        // by default instead of behind `APPIUM_MCP_CAPTCHA=1`. 1.34.7/1.34.8 are therefore BELOW
+        // the floor even though the solver exists there — opt-in is not a guarantee.
+        assert!(meets_solver_floor("1.34.9"));
+        assert!(meets_solver_floor("1.34.10"));
         assert!(meets_solver_floor("1.35.0"));
         assert!(meets_solver_floor("2.0.0"));
-        assert!(meets_solver_floor("v1.34.7"), "a leading v is tolerated");
-        assert!(!meets_solver_floor("1.34.6"), "one patch below the floor");
+        assert!(meets_solver_floor("v1.34.9"), "a leading v is tolerated");
+        assert!(!meets_solver_floor("1.34.7"), "the old floor: solver exists, but opt-in");
+        assert!(!meets_solver_floor("1.34.8"), "one patch below the floor");
         assert!(!meets_solver_floor("1.33.99"));
         assert!(!meets_solver_floor("0.99.99"));
         // Unreadable is below the floor, never above it: the floor guarantees the solver.
-        for junk in ["", "latest", "1.34", "1.34.7-beta", "not-a-version"] {
+        for junk in ["", "latest", "1.34", "1.34.9-beta", "not-a-version"] {
             assert!(
                 !meets_solver_floor(junk),
                 "`{junk}` must not pass the floor"
@@ -352,7 +364,7 @@ mod tests {
         // The failure has to say which release is needed and how to get it, because a bare
         // "version too old" leaves an operator guessing at their own escape hatch.
         let msg = below_floor_error("1.34.5");
-        assert!(msg.contains("1.34.7"), "names the floor: {msg}");
+        assert!(msg.contains("1.34.9"), "names the floor: {msg}");
         assert!(msg.contains("1.34.5"), "names what is pinned: {msg}");
         assert!(msg.contains(PIN), "names the setting: {msg}");
         assert!(msg.contains("Unset"), "says how to fix it: {msg}");

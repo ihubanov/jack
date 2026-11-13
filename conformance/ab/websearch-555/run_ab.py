@@ -610,9 +610,22 @@ def headless_problems(signals):
     return problems
 
 
+def engine_url(engine, query):
+    """The results URL for `query`, encoded ONCE.
+
+    `quote_plus` already renders a space as `+`. Pre-replacing spaces with `+` and then quoting
+    encodes that `+` as `%2B`, so the engine receives the literal characters
+    `site:docs.kernel.org+"memory.max"+cgroup+v2`. Measured live on identical queries:
+    double-encoded -> 0 result headings, properly encoded -> 2. A plain goal survives the damage
+    (the engine is forgiving of a stray `+`), but `site:` and quoted phrases do NOT — which is
+    precisely what the operator subset exists to measure, so this bug silently voided it.
+    """
+    return ENGINE_URLS[engine].format(q=urllib.parse.quote_plus(query))
+
+
 def search_engine(sq, engine, query, session_urls):
     """One engine attempt. Returns (record_line, probe, error_text_or_None)."""
-    url = ENGINE_URLS[engine].format(q=urllib.parse.quote_plus(query.replace(" ", "+")))
+    url = engine_url(engine, query)
     try:
         text, err = sq.call("playwright_navigate", {"url": url, "waitUntil": "domcontentloaded"}, wait=90)
     except Exception as e:  # unreachable / timeout / protocol error
@@ -866,6 +879,26 @@ def self_test():
     check("a plain page body is returned as text, not discarded", isinstance(body, str))
     check("that body is the page text itself, not the wrapper",
           body is not None and body.startswith("This domain"))
+
+    print("== #555 operator queries reach the engine INTACT (no double-encoding) ==")
+    # The defect this pins measured live: the instrument sent
+    # `q=site%3Adocs.kernel.org%2B%22memory.max%22%2Bcgroup%2Bv2`, which Google reads as the
+    # literal characters `site:docs.kernel.org+"memory.max"+cgroup+v2` — 0 result headings, where
+    # the same query encoded once returns 2. A plain goal survives (a stray `+` is tolerated), so
+    # the general arm looked healthy while the operator arm was silently voided.
+    op = 'site:docs.kernel.org "memory.max" cgroup v2'
+    sent = engine_url("google", op)
+    check("a space is a single `+`, never an encoded one", "%2B" not in sent)
+    check("the query round-trips to the exact string the model wrote",
+          urllib.parse.unquote_plus(sent.split("q=", 1)[1]) == op)
+    check("`site:` survives encoding", "site%3Adocs.kernel.org" in sent)
+    check("a quoted phrase survives encoding", "%22memory.max%22" in sent)
+    check("every operator form survives",
+          urllib.parse.unquote_plus(engine_url("google", 'x filetype:pdf -site:a.com "b c" '
+                                                         'intitle:d before:2024-01-01').split("q=", 1)[1])
+          == 'x filetype:pdf -site:a.com "b c" intitle:d before:2024-01-01')
+    check("the engine template is still applied",
+          sent.startswith("https://www.google.com/search?q="))
 
     print("== §4.3 ordering invariant, both ways ==")
     ok_solve = [parse_record(record("google", "captcha", "attempted", False)),

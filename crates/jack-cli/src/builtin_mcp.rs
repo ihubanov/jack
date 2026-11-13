@@ -675,8 +675,10 @@ mod tests {
         assert_eq!(builtin.name, "squire");
         assert_eq!(
             builtin.defs.len(),
-            34,
-            "the shipped roster (web-only + the captcha solver registered by default)"
+            40,
+            "the shipped roster: Squire 1.34.9 web-only (APPIUM_MCP_WEB_ONLY=1), captured from \
+             the live server's tools/list — 34 from the previous capture plus the six tools 1.34.9 \
+             advertises (three captcha, three playwright pointer helpers)"
         );
         let mut seen = std::collections::HashSet::new();
         for def in &builtin.defs {
@@ -691,14 +693,15 @@ mod tests {
         }
     }
 
-    /// The captcha solver is offered as part of Jack's bundled WebSearch, not left to the host.
+    /// The captcha solvers are offered as part of Jack's bundled WebSearch, not left to the host.
     ///
     /// Operator ruling for #555: the solver must be findable before the server connects, and this
     /// manifest is what makes that true — nothing reaches the model until a descriptor exists here.
-    /// Whether the running Squire actually exposes the tool is Squire's side: on the bundled
-    /// release (1.34.7) that needs `APPIUM_MCP_CAPTCHA=1`, which Jack never sets. Pinned because
-    /// the previous roster omitted it entirely, and a missing descriptor is indistinguishable from
-    /// a host that never registered the tool: both silently degrade every captcha to a fallback.
+    /// From Squire 1.34.9 (the floor this tree requires) the captcha tools are **registered by
+    /// default**, so the descriptors and the running server agree; `APPIUM_MCP_CAPTCHA=0` is the
+    /// switch that disables them, and Jack never sets it. Pinned because the previous roster
+    /// omitted them entirely, and a missing descriptor is indistinguishable from a host that never
+    /// registered the tool: both silently degrade every captcha to a fallback.
     #[test]
     fn the_manifest_offers_the_captcha_solver_by_default() {
         let builtin = squire();
@@ -717,6 +720,21 @@ mod tests {
         assert!(
             props.get("provider").is_some(),
             "the solver must declare the `provider` switch: {props}"
+        );
+        // 1.34.9 also advertises the dedicated reCAPTCHA tool. Jack keeps calling the dispatcher,
+        // but the descriptor must exist so a model that reaches for it finds a real schema rather
+        // than a missing tool.
+        let recaptcha = builtin
+            .defs
+            .iter()
+            .find(|d| d.name == "mcp__squire__playwright_captcha_recaptcha")
+            .expect("1.34.9 advertises the dedicated reCAPTCHA solver");
+        assert!(
+            recaptcha.input_schema["properties"]
+                .get("vision")
+                .is_some(),
+            "the captured schema is the live one, not a stub: {}",
+            recaptcha.input_schema
         );
     }
 

@@ -890,10 +890,10 @@ const TOOL_NAVIGATE: &str = "playwright_navigate";
 const TOOL_EVALUATE: &str = "playwright_evaluate";
 /// Squire's captcha solver, offered in the shipped roster since the operator ruling for #555 that
 /// the solver must be part of the bundled WebSearch out of the box. Declaring it here is what lets
-/// Jack find the solver *before* the server connects; whether the running server actually exposes
-/// it is Squire's business, and on the bundled release (1.34.7) that needs `APPIUM_MCP_CAPTCHA=1`.
-/// Jack never sets Squire's env, so a default host answers "no such tool" — the attempt's recorded
-/// failure, which falls back to another engine rather than failing the search.
+/// Jack find the solver *before* the server connects. On the floor release (1.34.9) the solver and
+/// its reCAPTCHA sibling are **registered by default**, so a default host really does answer this
+/// call — Jack still never sets Squire's env, and an older or misconfigured host still answers "no
+/// such tool", which is the attempt's recorded failure and falls back to another engine.
 #[cfg(feature = "webfetch")]
 const TOOL_CAPTCHA_SOLVE: &str = "playwright_captcha_solve";
 
@@ -907,10 +907,11 @@ const CAPTCHA_ROUNDS: u32 = 4;
 /// Read Squire's solver reply as an outcome.
 ///
 /// The statuses are the solver's own, taken from its source rather than guessed. The reCAPTCHA
-/// solver ships in **1.34.7** — the floor this tool requires — and the **v2 checkbox is the
-/// live-proven path**. The image grid is **EXPERIMENTAL**: its live proof is disputed and only unit
-/// tests cover it, so a grid outcome is reported by what actually happened and never described as
-/// proven. The **v3** path returns an **unverified token**, which is a token and never a pass.
+/// solver ships in **1.34.7**, and the floor this tool requires is **1.34.9** (the release that
+/// also registers the captcha tools by default); the **v2 checkbox is the live-proven path**. The
+/// image grid is **EXPERIMENTAL**: its live proof is disputed and only unit tests cover it, so a
+/// grid outcome is reported by what actually happened and never described as proven. The **v3**
+/// path returns an **unverified token**, which is a token and never a pass.
 /// **`pass`** is success (`captcha-recaptcha.js:801`); **`Solved`** is the dial solver's success
 /// (`captcha.js:622`); **`needs_answer`** means the grid was captured but could not be classified —
 /// no vision endpoint configured, or a selection the model would not make — and it carries tile
@@ -979,13 +980,13 @@ fn first_line(text: &str) -> String {
 
 /// Whether a tool error means the tool **is not registered** rather than "it ran and failed".
 ///
-/// The captcha tools are **opt-in** on the Squire release Jack bundles (1.34.7): its README
-/// documents `APPIUM_MCP_CAPTCHA=1` as registering them, "off by default while they are new".
-/// A future release flips that default (the operator's stated direction), and Jack never sets
-/// Squire's env either way — so "no such tool" is an expected answer on a default host, not a
-/// fault in this call. The MCP layer spells it several ways depending on transport — a JSON-RPC
-/// `-32601`, or a plain "not found"/"unknown tool" message — so all of them are matched, and the
-/// caller turns the case into a fallback.
+/// The captcha tools are registered **by default** on the release Jack now requires (1.34.9):
+/// `APPIUM_MCP_CAPTCHA=0` is what disables them, the inverse of the old opt-in flag. Jack never
+/// sets that env either way, so on a compliant host this case does not arise; it is still handled
+/// because an operator may pin an older release through the escape hatch, or point Jack at a
+/// remote Squire that disabled the solvers. The MCP layer spells absence several ways depending
+/// on transport — a JSON-RPC `-32601`, or a plain "not found"/"unknown tool" message — so all of
+/// them are matched, and the caller turns the case into a fallback.
 #[cfg(any(feature = "webfetch", test))]
 fn is_tool_absent(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
@@ -1533,8 +1534,10 @@ impl BrowserHost for SquireHost {
     ///    dispatches on what is actually on the page: a Google reCAPTCHA widget goes to the
     ///    reCAPTCHA solver, and a rotation dial to the dial solver when `dial` is supplied. No
     ///    provider is hardcoded, because this side does not know which challenge it is looking at.
-    ///    The reCAPTCHA solver ships in **1.34.7**, which is the floor this tool requires; there is
-    ///    no separate `playwright_captcha_recaptcha` tool — one tool, one `provider` switch.
+    ///    The reCAPTCHA solver ships in **1.34.7**, and the floor is **1.34.9**. `provider: "auto"`
+    ///    is still the right call even though 1.34.9 also advertises a separate
+    ///    `playwright_captcha_recaptcha`: `auto` dispatches on the page's actual challenge, while
+    ///    the dedicated tool would force this side to know which challenge it faces.
     /// 2. **No `sessionId`** — the web tools take none. `solve()` therefore runs in the session the
     ///    search created and left active; see [`SquireHost::session`].
     /// 3. **The success token is `pass`, not "passed"** (`captcha-recaptcha.js:801` emits
@@ -1577,13 +1580,15 @@ impl BrowserHost for SquireHost {
         match first {
             Ok(text) => classify_solve(&text),
             Err(reason) => SolveOutcome::Failed(if is_tool_absent(&reason) {
-                // The captcha tools are opt-in on the bundled Squire release (1.34.7): its README
-                // documents `APPIUM_MCP_CAPTCHA=1` as registering them, "off by default while they
-                // are new". A default host therefore has no solver, which is "this host cannot
-                // solve a captcha" — a failure of *this attempt*, so the search falls back to
-                // another engine rather than failing. Said plainly, naming the setting.
+                // The captcha tools are registered BY DEFAULT on the floor release (1.34.9), so an
+                // absent solver means one of three things, and the message names all of them
+                // rather than guessing: an operator pinned an older release through the escape
+                // hatch, the remote Squire has `APPIUM_MCP_CAPTCHA=0`, or the endpoint is not the
+                // Squire Jack expects. This is a failure of *this attempt*, so the search falls
+                // back to another engine rather than failing outright.
                 "the host has no captcha solver registered (the bundled Squire registers its \
-                 captcha tools only when APPIUM_MCP_CAPTCHA=1 is set on the server) — treating \
+                 captcha tools by default from 1.34.9; absence means a pinned older release, a \
+                 server started with APPIUM_MCP_CAPTCHA=0, or a non-Squire endpoint) — treating \
                  the captcha as unsolvable on this host and falling back"
                     .to_string()
             } else {
@@ -2838,9 +2843,10 @@ mod tests {
 
     #[test]
     fn an_unregistered_solver_is_recognised_so_the_captcha_falls_back() {
-        // The captcha tools are opt-in on the bundled Squire release (APPIUM_MCP_CAPTCHA=1; off by
-        // default in 1.34.7), so an absent solver is the expected answer on a default host. It must
-        // read as "cannot solve here" (fallback), not as a failed search.
+        // The captcha tools are registered by default from 1.34.9 (APPIUM_MCP_CAPTCHA=0 disables
+        // them), so an absent solver on a compliant host should not happen — but it still must read
+        // as "cannot solve here" (fallback), not as a failed search, because an operator can pin an
+        // older release or point Jack at a server that disabled the solvers.
         for absent in [
             "no such tool: playwright_captcha_solve",
             "Unknown tool \"playwright_captcha_solve\"",
