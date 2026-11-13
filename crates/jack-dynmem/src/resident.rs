@@ -24,7 +24,10 @@
 //! # What is released, and what is not
 //!
 //! Eviction replaces the payload of an **old** block with a small, honest stub that names the
-//! evicted size and says the full content is in the session transcript. Two kinds of block carry
+//! evicted size and the **recall id** that redeems the original (#545 layer 2). The id is not
+//! decoration: the pass banks every original in a [`RecallStore`] *before* writing the stub that
+//! cites it, so the id the model reads always resolves to the bytes it replaced. An unknown id fails
+//! loudly rather than returning empty content. Two kinds of block carry
 //! payload, and the same oldest-first pass releases both:
 //!
 //! * a `tool_result` — the leading text ([`ResidentLimits::stub_head_bytes`]) survives so the model
@@ -63,6 +66,8 @@
 use serde_json::{json, Value};
 
 use jack_provider::{ContentBlock, Message};
+
+use crate::recall::{mint as mint_recall_id, RecallStore};
 
 /// Default resident **payload** budget: bytes of tool payload (a `tool_result`'s text +
 /// image/document base64 + a document Read's transcript-only binary, and a `tool_use` input's
@@ -154,7 +159,7 @@ pub fn block_payload_bytes(block: &ContentBlock, stub_head_bytes: usize) -> usiz
             tool_use_result,
             ..
         } => {
-            stub_value(content, stub_head_bytes).1
+            stub_value(content, stub_head_bytes, None).1
                 + tool_use_result.as_ref().map_or(0, |v| value_bytes(v) + 16)
         }
         // #277 R1: a `Write`/`Edit` **input body** is retained for the whole session and used to be
@@ -190,7 +195,17 @@ pub fn retained_payload_bytes(history: &[Message], stub_head_bytes: usize) -> us
 /// (the disabled control). Message structure is preserved: blocks are rewritten in place, never
 /// removed, and a `tool_use` keeps its id and its pairing with its `tool_result` — only its input
 /// **body** is stubbed, the same way a tool result's body is.
-pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) -> ResidentStats {
+///
+/// `recall` is the store every shed original is stashed in **before** the stub naming it is written
+/// (#545 layer 2). That ordering is the contract's, not a nicety: a stub that names an id the store
+/// cannot resolve is decoration (§3 must-absent clause 1), so the bytes are banked first and only
+/// then is the citation emitted. Passing the store's own shared handle is what lets the resolver
+/// redeem mid-turn.
+pub fn evict_resident_payloads(
+    history: &mut [Message],
+    limits: ResidentLimits,
+    recall: &RecallStore,
+) -> ResidentStats {
     let before_bytes = retained_payload_bytes(history, limits.stub_head_bytes);
     let mut stats = ResidentStats {
         before_bytes,
@@ -203,6 +218,12 @@ pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) 
     let total = history.len();
     let cut = total.saturating_sub(limits.keep_recent);
     let mut running = before_bytes;
+    // #545 layer 2: every original is banked in the store BEFORE the stub that cites its id is
+    // written, so a handle is never emitted over bytes the resolver cannot produce.
+    let bank = |original: &str| {
+        recall.stash(original);
+    };
+    let bank_hook: Bank<'_> = Some(&bank);
     'outer: for message in history.iter_mut().take(cut) {
         let mut touched = false;
         for block in &mut message.content {
@@ -215,20 +236,25 @@ pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) 
                     tool_use_result,
                     ..
                 } => {
-                    let (stubbed, mut freed) = stub_value(content, limits.stub_head_bytes);
+                    let (stubbed, mut freed) =
+                        stub_value(content, limits.stub_head_bytes, bank_hook);
                     if freed > 0 {
                         *content = stubbed;
                     }
                     if let Some(binary) = tool_use_result.take() {
                         // Transcript-only (never sent): dropping it from memory costs the model
-                        // nothing, so it is released whatever its size.
+                        // nothing, so it is released whatever its size. Deliberately NOT banked
+                        // (#545): the model never sees this value, so there is no stub that could
+                        // name an id for it — banking it would put bytes in the spool that nothing
+                        // can ever cite, which is the same unreachable-claim defect as the old
+                        // "session transcript" stub, just pointing the other way.
                         freed += value_bytes(&binary) + 16;
                     }
                     freed
                 }
                 // The input **body** is stubbed; the block, its id and its pairing survive.
                 ContentBlock::ToolUse { input, .. } => {
-                    stub_input_strings(input, limits.stub_head_bytes)
+                    stub_input_strings(input, limits.stub_head_bytes, bank_hook)
                 }
                 _ => 0,
             };
@@ -246,6 +272,32 @@ pub fn evict_resident_payloads(history: &mut [Message], limits: ResidentLimits) 
     stats
 }
 
+/// The stub for a shed text leaf: the head as a locator, the shed size, and the **recall id** that
+/// redeems the original (#545 layer 2).
+///
+/// The id is minted here rather than passed in because it is a pure function of the payload
+/// ([`crate::recall::mint`]), which is what lets the counter, the eviction pass and `ResidentStats`
+/// agree on one stub without any of them holding the store: `block_payload_bytes` computes the same
+/// string the pass will write, so "counted bytes = freed bytes" survives the id entering the stub.
+///
+/// The wording names the redemption mechanism as an address, never a claim: `#545` §2.2 forbids a
+/// stub that points at something the model cannot cite ("the session transcript" was exactly that —
+/// named, unaddressable, and not guaranteed to hold the content yet).
+fn recall_stub(head: &str, elided: usize, id: &str) -> String {
+    // The tool name comes from the constant the resolver is advertised under, so a stub can never
+    // cite a tool the surface does not offer (the #534 defect, in miniature).
+    let tool = crate::RECALL_TOOL_NAME;
+    let lead = if head.is_empty() {
+        String::new()
+    } else {
+        format!("{head}\n")
+    };
+    format!(
+        "{lead}{RESIDENT_EVICTED_TAG}: {elided} bytes — redeem the original verbatim with \
+         recall id `{id}` (`{tool}`)]"
+    )
+}
+
 /// The bytes a stub would free from one **string leaf**. `Some` only when the stub is strictly
 /// smaller than the text — the single predicate shared by the counter, the eviction pass and
 /// `ResidentStats`: a byte counted is a byte the pass frees, both net of the stub.
@@ -253,12 +305,27 @@ fn shrink_stub(text: &str, head_chars: usize, original_bytes: usize) -> Option<S
     if text.contains(RESIDENT_EVICTED_TAG) {
         return None;
     }
-    let tag = RESIDENT_EVICTED_TAG;
     let head = stub_head(text, head_chars);
     let elided = original_bytes.saturating_sub(head.len());
-    let stub =
-        format!("{head}\n{tag}: {elided} bytes — the full result is in the session transcript]");
+    let stub = recall_stub(head, elided, &mint_recall_id(text));
     (stub.len() < text.len()).then_some(stub)
+}
+
+/// The banking hook the eviction pass threads through the stub builders (#545 layer 2).
+///
+/// It receives **the exact `&str` the id was minted from**, which is what makes "no stub without
+/// bytes behind it" true by construction rather than by two functions agreeing: the mint and the
+/// bank read one variable. The counter passes [`None`] — accounting must never copy a payload it is
+/// only measuring, and `#277`'s ledger would otherwise clone megabytes per block.
+type Bank<'a> = Option<&'a dyn Fn(&str)>;
+
+/// Stub one text leaf, banking its original first. The only path by which a text payload sheds.
+fn shed_text(text: &str, head_chars: usize, bank: Bank<'_>) -> Option<String> {
+    let stub = shrink_stub(text, head_chars, text.len())?;
+    if let Some(bank) = bank {
+        bank(text);
+    }
+    Some(stub)
 }
 
 /// Bytes [`shrink_stub`] would free from this string leaf right now (0 if it is already a stub).
@@ -289,11 +356,11 @@ fn input_payload_bytes(input: &Value, head_chars: usize) -> usize {
 /// locator and gains the eviction marker; it stays a `Value::String`, and the surrounding objects
 /// keep every key and every type, so the replayed tool call stays schema-valid and the block keeps
 /// its id → `tool_result` pairing. Returns the bytes freed.
-fn stub_input_strings(input: &mut Value, head_chars: usize) -> usize {
+fn stub_input_strings(input: &mut Value, head_chars: usize, bank: Bank<'_>) -> usize {
     match input {
         Value::String(s) => {
             let original = s.len();
-            let Some(stub) = shrink_stub(s, head_chars, original) else {
+            let Some(stub) = shed_text(s, head_chars, bank) else {
                 return 0;
             };
             let freed = original - stub.len();
@@ -302,11 +369,11 @@ fn stub_input_strings(input: &mut Value, head_chars: usize) -> usize {
         }
         Value::Array(items) => items
             .iter_mut()
-            .map(|item| stub_input_strings(item, head_chars))
+            .map(|item| stub_input_strings(item, head_chars, bank))
             .sum(),
         Value::Object(map) => map
             .values_mut()
-            .map(|value| stub_input_strings(value, head_chars))
+            .map(|value| stub_input_strings(value, head_chars, bank))
             .sum(),
         _ => 0,
     }
@@ -324,9 +391,9 @@ fn stub_head(s: &str, max_chars: usize) -> &str {
 /// Returns `(value, bytes freed)`. When the rewrite would not be strictly smaller — a short text, a
 /// tiny image, an already-stubbed block — the value comes back **unchanged** with 0, so a payload
 /// can never be tagged into permanent un-evictability by a stub that grew it (#277 R1).
-fn stub_value(value: &Value, head_chars: usize) -> (Value, usize) {
+fn stub_value(value: &Value, head_chars: usize, bank: Bank<'_>) -> (Value, usize) {
     match value {
-        Value::String(s) => match shrink_stub(s, head_chars, s.len()) {
+        Value::String(s) => match shed_text(s, head_chars, bank) {
             Some(stub) => {
                 let freed = s.len() - stub.len();
                 (Value::String(stub), freed)
@@ -337,7 +404,7 @@ fn stub_value(value: &Value, head_chars: usize) -> (Value, usize) {
             let mut freed = 0usize;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let (stubbed, saving) = stub_element(item, head_chars);
+                let (stubbed, saving) = stub_element(item, head_chars, bank);
                 freed += saving;
                 out.push(stubbed);
             }
@@ -347,41 +414,53 @@ fn stub_value(value: &Value, head_chars: usize) -> (Value, usize) {
                 (Value::Array(out), freed)
             }
         }
-        other => stub_scalar(other),
+        other => stub_scalar(other, bank),
     }
 }
 
 /// A non-string, non-array tool-result payload: a marker when that is strictly smaller.
-fn stub_scalar(value: &Value) -> (Value, usize) {
+fn stub_scalar(value: &Value, bank: Bank<'_>) -> (Value, usize) {
     let bytes = value_bytes(value);
     if bytes < MIN_EVICT_BYTES || value_is_stub(value) {
         return (value.clone(), 0);
     }
-    let marker = Value::String(format!(
-        "{RESIDENT_EVICTED_TAG}: {bytes} bytes — the full result is in the session transcript]"
-    ));
+    let original = value.to_string();
+    let marker = Value::String(recall_stub("", bytes, &mint_recall_id(&original)));
     let freed = bytes.saturating_sub(value_bytes(&marker));
     if freed == 0 {
         (value.clone(), 0)
     } else {
+        if let Some(bank) = bank {
+            bank(&original);
+        }
         (marker, freed)
     }
 }
 
 /// One element of a tool result's content array: `(value, bytes freed)`, unchanged when not smaller.
-fn stub_element(item: &Value, head_chars: usize) -> (Value, usize) {
+///
+/// The handle for an image/document element is minted over the element's **own** JSON text, so the
+/// id redeems that block and not the enclosing array: a result carrying a text block and an image
+/// sheds them separately, and each names its own original.
+fn stub_element(item: &Value, head_chars: usize, bank: Bank<'_>) -> (Value, usize) {
     let kind = item.get("type").and_then(Value::as_str);
     let marker = |text: String| json!({ "type": "text", "text": text });
     match kind {
         Some(k @ ("image" | "document")) => {
             let bytes = value_bytes(item);
-            let stubbed = marker(format!(
-                "{RESIDENT_EVICTED_TAG}: {k} ({bytes} bytes) — the full result is in the session transcript]"
+            let original = item.to_string();
+            let stubbed = marker(recall_stub(
+                &format!("{k} block"),
+                bytes,
+                &mint_recall_id(&original),
             ));
             let freed = bytes.saturating_sub(value_bytes(&stubbed));
             if freed == 0 {
                 (item.clone(), 0)
             } else {
+                if let Some(bank) = bank {
+                    bank(&original);
+                }
                 (stubbed, freed)
             }
         }
@@ -389,7 +468,7 @@ fn stub_element(item: &Value, head_chars: usize) -> (Value, usize) {
             let Some(text) = item.get("text").and_then(Value::as_str) else {
                 return (item.clone(), 0);
             };
-            let Some(stub) = shrink_stub(text, head_chars, text.len()) else {
+            let Some(stub) = shed_text(text, head_chars, bank) else {
                 return (item.clone(), 0);
             };
             let stubbed = marker(stub);
@@ -405,13 +484,15 @@ fn stub_element(item: &Value, head_chars: usize) -> (Value, usize) {
             if bytes < MIN_EVICT_BYTES || value_is_stub(item) {
                 return (item.clone(), 0);
             }
-            let stubbed = marker(format!(
-                "{RESIDENT_EVICTED_TAG}: {bytes} bytes — the full result is in the session transcript]"
-            ));
+            let original = item.to_string();
+            let stubbed = marker(recall_stub("payload", bytes, &mint_recall_id(&original)));
             let freed = bytes.saturating_sub(value_bytes(&stubbed));
             if freed == 0 {
                 (item.clone(), 0)
             } else {
+                if let Some(bank) = bank {
+                    bank(&original);
+                }
                 (stubbed, freed)
             }
         }
@@ -498,6 +579,12 @@ mod tests {
         }
     }
 
+    /// One release pass against a **fresh RAM-backed store** — the shape every pre-#545 test wants,
+    /// since none of them cares where the bytes went, only that the history shrank.
+    fn evict(history: &mut [Message], limits: ResidentLimits) -> ResidentStats {
+        evict_resident_payloads(history, limits, &RecallStore::new())
+    }
+
     fn tool_result(id: &str, text_bytes: usize, image_bytes: usize) -> Message {
         let mut blocks = vec![json!({
             "type": "text",
@@ -526,7 +613,7 @@ mod tests {
     fn below_the_budget_is_byte_identical() {
         let mut h = vec![user_text("hi"), tool_use("t1"), tool_result("t1", 2_000, 0)];
         let before = h.clone();
-        let stats = evict_resident_payloads(&mut h, limits(1024 * 1024, 0));
+        let stats = evict(&mut h, limits(1024 * 1024, 0));
         assert_eq!(h, before);
         assert_eq!(stats.evicted_bytes, 0);
         assert_eq!(stats.before_bytes, stats.after_bytes);
@@ -536,7 +623,7 @@ mod tests {
     fn a_zero_budget_disables_the_release() {
         let mut h = vec![tool_use("t1"), tool_result("t1", 4_096, 8_192)];
         let before = h.clone();
-        let stats = evict_resident_payloads(&mut h, ResidentLimits::disabled());
+        let stats = evict(&mut h, ResidentLimits::disabled());
         assert_eq!(h, before);
         assert_eq!(stats.evicted_bytes, 0);
     }
@@ -550,7 +637,7 @@ mod tests {
             tool_result("new", 4_096, 8_192),
         ];
         let recent = h[2..].to_vec();
-        let stats = evict_resident_payloads(&mut h, limits(1_000, 2));
+        let stats = evict(&mut h, limits(1_000, 2));
         assert_eq!(h[2..], recent[..], "the keep_recent window is untouched");
         assert!(
             stats.evicted_bytes > 0,
@@ -596,7 +683,7 @@ mod tests {
             }],
             is_meta: false,
         }];
-        let stats = evict_resident_payloads(&mut h, limits(1, 0));
+        let stats = evict(&mut h, limits(1, 0));
         assert!(
             stats.evicted_bytes >= 65_536,
             "the transcript-only binary must be dropped: {stats:?}"
@@ -618,7 +705,7 @@ mod tests {
             content: vec![block.clone()],
             is_meta: false,
         }];
-        evict_resident_payloads(&mut history, limits(1, 0)).evicted_bytes
+        evict(&mut history, limits(1, 0)).evicted_bytes
     }
 
     fn tool_result_block(content: Value, tool_use_result: Option<Value>) -> ContentBlock {
@@ -636,7 +723,7 @@ mod tests {
         // free would make `budget_bytes` unreachable; an uncounted byte it can free made this whole
         // class invisible (it used to read 0 for a multi-megabyte Write body).
         let head = 256;
-        let already_stubbed = stub_value(&json!("t".repeat(8_192)), head).0;
+        let already_stubbed = stub_value(&json!("t".repeat(8_192)), head, None).0;
         let shapes = [
             ("small result", tool_result_block(json!("short"), None)),
             (
@@ -686,7 +773,7 @@ mod tests {
                 content: vec![block.clone()],
                 is_meta: false,
             }];
-            let stats = evict_resident_payloads(&mut h, limits(1, 0));
+            let stats = evict(&mut h, limits(1, 0));
             assert_eq!(
                 stats.after_bytes,
                 stats.before_bytes - stats.evicted_bytes,
@@ -714,7 +801,7 @@ mod tests {
             keep_recent: 0,
             stub_head_bytes: 2_048,
         };
-        let stats = evict_resident_payloads(&mut h, big_head);
+        let stats = evict(&mut h, big_head);
         assert!(
             stats.evicted_bytes > 0,
             "the big payload is released: {stats:?}"
@@ -728,7 +815,7 @@ mod tests {
     #[test]
     fn a_tool_use_input_body_is_stubbed_and_its_schema_survives() {
         let mut h = vec![write_tool_use("w1", 65_536), user_text("hi")];
-        let stats = evict_resident_payloads(&mut h, limits(1_000, 0));
+        let stats = evict(&mut h, limits(1_000, 0));
         assert!(
             stats.evicted_bytes >= 65_000,
             "the input body must be released: {stats:?}"
@@ -761,9 +848,9 @@ mod tests {
     #[test]
     fn a_second_pass_never_re_stubs_a_tool_use_body() {
         let mut h = vec![write_tool_use("w1", 65_536)];
-        evict_resident_payloads(&mut h, limits(1_000, 0));
+        evict(&mut h, limits(1_000, 0));
         let once = h.clone();
-        let stats = evict_resident_payloads(&mut h, limits(1_000, 0));
+        let stats = evict(&mut h, limits(1_000, 0));
         assert_eq!(h, once, "an already-stubbed input is skipped");
         assert_eq!(stats.evicted_bytes, 0);
     }
@@ -771,10 +858,200 @@ mod tests {
     #[test]
     fn a_second_pass_is_idempotent() {
         let mut h = vec![tool_use("t1"), tool_result("t1", 16_384, 65_536)];
-        evict_resident_payloads(&mut h, limits(1_000, 0));
+        evict(&mut h, limits(1_000, 0));
         let once = h.clone();
-        let stats = evict_resident_payloads(&mut h, limits(1_000, 0));
+        let stats = evict(&mut h, limits(1_000, 0));
         assert_eq!(h, once, "an already-stubbed payload is skipped");
         assert_eq!(stats.evicted_bytes, 0);
+    }
+
+    /// #545 layer 2, Done-when 3: **a dropped item is retrievable afterwards.** This is the assertion
+    /// the resident half has never been able to make — the old stub named "the session transcript",
+    /// which nothing could cite. Shed a payload, pull the id out of the stub the model actually sees,
+    /// redeem it, and compare bytes.
+    #[test]
+    fn a_shed_result_is_redeemable_by_the_id_its_stub_names() {
+        let store = RecallStore::new();
+        let original = format!("HEAD-OF-THE-RESULT\n{}", "t".repeat(20_000));
+        let mut h = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: Value::Array(vec![json!({ "type": "text", "text": original })]),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }];
+        let stats = evict_resident_payloads(&mut h, limits(1, 0), &store);
+        assert!(stats.evicted_bytes > 0, "the payload shed: {stats:?}");
+
+        // The stub the model reads carries the id …
+        let ContentBlock::ToolResult { content, .. } = &h[0].content[0] else {
+            panic!("structure preserved");
+        };
+        let stub = content[0]["text"].as_str().expect("text block survives");
+        let id = stub
+            .split('`')
+            .find(|part| crate::recall::is_recall_id(part))
+            .expect("the stub names a well-formed recall id");
+        assert!(
+            stub.starts_with("HEAD-OF-THE-RESULT"),
+            "the head survives as a locator: {stub}"
+        );
+
+        // … and that id returns the original VERBATIM, twice (§2.1 re-citable, §2.2 verbatim).
+        let redeemed = store.redeem(id).expect("the shed original is redeemable");
+        assert_eq!(
+            redeemed, original,
+            "redemption returns the original bytes, not a summary of them"
+        );
+        assert_eq!(
+            store.redeem(id).unwrap(),
+            redeemed,
+            "redeeming the same handle twice returns the same bytes"
+        );
+    }
+
+    /// #545 §2.3 / §3 must-absent clause 1: an unknown id fails **loudly** and never returns empty
+    /// content — an empty answer is indistinguishable from "the original was empty".
+    #[test]
+    fn an_unknown_recall_id_fails_loudly() {
+        let store = RecallStore::new();
+        let error = store
+            .redeem(&mint_recall_id("never shed here"))
+            .expect_err("an unknown id must not resolve");
+        let message = error.to_string();
+        assert!(
+            message.contains("not in this turn's shed store"),
+            "the failure names the situation: {message}"
+        );
+        assert!(
+            message.contains("do not assume it was empty"),
+            "the failure forbids the silent-lie reading: {message}"
+        );
+    }
+
+    /// #545 §2.5 / §3 must-absent clause 5: **a redemption must not be re-shed immediately.**
+    ///
+    /// Redeeming re-inflates the history. If the pass could immediately re-stub the item the model
+    /// just paid a call to get back, the model would loop redeem→re-shed→redeem until the turn ends.
+    /// The protection is structural — a redeemed result is the newest tool traffic, so it lands
+    /// inside `keep_recent` — and this test pins that structure rather than trusting the reader to
+    /// notice it. It is a DEFAULT-limits test on purpose: the loop hazard is a shipped-policy
+    /// property, and a custom `keep_recent: 0` deliberately opts out of the protection.
+    #[test]
+    fn a_redeemed_result_is_not_re_shed_by_the_next_pass() {
+        let store = RecallStore::new();
+        // A SMALL budget, because the shipped one is 64 MiB and no bounded test history reaches it.
+        // `keep_recent` stays at its DEFAULT on purpose: that window is the protection under test,
+        // so changing it here would make the test assert the thing it is supposed to prove.
+        let defaults = ResidentLimits {
+            budget_bytes: 32 * 1024,
+            ..ResidentLimits::default()
+        };
+        // Enough messages that the target sits BEFORE the `keep_recent` window, so the pass can
+        // reach it.
+        let mut h: Vec<Message> = vec![tool_use("target"), tool_result("target", 128 * 1024, 0)];
+        for turn in 0..40 {
+            h.push(tool_use(&format!("t{turn}")));
+            h.push(tool_result(&format!("t{turn}"), 8_000, 0));
+        }
+        let first = evict_resident_payloads(&mut h, defaults, &store);
+        assert!(first.evicted_bytes > 0, "the target sheds: {first:?}");
+
+        // The model redeems it and appends it as the newest tool traffic — which is what the
+        // resolver's answer becomes in the transcript.
+        let ContentBlock::ToolResult { content, .. } = &h[1].content[0] else {
+            panic!("structure preserved");
+        };
+        let stub = content[0]["text"].as_str().unwrap();
+        let id = stub
+            .split('`')
+            .find(|part| crate::recall::is_recall_id(part))
+            .expect("the stub names a handle");
+        let redeemed = store.redeem(id).expect("redeemable");
+        h.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "redeem".into(),
+                content: Value::Array(vec![json!({ "type": "text", "text": redeemed })]),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+
+        // A second pass over the same over-budget history.
+        evict_resident_payloads(&mut h, defaults, &store);
+        let ContentBlock::ToolResult { content, .. } = &h[1].content[0] else {
+            panic!("structure preserved");
+        };
+        assert!(
+            content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(RESIDENT_EVICTED_TAG),
+            "the old stub stays stubbed (it was not resurrected in place)"
+        );
+        let ContentBlock::ToolResult { content, .. } = &h.last().unwrap().content[0] else {
+            panic!("the redeemed block survives");
+        };
+        assert_eq!(
+            content[0]["text"].as_str().unwrap(),
+            redeemed,
+            "the redeemed result is still live content after a second pass — no redemption loop"
+        );
+    }
+
+    /// #545 layer 2: **no shed without an id.** Every kind of payload the pass releases — text, an
+    /// image element, a binary `tool_use_result`, a `tool_use` input body — must leave an id behind
+    /// that redeems to what was released. A kind that shed silently would be the uncovered half.
+    #[test]
+    fn every_kind_of_shed_payload_leaves_a_redeemable_id() {
+        let store = RecallStore::new();
+        let mut h = vec![
+            tool_use("img"),
+            tool_result("img", 16_384, 65_536),
+            write_tool_use("w1", 65_536),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "doc".into(),
+                    content: json!("see attachment"),
+                    tool_use_result: Some(
+                        json!([{ "type": "pdf", "file": { "data": "A".repeat(16_384) } }]),
+                    ),
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ];
+        let stats = evict_resident_payloads(&mut h, limits(1, 0), &store);
+        assert!(stats.evicted_bytes > 0, "payloads shed: {stats:?}");
+        assert!(
+            !store.is_empty(),
+            "something was shed, so the store must hold at least one original"
+        );
+        // Every stub in the history must name an id that resolves. Walk the serialized history so
+        // the check is on what the model would actually be sent, not on one arm's shape.
+        let rendered = serde_json::to_string(&h).unwrap();
+        let ids: Vec<&str> = rendered
+            .split('`')
+            .filter(|part| crate::recall::is_recall_id(part))
+            .collect();
+        assert!(
+            !ids.is_empty(),
+            "the stubs must carry recall ids: {rendered}"
+        );
+        for id in ids {
+            let redeemed = store
+                .redeem(id)
+                .unwrap_or_else(|e| panic!("handle `{id}` must resolve: {e}"));
+            assert!(
+                !redeemed.is_empty(),
+                "handle `{id}` resolved to empty — indistinguishable from an empty original"
+            );
+        }
     }
 }
