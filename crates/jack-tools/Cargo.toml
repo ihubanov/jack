@@ -34,6 +34,10 @@ jack-config = { path = "../jack-config" }
 # The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
 # block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
 jack-bridge = { path = "../jack-bridge" }
+# The payload budget (#546): `Read` must refuse an over-budget image BEFORE base64-encoding it,
+# and the budget number belongs with the other numbers that govern request size. jack-context is
+# a dep-light leaf (jack-provider + serde_json), so this edge cannot cycle.
+jack-context = { path = "../jack-context" }
 # The confinement seam (#428): `Bash` is its first consumer. The dependency itself is
 # dependency-LIGHT — the heavy native backend (landlock + seccompiler) stays behind
 # jack-sandbox's own `linux-sandbox` feature, which this crate only FORWARDS (see [features]).

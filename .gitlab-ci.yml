@@ -304,6 +304,15 @@ tool-descriptions-gate:
     - changes:
         - "crates/jack-tools/src/descriptions/**/*"
         - "crates/jack-core/src/descriptions/**/*"
+        # #309 sweep: this gate also READS three paths its `changes:` omitted, so editing any of
+        # them ran no gate at all. `embedded_descriptions()` (:368) globs `*.rs` NON-recursively at
+        # the parent of each descriptions dir, so a top-level module that adds an `include_str!` is
+        # an input too: crates/jack-{core,cli}/src/*.rs. CLI_DESCRIPTIONS/CLI_SRC (:77-78) and the
+        # voice table (:91, loaded at import) were likewise unwatched.
+        - "crates/jack-cli/src/descriptions/**/*"
+        - "crates/jack-core/src/*.rs"
+        - "crates/jack-cli/src/*.rs"
+        - "ops/tool-voice-substitutions.json"
         - "conformance/fixtures/tools/tools.json"
         - "ops/tool-descriptions-gate.py"
         - ".gitlab-ci.yml"
@@ -418,6 +427,66 @@ memory-receipt-gate:
   script:
     - bash conformance/gates/memory-receipt/run.sh --self-test
     - bash conformance/gates/memory-receipt/run.sh
+
+# Worktree-GC contract gate (#550). Jack creates worktrees on two paths and neither has a removal
+# step: on the filing laptop `git worktree list` held 182 entries and `jack-wt/` 168 directories,
+# with `.jack/worktrees/` empty on every lane — created and not reclaimed. The contract is graded
+# here, one assertion per safety invariant (I1-I7), each with a mutant so `--self-test` watches every
+# check go RED rather than only ever seeing it pass. `--cmd <path>` can audit a real implementation
+# in DRY RUN ONLY on a throwaway repo; it never lets a graded subject act.
+worktree-gc-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache.
+  cache: { key: "worktree-gc-gate", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    # `.gitlab-ci.yml` so the MR that introduces the job runs it, rather than first executing on
+    # main after review — a job whose own MR cannot run it is reviewed on a promise (see task-board).
+    - changes:
+        - "conformance/gates/worktree-gc/**/*"
+        - "docs/spec/agents/worktree-gc.md"
+        - ".gitlab-ci.yml"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - python3 conformance/gates/worktree-gc/check.py --self-test
+    - python3 conformance/gates/worktree-gc/check.py
+
+# The LIVE half of #550: the gate above grades a MODEL and a text page, so on its own it would stay
+# green while the shipped command did not exist — the capability-present / surface-absent family.
+# This job builds the real binary and drives it through `check.py --cmd`, which runs every mode
+# against a throwaway repo with DRYRUN unset and fails if a dry run changes the worktree list or
+# refs/heads. It also proves the sweep stays out of `--help` (it is a hidden maintenance verb).
+worktree-gc-live:
+  extends: .cargo-job
+  stage: test
+  # No persisted cache: this job exists to prove the SWEEP works, not to keep a warm target/.
+  cache: { key: "worktree-gc-live", paths: [] }
+  rules:
+    - changes:
+        - "crates/jack-cli/**/*"
+        - "conformance/gates/worktree-gc/**/*"
+        - "docs/spec/agents/worktree-gc.md"
+        - ".gitlab-ci.yml"
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    # `git` is already in rust:1-bookworm but python3 is NOT; the gate is python, so install it.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
+    # The shim refuses to run without JACK_BIN, so the binary must exist before the audit — assert it
+    # explicitly rather than let the gate report a harness-only PASS.
+    - cargo build -p jack-cli
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "worktree-gc-live: no binary at target/debug/jack — refusing a harness-only PASS" >&2
+        exit 1
+      fi
+    # Hidden surface: the sweep is fleet maintenance, not user-facing CLI, so `--help` must not
+    # list it. A visible verb here would break the pinned command surface.
+    - |
+      if "$CI_PROJECT_DIR/target/debug/jack" --help 2>&1 | grep -q "worktree-gc"; then
+        echo "worktree-gc-live: 'worktree-gc' is visible in --help — it must stay hidden" >&2
+        exit 1
+      fi
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" python3 conformance/gates/worktree-gc/check.py --cmd "$CI_PROJECT_DIR/conformance/gates/worktree-gc/jack-sweep"
 
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description (and it is evaluated against the MERGE COMMIT GitLab generates
@@ -558,7 +627,7 @@ ip-publication:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", ".gitlab-ci.yml"]
+    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", "*.md", ".gitlab-ci.yml"]
   script:
     - bash conformance/gates/ip-fixtures/run.sh --self-test
     - bash conformance/gates/ip-fixtures/run.sh
@@ -668,7 +737,10 @@ ip-provenance:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*"]
+    # #163 via #309: scan.py WALKS docs/spec (os.walk at :88, `_spec_flags(".")` at :347) and scans
+    # every `docs/spec/**/*.md` line, so a docs/spec-only change was SKIPPING this gate instead of
+    # running it. That is the opposite of the cost saving #309 wants: the fix makes CI stricter.
+    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*"]
   script:
     - bash conformance/gates/ip-provenance/run.sh --self-test
     - bash conformance/gates/ip-provenance/run.sh
@@ -684,7 +756,7 @@ ip-provenance-report:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
+    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
   script:
     - python3 conformance/gates/ip-provenance/scan.py --report-only --outfile docs/provenance-corpus-audit.md
     - |
@@ -1285,6 +1357,16 @@ test:
 windows-msvc-check:
   extends: .cargo-job
   stage: test
+  # #309: registry-only restore. This job compiles for `x86_64-pc-windows-msvc` into a target dir of
+  # its own, and no job anywhere writes an msvc `target/` into the shared archive (the sole writer is
+  # `test`, dev profile). So the `target/` half of the restore provably cannot be used here, while
+  # `registry/` can. Same key, same read-only policy.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   rules:
     - changes: *rust-inputs
   script:
@@ -1404,6 +1486,19 @@ export-test-compile:
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
+  # #309: restore ONLY the registry, not `target/`. There is a single cargo archive (default,
+  # `paths: [.cargo/registry/, target/]`) shared by ~18 cargo jobs whose compilers are mutually
+  # incompatible — this one runs rustc 1.86, while the sole writer (`test`, main push only) leaves a
+  # `target/` built by the 1.9x dev profile. A `target/` from a different rustc has a different
+  # metadata hash, so none of it can be reused: this job paid the multi-GB restore and threw the
+  # `target/` half away. `registry/` IS toolchain-agnostic and still gets restored. Same key, same
+  # read-only policy — this narrows what is downloaded and changes nothing this job proves.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
   # of the MANIFEST + dependency TREE, so it only needs re-proving when those move. It is NOT gated
   # away on crate changes: this is a correctness gate and must run whenever its inputs can have
@@ -1451,6 +1546,14 @@ msrv-floor:
 msrv-tightness:
   stage: test
   image: rust:1.85-bookworm
+  # #309: registry-only restore, for the same reason as `msrv-floor` — this job runs rustc 1.85, so
+  # the dev-profile `target/` in the shared archive is unusable here. See the note there.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
   # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
   # gating. Still a correctness gate: it runs on the default branch and on any manifest/crate change.
@@ -2462,6 +2565,15 @@ build:
   # and then canceled, never RUN. This job exists only when a release input changes, so a docs-only
   # push still cancels freely.
   interruptible: false
+  # #309: registry-only restore. This is the musl `--release` build, so the dev-profile `target/` in
+  # the shared archive cannot be reused here either; `registry/` still is. Narrowing the restore does
+  # NOT touch what this job proves or publishes — see `artifacts:` below, unchanged.
+  cache:
+    key:
+      files: [Cargo.lock]
+      prefix: cargo-v2
+    paths: [.cargo/registry/]
+    policy: $CACHE_POLICY
   # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on a TAG
   # (a release always builds) and whenever a packaging/dependency/crate input changes — NOT on a
   # docs-only or ops-only merge, even on the default branch: the supervisor measured ~96 jobs of

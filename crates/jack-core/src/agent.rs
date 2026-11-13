@@ -1878,10 +1878,18 @@ impl Agent {
         }
         let store = config_home.as_ref().join("dynmem");
         let done_log = jack_dynmem::DoneLog::new(&store, sid);
-        let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
+        let open_log = jack_dynmem::OpenLog::new(&store, sid);
+        let mut state = jack_dynmem::ThreadState::new(true)
+            .with_done_log(done_log)
+            .with_open_log(open_log);
         // Cold start: restore the newest finished objectives for this session before any new
-        // turn is judged (the done ledger, slice 6).
+        // turn is judged (the done ledger, slice 6). They are **context**, never live work.
         state.restore_done(sink_path.as_deref());
+        // #556: and restore the session's **unfinished** objectives into the live pin set, so a
+        // resumed session restarts with its own open work armed rather than leaving the transcript
+        // replay as the only thing naming a current objective (#470 shape). `restore_open` filters
+        // out anything already in the done file, so finished work never returns as live work.
+        state.restore_open(sink_path.as_deref());
         // #303 S2b: the `session_start` capture point. Armed on the same store as the done
         // ledger; the record is written here, before the first model request, and a shadow whose
         // session or phase does not match this one is discarded first (`begin_shadow`). The
@@ -3643,14 +3651,49 @@ impl Agent {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
         self.record_transcript(messages);
+        // #547: the fixed-overhead preflight runs on the SAME artifacts that are about to go on the
+        // wire — this `system_for_request` output and this `request_messages` list — because a
+        // preflight computed from different inputs reports a number the request does not honour
+        // (spec §2). Hoisting the two into locals is what makes that identity checkable rather
+        // than asserted: the values below are the values measured.
+        let system_for_request = self.system_for_request(selection);
+        let request_messages = self.request_messages(messages);
+        let (request_messages, narrowed_memories) = match crate::preflight::preflight(
+            system_for_request.as_deref(),
+            advertised,
+            request_messages,
+            self.config.context_window.map(|window| window as u64),
+        ) {
+            crate::preflight::Outcome::Send {
+                messages: messages_to_send,
+                narrowed,
+            } => (messages_to_send, narrowed),
+            // Nothing is sent: the fixed part alone exceeds the window, so every request this turn
+            // would build fails identically and no narrowing of the conversation can help. Failing
+            // here, before `stream_attempt`, is the whole point of a preflight (spec §2/§4) — the
+            // error is terminal (`RetriesExhausted` is not transient) and carries the sentence
+            // naming the overhead, the window and the dominant term.
+            crate::preflight::Outcome::Refuse { message } => {
+                return Err(ModelCallFailure {
+                    error: ProviderError::RetriesExhausted(message),
+                    tool_started: false,
+                });
+            }
+        };
+        if narrowed_memories {
+            jack_provider::debug::log(
+                "preflight: fixed overhead over the window; memory attachments were narrowed and \
+                 marked visible to the model (#547)",
+            );
+        }
         let request = Request {
             model: model.to_string(),
             // §11.5 (#303 S1): the armed auto-dispatch directive rides on the system prompt, so
             // it is present on EVERY model call of the turn until a hand-off stands it down.
-            system: self.system_for_request(selection),
+            system: system_for_request,
             // #220 request-assembly seam: the fold shapes the REQUEST only. `messages` (the live
             // transcript) is untouched, so the cue — and the session — survive the fold.
-            messages: self.request_messages(messages),
+            messages: request_messages,
             // §7 (#305): the turn's advertised subset — the eager core plus this turn's preloads
             // (the whole catalogue when no selector is armed).
             tools: advertised.to_vec(),
@@ -18006,6 +18049,100 @@ mod tests {
             still_marked,
             "the call after the recovery must still carry the narrowed request — otherwise the \
              turn re-sends the oversized payload and dies on the spent latch"
+        );
+    }
+
+    /// #547: the load-bearing half of the contract (spec §4). When the fixed overhead — the parts
+    /// every request carries before the conversation, which this turn cannot shrink — is alone
+    /// over the window, **no request is sent at all**. The assertion is the provider's request
+    /// count, because "we refused" reported from the caller's own branch would still pass if a
+    /// request had gone out first.
+    #[tokio::test]
+    async fn a_preflight_overflow_sends_no_request_at_all() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // The system prompt is fixed overhead the turn cannot narrow, so a prompt larger
+                // than the whole window is the case where only failure is honest.
+                system: Some("s".repeat(40_000)),
+                context_window: Some(100),
+                ..Default::default()
+            },
+        );
+        let err = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "what changed?".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect_err("an overhead that cannot fit must fail, not send");
+
+        assert!(
+            provider.requests().is_empty(),
+            "MUST BE ABSENT: a request sent after a failed preflight — got {} request(s)",
+            provider.requests().len()
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("system prompt"),
+            "the failure must name the part that is too big: {message}"
+        );
+        assert!(
+            message.contains("alone"),
+            "it must say the overhead ALONE exceeds the window, so the operator does not go \
+             looking for conversation to trim: {message}"
+        );
+    }
+
+    /// #547: the other half — a fixed overhead that FITS does not disturb the request. The
+    /// preflight must be invisible on the happy path: the exact same bytes reach the provider.
+    #[tokio::test]
+    async fn a_preflight_that_fits_sends_the_request_unchanged() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some("a small system prompt".into()),
+                context_window: Some(200_000),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "what changed?".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("a fitting overhead sends normally");
+
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one request, sent once");
+        let sent = &requests[0];
+        assert!(
+            sent.system
+                .as_deref()
+                .is_some_and(|system| system.contains("a small system prompt")),
+            "the composed system prompt reaches the wire unchanged"
+        );
+        assert!(
+            !sent.messages.iter().any(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text }
+                    if text.contains(crate::preflight::MEMORY_TRUNCATED_TAG)))),
+            "nothing was narrowed, so no truncation marker may appear on the wire"
         );
     }
 }

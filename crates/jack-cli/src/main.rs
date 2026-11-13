@@ -96,6 +96,10 @@ mod mcp_cmd;
 // `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
 // spawns a process.
 mod plugin_cmd;
+// The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
+// UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
+// the default rustc-1.87 build stays green.
+mod takeover;
 // The pane registration envelope (#178, site 1 of 6): `herdr register` advertises this pane's
 // merged scheme-A/scheme-B tokens. UNCONDITIONAL — jack-herdr is dep-light (serde only), so the
 // default rustc-1.87 build stays green.
@@ -115,6 +119,10 @@ mod subagents;
 // `SessionRunner` that does not exist.
 #[cfg(feature = "tui")]
 mod worktree_tools;
+// #550: the worktree sweep — `jack worktree-gc <mode> [repo]`. UNCONDITIONAL: a `git worktree
+// list` parse plus `git` subprocess calls, std only, so the default build stays green and the
+// contract gate can drive the binary the project actually ships rather than a feature nobody sets.
+mod worktree_gc;
 // #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
@@ -911,6 +919,17 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::herdr_cmd::HerdrCommand,
     },
+    // #558: `takeover` ACTS — it imports work from an upstream CLI installation into Jack. Visible,
+    // like `agents`/`plugin`, because a shipped sub-agent prompt (#558, spec §1) already tells an
+    // agent to run it; the source is read-only under every flag (spec §4).
+    /// Import work from an upstream CLI installation (read-only on the source)
+    Takeover(crate::takeover::TakeoverArgs),
+    // #550: `worktree-gc` ACTS — the sweep for finished worktrees. HIDDEN like `sage`/`herdr`:
+    // fleet maintenance is an internal control surface, not part of Jack's user-facing CLI, so it
+    // is absent from `--help` and the surface gate's command list is unchanged.
+    /// Sweep finished git worktrees (dry run unless DRYRUN=0)
+    #[command(hide = true)]
+    WorktreeGc(crate::worktree_gc::WorktreeGcArgs),
 }
 
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -983,6 +1002,20 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #178: `herdr` is Jack's OWN command and it ACTS — `run()` handles it before this is
             // ever called. Reaching here means the dispatch order regressed.
             unreachable!("`herdr` acts; refused_reason is never called with TopSubcommand::Herdr")
+        }
+        TopSubcommand::Takeover(_) => {
+            // #558: `takeover` is Jack's OWN command and it ACTS — `run()` handles it before this
+            // is ever called. Reaching here means the dispatch order regressed.
+            unreachable!(
+                "`takeover` acts; refused_reason is never called with TopSubcommand::Takeover"
+            )
+        }
+        TopSubcommand::WorktreeGc(_) => {
+            // #550: `worktree-gc` is Jack's OWN command and it ACTS — `run()` handles it before
+            // this is ever called. Reaching here means the dispatch order regressed.
+            unreachable!(
+                "`worktree-gc` acts; refused_reason is never called with TopSubcommand::WorktreeGc"
+            )
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1199,6 +1232,29 @@ async fn run(cli: Cli) -> ExitCode {
     // bucket-D block, which would otherwise print a refusal for a command that works.
     if let Some(TopSubcommand::Herdr { cmd }) = &cli.command {
         return herdr_cmd::run(cmd);
+    }
+    // #558: Jack's OWN `takeover` command ACTS — the importer. Below the plugin-dir guard like every
+    // acting arm (#280), and before the bucket-D block, which would otherwise print a refusal for a
+    // command that works.
+    if let Some(TopSubcommand::Takeover(args)) = &cli.command {
+        return takeover::run(args);
+    }
+    // #550: Jack's OWN `worktree-gc` command ACTS — the sweep. Below the plugin-dir guard like every
+    // acting arm (#280) and before the bucket-D block, which would otherwise print a refusal for a
+    // command that works. It is the one arm here that can remove a filesystem object, and it is
+    // read-only unless `DRYRUN=0` (I6), so its dry-run default is what an unqualified call gets.
+    if let Some(TopSubcommand::WorktreeGc(args)) = &cli.command {
+        let repo = match &args.repo {
+            Some(path) => path.clone(),
+            None => match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    eprintln!("jack: could not resolve the current directory: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+        };
+        return worktree_gc::run(&args.mode, &repo, args.idle_days);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
