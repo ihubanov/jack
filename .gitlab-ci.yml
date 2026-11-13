@@ -304,6 +304,15 @@ tool-descriptions-gate:
     - changes:
         - "crates/jack-tools/src/descriptions/**/*"
         - "crates/jack-core/src/descriptions/**/*"
+        # #309 sweep: this gate also READS three paths its `changes:` omitted, so editing any of
+        # them ran no gate at all. `embedded_descriptions()` (:368) globs `*.rs` NON-recursively at
+        # the parent of each descriptions dir, so a top-level module that adds an `include_str!` is
+        # an input too: crates/jack-{core,cli}/src/*.rs. CLI_DESCRIPTIONS/CLI_SRC (:77-78) and the
+        # voice table (:91, loaded at import) were likewise unwatched.
+        - "crates/jack-cli/src/descriptions/**/*"
+        - "crates/jack-core/src/*.rs"
+        - "crates/jack-cli/src/*.rs"
+        - "ops/tool-voice-substitutions.json"
         - "conformance/fixtures/tools/tools.json"
         - "ops/tool-descriptions-gate.py"
         - ".gitlab-ci.yml"
@@ -618,7 +627,7 @@ ip-publication:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", ".gitlab-ci.yml"]
+    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", "*.md", ".gitlab-ci.yml"]
   script:
     - bash conformance/gates/ip-fixtures/run.sh --self-test
     - bash conformance/gates/ip-fixtures/run.sh
@@ -728,7 +737,10 @@ ip-provenance:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*"]
+    # #163 via #309: scan.py WALKS docs/spec (os.walk at :88, `_spec_flags(".")` at :347) and scans
+    # every `docs/spec/**/*.md` line, so a docs/spec-only change was SKIPPING this gate instead of
+    # running it. That is the opposite of the cost saving #309 wants: the fix makes CI stricter.
+    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*"]
   script:
     - bash conformance/gates/ip-provenance/run.sh --self-test
     - bash conformance/gates/ip-provenance/run.sh
@@ -744,7 +756,7 @@ ip-provenance-report:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
+    - changes: ["docs/provenance/**/*", "docs/spec/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
   script:
     - python3 conformance/gates/ip-provenance/scan.py --report-only --outfile docs/provenance-corpus-audit.md
     - |
