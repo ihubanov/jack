@@ -4774,6 +4774,12 @@ impl<B: Backend> TuiUi<B> {
             } else {
                 // Elapsed ticks from the wall-clock start so the column stays honest between
                 // redraws; a token count arrives with the runner's push, not measured here.
+                //
+                // #471 / #295 gap 2: the live monitor and detached-children counts are appended to
+                // *either* row, so they are read here rather than after the match — the idle arm
+                // needs their width to know how much of the row its hints may take.
+                let monitors = *self.monitors.lock().unwrap();
+                let background_tasks = *self.background_tasks.lock().unwrap();
                 let row = match working {
                     Some((turn, mut metrics)) => {
                         if let Some(started) = turn_started {
@@ -4807,7 +4813,7 @@ impl<B: Backend> TuiUi<B> {
                     None => {
                         let tasks = self.task_count();
                         let keymap = self.keymap.lock().unwrap();
-                        let mut hints = keymap.composer_hints();
+                        let mut chips: Vec<String> = Vec::new();
                         // #295 gap 4: name the task-list key only when there IS a list to open.
                         // Advertising a key that does nothing is the dead-key class the status row
                         // bans (#145/T-50), and a session that never uses `TodoWrite` must render
@@ -4815,7 +4821,7 @@ impl<B: Backend> TuiUi<B> {
                         if tasks > 0 {
                             let bound = keymap.composer_binding(ComposerKey::ToggleTaskList);
                             if let Some(key) = bound {
-                                hints.push_str(&format!(" \u{b7} {} tasks", key.label()));
+                                chips.push(format!("{} tasks", key.label()));
                             }
                         }
                         // #295 gap 2b: and name the background-task key only when something is
@@ -4825,20 +4831,27 @@ impl<B: Backend> TuiUi<B> {
                         if self.background_task_count() > 0 {
                             let bound = keymap.composer_binding(ComposerKey::ToggleBackgroundTasks);
                             if let Some(key) = bound {
-                                hints.push_str(&format!(" \u{b7} {} bg", key.label()));
+                                chips.push(format!("{} bg", key.label()));
                             }
                         }
+                        let base = keymap.composer_hints();
                         drop(keymap);
-                        Row::idle(&hints)
+                        // The monitor / detached-child counts are appended to this same row after
+                        // the match, so the hints must leave room for them. Their width is measured
+                        // from the row that actually carries them — building it with empty hints —
+                        // rather than re-spelling their format here, so the two can never drift.
+                        let suffix = Row::idle("")
+                            .with_monitors(monitors)
+                            .with_background_tasks(background_tasks);
+                        let reserved: usize = suffix
+                            .segments()
+                            .iter()
+                            .map(|s| s.text.chars().count())
+                            .sum();
+                        let width = (chunks[7].width as usize).saturating_sub(reserved);
+                        Row::idle(&fit_footer(&base, &chips, width))
                     }
                 };
-                // #471: the live monitor count, on either row. The renderer cannot derive it (a
-                // monitor is not a registry row), so the runner pushes it as `MonitorsChanged`;
-                // `0` draws nothing, leaving an ordinary frame byte-identical.
-                let monitors = *self.monitors.lock().unwrap();
-                // #295 gap 2: the live detached-children count, on either row, from the registry.
-                // `0` draws nothing, so the parity fixture's frames are unchanged.
-                let background_tasks = *self.background_tasks.lock().unwrap();
                 row_spans(
                     &row.with_monitors(monitors)
                         .with_background_tasks(background_tasks),
@@ -5149,6 +5162,62 @@ fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
         .iter()
         .map(|s| Span::styled(s.text.clone(), Style::default().fg(theme.resolve(s.token))))
         .collect()
+}
+
+/// The idle footer, fitted to the row it is drawn in (#295 U4).
+///
+/// [`crate::keymap::Keymap::composer_hints`] is **exactly 80 columns** at the default bindings,
+/// and the live chips — the task-list and background-task keys (#295 gap 4 / gap 2b) — name state
+/// the operator cannot otherwise see, so they ride after it. The status row is drawn with **no
+/// wrap** (ratatui truncates it), so on an 80-column terminal those chips were simply cut off: a
+/// key that works but is never advertised, the dead-key class (#145/T-50) the chips exist to
+/// avoid. The same cut took `^D exit` off a 70-column row.
+///
+/// So the live chips are kept and the base hints yield the room: they are the optional copy, and
+/// a clipped `…` is honest about it where a silently missing hint is not. With nothing live the
+/// base hints are returned untouched, so a session using neither `TodoWrite` nor background work
+/// renders byte-for-byte what it rendered before this change. A row narrower than the bare hints
+/// (70 columns) still loses their tail, `^D exit` included — that is the long-standing clipping,
+/// not something this function introduces, and the pinned frames depend on the bare text.
+fn fit_footer(base: &str, live: &[String], width: usize) -> String {
+    if live.is_empty() {
+        return base.to_string();
+    }
+    let chips = live.join(" \u{b7} ");
+    // ` · ` before the chips is part of what the row must fit.
+    let room = width.saturating_sub(chips.chars().count() + 3);
+    format!("{} \u{b7} {chips}", fit_hints(base, room))
+}
+
+/// The longest ` · `-separated prefix of `hints` that fits `width` cells, with a trailing `…` when
+/// anything was dropped. Cutting at a separator keeps every surviving hint whole — a half-written
+/// `^C canc` advertises nothing, which is the same dead-key defect one step further in.
+fn fit_hints(hints: &str, width: usize) -> String {
+    if hints.chars().count() <= width {
+        return hints.to_string();
+    }
+    // One cell for the ellipsis, so the result never itself overflows.
+    let budget = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for part in hints.split(" \u{b7} ") {
+        let sep = if out.is_empty() { 0 } else { 3 };
+        if used + sep + part.chars().count() > budget {
+            break;
+        }
+        if sep > 0 {
+            out.push_str(" \u{b7} ");
+        }
+        out.push_str(part);
+        used += sep + part.chars().count();
+    }
+    if out.is_empty() {
+        // Not even the first hint fits: a hard cut beats an empty row, which would read as "this
+        // terminal has no keys at all".
+        return hints.chars().take(budget).collect();
+    }
+    out.push('\u{2026}');
+    out
 }
 
 /// The composer prompt's colour, by **input mode** (spec §9.2, T-42).
@@ -12304,6 +12373,80 @@ mod tests {
                 .find(|line| line.contains("background tasks"))
                 .unwrap_or("")
         ));
+    }
+
+    /// #295 U4: a live chip must survive a terminal as wide as the bare hint line itself.
+    ///
+    /// `composer_hints()` is exactly 80 columns at the default bindings, and the chips that name
+    /// the task-list and background-task keys were appended after it. The status row is drawn with
+    /// no wrap, so on an 80-column terminal ratatui truncated those chips away: the keys worked but
+    /// nothing advertised them — the dead-key class (#145/T-50) the chips exist to prevent. This
+    /// asserts the chip is still named at 80, and that what gives way says so with `…` rather than
+    /// silently disappearing.
+    #[tokio::test]
+    async fn a_live_footer_chip_survives_an_eighty_column_row() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "todo1".into(),
+            name: "TodoWrite".into(),
+            input: serde_json::json!({
+                "todos": [
+                    {"content": "TASK_ALPHA_DONE", "status": "completed", "activeForm": "a"},
+                ]
+            }),
+        })
+        .await;
+        assert_eq!(ui.task_count(), 1, "the todo was not captured");
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+
+        let text = frame(&ui);
+        assert!(
+            text.contains("^T tasks"),
+            "an 80-column footer must still name the task-list key (#295 U4):\n{text}"
+        );
+        assert!(
+            text.contains('\u{2026}'),
+            "the shortened hints must admit they were shortened:\n{text}"
+        );
+        // The chip must be the row's LAST content, not something the truncator clipped mid-way:
+        // `buffer_text` pads every row to the frame width, so a raw length check is vacuous.
+        let footer = text
+            .lines()
+            .find(|line| line.contains("^T tasks"))
+            .unwrap_or_else(|| panic!("no footer row names the key:\n{text}"));
+        assert!(
+            footer.trim_end().ends_with("tasks"),
+            "the chip was clipped instead of fitted:\n{footer:?}"
+        );
+    }
+
+    /// The fitter cuts at a ` · ` boundary, so every hint it keeps is a whole hint: a half-written
+    /// `^C canc` advertises nothing, which is the dead-key defect one step further in.
+    #[test]
+    fn fitting_the_footer_keeps_each_hint_whole() {
+        let base = "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete";
+        // Everything fits untouched.
+        assert_eq!(fit_hints(base, 100), base);
+        // A narrow budget drops whole hints and marks the cut.
+        let cut = fit_hints(base, 20);
+        assert!(cut.ends_with('\u{2026}'), "a shortened line ends in `…`: {cut:?}");
+        assert!(
+            !cut.contains("comple"),
+            "no hint may be cut mid-word: {cut:?}"
+        );
+        for part in cut.trim_end_matches('\u{2026}').split(" \u{b7} ") {
+            assert!(
+                base.split(" \u{b7} ").any(|h| h == part),
+                "`{part}` is not a whole hint: {cut:?}"
+            );
+        }
+        // Too narrow for even the first hint: a hard cut, never an empty row (which would read as
+        // "this terminal has no keys at all").
+        let tiny = fit_hints(base, 4);
+        assert!(!tiny.is_empty(), "a 4-cell footer must not go blank");
+        assert!(tiny.chars().count() <= 4, "{tiny:?} overflows 4 cells");
     }
 
     /// #295 gap 2b: the key is advertised from the LIVE table, so a rebound action is named under
