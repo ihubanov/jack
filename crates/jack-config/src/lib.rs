@@ -295,6 +295,14 @@ pub const DYN_MEM_QEXPAND_KEYS: &[&str] = &["JACK_DYN_MEM_QEXPAND"];
 /// **fail-open**: with the flag off, or no reachable judge, it is a quiet no-op and the turn path
 /// is byte-identical to today.
 pub const DYN_MEM_REPORTBACK_KEYS: &[&str] = &["JACK_DYN_MEM_REPORTBACK"];
+/// The env name for the **sufficiency gate** switch (#549): `JACK_DYN_MEM_SUFFICIENCY_GATE`.
+/// Jack's own name (#153 class 2). **Default OFF** — the opposite of [`DYN_MEM_THREAD_KEYS`] and
+/// its siblings, and deliberately so. Those switches select among behaviours the tree already
+/// trusts; this one changes **what the model is shown**: a fold that today always commits is
+/// instead refused when the judge says the recalled context cannot answer the cue. A flag that can
+/// withhold context must win an A/B before it is on for anyone, so absent means off and only an
+/// explicit truthy value arms it.
+pub const DYN_MEM_SUFFICIENCY_GATE_KEYS: &[&str] = &["JACK_DYN_MEM_SUFFICIENCY_GATE"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
 /// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.
@@ -498,6 +506,7 @@ mod tests {
             DYNMEM_SCOPE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,
+            DYN_MEM_SUFFICIENCY_GATE_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(

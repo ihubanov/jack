@@ -382,6 +382,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_DYN_MEM_SUFFICIENCY_GATE",
+          "path": "crates/jack-config/src/lib.rs"
+        },
+        {
           "name": "JACK_DYN_MEM_THREAD",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },

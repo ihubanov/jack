@@ -1094,6 +1094,7 @@ dependencies = [
  "jack-perm",
  "jack-provider",
  "jack-sandbox",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
