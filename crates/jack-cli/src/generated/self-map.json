@@ -714,12 +714,16 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "name": "JACK_SEARCH_URL",
+          "name": "JACK_SQUIRE_ENDPOINT",
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
           "name": "JACK_SQUIRE_VERSION",
           "path": "crates/jack-cli/src/builtin_mcp.rs"
+        },
+        {
+          "name": "JACK_SQUIRE_VERSION",
+          "path": "crates/jack-tools/src/bundled_squire.rs"
         },
         {
           "name": "JACK_SSH_ALLOW_HOSTS",
@@ -820,6 +824,10 @@
         {
           "name": "JACK_VERIFY_PREGATE_TOOLS",
           "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_WEBSEARCH_HUNCH_PICK",
+          "path": "crates/jack-dynmem/src/search_pick.rs"
         }
       ],
       "layers": {
