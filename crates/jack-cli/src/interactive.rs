@@ -3457,10 +3457,11 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
-    fn subagent_finished(&self, id: &str, ok: bool) {
+    fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
         self.send(UiEvent::AgentFinished {
             agent_id: id.to_string(),
             ok,
+            detail: detail.map(str::to_string),
         });
     }
 

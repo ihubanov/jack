@@ -395,8 +395,9 @@ pub trait TurnObserver: Send + Sync {
     /// The per-agent view treats this as a message boundary. Defaulted to a no-op.
     fn subagent_tool_finished(&self, _id: &str, _messages: &[Message]) {}
     /// A sub-agent reached a terminal state (#319): `ok` is whether it produced a report. Fired at
-    /// the join, never derived from the lead's stream. Defaulted to a no-op.
-    fn subagent_finished(&self, _id: &str, _ok: bool) {}
+    /// the join, never derived from the lead's stream. `detail` is the one-line reason a failed
+    /// child failed (#295 U3, one layer out), `None` on success. Defaulted to a no-op.
+    fn subagent_finished(&self, _id: &str, _ok: bool, _detail: Option<&str>) {}
     /// A sub-agent's model loop has **stopped** (#433): `ok` says whether that loop returned a
     /// result rather than a provider error. Fired before the child's §13 turn-end memory capture,
     /// which is a synchronous SAGE write with no caller deadline — so `subagent_finished`, the
