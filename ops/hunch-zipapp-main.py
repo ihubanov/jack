@@ -621,6 +621,17 @@ def main(argv: list[str] | None = None) -> int:
         from hunch.qualify import main as run
 
         return run(rest)
+    # #562: v2.3.0 adds `hunch probe [--json]` (schema hunch.probe/1) — what this endpoint can
+    # actually do, and the mode/settings to run it with. This entry point is Jack's OWN dispatcher
+    # (ops/hunch-zipapp-main.py, copied to the archive root by ops/build-hunch-zipapp.sh), so an
+    # upstream subcommand is invisible here until it is listed. Without this arm a bundled v2.3.0
+    # still fell through to the help banner and exited 2 — exactly the "no released Hunch answers
+    # that subcommand" behaviour hunch_probe.rs documents as the reason its probe is inert. The
+    # module is imported lazily like the others, so a Hunch without it keeps working unchanged.
+    if command == "probe":
+        from hunch.probe import main as run
+
+        return run(rest)
     if command == "serve":
         try:
             import fastapi  # noqa: F401

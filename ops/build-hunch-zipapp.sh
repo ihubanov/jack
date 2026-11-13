@@ -4,9 +4,14 @@
 #   ops/build-hunch-zipapp.sh [--out PATH] [--source DIR]
 #
 # Pinned source (immutable — NEVER main head, NEVER a floating branch):
-#   tag v2.2.0 -> commit a429392e0a1ac7f9a9c572db00464d7bbda62b6d  (2026-11-09)
-# HUNCH_TAG / HUNCH_SHA may override the pair, but the script refuses unless the tag actually
-# resolves to that commit in the source repository.
+#   the pin is read from `bundle.lock` (HUNCH_TAG / HUNCH_SHA) — the SAME file `build` and
+#   `ops/bundle-pin-check.sh` verify against, so what is BUILT and what is CHECKED cannot disagree.
+#   Before #562 this script carried its own hardcoded `v2.2.0` fallback while `bundle.lock` said
+#   v2.3.0; the zipapp was built at v2.2.0, `hunch-zipapp` still exited 0 (nothing compared it to
+#   the lock), and the mismatch only surfaced two stages later in `build`.
+# HUNCH_TAG / HUNCH_SHA may still override the pair, but the script refuses unless the tag actually
+# resolves to that commit in the source repository, AND (when the lock is present) the pin agrees
+# with the lock.
 #
 # HUNCH_SOURCE may name an existing checkout of github.com/ihubanov/hunch. Without it the script
 # clones that URL into a temp dir and fetches the exact commit (build-time network only; the
@@ -28,8 +33,32 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-TAG=${HUNCH_TAG:-v2.2.0}
-SHA=${HUNCH_SHA:-a429392e0a1ac7f9a9c572db00464d7bbda62b6d}
+# The pin comes from bundle.lock — the single source of truth `build` also verifies against.
+# The env still overrides (a local experiment, a pre-release check), but a hardcoded fallback is
+# what let the lock and the built artifact disagree silently (#562), so there is none: with no
+# lock and no env override the script refuses rather than guessing a version.
+LOCK="$ROOT/bundle.lock"
+read_pin() { # read_pin <file> <KEY> — same convention as ops/bundle-pin-check.sh
+    sed -n "s/^$2=//p" "$1" | head -1
+}
+lock_tag=""; lock_sha=""
+[ -f "$LOCK" ] && { lock_tag="$(read_pin "$LOCK" HUNCH_TAG)"; lock_sha="$(read_pin "$LOCK" HUNCH_SHA)"; }
+TAG=${HUNCH_TAG:-$lock_tag}
+SHA=${HUNCH_SHA:-$lock_sha}
+if [ -z "$TAG" ] || [ -z "$SHA" ]; then
+    echo "build-hunch-zipapp: no Hunch pin — $LOCK names no HUNCH_TAG/HUNCH_SHA" \
+         "and neither HUNCH_TAG nor HUNCH_SHA was given. Refusing to guess a version." >&2
+    exit 2
+fi
+# An env override that disagrees with the lock is a pin the build cannot honour: `build` checks
+# against the lock, so the artifact would be built at one version and rejected at another.
+if [ -n "$lock_tag" ] && [ -n "$lock_sha" ]; then
+    if [ "$TAG" != "$lock_tag" ] || [ "$SHA" != "$lock_sha" ]; then
+        echo "build-hunch-zipapp: pin $TAG ($SHA) disagrees with bundle.lock's $lock_tag ($lock_sha);" \
+             "update the lock or drop the override. Refusing." >&2
+        exit 2
+    fi
+fi
 SOURCE=${HUNCH_SOURCE:-}
 GIT_URL=${HUNCH_GIT_URL:-https://github.com/ihubanov/hunch.git}
 OUT="$ROOT/dist/hunch.pyz"
