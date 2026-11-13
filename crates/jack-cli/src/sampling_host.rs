@@ -557,46 +557,53 @@ mod tests {
     use jack_provider::{Event, ProviderError, Quirks};
     use std::sync::Mutex;
 
-    /// A provider that replays a fixed frame list and records the requests it saw.
+    /// A provider that answers every call with the same frames and records the requests it saw.
     struct StubProvider {
-        /// Held behind a `Mutex` so `stream` can *move* the frames out: `Event` is not `Clone`, and
-        /// a provider is asked for one stream per call.
-        frames: Mutex<Vec<Result<Event, ProviderError>>>,
+        /// Frames are rebuilt for every call. `ProviderError` is not `Clone` (`Event` is), so the
+        /// frame list cannot simply be cloned — and a provider is asked for a fresh stream per
+        /// call anyway. A stub that instead DRAINED its frames in `stream` answered the SECOND call
+        /// on one handler with an empty stream, which surfaced as "the model returned no text": it
+        /// read like a product bug but was the fixture giving up. It stayed hidden until the lint
+        /// stage stopped short-circuiting `feature-live-transport`.
+        frames: Box<dyn Fn() -> Vec<Result<Event, ProviderError>> + Send + Sync>,
         seen: Mutex<Vec<Request>>,
     }
 
     impl StubProvider {
         fn answering(text: &str) -> Self {
+            let text = text.to_string();
             Self {
-                frames: Mutex::new(vec![
-                    Ok(Event::MessageStart {
-                        id: "m1".into(),
-                        role: Role::Assistant,
-                        model: Some("stub-model".into()),
-                    }),
-                    Ok(Event::TextDelta {
-                        text: text.to_string(),
-                    }),
-                    Ok(Event::MessageStop {
-                        stop_reason: StopReason::EndTurn,
-                    }),
-                ]),
+                frames: Box::new(move || {
+                    vec![
+                        Ok(Event::MessageStart {
+                            id: "m1".into(),
+                            role: Role::Assistant,
+                            model: Some("stub-model".into()),
+                        }),
+                        Ok(Event::TextDelta { text: text.clone() }),
+                        Ok(Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ]
+                }),
                 seen: Mutex::new(Vec::new()),
             }
         }
 
         fn failing() -> Self {
             Self {
-                frames: Mutex::new(vec![Err(ProviderError::Protocol("boom".into()))]),
+                frames: Box::new(|| vec![Err(ProviderError::Protocol("boom".into()))]),
                 seen: Mutex::new(Vec::new()),
             }
         }
 
         fn silent() -> Self {
             Self {
-                frames: Mutex::new(vec![Ok(Event::MessageStop {
-                    stop_reason: StopReason::MaxTokens,
-                })]),
+                frames: Box::new(|| {
+                    vec![Ok(Event::MessageStop {
+                        stop_reason: StopReason::MaxTokens,
+                    })]
+                }),
                 seen: Mutex::new(Vec::new()),
             }
         }
@@ -624,8 +631,9 @@ mod tests {
         }
         fn stream(&self, request: Request) -> Result<jack_provider::EventStream, ProviderError> {
             self.seen.lock().unwrap().push(request);
-            // Drained, not cloned: a stream owns its frames and `Event` is not `Clone`.
-            let frames = std::mem::take(&mut *self.frames.lock().unwrap());
+            // Fresh frames per call: a real provider answers every call, and the budget and
+            // max_tokens tests sample twice through one handler.
+            let frames = (self.frames)();
             Ok(Box::pin(FixedStream(frames.into())))
         }
     }
