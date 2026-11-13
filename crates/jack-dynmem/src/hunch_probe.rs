@@ -504,11 +504,26 @@ fn wait_with_timeout(mut child: Child, timeout_ms: u64) -> io::Result<Output> {
 /// The order matters: a **result on stdout wins** even on a non-zero exit, because a Hunch that
 /// printed JSON answered the question. Then "this Hunch has no `probe`" ([`Unsupported`]); then
 /// "this Hunch has `probe` and it broke" ([`ProbeOutcome::Failed`]).
+///
+/// One exception to "JSON on stdout wins": v2.3.0's `probe --json` reports a failed probe as a JSON
+/// **error object** on stdout (`{"error":{"code":…,"message":…}}`, `hunch/probe.py:200`) *and*
+/// exits 2. That is an object, so a bare parse would accept it and yield a result whose every
+/// capability is `false` — a failed probe stated as a confident measurement, which is precisely the
+/// wrong answer this module exists to avoid. It is read as [`ProbeOutcome::Failed`] instead.
 #[must_use]
 pub fn classify(output: &Output) -> ProbeOutcome {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+        // A JSON *error* envelope is Hunch telling us the probe did not complete.
+        if let Some(error) = parsed.get("error") {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| truncate(&error.to_string(), 200), str::to_string);
+            let code = error.get("code").and_then(Value::as_str).unwrap_or("unknown");
+            return ProbeOutcome::Failed(format!("the probe failed on Hunch's side ({code}): {message}"));
+        }
         if let Some(result) = ProbeResult::from_json_object(&parsed) {
             return ProbeOutcome::Ok(result);
         }
@@ -550,9 +565,15 @@ pub fn classify(output: &Output) -> ProbeOutcome {
 /// 2. **The child printed the inventory it DOES support** — an older zipapp treats any
 ///    unrecognised invocation as a request for help: exit 2, empty stdout, its shipped modes on
 ///    stderr. The outer CLI never sees the word `probe` (the inner `hunch` parser absorbs it), so
-///    arm 1 cannot fire. Recognised by exit **2** — Python's `argparse` error status and the
-///    zipapp's own help-exit — together with a non-empty stderr. A probe that genuinely broke exits
-///    `1` or is killed by a signal, and falls through to [`ProbeOutcome::Failed`].
+///    arm 1 cannot fire. Recognised by exit **2**, an **empty stdout**, and a non-empty stderr.
+///
+///    The empty-stdout requirement is not cosmetic. Once Hunch has `probe`, exit 2 also means "the
+///    probe itself failed" (`hunch/probe.py:199` returns 2 on any `HunchError`), and that path
+///    writes to **stdout** in `--json` mode. Without the stdout check a failed probe on a
+///    probe-capable Hunch would be filed as "this Hunch has no probe" and the caller would keep
+///    static defaults forever while silently never retrying — a fault reported as a capability.
+///    With it, a probe that genuinely broke falls through to [`ProbeOutcome::Failed`] and is
+///    re-probed, which is what the caller needs.
 ///
 /// Exit **0** with no JSON is deliberately *not* `Unsupported`: a Hunch that claims success and
 /// prints nothing usable is broken, and reporting that as "cannot be probed" would hide a real
@@ -563,7 +584,9 @@ fn unsupported_from(output: &Output, stdout: &str, stderr: &str) -> Option<Unsup
         && NO_PROBE_MARKERS
             .iter()
             .any(|marker| haystack.contains(marker));
-    let help_for_unknown_invocation = output.status.code() == Some(2) && !stderr.trim().is_empty();
+    let help_for_unknown_invocation = output.status.code() == Some(2)
+        && stdout.trim().is_empty()
+        && !stderr.trim().is_empty();
     if !(named_probe || help_for_unknown_invocation) {
         return None;
     }
@@ -1644,6 +1667,53 @@ exit 2"#,
             }
             other => panic!("a v2.1.0 help banner must be Unsupported, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_json_error_envelope_is_a_failure_not_an_all_false_result() {
+        // v2.3.0's `probe --json` prints a failed probe as a JSON error object on STDOUT and exits
+        // 2 (`hunch/probe.py:199-201`). It is a valid JSON object, so a bare parse accepts it and
+        // every named field defaults to `false` — a failed probe reported as a confident
+        // measurement, which is the one wrong answer this module exists to prevent.
+        let output = Output {
+            status: std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exit 2")
+                .output()
+                .expect("sh")
+                .status,
+            stdout: br#"{"error":{"code":"backend","message":"connection refused"}}"#.to_vec(),
+            stderr: Vec::new(),
+        };
+        match classify(&output) {
+            ProbeOutcome::Failed(msg) => {
+                assert!(msg.contains("connection refused"), "the reason survives: {msg}");
+                assert!(msg.contains("backend"), "the code survives: {msg}");
+            }
+            other => panic!("a JSON error envelope must be Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_probe_that_printed_to_stdout_is_not_filed_as_no_probe() {
+        // The other half of the same bug: once Hunch HAS `probe`, exit 2 also means "the probe
+        // failed", so exit 2 + non-empty stderr is no longer sufficient evidence that the
+        // subcommand is missing. Only an empty stdout is. Without this the caller keeps its static
+        // defaults forever and never retries — a fault hidden behind the no-probe answer.
+        let output = Output {
+            status: std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exit 2")
+                .output()
+                .expect("sh")
+                .status,
+            stdout: b"probe failed: connection refused\n".to_vec(),
+            stderr: b"some diagnostic\n".to_vec(),
+        };
+        assert!(
+            matches!(classify(&output), ProbeOutcome::Failed(_)),
+            "a probe-capable Hunch that failed must stay Failed, so it is retried"
+        );
     }
 
     #[test]
