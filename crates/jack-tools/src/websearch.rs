@@ -2434,7 +2434,11 @@ mod tests {
     #[test]
     fn domains_become_engine_operators() {
         let q = "cgroup v2 memory";
-        assert_eq!(operator_query(Engine::Google, q, &[], &[]), q, "no filters, no operators");
+        assert_eq!(
+            operator_query(Engine::Google, q, &[], &[]),
+            q,
+            "no filters, no operators"
+        );
 
         // One allowed domain is a bare `site:` — no pointless `OR` group of one.
         assert_eq!(
@@ -2470,7 +2474,12 @@ mod tests {
 
         // A wildcard or a leading dot names the same site as the filter side means by it.
         assert_eq!(
-            operator_query(Engine::Google, q, &["*.Example.COM".into(), ".".into()], &[]),
+            operator_query(
+                Engine::Google,
+                q,
+                &["*.Example.COM".into(), ".".into()],
+                &[]
+            ),
             "cgroup v2 memory site:example.com",
             "normalised, and an empty domain contributes no operator"
         );
@@ -2496,7 +2505,8 @@ mod tests {
         assert_eq!(
             operator_query(Engine::DuckDuckGo, "q", &[], &many),
             "q -site:a.example -site:b.example"
-        );    }
+        );
+    }
 
     /// The translation appends; it never edits the model's text. A query that already carries
     /// operators keeps them exactly as written.

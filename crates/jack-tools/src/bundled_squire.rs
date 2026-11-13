@@ -346,7 +346,10 @@ mod tests {
         assert!(meets_solver_floor("1.35.0"));
         assert!(meets_solver_floor("2.0.0"));
         assert!(meets_solver_floor("v1.34.9"), "a leading v is tolerated");
-        assert!(!meets_solver_floor("1.34.7"), "the old floor: solver exists, but opt-in");
+        assert!(
+            !meets_solver_floor("1.34.7"),
+            "the old floor: solver exists, but opt-in"
+        );
         assert!(!meets_solver_floor("1.34.8"), "one patch below the floor");
         assert!(!meets_solver_floor("1.33.99"));
         assert!(!meets_solver_floor("0.99.99"));

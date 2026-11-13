@@ -730,9 +730,7 @@ mod tests {
             .find(|d| d.name == "mcp__squire__playwright_captcha_recaptcha")
             .expect("1.34.9 advertises the dedicated reCAPTCHA solver");
         assert!(
-            recaptcha.input_schema["properties"]
-                .get("vision")
-                .is_some(),
+            recaptcha.input_schema["properties"].get("vision").is_some(),
             "the captured schema is the live one, not a stub: {}",
             recaptcha.input_schema
         );

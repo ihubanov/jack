@@ -1283,7 +1283,7 @@
             "maximum": 9007199254740991
           },
           "vision": {
-            "description": "Solve image grids with the configured vision endpoint (or MCP sampling when no endpoint is configured) instead of returning them as `needs_answer`. Default: on when APPIUM_MCP_CAPTCHA_VLM_URL, a claude-local hunch config, or a sampling-capable MCP client is present; this option set to false disables both. A caller-supplied `tiles`/`tilesScript` still wins.",
+            "description": "Solve image grids with the configured vision endpoint (or MCP sampling when no endpoint is configured) instead of returning them as `needs_answer`. Default: on when APPIUM_MCP_CAPTCHA_VLM_URL, Squire's own Hunch config, or a sampling-capable MCP client is present; this option set to false disables both. A caller-supplied `tiles`/`tilesScript` still wins.",
             "type": "boolean"
           },
           "visionMs": {

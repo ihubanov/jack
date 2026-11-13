@@ -25,8 +25,15 @@ PROTOCOL_VERSION = "2025-06-18"
 # protocol name in code and says "no prose around them", so the description is RENAMED here
 # rather than excused with an allowlist pin. Squire resolves its vision endpoint from its own
 # Hunch config, which is what the sentence is actually describing.
+#
+# The first capture matched only "the claude-local hunch config", and 1.34.9 phrases the same
+# sentence as "a claude-local hunch config" — so the article was carried into the checked-in file
+# and the voice gate went red on the re-capture. Every form is listed, and the bare vendor word is
+# a final catch-all: any phrasing this misses would fail the gate, so it must not be reachable.
 VOICE_SUBSTITUTIONS = (
     ("the claude-local hunch config", "Squire's own Hunch config"),
+    ("a claude-local hunch config", "Squire's own Hunch config"),
+    ("claude-local", "Squire"),
 )
 
 
@@ -34,6 +41,24 @@ def apply_voice_substitutions(text: str) -> str:
     for observed, shipped in VOICE_SUBSTITUTIONS:
         text = text.replace(observed, shipped)
     return text
+
+
+def sanitize_strings(node):
+    """Apply the voice substitutions to EVERY string in the roster, not just each tool's title.
+
+    This was a real hole: 1.34.9 carries the vendor word in a nested
+    `inputSchema.properties.vision.description`, and a sanitiser that only rewrote `tool
+    ["description"]` left it untouched — so the capture reported "wrote 40 tools" while the voice
+    gate went red on the nested text. Walking the whole structure is the only shape that cannot
+    miss a field, including ones a later release adds.
+    """
+    if isinstance(node, dict):
+        return {key: sanitize_strings(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [sanitize_strings(item) for item in node]
+    if isinstance(node, str):
+        return apply_voice_substitutions(node)
+    return node
 
 
 def rpc(proc, msg):
@@ -86,9 +111,21 @@ def capture(version: str):
     tools = (listed.get("result") or {}).get("tools") or []
     if not tools:
         raise SystemExit("tools/list returned no tools — refusing to write an empty manifest")
-    for tool in tools:
-        if isinstance(tool.get("description"), str):
-            tool["description"] = apply_voice_substitutions(tool["description"])
+    tools = sanitize_strings(tools)
+    # A capture that still carries a declared vendor word must FAIL here, not at the CI voice gate
+    # three steps later: the run that wrote the file has the answer in hand, and the gate is a
+    # repository-wide check that is slower and further from the cause.
+    leaked = [
+        (tool.get("name"), observed)
+        for tool in tools
+        for observed, _ in VOICE_SUBSTITUTIONS
+        if observed in json.dumps(tool)
+    ]
+    if leaked:
+        raise SystemExit(
+            f"capture still carries a declared vendor word after sanitising: {leaked} — a new "
+            f"phrasing slipped past VOICE_SUBSTITUTIONS; add it rather than widening the gate"
+        )
     # Shape must match the checked-in file exactly (`"server": "squire"`), or running this script
     # rewrites the descriptor metadata and produces a diff that is not the roster. The release is
     # NOT recorded here: the Squire owner confirms `serverInfo.version` is hardcoded, so it is
