@@ -1307,6 +1307,43 @@ async fn prepare(
             builtin_mcp = Some(lazy);
         }
     }
+    // #159/#160 (spec §4.4): the MCP servers a plugin ROOT declares in its own `.mcp.json`.
+    //
+    // Bridged under the plugin-QUALIFIED server name `plugin_<plugin>_<server>`, which the tool
+    // bridge renders as `mcp__plugin_<plugin>_<server>__<tool>`. That is not cosmetic: the plugin's
+    // own agents declare tools in exactly that spelling, so Jack's unqualified
+    // `mcp__<server>__<tool>` would advertise a name that nothing in the plugin's `tools:` lists
+    // resolves to (§4.4).
+    //
+    // A plugin with no `.mcp.json` contributes nothing (most carry none), and one that fails to
+    // connect is warned about and skipped like any other server, so a broken plugin never takes
+    // the session down with it.
+    let mut plugin_servers = serde_json::Map::new();
+    for root in plugin_dirs {
+        let Some(plugin) = crate::plugin_cmd::plugin_name(root) else {
+            continue;
+        };
+        match crate::plugin_interop::read_mcp_config(root) {
+            Ok(servers) => {
+                for (server, entry) in servers {
+                    plugin_servers.insert(format!("plugin_{plugin}_{server}"), entry);
+                }
+            }
+            Err(err) => eprintln!("warning: plugin `{plugin}` MCP declaration: {err}"),
+        }
+    }
+    if !plugin_servers.is_empty() {
+        let cfg = serde_json::json!({ "mcpServers": plugin_servers }).to_string();
+        match connect_mcp_servers(&cfg).await {
+            Ok(connected) => {
+                mcp_tools.extend(connected.tools);
+                mcp_defs.extend(connected.defs);
+                mcp_instructions.extend(connected.instructions);
+                mcp_sessions.extend(connected.sessions);
+            }
+            Err(msg) => eprintln!("warning: plugin MCP servers unavailable: {msg}"),
+        }
+    }
     // #348: a removed tool must be neither advertised nor POOLED — the deferred pool is built
     // from this list, so an unfiltered pool would let `find_tools` re-register exactly what the
     // launch removed.
