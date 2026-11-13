@@ -179,15 +179,29 @@ register `playwright_captcha_solve`, so the solver is present — but 1.34.5's o
 Asked to solve `https://www.google.com/recaptcha/api2/demo`, it returned an **empty reply with no
 error**: no challenge it recognises. So on this host a Google reCAPTCHA is a recorded solve failure
 and §4's mandatory fallback is what runs — which is the contract working, not a defect. The
-reCAPTCHA solver and the `provider` switch arrived in **1.34.6**, and **1.34.7** is the release that
-is pinned as the floor, verified in that release's own package.
+reCAPTCHA solver and the `provider` switch arrived in **1.34.6**, and **1.34.7** is the first release
+that carries both, verified in that release's own package.
 
-**Resolved (operator, 2026-11-13): the floor is 1.34.7.** The briefing that said 1.34.6 is the
-solver release has been superseded — **1.34.7 is the floor**, and `bundled_squire::SOLVER_FLOOR`
-enforces it at launch. An operator who pins exactly 1.34.6 is refused, with a message naming 1.34.7
-or newer and the `JACK_SQUIRE_VERSION` setting. That is intended, not a gap: the floor is checked so
-a pin below it fails loudly at start rather than costing a mandatory engine fallback on every
-reCAPTCHA page.
+**Resolved (operator, 2026-11-13; raised again 2026-11-14): the floor is 1.34.13.** It was 1.34.7,
+then 1.34.9 (the release that registers the captcha tools by default rather than behind
+`APPIUM_MCP_CAPTCHA=1`), and is now **1.34.13**, which adds the one thing the two earlier floors
+could not offer: a DataDome hard block arrives as a **typed error** (`datadome_hard_block: …`,
+`create-session.js:737`) thrown *before* the session returns, instead of arriving as a page that
+merely looks empty. That distinction is what lets the tool read a block as an **engine-level**
+block and fall back to the next engine, rather than reporting an unreachable browser and giving up
+the search. 1.34.13 also prefers installed Google Chrome, then a distro Chromium, then bundled
+Chromium (`create-session.js:518`), and `channel: 'chrome'` pins real Chrome.
+
+`bundled_squire::SOLVER_FLOOR` enforces the floor at launch. An operator who pins anything below
+1.34.13 is refused, with a message naming the release and the `JACK_SQUIRE_VERSION` setting. That
+is intended, not a gap: the floor is checked so a pin below it fails loudly at start rather than
+costing a mandatory engine fallback on every reCAPTCHA page.
+
+**The `Browser:` line is asserted, not just logged.** A Chrome-for-Testing fallback means the host
+has neither Google Chrome nor a distro Chromium, and a browser sites treat as automation produces
+results that look fine and are not. The session reply's `Browser:` line is read and a CfT launch is
+refused with what to install, because #555's first measurements were wrong precisely because that
+fallback was invisible behind a log line.
 
 **That makes the host paragraph above a warning, not just a record (re-measured 2026-11-12).** The
 long-running test server on the Jetson at `:8477` is the **1.34.5** install described above, and

@@ -39,9 +39,11 @@ use std::time::Instant;
 /// The Squire npm package, matching `jack-cli`'s built-in server.
 pub const SQUIRE_PACKAGE: &str = "@sniffski/squire";
 
-/// The lowest Squire that carries the reCAPTCHA solver and the default-on captcha tools (#555).
+/// The lowest Squire that carries the solver, the default-on captcha tools, and a typed
+/// DataDome hard block (#555).
 ///
-/// **1.34.9 is the floor**, for three reasons the operator settled on 2026-11:
+/// **1.34.13 is the floor.** It inherits everything 1.34.9 guaranteed, and adds the one thing
+/// 1.34.13 was raised for:
 ///
 ///   * it carries the reCAPTCHA solver, which 1.34.7 introduced — on anything older,
 ///     `playwright_captcha_solve` exists but can only address a rotation dial, so a Google widget
@@ -51,11 +53,17 @@ pub const SQUIRE_PACKAGE: &str = "@sniffski/squire";
 ///     set the flag silently had no solver at all — a solve failure that costs §4's mandatory
 ///     engine fallback on every reCAPTCHA page;
 ///   * `playwright_captcha_recaptcha` is advertised from 1.34.9, which is the tool the grid path
-///     calls directly.
+///     calls directly;
+///   * **from 1.34.13 a DataDome hard block is a typed error** (`datadome_hard_block: …`,
+///     `create-session.js:737`) thrown *before* the session returns, instead of a page that looks
+///     merely empty. That distinction is what lets the tool treat it as an **engine-level block**
+///     and fall back, rather than reporting an unreachable browser and giving up on the search.
 ///
-/// So the floor is raised from 1.34.7 to 1.34.9: it is the lowest release on which both features
-/// are guaranteed rather than hoped for, and the floor exists to guarantee, not to hope.
-pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 9);
+/// 1.34.13 also changed browser selection in a way this tree relies on: it prefers installed Google
+/// Chrome, then a distro Chromium, then bundled Chromium, and `channel: 'chrome'` pins real Chrome
+/// (`create-session.js:518`). That is a preference, not a guarantee — a host with neither still
+/// falls back — so the `Browser:` line stays asserted rather than trusted.
+pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 13);
 
 /// How long the child gets to answer its first request.
 ///
@@ -336,25 +344,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_solver_floor_is_1_34_9_and_it_is_checked_not_assumed() {
-        // 1.34.9 is the lowest release on which BOTH features are guaranteed (operator, 2026-11):
-        // it carries the reCAPTCHA solver that 1.34.7 introduced, AND registers the captcha tools
-        // by default instead of behind `APPIUM_MCP_CAPTCHA=1`. 1.34.7/1.34.8 are therefore BELOW
-        // the floor even though the solver exists there — opt-in is not a guarantee.
-        assert!(meets_solver_floor("1.34.9"));
-        assert!(meets_solver_floor("1.34.10"));
+    fn the_solver_floor_is_1_34_13_and_it_is_checked_not_assumed() {
+        // 1.34.13 is the lowest release on which every guarantee WebSearch depends on holds
+        // (operator, 2026-11): the reCAPTCHA solver 1.34.7 introduced, the captcha tools
+        // registered by default instead of behind `APPIUM_MCP_CAPTCHA=1` (1.34.9), and the typed
+        // `datadome_hard_block` error (1.34.13) that lets a block be read as an engine-level
+        // block rather than an unreachable browser.
+        assert!(meets_solver_floor("1.34.13"));
+        assert!(meets_solver_floor("1.34.14"));
         assert!(meets_solver_floor("1.35.0"));
         assert!(meets_solver_floor("2.0.0"));
-        assert!(meets_solver_floor("v1.34.9"), "a leading v is tolerated");
+        assert!(meets_solver_floor("v1.34.13"), "a leading v is tolerated");
+        assert!(
+            !meets_solver_floor("1.34.9"),
+            "the previous floor: solver and default-on captcha tools, but no typed DataDome error"
+        );
+        assert!(!meets_solver_floor("1.34.12"), "one patch below the floor");
         assert!(
             !meets_solver_floor("1.34.7"),
             "the old floor: solver exists, but opt-in"
         );
-        assert!(!meets_solver_floor("1.34.8"), "one patch below the floor");
+        assert!(!meets_solver_floor("1.34.8"), "one patch below the previous floor");
         assert!(!meets_solver_floor("1.33.99"));
         assert!(!meets_solver_floor("0.99.99"));
         // Unreadable is below the floor, never above it: the floor guarantees the solver.
-        for junk in ["", "latest", "1.34", "1.34.9-beta", "not-a-version"] {
+        for junk in ["", "latest", "1.34", "1.34.13-beta", "not-a-version"] {
             assert!(
                 !meets_solver_floor(junk),
                 "`{junk}` must not pass the floor"
@@ -367,7 +381,7 @@ mod tests {
         // The failure has to say which release is needed and how to get it, because a bare
         // "version too old" leaves an operator guessing at their own escape hatch.
         let msg = below_floor_error("1.34.5");
-        assert!(msg.contains("1.34.9"), "names the floor: {msg}");
+        assert!(msg.contains("1.34.13"), "names the floor: {msg}");
         assert!(msg.contains("1.34.5"), "names what is pinned: {msg}");
         assert!(msg.contains(PIN), "names the setting: {msg}");
         assert!(msg.contains("Unset"), "says how to fix it: {msg}");

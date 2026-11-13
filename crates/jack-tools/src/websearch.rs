@@ -331,6 +331,18 @@ pub enum Answer {
         /// The signals that gave it away, each named.
         detail: String,
     },
+    /// The browser that launched is one sites treat as automation (Chrome for Testing), so the
+    /// search was refused rather than measured on it.
+    ///
+    /// Its own variant, not [`Answer::Headless`] (it is not headless) and not
+    /// [`Answer::Unreachable`] (it reached the server — the *binary* is wrong). Like
+    /// [`Answer::Headless`] it is a refusal about **Jack's own browser**, so it fails verbatim and
+    /// is never retried on another engine: every engine would be searched with the same wrong
+    /// browser, and a wrong browser produces wrong results rather than an error.
+    UntrustworthyBinary {
+        /// The `Browser:` line Squire reported, plus what to do about it.
+        detail: String,
+    },
 }
 
 /// The two ways a page can be "not results", distinguished by **what the page is** (§4.1).
@@ -1109,6 +1121,13 @@ impl Tool for WebSearch {
                     Self::log_record(&record);
                     return Outcome::error(detail);
                 }
+                Answer::UntrustworthyBinary { detail } => {
+                    // #555: also Jack's own browser, and also never retried. A Chrome-for-Testing
+                    // launch reached the server perfectly well, so retrying another engine would
+                    // spend three more pages measuring the same wrong binary.
+                    Self::log_record(&record);
+                    return Outcome::error(detail);
+                }
             }
         }
 
@@ -1306,7 +1325,7 @@ const TOOL_NAVIGATE: &str = "playwright_navigate";
 const TOOL_EVALUATE: &str = "playwright_evaluate";
 /// Squire's captcha solver, offered in the shipped roster since the operator ruling for #555 that
 /// the solver must be part of the bundled WebSearch out of the box. Declaring it here is what lets
-/// Jack find the solver *before* the server connects. On the floor release (1.34.9) the solver and
+/// Jack find the solver *before* the server connects. On the floor release (1.34.13) the solver and
 /// its reCAPTCHA sibling are **registered by default**, so a default host really does answer this
 /// call — Jack still never sets Squire's env, and an older or misconfigured host still answers "no
 /// such tool", which is the attempt's recorded failure and falls back to another engine.
@@ -1323,8 +1342,9 @@ const CAPTCHA_ROUNDS: u32 = 4;
 /// Read Squire's solver reply as an outcome.
 ///
 /// The statuses are the solver's own, taken from its source rather than guessed. The reCAPTCHA
-/// solver ships in **1.34.7**, and the floor this tool requires is **1.34.9** (the release that
-/// also registers the captcha tools by default); the **v2 checkbox is the live-proven path**. The
+/// solver ships in **1.34.7**, and the floor this tool requires is **1.34.13** (the release that
+/// also registers the captcha tools by default and types a DataDome block); the **v2 checkbox is the
+/// live-proven path**. The
 /// image grid is **EXPERIMENTAL**: its live proof is disputed and only unit tests cover it, so a
 /// grid outcome is reported by what actually happened and never described as proven. The **v3**
 /// path returns an **unverified token**, which is a token and never a pass.
@@ -1396,7 +1416,8 @@ fn first_line(text: &str) -> String {
 
 /// Whether a tool error means the tool **is not registered** rather than "it ran and failed".
 ///
-/// The captcha tools are registered **by default** on the release Jack now requires (1.34.9):
+/// The captcha tools are registered **by default** since 1.34.9, and the floor Jack now requires
+/// (1.34.13) inherits that:
 /// `APPIUM_MCP_CAPTCHA=0` is what disables them, the inverse of the old opt-in flag. Jack never
 /// sets that env either way, so on a compliant host this case does not arise; it is still handled
 /// because an operator may pin an older release through the escape hatch, or point Jack at a
@@ -1697,6 +1718,63 @@ fn unwrap_evaluate_reply(text: &str) -> &str {
     }
 }
 
+/// The marker Squire uses when it fell back to its own bundled browser.
+///
+/// `create-session.js:564` warns *"Falling back to bundled Chromium — sites will see Chrome for
+/// Testing"*, and the session reply's `Browser:` line then reads
+/// `chromium — bundled Chromium (Chrome for Testing) — fallback`.
+#[cfg(any(feature = "webfetch", test))]
+const CHROME_FOR_TESTING_MARKER: &str = "Chrome for Testing";
+
+/// Whether a `Browser:` line names the bundled Chrome for Testing fallback.
+///
+/// Matched case-insensitively because the marker reaches us through a prose line, not a field.
+#[cfg(any(feature = "webfetch", test))]
+#[must_use]
+fn is_chrome_for_testing(binary: &str) -> bool {
+    binary
+        .to_ascii_lowercase()
+        .contains(&CHROME_FOR_TESTING_MARKER.to_ascii_lowercase())
+}
+
+/// The typed error Squire 1.34.13 throws for a DataDome hard block.
+///
+/// `create-session.js:737` throws
+/// `datadome_hard_block: DataDome refused <url> (<detail>). <why> This is IP/ASN reputation, …`.
+/// The prefix is matched rather than the whole sentence because the tail varies by why-branch
+/// (patchright retried, retry disabled, attached browser).
+#[cfg(any(feature = "webfetch", test))]
+const DATADOME_ERROR_PREFIX: &str = "datadome_hard_block:";
+
+/// Classify a `create_session` failure into what the search should do about it.
+///
+/// **A DataDome hard block is an engine-level block, not a broken browser.** Squire refuses the
+/// page on IP/ASN reputation before any challenge exists, so no selector will ever appear and no
+/// amount of solving helps — the same reasoning §4.1 uses for a rendered block. Mapping it to
+/// [`Answer::Unreachable`] would be a category error with a real cost: it aborts the whole search
+/// with "could not reach its browser server", when the browser is fine and a *different engine*
+/// may not sit behind the same reputation wall. So it becomes [`Answer::Blocked`], which puts it in
+/// §4's ordering and lets the next engine be tried.
+///
+/// **A Chrome-for-Testing launch is the opposite case**: the server was reached and the browser did
+/// launch, so it is neither unreachable nor an engine-specific block. It is Jack's own browser
+/// being one that sites treat as automation, which is [`Answer::UntrustworthyBinary`] and is never
+/// retried — every engine would be measured on the same wrong binary.
+///
+/// **Nothing is retried.** The ruling is one engine, one attempt: escalating is an engine change,
+/// not a harder second try at the same wall.
+#[cfg(any(feature = "webfetch", test))]
+#[must_use]
+fn session_failure(detail: String) -> Answer {
+    if detail.trim_start().starts_with(DATADOME_ERROR_PREFIX) {
+        return Answer::Blocked(Block::HardBlock);
+    }
+    if is_chrome_for_testing(&detail) {
+        return Answer::UntrustworthyBinary { detail };
+    }
+    Answer::Unreachable { detail }
+}
+
 #[cfg(feature = "webfetch")]
 impl SquireHost {
     /// Ask the page which headless tells it can see, once per session (#555).
@@ -1812,15 +1890,32 @@ impl SquireHost {
     /// `HeadlessChrome` user agent and empty plugin list. The browser is headed and made invisible
     /// by its display (a private Xvfb on Linux, off-screen placement elsewhere), never by
     /// `--headless`.
-    async fn new_session(&self, client: &reqwest::Client) -> Result<String, String> {
+    async fn new_session(
+        &self,
+        client: &reqwest::Client,
+        url: Option<&str>,
+    ) -> Result<String, String> {
         let text = self
-            .call_tool(client, TOOL_CREATE_SESSION, Self::create_session_args())
+            .call_tool(
+                client,
+                TOOL_CREATE_SESSION,
+                Self::create_session_args(url),
+            )
             .await?;
-        // The reply names the binary it actually launched (Squire 1.34.12+). Recorded so a fallback
-        // to Chrome for Testing cannot pass silently: on an unpinned host that is the difference
-        // between "measured a browser" and "measured the wrong browser", and it is otherwise
-        // invisible behind a log line nobody reads (#555).
+        // The reply names the binary it actually launched (Squire 1.34.12+). **Asserted, not merely
+        // logged.** #555's first measurements were taken on Chrome for Testing because the fallback
+        // was invisible apart from a log line nobody read, and a wrong browser silently produces
+        // wrong results rather than an error. Squire 1.34.13 prefers installed Chrome and then a
+        // distro Chromium, so a CfT line means this host has neither — which is a fact the operator
+        // must be told, not a detail to bury.
         if let Some(binary) = Self::launched_binary(&text) {
+            if is_chrome_for_testing(&binary) {
+                return Err(format!(
+                    "WebSearch: the browser is Chrome for Testing ({binary}), which sites treat as \
+                     automation — so results measured on it are not trustworthy. Install Google \
+                     Chrome or a Chromium package, or set {CHROME_ENV} to a real browser binary."
+                ));
+            }
             jack_provider::debug::log(&format!("websearch: web session launched on {binary}"));
         }
         Self::session_id(&text)
@@ -1848,8 +1943,8 @@ impl SquireHost {
     /// would break that. The caller logs which binary the session reply named, so an unpinned host
     /// that silently fell back is visible in the result rather than invisible.
     #[must_use]
-    fn create_session_args() -> serde_json::Value {
-        Self::create_session_args_for(chrome_override().as_deref())
+    fn create_session_args(url: Option<&str>) -> serde_json::Value {
+        Self::create_session_args_for(chrome_override().as_deref(), url)
     }
 
     /// [`SquireHost::create_session_args`] with the binary injected.
@@ -1858,28 +1953,47 @@ impl SquireHost {
     /// `set_var` would race every other test in the same binary — the reason `debug_sink` and
     /// `spill` avoid mutating the process environment too. This keeps the seam pure, so the
     /// pinning rule can be asserted without touching global state.
+    ///
+    /// `url` is the page the first engine is about to read. It is passed so Squire's DataDome check
+    /// actually runs (`create-session.js:690` is *inside* `if (initialUrl)`), which is the only
+    /// place the typed `datadome_hard_block` error can be raised.
     #[must_use]
-    fn create_session_args_for(chrome: Option<&str>) -> serde_json::Value {
+    fn create_session_args_for(chrome: Option<&str>, url: Option<&str>) -> serde_json::Value {
         let mut args = json!({ "platform": "web", "headless": false });
         if let Some(chrome) = chrome {
             args["executablePath"] = Value::String(chrome.to_owned());
         }
+        if let Some(url) = url {
+            args["url"] = Value::String(url.to_owned());
+        }
         args
     }
 
-    /// The session to act in, creating one only when there is none.
+    /// The session to act in, creating one only when there is none, and reporting whether the
+    /// session was **just created pointed at `url`**.
     ///
     /// See [`SquireHost::session`]: Squire's web tools address the server's *active* session, so a
     /// call that opened a new one would move the active pointer (`session-store.js:98`) and act on
     /// a blank page. Reusing the one we created keeps the page — and therefore the captcha — in
     /// front of the solver.
-    async fn session(&self, client: &reqwest::Client) -> Result<String, String> {
+    ///
+    /// **Why the URL is passed to `create_session` at all.** Squire's DataDome check runs only when
+    /// it is given an initial URL (`create-session.js:690`, *inside* `if (initialUrl)`); the
+    /// `navigate` tool performs no detection. A session created blank therefore never reaches the
+    /// typed `datadome_hard_block` error, and the engine-level fallback would be dead code. Passing
+    /// the page the first engine is about to read is what makes it reachable. The second element is
+    /// `true` only for a freshly created session, so the caller can skip a redundant navigate.
+    async fn session(
+        &self,
+        client: &reqwest::Client,
+        url: Option<&str>,
+    ) -> Result<(String, bool), String> {
         if let Some(existing) = self.session.lock().expect("session lock").clone() {
-            return Ok(existing);
+            return Ok((existing, false));
         }
-        let created = self.new_session(client).await?;
+        let created = self.new_session(client, url).await?;
         *self.session.lock().expect("session lock") = Some(created.clone());
-        Ok(created)
+        Ok((created, url.is_some()))
     }
 
     /// Navigate `session` to `url`; the call's return string is not trusted (the live host reported
@@ -1944,13 +2058,19 @@ impl BrowserHost for SquireHost {
                 }
             }
         };
-        let session = match self.session(&client).await {
-            Ok(session) => session,
-            Err(detail) => return Answer::Unreachable { detail },
-        };
         let url = engine.query_url(query);
-        if let Err(detail) = self.navigate(&client, &session, &url).await {
-            return Answer::Unreachable { detail };
+        let (session, opened_on_url) = match self.session(&client, Some(url.as_str())).await {
+            Ok(session) => session,
+            // A DataDome hard block arrives here as a typed error, and it is an engine-level
+            // block rather than an unreachable browser — see `session_failure`.
+            Err(detail) => return session_failure(detail),
+        };
+        // A freshly created session was opened *at* `url`, so navigating again would reload the
+        // same page for nothing. A reused session still has to be sent there.
+        if !opened_on_url {
+            if let Err(detail) = self.navigate(&client, &session, &url).await {
+                return Answer::Unreachable { detail };
+            }
         }
         // #555: ask the page whether it can see this is a robot, BEFORE spending an engine on it.
         // A headless-looking browser is refused rather than sent: the site would block it, and
@@ -2001,8 +2121,8 @@ impl BrowserHost for SquireHost {
     ///    dispatches on what is actually on the page: a Google reCAPTCHA widget goes to the
     ///    reCAPTCHA solver, and a rotation dial to the dial solver when `dial` is supplied. No
     ///    provider is hardcoded, because this side does not know which challenge it is looking at.
-    ///    The reCAPTCHA solver ships in **1.34.7**, and the floor is **1.34.9**. `provider: "auto"`
-    ///    is still the right call even though 1.34.9 also advertises a separate
+    ///    The reCAPTCHA solver ships in **1.34.7**, and the floor is **1.34.13**. `provider: "auto"`
+    ///    is still the right call even though 1.34.9+ also advertises a separate
     ///    `playwright_captcha_recaptcha`: `auto` dispatches on the page's actual challenge, while
     ///    the dedicated tool would force this side to know which challenge it faces.
     /// 2. **No `sessionId`** — the web tools take none. `solve()` therefore runs in the session the
@@ -2029,7 +2149,7 @@ impl BrowserHost for SquireHost {
         // The search has already created this session and left it active, which is the page the
         // solver will act on. Ensuring it exists here — rather than opening another, which would
         // move the active pointer to a blank page — is the whole point of the call.
-        if let Err(detail) = self.session(&client).await {
+        if let Err(detail) = self.session(&client, None).await {
             return SolveOutcome::Failed(detail);
         }
         let first = self
@@ -2047,7 +2167,7 @@ impl BrowserHost for SquireHost {
         match first {
             Ok(text) => classify_solve(&text),
             Err(reason) => SolveOutcome::Failed(if is_tool_absent(&reason) {
-                // The captcha tools are registered BY DEFAULT on the floor release (1.34.9), so an
+                // The captcha tools are registered BY DEFAULT on the floor release (1.34.13), so an
                 // absent solver means one of three things, and the message names all of them
                 // rather than guessing: an operator pinned an older release through the escape
                 // hatch, the remote Squire has `APPIUM_MCP_CAPTCHA=0`, or the endpoint is not the
@@ -3577,11 +3697,30 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn the_browser_session_is_created_headed_and_never_headless() {
-        let args = SquireHost::create_session_args();
+        let args = SquireHost::create_session_args(None);
         assert_eq!(args["platform"], "web", "the web platform is required");
         assert_eq!(
             args["headless"], false,
             "headless must be explicitly false: Squire defaults it to true"
+        );
+    }
+
+    // The URL is what makes Squire's DataDome check run at all: `create-session.js:690` sits inside
+    // `if (initialUrl)`, and the `navigate` tool performs no detection. Omitting it would leave the
+    // typed `datadome_hard_block` error unreachable and make the engine fallback dead code.
+    #[cfg(feature = "webfetch")]
+    #[test]
+    fn the_session_is_opened_at_the_page_the_engine_will_read() {
+        let args =
+            SquireHost::create_session_args_for(None, Some("https://example.test/search?q=x"));
+        assert_eq!(
+            args["url"], "https://example.test/search?q=x",
+            "the initial url is what lets a DataDome block be detected"
+        );
+        let none = SquireHost::create_session_args_for(None, None);
+        assert!(
+            none.get("url").is_none(),
+            "no url means no url field, rather than an empty one"
         );
     }
 
@@ -3593,7 +3732,8 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn a_pinned_chrome_is_sent_as_an_explicit_executable_path() {
-        let args = SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"));
+        let args =
+            SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None);
         assert_eq!(
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
@@ -3611,7 +3751,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn an_absent_chrome_pins_nothing() {
-        let args = SquireHost::create_session_args_for(None);
+        let args = SquireHost::create_session_args_for(None, None);
         assert!(
             args.get("executablePath").is_none(),
             "with no override nothing is pinned: WebSearch must work on a host with no Chrome"
@@ -3705,6 +3845,66 @@ mod tests {
             assert!(
                 signals.failure().is_some(),
                 "`{garbled}` must not be read as a clean headed browser: {signals:?}"
+            );
+        }
+    }
+
+    // A DataDome hard block is an engine-level block, not a broken browser. Squire 1.34.13 throws
+    // it as a typed error before the session returns (`create-session.js:737`); reading it as
+    // "could not reach its browser server" would abort the whole search when a *different* engine
+    // may not sit behind the same reputation wall.
+    #[test]
+    fn a_datadome_hard_block_is_an_engine_block_not_a_broken_browser() {
+        let typed = "datadome_hard_block: DataDome refused https://site.test/ (captcha). The \
+                     patchright retry is disabled. This is IP/ASN reputation, not fingerprint; use \
+                     a different egress or a warmed persistent profile.";
+        assert_eq!(
+            session_failure(typed.to_string()),
+            Answer::Blocked(Block::HardBlock),
+            "a typed DataDome block puts the attempt in §4's fallback ordering"
+        );
+        // The prefix is matched, not the whole sentence: the tail varies by why-branch.
+        assert_eq!(
+            session_failure("  datadome_hard_block: whatever follows".to_string()),
+            Answer::Blocked(Block::HardBlock),
+            "leading whitespace and a different tail must still classify"
+        );
+        // Every other session failure stays a transport fault and aborts, because there is no
+        // engine that would answer differently.
+        for other in [
+            "connection refused",
+            "no session id here",
+            "datadome",  // not the typed prefix
+            "",
+        ] {
+            assert!(
+                matches!(session_failure(other.to_string()), Answer::Unreachable { .. }),
+                "`{other}` is not a typed block, so it must not be read as one"
+            );
+        }
+    }
+
+    // The Chrome-for-Testing marker is asserted rather than logged, because a wrong browser
+    // produces wrong results without failing: #555's first measurements were taken on CfT precisely
+    // because that fallback was only a log line.
+    #[test]
+    fn the_chrome_for_testing_fallback_is_recognised_from_the_browser_line() {
+        assert!(is_chrome_for_testing(
+            "chromium — bundled Chromium (Chrome for Testing) — fallback"
+        ));
+        assert!(
+            is_chrome_for_testing("chromium — chrome for testing — fallback"),
+            "matched case-insensitively, because it arrives as prose rather than a field"
+        );
+        for real in [
+            "chromium — Google Chrome stable (channel chrome)",
+            "chromium — custom executable /usr/bin/google-chrome-stable",
+            "chromium — system Chromium /usr/bin/chromium",
+            "chromium",
+        ] {
+            assert!(
+                !is_chrome_for_testing(real),
+                "`{real}` is a real browser and must not be refused"
             );
         }
     }
