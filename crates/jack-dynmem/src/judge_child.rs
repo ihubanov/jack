@@ -521,7 +521,7 @@ impl LibraryTransport {
             return judge_provider::ProviderChoice::Disabled;
         }
         let getter = |key: &str| std::env::var(key).ok();
-        let Some(url) = jack_config::first_set(&getter, jack_config::BASE_URL_KEYS) else {
+        let Some(url) = jack_config::first_set(getter, jack_config::BASE_URL_KEYS) else {
             return judge_provider::ProviderChoice::Unmeasured;
         };
         let model = self
@@ -529,7 +529,7 @@ impl LibraryTransport {
             .model
             .clone()
             .or_else(|| self.session_model.clone())
-            .or_else(|| jack_config::first_set(&getter, jack_config::MODEL_KEYS))
+            .or_else(|| jack_config::first_set(getter, jack_config::MODEL_KEYS))
             .unwrap_or_default();
         let provision = judge_provider::classify_provision(&url, &model);
         let Some(cache) = hunch_probe::ProbeCache::from_env() else {
