@@ -736,7 +736,7 @@ mod tests {
         // #561 regression, at the level it actually broke. Both shipped adapters decode SSE ONLY,
         // so a request that does not ask to stream comes back as zero frames and the call fails as
         // "the model returned no text" — which is exactly how live sampling failed on the Jetson.
-        // This drives the REAL `AnthropicWire` over a transport that answers like a gateway, so
+        // This drives the REAL wire adapter over a transport that answers like a gateway, so
         // asking for a non-streamed body fails here the same way it failed in the field.
         let transport = RecordingTransport {
             seen: Arc::new(Mutex::new(Vec::new())),
