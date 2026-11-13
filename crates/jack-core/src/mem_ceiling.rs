@@ -131,10 +131,7 @@ pub fn verdict(ceiling_mib: Option<&str>, rss_kb: Option<u64>) -> Ceiling {
 /// The verdict for this process right now: the configured ceiling against its own resident size.
 #[must_use]
 pub fn evaluate() -> Ceiling {
-    verdict(
-        std::env::var(MEM_CEILING_ENV).ok().as_deref(),
-        rss_kb(),
-    )
+    verdict(std::env::var(MEM_CEILING_ENV).ok().as_deref(), rss_kb())
 }
 
 #[cfg(test)]
@@ -196,7 +193,10 @@ mod tests {
 
     #[test]
     fn over_the_ceiling_also_refuses() {
-        assert!(at(14_000).refuses(), "the incident's 14 GB is over any ceiling");
+        assert!(
+            at(14_000).refuses(),
+            "the incident's 14 GB is over any ceiling"
+        );
     }
 
     /// The boundary is inclusive on both thresholds: exactly 80% warns, exactly the ceiling

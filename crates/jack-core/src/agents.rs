@@ -1712,9 +1712,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // #564: a session already at its operator ceiling must not multiply itself. Both spawn
         // paths (foreground here, background below) funnel through this one check, so a runaway
         // session is stopped at the same boundary whichever kind of child it is trying to make.
-        let ceiling = self
-            .ceiling
-            .unwrap_or_else(crate::mem_ceiling::evaluate);
+        let ceiling = self.ceiling.unwrap_or_else(crate::mem_ceiling::evaluate);
         if let Some(refusal) = ceiling.refusal() {
             if let Some(observer) = &self.observer {
                 observer.notice(&refusal);
@@ -2880,12 +2878,12 @@ mod tests {
         let factory = |_spec: &SubagentSpec| -> Agent {
             panic!("the ceiling must refuse BEFORE the child factory runs");
         };
-        let runner = AgentToolRunner::only(
-            SubagentRunner::new(factory).with_ceiling(crate::mem_ceiling::Ceiling::Refuse {
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Refuse {
                 rss_mib: 14_000,
                 ceiling_mib: 4096,
-            }),
-        );
+            },
+        ));
 
         let parent = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
@@ -2944,12 +2942,12 @@ mod tests {
                 crate::AgentConfig::default(),
             )
         };
-        let runner = AgentToolRunner::only(
-            SubagentRunner::new(factory).with_ceiling(crate::mem_ceiling::Ceiling::Warn {
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_ceiling(
+            crate::mem_ceiling::Ceiling::Warn {
                 rss_mib: 3_600,
                 ceiling_mib: 4096,
-            }),
-        );
+            },
+        ));
 
         let parent = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
@@ -3435,7 +3433,12 @@ mod tests {
         let budget = 64 * 1024;
         let spawned = SpawnedAgents::new();
         for name in ["a", "b", "c"] {
-            spawned.record_within(name, stub_child(), vec![tool_result_message(30 * 1024)], budget);
+            spawned.record_within(
+                name,
+                stub_child(),
+                vec![tool_result_message(30 * 1024)],
+                budget,
+            );
         }
 
         let entries = spawned.entries.lock_ok();
