@@ -277,6 +277,11 @@ struct AgentRow {
     finished_at: Option<Instant>,
     /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
     finished: Option<bool>,
+    /// Why a failed child failed, in one plain-English line (#295 U3, one layer out).
+    ///
+    /// `None` on a successful child and wherever the join had no reason to give, so a healthy
+    /// header renders byte-identically to before this field existed.
+    fail_detail: Option<String>,
     /// The child's model loop has stopped (`AgentSettled`, #433), but `AgentFinished` — the
     /// outcome, which can only fire once the §13 memory capture returned — has not arrived. Such a
     /// row no longer claims to be working: it is not what the lead waits on and it is drawn without
@@ -3691,13 +3696,17 @@ impl<B: Backend> TuiUi<B> {
             return self.header.lock().unwrap().clone();
         };
         let agent = &agents[index];
+        // #295 U3, one layer out: the join knows why a child failed, so name the cause instead
+        // of drawing a bare `failed`. The same discipline the status row already keeps — the
+        // verdict word is replaced by the sentence when the sentence exists, and the header of a
+        // healthy or still-running child is byte-identical to before.
         let state = match agent.finished {
             // #433: the loop stopped but the outcome has not landed yet — neither "running" nor a
             // verdict the renderer is not entitled to give.
             None if agent.settled => "wrapping up",
             None => "running",
             Some(true) => "done",
-            Some(false) => "failed",
+            Some(false) => agent.fail_detail.as_deref().unwrap_or("failed"),
         };
         let keymap = self.keymap.lock().unwrap();
         // #387 live shape: name EVERY chord for the cycle, not only the primary — a terminal that
@@ -6518,6 +6527,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             started: Instant::now(),
                             finished_at: None,
                             finished: None,
+                            fail_detail: None,
                             settled: false,
                             children: Vec::new(),
                             tools: 0,
@@ -6618,10 +6628,16 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     transcript.finish_assistant(&theme);
                 }
             }
-            UiEvent::AgentFinished { agent_id, ok } => {
+            UiEvent::AgentFinished {
+                agent_id,
+                ok,
+                detail,
+            } => {
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.finished = Some(ok);
+                    // #295 U3, one layer out: keep the join's reason so the header can say why.
+                    agent.fail_detail = detail;
                     // #370: the elapsed figure is the child's run time, so it stops here.
                     agent.finished_at = Some(Instant::now());
                 }
@@ -8018,6 +8034,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         // The dispatch call also finishes (the Agent tool's report). It must not reopen or double
@@ -8356,6 +8373,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         let done = frame(&ui);
@@ -8483,6 +8501,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-quick".into(),
             ok: true,
+            detail: None,
         })
         .await;
 
@@ -8538,6 +8557,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "agent1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         let done = frame(&ui);
@@ -8707,6 +8727,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-done".into(),
             ok: true,
+            detail: None,
         })
         .await;
         assert!(
@@ -9325,6 +9346,69 @@ mod tests {
         ] {
             assert_eq!(reason.footer(), Some(label));
         }
+    }
+
+    /// #295 U3, one layer out: a *child* that failed used to close with a bare `failed` in the
+    /// per-agent header, exactly the defect #290 fixed for the lead's status row. The join has
+    /// always known the reason (`subagent_error` renders it) but passed only `run.is_ok()`, so
+    /// the header had nothing to draw. This is the witness that the reason now crosses the seam
+    /// and reaches the rendered grid — and that a child with no reason still reads `failed`,
+    /// so nothing is manufactured where the join had nothing to give.
+    #[tokio::test]
+    async fn a_failed_childs_reason_reaches_its_header() {
+        // Wide enough that the header is not clipped: the assertion below is about WHAT the row
+        // says, and a narrow terminal would truncate the sentence and fail for the wrong reason.
+        let ui = TuiUi::new(TestBackend::new(200, 10));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-fail".into(),
+            kind: "Explore".into(),
+            label: "audit".into(),
+        })
+        .await;
+
+        // Half 1: no reason captured — the old behaviour must survive byte-identically.
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-fail".into(),
+            ok: false,
+            detail: None,
+        })
+        .await;
+        ui.enter_agent("spawn-fail");
+        let bare = frame(&ui);
+        assert!(
+            bare.contains("failed"),
+            "a child with no captured reason still reads `failed`:\n{bare}"
+        );
+
+        // Half 2: a reason — the header must name the cause, not the verdict word. A fresh ui so
+        // the second event cannot be confused with the first.
+        let ui = TuiUi::new(TestBackend::new(200, 10));
+        ui.emit(UiEvent::AgentStarted {
+            agent_id: "spawn-fail".into(),
+            kind: "Explore".into(),
+            label: "audit".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-fail".into(),
+            ok: false,
+            detail: Some("HTTP 504 gateway timeout".into()),
+        })
+        .await;
+        ui.enter_agent("spawn-fail");
+        let explained = frame(&ui);
+        assert!(
+            explained.contains("HTTP 504 gateway timeout"),
+            "the join's reason did not reach the child's header:\n{explained}"
+        );
+        assert!(
+            !explained.contains("failed"),
+            "the bare `failed` must not be drawn when the cause is known:\n{explained}"
+        );
+        witness(
+            "WITNESS #295 U3 (child): agent header carries the join's reason; \
+             bare_failed_replaced=true",
+        );
     }
 
     /// #290: a `TurnFinished` carrying the specific cause draws THAT sentence, not the generic
@@ -11709,6 +11793,7 @@ mod tests {
         ui.emit(UiEvent::AgentFinished {
             agent_id: "spawn-1".into(),
             ok: true,
+            detail: None,
         })
         .await;
         assert!(

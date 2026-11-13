@@ -1841,7 +1841,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Err(err) => subagent_error(err),
         };
         if let Some(observer) = &self.observer {
-            observer.subagent_finished(&agent_id, run.is_ok());
+            // #295 U3, one layer out: on a failed run `last_message` IS the `subagent_error`
+            // text, so hand it on instead of the bare bool. A successful run passes `None` —
+            // its `last_message` is the child's report, which is not a failure reason and must
+            // not be stored as one.
+            let detail = run.is_err().then_some(last_message.as_str());
+            observer.subagent_finished(&agent_id, run.is_ok(), detail);
         }
         if let Some(hooks) = &self.hooks {
             hooks.stop(
@@ -2000,10 +2005,12 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             // registered `Running` above), the tree row is closed, and `SubagentStop` fires — a
             // `SubagentStart` with no matching stop is the phantom in hook terms.
             self.finish_task(&handle.id, crate::tasks::TaskStatus::Failed);
-            if let Some(observer) = &self.observer {
-                observer.subagent_finished(&handle.id, false);
-            }
             let note = format!("background subagent failed to start: {err}");
+            if let Some(observer) = &self.observer {
+                // #295 U3, one layer out: the reason is built just above, so the header can say
+                // why the child never started instead of a bare `failed`.
+                observer.subagent_finished(&handle.id, false, Some(note.as_str()));
+            }
             if let Some(hooks) = &self.hooks {
                 hooks.stop(&handle.id, agent_type, None, &note);
             }
@@ -3573,8 +3580,11 @@ mod tests {
         fn subagent_tool(&self, id: &str, call_id: &str, name: &str, _input: &Value) {
             self.0.lock_ok().push(format!("tool:{id}:{call_id}:{name}"));
         }
-        fn subagent_finished(&self, id: &str, ok: bool) {
-            self.0.lock_ok().push(format!("finish:{id}:{ok}"));
+        fn subagent_finished(&self, id: &str, ok: bool, detail: Option<&str>) {
+            match detail {
+                Some(reason) => self.0.lock_ok().push(format!("finish:{id}:{ok}:{reason}")),
+                None => self.0.lock_ok().push(format!("finish:{id}:{ok}")),
+            }
         }
         fn subagent_settled(&self, id: &str, ok: bool) {
             self.0.lock_ok().push(format!("sub-settle:{id}:{ok}"));
