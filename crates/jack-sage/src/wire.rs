@@ -1106,9 +1106,7 @@ pub struct HttpSageTransport {
 /// Realised replacement is still decided **only** by the witness read of the old record as
 /// `deprecated`; this is the decision to *attempt* (spec §9.5).
 #[derive(Clone)]
-pub struct ReplacementDecider(
-    std::sync::Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>,
-);
+pub struct ReplacementDecider(std::sync::Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>);
 
 impl ReplacementDecider {
     /// Wrap the caller's decision function.
@@ -5992,7 +5990,10 @@ mod egress_tests {
 
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1, "the check is asked exactly once");
-        assert_eq!(asked[0].0, "the port is 6432", "OLD is the old record's text");
+        assert_eq!(
+            asked[0].0, "the port is 6432",
+            "OLD is the old record's text"
+        );
         assert_eq!(asked[0].1, "the port is 6433", "NEW is the write's text");
         assert_eq!(
             seen.lock().unwrap().len(),
@@ -6006,7 +6007,10 @@ mod egress_tests {
     fn an_approved_supersession_runs_the_four_calls() {
         let (endpoint, _seen) = serve_scripted(vec![
             old_record_with_content("committed", "facts", "the port is 6432"),
-            http_response("201 Created", r#"{"memory_id":"new-1","status":"proposed"}"#),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
             new_record("proposed"),
             new_record("committed"),
             http_response("200 OK", r#"{"message":"ok","tx_hash":"tx"}"#),
@@ -6033,7 +6037,10 @@ mod egress_tests {
     fn without_a_decider_a_named_id_is_still_trusted() {
         let (endpoint, _seen) = serve_scripted(vec![
             old_record("committed", "facts"),
-            http_response("201 Created", r#"{"memory_id":"new-1","status":"proposed"}"#),
+            http_response(
+                "201 Created",
+                r#"{"memory_id":"new-1","status":"proposed"}"#,
+            ),
             new_record("committed"),
             http_response("200 OK", r#"{"message":"ok","tx_hash":"tx"}"#),
             old_record("deprecated", "facts"),
