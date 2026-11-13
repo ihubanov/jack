@@ -364,7 +364,10 @@ mod tests {
             !meets_solver_floor("1.34.7"),
             "the old floor: solver exists, but opt-in"
         );
-        assert!(!meets_solver_floor("1.34.8"), "one patch below the previous floor");
+        assert!(
+            !meets_solver_floor("1.34.8"),
+            "one patch below the previous floor"
+        );
         assert!(!meets_solver_floor("1.33.99"));
         assert!(!meets_solver_floor("0.99.99"));
         // Unreadable is below the floor, never above it: the floor guarantees the solver.

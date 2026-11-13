@@ -1896,11 +1896,7 @@ impl SquireHost {
         url: Option<&str>,
     ) -> Result<String, String> {
         let text = self
-            .call_tool(
-                client,
-                TOOL_CREATE_SESSION,
-                Self::create_session_args(url),
-            )
+            .call_tool(client, TOOL_CREATE_SESSION, Self::create_session_args(url))
             .await?;
         // The reply names the binary it actually launched (Squire 1.34.12+). **Asserted, not merely
         // logged.** #555's first measurements were taken on Chrome for Testing because the fallback
@@ -3732,8 +3728,7 @@ mod tests {
     #[cfg(feature = "webfetch")]
     #[test]
     fn a_pinned_chrome_is_sent_as_an_explicit_executable_path() {
-        let args =
-            SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None);
+        let args = SquireHost::create_session_args_for(Some("/usr/bin/google-chrome-stable"), None);
         assert_eq!(
             args["executablePath"], "/usr/bin/google-chrome-stable",
             "a pinned binary must be an explicit executablePath, never a silent fallback"
@@ -3874,11 +3869,14 @@ mod tests {
         for other in [
             "connection refused",
             "no session id here",
-            "datadome",  // not the typed prefix
+            "datadome", // not the typed prefix
             "",
         ] {
             assert!(
-                matches!(session_failure(other.to_string()), Answer::Unreachable { .. }),
+                matches!(
+                    session_failure(other.to_string()),
+                    Answer::Unreachable { .. }
+                ),
                 "`{other}` is not a typed block, so it must not be read as one"
             );
         }
