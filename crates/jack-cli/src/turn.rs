@@ -1146,6 +1146,14 @@ async fn prepare(
         ExitCode::from(1)
     })?;
 
+    // #561: install the sampling handler HERE, before any MCP server is spawned (the connects
+    // below), because a transport resolves its handler once at spawn. The model is resolved early
+    // for the same reason — the handler must name the session's model, not an empty string, or it
+    // would leave the seam uninstalled and refuse every request by name. `resolve_model` is a
+    // config/env read, so resolving it twice (again below, for the turn) costs nothing and cannot
+    // drift.
+    crate::sampling_host::install(provider.clone(), crate::resolve_model(model));
+
     // #185/#147: announce an absent/unstartable SAGE node at session start (there is no terminal
     // takeover on the `-p` path, so stderr is safe here).
     if let Some(notice) = crate::sage::startup_notice() {

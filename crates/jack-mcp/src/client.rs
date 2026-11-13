@@ -231,12 +231,25 @@ impl jack_tools::McpResourceServers for SessionServers {
     }
 }
 
-/// The observed `initialize` params (§2). The client-info **name** is Jack's own
-/// ([`CLIENT_NAME`]); the protocolVersion, capabilities, and ids match the observation.
+/// The `initialize` params (§2), extended with the `sampling` capability (#561).
+///
+/// The client-info **name** is Jack's own ([`CLIENT_NAME`]); the protocolVersion, the `roots` and
+/// `elicitation` capabilities, and the ids match the observation. The `sampling` key is Jack's
+/// **DESIGN**: the observed reference client advertised only `roots` and `elicitation`, and the
+/// issue-specific exchange that capability implies was never captured (spec §7), so this is an
+/// advertisement of something Jack implements itself, not a copied frame. See
+/// `docs/spec/mcp/sampling.md`.
+///
+/// It is advertised **unconditionally** even though a transport can be spawned with no
+/// [`SamplingHandler`](crate::SamplingHandler) — a test probe, say. Advertising is what tells a
+/// server it MAY ask; a server that asks a handler-less transport gets a specific JSON-RPC error
+/// naming that cause rather than the silent hang the pre-#561 client produced. Refusing loudly is
+/// better than either a silent drop or a capability that comes and goes with transport wiring,
+/// which a server caches across the whole session.
 fn initialize_params() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "roots": {}, "elicitation": {} },
+        "capabilities": { "roots": {}, "elicitation": {}, "sampling": {} },
         "clientInfo": { "name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION") }
     })
 }

@@ -182,15 +182,25 @@ fn assistant_message(message: &Message) -> Value {
 
 /// Project a user message: its text becomes a `role:user` message, and each tool result becomes
 /// its OWN `role:tool` message (the OpenAI shape), not a `tool_result` content block.
+///
+/// #561: when the message carries inline images (an MCP sampling request), `content` becomes the
+/// OpenAI **parts** array — a `text` part plus one `image_url` part per image, the wire's spelling
+/// for inline bytes (a `data:` URL). A message with no image keeps the plain-string `content` the
+/// observed requests use, so ordinary turns are byte-identical.
 fn encode_user_message(message: &Message, out: &mut Vec<Value>) -> Result<(), ProviderError> {
     let text = text_of(message);
     let mut tool_messages = Vec::new();
+    let mut image_parts = Vec::new();
     for block in &message.content {
         match block {
             ContentBlock::Text { .. } => {}
             // #328: typed resume events are transcript-only; the model never sees them.
             ContentBlock::Event(_) => {}
             ContentBlock::ToolResult { .. } => tool_messages.push(tool_result_message(block)?),
+            ContentBlock::Image { data, media_type } => image_parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{media_type};base64,{data}") },
+            })),
             ContentBlock::ToolUse { name, .. } => {
                 return Err(refuse(
                     &format!("messages[].content[].tool_use (`{name}`)"),
@@ -201,7 +211,14 @@ fn encode_user_message(message: &Message, out: &mut Vec<Value>) -> Result<(), Pr
     }
     // Emit the user text message only when there IS text, or when the message carries nothing else
     // (so an otherwise-empty turn is not dropped); pure tool-result messages emit no empty user turn.
-    if !text.is_empty() || tool_messages.is_empty() {
+    if !image_parts.is_empty() {
+        let mut parts = Vec::with_capacity(image_parts.len() + 1);
+        if !text.is_empty() {
+            parts.push(json!({ "type": "text", "text": text }));
+        }
+        parts.extend(image_parts);
+        out.push(json!({ "role": "user", "content": parts }));
+    } else if !text.is_empty() || tool_messages.is_empty() {
         out.push(json!({ "role": "user", "content": text }));
     }
     out.extend(tool_messages);
