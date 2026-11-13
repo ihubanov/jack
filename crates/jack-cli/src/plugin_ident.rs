@@ -28,7 +28,9 @@ pub const PLUGIN_FILE: &str = "plugin.json";
 
 /// A plugin root's MCP-server declaration, beside [`MANIFEST_DIR`] (spec §4.4).
 ///
-/// Unconditional even though its only reader is gated on `live-transport`: an unused `pub const`
-/// in an unconditional module is dead code the default rustc-1.87 build does not warn about, and
-/// keeping it here means the literal has exactly one home rather than one per feature configuration.
+/// Gated `any(live-transport, test)` because both of its users are: the reader in
+/// `plugin_interop` and the install test that asserts nothing is registered. jack-cli is a binary,
+/// so a `pub const` with no user is dead code to this compiler, not an external API — an ungated
+/// constant REDs the default `-D warnings` build.
+#[cfg(any(feature = "live-transport", test))]
 pub const MCP_FILE: &str = ".mcp.json";
