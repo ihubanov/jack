@@ -1,0 +1,290 @@
+# Plugin-format interop — what the shipped Jack binary already reads of a real interop plugin root
+
+Source: execution of the **shipped Jack binary** against a **real installed plugin** on this machine,
+plus the on-disk format read directly from the same install. No reference source was read and no
+reference CLI was executed for this capture. Spec page: `docs/spec/plugins/plugin-format-interop.md`
+(§2 OBSERVED, §4 OBSERVED, §5–§9 DESIGN).
+
+    /home/sniffski/.local/opt/jack-trial-23f5/bin/jack
+    jack 0.2.0
+
+Every capture is a non-interactive one-shot invocation with **stdin closed** (`</dev/null`) under
+`timeout 30`. `[exit=N]` is the shell exit code, recorded **before any pipe** — piping to `head`
+reports `head`'s status, which is the trap this note exists to prevent (it already produced one
+misread `rc=0` during this capture).
+
+## Roots under test
+
+    M = ~/.claude/plugins/marketplaces/squire/plugin      # the publisher's source (a marketplace entry)
+    C = ~/.claude/plugins/cache/squire/squire/0.9.3       # an installed copy of the same plugin
+    L = <fleet local marketplace>/plugins/jack-dev        # the control: a plugin that SHIPS commands/
+
+`M` is a **real** third-party plugin root, not a synthetic one. It carries
+`.claude-plugin/plugin.json`, `agents/`, `skills/`, `hooks/hooks.json` and `.mcp.json`, and it ships
+**no** `commands/`.
+
+## READ THIS BEFORE RE-CAPTURING: `--plugin-dir` is a GLOBAL flag
+
+`--plugin-dir` is declared on the **top-level** command (`crates/jack-cli/src/main.rs:694`), not on
+`agents`. So
+
+    jack agents --plugin-dir <root>      # WRONG: error: unknown option '--plugin-dir'  (exit 1)
+
+reads exactly like "the flag does not exist / plugin loading is unsupported". It is not — the flag
+must **precede** the subcommand:
+
+    jack --plugin-dir <root> agents      # CORRECT
+
+I8 pins the wrong shape so the next harness does not re-discover it. Every row below records its exact
+argv for this reason.
+
+---
+
+## I1–I8 — the payload surfaces, verbatim
+
+### I1 — `agents` (the roster)
+
+    $ jack --plugin-dir $M agents
+    8 active agents
+
+    Plugin agents:
+      squire:browser-driver · inherit
+      squire:presenter · inherit
+
+    Built-in agents:
+      general-purpose · inherit
+      Explore · inherit
+      Plan · inherit
+      verification · inherit
+      statusline-setup · inherit
+      session-takeover · inherit
+    [exit=0]
+
+`8 active agents` = 2 plugin + 6 built-in. The plugin's manifest `name` supplies the `<plugin>` prefix
+of `<plugin>:<agent>`; the agent name comes from each `agents/*.md` frontmatter.
+
+### I2 — `--dump-skills` (accounting per source)
+
+    $ jack --plugin-dir $M --dump-skills
+    bundled=5 managed=0 user=0 project=0 plugin=5
+    bundled	board
+    bundled	peers
+    bundled	review
+    bundled	security-review
+    bundled	team
+    plugin	squire:android-driving
+    plugin	squire:captcha-dial
+    plugin	squire:presenting
+    plugin	squire:release
+    plugin	squire:web-driving
+    [exit=0]
+
+The header line is a count per source; rows are `<source><TAB><name>`. Plugin skills are namespaced
+exactly as agents are.
+
+### I3 — `--dump-commands` on a plugin with NO `commands/` directory
+
+    $ jack --plugin-dir $M --dump-commands
+    commands=0
+    [exit=0]
+
+**`0` is the CORRECT result here, not a failure.** This plugin ships no `commands/` directory, and the
+loader treats an absent payload directory as contributing nothing — never an error. A future change
+that made this an error, or a conformance check that demanded a non-zero count from THIS plugin, would
+be measuring the fixture instead of Jack. I7 makes that distinction non-vacuous.
+
+### I4 — `--dump-output-styles` (also absent here)
+
+    $ jack --plugin-dir $M --dump-output-styles
+    output_styles=0
+    [exit=0]
+
+Same rule as I3: an optional payload directory that is absent contributes nothing.
+
+### I5 — `--dump-hooks` (parsed, and the root variable is NOT expanded here)
+
+    $ jack --plugin-dir $M --dump-hooks
+    plugin	squire	SessionEnd		bash ${CLAUDE_PLUGIN_ROOT}/hooks/cleanup-idle-browsers.sh
+    [exit=0]
+
+Two things to read precisely:
+
+1. The hook block is **parsed and accounted** — the plugin's `SessionEnd` command is visible.
+2. `${CLAUDE_PLUGIN_ROOT}` is reported **unexpanded**. Accounting happens before fire time; the bus
+   expands the variable when the hook runs (`crates/jack-core/src/hooks.rs:313` holds
+   `PLUGIN_ROOT_ENVS`). A fixture demanding expansion *here* would pin the wrong moment.
+
+This row does **not** show the hook firing. Accounting is not execution (spec §3 rung 3).
+
+### I6 — the same plugin from its INSTALLED cache copy
+
+    $ jack --plugin-dir $C agents
+    8 active agents
+
+    Plugin agents:
+      squire:browser-driver · inherit
+      squire:presenter · inherit
+
+    Built-in agents:
+      general-purpose · inherit
+      Explore · inherit
+      Plan · inherit
+      verification · inherit
+      statusline-setup · inherit
+      session-takeover · inherit
+    [exit=0]
+
+Byte-identical to I1. The loader reads a cache copy and a source copy the same way, because the
+installed copy is a faithful copy of the root (spec §4.6: every file identical except `.in_use/`). This
+is the row that matters for the installer: a fetched payload needs **no rewriting** to be loadable.
+
+### I7 — the CONTROL: a plugin that DOES ship `commands/`
+
+    $ jack --plugin-dir $L --dump-commands
+    commands=4
+    plugin	jack-dev:claim
+    plugin	jack-dev:gate
+    plugin	jack-dev:next
+    plugin	jack-dev:standup
+    [exit=0]
+
+This is the non-vacuity control for I3. Same binary, same flag, a root that carries `commands/` → a
+non-zero count with namespaced rows. Therefore I3's `0` is a measurement of **the plugin's payload**,
+not of a broken reader.
+
+### I8 — the mis-placed flag (a harness trap, pinned deliberately)
+
+    $ jack agents --plugin-dir $M
+    error: unknown option '--plugin-dir'
+    [exit=1]
+
+The flag is global; placing it after the subcommand is a **parse error**, exit 1.
+
+---
+
+## F1–F6 — the format, as observed on disk
+
+Read-only `ls`/`cat` of the install. These are the shapes the reader must recognise.
+
+### F1 — `<M>/.claude-plugin/marketplace.json` (the marketplace catalog)
+
+```json
+{
+  "name": "squire",
+  "owner": { "name": "ihubanov" },
+  "autoUpdate": true,
+  "plugins": [
+    {
+      "name": "squire",
+      "source": "./plugin",
+      "description": "Squire — desktop/browser automation that drives a real browser like a human, …",
+      "version": "0.9.3"
+    }
+  ]
+}
+```
+
+`name` is the **source identity** that `@<source-id>` matches. `autoUpdate: true` is **ignored** by
+Jack — only an explicit `update` moves a pin (spec §6, §11 delta 3).
+
+### F2 — `<M>/.claude-plugin/plugin.json` (the plugin manifest)
+
+```json
+{
+  "name": "squire",
+  "description": "Squire: your second pair of hands in the browser and on Android. …",
+  "version": "0.9.3",
+  "author": { "name": "ihubanov" }
+}
+```
+
+`name` → the `<plugin>` prefix; `version` → what the lockfile pins (§4.7 fallback row 2).
+
+### F3 — `<M>/.mcp.json` (the plugin's MCP declaration)
+
+```json
+{
+  "mcpServers": {
+    "squire": {
+      "command": "npx",
+      "args": ["-y", "@sniffski/squire@1.34.5"],
+      "env": {
+        "NODE_ENV": "production",
+        "APPIUM_MCP_RESPECT_USER_FOCUS": "false",
+        "APPIUM_MCP_CDP_ENDPOINT": "http://localhost:9222",
+        "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"
+      }
+    }
+  }
+}
+```
+
+The `mcpServers` shape is the one `jack-mcp` **already** deserializes
+(`crates/jack-mcp/src/lib.rs:78`) — a plugin server needs a discovery point, not a new transport. This
+file is **not read at all** by the `--plugin-dir` path today (nothing in `plugin_cmd.rs` or
+`jack-core` reads `.mcp.json`), which is the largest functional gap (spec §3 rung 4).
+
+### F4 — `<M>/hooks/hooks.json`
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "matcher": "",
+        "hooks": [
+          { "type": "command",
+            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/cleanup-idle-browsers.sh" } ] } ]
+  }
+}
+```
+
+The shape `plugin_cmd::plugin_hooks` parses and I5 reports.
+
+### F5 — the plugin's MCP tool names, as its own agent declares them
+
+From `<M>/agents/browser-driver.md` frontmatter (`tools:`), observed values include:
+
+    mcp__plugin_squire_squire__create_session
+    mcp__plugin_squire_squire__delete_session
+    mcp__plugin_squire_squire__list_sessions
+
+So the model-facing name shape for a **plugin-provided** server is
+
+    mcp__plugin_<plugin>_<server>__<tool>
+
+Jack's unprefixed shape is `mcp__<server>__<tool>` (`crates/jack-mcp/src/lib.rs:59`). Bridging this
+plugin's server under the unprefixed shape would leave every `tools:` entry above **unresolvable** —
+the agent would advertise a tool the session never registered. (`crates/jack-core/src/dispatch.rs:833`
+already carries the `mcp__plugin_squire_squire__` prefix, so the shape is not new to Jack.)
+
+### F6 — payload directory inventory, and the install-layout rule
+
+    M/  .claude-plugin/plugin.json   agents/   skills/   hooks/   .mcp.json
+        (NO commands/    NO output-styles/)
+
+Comparing `C/` (installed copy) with `M/` (source): **every file identical**, differing only by `C/.in_use/<pid>` markers. The install layout is `cache/<source>/<plugin>/<version>/` holding a **faithful
+copy of the root**. This is the layout discipline spec §4.6 adopts — the *names* of the product's
+sidecar records are **not** adopted; Jack uses its own (`marketplaces.json` / `installed.json`, #159
+§2.1, #160 §2).
+
+---
+
+## UNMEASURED — the design half (no implementation exists)
+
+Nothing below has been executed, because **no fetcher, catalog parser, installer or MCP discovery
+exists**. These are contract rows, not measurements; the spec marks them DESIGN (§5–§9).
+
+| Surface | State |
+|---|---|
+| fetch a `dir` source / an `https` source | **absent** — `plugin marketplace add` refuses before reading its argument |
+| version precedence (catalog → manifest → `sha` → refuse) | **design only**; the 14/317-vs-303/317 measurement that motivates it IS real (spec §4.7) |
+| digest computation / verification | **absent** — `digest` is integrity, not authenticity |
+| cache write + pin write, ordering | **absent** |
+| `update` reconciliation (`old → new`, same-version-different-digest REFUSES) | **absent** |
+| `uninstall` payload removal, source subscription retained | **absent** |
+| plugin `.mcp.json` discovery + `mcp__plugin_*` bridging | **absent** — F3/F5 are the format it must read |
+| enabling a plugin's hooks/MCP (install is inert) | **absent** |
+| confinement (source unchanged; no write outside the config home) | **absent** for the installer; `ops/plugin-confinement-gate.sh` is the tripwire that will RED the moment it writes outside |
+
+**No reference source was read and no reference CLI was executed for any row in this file.** I1–I8 are
+Jack's own binary; F1–F6 are an installed product's on-disk files.
