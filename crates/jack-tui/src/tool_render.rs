@@ -1729,13 +1729,7 @@ mod tests {
             content: "a\nb\nc".into(),
             data: None,
         };
-        let (header, _) = card_header(
-            "$ cargo test",
-            &ok,
-            Duration::from_millis(123_400),
-            3,
-            None,
-        );
+        let (header, _) = card_header("$ cargo test", &ok, Duration::from_millis(123_400), 3, None);
         assert_eq!(header, "$ cargo test  \u{2714} ok 2m03s \u{b7} 3 lines");
 
         // A run sums its members, so three calls of 100 s read `5m00s`, not `300.0s`.
