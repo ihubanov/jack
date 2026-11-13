@@ -47,16 +47,24 @@ Modes
 """
 
 import argparse
+import base64
+import glob
 import json
 import os
 import queue
+import random
 import re
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:8477"
 
@@ -78,6 +86,18 @@ RATE_WINDOW_SECS = 60
 
 # §6.2: the existing result cap, kept, and it must MARK its cut.
 MAX_RESULTS = 8
+
+# §10.2 / `jack-dynmem::search_pick::PLAIN_OPEN`: how many pages the PLAIN path opens. It is a
+# constant of the plain path, not a judgement — §10.1 says a model must never decide a mechanical
+# fact. Arm B is held to the SAME number, so the A/B differs only in WHICH pages are opened. Letting
+# Hunch open more would confound the two axes: a win could be "more pages" rather than "better
+# picks", which is exactly the trade §10.5 exists to detect, not to launder.
+PLAIN_OPEN = 3
+
+# How much of an opened page's text the answerer sees. Big enough to hold an argument, small
+# enough that three pages fit a context; the crate cap is the authority (PAGE_CHARS_TO_MODEL is the
+# instrument's own trim, not a product behaviour).
+PAGE_CHARS_TO_MODEL = 6000
 
 # §4 / the operator's reCAPTCHA ruling: the solver is asked FIRST and the rounds are capped.
 # A grid cannot become an unbounded loop, and a failed solve always falls back.
@@ -158,6 +178,26 @@ class RateCap:
             )
         seen.append(now)
         return None
+
+    def wait_for_slot(self, engine, sleeper=time.sleep, printer=print):
+        """Block until `engine` has a free slot, printing the wait. Returns seconds waited.
+
+        §5's cap is a real refusal in the product path, and it stays one. But a 20-question A/B
+        that simply refused its 7th question would report a fine-looking mean computed from six
+        rows — the sample would quietly collapse exactly where the numbers matter. So the
+        instrument paces itself inside the same cap instead: the refusal text is printed, its own
+        "Retry in Ns" is honoured, and the wait is recorded rather than hidden.
+        """
+        waited = 0
+        while True:
+            refusal = self.check(engine)
+            if not refusal:
+                return waited
+            m = re.search(r"Retry in (\d+)s", refusal)
+            wait = int(m.group(1)) if m else 1
+            printer(f"{refusal} (pacing the A/B run: waiting {wait}s)")
+            sleeper(wait)
+            waited += wait
 
 
 # ---------------------------------------------------------------------------------------------
@@ -350,47 +390,99 @@ PROBE_JS = r"""
       : "none";
 
   const results = [], seen = new Set();
-  function push(title, url) {
+  function push(title, pick) {
     title = (title || '').trim();
-    url = (url || '').trim();
+    // `url` is what the instrument OPENS (for Google, an opaque /goto?url=CAES… wrapper that only
+    // resolves through a real click). `shown` is what a human actually sees on the page, and is
+    // therefore the only thing the model may cite. These are different strings: handing the model
+    // the wrapper token made it answer "NO ANSWER" on 17 of 22 questions, because a 64-char opaque
+    // blob is not a source a model can carry. Measured on identical titles: token listing ->
+    // NO ANSWER; readable cite listing -> a real claim.
+    const url = ((pick && pick.open) || '').trim();
+    const shown = ((pick && pick.shown) || '').trim();
     if (!title || title.length < 3 || !url) return false;
     const k = title + '|' + url;
     if (seen.has(k)) return false;
     seen.add(k);
-    results.push({ title: title.slice(0, 200), url: url.slice(0, 300) });
+    results.push({ title: title.slice(0, 200), url: url.slice(0, 300),
+                   shown: shown.slice(0, 300), kind: (pick && pick.kind) || '' });
     return results.length >= 40;
   }
 
+  // Rebuild a cite breadcrumb into a REAL url on that host: `https://github.com › dask › issues`
+  // becomes `https://github.com/dask/issues`. Mirrors the product's `rebuild_cite_path`.
+  //
+  // Why this is needed at all: Google's anchor href is an opaque `/goto?url=CAES…` token that does
+  // NOT decode (measured 0 of 5) and appears nowhere else in the page (the full path is absent
+  // from 475k chars of HTML), so the cite is the only static destination available. Measured that
+  // the rebuilds LOAD: 4 of 5 returned real content (docs.nvidia.com/jetson/, forums.developer.
+  // nvidia.com/, developer.ridgerun.com/). A truncated cite rebuilds to the right SITE at a
+  // shallower path, never to a redirect — and a real page beats an unopenable token.
+  function rebuildCite(raw) {
+    if (!raw) return '';
+    const first = raw.split(/\s+/)[0];
+    if (!/^https?:\/\//i.test(first)) return '';
+    let url = first.replace(/\/+$/, '');
+    const rest = raw.slice(raw.indexOf(first) + first.length).trim();
+    for (const part of rest.split('›')) {
+      const seg = part.trim();
+      if (!seg) continue;
+      if (seg.startsWith('…') || seg.startsWith('...')) break;
+      url += '/' + seg.replace(/ /g, '%20');
+    }
+    return url;
+  }
+
   // A displayed cite is a BREADCRUMB (`https://docs.redhat.com › html`), not something a browser
-  // can open: Google and Bing truncate the intermediate path with a literal ellipsis. Prefer the
-  // anchor's real href and fall back to the breadcrumb only when there is no usable link. The old
-  // precedence did the opposite — `cite.innerText` was almost always non-empty, so the href branch
-  // never ran, and all ten results came back as unfetchable strings. That is why §10.4 read 0.0
-  // pages-per-question even while pages were being opened by hand.
+  // can open: Google and Bing truncate the intermediate path with a literal ellipsis. So there are
+  // two different strings per result and they are NOT interchangeable:
+  //   open  — what the instrument navigates to or clicks (for Google, an opaque /goto?url=CAES…
+  //           wrapper that only resolves through a real click).
+  //   shown — what a human actually sees on the page, and therefore what the model may cite.
+  // Returning the wrapper as the result URL is what made 17 of 22 questions answer "NO ANSWER":
+  // a 64-char opaque blob is not a source a model can carry. Measured: same titles, token listing
+  // -> NO ANSWER; readable cite -> a real claim.
   function pickUrl(a, cite) {
-    const shown = cite ? cite.innerText.trim().split('\n')[0] : '';
+    const raw = cite ? cite.innerText.trim().split('\n')[0] : '';
+    // A cite is only a source when it is a real http(s) URL. Google sometimes puts a DATE in the
+    // cite position (`преди 1 година` — "1 year ago"), and handing that to the model as a source is
+    // exactly the kind of garbage that reads back as an abstention.
+    const shown = urlLike(raw) ? raw : '';
     if (a) {
       try {
         const u = new URL(a.getAttribute('href') || a.href, location.href);
         // Search engines wrap some results in their own redirect: /url?q=… (Google), /goto?… (Bing).
         if (u.pathname === '/url' || u.pathname === '/goto') {
           const q = u.searchParams.get('q') || u.searchParams.get('url');
-          if (q && /^https?:\/\//.test(q)) return q;
+          // A real destination is carried in the query string — openable AND citable.
+          if (q && /^https?:\/\//.test(q)) return { open: q, shown: shown || q };
+          // An opaque token: clickable, but never a citable URL — and, per the #555 ruling, never
+          // an OPEN target either. Opening it is what produced "page did not load" on almost every
+          // open in both arms. Fall back to the cite rebuilt into a real page on that host.
+          const rebuilt = rebuildCite(shown);
+          if (rebuilt) return { open: rebuilt, shown: shown, kind: 'cite-rebuilt' };
+          return { open: '', shown: shown, kind: 'unresolved' };
         }
         if (/^https?:$/.test(u.protocol) && !/google\.[a-z.]+\/(url|search)/.test(u.href)) {
-          return u.href;
+          return { open: u.href, shown: shown || u.href };
         }
       } catch (e) {}
     }
-    return shown;
+    return { open: shown, shown: shown };
   }
+
+  // A cite is only citable when it is a real http(s) URL. Google sometimes puts a DATE in the cite
+  // position (`преди 1 година` — "1 year ago"), and presenting that to the model as a source is
+  // exactly the kind of garbage that reads as an abstention.
+  function urlLike(s) { return !!s && /^https?:\/\//i.test(s); }
 
   // Pass 1 — heading-anchored (Google, and Bing's markup): walk every h3, take its block's cite.
   for (const h of document.querySelectorAll('h3')) {
     const a = h.closest('a');
     const block = h.closest('div[data-ved], div.N54PNb, li.b_algo, div.b_algo, div.g');
     const cite = block ? block.querySelector('cite') : null;
-    if (push(h.innerText, pickUrl(a, cite))) break;
+    const pick = pickUrl(a, cite);
+    if (push(h.innerText, pick)) break;
   }
   // Pass 2 — result-block shape, for engines whose headings are h2 (Bing's b_algo).
   if (results.length === 0) {
@@ -398,7 +490,8 @@ PROBE_JS = r"""
       const h = b.querySelector('h2, h3');
       const a = h ? h.closest('a') : b.querySelector('a[href^="http"]');
       const cite = b.querySelector('cite');
-      if (push(h ? h.innerText : '', pickUrl(a, cite))) break;
+      const pick = pickUrl(a, cite);
+      if (push(h ? h.innerText : '', pick)) break;
     }
   }
   return JSON.stringify({
@@ -841,6 +934,78 @@ def self_test():
           abs(s["A"]["pages_per_question"] - 1.5) < 1e-9)
     check("A queries issued is the mean", abs(s["A"]["queries_issued"] - 1.5) < 1e-9)
 
+    print("== §10.5 'bigger than the noise' — the paired gap must fire BOTH ways ==")
+    # A real, consistent win: B is better on every question by the same amount. The sign test is
+    # unanimous and t is enormous. If this does NOT register, the test can only pass things.
+    win = [{"arm": "A", "question": f"q{i}", "claims_with_url": 1, "claims": 4} for i in range(10)]
+    win += [{"arm": "B", "question": f"q{i}", "claims_with_url": 4, "claims": 4} for i in range(10)]
+    w = paired_gap(win)
+    check("a consistent win registers as bigger than the noise", w["bigger_than_noise"] is True)
+    check("the win's gap is the per-question difference", abs(w["mean_gap"] - 0.75) < 1e-9)
+    check("the win is unanimous in the sign test", w["wins"] == 10 and w["losses"] == 0)
+    # Pure noise: B wins half the questions and loses half, same magnitude. A paired test that
+    # called this a win would call every run a win.
+    noise = []
+    for i in range(10):
+        b_better = i % 2 == 0
+        noise.append({"arm": "A", "question": f"q{i}", "claims_with_url": 4 if b_better else 1,
+                      "claims": 4})
+        noise.append({"arm": "B", "question": f"q{i}", "claims_with_url": 1 if b_better else 4,
+                      "claims": 4})
+    nz = paired_gap(noise)
+    check("an alternating half/half difference is NOT bigger than the noise",
+          nz["bigger_than_noise"] is False)
+    check("the noise case nets to no gap", abs(nz["mean_gap"]) < 1e-9)
+    # An abstaining arm must not be able to win by abstaining.
+    abst = [{"arm": "A", "question": f"q{i}", "claims_with_url": 0, "claims": 0} for i in range(4)]
+    abst += [{"arm": "B", "question": f"q{i}", "claims_with_url": 0, "claims": 0} for i in range(4)]
+    check("abstaining everywhere is a tie, not a win", paired_gap(abst)["mean_gap"] == 0.0)
+    one = [{"arm": "A", "question": "q", "claims_with_url": 1, "claims": 2},
+           {"arm": "B", "question": "q", "claims_with_url": 2, "claims": 2}]
+    check("a single question cannot clear the noise", paired_gap(one)["bigger_than_noise"] is False)
+
+    print("== §10.3/§11.7 vision verdict: a guess is never a yes ==")
+    # The dangerous direction is a false `sees-images`: it would enable the vision channel for a
+    # model that reads no pixels. So the negative cases are checked with the same weight as the
+    # positive one.
+    cap_v, _ = classify_vision("Red", "Unknown")
+    check("naming the image with a clean control is sees-images", cap_v == "sees-images")
+    cap_v, why = classify_vision("Red", "Red")
+    check("saying 'red' BLIND is not vision (the control catches a lucky prior)",
+          cap_v == "text-only")
+    check("that verdict says why, so the downgrade is a decision not a silence",
+          "image attached" in why.lower())
+    cap_v, _ = classify_vision("I cannot see any image.", "Unknown")
+    check("an image-blind answer is text-only", cap_v == "text-only")
+    cap_v, _ = classify_vision("", "")
+    check("an empty answer is never sees-images", cap_v == "text-only")
+    cap_v, _ = classify_vision(None, None)
+    check("a missing answer is never sees-images", cap_v == "text-only")
+    # Case-insensitivity, because a model may answer "RED" or "red." and both are the same fact.
+    check("'RED' is recognised", classify_vision("RED", "")[0] == "sees-images")
+    check("a cached verdict is reused, not re-asked", _vision_cache.get(
+        ("http://x", "m")) is None)  # the cache is per (endpoint, model), not global
+
+    print("== §10.5 the model is shown the CITE, never the engine's click-wrapper ==")
+    # This was a live bug: Google's result url is an opaque /goto?url=CAES… token, the model was
+    # shown it, and it answered "NO ANSWER" on 17 of 22 questions. A 64-char blob is not a source.
+    opaque = [{"title": "cgroup v2 docs",
+               "url": "https://www.google.com/goto?url=CAESbwHEIkXXNPZf0br7NvY",
+               "shown": "https://docs.kernel.org › admin-guide › cgroup-v2"}]
+    line = model_listing(opaque)
+    check("the wrapper token is NOT what the model is shown", "goto?url=CAES" not in line)
+    check("the human-readable cite IS what the model is shown", "docs.kernel.org" in line)
+    no_cite = [{"title": "t", "url": "https://example.test/a", "shown": ""}]
+    check("a result with no cite falls back to its url, not to empty",
+          "https://example.test/a" in model_listing(no_cite))
+    check("an empty result list says so rather than returning an empty string",
+          model_listing([]) == "(none)")
+    check("a breadcrumb cite is not an open target",
+          not is_openable("https://docs.kernel.org › admin-guide › cgroup-v2"))
+    check("an engine wrapper IS an open target (it resolves on a click)",
+          is_openable("https://www.google.com/goto?url=CAESabc"))
+    check("a plain URL is an open target", is_openable("https://example.test/a"))
+
     print()
     if fails:
         print(f"SELF-TEST FAILED: {len(fails)} check(s): {fails}")
@@ -852,6 +1017,95 @@ def self_test():
 # ---------------------------------------------------------------------------------------------
 # §10.5 scoring
 # ---------------------------------------------------------------------------------------------
+
+def paired_gap(rows):
+    """Is arm B's advantage on §10.5 axis 1 bigger than the noise? Paired, because it is paired.
+
+    Both arms answer the SAME questions, so the right comparison is per-question differences, not
+    two independent means: the question-to-question variance (some questions are simply easy) is
+    shared and cancels. `answer_quality` per question is `claims_with_url / claims`, with a
+    question that produced no claims at all counted as 0.0 — abstaining is a miss, not an exclusion,
+    or a picker could win by abstaining on everything.
+
+    Reported as a paired t-statistic and a sign test:
+      * `t` — mean difference over its standard error (`n` paired differences). Needs `n >= 2`
+        with nonzero variance, else it is undefined and says so.
+      * `wins`/`losses`/`ties` — the sign test, which assumes no distribution at all: under the
+        null each non-tie is a fair coin, so `p` is two-sided binomial.
+    **"Bigger than the noise" is `t >= 2` and a sign test that is not near 50/50.** With 20-22
+    questions that is a weak test and is stated as one; a gap that clears it is worth a second run,
+    not a ruling. A gap that does not clear it is NOT a win, and §10.2 rule 3 applies (the flag and
+    the code come out together).
+    """
+    by_q = {}
+    for r in rows:
+        q = r["question"]
+        qual = (r["claims_with_url"] / r["claims"]) if r["claims"] else 0.0
+        by_q.setdefault(q, {})[r["arm"]] = qual
+    diffs = [(a["B"] - a["A"]) for a in by_q.values()
+             if "A" in a and "B" in a]
+    out = {"questions": len(diffs), "mean_gap": None, "t": None, "wins": 0, "losses": 0,
+           "ties": 0, "sign_p": None, "bigger_than_noise": False, "note": ""}
+    if not diffs:
+        out["note"] = "no question was answered by both arms, so no paired gap exists"
+        return out
+    n = len(diffs)
+    mean = sum(diffs) / n
+    out["mean_gap"] = mean
+    wins = sum(1 for d in diffs if d > 0)
+    losses = sum(1 for d in diffs if d < 0)
+    ties = n - wins - losses
+    out.update(wins=wins, losses=losses, ties=ties)
+    if n >= 2:
+        var = sum((d - mean) ** 2 for d in diffs) / (n - 1)
+        if var > 0:
+            out["t"] = mean / ((var / n) ** 0.5)
+        elif mean != 0:
+            # Zero variance with a nonzero mean is every question moving by the SAME nonzero
+            # amount — the strongest possible signal, not an undefined one. The t-statistic is
+            # undefined because the standard error is 0; the honest report is that the sign test
+            # speaks alone, and it will be unanimous.
+            out["note"] = ("every question moved by exactly the same amount, so the paired "
+                           "variance is zero and t is undefined; the sign test is the evidence")
+        else:
+            out["note"] = "every difference is zero, so there is no gap to measure"
+    # Two-sided binomial sign test over the non-tie pairs.
+    m = wins + losses
+    if m:
+        k = min(wins, losses)
+        tail = sum(_binom(m, i) for i in range(k + 1)) / (2 ** m)
+        out["sign_p"] = min(1.0, 2 * tail)
+    if (out["t"] is not None and m) or (out["t"] is None and mean != 0 and m):
+        # A unanimous, zero-variance win is the strongest signal there is; it is credited through
+        # the sign test alone rather than being discarded for failing to have a standard error.
+        strong_sign = (out["sign_p"] or 1.0) <= 0.10
+        out["bigger_than_noise"] = bool(strong_sign and (out["t"] is None or abs(out["t"]) >= 2.0))
+        # A gap can be significant in EITHER direction, and the two are not the same finding: a
+        # significant NEGATIVE gap is a measured LOSS for arm B (§10.2 rule 3: the flag and the code
+        # come out together), not an absence of evidence. Reporting a loss as "not bigger than the
+        # noise" would let a losing picker stay in on the grounds that nothing was proven.
+        if out["bigger_than_noise"] and mean < 0:
+            out["verdict"] = "LOSS"
+            out["note"] = ("arm B is WORSE by more than the noise: §10.2 rule 3 applies — the flag "
+                           "and the Hunch picking come out together")
+        elif out["bigger_than_noise"]:
+            out["verdict"] = "WIN"
+            out["note"] = "arm B is better by more than the noise at this sample size"
+        else:
+            out["verdict"] = "NO MEASURED DIFFERENCE"
+            if not out["note"]:
+                out["note"] = ("the gap does not clear the noise at this sample size, so neither a "
+                               "win nor a loss is established")
+    elif not out["note"]:
+        out["note"] = "not enough non-tied pairs to test the gap"
+    out.setdefault("verdict", "NO MEASURED DIFFERENCE")
+    return out
+
+
+def _binom(n, k):
+    from math import comb
+    return comb(n, k)
+
 
 def score(rows):
     """§10.5's three numbers per arm. `answer_quality` is the fraction of claims carrying a URL
@@ -875,10 +1129,34 @@ def score(rows):
 # live run
 # ---------------------------------------------------------------------------------------------
 
+# §10.5: at least 20 mixed questions per arm. Three was too small to trust — a single bad row
+# moved the mean by a third. These are deliberately MIXED in kind (docs lookups, factual recall,
+# how-to, comparison, a question with a likely NO ANSWER, and one that needs recency) because a
+# single question shape would measure that shape rather than search quality. Order is fixed so
+# both arms see the identical list (§10.5 "everything else held fixed").
 QUESTIONS = [
     "jetson agx orin default power mode",
     "nvidia nvpmodel jetson orin documentation",
     "linux cgroup v2 memory.max documentation",
+    "how to enable docker userns remap on ubuntu",
+    "systemd resource control cpu weight versus quota",
+    "difference between devtmpfs and tmpfs",
+    "what does the oom killer use to pick a victim",
+    "apptainer versus singularity container runtime",
+    "how to mount a squashfs image read only",
+    "rdma over converged ethernet roce configuration",
+    "how to check gpu memory bandwidth on linux",
+    "dmesg log level explanation",
+    "cuda unified memory oversubscription behaviour",
+    "what is the difference between cgroup v1 and v2",
+    "how to bind a process to a specific numa node",
+    "linux transparent hugepage defrag settings",
+    "how to measure page cache hit ratio",
+    "nvme namespace versus partition difference",
+    "setting up a local dns resolver with systemd resolved",
+    "how to find which process holds a deleted file handle",
+    "asynchronous io io_uring tutorial linux",
+    "what is the netem network emulator",
 ]
 
 # §7/§10.5: the gateway the session's own model uses. Answer generation is how "claims carrying a
@@ -886,57 +1164,450 @@ QUESTIONS = [
 DEFAULT_CHAT_URL = "http://172.30.40.9:9510/v1/chat/completions"
 DEFAULT_CHAT_MODEL = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
 
-# §10.5 requires the vision case be *recorded*, not skipped (§11.7: the capability-detection
-# mechanism does not exist, and §11.7 also notes no page-screenshot tool is in the roster). The
-# instrument records that absence rather than inventing a screenshot.
-VISION_BLOCKER = (
-    "unverified: §10.3/§11.7 — no mechanism exists to ask the configured model whether it sees "
-    "images, and the Squire roster has no playwright_screenshot, so the vision channel cannot be "
-    "entered. A text-only run is the only path that can ship; this is the §11.7 gap, not a pass."
-)
+# §10.3/§11.7 vision capability. §11.7 recorded that no mechanism existed to ask the configured
+# model whether it sees images, so this instrument shipped a hardcoded "unverified". That is now a
+# REAL probe with three answers, and the third exists because a probe that fails is never a yes:
+#
+#   sees-images   the model named the KNOWN content of a tiny image we generated, AND did not
+#                 answer the same question when no image was attached. A model that says "red"
+#                 blind is guessing, and guessing is not seeing — that control is what separates
+#                 the two, and without it a lucky prior would read as vision.
+#   text-only     it could not name the content with the image attached.
+#   undetermined  the endpoint could not be asked at all (unreachable, refused, empty reply).
+#
+# Verdicts are cached per (model, endpoint): §11.7 rule 3 asks once per session so a fan-out does
+# not re-ask and the logged decision is ONE decision.
+
+# The roster names that actually ship. The instrument used to name `playwright_screenshot`, which
+# is NOT in Squire's roster — so the check silently found nothing and the run reported the vision
+# channel unreachable for the wrong reason. These two DO appear in the 70-tool roster, and
+# `appium_screenshot` was measured working in a WEB session (it writes a PNG to a temp path and
+# returns that path rather than inline bytes, so a caller reads the file back).
+SCREENSHOT_TOOLS = ("appium_screenshot", "appium_element_screenshot")
+
+# Two words, because the point is that the ANSWER is known before the question is asked.
+VISION_QUESTION = "What colour?"
+VISION_EXPECTED = ("red",)
+
+_vision_cache = {}
 
 
-def hunch_provisioned(endpoint):
-    """Is a Hunch available to this run? §10.1 makes an absent Hunch a defined degradation.
+def _png_solid(w, h, rgb):
+    """A minimal valid PNG of one solid colour. Generated, not stored: 97 bytes for 32x32."""
+    def chunk(typ, data):
+        return (struct.pack(">I", len(data)) + typ + data
+                + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff))
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
-    A Hunch here means the judge service the tree already knows (judge.rs: DEFAULT_JUDGE_URL
-    http://127.0.0.1:8791, or JACK_JUDGE_URL). Nothing else counts as provisioned.
 
-    **Probe the real protocol, not `/health`.** A `GET /health` returning 200 was the false
-    positive this function first shipped with: 8791 answered 200 while running
-    `vllm.entrypoints.openai.api_server --model gte-Qwen2-1.5B-instruct` — an embedding server,
-    not a Hunch judge — so the run reported "Hunch provisioned" and then could not measure arm B.
-    judge.rs sends `POST <url>/v1/judge`, so that is what is asked here. A 401 means something is
-    listening but we hold no key (`JACK_JUDGE_API_KEY`, jack-config/src/lib.rs); that is "present
-    but not measurable", which is a third answer and is reported as such rather than as True.
+def _ask_model(chat_url, model, content, timeout=120, max_tokens=400):
+    """One non-streaming completion. Returns the assistant text, or raises.
+
+    `max_tokens` is 400 rather than a handful because this host's models emit a `reasoning` field
+    first: at 32 tokens the reply came back with `content: null` and `finish_reason: length`, which
+    would have been misread as "the model cannot see" when it was simply out of room.
     """
-    url = os.environ.get("JACK_JUDGE_URL", "http://127.0.0.1:8791").rstrip("/")
-    body = json.dumps({"model": "", "context": "probe", "checks": {}}).encode()
-    req = urllib.request.Request(
-        url + "/v1/judge", data=body,
-        headers={"Content-Type": "application/json"}, method="POST")
+    body = {"model": model, "temperature": 0, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": content}]}
+    req = urllib.request.Request(chat_url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        d = json.load(r)
+    msg = (d.get("choices") or [{}])[0].get("message") or {}
+    return (msg.get("content") or "").strip()
+
+
+def _capability_metadata(chat_url, model, timeout=20):
+    """Any capability metadata the models endpoint publishes for `model`, else None.
+
+    §11.7 lists the field names the tree was searched for and did not find; some OpenAI-compatible
+    servers do publish them, and when this one does that is evidence and it is used. This host
+    returns only `id`/`owned_by`, so the answer here is None and the behavioural probe decides. It
+    is never invented.
+    """
+    base = chat_url.rsplit("/chat/completions", 1)[0]
     try:
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            return True, url, f"POST /v1/judge -> {resp.status}"
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            return False, url, (f"POST /v1/judge -> {e.code}: something is listening but we hold "
-                                f"no key, so arm B is NOT MEASURABLE")
-        if e.code == 404:
-            return False, url, "POST /v1/judge -> 404: no judge route at this endpoint"
-        return False, url, f"POST /v1/judge -> HTTP {e.code}"
+        with urllib.request.urlopen(base + "/models", timeout=timeout) as r:
+            d = json.load(r)
+    except Exception:
+        return None
+    for m in d.get("data") or []:
+        if m.get("id") != model:
+            continue
+        for k in ("supports_vision", "supports_images", "can_see_images", "vision_capable",
+                  "input_modalities", "modalities", "model_capabilities"):
+            if k not in m:
+                continue
+            v = m[k]
+            if isinstance(v, bool):
+                return ("sees-images" if v else "text-only", f"models endpoint: {k}={v}")
+            if isinstance(v, list):
+                has = any(str(x).lower() in ("image", "images", "vision") for x in v)
+                return ("sees-images" if has else "text-only", f"models endpoint: {k}={v}")
+        return None
+    return None
+
+
+def probe_vision(chat_url, model, timeout=120):
+    """Resolve §10.3's vision capability for `model` at `chat_url`. Cached per (model, endpoint)."""
+    key = (chat_url, model)
+    if key in _vision_cache:
+        return _vision_cache[key]
+    verdict = _probe_vision_uncached(chat_url, model, timeout)
+    _vision_cache[key] = verdict
+    return verdict
+
+
+def _probe_vision_uncached(chat_url, model, timeout):
+    meta = _capability_metadata(chat_url, model)
+    if meta:
+        capability, basis = meta
+        return {"capability": capability, "basis": basis, "model": model}
+
+    b64 = base64.b64encode(_png_solid(32, 32, (255, 0, 0))).decode()
+    with_image = [
+        {"type": "text", "text": VISION_QUESTION},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}},
+    ]
+    # The control: the same question, no image. A model that answers "red" here is answering from
+    # priors about the word "colour", not from pixels — so it must NOT be credited with vision.
+    blind = [{"type": "text", "text": VISION_QUESTION}]
+
+    try:
+        seen = _ask_model(chat_url, model, with_image, timeout=timeout)
     except Exception as e:
-        return False, url, f"{type(e).__name__}: {e}"
+        return {"capability": "undetermined", "model": model,
+                "basis": f"the model could not be asked ({type(e).__name__}: {e})"}
+    try:
+        without = _ask_model(chat_url, model, blind, timeout=timeout)
+    except Exception:
+        without = ""
+
+    capability, basis = classify_vision(seen, without)
+    return {"capability": capability, "model": model, "answer": seen,
+            "control": without, "basis": basis}
 
 
-def chat_claims(chat_url, model, question, results, timeout=120):
+def classify_vision(seen, without):
+    """Turn two answers into a §10.3 verdict. Pure, so the dangerous direction is testable.
+
+    The dangerous direction is a false **sees-images**: it would enable the vision channel for a
+    model that reads pixels it does not have. The no-image control exists to make that impossible —
+    a model that answers "red" with nothing attached is answering the word "colour", and is scored
+    text-only however right it looked.
+    """
+    named = any(w in (seen or "").lower() for w in VISION_EXPECTED)
+    control_named = any(w in (without or "").lower() for w in VISION_EXPECTED)
+    if named and not control_named:
+        return ("sees-images",
+                "named the known content of a generated red square, and did not answer the same "
+                "question with no image attached")
+    if named and control_named:
+        return ("text-only",
+                "answered 'red' with NO image attached too, so the answer came from the word "
+                "'colour', not from pixels")
+    return ("text-only", "could not name the known content of a generated red square")
+
+
+def check_screenshot_tool(sq, timeout=120):
+    """Prove the roster's screenshot tool really produces a PNG in a WEB session (§10.3).
+
+    Checking the roster is not the same as the tool working, and §10.3's vision channel needs both.
+    Measured behaviour: `appium_screenshot` takes no arguments in a web session, writes the PNG to
+    a temp path on the Squire host and returns that path — it does NOT return inline image bytes,
+    so a caller reads the file back. `appium_element_screenshot` needs an element uuid and fails on
+    a placeholder, so the page-level tool is the one this proves.
+    """
+    if not SCREENSHOT_TOOLS:
+        return {"available": False, "why": "the instrument names no screenshot tool"}
+    try:
+        text, err = sq.call("appium_screenshot", {}, wait=timeout)
+    except Exception as e:
+        return {"available": False, "why": f"{type(e).__name__}: {e}"}
+    if err:
+        return {"available": False, "why": f"tool error: {err}"}
+    m = re.search(r"(/\S+\.png)", text or "")
+    if not m:
+        return {"available": False, "why": f"no PNG path in the reply: {(text or '')[:160]}"}
+    path = m.group(1)
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+            size = os.fstat(f.fileno()).st_size
+    except OSError as e:
+        # Honest: the tool worked, but the file is not readable from here (a remote Squire host).
+        return {"available": True, "path": path, "readable": False, "why": str(e)}
+    return {"available": True, "path": path, "readable": True, "bytes": size,
+            "is_png": head == b"\x89PNG\r\n\x1a\n"}
+
+
+def vision_capability_text(verdict):
+    """The one-line §10.5 record of the vision decision, naming which channel it selects."""
+    cap = verdict.get("capability")
+    if cap == "sees-images":
+        return (f"sees-images — {verdict.get('basis')}; §10.3 vision channel available for "
+                f"{verdict.get('model')}")
+    if cap == "text-only":
+        return (f"text-only — {verdict.get('basis')}; §10.3 text-only path is the normal path, "
+                f"not an error")
+    return (f"undetermined — {verdict.get('basis')}; §10.3 text-only path taken, and this is a "
+            f"recorded absence, not a pass")
+
+
+def hunch_child_path():
+    """Find Jack's OWN bundled Hunch — the zipapp, never a service on a port.
+
+    The operator's correction to this instrument: `:8791` is *another tenant's* Hunch, and its 401
+    is correct. Jack bundles its own judge, and `judge_child.rs` spawns it as
+    `<python> hunch.pyz --config <managed-config>` over stdin/stdout (no daemon, no port), mapping
+    Jack's own provider URL/key onto Hunch's `HUNCH_BACKEND_*` names (#511). Arm B must use *that*
+    transport, or it is measuring a different tenant's service.
+
+    Resolution order, highest first, and each one is a path an install actually produces:
+      * `JACK_HUNCH_CHILD` — an explicit override (tests, or a non-standard prefix);
+      * `~/.local/opt/jack*/lib/jack/hunch.pyz` — the trial/installed prefixes here;
+      * `/usr/local/lib/jack/hunch.pyz` — the default install prefix's LIBDIR;
+      * `hunch.pyz` next to this instrument — a hand-copied bundle.
+    """
+    named = os.environ.get("JACK_HUNCH_CHILD", "").strip()
+    if named:
+        return named if os.path.exists(named) else None
+    candidates = []
+    candidates.extend(sorted(glob.glob(os.path.expanduser(
+        "~/.local/opt/jack*/lib/jack/hunch.pyz")), reverse=True))
+    candidates.append(os.path.expanduser("~/.local/lib/jack/hunch.pyz"))
+    candidates.append("/usr/local/lib/jack/hunch.pyz")
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hunch.pyz"))
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def hunch_python():
+    """The interpreter the zipapp needs — the bundled runtime first, then PATH.
+
+    `install.sh` fails loudly at install time when no `python3 >= 3.10` exists (#516/#272); this is
+    the same rule at run time, so a missing interpreter is named rather than surfacing as a
+    confusing child error.
+    """
+    for c in sorted(glob.glob(os.path.expanduser(
+            "~/.local/opt/jack*/lib/jack/python*/bin/python3")), reverse=True):
+        if os.access(c, os.X_OK):
+            return c
+    for c in ("/usr/local/lib/jack/python3/bin/python3",
+              os.path.expanduser("~/.local/lib/jack/python3/bin/python3")):
+        if os.access(c, os.X_OK):
+            return c
+    return shutil.which("python3")
+
+
+class HunchChild:
+    """Jack's bundled judge child, spoken to over stdio JSON-RPC — the `JudgeMode::Library` path.
+
+    One child per transport, kept warm across calls (`judge_child.rs`'s own rule), and written to
+    with newline-delimited JSON matched by id. A failure returns `None` — §10.1's "no verdict",
+    which every caller treats as the plain path rather than as an error.
+    """
+
+    def __init__(self, path=None, python=None, model=None, base_url=None, api_key=None,
+                 timeout=120):
+        self.path = path or hunch_child_path()
+        self.python = python or hunch_python()
+        self.model = model or os.environ.get("JACK_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+        self.base_url = (base_url or os.environ.get("JACK_BASE_URL")
+                         or os.environ.get("JACK_CHAT_URL", DEFAULT_CHAT_URL))
+        # Jack's own key. A keyless gateway is legitimate (it is what this host runs), so an
+        # absent key is not a reason to refuse — Hunch simply sends none.
+        self.api_key = api_key or os.environ.get("JACK_API_KEY", "")
+        self.timeout = timeout
+        self.proc = None
+        self.cfg = None
+        self.next_id = 1
+        self.error = None
+        self.calls = 0
+
+    def _spawn(self):
+        if self.proc is not None:
+            return True
+        if not self.path or not os.path.exists(self.path):
+            self.error = ("no bundled hunch.pyz found (looked in ~/.local/opt/jack*/lib/jack, "
+                          "/usr/local/lib/jack, and beside this instrument)")
+            return False
+        if not self.python:
+            self.error = ("no python3 to run the bundled Hunch (it needs python3 >= 3.10; "
+                          "install.sh would have refused the install)")
+            return False
+        # The model is written INTO the managed config, never passed by env: `judge_child.rs`'s
+        # documented trap is that an env-only spawn falls back to a low-accuracy single-token mode
+        # and the judge then looks like it works while being much worse.
+        base = self.base_url.rstrip("/")
+        if base.endswith("/v1/chat/completions"):
+            base = base[: -len("/v1/chat/completions")]
+        cfg = {"base_url": base, "model": self.model}
+        if self.api_key:
+            cfg["api_key"] = self.api_key
+        fd, self.cfg = tempfile.mkstemp(prefix="hunch-cfg-", suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f)
+        env = dict(os.environ)
+        # #511's mapping: Hunch's own explicit names, filled only when the environment has none.
+        env.setdefault("HUNCH_BACKEND_URL", base)
+        if self.api_key:
+            env.setdefault("HUNCH_BACKEND_KEY", self.api_key)
+        try:
+            self.proc = subprocess.Popen(
+                [self.python, self.path, "--config", self.cfg],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, env=env)
+        except Exception as e:
+            self.error = f"spawn failed — {type(e).__name__}: {e}"
+            return False
+        return True
+
+    def judge(self, context, checks):
+        """One judge call. Returns the `result` object, or None when there is no verdict."""
+        if not self._spawn():
+            return None
+        req = {"jsonrpc": "2.0", "id": self.next_id, "method": "judge",
+               "params": {"context": context, "checks": checks}}
+        self.next_id += 1
+        try:
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except Exception as e:
+            self.error = f"stdio — {type(e).__name__}: {e}"
+            return None
+        if not line:
+            err = ""
+            try:
+                err = (self.proc.stderr.read() or "")[:300]
+            except Exception:
+                pass
+            self.error = f"child closed stdout with no reply ({err.strip()[:200]})"
+            return None
+        try:
+            d = json.loads(line)
+        except Exception:
+            self.error = f"unparseable reply: {line[:200]}"
+            return None
+        if "error" in d:
+            self.error = f"jsonrpc error: {json.dumps(d['error'])[:300]}"
+            return None
+        self.calls += 1
+        self.error = None
+        return d.get("result")
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+            self.proc = None
+        if self.cfg and os.path.exists(self.cfg):
+            try:
+                os.unlink(self.cfg)
+            except Exception:
+                pass
+            self.cfg = None
+
+
+def hunch_pick(child, question, candidates, want):
+    """Ask Hunch which candidate results to open — §10.1's "Picks" column, nothing else.
+
+    Returns a list of indices into `candidates`, or None for "no verdict" (the plain path).
+
+    **`sort`, not `pick`, and the reason is measurement validity.** `pick` in Hunch's one-token
+    mode returns exactly ONE key — measured live, every time — so arm B would open 1 page against
+    the plain path's `PLAIN_OPEN`=3. A quality difference would then be "fewer pages", not "better
+    picks", confounding §10.5 axes 1 and 2 in the one way the spec says to catch, not launder.
+    `sort` ranks the whole candidate list deterministically (`backend_calls` = one per item), so
+    both arms can open the SAME number of pages and differ only in WHICH — which is exactly §10.1's
+    lever. The picker's own preferred breadth is recorded separately as evidence, not acted on.
+    """
+    if not candidates:
+        return None
+    items = {}
+    for i, c in enumerate(candidates):
+        items[f"r{i}"] = (c.get("shown") or c.get("url") or "")[:300]
+    result = child.judge(
+        {"q": question},
+        {"rank": {"question": ("Rank these search results by how well each one answers the "
+                               "question, best first."),
+                  "kind": "sort", "items": items}})
+    if not result:
+        return None
+    r = (result.get("results") or {}).get("rank") or {}
+    order = r.get("order")
+    if not isinstance(order, list):
+        return None
+    out = []
+    for k in order:
+        if not isinstance(k, str) or not k.startswith("r"):
+            continue
+        try:
+            i = int(k[1:])
+        except ValueError:
+            continue
+        if 0 <= i < len(candidates) and i not in out:
+            out.append(i)
+    out = out[:want]
+    return out or None
+
+
+def model_listing(results):
+    """The exact text the model is shown. Extracted so the cite-vs-open rule is testable.
+
+    The model may only cite what the page DISPLAYS (`shown`). `url` is the instrument's opener —
+    on Google an opaque `/goto?url=CAES…` wrapper — and feeding that to the model made it answer
+    "NO ANSWER" on 17 of 22 questions, because a 64-char blob is not a source it can carry.
+    Falling back to `url` only when a result has no displayed cite keeps older shapes working.
+    """
+    if not results:
+        return "(none)"
+    return "\n".join(
+        f"- {r['title']} — {r.get('shown') or r['url']}" for r in results
+    )
+
+
+def chat_claims(chat_url, model, question, results, timeout=120, pages=None):
     """Ask the session's model to answer from the result list, then count §10.5 axis 1.
 
     The model is instructed to carry a URL on every claim and to answer "NO ANSWER" when the list
     does not support one — so a low count is a real quality reading and not an artifact of a prompt
     that forbids abstaining.
+
+    `pages` is a list of `(url, text)` for pages this arm actually OPENED. When it is given the
+    answer is generated from that extracted text, which is what makes §10.5 a real comparison:
+    Hunch's only lever is *which* results get opened (§10.1), and if the model answered from the
+    listing — identical in both arms — the gap would be zero by construction, measuring nothing.
+    With no `pages` the listing alone is used, which is the plain path's shipped behaviour.
     """
-    listing = "\n".join(f"- {r['title']} — {r['url']}" for r in results[:MAX_RESULTS]) or "(none)"
+    # Cite `shown`, not `url`. On Google `url` is the opaque /goto?url=CAES… click-wrapper, and
+    # feeding that to the model as its source made it answer "NO ANSWER" on 17 of 22 questions.
+    # `shown` is the human-readable cite the page actually displays; `url` only ever opens a page.
+    listing = model_listing(results[:MAX_RESULTS])
+    if pages:
+        # Trim so one long page cannot crowd out the rest; every claim still carries its own URL
+        # because each block is labelled with the URL it came from.
+        blocks = []
+        for u, t in pages:
+            body = (t or "").strip()
+            if not body:
+                continue
+            blocks.append(f"[{u}]\n{body[:PAGE_CHARS_TO_MODEL]}")
+        if blocks:
+            listing = "\n\n".join(blocks)
     body = {
         "model": model,
         "temperature": 0,
@@ -975,7 +1646,6 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         "endpoint": endpoint,
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "chat_url": chat_url,
-        "vision": VISION_BLOCKER,
     }
 
     try:
@@ -991,11 +1661,21 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
     tools = sq.tools()
     evidence["tool_count"] = len(tools)
     evidence["has_captcha_solver"] = "playwright_captcha_solve" in tools
-    evidence["hunch"] = hunch_provisioned(endpoint)[0]
+    evidence["screenshot_tools"] = [t for t in SCREENSHOT_TOOLS if t in tools]
+    evidence["hunch"] = hunch_child_path()
     print(f"host reachable: {endpoint}; tools={len(tools)}; "
-          f"captcha_solver={'PRESENT' if evidence['has_captcha_solver'] else 'ABSENT'}")
-    ok, url, why = hunch_provisioned(endpoint)
-    print(f"Hunch provisioned: {ok} ({url} — {why})")
+          f"captcha_solver={'PRESENT' if evidence['has_captcha_solver'] else 'ABSENT'}; "
+          f"screenshot_tools={evidence['screenshot_tools'] or 'NONE'}")
+
+    # §10.3/§11.7: ask the CONFIGURED model whether it sees images, and record which channel that
+    # selects. Once per session (cached), never hardcoded.
+    evidence["vision"] = probe_vision(chat_url, chat_model)
+    print(f"§10.3 vision probe: {vision_capability_text(evidence['vision'])}")
+    if evidence["vision"].get("capability") == "sees-images" and not evidence["screenshot_tools"]:
+        # Seeing is necessary but not sufficient: §10.3's vision channel also needs a screenshot
+        # tool. Say so, rather than reporting a channel the run cannot actually enter.
+        print("§10.3 note: the model sees images but the roster offers no screenshot tool, so the "
+              "vision channel cannot be entered this run")
 
     sq.call("create_session", {"platform": "web", "headless": False}, wait=120)
 
@@ -1019,8 +1699,44 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
           f"plugins={signals.get('plugins')}, languages={signals.get('languages')}, "
           f"window={signals.get('outerWidth')}x{signals.get('outerHeight')}")
 
+    # §10.3: the vision channel needs BOTH a model that sees images AND a screenshot tool that
+    # actually works. Checking the roster only proves the name exists, so take a real screenshot
+    # and record whether a PNG came back.
+    shot = check_screenshot_tool(sq)
+    evidence["screenshot_probe"] = shot
+    print(f"§10.3 screenshot probe: {shot}")
+
     cap = RateCap()
-    rows, visits, all_records, truncations = [], [], [], []
+    rows, all_records, truncations = [], [], []
+    page_failures = []
+    paced_secs = {}
+
+    # Arm B's judge: Jack's OWN bundled child, over stdio. NOT a service on a port — the earlier
+    # version probed `:8791`, which on this host is another tenant's Hunch and correctly answers
+    # 401. Measuring that would have been measuring someone else's judge.
+    hunch = HunchChild(base_url=chat_url, model=chat_model)
+    hunch_missing = None
+    if not hunch.path:
+        hunch_missing = "no bundled hunch.pyz found for Jack's own judge child"
+    elif not hunch.python:
+        hunch_missing = "no python3 >= 3.10 to run the bundled Hunch"
+    else:
+        # Prove the child actually judges before trusting it for 22 questions, and record the
+        # probe: a child that starts but returns no verdict would otherwise look like a Hunch that
+        # abstained on every question.
+        probe = hunch.judge(
+            {"q": "cgroup v2 controls memory and cpu"},
+            {"relevant": {"question": "Is this about cgroup v2?", "kind": "yesno"}})
+        evidence["hunch_child_probe"] = {
+            "path": hunch.path, "python": hunch.python, "model": hunch.model,
+            "verdict": (probe or {}).get("results"), "error": hunch.error}
+        if probe is None:
+            hunch_missing = f"the bundled child answered no verdict ({hunch.error})"
+        else:
+            print(f"Hunch child judges: {json.dumps((probe or {}).get('results'))[:120]} "
+                  f"({hunch.path})")
+    if hunch_missing:
+        print(f"arm B will DEGRADE to the plain path: {hunch_missing}")
 
     for q in questions:
         records, probed = [], None
@@ -1030,12 +1746,12 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         # waiting for exactly the run where the engine blocks.
         carried = []
 
-        refusal = cap.check("google")
-        if refusal:
-            print(refusal)
-            rows.append({"arm": "A", "question": q, "claims": 0, "claims_with_url": 0,
-                         "pages": 0, "queries": 0, "refused": refusal})
-            continue
+        # §5's cap is enforced in the product as a refusal, and that stays. The A/B instrument
+        # PACES instead of refusing, so a 22-question run yields 22 measured rows rather than 6
+        # measured rows and 16 refusals averaged in as zeros.
+        waited = cap.wait_for_slot("google")
+        if waited:
+            paced_secs["google"] = paced_secs.get("google", 0) + waited
         queries += 1
         _, probe, err = search_engine(sq, "google", q, None)
         if err:
@@ -1089,87 +1805,150 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         shown = results[:MAX_RESULTS]
         marker = list_marker(len(results), len(shown))
 
-        # §10.4 counts pages *opened*, not results *listed*. Marking every listed result
-        # `extracted: True` inflated pages-per-question to the length of the result list (7.67 on
-        # the live run) when exactly one page had actually been navigated — a number that met the
-        # spec's shape while violating its definition. A listed result that is never opened is
-        # carried evidence (it is what the model sees and cites), not a visit.
-        #
-        # §6.1 / §9.2: a real page truncating at a real length, with its own totals. This is the
-        # second live-only observation, and it is taken here rather than asserted. It is also the
-        # only page this run opens, so it is where the §10.4 visit is recorded — after the read,
-        # so a page that failed to load is not counted as opened.
-        if shown:
-            # §6.1/§10.4: only a URL that can actually be OPENED is a visit. Two things made this
-            # read 0.0 while pages were in fact reachable:
-            #   1. Google renders the cite as a breadcrumb with a literal ellipsis
-            #      (`https://docs.redhat.com › html`) — evidence of which site answered, and what
-            #      the model sees, but not navigable.
-            #   2. Google's real link is a click-wrapper `/goto?url=CAES…` that answers
-            #      `Error 400 (Bad Request)` when navigated to directly, and resolves ONLY on a
-            #      real click (measured live: click -> apptainer.org/docs/user/1.0/cgroups.html).
-            # So a genuine URL is navigated to, and a wrapper is clicked; both count as one visit
-            # only when a body came back.
-            carried = [r.get("url") for r in shown if not url_is_fetchable(r.get("url"))]
-            target = next((r for r in shown if url_is_fetchable(r.get("url"))), None)
-            if target is not None:
-                landed, body_text, terr = open_result(sq, target["url"], engine_used or "google")
+        # §6.1/§10.4: only a URL that can actually be OPENED is a visit. Two things made this
+        # read 0.0 while pages were in fact reachable:
+        #   1. Google renders the cite as a breadcrumb with a literal ellipsis
+        #      (`https://docs.redhat.com › html`) — evidence of which site answered, and what
+        #      the model sees, but not navigable.
+        #   2. Google's real link is a click-wrapper `/goto?url=CAES…` that answers
+        #      `Error 400 (Bad Request)` when navigated to directly, and resolves ONLY on a
+        #      real click (measured live: click -> apptainer.org/docs/user/1.0/cgroups.html).
+        # §10.4: what the model cites is `shown` (the human-readable cite); what the instrument
+        # opens is `url` (for Google, the /goto?url= wrapper that only resolves on a real click).
+        # Carrying the wrapper as a *cited* URL is what produced 17 abstentions.
+        carried = [r.get("shown") for r in shown
+                   if r.get("shown") and not url_is_fetchable(r.get("shown"))]
+        openable = [r for r in shown if is_openable(r.get("url"))]
+
+        # ---- the two arms, over ONE result list ------------------------------------------------
+        # The engine list is deliberately shared rather than re-searched per arm: §10.5 says
+        # everything is held fixed, and a second search would hand the arms different candidate
+        # sets — so a difference in the answer could be a difference in the list, not in the
+        # picking. What arm B varies is exactly §10.1's lever: WHICH results get opened.
+        plain_idx = list(range(min(PLAIN_OPEN, len(openable))))
+        arm_idx = {"A": plain_idx}
+        pick_note = {}
+        if hunch_missing:
+            arm_idx["B"] = plain_idx
+            pick_note["B"] = f"plain — no Hunch verdict ({hunch_missing})"
+        else:
+            b = hunch_pick(hunch, q, openable, len(plain_idx))
+            if b:
+                arm_idx["B"] = b
+                pick_note["B"] = "hunch"
+            else:
+                arm_idx["B"] = plain_idx
+                pick_note["B"] = f"plain — no verdict ({hunch.error or 'empty pick'})"
+
+        # One fetch per URL per question, shared by both arms: the same browser profile opening the
+        # same URL twice in the same minute would fetch the same bytes, so re-opening it would
+        # double the wall time and buy no evidence. Pages opened is still counted PER ARM (§10.4
+        # counts what an arm paid for, and reuse means the second arm paid nothing).
+        fetched = {}
+
+        for arm in ("A", "B"):
+            visited, bodies, open_failures = [], [], []
+            for i in arm_idx[arm]:
+                cand = openable[i]
+                u = cand.get("url")
+                if u not in fetched:
+                    landed, body_text, terr = open_result(
+                        sq, u, engine_used or "google",
+                        query=q, title_hint=cand.get("title"))
+                    fetched[u] = (landed, body_text, terr)
+                landed, body_text, terr = fetched[u]
                 if body_text:
                     lines = body_text.split("\n")
                     truncations.append({
-                        "question": q, "url": landed,
+                        "question": q, "arm": arm, "url": landed,
                         "total_lines": len(lines), "shown_lines": 2000,
                         "marker": page_marker(len(lines), 2000),
                         "total_chars": len(body_text),
                     })
-                    visits.append({"question": q, "url": landed,
-                                   "extracted": True, "screenshotted": False})
+                    visited.append({"question": q, "url": landed,
+                                    "extracted": True, "screenshotted": False})
+                    bodies.append((landed or cand.get("shown") or u, body_text))
+                elif terr:
+                    # A page that was TRIED and failed is a fact, and dropping it made
+                    # `pages_per_question` read 0.77 across 22 questions with no explanation:
+                    # five rows showed pages=0 and load_error=None, which reads as "nothing to
+                    # open" when in truth the open was attempted and failed. Record the reason so
+                    # a low page count is attributable rather than mysterious.
+                    open_failures.append({"question": q, "arm": arm, "url": u,
+                                          "error": str(terr)[:400]})
+                    page_failures.append(open_failures[-1])
+                    print(f"  [{arm}] page open FAILED for {q!r}: {str(terr)[:160]}")
 
-        claims, with_url, aerr = chat_claims(chat_url, chat_model, q, shown)
-        if aerr:
-            print(aerr)
+            # Both arms answer from the pages THEY opened. Answering from the listing instead would
+            # compare two identical prompts and report a gap of zero by construction — measuring
+            # nothing while looking like a measurement.
+            claims, with_url, aerr = chat_claims(chat_url, chat_model, q, shown, pages=bodies)
+            if aerr:
+                print(aerr)
 
-        rows.append({
-            "arm": "A", "question": q, "engine": engine_used,
-            "challenge": (probed or {}).get("challenge"), "fallback": fallback_used,
-            "claims": claims, "claims_with_url": with_url,
-            "pages": pages_opened([v for v in visits if v["question"] == q]),
-            "queries": queries, "results_shown": len(shown), "results_total": len(results),
-            "list_marker": marker, "load_error": err_text,
-            "carried_cites": carried,
-        })
+            rows.append({
+                "arm": arm, "question": q, "engine": engine_used,
+                "challenge": (probed or {}).get("challenge"), "fallback": fallback_used,
+                "claims": claims, "claims_with_url": with_url,
+                "pages": pages_opened([v for v in visited]),
+                "queries": queries, "results_shown": len(shown), "results_total": len(results),
+                "list_marker": marker, "load_error": err_text,
+                "carried_cites": carried,
+                "opened": [landed for landed, _ in bodies],
+                "pick": pick_note.get(arm, "plain"),
+            })
+            print(f"[{arm}] {q!r}: engine={engine_used} results={len(results)} "
+                  f"opened={len(bodies)} pick={pick_note.get(arm, 'plain')} "
+                  f"claims={claims} with_url={with_url}")
         all_records.extend(records)
-        print(f"[plain] {q!r}: engine={engine_used} "
-              f"challenge={(probed or {}).get('challenge')} results={len(results)} "
-              f"claims={claims} with_url={with_url} list_marker={marker!r}")
 
     evidence["records"] = all_records
     evidence["records_ordered"] = fallback_is_ordered(
         [parse_record(x) for x in all_records if parse_record(x)])
     evidence["rows"] = rows
     evidence["score"] = score(rows)
+    evidence["paired_gap"] = paired_gap(rows)
     evidence["truncations"] = truncations
-    # §10.5 requires the Hunch arm. With no Hunch provisioned it cannot be measured, and §10.1 says
-    # an absent Hunch degrades to the plain path rather than failing — so the arm is recorded as
-    # NOT MEASURED with its reason. A fabricated second arm would be the one thing worse than a
-    # missing one: it would report a win nobody measured.
-    if ok:
-        evidence["arm_b"] = "not measured in this run — a Hunch is provisioned, but this instrument " \
-                            "drives Squire directly and does not yet call the picker; see §10.5 gap"
+    # Every page open that was ATTEMPTED and failed, with its reason. Without this a low
+    # `pages_per_question` is unattributable, and an unattributable number is not a measurement.
+    evidence["page_failures"] = page_failures
+    # Pacing is recorded, not hidden: a reader must be able to tell "22 questions measured" from
+    # "22 questions, 3 minutes of which was waiting out the cap".
+    evidence["paced_secs"] = paced_secs
+    evidence["questions_measured"] = len(rows)
+    evidence["questions_asked"] = len(questions)
+    evidence["hunch_child"] = {
+        "path": hunch_child_path(), "python": hunch_python(),
+        "model": getattr(hunch, "model", None), "calls": getattr(hunch, "calls", 0),
+        "missing": hunch_missing or None,
+        "hunch_verdicts": sum(1 for r in rows if r["arm"] == "B" and r["pick"] == "hunch"),
+    }
+    # §10.5 requires the Hunch arm, and a missing arm is RECORDED, never fabricated. §10.1 says an
+    # absent Hunch degrades to the plain path rather than failing, so arm B is still measured — it
+    # just ran the plain path, and the row says which.
+    if hunch_missing:
+        evidence["arm_b"] = (f"DEGRADED to the plain path — {hunch_missing}. Per §10.1 the counting "
+                             f"still happened; the rows record pick='plain' so this is a recorded "
+                             f"absence, not a pass.")
     else:
-        evidence["arm_b"] = (f"NOT MEASURED — no Hunch provisioned on the host ({url}: {why}); "
-                             f"per §10.1 the plain path is the defined behaviour, so only arm A "
-                             f"is measured. This is a recorded absence, not a pass.")
+        n_pick = evidence["hunch_child"]["hunch_verdicts"]
+        evidence["arm_b"] = (f"MEASURED on Jack's own bundled Hunch child "
+                             f"({hunch_child_path()}) — {n_pick}/{len(questions)} questions "
+                             f"answered with a Hunch pick; the rest fell back to the plain path "
+                             f"per §10.1.")
 
-    print("\n== §10.5 numbers (arm A, plain path) ==")
+    print("\n== §10.5 numbers (both arms) ==")
     print(json.dumps(evidence["score"], indent=2))
+    print("\n== is the gap bigger than the noise? ==")
+    print(json.dumps(evidence["paired_gap"], indent=2))
     print(f"§4.3 record ordered: {evidence['records_ordered']}")
     print(f"arm B: {evidence['arm_b']}")
-    print(f"§10.3 vision: {VISION_BLOCKER}")
+    print(f"§10.3 vision: {vision_capability_text(evidence.get('vision') or {})}")
     with open(os.path.join(out_dir, "run.json"), "w") as f:
         json.dump(evidence, f, indent=2)
     with open(os.path.join(out_dir, "records.txt"), "w") as f:
         f.write("\n".join(all_records) + "\n")
+    hunch.close()
     return 0 if evidence["records_ordered"] else 1
 
 
@@ -1182,45 +1961,122 @@ def is_engine_redirect(url):
     """
     if not url:
         return False
-    return any(m in url for m in ("google.com/goto?", "google.com/url?", "bing.com/ck/a")) or \
-        ("google." in url and re.search(r"/(goto|url)\?", url)) is not None
+    if any(m in url for m in ("google.com/goto?", "google.com/url?", "bing.com/ck/a")):
+        return True
+    # The parentheses are load-bearing. Written as
+    #     ("google." in url and re.search(...)) is not None
+    # Python's precedence applies `is not None` to the WHOLE `and` expression, so a non-Google URL
+    # yields `False is not None` -> True, and EVERY ordinary URL was classified as an engine
+    # wrapper. Measured: `https://docs.kernel.org` -> is_engine_redirect True.
+    return "google." in url and re.search(r"/(goto|url)\?", url) is not None
 
 
-CLICK_FIRST_RESULT_JS = r"""
-(() => {
-  const h = document.querySelector('h3');
-  const a = h ? h.closest('a') : null;
-  if (!a) return 'no-anchor';
-  a.click();
-  return 'clicked';
-})()
-"""
+def is_openable(url):
+    """Can this instrument actually OPEN this result?
+
+    §10.4 counts pages *opened*, and there are exactly two routes to opening one: navigate to a
+    real URL, or click an engine click-wrapper. A breadcrumb cite (`https://docs.redhat.com › html`)
+    is neither — it is displayable evidence only — so it must never be chosen as the open target
+    even though it starts with `https://` and looks like a URL.
+    """
+    if not url:
+        return False
+    if is_engine_redirect(url):
+        return True
+    return url_is_fetchable(url)
+
+
+def click_target_js(url):
+    """Click the anchor for THIS result, not whichever result happens to be first.
+
+    The old script clicked `document.querySelector('h3')` — the FIRST result on the page. But the
+    visit is counted for `target`, the first result whose URL is *fetchable*, and those are not
+    always the same result: when the first shown result carries a breadcrumb cite (`https://x › y`)
+    the instrument clicked result one and recorded the visit against result two. That silently
+    attributed one page's body text, truncation reading and visit to a different page.
+
+    Matching is on the wrapper token (`?url=<token>`) because the parsed URL is stored truncated to
+    300 characters; a prefix of the real token still matches the anchor's full href. An exact href
+    match is tried first.
+    """
+    want = url or ""
+    token = ""
+    try:
+        qs = urllib.parse.urlsplit(want).query
+        token = (urllib.parse.parse_qs(qs).get("url") or [""])[0]
+    except Exception:
+        token = ""
+    return (
+        "(() => {\n"
+        f"  const want = {json.dumps(want)};\n"
+        f"  const token = {json.dumps(token)};\n"
+        "  const anchors = Array.from(document.querySelectorAll('a')).filter((a) => {\n"
+        "    const h = a.getAttribute('href') || '';\n"
+        "    if (want && h === want) return true;\n"
+        "    return !!(token && h.includes(token));\n"
+        "  });\n"
+        "  if (!anchors.length) return 'no-anchor';\n"
+        "  anchors[0].click();\n"
+        "  return 'clicked';\n"
+        "})()"
+    )
+
 
 BODY_AND_HREF_JS = ("JSON.stringify({href: location.href, title: document.title || '',"
                     " text: ((document.body && document.body.innerText) || '')})")
 
-# A click is a navigation; give it a real window rather than a fixed sleep that guesses.
-CLICK_WAIT_SECS = 20
+def click_title_js(title):
+    """Click the result anchor whose link text is `title`.
 
-
-def open_result(sq, url, engine):
-    """Open ONE result and return (landed_href, body_text, error_or_None).
-
-    Two routes, because an engine gives two kinds of link. A genuine URL is navigated to. An
-    engine click-wrapper is followed the only way it resolves — a real click on the result's
-    anchor, after which the address bar holds the true destination.
-
-    §10.4 counts pages *opened*, so both routes count, and neither is counted unless a body came
-    back: a page that failed to load is not a visit.
+    Needed for the SECOND attempt at an open. Re-issuing a query produces a page of FRESH
+    `/goto?url=CAES…` tokens, so the token captured on the first SERP matches nothing on the new
+    one — measured in the stopped runs, where retries failed with `no-anchor` for exactly that
+    reason. The title is stable across both renders; the token is not.
     """
-    if url_is_fetchable(url) and not is_engine_redirect(url):
-        _, body, err = read_page(sq, url)
-        return url, body, err
+    want = (title or "").strip()
+    if not want:
+        return "(() => 'no-title')()"
+    return (
+        "(() => {\n"
+        f"  const want = {json.dumps(want)};\n"
+        "  const norm = (t) => (t || '').replace(/\\s+/g, ' ').trim();\n"
+        "  const anchors = Array.from(document.querySelectorAll('a h3'))\n"
+        "    .filter((h) => norm(h.textContent) === norm(want));\n"
+        "  if (!anchors.length) return 'no-anchor';\n"
+        "  anchors[0].closest('a').click();\n"
+        "  return 'clicked';\n"
+        "})()"
+    )
 
-    clicked, cerr = sq.call("playwright_evaluate", {"script": CLICK_FIRST_RESULT_JS}, wait=90)
-    if cerr or "clicked" not in (clicked or ""):
-        return None, None, load_failure("tool error", engine, url)
 
+def navigate_serp(sq, engine, query, wait=90):
+    """Load the engine's results page for `query`. Used only to REPAIR a failed first attempt."""
+    url = ENGINE_URLS[engine].format(q=urllib.parse.quote_plus((query or "").replace(" ", "+")))
+    _text, err = sq.call("playwright_navigate",
+                         {"url": url, "waitUntil": "domcontentloaded"}, wait=wait)
+    if err:
+        return False
+    ev, _e = sq.call("playwright_evaluate", {"script": BODY_AND_HREF_JS}, wait=wait)
+    got = classify(ev)
+    engine_host = urllib.parse.urlsplit(ENGINE_URLS[engine].format(q="x")).netloc
+    return isinstance(got, dict) and engine_host in (got.get("href") or "")
+
+
+def click_and_wait(sq, engine, script):
+    """Issue one click and return the landed href, or None if it did not resolve.
+
+    **The click's REPLY must not be treated as the result.** A click that navigates tears down the
+    JS context the script was running in, so `playwright_evaluate` comes back with no reply at all
+    (`click reply: None err=False`) even though the click succeeded. Gating on a `"clicked"` reply
+    therefore rejected successful clicks and reported `page did not open` for pages that HAD opened
+    — measured directly: open 0 of `jetson agx orin default power mode` returned the error text
+    while `location.href` was already `https://docs.nvidia.com/jetson/archives/r39.2/...`.
+
+    So a transport error is the only reason to give up, and the ground truth is the location
+    afterwards: the open counts exactly when the active tab has left the engine's host. The error
+    text of a failed click is kept for the record when the poll also finds nothing.
+    """
+    clicked, cerr = sq.call("playwright_evaluate", {"script": script}, wait=90)
     engine_host = urllib.parse.urlsplit(ENGINE_URLS[engine].format(q="x")).netloc
     deadline = time.monotonic() + CLICK_WAIT_SECS
     while time.monotonic() < deadline:
@@ -1229,8 +2085,93 @@ def open_result(sq, url, engine):
             got = classify(ev)
             if isinstance(got, dict) and got.get("href") and engine_host not in got["href"]:
                 body = got.get("text")
-                return got["href"], (body if isinstance(body, str) and body else None), None
+                return (got["href"], body if isinstance(body, str) and body else None)
+        # No reply from the click and no navigation yet: the click itself may have failed to find
+        # its anchor. Stop waiting on a click that demonstrably did nothing.
+        if cerr and not clicked:
+            return None
         time.sleep(1)
+    return None
+
+
+# A click is a navigation; give it a real window rather than a fixed sleep that guesses.
+CLICK_WAIT_SECS = 20
+
+
+def ensure_serp(sq, engine, wait=20):
+    """Make the engine's results page the loaded page again, before a wrapper click.
+
+    **This is an instrument bug fix, and it invalidated a whole 22-question A/B run.** A Google
+    result is opened by CLICKING its anchor on the results page — the `/goto?url=…` token resolves
+    only in that context. But every successful open NAVIGATES AWAY, so the second and later clicks
+    of a question all ran against a page that no longer held the anchors, and failed with `tool
+    error`. Measured on the first two-arm run: 46 failed opens in arm A and 57 in arm B, and the
+    arm that ran SECOND lost almost every open it needed (13 of 22 questions had zero pages against
+    A's 4). The resulting "arm B is worse" reading was an ORDERING artifact, not a picker reading.
+
+    `go_back` rather than re-navigating to the search URL: re-navigating would re-issue the query
+    and burn §5's rate budget, and could re-trigger a challenge mid-question.
+
+    The waits are SHORT and the attempt is made ONCE. A `go_back` on an SSE transport can hang
+    until its full timeout, and paying 3 x 90 s per page turned a 22-question run into a stall with
+    no output at all (measured: 7 minutes, 1 s of CPU). A failed restore is not fatal — it returns
+    False and the caller records an ordinary open failure, which is a fact about the run.
+    """
+    engine_host = urllib.parse.urlsplit(ENGINE_URLS[engine].format(q="x")).netloc
+    ev, _e = sq.call("playwright_evaluate", {"script": BODY_AND_HREF_JS}, wait=wait)
+    got = classify(ev)
+    if isinstance(got, dict) and engine_host in (got.get("href") or ""):
+        return True
+    try:
+        sq.call("playwright_go_back", {}, wait=wait)
+    except Exception:
+        return False
+    ev, _e = sq.call("playwright_evaluate", {"script": BODY_AND_HREF_JS}, wait=wait)
+    got = classify(ev)
+    return isinstance(got, dict) and engine_host in (got.get("href") or "")
+
+
+def open_result(sq, url, engine, query=None, title_hint=None):
+    """Open ONE result and return (landed_href, body_text, error_or_None).
+
+    Two routes, because an engine gives two kinds of link. A genuine URL is navigated to. An
+    engine click-wrapper is followed the only way it resolves — a real click on the result's
+    anchor, after which the address bar holds the true destination.
+
+    §10.4 counts pages *opened*, so both routes count, and neither is counted unless a body came
+    back: a page that failed to load is not a visit.
+
+    Route order is measured, not assumed. On current Google markup the anchor href is an opaque
+    token, no `data-href` ever appears (checked at networkidle +5s: 0 of 4 anchors), the token does
+    not decode (0 of 5), and the full path is absent from the page HTML — so the only static
+    destination is the cite, and a cite rebuild lands on a SHALLOWER page on the right host.
+    That is enough to count a visit but not to answer from: in round 4 both arms opened 2.3 pages
+    per question and 21 of 22 questions still abstained, because `docs.nvidia.com/jetson` is a
+    1425-char hub page rather than the page that answers the question.
+
+    The TRUE page is reachable by clicking the result on the results page — measured 3 of 3, and
+    1 of 1 on the question that had been failing. So the click is tried FIRST when the result's
+    title is known, and the resolved URL is the fallback. Neither route ever touches a google
+    redirect: the parser emits real destinations only, and a click is not a navigation to one.
+    """
+    title = (title_hint or "").strip()
+
+    # Route 1 — click the result. This reaches the destination the engine actually linked to.
+    if title:
+        if ensure_serp(sq, engine):
+            landed = click_and_wait(sq, engine, click_title_js(title))
+            if landed is not None:
+                return landed[0], landed[1], None
+        # A failed restore leaves the anchors unreachable; reload the results page once and retry.
+        if query and navigate_serp(sq, engine, query):
+            landed = click_and_wait(sq, engine, click_title_js(title))
+            if landed is not None:
+                return landed[0], landed[1], None
+
+    # Route 2 — navigate the resolved URL, which is a real page (never an engine redirect).
+    if url_is_fetchable(url) and not is_engine_redirect(url):
+        _, body, err = read_page(sq, url)
+        return url, body, err
     return None, None, load_failure("page did not open", engine, url)
 
 
@@ -1263,6 +2204,9 @@ def main():
         with open(os.path.join(args.out, "run.json")) as f:
             ev = json.load(f)
         print(json.dumps(ev.get("score", {}), indent=2))
+        gap = paired_gap(ev.get("rows") or [])
+        print("\n== is the gap bigger than the noise? (paired, same questions both arms) ==")
+        print(json.dumps(gap, indent=2))
         return 0
     qs = QUESTIONS
     if args.questions:

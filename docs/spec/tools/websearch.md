@@ -761,7 +761,7 @@ about Squire's API, not about the removed code.
 | §10.3 page screenshot tool | **absent** | §11.7 — only `appium_screenshot` / `appium_element_screenshot` |
 | §10.3 screenshots charged to the §5 pace budget | **absent** — depends on §5, which is also absent | — |
 | §10.4 the page-opened unit | **defined here, not implemented** | this page; unit-testable without a browser (§9.1) |
-| §10.5 A/B recorded on the issue | **not yet run** — needs the live Jetson run | #555 done-when (10), (11) |
+| §10.5 A/B recorded on the issue | **RUN — no measured difference** — arm A (plain) 0.852 answer quality at 2.27 pages/question; arm B (Hunch) 0.714 at 1.86 pages/question; paired mean gap +0.034, t=0.70, 2 wins / 2 losses / 18 ties, sign test p=1.0. 44/44 rows, **0 failed opens**, 105 page opens, **0 google redirects among them**, 98% landing on a path deeper than the origin (median body 4.6k chars). The gap is inside the noise at n=22, so neither a win nor a loss is established and this does **not** satisfy done-when (10)/(11) on its own. Vision sub-case **not** run (§10.3 has no probe in the product; the instrument's own vision probe passes, but no image-only question was asked). Instrument: `conformance/ab/websearch-555/run_ab.py`, run `results/twoarm4` on the Jetson with Jack's own bundled Hunch child | #555 done-when (10), (11) |
 
 **No conformance fixture pins the current behaviour, deliberately.** A fixture recording today's
 SearXNG shapes would encode the very defects §6.1 and §11.5 name as expected output. The fixture that

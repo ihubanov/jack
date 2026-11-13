@@ -1025,11 +1025,25 @@ impl SquireHost {
            outerHeight: window.outerHeight || 0 })"
     }
 
-    /// The extraction expression: the result anchors' link text and resolved URLs.
+    /// The extraction expression: each result's link text plus every place its destination might
+    /// live, so the choice is made in Rust and not guessed in JS.
+    ///
+    /// Measured on live Google markup through Squire: the anchor's `href` IS the redirect wrapper
+    /// (`/goto?url=CAES…`), no anchor carries `data-href`, and the token is an opaque protobuf blob
+    /// that does not decode to a URL (0 of 5). The readable destination is the `<cite>` breadcrumb.
+    /// So this reports all three candidates and [`resolve_result_url`] decides — the previous
+    /// expression returned `href` alone, which is how wrappers reached the result list.
     #[cfg(feature = "webfetch")]
     fn hits_expression() -> &'static str {
-        "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => ({ \
-          title: h.textContent || '', url: (h.closest('a') || {}).href || '' }))"
+        "Array.from(document.querySelectorAll('a h3')).slice(0, 200).map(h => { \
+          const a = h.closest('a'); \
+          const block = h.closest('div[data-ved], div.N54PNb, div.g, li.b_algo, div.b_algo'); \
+          const cite = block ? block.querySelector('cite') : null; \
+          return { \
+            title: h.textContent || '', \
+            href: (a && a.href) || '', \
+            dataHref: (a && (a.getAttribute('data-href') || (a.dataset && a.dataset.href))) || '', \
+            cite: cite ? (cite.innerText || '') : '' }; })"
     }
 }
 
@@ -1487,6 +1501,169 @@ impl BrowserHost for SquireHost {
     }
 }
 
+/// Is this an engine's own click-wrapper rather than a destination?
+///
+/// Measured on live Google markup: a result anchor's `href` is `/goto?url=CAES…` — an opaque
+/// protobuf token that resolves only through a real click. Navigating to it yields a 400.
+///
+/// Both forms must be recognised, because the two ways of reading an anchor report it differently:
+/// `getAttribute('href')` returns the SITE-RELATIVE `/goto?url=…` (what a captured-page fixture
+/// holds), while the `a.href` property returns it absolute against the search origin. A check that
+/// only matched `google.` would let every relative wrapper through — measured: the captured
+/// fixture's 10 rows are all relative, so an absolute-only check reported 0 wrappers in a page
+/// where every row is one.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+pub fn is_engine_wrapper(url: &str) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("bing.com/ck/a") {
+        return true;
+    }
+    // Site-relative: the wrapper as an attribute reports it, with no host to test.
+    let relative = lower.starts_with("/goto?") || lower.starts_with("/url?");
+    if relative {
+        return true;
+    }
+    let google = lower.contains("google.");
+    google && (lower.contains("/goto?") || lower.contains("/url?"))
+}
+
+/// The destination carried in a wrapper's `url=`/`q=` parameter, if it is a real http(s) URL.
+///
+/// Measured: on current Google markup this yields nothing — the token is an opaque protobuf blob
+/// (`CAES…` = `08 01 12`), not base64-of-URL, and 0 of 5 sampled tokens decoded to a URL. The
+/// route is kept because older markup (`/url?q=https://…`) does carry a plain URL, and a decode
+/// that works must not be thrown away; it is simply not relied on.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+pub fn wrapper_param_target(url: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = match pair.split_once('=') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        if name != "url" && name != "q" {
+            continue;
+        }
+        let decoded = percent_decode(value);
+        if is_absolute_http(&decoded) && !is_engine_wrapper(&decoded) {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn is_absolute_http(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Percent-decode, because a wrapper's `q=` is URL-encoded (`https%3A%2F%2F…`).
+///
+/// Operates on BYTES, not `&str` slices: a captured page can percent-encode UTF-8, and slicing a
+/// `&str` at a byte offset that lands inside a multi-byte character panics. Lossy conversion at the
+/// end is correct here — a destination URL that is not valid UTF-8 is not a destination.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Choose the real destination for one extracted row, or `None` when there isn't one.
+///
+/// Order is deliberate, and it is measured against live Google markup rather than assumed:
+///   1. a real external `href`              — the ordinary case on Bing and most engines;
+///   2. a real external `data-href`         — absent on current Google (0 of 10 anchors), but an
+///                                            engine may add it later;
+///   3. the wrapper's `url`/`q` parameter   — oldest markup only; fails on current Google;
+///   4. the `<cite>` breadcrumb's first URL — the ONE thing current Google does provide
+///                                            (`https://github.com › dask › issues`).
+///
+/// A wrapper is never returned: if none of these yields a real URL the row is dropped, because a
+/// hit nobody can open is worse than one fewer hit.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+pub fn resolve_result_url(href: &str, data_href: &str, cite: &str) -> Option<String> {
+    for candidate in [href, data_href] {
+        if is_absolute_http(candidate) && !is_engine_wrapper(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    if is_engine_wrapper(href) {
+        if let Some(target) = wrapper_param_target(href) {
+            return Some(target);
+        }
+    }
+    // The cite is a displayable breadcrumb (`https://github.com › dask › issues`): the `›`
+    // separators stand in for `/`, so the segments rebuild into a real URL on that host. A
+    // trailing `…` means the engine truncated the path, which keeps the rebuild a real page on
+    // the right site rather than an exact hit — measured: the exact destination is NOT in the
+    // page HTML and is only revealed by a real click.
+    if let Some(first) = cite.split_whitespace().next() {
+        if is_absolute_http(first) && !is_engine_wrapper(first) {
+            return Some(rebuild_cite_path(cite, first));
+        }
+    }
+    None
+}
+
+/// Rebuild a cite breadcrumb into a URL: `https://github.com › dask › issues` becomes
+/// `https://github.com/dask/issues`.
+///
+/// The host token is kept verbatim (it is already a valid URL). Segments are appended path-wise;
+/// a segment that is an ellipsis ends the rebuild, because everything past it was truncated and
+/// inventing it would fabricate a page.
+#[must_use]
+#[cfg(any(feature = "webfetch", test))]
+fn rebuild_cite_path(cite: &str, origin: &str) -> String {
+    let mut url = origin.trim_end_matches('/').to_string();
+    let rest = cite.trim().strip_prefix(origin).unwrap_or("").trim();
+    for segment in rest.split('›') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if segment.starts_with('…') || segment.starts_with("...") {
+            break;
+        }
+        url.push('/');
+        // A segment is display text; percent-encode only what cannot appear in a path.
+        for ch in segment.chars() {
+            match ch {
+                ' ' | '?' | '#' | '%' => {
+                    let mut buf = [0u8; 4];
+                    for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                        url.push_str(&format!("%{byte:02X}"));
+                    }
+                }
+                _ => url.push(ch),
+            }
+        }
+    }
+    url
+}
+
 /// The hits out of the extraction expression's result, tolerating either a JSON array or the
 /// string a tool returns.
 #[must_use]
@@ -1506,22 +1683,25 @@ pub fn parse_hits(text: &str) -> Vec<Hit> {
         _ => Vec::new(),
     };
     rows.iter()
-        .map(|row| Hit {
-            title: row
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            url: row
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            snippet: row
-                .get("snippet")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+        .filter_map(|row| {
+            let field = |name: &str| {
+                row.get(name)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            // `url` is still honoured for a row that already carries a resolved destination (the
+            // shape older callers and tests use); the three candidate fields are what the current
+            // extraction expression reports.
+            let url = match field("url") {
+                url if is_absolute_http(&url) && !is_engine_wrapper(&url) => url,
+                _ => resolve_result_url(&field("href"), &field("dataHref"), &field("cite"))?,
+            };
+            Some(Hit {
+                title: field("title"),
+                url,
+                snippet: field("snippet"),
+            })
         })
         .filter(|hit| !hit.url.is_empty())
         .collect()
@@ -2124,6 +2304,112 @@ mod tests {
         assert_eq!(parsed[0].title, "Rust releases");
         assert_eq!(parsed[0].url, "https://blog.rust-lang.org/releases");
         assert!(parse_hits("not json").is_empty());
+    }
+
+    #[test]
+    fn a_wrapper_is_recognised_and_never_treated_as_a_destination() {
+        // Measured shapes: current Google `/goto?url=CAES…`, older Google `/url?q=…`, Bing `ck/a`.
+        assert!(is_engine_wrapper(
+            "https://www.google.com/goto?url=CAESbAHEIkXXoQE44TgvwzKQSClJuh6_gEVZuRe4kqfRr"
+        ));
+        assert!(is_engine_wrapper("https://www.google.com/url?q=https%3A%2F%2Fdocs.kernel.org"));
+        assert!(is_engine_wrapper("https://www.bing.com/ck/a?!&&p=abc"));
+        // Real destinations are not wrappers.
+        assert!(!is_engine_wrapper("https://docs.kernel.org/admin-guide/cgroup-v2.html"));
+        assert!(!is_engine_wrapper("https://github.com/dask/distributed/issues/6894"));
+        assert!(!is_engine_wrapper(""));
+    }
+
+    #[test]
+    fn resolution_prefers_a_real_href_then_data_href_then_the_cite() {
+        // 1. A real external href wins outright (Bing and most engines).
+        assert_eq!(
+            resolve_result_url("https://docs.kernel.org/x.html", "", "https://other.org › y"),
+            Some("https://docs.kernel.org/x.html".to_string())
+        );
+        // 2. No usable href, but a real data-href (Google does not emit one today; an engine may).
+        assert_eq!(
+            resolve_result_url(
+                "https://www.google.com/goto?url=CAESbA",
+                "https://man7.org/linux/man-pages/man7/cgroups.7.html",
+                ""
+            ),
+            Some("https://man7.org/linux/man-pages/man7/cgroups.7.html".to_string())
+        );
+        // 3. Old markup whose wrapper carries a plain, encoded destination.
+        assert_eq!(
+            resolve_result_url(
+                "https://www.google.com/url?q=https%3A%2F%2Fdocs.kernel.org%2Fcgroups",
+                "",
+                ""
+            ),
+            Some("https://docs.kernel.org/cgroups".to_string())
+        );
+        // 4. The cite breadcrumb, rebuilt path-wise — the one destination current Google provides.
+        //    `https://docs.kernel.org › cgroups` becomes `https://docs.kernel.org/cgroups`.
+        assert_eq!(
+            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "https://docs.kernel.org › cgroups"),
+            Some("https://docs.kernel.org/cgroups".to_string())
+        );
+        //    A trailing ellipsis means the engine truncated the path: keep the real prefix.
+        assert_eq!(
+            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "https://github.com › issues › …"),
+            Some("https://github.com/issues".to_string())
+        );
+        // 5. Nothing real available: DROP, never fall back to the wrapper.
+        assert_eq!(
+            resolve_result_url("https://www.google.com/goto?url=CAESbA", "", "преди 1 година"),
+            None
+        );
+    }
+
+    /// The whole point of the fix, checked against a page captured live off Google through Squire.
+    ///
+    /// The fixture is real markup, not invented: every anchor's href is an opaque `/goto?url=CAES…`
+    /// token, no anchor carries `data-href`, and the token does not decode (measured 0 of 5). The
+    /// negative assertion below proves that capture is still wrapper-bearing, so this test can fail
+    /// if the fix regresses — a test over an already-clean list would pass while proving nothing.
+    #[test]
+    fn a_captured_google_results_page_never_yields_a_redirect_in_the_result_list() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/tools/google_serp_rows.json"
+        );
+        let raw = std::fs::read_to_string(path).expect("captured fixture must be present");
+        let doc: Value = serde_json::from_str(&raw).expect("fixture must be JSON");
+        let rows = doc.get("rows").and_then(Value::as_array).expect("fixture has rows");
+        assert!(!rows.is_empty(), "fixture must contain captured results");
+
+        // Negative control: the capture really does contain wrappers, so the assertion below has
+        // something to prove. If Google's markup changes, this is what notices.
+        let wrappers_in_capture = rows
+            .iter()
+            .filter(|row| {
+                row.get("href")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_engine_wrapper)
+            })
+            .count();
+        assert!(
+            wrappers_in_capture > 0,
+            "capture holds no wrapper hrefs: the fixture no longer exercises the bug"
+        );
+
+        let parsed = parse_hits(&serde_json::to_string(rows).expect("rows serialize"));
+        assert!(!parsed.is_empty(), "a page of real results must not parse to nothing");
+        for hit in &parsed {
+            assert!(
+                !is_engine_wrapper(&hit.url),
+                "a redirect reached the result list: {}",
+                hit.url
+            );
+            assert!(
+                is_absolute_http(&hit.url),
+                "a result URL must be real http(s): {}",
+                hit.url
+            );
+            assert!(!hit.title.is_empty(), "a hit without a title is not displayable");
+        }
     }
 
     #[test]
