@@ -49,6 +49,7 @@ Modes
 import argparse
 import base64
 import glob
+import inspect
 import json
 import os
 import queue
@@ -897,6 +898,21 @@ def self_test():
           urllib.parse.unquote_plus(engine_url("google", 'x filetype:pdf -site:a.com "b c" '
                                                          'intitle:d before:2024-01-01').split("q=", 1)[1])
           == 'x filetype:pdf -site:a.com "b c" intitle:d before:2024-01-01')
+    # The REPAIR path had its own copy of the encoder, so fixing `engine_url` left
+    # `navigate_serp` still double-encoding — and it only runs on a failed first attempt, so a
+    # green run would never have shown it. Pinned by source inspection because navigate_serp
+    # needs a live browser: if it ever stops delegating, this fails here instead of silently
+    # re-breaking the operator subset on the runs that happen to need a repair.
+    #
+    # Comments and the docstring are stripped before matching. They legitimately DISCUSS the old
+    # bug by name, so matching raw source would fail on the explanation instead of the code — the
+    # check tripped on its own prose the first time it ran.
+    _serp_code = "\n".join(
+        line.split("#", 1)[0] for line in inspect.getsource(navigate_serp).splitlines()
+    )
+    _serp_code = re.sub(r'""".*?"""', "", _serp_code, flags=re.S)
+    check("the repair path REUSES engine_url instead of re-encoding",
+          "engine_url(" in _serp_code and "quote_plus" not in _serp_code)
     check("the engine template is still applied",
           sent.startswith("https://www.google.com/search?q="))
 
@@ -2423,7 +2439,11 @@ def click_title_js(title):
 
 def navigate_serp(sq, engine, query, wait=90):
     """Load the engine's results page for `query`. Used only to REPAIR a failed first attempt."""
-    url = ENGINE_URLS[engine].format(q=urllib.parse.quote_plus((query or "").replace(" ", "+")))
+    # Goes through `engine_url` rather than re-deriving the URL. This line used to build its own
+    # (`quote_plus` over an already `+`-substituted string), which is the double-encoding bug that
+    # voided the operator subset: the repair path would have re-broken a query the primary path had
+    # already fixed, and only on the runs that happen to need a repair — invisible in a green run.
+    url = engine_url(engine, query)
     _text, err = sq.call("playwright_navigate",
                          {"url": url, "waitUntil": "domcontentloaded"}, wait=wait)
     if err:
