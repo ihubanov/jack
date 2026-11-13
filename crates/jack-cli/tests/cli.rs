@@ -303,26 +303,20 @@ fn the_four_refused_commands_refuse_by_name() {
 
 #[test]
 fn the_plugin_surface_refuses_by_name() {
-    // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present)
-    // and REFUSES, naming the operation and what Jack does instead — never accept-and-ignore, never
-    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too — on a top-level
-    // COMMAND with no consuming arm; `agents` consumes it (#158) and a session turn consumes the
-    // roots' other payload kinds (#282, `plugin_payload_kinds_*` below).
+    // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present).
+    // #159/#160 made the STORE verbs act — `install`, `uninstall`, `update`, `list` and the four
+    // `marketplace` children now read and write the config home — so what is left to refuse by name
+    // is the runtime state Jack does not have: `disable`, `enable`, and a manifest-format
+    // `validate`. Those must say so, and say what Jack does instead; never accept-and-ignore.
+    //
+    // `--plugin-dir` still refuses on a top-level COMMAND with no consuming arm; `agents` consumes
+    // it (#158) and a session turn consumes the roots' other payload kinds (#282).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
         vec!["plugin", "disable"],
         vec!["plugin", "enable"],
-        vec!["plugin", "install", "demo"],
-        vec!["plugin", "list"],
-        vec!["plugin", "uninstall", "demo"],
-        vec!["plugin", "update", "demo"],
         vec!["plugin", "validate", "path"],
-        vec!["plugin", "marketplace"],
-        vec!["plugin", "marketplace", "add", "src"],
-        vec!["plugin", "marketplace", "list"],
-        vec!["plugin", "marketplace", "remove", "m"],
-        vec!["plugin", "marketplace", "update"],
         vec!["--plugin-dir", "/tmp/nowhere", "plugin", "list"],
     ] {
         let (code, stdout, err) = run(&args);
@@ -339,6 +333,36 @@ fn the_plugin_surface_refuses_by_name() {
             args.join(" ")
         );
     }
+}
+
+#[test]
+fn the_plugin_store_verbs_act_instead_of_refusing() {
+    // #159/#160: these verbs ACT. An unqualified `install` with nothing subscribed must still
+    // REFUSE — but as a store error naming the fix, not as a "not supported" refusal, because the
+    // difference is "Jack cannot do this" vs "you have not told Jack where to look".
+    let (code, stdout, err) = run_isolated(&["plugin", "install", "widget"]);
+    assert_ne!(code, Some(0), "an unsourced install must refuse");
+    assert_eq!(stdout, "", "a refusal prints nothing to stdout");
+    assert!(
+        err.contains("jack plugin marketplace add"),
+        "the refusal must name the command that fixes it: {err:?}"
+    );
+    assert!(
+        !err.contains("not supported"),
+        "install is supported now; the refusal must be about the missing source: {err:?}"
+    );
+
+    // An empty store LISTS successfully: nothing subscribed, nothing installed, exit 0.
+    let (code, _stdout, err) = run_isolated(&["plugin", "list"]);
+    assert_eq!(code, Some(0), "list acts and succeeds: {err:?}");
+
+    // A bare `marketplace` is a grammar error, not a non-coverage refusal.
+    let (code, _stdout, err) = run_isolated(&["plugin", "marketplace"]);
+    assert_ne!(code, Some(0), "a bare `marketplace` must not succeed");
+    assert!(
+        err.contains("add") || err.contains("subcommand"),
+        "it must name the subcommands: {err:?}"
+    );
 }
 
 /// #158: write one plugin root — manifest + one `agents/<name>.md` (the spec's E2/E3/E4 shape).
