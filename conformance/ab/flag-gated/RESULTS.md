@@ -47,16 +47,31 @@ jack-fold: #339 read-window-kept … tail_tokens=14965 cap=6000
 jack-fold: folded               … older=2 tail=11 tail_tokens=9338 items=6 cap=6000
 ```
 
-The fold **did** happen (`folded older=2`), and the plant was simultaneously **kept**
-(`ask-kept`) and **lifted back over** it (`ask-reseated blocks_above=11`). That is also what the
-tree says: a planted turn becomes a `Pin` (`crates/jack-dynmem/src/thread.rs:688-696`, `text:
-turn_text.to_string() // VERBATIM`) and a pin is recalled verbatim and injected first
-(`Pin::as_recalled()`, `thread.rs:184-193`). So the needle survives the fold in **both** arms:
+The fold **did** happen (`folded older=2`), and the ask machinery kept the ask in flight
+(`ask-kept`) and lifted it back over the fold (`ask-reseated blocks_above=11`).
 
-- **arm A** (gate off): the fold happens, and the ask is reseated above it.
-- **arm B** (gate on): even when the judge says *sufficient* — which permits the fold — the
-  reseat still puts the ask back. The gate has nothing to protect, because the ask was never at
-  risk of being lost.
+**Retraction.** An earlier draft of this file claimed the survival path was pin recall — "a user
+turn becomes a `Pin` and a pin is recalled verbatim (`thread.rs:184-193`)". The run's own counters
+falsify that:
+
+```
+[dynmem] recalled: total=6 pins=0 done=0 inject=0 qexpand=0
+```
+
+**`pins=0` and `inject=0` in every sampled request**, in both the #549 and #456 runs. No pin was
+recalled and nothing from recall was injected, so pin recall is not how the needle reached the
+model. What the log does show carrying it is the ask path (`ask-kept` / `#416 ask-reseated
+blocks_above=11`), with `ask-reseat-skipped reason=unfolded-midturn` on the intermediate turns.
+Whether the needle survives via that reseat or simply sits inside the 11-block tail is **not yet
+established** — and naming it will not be guessed here a second time; it gets read from the
+request that carries the answer before any fixture is redesigned.
+
+What is established regardless, and is enough for the verdict: the control answers the needle
+probe correctly (1.000) while the fold runs, so the gate has nothing to protect in this fixture.
+
+A related, independently observed fact for any #549 re-run: dynmem recall contributes
+`inject=0` here. If the gate's decision consumes "recalled" material that is never injected, the
+arm has nothing to change.
 
 ### A second, independent blocker: the judge does not answer under bench load
 
