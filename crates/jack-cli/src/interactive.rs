@@ -3120,6 +3120,18 @@ pub async fn run_interactive(
         }
     }
 
+    // #329: the fatal cause must REACH the user, not only decide a status. `failed` was read twice —
+    // as the coarse lifecycle label below and as the exit-code switch — so a session that ended
+    // because its terminal died exited 1 with the operator told nothing: the reason this value
+    // exists was carried, formatted, and then dropped on the floor. Print it AFTER leaving the
+    // alternate screen, in the same order as the trust-refusal paths above (#290): a write while the
+    // screen is held lands in the alternate buffer and the restore discards it.
+    if let Some(reason) = failed.as_deref() {
+        drop(screen);
+        crate::sage_node::set_screen_owned(false);
+        eprintln!("error: {reason}");
+    }
+
     // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
     // fail-soft like every other write. The reason is a function of *why* the loop left: a fatal
     // input event is not a quit, and recording it as one would say the human chose to end a session

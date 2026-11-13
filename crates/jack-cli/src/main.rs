@@ -453,6 +453,16 @@ struct Cli {
     #[arg(long = "max-turns", value_name = "n")]
     max_turns: Option<u32>,
 
+    // #329: OPT-IN wall-clock bound on a `-p` run, sibling of `--max-turns` and its twin in
+    // intent: absent — the shipped default — the run is unbounded, so the R5 contract ("Ctrl-C is
+    // the operator's escape", `turn.rs`) and every existing invocation keep the behaviour they
+    // have today. HIDDEN like the other test-only surfaces (#56) because no observation pins it: it
+    // is Jack's own escape for a driven deployment, and an unobserved flag must not enter `--help`
+    // (the §3 surface is pinned). A run that hits the bound is a FAILURE and exits non-zero — an
+    // elapsed deadline is not an answer.
+    #[arg(long = "timeout", value_name = "secs", hide = true)]
+    timeout: Option<u32>,
+
     // #277: the state surface `--max-turns` is read back from, sibling of `--dump-effort`. Hidden,
     // test-only: it proves the flag resolves without a live model.
     #[arg(long = "dump-max-turns", hide = true)]
@@ -1444,7 +1454,16 @@ async fn run(cli: Cli) -> ExitCode {
             None
         };
         if let Some(parent) = parent {
-            let _ = std::fs::create_dir_all(parent);
+            // #329 item 5: the cause must reach the user. Swallowing this leaves every later
+            // `debug::line` write failing with a bare "No such file or directory" and no statement of
+            // WHY the directory could not be made (a permission, a full disk, a file in the way). The
+            // run continues — a debug sink is diagnostics, not the work — but it says so.
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "warning: could not create the debug-log directory {}: {err}",
+                    parent.display()
+                );
+            }
         }
         let filter = cli
             .debug
@@ -1487,7 +1506,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is
-    // not dispatched here: it rides into the interactive agent's config, where the release runs.
+    // NOT among them: it does not dispatch a dump here, it rides into the agent's config — on all
+    // three launch paths (`--resident-stats` is read at the held and `-p` `Launch` sites and at
+    // `interactive::run_interactive`) — where the release runs.
     if cli.dump_effort {
         return dump::dump_effort(&effort, cli.json);
     }
@@ -1784,6 +1805,7 @@ async fn run(cli: Cli) -> ExitCode {
                     fallback_model: cli.fallback_model.as_deref(),
                     resident_stats: cli.resident_stats,
                     max_turns: cli.max_turns,
+                    timeout: cli.timeout,
                     plugin_dirs: &roots,
                     herdr: _herdr_state,
                     herdr_stream: _herdr_stream.as_ref(),
@@ -1942,6 +1964,7 @@ async fn run(cli: Cli) -> ExitCode {
                 fallback_model: cli.fallback_model.as_deref(),
                 resident_stats: cli.resident_stats,
                 max_turns: cli.max_turns,
+                timeout: cli.timeout,
                 plugin_dirs: &roots,
                 herdr: _herdr_state,
                 herdr_stream: _herdr_stream.as_ref(),
@@ -2002,6 +2025,12 @@ fn announce_interactive_ignores(cli: &Cli) {
     }
     if cli.fallback_model.is_some() {
         eprintln!("ignored: --fallback-model applies to print and held sessions only");
+    }
+    // #329: the bound is armed by the `-p` driver, which is the path that ends by itself. An
+    // interactive session ends when the user leaves it, so a wall-clock bound would mean a cap on
+    // how long someone may work — silence here would be the same defect this issue is about.
+    if cli.timeout.is_some() {
+        eprintln!("ignored: --timeout applies to print sessions only");
     }
 }
 
