@@ -853,6 +853,20 @@ def self_test():
     check("a Chrome for Testing session is caught",
           browser_problems(cft) and "Chrome for Testing" in browser_problems(cft)[0])
     check("a real Chrome session passes", browser_problems(real) == [])
+    # The shape the A/B actually produces when BROWSER_ENV pins a binary — captured from the Jetson
+    # run that proved the venue works. Detached, so the Mode line names a CDP port and NOT the
+    # operator's browser; the binary is the pin, and this must pass rather than be refused.
+    detached = ("WEB session created with ID: pw-1794587458365\nPlatform: Web (Playwright)\n"
+                "Browser: chromium — custom executable /tmp/wr/chrome\nHeadless: false\n"
+                "Viewport: 1920x1080\n"
+                "Mode: detached browser (own process/profile), CDP on 127.0.0.1:9222\n"
+                "Active sessions: 1")
+    check("a DETACHED session on a pinned binary passes",
+          browser_problems(detached) == [])
+    check("the pinned binary is what the record keeps",
+          launched_binary(detached) == "chromium — custom executable /tmp/wr/chrome")
+    check("a detached session is not mistaken for an attached one",
+          attached_info(detached) is None)
     check("a reply with no Browser: line is a refusal, not a pass",
           browser_problems(plain) and "no `Browser:` line" in browser_problems(plain)[0])
     check("an empty reply is a refusal too", browser_problems("") != [])
@@ -1194,6 +1208,15 @@ def self_test():
     check("an unconstrained query has no mechanical verdict",
           mechanically_satisfies("https://any.example/a", operator_constraints("plain query"))
           is None)
+    # The defect this pins, and it was live: Google truncates the cite before the extension, so a
+    # real `filetype:pdf` hit arrives as `…/secisol_c` (no `.pdf`). Scoring that False reported a
+    # zero for a violation nobody observed. A path with no extension is now unmeasurable.
+    check("a cite truncated before the extension is unscorable, not a violation",
+          mechanically_satisfies("https://man7.org/training/download/secisol_c",
+                                 operator_constraints("x filetype:pdf")) is None)
+    check("an extensionless path does not silently satisfy a filetype pin either",
+          mechanically_satisfies("https://kernel.org/doc",
+                                 operator_constraints("x filetype:pdf")) is None)
 
     print("== #555 precision@5: unjudged is not zero, and abstaining is not a win ==")
     pr = precision_at_5([
@@ -1521,6 +1544,18 @@ def mechanically_satisfies(url, constraints):
     A `None` is meaningful: it says "this row cannot be cross-checked mechanically", which keeps the
     cross-check honest instead of reporting a pass for rows it never examined. A date bound is such a
     case — it is a fact about a page, not about its URL — so it never manufactures a verdict here.
+
+    A `filetype:` pin has the same hole, and scoring it as `False` is a real defect this function
+    used to have. The URL a row carries for a Google result is a cite REBUILT from the visible
+    breadcrumb, and Google truncates that breadcrumb with `…` BEFORE the extension — a real on-
+    constraint hit is recorded as `https://man7.org/training/download/secisol_c` (the `…` ate
+    `secisol_c.pdf`). The old `path.endswith("." + f)` test called that a violation, so every
+    `filetype:pdf` row scored zero for a reason that was never observed. Measured before the fix:
+    that URL -> `False`, while `https://man7.org/x/secisol.pdf` -> `True`.
+
+    So an extension we can SEE is judged (`.pdf` passes, `.html` fails — both still asserted), and a
+    path with no extension at all yields `None`: unmeasurable, exactly like the date bound, rather
+    than a failure invented by the engine's truncation.
     """
     sites = constraints.get("sites") or []
     excluded = constraints.get("excluded") or []
@@ -1535,8 +1570,14 @@ def mechanically_satisfies(url, constraints):
     # An exclusion is as much a constraint as a pin: a row on an excluded domain breaks the query.
     if any(host == e or host.endswith("." + e) for e in excluded):
         return False
-    if filetypes and not any(path.endswith("." + f) for f in filetypes):
-        return False
+    if filetypes:
+        last = path.rsplit("/", 1)[-1]
+        if "." not in last or not last.rsplit(".", 1)[1]:
+            # No extension to read: the cite was truncated, or the path simply carries none. Either
+            # way this URL does not tell us whether it satisfies `filetype:`, so it does not vote.
+            return None
+        if not any(path.endswith("." + f) for f in filetypes):
+            return False
     return True
 
 
@@ -1668,6 +1709,16 @@ OPERATOR_QUESTIONS = [
 # URL" (§10.5 axis 1) is actually counted, so it is a real step, not a decoration.
 DEFAULT_CHAT_URL = "http://172.30.40.9:9510/v1/chat/completions"
 DEFAULT_CHAT_MODEL = "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+
+# §10.5's held-fixed condition includes the BROWSER. A run on Chrome for Testing measures a browser
+# sites treat as automation, so its precision figures describe the wrong machine — and squire's
+# bundled fallback is exactly that. Naming a binary here makes the session DETACHED (Squire launches
+# it as its own process) instead of bundled, which is what makes the numbers comparable run to run.
+# Measured on the Jetson: with this set to a wrapper round `/snap/bin/chromium`, the reply reads
+# `Browser: chromium — custom executable <path>` / `Mode: detached browser …, CDP on 127.0.0.1:9222`
+# and CDP itself reports `Chrome/157.0.8103.38`. Unset means "whatever Squire picks", which the
+# `Browser:` assertion then judges rather than trusts.
+BROWSER_ENV = "JACK_AB_BROWSER"
 
 # §10.3/§11.7 vision capability. §11.7 recorded that no mechanism existed to ask the configured
 # model whether it sees images, so this instrument shipped a hardcoded "unverified". That is now a
@@ -2225,8 +2276,17 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         print("§10.3 note: the model sees images but the roster offers no screenshot tool, so the "
               "vision channel cannot be entered this run")
 
+    # §10.5 holds the browser fixed along with everything else. A pinned binary makes the session
+    # detached (its own process/profile) instead of Squire's bundled fallback; when the variable is
+    # unset the request is exactly what it always was, and the `Browser:` assertion below still
+    # decides whether the run may measure at all.
+    pinned = (os.environ.get(BROWSER_ENV) or "").strip()
+    session_args = {"platform": "web", "headless": False}
+    if pinned:
+        session_args["executablePath"] = pinned
+    evidence["browser_pin"] = pinned or None
     session_reply, session_err = sq.call(
-        "create_session", {"platform": "web", "headless": False}, wait=120)
+        "create_session", session_args, wait=180)
     # #555: assert the binary, do not log it. A run on Chrome for Testing measures a browser sites
     # treat as automation, so its precision figures describe the wrong machine — which is exactly
     # how the first operator-subset measurement came out as 0.0 against a Google that was fine.
