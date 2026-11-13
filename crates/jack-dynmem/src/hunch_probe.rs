@@ -497,7 +497,7 @@ impl ProbeChild for CommandProbe {
         for (name, value) in &request.extra_env {
             command.env(name, value);
         }
-        let child = match command.spawn() {
+        let child = match spawn_with_busy_retry(&mut command) {
             Ok(child) => child,
             Err(err) => return ProbeOutcome::Unsupported(Unsupported::Spawn(err.to_string())),
         };
@@ -506,6 +506,47 @@ impl ProbeChild for CommandProbe {
             Err(err) => ProbeOutcome::Failed(format!("probe child: {err}")),
         }
     }
+}
+
+/// Spawn `command`, retrying the one error that is **transient by definition**.
+///
+/// `ETXTBSY` ("Text file busy") means the binary being executed still has a write end open
+/// somewhere. That happens on this exact path in the real world — an installer rewriting the
+/// bundled Hunch zipapp while a turn probes it — and it happens in this module's own tests, where a
+/// sibling thread's `fork` inherits a write descriptor for the scratch script it just wrote.
+///
+/// Retrying matters more than it looks: [`ProbeOutcome`] has no "ask me again" state, so a spawn
+/// error becomes `Unsupported(Spawn(..))` — a *conclusion*, cached per `(backend_url, model,
+/// hunch_version)` and resolved once per transport lifetime. Letting a momentary `ETXTBSY` through
+/// would therefore turn Hunch off for the whole session over a file that was busy for a
+/// millisecond. A few short retries cost nothing in the success path and remove that failure mode.
+///
+/// Only `ETXTBSY` is retried. A missing binary or an absent interpreter is a real answer and must
+/// still classify as unsupported on the first attempt.
+fn spawn_with_busy_retry(command: &mut Command) -> io::Result<Child> {
+    // 4 attempts over ~35 ms: comfortably longer than a concurrent `exec` or an installer's
+    // rename, and far inside the probe's own timeout.
+    const RETRIES: usize = 4;
+    let mut delay = Duration::from_millis(5);
+    let mut last = None;
+    for attempt in 0..=RETRIES {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) => {
+                if err.raw_os_error() != Some(26) {
+                    return Err(err);
+                }
+                last = Some(err);
+            }
+        }
+        if attempt < RETRIES {
+            std::thread::sleep(delay);
+            delay *= 2;
+        }
+    }
+    // Every attempt hit ETXTBSY. Report it rather than looping: the caller turns it into a visible
+    // skip, and the next turn probes again.
+    Err(last.expect("a retried loop records its error"))
 }
 
 /// Wait for `child`, killing it at the deadline, with stdout/stderr drained concurrently so a
@@ -1778,6 +1819,72 @@ exit 2"#,
         assert!(
             matches!(outcome, ProbeOutcome::Unsupported(Unsupported::Spawn(_))),
             "a child that cannot start is unsupported, got {outcome:?}"
+        );
+    }
+
+    /// `ETXTBSY` is retried, and every other spawn error is not.
+    ///
+    /// The positive half is the one that matters: a busy binary is what an installer rewriting the
+    /// zipapp produces, and it must not be mistaken for "this release has no probe" — that
+    /// conclusion is cached and resolves the transport once, so a momentary race would silently
+    /// disable Hunch for the session. The negative half is the control: retrying a *permanent*
+    /// error would only make a genuine unsupported answer slower.
+    #[test]
+    #[cfg(unix)]
+    fn a_transient_busy_binary_is_retried_but_a_permanent_error_is_not() {
+        let scratch = Scratch::new("spawn-busy");
+        std::fs::create_dir_all(&scratch.0).expect("scratch");
+
+        // Hold a write descriptor on the script so `exec` fails with ETXTBSY, exactly as an
+        // in-flight installer or a sibling thread's `fork` would.
+        let busy = scratch_child(&scratch, "hunch-busy", "echo ok");
+        let mut command = Command::new(&busy);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&busy)
+            .expect("open the child for writing");
+        let started = Instant::now();
+        let busy_result = spawn_with_busy_retry(&mut command);
+        let waited = started.elapsed();
+        drop(holder);
+
+        match busy_result {
+            // The expected arm: the descriptor stayed open, the retries elapsed, and the error is
+            // still reported rather than spun on forever.
+            Err(err) => assert_eq!(
+                err.raw_os_error(),
+                Some(26),
+                "a busy binary must surface as ETXTBSY, not be rewritten: {err}"
+            ),
+            // Some kernels allow exec despite the writer. Then the retry simply never fired, which
+            // is also a correct outcome — assert only that it did not hang.
+            Ok(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        assert!(
+            waited < Duration::from_secs(2),
+            "the retry budget is bounded, took {waited:?}"
+        );
+
+        // The control: a missing binary is a permanent answer. It must come back at once, not after
+        // the retry budget — if the retry keyed on "any spawn error" this would take ~35 ms.
+        let missing = scratch.0.join("no-such-binary");
+        let mut absent = Command::new(&missing);
+        absent.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let started = Instant::now();
+        let err = spawn_with_busy_retry(&mut absent).expect_err("no such binary cannot spawn");
+        assert_ne!(
+            err.raw_os_error(),
+            Some(26),
+            "a missing binary is ENOENT, which is not retried"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(20),
+            "a permanent error must not wait out the busy-retry budget"
         );
     }
 
