@@ -70,6 +70,10 @@ pub mod judge;
 /// `judge()` request, local-only and size-capped, written at the transport seam.
 pub mod judge_capture;
 pub mod judge_child;
+/// #562 piece B — auto-select the Hunch judge mode per LLM provider (flag
+/// `JACK_JUDGE_PROVIDER_AUTO`, **default OFF**): pure classification, the (a)–(e) decision table,
+/// the provider body/env fragments, and the admission bound the transport consumes.
+pub mod judge_provider;
 /// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
 /// while the done file keeps the finished ones context-only.
 pub mod open;
@@ -113,6 +117,16 @@ pub use judge::{
 pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
     JUDGE_CHILD_MODE, OFFLINE_REF_SENTINEL,
+};
+pub use judge_provider::{
+    active_plan, chat_url_for, choose_mode, choose_provider, classify_provision, env_fragments,
+    extra_body_for, max_top_logprobs_for, off_after_sample_failure, plan_for, provider_auto_enabled,
+    provider_auto_enabled_from, provider_choice, provider_choice_from_env, provider_choice_with,
+    register_probe_index, ActivePlan, AdmissionGate, AdmissionSlot, ChatUrlShape, HunchMode,
+    JudgeDecision, OffReason, ProbeIndex, ProviderChoice, ProviderProbe, Provision, TokenLimitField,
+    Unprobed, DEFAULT_AZURE_API_VERSION, DEFAULT_HOSTED_MAX_CONCURRENCY,
+    DEFAULT_SELF_HOSTED_MAX_CONCURRENCY, HUNCH_CHAT_URL_ENV, HUNCH_CONSTRAINED_ENV,
+    HUNCH_EXTRA_BODY_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV, PROVIDER_TOP_LOGPROBS_CAP,
 };
 pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 pub use recall::{

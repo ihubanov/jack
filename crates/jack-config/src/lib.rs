@@ -328,6 +328,14 @@ pub const JUDGE_MANAGED_CONFIG_KEYS: &[&str] = &["JACK_JUDGE_MANAGED_CONFIG"];
 /// offline `fallback_ref`; Jack reads it for the release-lock precedence and never performs network
 /// provisioning itself (the #202 launch-safety note).
 pub const JUDGE_MANIFEST_KEYS: &[&str] = &["JACK_JUDGE_MANIFEST"];
+/// The env name for the **automatic Hunch judge-provider selection** (#562 piece B):
+/// `JACK_JUDGE_PROVIDER_AUTO`. Jack's own name (#153 class 2). **Default OFF**: absent, blank,
+/// falsy, or an unrecognized value keeps today's spawn exactly as it is — the probe-driven mode
+/// selection is off, no provider fragment is injected, and the child's environment is
+/// **byte-identical**. Only an explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive)
+/// turns it on. The flag gates a *selection*, not a behaviour: the judge stays fail-open on every
+/// path either way.
+pub const JUDGE_PROVIDER_AUTO_KEYS: &[&str] = &["JACK_JUDGE_PROVIDER_AUTO"];
 /// The env name for the **debug-only judge request capture path** (#455):
 /// `JACK_JUDGE_CAPTURE`. A **path** only. When set, every request Jack sends to the judge is
 /// appended to that file as one JSON line (the payload the judge sees), so a no-regression replay
@@ -503,6 +511,7 @@ mod tests {
             JUDGE_CHILD_KEYS,
             JUDGE_MANAGED_CONFIG_KEYS,
             JUDGE_MANIFEST_KEYS,
+            JUDGE_PROVIDER_AUTO_KEYS,
             DYNMEM_SCOPE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,

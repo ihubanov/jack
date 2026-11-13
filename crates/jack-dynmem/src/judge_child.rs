@@ -267,6 +267,57 @@ fn write_managed_config(
 const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
 
+/// #562 piece B: the environment vector the spawn applies to the child, in the exact order it
+/// applies it.
+///
+/// Pure and returned whole (rather than handed to a `Command` directly) so the **flag-off ⇒
+/// byte-identical** property is a testable comparison and not an inference: with
+/// `JACK_JUDGE_PROVIDER_AUTO` off, this is exactly [`inherited_backend_env`] and nothing else, and
+/// `the_provider_selection_adds_nothing_when_the_flag_is_off` asserts that vector is identical to
+/// the pre-#562 one.
+///
+/// `HUNCH_MODE` is scrubbed by the caller and is deliberately absent here: it is Hunch's own
+/// judging mode, which the managed config governs (#454). The `HUNCH_*` fragments this adds are
+/// Hunch's v2.3.0 provider keys, never a mode.
+fn child_env(
+    get: impl Fn(&str) -> Option<String>,
+    choice: &crate::judge_provider::ProviderChoice,
+) -> Vec<(&'static str, String)> {
+    let mut env = inherited_backend_env(&get);
+    // Flag off (or nothing measured) is inert: no fragment, so the vector above is the whole of it.
+    if let Some(plan) = choice.plan() {
+        env.extend(plan.env.iter().cloned());
+    }
+    env
+}
+
+/// The provider selection's one `[hunch]` line (#562 piece B), emitted where the transport has its
+/// sink.
+///
+/// A flag-off environment emits **nothing**, so a flag-off session's debug file is byte-identical
+/// too. Anything else is logged: a decision nobody can see is a decision nobody can check, and
+/// row (e)'s off path must never be silent.
+fn emit_provider_line(
+    sink: Option<&Path>,
+    choice: &crate::judge_provider::ProviderChoice,
+) {
+    match choice {
+        crate::judge_provider::ProviderChoice::Disabled => {}
+        crate::judge_provider::ProviderChoice::Unmeasured => crate::debug::emit(
+            sink,
+            "[hunch] provider-auto: on, but nothing measured for this backend/model — \
+             Hunch's own default mode is left in place\n",
+        ),
+        crate::judge_provider::ProviderChoice::Run(plan) => {
+            crate::debug::emit(sink, &format!("[hunch] {}\n", plan.debug_line()));
+        }
+        crate::judge_provider::ProviderChoice::Off(reason) => crate::debug::emit(
+            sink,
+            &format!("[hunch] provider-auto: HUNCH OFF — {}\n", reason.as_str()),
+        ),
+    }
+}
+
 /// Map **Jack's own** gateway onto the judge child's Hunch backend names (#511).
 ///
 /// A fresh install writes a managed config with no `base_url` (`install.sh` writes `{}`), and the
@@ -369,6 +420,15 @@ pub struct LibraryTransport {
     /// budget. Defaults to [`DEFAULT_SPAWN_TIMEOUT_MS`]; a test (or an embedding host with a
     /// measured startup) may set it. Warm calls never use it.
     spawn_timeout_ms: u64,
+    /// #562 piece B: the Hunch provider selection, resolved **once** per transport (= once per
+    /// session). `Disabled`/`Unmeasured` are inert, so a flag-off session is unchanged.
+    selection: crate::judge_provider::ProviderChoice,
+    /// #562 piece B: the admission bound that selection implies, **consumed** on every judgement.
+    /// A hosted backend admits at most [`crate::judge_provider::DEFAULT_HOSTED_MAX_CONCURRENCY`]
+    /// callers to wait for the one serialized child; a self-hosted one (or an inert selection) is
+    /// unbounded. Without it, a burst of judge sites queues without limit — the request pile-up
+    /// #514 describes (`stdin` pipe fill, then a wedged child).
+    gate: crate::judge_provider::AdmissionGate,
 }
 
 impl LibraryTransport {
@@ -376,6 +436,12 @@ impl LibraryTransport {
     /// the first judgement, so an unused judge costs nothing.
     #[must_use]
     pub fn new(cfg: JudgeConfig, provision: JudgeProvision) -> Self {
+        // #562 piece B: the provider selection is a per-session decision, so it is resolved here
+        // and read by both the spawn (env fragments, off) and the gate (admission bound). With
+        // `JACK_JUDGE_PROVIDER_AUTO` off this is `Disabled`, which injects nothing and admits
+        // unbounded — byte-identical to the pre-#562 transport.
+        let selection = crate::judge_provider::provider_choice_from_env();
+        let gate = crate::judge_provider::AdmissionGate::new(selection.max_concurrency());
         Self {
             cfg,
             provision,
@@ -389,6 +455,8 @@ impl LibraryTransport {
             // `with_debug_sink` (a caller with no session) still honours JACK_JUDGE_CAPTURE.
             capture: crate::judge_capture::capture_path(false),
             spawn_timeout_ms: DEFAULT_SPAWN_TIMEOUT_MS,
+            selection,
+            gate,
         }
     }
 
@@ -512,8 +580,25 @@ impl LibraryTransport {
         // agent's provider, but it DOES read its own `HUNCH_BACKEND_*`; supply them from Jack's
         // own gateway only where the deployment left them unset (see the precedence on
         // [`inherited_backend_env`]). `Command::env` leaves an inherited explicit value alone.
-        for (name, value) in inherited_backend_env(|key| std::env::var(key).ok()) {
+        //
+        // #562 piece B: with `JACK_JUDGE_PROVIDER_AUTO` on, the same vector gains Hunch's provider
+        // fragments (`HUNCH_CONSTRAINED` / `_MAX_TOP_LOGPROPS` / `_EXTRA_BODY` / `_CHAT_URL`).
+        // Off, it is exactly the #511 vector — see [`child_env`].
+        // #562 piece B: the selection was resolved once at construction (it is a per-session
+        // decision, and the gate is sized from it), so the spawn reads it rather than re-resolving
+        // — otherwise the env could disagree with the admission bound. A flag-off selection emits
+        // no line at all, so a flag-off session's debug file is byte-identical too.
+        emit_provider_line(self.debug_sink.as_deref(), &self.selection);
+        for (name, value) in child_env(|key| std::env::var(key).ok(), &self.selection) {
             command.env(name, value);
+        }
+        // #562 row (e): the selection can turn Hunch OFF. That is a clean, visible failure of the
+        // spawn — recorded as its cause and emitted — never a silent child that answers nothing.
+        if let Some(reason) = self.selection.off_reason() {
+            let cause = format!("provider-auto: Hunch is off: {}", reason.as_str());
+            self.record_spawn_attempt(Some(cause.clone()));
+            self.emit(&format!("spawn: {cause}"));
+            return None;
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -580,6 +665,22 @@ impl JudgeTransport for LibraryTransport {
         if checks.is_empty() {
             return Some(BTreeMap::new());
         }
+        // #562 piece B: **consume** the provider selection's admission bound. The child is
+        // serialized (one mutex, one request in flight), so this bounds how many callers may be
+        // admitted to *wait* for it. A caller that cannot be admitted inside its own judgement
+        // budget is refused and says so — the judge is fail-open, so a refusal is a quiet no-op
+        // rather than the unbounded queue that fills `stdin` and wedges the child (#514).
+        let _admission = match self.gate.acquire(timeout_ms) {
+            Some(slot) => slot,
+            None => {
+                let limit = self.gate.limit();
+                self.emit(&format!(
+                    "verdict: unavailable (admission refused: {limit} callers already waiting for \
+                     the judge child, a hosted-backend bound from #562)"
+                ));
+                return None;
+            }
+        };
         // A poisoned lock would mean a panic we deliberately never take; fail open rather than
         // propagate it.
         let mut slot = match self.inner.child.lock() {
@@ -1583,6 +1684,94 @@ done"#
             inherited_backend_env(env_from(&blank)),
             vec![(HUNCH_BACKEND_URL_ENV, "http://jack:8100".to_string())],
             "a blank HUNCH_BACKEND_URL is not a deployment value"
+        );
+    }
+
+    /// #562 piece B, the load-bearing property: with `JACK_JUDGE_PROVIDER_AUTO` **off** the
+    /// child's environment vector is exactly the #511 one — no fragment, nothing extra — so the
+    /// spawn is byte-identical. With the flag on *and* a measured probe, the fragments appear; with
+    /// the flag on and no measurement, the inert state still adds nothing.
+    #[test]
+    fn the_provider_selection_adds_nothing_when_the_flag_is_off() {
+        use crate::judge_provider::{choose_provider, ChatUrlShape, Provision, ProviderProbe};
+
+        /// The measured facts for the row this test exercises. Declared here (not borrowed from the
+        /// provider module's private test helper) because the seam is a *trait*: any implementor is
+        /// valid, and that is exactly what the probe cache will be.
+        struct Probe {
+            logprobs: bool,
+            constraint_honoured: bool,
+        }
+        impl ProviderProbe for Probe {
+            fn logprobs(&self) -> bool {
+                self.logprobs
+            }
+            fn constraint_honoured(&self) -> bool {
+                self.constraint_honoured
+            }
+            fn thinks_only(&self) -> bool {
+                false
+            }
+            fn max_top_logprobs(&self) -> Option<u8> {
+                None
+            }
+            fn chat_url_shape(&self) -> ChatUrlShape {
+                ChatUrlShape::OpenAiCompatible
+            }
+        }
+
+        // A fresh-install shape: Jack's own names only, so #511 fills both Hunch names.
+        let fresh = [
+            ("JACK_BASE_URL", "https://openrouter.ai/api/v1"),
+            ("JACK_API_KEY", "sk-or-test"),
+            ("JACK_MODEL", "google/gemma-4-31b"),
+        ];
+        let get = env_from(&fresh);
+
+        // The reference: the pre-#562 vector, and the flag-off vector must equal it exactly.
+        let reference = inherited_backend_env(env_from(&fresh));
+        let disabled = crate::judge_provider::ProviderChoice::Disabled;
+        assert_eq!(
+            child_env(env_from(&fresh), &disabled),
+            reference,
+            "flag off must leave the environment vector byte-identical (#562)"
+        );
+
+        // Nothing measured is likewise inert: a mode decided from ignorance would pick `sample`.
+        let unmeasured = choose_provider(Provision::OpenRouter, None);
+        assert_eq!(child_env(env_from(&fresh), &unmeasured), reference);
+
+        // Flag on with a measured OpenRouter probe: row (c) — constraint ignored but logprobs
+        // arrive — so the fragments (`constrained=false`, the require_parameters/reasoning-off body)
+        // appear on top of the #511 names, which must all survive.
+        let measured = choose_provider(
+            Provision::OpenRouter,
+            Some(&Probe {
+                logprobs: true,
+                constraint_honoured: false,
+            }),
+        );
+        let with_fragments = child_env(get, &measured);
+        assert!(
+            with_fragments.len() > reference.len(),
+            "row (c) must add its fragments: {with_fragments:?}"
+        );
+        for (name, value) in &reference {
+            assert!(
+                with_fragments.iter().any(|(n, v)| n == name && v == value),
+                "the #511 mapping {name}={value} survives the provider fragments"
+            );
+        }
+        // And the fragments themselves are Hunch's provider keys, never a mode.
+        assert!(
+            with_fragments
+                .iter()
+                .any(|(name, value)| *name == "HUNCH_CONSTRAINED" && value == "false"),
+            "row (c) sets constrained=false: {with_fragments:?}"
+        );
+        assert!(
+            with_fragments.iter().all(|(name, _)| *name != "HUNCH_MODE"),
+            "the provider selection never sets Hunch's judging mode (#454)"
         );
     }
 
