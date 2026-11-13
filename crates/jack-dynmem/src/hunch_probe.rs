@@ -185,6 +185,67 @@ impl ProbeResult {
         canonical
     }
 
+    /// The judging mode `hunch.probe/1` selected, when the payload named one.
+    ///
+    /// `mode` is a top-level string in the real payload (`one_token` / `deliberate` / `sample` /
+    /// `unsupported`) and is not a named field of this struct, so it arrives in [`Self::raw`]. It is
+    /// returned verbatim rather than parsed into an enum: a mode spelled by a future Hunch must stay
+    /// readable, and the caller decides what it means.
+    #[must_use]
+    pub fn mode(&self) -> Option<&str> {
+        self.raw.get("mode").and_then(Value::as_str)
+    }
+
+    /// Whether the probe found no usable mode at all (`mode == "unsupported"`).
+    ///
+    /// This is the visible-off signal: #562 requires Hunch be turned off **visibly** in that case,
+    /// never left running to answer nothing.
+    #[must_use]
+    pub fn is_unsupported(&self) -> bool {
+        self.mode().is_some_and(|mode| mode == "unsupported")
+    }
+
+    /// The `hunch_version` the probe reported, when it named one.
+    ///
+    /// It is part of [`ProbeKey`] rather than of the measurements, so the caller can tell a result
+    /// written by a different Hunch from a stale one on the same version.
+    #[must_use]
+    pub fn hunch_version(&self) -> Option<&str> {
+        self.raw.get("hunch_version").and_then(Value::as_str)
+    }
+
+    /// The `HUNCH_*` environment the probe said to set, exactly as it returned them.
+    ///
+    /// #562's rule is "set exactly the `env` it returns". This is therefore a pass-through, not a
+    /// re-derivation: a second mode table inside Jack would be a second thing to keep in step with
+    /// Hunch, and producing it in two places is how the two would drift.
+    ///
+    /// `HUNCH_MODE` is deliberately **excluded**. It cannot travel through the spawn's environment:
+    /// the zipapp assigns `HUNCH_MODE` from the managed config *after* the environment is applied
+    /// and would overwrite an inherited value, so that key is written into the config file instead
+    /// (see [`crate::judge_child`]).
+    #[must_use]
+    pub fn env(&self) -> Vec<(String, String)> {
+        let Some(env) = self.raw.get("env").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        // The three keys Hunch documents as environment, in a stable order. `HUNCH_MODE` is the
+        // excluded fourth; anything else the payload carries is not a name this Jack knows how to
+        // set, and silently forwarding it could set a variable Hunch never reads.
+        [
+            "HUNCH_CONSTRAINED",
+            "HUNCH_MAX_TOP_LOGPROBS",
+            "HUNCH_EXTRA_BODY",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            env.get(name)
+                .and_then(Value::as_str)
+                .map(|value| (name.to_string(), value.to_string()))
+        })
+        .collect()
+    }
+
     /// Read a result out of any JSON **object**, tolerantly.
     ///
     /// The three capability booleans are accepted **nested** under `capabilities` (`logprobs`,
@@ -1455,6 +1516,79 @@ mod tests {
         assert!(parsed.constraint_honoured);
         assert!(parsed.thinks_only);
         assert_eq!(parsed.max_top_logprobs, Some(5));
+    }
+
+    /// The accessors the wiring reads: `mode`, `hunch_version`, and the `env` the probe returned.
+    ///
+    /// The payload below is the real `hunch.probe/1` shape (`hunch/probe.py` v2.3.0 returns
+    /// exactly these keys), so this pins the contract the spawn depends on.
+    #[test]
+    fn the_probe_mode_and_env_are_read_from_the_real_payload() {
+        let payload = json!({
+            "schema": "hunch.probe/1",
+            "hunch_version": "2.3.0",
+            "backend_url": "https://openrouter.ai/api/v1",
+            "chat_url": "https://openrouter.ai/api/v1/chat/completions",
+            "model": "google/gemma-4-31b",
+            "mode": "one_token",
+            "constrained": false,
+            "max_top_logprobs": 20,
+            "env": {
+                "HUNCH_MODE": "one_token",
+                "HUNCH_CONSTRAINED": "0",
+                "HUNCH_MAX_TOP_LOGPROBS": "20",
+                "HUNCH_EXTRA_BODY": "{\"provider\":{\"require_parameters\":true}}",
+            },
+            "capabilities": {
+                "constraint_enforced": false,
+                "logprobs": true,
+                "thinks_first": false,
+            },
+            "calls": 3,
+        });
+        let parsed = ProbeResult::from_json_object(&payload).expect("readable");
+        assert_eq!(parsed.mode(), Some("one_token"));
+        assert_eq!(parsed.hunch_version(), Some("2.3.0"));
+        assert!(!parsed.is_unsupported());
+        // The three env keys, in order — and `HUNCH_MODE` deliberately dropped, because it travels
+        // through the managed config (the zipapp would overwrite an inherited value).
+        assert_eq!(
+            parsed.env(),
+            vec![
+                ("HUNCH_CONSTRAINED".to_string(), "0".to_string()),
+                ("HUNCH_MAX_TOP_LOGPROBS".to_string(), "20".to_string()),
+                (
+                    "HUNCH_EXTRA_BODY".to_string(),
+                    "{\"provider\":{\"require_parameters\":true}}".to_string()
+                ),
+            ],
+            "exactly the env the probe returned, minus HUNCH_MODE"
+        );
+        assert!(
+            parsed.env().iter().all(|(name, _)| name != "HUNCH_MODE"),
+            "HUNCH_MODE must never ride the environment"
+        );
+    }
+
+    /// `mode: "unsupported"` is the visible-off signal, and a payload without an `env` yields none
+    /// rather than an invented one.
+    #[test]
+    fn an_unsupported_probe_is_visibly_off_and_carries_no_env() {
+        let payload = json!({
+            "schema": "hunch.probe/1",
+            "hunch_version": "2.3.0",
+            "mode": "unsupported",
+            "capabilities": {"logprobs": false, "constraint_enforced": false, "thinks_first": false},
+            "reason": "no logprobs, and a plain reply did not name the right label",
+        });
+        let parsed = ProbeResult::from_json_object(&payload).expect("readable");
+        assert!(parsed.is_unsupported(), "row (e) must be visible");
+        assert!(parsed.env().is_empty(), "an unsupported probe sets nothing");
+        // A payload with no `mode` at all is not "unsupported": it is simply not a selection.
+        let silent = ProbeResult::from_json_object(&json!({"logprobs": true})).expect("readable");
+        assert_eq!(silent.mode(), None);
+        assert!(!silent.is_unsupported());
+        assert!(silent.env().is_empty());
     }
 
     #[test]
