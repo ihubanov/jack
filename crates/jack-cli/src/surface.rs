@@ -68,6 +68,15 @@ pub fn advertised_tool_definitions(
     if !removed.contains(jack_core::LIST_PEERS_TOOL_NAME) {
         tools.push(jack_core::list_peers_tool_definition());
     }
+    // #545 layer 3: the resolver. Layer 2 puts a recall id in every shed stub, so the tool that
+    // redeems that id must be on the surface — a stub citing an uncallable tool is decoration, which
+    // is exactly what the old "session transcript" wording was. Advertised unconditionally rather
+    // than only after the first shed: the surface is assembled before the turn runs, so a tool that
+    // appeared mid-session would be a capability advertised after it was needed. It is cheap — one
+    // string schema — and its dispatch is answered in core.
+    if !removed.contains(jack_core::dynmem::RECALL_SHED_TOOL_NAME) {
+        tools.push(jack_core::dynmem::recall_shed_tool_definition());
+    }
     // The `Agent` tool (#181): the subagent launcher. Advertised so the model can actually call
     // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
     // #140 shape). Its runner is wired to a real dispatcher in `turn::prepare`.

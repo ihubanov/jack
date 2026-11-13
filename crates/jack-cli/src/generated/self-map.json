@@ -1110,7 +1110,8 @@
         "find_tools",
         "remember_fact",
         "Monitor",
-        "Skill"
+        "Skill",
+        "recall_shed"
       ],
       "entries": [
         {
@@ -1238,6 +1239,12 @@
           "kind": "builtin",
           "name": "Write",
           "summary": "Writes a file to the local filesystem."
+        },
+        {
+          "eager": true,
+          "kind": "cli",
+          "name": "recall_shed",
+          "summary": "Redeem a recall id from a shed tool result. When an old tool result has been replaced by a stub naming a recall id (`rc-…`), call this tool with that id to get the original content back *verbatim*. The result is the exact bytes that were sh"
         },
         {
           "eager": false,
