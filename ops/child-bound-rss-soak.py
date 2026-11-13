@@ -324,6 +324,490 @@ def run_arm(binary, label, args):
     }
 
 
+def multi_tool_turn(calls):
+    """One assistant turn carrying several tool calls at once (concurrent background spawns).
+
+    Each block needs its own `index` and its own `id`: the client pairs a `tool_result` back to the
+    call by id, so two calls sharing one id collapse into one entry and the second is never
+    dispatched.
+    """
+    events = [start_block()]
+    for i, (name, args) in enumerate(calls):
+        events.append(
+            {
+                "type": "content_block_start",
+                "index": i,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "c%d" % i,
+                    "name": name,
+                    "input": {},
+                },
+            }
+        )
+        events.append(
+            {
+                "type": "content_block_delta",
+                "index": i,
+                "delta": {"type": "input_json_delta", "partial_json": json.dumps(args)},
+            }
+        )
+        events.append({"type": "content_block_stop", "index": i})
+    events.append(
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 1},
+        }
+    )
+    events.append({"type": "message_stop"})
+    return events
+
+
+# The background arm's three children are told apart by a marker in their own prompt. The child's
+# request carries its prompt verbatim as message[0], so the marker is structural evidence of WHICH
+# child is asking — not a guess from arrival order, which cannot work once they run concurrently.
+MARK_LONG = "PROBE-LONG"
+MARK_SHORT = "PROBE-SHORT"
+MARK_MID = "PROBE-MID"
+# A short/mid child finishes with an ordinary EndTurn after this many calls: the incident's six
+# normal terminations, which cost nothing.
+SHORT_CALLS = 3
+
+
+def child_marker(body):
+    """Which child sent this request, from the marker in its own first message (or None)."""
+    for message in body.get("messages", []):
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(
+                b.get("text", "") for b in content if isinstance(b, dict)
+            )
+        else:
+            continue
+        for marker in (MARK_LONG, MARK_SHORT, MARK_MID):
+            if marker in text:
+                return marker
+    return None
+
+
+def body_text(body):
+    """All text in a request body, for the in-process proof that a report was folded in."""
+    parts = []
+    for message in body.get("messages", []):
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                if isinstance(block.get("content"), str):
+                    parts.append(block["content"])
+                elif isinstance(block.get("content"), list):
+                    for inner in block["content"]:
+                        if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                            parts.append(inner["text"])
+    return "\n".join(parts)
+
+
+class BackgroundGateway:
+    """Serves the LEAD and N concurrent BACKGROUND children on one port.
+
+    The lead is told to spawn every child in one turn with `run_in_background`, then arm monitors
+    and keep working. Each child is identified by the marker in its own prompt, so three concurrent
+    children do not have to be told apart by arrival order.
+
+    One child (`PROBE-LONG`) is answered with an endless tool script so the wall clock trips it;
+    the others finish with an ordinary EndTurn. That is the incident's discriminator: six normal
+    terminations cost nothing, and only the one that reached ChildBound was bracketed by bursts.
+    """
+
+    def __init__(self, args):
+        self.args = args
+        self.lead_turns = 0
+        self.child_turns = {MARK_LONG: 0, MARK_SHORT: 0, MARK_MID: 0}
+        self.started = time.time()
+        self.srv = None
+        # In-process proof that the ChildBound finalisation path ran AND its report entered the
+        # lead's context: the deposited report text appears in a later LEAD request. A background
+        # child's own log line says `outcome=ok`, so this — not the log — is what proves reach.
+        self.bound_report_folded = False
+        self.saw_child_request = False
+
+    def handler(self):
+        gw = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                try:
+                    body = json.loads(
+                        self.rfile.read(int(self.headers.get("content-length", 0) or 0)) or b"{}"
+                    )
+                except Exception:
+                    body = {}
+                marker = child_marker(body)
+                # The lead's FIRST request has no `Agent` block yet (it is the one that emits
+                # them), so it must be claimed by arrival order.
+                lead = marker is None and (is_lead_request(body) or gw.lead_turns == 0)
+                if lead:
+                    gw.lead_turns += 1
+                    if "child bound reached" in body_text(body):
+                        gw.bound_report_folded = True
+                    ev = gw.lead_script()
+                else:
+                    gw.saw_child_request = True
+                    if marker is None:
+                        ev = text_turn("unclassified request")
+                    else:
+                        gw.child_turns[marker] += 1
+                        ev = gw.child_script(marker)
+                out = sse(ev).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("content-length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                except BrokenPipeError:
+                    pass
+
+        return H
+
+    def lead_script(self):
+        a = self.args
+        if self.lead_turns == 1:
+            spawns = [
+                (
+                    "Agent",
+                    {
+                        "description": "long child that trips the bound",
+                        "prompt": "%s make tool calls until you are stopped" % MARK_LONG,
+                        "subagent_type": "general-purpose",
+                        "run_in_background": True,
+                    },
+                ),
+                (
+                    "Agent",
+                    {
+                        "description": "short child that ends normally",
+                        "prompt": "%s make a few tool calls then report" % MARK_SHORT,
+                        "subagent_type": "general-purpose",
+                        "run_in_background": True,
+                    },
+                ),
+                (
+                    "Agent",
+                    {
+                        "description": "mid child that ends normally",
+                        "prompt": "%s make a few tool calls then report" % MARK_MID,
+                        "subagent_type": "general-purpose",
+                        "run_in_background": True,
+                    },
+                ),
+            ]
+            return multi_tool_turn(spawns[: max(2, a.children)])
+        if self.lead_turns == 2:
+            # Monitors streaming into the session for the rest of the run (#564's 108 calls).
+            return multi_tool_turn(
+                [
+                    (
+                        "Monitor",
+                        {
+                            "command": (
+                                "i=0; while [ $i -lt %d ]; do echo \"watcher-%d line $i\"; "
+                                "i=$((i+1)); sleep 1; done" % (a.lead_secs + 5, n)
+                            ),
+                            "description": "soak watcher %d" % n,
+                            "timeoutSeconds": a.lead_secs + 30,
+                        },
+                    )
+                    for n in range(a.monitors)
+                ]
+            )
+        # Keep the lead in one long turn while the children run and finalise. `-p` does not wait
+        # for background children at exit, so a lead that ended here would kill the very
+        # finalisation this arm is measuring.
+        if time.time() - self.started < a.lead_secs:
+            return tool_turn(
+                "Bash",
+                {
+                    "command": "python3 -c 'print(\"L\"*%d)'" % (a.lead_result_kib * 1024),
+                    "description": "grow the lead transcript",
+                },
+            )
+        return text_turn("soak complete: children finalised")
+
+    def child_script(self, marker):
+        if marker == MARK_LONG:
+            return tool_turn(
+                "Bash",
+                {
+                    "command": "python3 -c 'print(\"R\"*%d)'" % (self.args.result_kib * 1024),
+                    "description": "emit a big result",
+                },
+            )
+        if self.child_turns[marker] > SHORT_CALLS:
+            return text_turn("%s: done after a few calls" % marker)
+        return tool_turn(
+            "Bash",
+            {
+                "command": "python3 -c 'print(\"R\"*%d)'" % (self.args.result_kib * 1024),
+                "description": "emit a big result",
+            },
+        )
+
+    def start(self):
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        return self.srv.server_address[1]
+
+    def stop(self):
+        if self.srv:
+            self.srv.shutdown()
+            self.srv.server_close()
+
+
+def run_background_arm(binary, label, args):
+    """The incident's real shape: a BACKGROUND child trips the bound while other children and
+    several monitors are live in the same process.
+
+    A background child runs on the lead's OWN tokio runtime (`subagents.rs:74`, `RuntimeDispatcher`),
+    so its transcript lives in the lead's address space. `rss_kb(proc.pid)` on the lead therefore
+    measures the child too — which the foreground arm, with the child in the same pid only because
+    the call blocks, could not show alongside concurrent load.
+    """
+    work = tempfile.mkdtemp(prefix="cbrss-bg-%s-" % label)
+    cfg = os.path.join(work, "cfg")
+    os.makedirs(cfg, exist_ok=True)
+    gw = BackgroundGateway(args)
+    port = gw.start()
+    env = dict(os.environ)
+    env.update(
+        {
+            "JACK_CONFIG_DIR": cfg,
+            "JACK_API_KEY": "stub",
+            "JACK_BASE_URL": "http://127.0.0.1:%d" % port,
+            # The WALL CLOCK is the axis the incident met (subagent-8: wall-clock trip, then
+            # `outcome=ChildBound`). The tool-call cap is a ceiling set far above what the window
+            # can reach, so it cannot become the axis that fires.
+            "JACK_CHILD_MAX_WALL_SECS": str(args.wall_secs),
+            "JACK_CHILD_MAX_TOOL_CALLS": str(args.calls),
+            # The architect ran a fold on every turn. A small payload budget makes the resident
+            # release engage on a short transcript instead of needing megabytes to cross the
+            # default 5 MiB (#564 note 2: "jack-fold ... runs every turn").
+            "JACK_PAYLOAD_BUDGET_BYTES": str(args.payload_budget_bytes),
+        }
+    )
+    debug_path = os.path.join(work, "debug.txt")
+    # `-p` refuses to start in a directory that is not recorded as trusted, and it refuses BEFORE
+    # building a provider or a tool set — so an untrusted run reaches no gateway and measures
+    # nothing. The foreground arm does this too; skipping it here made the arm fail instantly with
+    # "no background child ever reached the gateway", which reads like a product bug and is not.
+    subprocess.run(
+        [binary, "--trust-workspace"],
+        cwd=work,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+        check=False,
+    )
+    proc = subprocess.Popen(
+        [
+            binary,
+            "-p",
+            "spawn background sub-agents, watch them with monitors, and keep working",
+            "--model",
+            "stub-model",
+            "--allowed-tools",
+            "Agent,Bash,Monitor",
+            "--allow-no-guardrails",
+            "--debug-file",
+            debug_path,
+            # #277 R1: sample BOTH sides of the run-entry release, so "nothing accumulated" can be
+            # told apart from "eviction worked". Without it the release still runs but writes no
+            # line, and a zero-line log would read as "the fold never engaged" — which is exactly
+            # the mistake a run-length-only report invites.
+            "--resident-stats",
+            str(args.payload_budget_bytes // 1024 + 1),
+        ],
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    samples = []
+    stop = threading.Event()
+    threading.Thread(target=sample_until, args=(proc, stop, samples), daemon=True).start()
+    try:
+        out, err = proc.communicate(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+    stop.set()
+    gw.stop()
+    log = (err or b"").decode(errors="replace").splitlines()
+    try:
+        with open(debug_path, errors="replace") as f:
+            log += f.read().splitlines()
+    except FileNotFoundError:
+        pass
+    return {
+        "arm": label,
+        "rc": proc.returncode,
+        "samples": samples,
+        "log": log,
+        "work": work,
+        "lead_turns": gw.lead_turns,
+        "child_turns": gw.child_turns,
+        "bound_report_folded": gw.bound_report_folded,
+        "saw_child_request": gw.saw_child_request,
+        "mode": "background",
+        # The window the samples span, so a peak can be placed against the trip instant. Taken
+        # from the first sample, which is the earliest moment the process existed.
+        "started_at": samples[0][0] if samples else None,
+        "trip_at": trip_wall_time(log),
+    }
+
+
+TRIP_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z).*jack-child-bound: tripped", re.MULTILINE
+)
+
+
+def trip_wall_time(log_lines):
+    """The wall-clock instant the bound tripped, from the debug log's own timestamped line.
+
+    The peak's POSITION relative to the trip is the whole question — the incident claims the bursts
+    bracket the finalisation — so the harness reads the trip's instant out of the log rather than
+    inferring it from when the child stopped asking. `None` when no trip line is present (the arm
+    then reports that it found none, rather than silently comparing against a guess).
+    """
+    text = "\n".join(log_lines)
+    m = TRIP_RE.search(text)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S.%fZ")) - time.timezone
+    except ValueError:
+        return None
+
+
+def classify_background(result):
+    text = "\n".join(result["log"])
+    trips = len(re.findall(r"jack-child-bound: tripped", text))
+    # `--resident-stats` writes to STDERR (a plain `eprintln!`), not to the debug sink. Reading the
+    # debug file alone would report "the release never engaged" for a run where it did, so both
+    # streams are searched here — the harness concatenates stderr and the debug file into `log`.
+    stats = re.findall(r"RESIDENT-STATS turn=(\d+) pre=(\d+) post=(\d+)", text)
+    return {
+        "tripped": trips,
+        "bg_end": len(re.findall(r"subagent-bg-end", text)),
+        "peak_kb": max((kb for _, kb in result["samples"]), default=0),
+        "samples": len(result["samples"]),
+        "bound_report_folded": result.get("bound_report_folded", False),
+        "child_turns": result.get("child_turns") or {},
+        "resident_stats": [(int(t), int(p), int(q)) for t, p, q in stats],
+    }
+
+
+def report_background(result):
+    f = classify_background(result)
+    series = result["samples"]
+    print("\n== background arm (VmRSS of the LEAD pid, which holds every background child)")
+    print(
+        "  %-12s samples=%d peak=%d KiB (%.1f MiB) rc=%d lead=%d"
+        % (
+            result["arm"],
+            f["samples"],
+            f["peak_kb"],
+            f["peak_kb"] / 1024.0,
+            result["rc"],
+            result["lead_turns"],
+        )
+    )
+    turns = ", ".join("%s=%d" % (k, v) for k, v in f["child_turns"].items())
+    print("               child requests: %s" % (turns or "none"))
+    print(
+        "               child-bound trips=%d bg_end_lines=%d report_folded=%s"
+        % (f["tripped"], f["bg_end"], f["bound_report_folded"])
+    )
+    if f["resident_stats"]:
+        # pre > post is the only evidence the release actually FREED bytes rather than finding
+        # nothing to do. This is the distinction the #564 note-2 own-log claim needs.
+        for turn, pre, post in f["resident_stats"]:
+            print(
+                "               RESIDENT-STATS turn=%d pre=%d post=%d (%s)"
+                % (turn, pre, post, "freed %d" % (pre - post) if pre > post else "nothing to free")
+            )
+    else:
+        print("               RESIDENT-STATS: none (the release did not report this run)")
+    if series:
+        first = series[0][1]
+        print(
+            "               first=%d KiB peak=%d KiB growth=%+d KiB"
+            % (first, f["peak_kb"], f["peak_kb"] - first)
+        )
+        # WHEN the peak happened, against the bound trip. The incident's claim is that the burst is
+        # BRACKETED BY the finalisation — a peak anywhere else is a different phenomenon, and a
+        # run-length report that hides the timing would call both of them the same shape.
+        peak_at = max(series, key=lambda s: s[1])[0]
+        print(
+            "               peak at t+%.2fs; trip at t+%s; peak %s the trip"
+            % (
+                peak_at - result.get("started_at", peak_at),
+                ("%.2fs" % (result["trip_at"] - result["started_at"]))
+                if result.get("trip_at")
+                else "never",
+                "AFTER"
+                if result.get("trip_at") and peak_at >= result["trip_at"]
+                else "BEFORE",
+            )
+        )
+        if result.get("trip_at"):
+            # The window that matters: did RSS grow across the finalisation itself?
+            around = [kb for t, kb in series if t >= result["trip_at"]]
+            if around:
+                print(
+                    "               after the trip: min=%d max=%d growth=%+d KiB over %d samples"
+                    % (
+                        min(around),
+                        max(around),
+                        max(around) - min(around),
+                        len(around),
+                    )
+                )
+    ok = True
+    if not f["samples"]:
+        print("INCONCLUSIVE: the sampler never saw the process.")
+        ok = False
+    if not result.get("saw_child_request"):
+        print("FAIL: no background child ever reached the gateway, so nothing was measured.")
+        ok = False
+    elif not f["tripped"]:
+        print(
+            "FAIL: no child tripped the wall-clock bound, so this arm proves nothing. Check "
+            "JACK_CHILD_MAX_WALL_SECS (%ss) against how long the long child actually ran."
+            % result.get("wall_secs", "?")
+        )
+        ok = False
+    elif not f["bound_report_folded"]:
+        # Reach without materialisation is still a measurement; it just is not the path.
+        print(
+            "PARTIAL: the bound tripped and the child ended, but its bound report never appeared "
+            "in a lead request — the finalisation path did not deposit it into the lead's context."
+        )
+    return 0 if ok else 1
+
+
 def classify(result):
     text = "\n".join(result["log"])
     return {
@@ -461,8 +945,86 @@ def self_test():
         "INCONCLUSIVE",
         1,
     )
+    # The background arm has its own verdicts, and a self-test that never exercises them would let
+    # a broken branch print a confident green. Each case below is a real way that arm fails.
+    def bg(result):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = report_background(result)
+        return buf.getvalue(), rc
+
+    def bg_res(log, samples, saw_child=True, folded=False):
+        return {
+            "arm": "background",
+            "rc": 0,
+            "log": log,
+            "samples": samples,
+            "lead_turns": 5,
+            "child_turns": {"PROBE-LONG": 40, "PROBE-SHORT": 4, "PROBE-MID": 4},
+            "bound_report_folded": folded,
+            "saw_child_request": saw_child,
+            "wall_secs": 5,
+        }
+
+    trip = ["jack-child-bound: tripped agent=child tag=wall-clock calls=40 elapsed=5s"]
+    for name, res, expect, want_rc in (
+        ("bg: measured", bg_res(trip, [(0, 20_000), (1, 90_000)], folded=True), "peak=", 0),
+        ("bg: no child reached us", bg_res(trip, [(0, 1_000)], saw_child=False), "no background child", 1),
+        ("bg: bound never tripped", bg_res([], [(0, 1_000)]), "no child tripped", 1),
+        ("bg: no samples", bg_res(trip, []), "INCONCLUSIVE", 1),
+        (
+            "bg: tripped but never folded",
+            bg_res(trip, [(0, 10_000)]),
+            "PARTIAL",
+            0,
+        ),
+    ):
+        text, rc = bg(res)
+        hit = expect in text and rc == want_rc
+        print("%-32s rc=%d %s" % (name, rc, "ok" if hit else "MISSING: " + expect))
+        if not hit:
+            ok = False
+
+    # The timing verdict. The incident's claim is that the burst is BRACKETED BY the finalisation,
+    # so a comparator that silently reported "BEFORE" for everything would call an unrelated peak
+    # the same shape. Both directions must fire, and the post-trip window must be measured.
+    timed = bg_res(trip, [(0, 10_000), (10, 20_000), (20, 30_000), (30, 26_000)], folded=True)
+    timed["started_at"] = 0
+    timed["trip_at"] = 15
+    text, _ = bg(timed)
+    print("%-32s %s" % ("bg: peak after the trip", "ok" if "peak AFTER the trip" in text else "MISSING: AFTER"))
+    if "peak AFTER the trip" not in text:
+        ok = False
+    print(
+        "%-32s %s"
+        % (
+            "bg: post-trip window measured",
+            "ok" if "after the trip: min=26000 max=30000" in text else "MISSING: post-trip window",
+        )
+    )
+    if "after the trip: min=26000 max=30000" not in text:
+        ok = False
+
+    early = bg_res(trip, [(0, 30_000), (10, 20_000), (20, 10_000)], folded=True)
+    early["started_at"] = 0
+    early["trip_at"] = 15
+    text, _ = bg(early)
+    print("%-32s %s" % ("bg: peak before the trip", "ok" if "peak BEFORE the trip" in text else "MISSING: BEFORE"))
+    if "peak BEFORE the trip" not in text:
+        ok = False
+
+    notrip = bg_res(trip, [(0, 10_000)])
+    text, _ = bg(notrip)
+    print(
+        "%-32s %s"
+        % ("bg: no trip instant", "ok" if "trip at t+never" in text else "MISSING: never")
+    )
+    if "trip at t+never" not in text:
+        ok = False
+
     print("\nself-test:", "ok" if ok else "FAILED")
     return 0 if ok else 1
+
 
 
 def main():
@@ -474,10 +1036,49 @@ def main():
     ap.add_argument("--wall-secs", type=int, default=WALL_SECS_DEFAULT)
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--margin-kib", type=int, default=4096)
+    ap.add_argument(
+        "--mode",
+        choices=("foreground", "background"),
+        default="foreground",
+        help=(
+            "foreground: one blocking child (the bound's reach is proved by `outcome=ChildBound`). "
+            "background: the incident's real shape — concurrent background children, several "
+            "monitors and a long folding turn in one process, with the bound tripped by a background "
+            "child. A background child logs `outcome=ok`, so reach is proved by the trip line and by "
+            "the bound report appearing in a later lead request."
+        ),
+    )
+    ap.add_argument("--children", type=int, default=3, help="background children to spawn (2..3)")
+    ap.add_argument("--monitors", type=int, default=3, help="monitors armed alongside them")
+    ap.add_argument(
+        "--lead-secs",
+        type=int,
+        default=45,
+        help="how long the lead keeps working after arming (must exceed --wall-secs)",
+    )
+    ap.add_argument("--lead-result-kib", type=int, default=200)
+    ap.add_argument(
+        "--payload-budget-bytes",
+        type=int,
+        default=256 * 1024,
+        help="JACK_PAYLOAD_BUDGET_BYTES for the background arm, so the fold releases mid-run",
+    )
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.mode == "background":
+        # The lead must outlive the bound, or `-p` exits and kills the finalisation being measured.
+        if args.lead_secs <= args.wall_secs:
+            print(
+                "harness error: --lead-secs (%d) must exceed --wall-secs (%d), or the lead exits "
+                "before the bound can trip" % (args.lead_secs, args.wall_secs),
+                file=sys.stderr,
+            )
+            return 3
+        if not 2 <= args.children <= 3:
+            print("harness error: --children must be 2 or 3", file=sys.stderr)
+            return 3
     for path in (args.binary, args.journaled_binary):
         if path and not os.path.exists(path):
             print("harness error: no such binary: %s" % path, file=sys.stderr)
@@ -485,6 +1086,10 @@ def main():
     if not args.binary:
         print("harness error: --binary is required", file=sys.stderr)
         return 3
+    if args.mode == "background":
+        result = run_background_arm(args.binary, "background", args)
+        result["wall_secs"] = args.wall_secs
+        return report_background(result)
     results = [run_arm(args.binary, "as-shipped", args)]
     if args.journaled_binary:
         results.append(run_arm(args.journaled_binary, "journaled", args))
