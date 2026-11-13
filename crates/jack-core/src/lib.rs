@@ -63,6 +63,9 @@ pub mod hooks;
 // §13 memory capture at turn/task completion (#303 S2): the record shape and the fail-soft write
 // path. The transport is a caller-supplied sink; the core never depends on the memory crate.
 pub mod memory;
+// #564: the operator's resident-memory ceiling. A session already near its ceiling refuses new
+// sub-agents instead of multiplying itself until the kernel kills it. Off unless configured.
+pub mod mem_ceiling;
 // #326: the ONE poison-recovery policy for locks on shared session state. Every acquisition
 // goes through `MutexExt::lock_ok`; a panicking holder degrades its thread, not the session.
 mod mutex;

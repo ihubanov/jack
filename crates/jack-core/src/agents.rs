@@ -1566,6 +1566,10 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// runner built without a session — tests, embedders), and every name then behaves exactly as
     /// before.
     spawned: Option<Arc<SpawnedAgents>>,
+    /// #564: the memory ceiling this runner enforces. `None` (the default, and every shipping
+    /// path) reads the process's real ceiling via [`crate::mem_ceiling::evaluate`]; a test pins a
+    /// verdict here so the gate is provable without mutating the process environment.
+    ceiling: Option<crate::mem_ceiling::Ceiling>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1581,7 +1585,16 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             tasks: None,
             observer: None,
             spawned: None,
+            ceiling: None,
         }
+    }
+
+    /// #564: pin the memory-ceiling verdict for this runner (tests only). A shipping runner
+    /// leaves this `None` and reads the process's real ceiling at each spawn.
+    #[must_use]
+    pub fn with_ceiling(mut self, ceiling: crate::mem_ceiling::Ceiling) -> Self {
+        self.ceiling = Some(ceiling);
+        self
     }
 
     /// Keep named spawns addressable (#420): hand the **same** registry to the
@@ -1646,6 +1659,29 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
 #[async_trait]
 impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
     async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        // #564: a session already at its operator ceiling must not multiply itself. Both spawn
+        // paths (foreground here, background below) funnel through this one check, so a runaway
+        // session is stopped at the same boundary whichever kind of child it is trying to make.
+        let ceiling = self
+            .ceiling
+            .unwrap_or_else(crate::mem_ceiling::evaluate);
+        if let Some(refusal) = ceiling.refusal() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        if let Some(warning) = ceiling.warning() {
+            if let Some(observer) = &self.observer {
+                observer.notice(&warning);
+            }
+        }
         if spec.run_in_background {
             return self.spawn_background(spec);
         }
@@ -2779,6 +2815,119 @@ mod tests {
                 assert_eq!(content, "the bug is on line 7");
             }
             other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    /// #564: at the memory ceiling, the spawn is REFUSED — and the proof is that the factory is
+    /// never called. A child that was built and then silently dropped would still have paid for its
+    /// construction, which is the cost the ceiling exists to avoid.
+    ///
+    /// The ceiling is pinned through [`SubagentRunner::with_ceiling`] rather than by setting
+    /// `JACK_MEMORY_CEILING_MIB`: the process environment is global and the parallel test harness
+    /// shares it, so a raw write would change the verdict for every concurrent spawn test.
+    #[tokio::test]
+    async fn a_spawn_at_the_memory_ceiling_is_refused_and_builds_no_child() {
+        let factory = |_spec: &SubagentSpec| -> Agent {
+            panic!("the ceiling must refuse BEFORE the child factory runs");
+        };
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory).with_ceiling(crate::mem_ceiling::Ceiling::Refuse {
+                rss_mib: 14_000,
+                ceiling_mib: 4096,
+            }),
+        );
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                // The lead still gets to answer after reading the refusal, so the turn ends
+                // normally rather than looking like a transport failure.
+                .with_script(text_turn("the spawn was refused")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        // user → assistant(Agent tool_use) → user(tool_result = refusal) → assistant
+        assert_eq!(result.messages.len(), 4);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    is_error,
+                    "a refused spawn is an error result, not a silent success"
+                );
+                // `content` is the wire shape (`Value`); a refusal is plain text, so read it as
+                // such rather than depending on how the block happens to be serialised.
+                let text = content.as_str().unwrap_or_default();
+                assert!(text.contains("14000 MiB"), "{text}");
+                assert!(text.contains("4096 MiB"), "{text}");
+                assert!(
+                    text.contains(crate::mem_ceiling::MEM_CEILING_ENV),
+                    "the refusal names the knob: {text}"
+                );
+                assert!(text.contains("No child was started"), "{text}");
+            }
+            other => panic!("expected the refusal as a tool result, got {other:?}"),
+        }
+    }
+
+    /// #564: a warning does NOT block the spawn — the child runs and answers normally.
+    #[tokio::test]
+    async fn a_spawn_over_the_warn_line_still_runs() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock_ok().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory).with_ceiling(crate::mem_ceiling::Ceiling::Warn {
+                rss_mib: 3_600,
+                ceiling_mib: 4096,
+            }),
+        );
+
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("found it")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "a warning must not fail the spawn");
+                assert_eq!(content, "the bug is on line 7");
+            }
+            other => panic!("expected the child's report, got {other:?}"),
         }
     }
 
