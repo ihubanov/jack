@@ -719,11 +719,17 @@ rather than a guessed one.
 **Re-measured after the fix**, on the same recorded top-5s (`results/fixed-0928`, 5 operator
 questions, both arms shown the identical list):
 
-| | relevant | of 25 shown | pinned rows (15) |
+| | relevant | ratio over shown | domain-pinned rows (15) |
 |---|---|---|---|
-| old judge (candidate built, never sent) | 15 | 0.60 | 5/15 |
-| **new judge (result + constraints)** | **3–4** | **0.12–0.16** | **0/15** |
-| mechanical cross-check | 5 | 5 of 20 checked | **0/15** |
+| old judge (candidate built, never sent) | 15 | 15/25 = 0.60 | 5/15 |
+| **new judge (result + constraints)** | **3–4** | **3/25 = 0.12** to **4/25 = 0.16** | **0/15** |
+| mechanical cross-check | 5 | 5/20 checked | **0/15** |
+
+The mechanical ratio is over **20**, not 25, because the unconstrained question contributes no
+verdict. Its 5 hits are all from the one `-site:` exclusion row (5/5 — an exclusion is satisfied by
+absence, which is why that operator never failed); the three `site:`/`filetype:` rows are **0/15**
+together. So the mechanical `5` and the pinned `0/15` are one dataset cut two ways, not a
+disagreement.
 
 Two things to read correctly here. The **old** number is exactly stable across runs (15, three
 times) because its checks are byte-identical: the same question gets the same answer, and a
