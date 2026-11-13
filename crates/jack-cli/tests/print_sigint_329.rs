@@ -200,7 +200,10 @@ fn timeout_on_a_print_run_bounded_and_named() {
     let (mut child, err_path) = spawn_print_run(&home, &base_url, &["--timeout", "1"]);
 
     let code = wait_for_exit(&mut child, Duration::from_secs(40), "--timeout", &err_path);
-    assert!(arrived.load(Ordering::SeqCst), "the run never reached the wire");
+    assert!(
+        arrived.load(Ordering::SeqCst),
+        "the run never reached the wire"
+    );
     // Not 0: an elapsed deadline is a failure. The run produced no answer, so letting the ordinary
     // verdict judge the truncated transcript would let an empty turn read as success.
     assert_ne!(

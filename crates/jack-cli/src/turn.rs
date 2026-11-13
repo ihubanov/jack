@@ -578,11 +578,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 let start = messages.len();
                 let relay = match prep
                     .agent
-                    .run_with_cancel(
-                        messages.clone(),
-                        Some(&hook_observer),
-                        Some(cancel.clone()),
-                    )
+                    .run_with_cancel(messages.clone(), Some(&hook_observer), Some(cancel.clone()))
                     .await
                 {
                     Ok(relay) => relay,
