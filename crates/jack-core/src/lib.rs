@@ -79,6 +79,10 @@ mod read_ledger;
 // #434 cause 2: the per-turn progress ledger — the commands and writes this turn already ran,
 // surviving the same fold.
 mod progress_ledger;
+// #547: the fixed-overhead preflight — what every request carries before the conversation, summed
+// and compared against the model window BEFORE the request is sent, so an overhead that alone
+// cannot fit fails loudly instead of being sent.
+pub mod preflight;
 pub mod session;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.

@@ -380,14 +380,19 @@ impl Shed {
     /// Reported alongside the ones that ran so the operator is never left to assume a four-rung
     /// ladder was tried. The reasons are short because they appear inside a refusal message.
     ///
-    /// Rungs 1 and 2 are absent from this list because they now run; only 3 and 4 remain, and both
-    /// are absent for the same kind of reason — there is no mechanism in the tree to call.
+    /// Rungs 1 and 2 are absent from this list because they now run. Rungs 3 and 4 remain, but for
+    /// **different** reasons, and the difference matters to an operator reading the refusal: rung 3
+    /// has no mechanism anywhere in the tree, while rung 4's mechanism (#547's fixed-overhead
+    /// preflight) exists and runs *earlier* — before the request, so a rejection has no memory left
+    /// to shed. Reporting both as "no mechanism" would be the comment-shaped claim this type
+    /// exists to prevent.
     pub(crate) const fn skipped(&self) -> &'static [(Rung, &'static str)] {
         &[
             (Rung::BudgetImage, "no image/paste budget exists to invoke"),
             (
                 Rung::ShedMemory,
-                "no fixed-overhead preflight exists to invoke",
+                "the fixed-overhead preflight (#547) narrows memory before the request, so a \
+                 rejection has none left to shed",
             ),
         ]
     }
@@ -1188,7 +1193,7 @@ mod tests {
         assert_eq!(
             both.skipped().len(),
             2,
-            "only the image budget and the memory preflight have no mechanism behind them"
+            "only the image budget and the memory preflight may be reported absent"
         );
 
         let g = gap(
@@ -1213,8 +1218,8 @@ mod tests {
             "it names rung 3's absence: {msg}"
         );
         assert!(
-            msg.contains("no fixed-overhead preflight"),
-            "it names rung 4's absence: {msg}"
+            msg.contains("fixed-overhead preflight"),
+            "it names rung 4's absence, and says why rather than inventing one: {msg}"
         );
         // The two rungs that DO ship must never be named as unavailable.
         assert!(
