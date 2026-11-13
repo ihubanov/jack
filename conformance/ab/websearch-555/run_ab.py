@@ -361,14 +361,36 @@ PROBE_JS = r"""
     return results.length >= 40;
   }
 
+  // A displayed cite is a BREADCRUMB (`https://docs.redhat.com › html`), not something a browser
+  // can open: Google and Bing truncate the intermediate path with a literal ellipsis. Prefer the
+  // anchor's real href and fall back to the breadcrumb only when there is no usable link. The old
+  // precedence did the opposite — `cite.innerText` was almost always non-empty, so the href branch
+  // never ran, and all ten results came back as unfetchable strings. That is why §10.4 read 0.0
+  // pages-per-question even while pages were being opened by hand.
+  function pickUrl(a, cite) {
+    const shown = cite ? cite.innerText.trim().split('\n')[0] : '';
+    if (a) {
+      try {
+        const u = new URL(a.getAttribute('href') || a.href, location.href);
+        // Search engines wrap some results in their own redirect: /url?q=… (Google), /goto?… (Bing).
+        if (u.pathname === '/url' || u.pathname === '/goto') {
+          const q = u.searchParams.get('q') || u.searchParams.get('url');
+          if (q && /^https?:\/\//.test(q)) return q;
+        }
+        if (/^https?:$/.test(u.protocol) && !/google\.[a-z.]+\/(url|search)/.test(u.href)) {
+          return u.href;
+        }
+      } catch (e) {}
+    }
+    return shown;
+  }
+
   // Pass 1 — heading-anchored (Google, and Bing's markup): walk every h3, take its block's cite.
   for (const h of document.querySelectorAll('h3')) {
     const a = h.closest('a');
     const block = h.closest('div[data-ved], div.N54PNb, li.b_algo, div.b_algo, div.g');
     const cite = block ? block.querySelector('cite') : null;
-    let url = cite ? cite.innerText.trim().split('\n')[0] : '';
-    if (!url && a && !/^\/goto\?/.test(a.getAttribute('href') || '')) url = a.href;
-    if (push(h.innerText, url)) break;
+    if (push(h.innerText, pickUrl(a, cite))) break;
   }
   // Pass 2 — result-block shape, for engines whose headings are h2 (Bing's b_algo).
   if (results.length === 0) {
@@ -376,9 +398,7 @@ PROBE_JS = r"""
       const h = b.querySelector('h2, h3');
       const a = h ? h.closest('a') : b.querySelector('a[href^="http"]');
       const cite = b.querySelector('cite');
-      let url = cite ? cite.innerText.trim().split('\n')[0] : '';
-      if (!url && a) url = a.href;
-      if (push(h ? h.innerText : '', url)) break;
+      if (push(h ? h.innerText : '', pickUrl(a, cite))) break;
     }
   }
   return JSON.stringify({
@@ -428,10 +448,16 @@ def classify(text):
     except ValueError:
         return None
     if isinstance(v, str):
+        # A doubly-encoded reply (`Result: "{\"href\":…}"`) parses once more into its payload. But
+        # a PLAIN page body is also a JSON string — `Result: "This domain is…\n…"` — and that must
+        # be returned as text, not discarded. Returning None here made every successfully-navigated
+        # page read as unreadable, which reported §10.4's pages-per-question as 0.0 while a page
+        # had in fact been opened: the exact "number that meets the spec's shape while violating
+        # its definition" this instrument exists to avoid.
         try:
             return json.loads(v)
         except ValueError:
-            return None
+            return v
     return v
 
 
@@ -456,7 +482,7 @@ def headless_signals(sq):
     text, err = sq.call("playwright_evaluate", {"script": HEADLESS_EXPRESSION}, wait=60)
     if err or not text:
         return {"error": str(err or "no reply")}
-    parsed = as_json(text)
+    parsed = classify(text)
     return parsed if isinstance(parsed, dict) else {"error": f"unparseable probe: {text[:200]}"}
 
 
@@ -734,6 +760,13 @@ def self_test():
     check("a genuinely unreadable reply is still a parse miss",
           classify("Script executed successfully.\nResult: not json at all") is None)
     check("an empty reply is a parse miss, not a default", classify("") is None)
+    # A PLAIN page body is a JSON string that does not itself contain JSON. It must come back as
+    # text: returning None here made every opened page read as unreadable, so §10.4 reported 0.0
+    # pages-per-question while a page had actually been visited.
+    body = classify('Script executed successfully.\nResult: "This domain is for use in examples.\\n\\nMore text."')
+    check("a plain page body is returned as text, not discarded", isinstance(body, str))
+    check("that body is the page text itself, not the wrapper",
+          body is not None and body.startswith("This domain"))
 
     print("== §4.3 ordering invariant, both ways ==")
     ok_solve = [parse_record(record("google", "captcha", "attempted", False)),
@@ -992,6 +1025,10 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
     for q in questions:
         records, probed = [], None
         engine_used, fallback_used, queries, err_text = None, False, 0, None
+        # Defined out here, not inside `if shown:` — a question whose engine returned nothing
+        # still reaches the row below, and a name bound only on the non-empty path is a NameError
+        # waiting for exactly the run where the engine blocks.
+        carried = []
 
         refusal = cap.check("google")
         if refusal:
@@ -1063,17 +1100,30 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
         # only page this run opens, so it is where the §10.4 visit is recorded — after the read,
         # so a page that failed to load is not counted as opened.
         if shown:
-            _, body_text, terr = read_page(sq, shown[0]["url"])
-            if body_text:
-                lines = body_text.split("\n")
-                truncations.append({
-                    "question": q, "url": shown[0]["url"],
-                    "total_lines": len(lines), "shown_lines": 2000,
-                    "marker": page_marker(len(lines), 2000),
-                    "total_chars": len(body_text),
-                })
-                visits.append({"question": q, "url": shown[0]["url"],
-                               "extracted": True, "screenshotted": False})
+            # §6.1/§10.4: only a URL that can actually be OPENED is a visit. Two things made this
+            # read 0.0 while pages were in fact reachable:
+            #   1. Google renders the cite as a breadcrumb with a literal ellipsis
+            #      (`https://docs.redhat.com › html`) — evidence of which site answered, and what
+            #      the model sees, but not navigable.
+            #   2. Google's real link is a click-wrapper `/goto?url=CAES…` that answers
+            #      `Error 400 (Bad Request)` when navigated to directly, and resolves ONLY on a
+            #      real click (measured live: click -> apptainer.org/docs/user/1.0/cgroups.html).
+            # So a genuine URL is navigated to, and a wrapper is clicked; both count as one visit
+            # only when a body came back.
+            carried = [r.get("url") for r in shown if not url_is_fetchable(r.get("url"))]
+            target = next((r for r in shown if url_is_fetchable(r.get("url"))), None)
+            if target is not None:
+                landed, body_text, terr = open_result(sq, target["url"], engine_used or "google")
+                if body_text:
+                    lines = body_text.split("\n")
+                    truncations.append({
+                        "question": q, "url": landed,
+                        "total_lines": len(lines), "shown_lines": 2000,
+                        "marker": page_marker(len(lines), 2000),
+                        "total_chars": len(body_text),
+                    })
+                    visits.append({"question": q, "url": landed,
+                                   "extracted": True, "screenshotted": False})
 
         claims, with_url, aerr = chat_claims(chat_url, chat_model, q, shown)
         if aerr:
@@ -1086,6 +1136,7 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
             "pages": pages_opened([v for v in visits if v["question"] == q]),
             "queries": queries, "results_shown": len(shown), "results_total": len(results),
             "list_marker": marker, "load_error": err_text,
+            "carried_cites": carried,
         })
         all_records.extend(records)
         print(f"[plain] {q!r}: engine={engine_used} "
@@ -1120,6 +1171,67 @@ def live(endpoint, out_dir, questions, chat_url=None, chat_model=None):
     with open(os.path.join(out_dir, "records.txt"), "w") as f:
         f.write("\n".join(all_records) + "\n")
     return 0 if evidence["records_ordered"] else 1
+
+
+def is_engine_redirect(url):
+    """An engine's own click-wrapper, not the destination.
+
+    Google hands back `/goto?url=CAES…` — an opaque token that resolves ONLY through a real click.
+    Navigating to it directly yields `Error 400 (Bad Request)` (measured live), so treating it as
+    an openable URL silently loses the visit.
+    """
+    if not url:
+        return False
+    return any(m in url for m in ("google.com/goto?", "google.com/url?", "bing.com/ck/a")) or \
+        ("google." in url and re.search(r"/(goto|url)\?", url)) is not None
+
+
+CLICK_FIRST_RESULT_JS = r"""
+(() => {
+  const h = document.querySelector('h3');
+  const a = h ? h.closest('a') : null;
+  if (!a) return 'no-anchor';
+  a.click();
+  return 'clicked';
+})()
+"""
+
+BODY_AND_HREF_JS = ("JSON.stringify({href: location.href, title: document.title || '',"
+                    " text: ((document.body && document.body.innerText) || '')})")
+
+# A click is a navigation; give it a real window rather than a fixed sleep that guesses.
+CLICK_WAIT_SECS = 20
+
+
+def open_result(sq, url, engine):
+    """Open ONE result and return (landed_href, body_text, error_or_None).
+
+    Two routes, because an engine gives two kinds of link. A genuine URL is navigated to. An
+    engine click-wrapper is followed the only way it resolves — a real click on the result's
+    anchor, after which the address bar holds the true destination.
+
+    §10.4 counts pages *opened*, so both routes count, and neither is counted unless a body came
+    back: a page that failed to load is not a visit.
+    """
+    if url_is_fetchable(url) and not is_engine_redirect(url):
+        _, body, err = read_page(sq, url)
+        return url, body, err
+
+    clicked, cerr = sq.call("playwright_evaluate", {"script": CLICK_FIRST_RESULT_JS}, wait=90)
+    if cerr or "clicked" not in (clicked or ""):
+        return None, None, load_failure("tool error", engine, url)
+
+    engine_host = urllib.parse.urlsplit(ENGINE_URLS[engine].format(q="x")).netloc
+    deadline = time.monotonic() + CLICK_WAIT_SECS
+    while time.monotonic() < deadline:
+        ev, eerr = sq.call("playwright_evaluate", {"script": BODY_AND_HREF_JS}, wait=90)
+        if not eerr:
+            got = classify(ev)
+            if isinstance(got, dict) and got.get("href") and engine_host not in got["href"]:
+                body = got.get("text")
+                return got["href"], (body if isinstance(body, str) and body else None), None
+        time.sleep(1)
+    return None, None, load_failure("page did not open", engine, url)
 
 
 def read_page(sq, url):
