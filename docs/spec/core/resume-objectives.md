@@ -67,9 +67,25 @@ The `pins` writer on a live path remains `observe_turn`'s `self.pins.push(pin.cl
 (`thread.rs:696`); a restored pin arrives through `restore_open` and nowhere else. The rule that keeps
 the two apart is enforced at restore time: `open.rs:168-190` filters the open records against the
 **done ids** (`open.rs:193-206`), so an objective that reached the done file is dropped even if it also
-sits in the open file. `observe_turn` writes the done file **before** removing from the open file
-(`thread.rs:711-729`), which makes a crash between the two writes a **duplicate** (filtered) rather
-than a **loss**.
+sits in the open file.
+
+**Which retirements write done, and which do not.** `observe_turn` has four ways a pin leaves the live
+set, and only the first one is a *finish*:
+
+| Retirement | Done write? | Open remove? | Correct, because |
+|---|---|---|---|
+| Completion-supersede (the reply delivered it) | **yes** — `record_resolved` at `:653` | yes, `:716` | it is finished, so it belongs in the done ledger |
+| Topic switch (`:658-663`) | no | yes, `:716` | it was not finished, only made irrelevant; the done ledger must not claim it was delivered |
+| Abandonment past `stale_turns` (`:665-672`) | no | yes, `:716` | same — untouched is not delivered |
+| Cap eviction via `evict_one` (`:759`) | no | yes, `:716` | same — displaced by relevance, not finished |
+
+So only the supersede path has two writes to order, and it orders them done-first: `record_resolved`
+(`:653`) appends to the done file (`:731`) before the same turn removes the id from the open file
+(`:716`). That ordering makes a crash between the two writes a **duplicate** (filtered at restore)
+rather than a **loss**. The other three retire a pin from the open file with **no** done write, which is
+why a crash there cannot resurrect finished work: the pin simply leaves both files, and nothing in the
+done ledger claims it was delivered.
+
 
 The prior rule — "the live pin set starts empty and is filled only from a live turn" — was true before
 #556 and is **no longer** the contract. The replacement, so a future change cannot quietly break it:
