@@ -63,10 +63,17 @@ impl Advertisement {
 /// this publishes the very line the CLI already emits, with no re-shaping. That is what makes the
 /// advertised stream real: before this, the launch promoted a socket that nothing ever wrote to,
 /// and a client that followed §4–§6 exactly got `ready` and then waited for the session's lifetime.
+// The only caller is `turn`, which is `#[cfg(feature = "live-transport")]`. In a build without
+// that feature nothing reads `producer` or calls `publish_line`, and `-D warnings` (CI's clippy)
+// makes that an error rather than a note. This is not "unused code": the type is inert but kept
+// whole so the emit path and the advertise decision live in one place. The allow is scoped to
+// exactly that build, so genuine dead code is still caught wherever a stream CAN be served.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 pub struct StreamPublisher {
     producer: jack_herdr::server::Producer,
 }
 
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 impl StreamPublisher {
     fn new(producer: jack_herdr::server::Producer) -> Self {
         Self { producer }
