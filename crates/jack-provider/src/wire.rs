@@ -148,13 +148,65 @@ fn block_json(block: &ContentBlock) -> Option<Value> {
             "tool_use_id": tool_use_id,
             // `content` is a `Value`: a bare string, or an array of content blocks (e.g. an
             // `image` block from Read, #94). `json!` embeds it verbatim either way.
-            "content": content,
+            "content": tool_result_content(content),
             "is_error": is_error,
         })),
         // #328: a typed resume event is transcript-only — the model never sees it, exactly like
         // `tool_use_result` above.
         ContentBlock::Event(_) => None,
     }
+}
+
+/// The block types a Messages-wire `tool_result` content array may carry on the way *out*.
+///
+/// The wire accepts a small closed set. Text and images pass through as-is; anything else is a
+/// transcript artifact that this provider will not accept, and copying it verbatim is a 400 that
+/// kills the whole turn — the #560 failure, seen on a real imported transcript whose results
+/// carried `tool_reference` blocks.
+const PASS_THROUGH_TOOL_RESULT_BLOCK_TYPES: &[&str] = &["text", "image"];
+
+/// Project a [`ContentBlock::ToolResult`]'s `content` onto what the Messages wire accepts (#560).
+///
+/// A bare string, and an array of blocks the wire accepts, are returned unchanged — the common
+/// case is byte-identical to the transcript, so ordinary turns are unaffected. An array carrying
+/// a block type outside [`PASS_THROUGH_TOOL_RESULT_BLOCK_TYPES`] has that one block replaced by a
+/// **model-visible marker** naming its type; the rest of the array survives.
+///
+/// Never silent: dropping the block would lose what the model needs (the no-silent-truncation
+/// rule), and passing it through is the 400. The marker tells the model a block was there and what
+/// kind it was, so a resumed turn stays coherent.
+fn tool_result_content(content: &Value) -> Value {
+    let Value::Array(items) = content else {
+        return content.clone();
+    };
+    // Fast path: nothing to adapt, so hand back the very same value.
+    let needs_rewrite = items.iter().any(|item| {
+        item.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|ty| !PASS_THROUGH_TOOL_RESULT_BLOCK_TYPES.contains(&ty))
+    });
+    if !needs_rewrite {
+        return content.clone();
+    }
+    Value::Array(
+        items
+            .iter()
+            .map(|item| match item.get("type").and_then(Value::as_str) {
+                Some(ty) if PASS_THROUGH_TOOL_RESULT_BLOCK_TYPES.contains(&ty) => item.clone(),
+                Some(ty) => json!({
+                    "type": "text",
+                    "text": format!(
+                        "[jack: a `{ty}` block was omitted here; this provider does not accept it]"
+                    ),
+                }),
+                // A block with no `type` cannot be named, so the marker says exactly that.
+                None => json!({
+                    "type": "text",
+                    "text": "[jack: a tool result block with no `type` was omitted here]",
+                }),
+            })
+            .collect(),
+    )
 }
 
 fn tool_json(def: &ToolDefinition) -> Value {
@@ -901,6 +953,86 @@ mod tests {
             body["messages"][1]["content"][0]["content"],
             json!([image]),
             "an image tool_result must serialize as a content-block array"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_tool_result_block_becomes_a_visible_marker() {
+        // #560: an imported transcript's tool results can carry block types this wire rejects
+        // (a `tool_reference` from another CLI is the observed case). Passing one through
+        // is the 400 that killed the resume; dropping it silently would lose the result. So the
+        // block becomes a MODEL-VISIBLE marker naming its type, and the text beside it survives.
+        let transcript = json!([
+            { "type": "text", "text": "Listing peers." },
+            { "type": "tool_reference", "tool_name": "ListPeers" }
+        ]);
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: transcript,
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        let content = &body["messages"][0]["content"][0]["content"];
+        let blocks = content.as_array().expect("a block array stays an array");
+        assert_eq!(
+            blocks.len(),
+            2,
+            "the block count is preserved, got {content}"
+        );
+
+        // The supported block passes through untouched.
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "text", "text": "Listing peers." })
+        );
+
+        // The unsupported one is now text the model can see, and it names the dropped type.
+        assert_eq!(blocks[1]["type"], json!("text"), "got {content}");
+        let marker = blocks[1]["text"].as_str().unwrap_or_default();
+        assert!(
+            marker.contains("tool_reference"),
+            "the marker must name the omitted block type, got: {marker}"
+        );
+        assert!(
+            !content.to_string().contains("\"type\":\"tool_reference\""),
+            "the rejected block must not survive verbatim, got {content}"
+        );
+    }
+
+    #[test]
+    fn a_supported_tool_result_array_is_byte_identical() {
+        // The common path must be untouched by #560: a text+image array is exactly what the
+        // transcript stored, so the request body is byte-identical and no marker appears.
+        let image = json!({
+            "type": "image",
+            "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
+        });
+        let transcript = json!([{ "type": "text", "text": "here" }, image]);
+        assert_eq!(
+            tool_result_content(&transcript),
+            transcript,
+            "a wire-acceptable array must pass through unchanged"
+        );
+        assert_eq!(
+            tool_result_content(&json!("plain text")),
+            json!("plain text"),
+            "a string tool_result is never rewritten"
         );
     }
 
