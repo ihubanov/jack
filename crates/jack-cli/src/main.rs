@@ -96,6 +96,17 @@ mod mcp_cmd;
 // `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
 // spawns a process.
 mod plugin_cmd;
+// The plugin-format captured literals (#159/#160): the manifest directory and file names, each
+// defined exactly once so the voice allowlist excuses one line per concept rather than one per
+// use site. Mirrors `takeover::ident` (#558, spec §8).
+mod plugin_ident;
+// The plugin-format interop reader + installer (#159/#160): catalog and manifest parsing, version
+// resolution, the lockfile digest, and the verbs that write a resolved payload into the config
+// home. UNCONDITIONAL — std + serde_json only, so the default rustc-1.87 build stays green. Its
+// clean-room exception is confined to the reader: the captured on-disk names by which a plugin and
+// a marketplace are recognised, and nothing of how another product behaves.
+mod plugin_install;
+mod plugin_interop;
 // The `/takeover` importer (#558): `detect` · `config` · `session <uuid|latest|list|info>`.
 // UNCONDITIONAL — the tree walk, the report and the slug arithmetic are std + serde_json only, so
 // the default rustc-1.87 build stays green.
@@ -1169,6 +1180,19 @@ async fn run(cli: Cli) -> ExitCode {
     if !cli.plugin_dir.is_empty() && cli.command.is_some() {
         return plugin_cmd::plugin_dir_refused();
     }
+
+    // #160: a SESSION loads both halves — the roots `--plugin-dir` names (session-scoped: the flag
+    // registers nothing persistently, `plugin-load-path.md` §2.4) AND the roots the lockfile pins.
+    // Without the second half an install is inert: `jack plugin install` would write a payload no
+    // session ever loads. The payload `--dump-*` surfaces below read the same `roots`, so an
+    // inspection cannot disagree with what a session actually sees.
+    let roots: Vec<std::path::PathBuf> = {
+        let mut roots = cli.plugin_dir.clone();
+        roots.extend(plugin_install::installed_roots(&plugin_install::Store::at(
+            &config_home(),
+        )));
+        roots
+    };
     // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
     // TopSubcommand that is not a #155 bucket-D refusal, so it must never reach `refused_reason`.
     // It sits BELOW the plugin-dir guard: `sage wipe` is destructive, so a supplied `--plugin-dir`
@@ -1468,17 +1492,21 @@ async fn run(cli: Cli) -> ExitCode {
     if cli.dump_mcp {
         return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);
     }
+    // These five read the SAME `roots` a session loads: a `--dump-*` surface answers "what would a
+    // session see", so if it read only `--plugin-dir` it would contradict the session for every
+    // installed plugin (#160). Measured: with squire@squire installed, `--dump-skills` reported no
+    // plugin skills while the session had them.
     if cli.dump_skills {
-        return dump::dump_skills(cli.json, &cli.plugin_dir);
+        return dump::dump_skills(cli.json, &roots);
     }
     if cli.dump_hooks {
-        return dump::dump_hooks(cli.json, &cli.plugin_dir);
+        return dump::dump_hooks(cli.json, &roots);
     }
     if cli.dump_commands {
-        return dump::dump_commands(cli.json, &cli.plugin_dir);
+        return dump::dump_commands(cli.json, &roots);
     }
     if cli.dump_output_styles {
-        return dump::dump_output_styles(cli.json, &cli.plugin_dir);
+        return dump::dump_output_styles(cli.json, &roots);
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
@@ -1723,7 +1751,7 @@ async fn run(cli: Cli) -> ExitCode {
                     fallback_model: cli.fallback_model.as_deref(),
                     resident_stats: cli.resident_stats,
                     max_turns: cli.max_turns,
-                    plugin_dirs: &cli.plugin_dir,
+                    plugin_dirs: &roots,
                     herdr: _herdr_state,
                 },
             )
@@ -1776,7 +1804,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &provider_name,
                 cli.disable_slash_commands,
                 cli.resident_stats,
-                &cli.plugin_dir,
+                &roots,
                 cli.worktree.as_deref(),
                 _herdr_state,
             )
@@ -1810,7 +1838,7 @@ async fn run(cli: Cli) -> ExitCode {
         let skills: Vec<String> = if cli.disable_slash_commands {
             Vec::new()
         } else {
-            skills::discovered(&config_home(), &cwd, &cli.plugin_dir)
+            skills::discovered(&config_home(), &cwd, &roots)
                 .skills()
                 .iter()
                 .map(|s| s.name.clone())
@@ -1823,7 +1851,7 @@ async fn run(cli: Cli) -> ExitCode {
         let plugin_commands = if cli.disable_slash_commands {
             Vec::new()
         } else {
-            plugin_cmd::plugin_commands(&cli.plugin_dir)
+            plugin_cmd::plugin_commands(&roots)
         };
         if let Some(block) =
             slash::resolve_plugin_command(&prompt, &plugin_commands, !cli.disable_slash_commands)
@@ -1880,7 +1908,7 @@ async fn run(cli: Cli) -> ExitCode {
                 fallback_model: cli.fallback_model.as_deref(),
                 resident_stats: cli.resident_stats,
                 max_turns: cli.max_turns,
-                plugin_dirs: &cli.plugin_dir,
+                plugin_dirs: &roots,
                 herdr: _herdr_state,
             },
         )
@@ -1943,7 +1971,10 @@ fn announce_interactive_ignores(cli: &Cli) {
 }
 
 /// Jack's config home (#188, #153): resolved through `jack-config`, never a path constant here.
-fn config_home() -> PathBuf {
+///
+/// `pub(crate)` since #159/#160: the plugin store writes only inside this home, and it must resolve
+/// the home exactly as the rest of the binary does rather than inventing a second path rule.
+pub(crate) fn config_home() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();

@@ -170,7 +170,10 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Publish `body` at `path` atomically: write a sibling temp file, fsync it, close it, then
 /// `rename` it over the target. The temp file lives in the TARGET's directory so the rename cannot
 /// cross a filesystem boundary (#342).
-fn write_atomically(path: &Path, body: &[u8]) -> std::io::Result<()> {
+///
+/// `pub(crate)` since #160: the plugin lockfile writer needs the same publish guarantee, and two
+/// atomic-write implementations is how one of them ends up not being atomic.
+pub(crate) fn write_atomically(path: &Path, body: &[u8]) -> std::io::Result<()> {
     write_atomically_with(path, body, rename_over)
 }
 

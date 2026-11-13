@@ -78,7 +78,7 @@ ALLOW_STR+=$'claude-takeover\tobserved reference agent-type name, matched as inp
 # code bytes (`claude-tH3`) — the whole token `claude-takeover` never appears in the binary. This is
 # the form that matches; both are listed so the source name is visible and the emitted form clears.
 ALLOW_STR+=$'claude-t\tcompiler-split fragment of `claude-takeover` (the literal is two 8-byte immediates); matched as input, never emitted\n'
-ALLOW_STR+=$'claude-plugin\tinterop manifest directory name — a name in the user\'s plugin root that the loader opens; matched as input, never emitted (#158 class 5)\n'
+ALLOW_STR+=$'claude-plugin\tplugin-format manifest directory name — a name in the user\'s plugin root that the loader opens; matched as input, never emitted (#159/#160 class 5, defined once in crates/jack-cli/src/plugin_ident.rs)\n'
 # The tool-name NAMESPACE of a third-party MCP server. Auto-dispatch's pre-filter compares against
 # it (`starts_with("mcp__claude-code-explorer__")`, jack-core dispatch.rs) and never emits it — the
 # same class-5 kind as `claude-plugin`. The sibling SOURCE gate excuses the same line for the same

@@ -39,15 +39,15 @@ pub enum PluginCommand {
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack installs nothing at runtime — it runs the tools and commands it ships.
-    /// Install a plugin (not supported).
+    // #159/#160: this leaf ACTS — it writes a resolved payload into the config home and pins it.
+    /// Install a plugin.
     Install {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no plugin registry, so there is nothing to list.
-    /// List plugins (not supported).
+    // #160: there IS a registry to list.
+    /// List plugins.
     List {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
@@ -59,15 +59,15 @@ pub enum PluginCommand {
         #[command(subcommand)]
         cmd: Option<MarketplaceCommand>,
     },
-    // Not supported: Jack installs nothing at runtime, so there is nothing to uninstall.
-    /// Uninstall a plugin (not supported).
+    // #160 §5: acts — removes every cached version, then the pin.
+    /// Uninstall a plugin.
     Uninstall {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack installs nothing at runtime, so there is nothing to update.
-    /// Update a plugin (not supported).
+    // #160 §4: acts — moves a pin forwards, never backwards, never implicitly.
+    /// Update a plugin.
     Update {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
@@ -85,29 +85,30 @@ pub enum PluginCommand {
 // The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
 #[derive(Debug, Subcommand)]
 pub enum MarketplaceCommand {
-    // Not supported: Jack has no marketplace, so there is no source to add.
-    /// Add a marketplace source (not supported).
+    // #159: Jack now HAS a marketplace, so this leaf acts. The one exception is a remote source,
+    // which the store refuses by name rather than subscribing and failing on first read.
+    /// Add a marketplace source.
     Add {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no marketplace, so there is nothing to list.
-    /// List marketplace sources (not supported).
+    // #159: there ARE sources to list.
+    /// List marketplace sources.
     List {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no marketplace, so there is nothing to remove.
-    /// Remove a marketplace source (not supported).
+    // #159: a source CAN be removed (refusing while an install depends on it).
+    /// Remove a marketplace source.
     Remove {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    // Not supported: Jack has no marketplace, so there is nothing to update.
-    /// Update a marketplace source (not supported).
+    // #159: a source CAN be re-read. (No-op today beyond reporting; a directory is read live.)
+    /// Update a marketplace source.
     Update {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
@@ -206,9 +207,138 @@ pub fn refusal(cmd: Option<&PluginCommand>) -> String {
     }
 }
 
-/// Dispatch a `plugin` invocation: refuse with [`refusal`] and exit 1.
+/// Dispatch a `plugin` invocation.
+///
+/// The four store verbs ACT (#159/#160): `install`, `update`, `uninstall` and `list`, plus the four
+/// `marketplace` children. `disable`, `enable` and `validate` still **refuse by name** — there is no
+/// runtime enable/disable state and no manifest-format validator, and a refusal that says so is what
+/// keeps "this did something" distinguishable from "this silently did nothing".
 pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
-    refuse(refusal(cmd))
+    let Some(cmd) = cmd else {
+        return refuse(refusal(None));
+    };
+    let store = crate::plugin_install::Store::at(&crate::config_home());
+    let outcome: Result<String, String> = match cmd {
+        PluginCommand::Install { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::install(&store, &name)),
+        PluginCommand::Uninstall { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::uninstall(&store, &name)),
+        PluginCommand::Update { rest } => one_argument(rest, "plugin")
+            .and_then(|name| crate::plugin_install::update(&store, &name)),
+        PluginCommand::List { .. } => crate::plugin_install::list(&store),
+        PluginCommand::Marketplace { cmd: None } => {
+            Err("`plugin marketplace` needs a subcommand: add, list, remove or update".to_string())
+        }
+        PluginCommand::Marketplace { cmd: Some(market) } => match market {
+            MarketplaceCommand::Add { rest } => marketplace_add(rest, &store),
+            MarketplaceCommand::List { .. } => crate::plugin_install::marketplace_list(&store),
+            MarketplaceCommand::Remove { rest } => marketplace_remove(rest, &store),
+            MarketplaceCommand::Update { rest } => marketplace_update(rest, &store),
+        },
+        // Still refusals, and deliberately so.
+        PluginCommand::Disable { .. }
+        | PluginCommand::Enable { .. }
+        | PluginCommand::Validate { .. } => return refuse(refusal(Some(cmd))),
+    };
+    match outcome {
+        Ok(message) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => refuse(message),
+    }
+}
+
+/// The single positional argument a store verb takes, or a refusal naming the usage.
+fn one_argument(rest: &[String], what: &str) -> Result<String, String> {
+    match rest {
+        [] => Err(format!(
+            "no {what} named: expected `jack plugin <verb> <name>[@<source-id>]`"
+        )),
+        [one] if !one.trim().is_empty() => Ok(one.clone()),
+        _ => Err(format!(
+            "expected one {what}, got {}: quote the name if it contains spaces",
+            rest.join(" ")
+        )),
+    }
+}
+
+/// Split `rest` into positional arguments and the flags this surface understands. Unknown flags
+/// refuse rather than being silently dropped as positionals — a mistyped `--forse` must not become
+/// a plugin name.
+fn split_flags(rest: &[String], known: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut positional = Vec::new();
+    let mut flags = Vec::new();
+    for token in rest {
+        if let Some(flag) = token.strip_prefix("--") {
+            let name = flag.split('=').next().unwrap_or(flag);
+            if !known.contains(&name) {
+                return Err(format!(
+                    "unknown flag `--{name}` (known: {})",
+                    known
+                        .iter()
+                        .map(|k| format!("--{k}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            flags.push(name.to_string());
+        } else {
+            positional.push(token.clone());
+        }
+    }
+    Ok((positional, flags))
+}
+
+/// `plugin marketplace add <location> [<id>]` (#159 §2.1).
+fn marketplace_add(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, _) = split_flags(rest, &[])?;
+    match positional.as_slice() {
+        [] => Err(
+            "no marketplace location given: `jack plugin marketplace add <dir> [<id>]`".to_string(),
+        ),
+        [location] => crate::plugin_install::marketplace_add(store, location, None),
+        [location, id] => crate::plugin_install::marketplace_add(store, location, Some(id)),
+        _ => Err(format!(
+            "expected a location and at most one id, got: {}",
+            positional.join(" ")
+        )),
+    }
+}
+
+/// `plugin marketplace remove <id> [--force]` (#159).
+fn marketplace_remove(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, flags) = split_flags(rest, &["force"])?;
+    let id = match positional.as_slice() {
+        [id] => id.clone(),
+        [] => return Err("no source id given: `jack plugin marketplace remove <id>`".to_string()),
+        _ => {
+            return Err(format!(
+                "expected one source id, got: {}",
+                positional.join(" ")
+            ))
+        }
+    };
+    crate::plugin_install::marketplace_remove(store, &id, flags.iter().any(|f| f == "force"))
+}
+
+/// `plugin marketplace update [<id>]` (#159). A `dir` source is read live, so this re-reads and
+/// reports rather than fetching — it is the honest answer, not a no-op pretending to be one.
+fn marketplace_update(
+    rest: &[String],
+    store: &crate::plugin_install::Store,
+) -> Result<String, String> {
+    let (positional, _) = split_flags(rest, &[])?;
+    let id = positional.first().cloned();
+    crate::plugin_install::marketplace_update(store, id.as_deref())
 }
 
 /// The refusal for the top-level `--plugin-dir` flag on a command that cannot consume it. Present
@@ -222,16 +352,11 @@ pub fn plugin_dir_refused() -> ExitCode {
     ))
 }
 
-/// The manifest directory name every plugin root carries (spec §2) — the on-disk format name the
-/// load path opens. Defined once: the value is a captured identifier, not prose, and the publish
-/// voice allowlist excuses exactly this line.
-const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
-
 /// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
 ///
 /// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
 /// occurrence names **one plugin root**: a directory that holds the manifest directory (the
-/// child `PLUGIN_MANIFEST_DIR`, carrying `plugin.json`) and, beside it, the payload `agents/`.
+/// child `MANIFEST_DIR`, carrying `PLUGIN_FILE`) and, beside it, the payload `agents/`.
 /// The plugin name is the manifest `name`; an agent renders as
 /// `<plugin>:<agent>`. Roots are read in **argument order**, and a name collision is namespace
 /// disjointness: nothing shadows, replaces, or de-duplicates (§2.6).
@@ -399,7 +524,11 @@ fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
 pub(crate) fn plugin_name(root: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json")).ok()?;
+    let text = std::fs::read_to_string(
+        root.join(crate::plugin_ident::MANIFEST_DIR)
+            .join(crate::plugin_ident::PLUGIN_FILE),
+    )
+    .ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = manifest.get("name")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
@@ -709,7 +838,11 @@ mod tests {
     #[test]
     fn agent_file_frontmatter_body_and_tools_are_parsed() {
         let root = ScratchRoot::new("parse");
-        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
         root.write(&manifest, r#"{"name":"jack-dev"}"#);
         root.write("agents/jack-core.md", AGENT_MD);
 
@@ -745,7 +878,11 @@ mod tests {
     #[test]
     fn missing_tools_list_means_every_tool() {
         let root = ScratchRoot::new("notools");
-        let manifest = format!("{PLUGIN_MANIFEST_DIR}/plugin.json");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
         root.write(&manifest, r#"{"name":"demo"}"#);
         root.write("agents/helper.md", HELPER_MD);
         let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
