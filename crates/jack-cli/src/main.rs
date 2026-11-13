@@ -1703,7 +1703,9 @@ async fn run(cli: Cli) -> ExitCode {
     // `None` outside a herdr pane. Dropping `_herdr` reports the final `unknown`.
     let _herdr_state = _herdr.as_ref().map(herdr_launch::Advertisement::state);
     // #350: the stream publisher, when one was advertised. Held for the session's lifetime.
-    let _herdr_stream = _herdr.as_ref().and_then(herdr_launch::Advertisement::publisher);
+    let _herdr_stream = _herdr
+        .as_ref()
+        .and_then(herdr_launch::Advertisement::publisher);
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional

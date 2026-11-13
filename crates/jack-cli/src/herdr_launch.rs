@@ -52,7 +52,8 @@ impl Advertisement {
     /// advertise one, so a caller never holds a producer it cannot serve.
     #[must_use]
     pub fn publisher(&self) -> Option<StreamPublisher> {
-        self.stream.then(|| StreamPublisher::new(self.server.producer()))
+        self.stream
+            .then(|| StreamPublisher::new(self.server.producer()))
     }
 }
 
@@ -389,8 +390,7 @@ mod tests {
         // first so the failure message can PRINT it — without that, a non-`PaneGone` cause (a
         // spawn error arrives as `Spawn`, a refusal as `Advertise`) is swallowed and the red cannot
         // self-classify.
-        let got =
-            launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true).map(|_advertised| ());
+        let got = launch("w1:p2H".into(), bin, "sess-1", sock.clone(), true).map(|_advertised| ());
         assert!(
             matches!(got, Err(Failure::PaneGone)),
             "a launch in a gone pane names the pane: {got:?}"
@@ -541,9 +541,9 @@ mod tests {
         publisher.publish_line(message);
 
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read the published frame — the stream advertised a socket that nothing served");
+        reader.read_line(&mut line).expect(
+            "read the published frame — the stream advertised a socket that nothing served",
+        );
         match serde_json::from_str::<AgentFrame>(line.trim_end()).expect("parse frame") {
             AgentFrame::Frame { msg, .. } => assert_eq!(
                 msg,
