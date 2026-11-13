@@ -490,7 +490,10 @@ mod tests {
         let over = image_outcome("budget.png", &path, decoded - 1);
         match over {
             Outcome::Ok { content, data } => {
-                assert!(data.is_none(), "no image block may reach the wire: {data:?}");
+                assert!(
+                    data.is_none(),
+                    "no image block may reach the wire: {data:?}"
+                );
                 assert!(
                     content.contains(jack_context::PAYLOAD_SPILL_TAG),
                     "the cut is visible: {content}"

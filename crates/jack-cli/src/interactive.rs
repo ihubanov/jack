@@ -215,7 +215,12 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
         .unwrap_or_else(|| PathBuf::from("."));
     let config = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
     let spill_dir = jack_config::resolve_config_home(config.as_deref(), &home).join("tool-output");
-    expand_pastes_with(text, store, jack_context::payload_budget_from_env(), &spill_dir)
+    expand_pastes_with(
+        text,
+        store,
+        jack_context::payload_budget_from_env(),
+        &spill_dir,
+    )
 }
 
 /// [`expand_pastes`] with the budget and the spill directory injected, so the bound is testable
@@ -267,7 +272,10 @@ fn bound_paste(blob: &str, budget: u64, spill_dir: &Path) -> Option<String> {
     // so two sessions alive at once would both write `paste-0.txt` and the marker would name a file
     // holding another session's bytes. Addressing by content fixes that, and makes the same blob
     // pasted twice resolve to one file instead of two copies.
-    let name = format!("paste-{}.txt", jack_tools::ContentHash::of(blob.as_bytes()).to_hex());
+    let name = format!(
+        "paste-{}.txt",
+        jack_tools::ContentHash::of(blob.as_bytes()).to_hex()
+    );
     let path = spill_dir.join(&name);
     let wrote = jack_context::spill_payload(&path, blob.as_bytes());
     let handle = jack_context::recall_handle(&name);
@@ -4818,8 +4826,11 @@ mod tests {
         assert_eq!(bounded_markers(&two).len(), 2);
 
         // A tag with no trailer yields nothing rather than the rest of the buffer.
-        assert!(bounded_markers(&format!("{} with no trailer", jack_context::PAYLOAD_SPILL_TAG))
-            .is_empty());
+        assert!(bounded_markers(&format!(
+            "{} with no trailer",
+            jack_context::PAYLOAD_SPILL_TAG
+        ))
+        .is_empty());
         // Ordinary text yields nothing at all.
         assert!(bounded_markers("just a prompt").is_empty());
     }

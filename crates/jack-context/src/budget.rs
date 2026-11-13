@@ -45,7 +45,8 @@ pub const PAYLOAD_SPILL_TRAILER: &str = "so do not assume you have seen it.";
 /// disable the feature in the most confusing possible way.
 #[must_use]
 pub fn parse_budget(raw: Option<&str>) -> Option<u64> {
-    raw.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// The effective payload budget: [`PAYLOAD_BUDGET_ENV`] when set and valid, else
@@ -186,7 +187,11 @@ mod tests {
         assert_eq!(parse_budget(Some("")), None);
         assert_eq!(parse_budget(Some("lots")), None);
         assert_eq!(parse_budget(Some("2048")), Some(2_048));
-        assert_eq!(parse_budget(Some(" 2048 ")), Some(2_048), "surrounding space is tolerated");
+        assert_eq!(
+            parse_budget(Some(" 2048 ")),
+            Some(2_048),
+            "surrounding space is tolerated"
+        );
         assert_eq!(
             payload_budget_from_env(),
             parse_budget(std::env::var(PAYLOAD_BUDGET_ENV).ok().as_deref())
@@ -206,7 +211,10 @@ mod tests {
         assert!(marker.contains("pasted text"), "what it was: {marker}");
         assert!(marker.contains("9000 bytes"), "how big: {marker}");
         assert!(marker.contains("/tmp/paste-1.txt"), "where: {marker}");
-        assert!(marker.contains("over the 1000-byte payload budget"), "why: {marker}");
+        assert!(
+            marker.contains("over the 1000-byte payload budget"),
+            "why: {marker}"
+        );
         assert!(
             !marker.contains("width") && !marker.contains("height"),
             "dimensions are unavailable, so they must not be promised: {marker}"
