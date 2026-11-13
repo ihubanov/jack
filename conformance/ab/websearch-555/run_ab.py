@@ -622,8 +622,9 @@ def launched_binary(reply):
 
     Squire 1.34.12+ renders `Browser: <engine> — <binary>` in the session reply, where the suffix
     is `channel chrome`, an `executablePath`, or `bundled Chromium (Chrome for Testing) — fallback`.
-    Older builds print only the engine, so this returns None there and the caller reports that it
-    could not tell.
+    Older builds print only the engine (`Browser: chromium`) and carry no suffix, so this returns
+    that bare engine word — the caller must treat it as **unknown**, not as a clean Chromium, which
+    is exactly the false pass this function's first version produced live on the Jetson.
 
     **This is asserted rather than logged, and that is the whole point.** #555's first measurements
     were taken on Chrome for Testing because the fallback was a log line nobody read: a headed,
@@ -639,6 +640,23 @@ def launched_binary(reply):
     return None
 
 
+def attached_info(reply):
+    """What the `Mode:` line says about an ATTACHED session — `None` for a detached one.
+
+    `Mode: attached to user browser (CDP): Chrome 158.0.8127.18` is how Squire reports a session
+    it did not launch itself, and it is the only place the real browser version appears: the
+    `Browser:` line stays at the engine word (`chromium`) with no suffix, because nothing was
+    launched. That combination is what made a Chrome-for-Testing attachment read as clean.
+    """
+    for line in (reply or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Mode:") and "attached to user browser" in stripped:
+            after = stripped.split(":", 1)[1] if ")" in stripped else ""
+            after = stripped.split("(CDP)", 1)[1].lstrip(": ").strip() if "(CDP)" in stripped else ""
+            return after or "attached (version unstated)"
+    return None
+
+
 def is_chrome_for_testing(binary):
     """Whether a `Browser:` line names the bundled Chrome for Testing fallback."""
     return CHROME_FOR_TESTING_MARKER.lower() in (binary or "").lower()
@@ -648,15 +666,37 @@ def browser_problems(reply):
     """Why this run's browser is not fit to measure on — an empty list when it is.
 
     Mirrors `crates/jack-tools/src/websearch.rs::new_session`, which refuses the search outright on
-    the same marker. The refusal is on the *result* (the reply line), never on how the process was
+    the same marker. The refusal is on the *result* (the reply lines), never on how the process was
     launched: `--headless` arguments and the actual browser are different claims, and only the
     reply says which binary actually served the page.
+
+    Three ways a reply fails to name a measurable browser, and all three are refusals rather than
+    passes because each one is *ignorance*, not evidence:
+
+    - no `Browser:` line at all;
+    - a bare engine word with no suffix (`Browser: chromium`) — which is what an **attached**
+      session prints, so the real browser is on the `Mode:` line instead;
+    - an attached session, whose version is whatever the operator happened to be running when the
+      instrument attached. It is not the browser this run claims to measure, so it is refused even
+      when that version looks like a real Chrome.
+
+    Live false pass this catches, found by preflighting against Squire 1.34.13: the reply read
+    `Browser: chromium` / `Mode: attached to user browser (CDP): Chrome 158.0.8127.18`, and the
+    first version of this function returned no problems — a Chrome for Testing attachment accepted
+    as a clean measurement.
     """
     binary = launched_binary(reply)
     if binary is None:
         return ["the session reply carries no `Browser:` line, so the binary is unknown"]
     if is_chrome_for_testing(binary):
         return [f"the browser is Chrome for Testing ({binary}), which sites treat as automation"]
+    attached = attached_info(reply)
+    if attached is not None:
+        return [f"the session is attached to the operator's own browser ({attached}), not one "
+                f"this run launched, so it is not the browser this run measures"]
+    if "—" not in binary:
+        return [f"the `Browser:` line names only the engine (`{binary}`) with no binary, so the "
+                f"binary is unknown"]
     return []
 
 
@@ -799,16 +839,34 @@ def self_test():
     cft = ("WEB session created with ID: abc\n"
            "Platform: Web\n"
            "Browser: chromium — bundled Chromium (Chrome for Testing) — fallback\n"
-           "Headless: false")
+           "Headless: false\nMode: detached browser (own process/profile), CDP on 127.0.0.1:41234")
     real = ("WEB session created with ID: abc\nPlatform: Web\n"
-            "Browser: chrome — channel chrome\nHeadless: false")
+            "Browser: chrome — channel chrome\nHeadless: false\n"
+            "Mode: detached browser (own process/profile), CDP on 127.0.0.1:41234")
     plain = "WEB session created with ID: abc\nPlatform: Web\nHeadless: false"
+    # The live shape that fooled this check's first version, captured from Squire 1.34.13 on the
+    # Jetson: an ATTACHED session. No binary suffix, and the real browser only on the Mode line.
+    attached = ("WEB session created with ID: pw-1\nPlatform: Web (Playwright)\n"
+                "Browser: chromium\nHeadless: false\nViewport: 1920x1080\n"
+                "Mode: attached to user browser (CDP): Chrome 158.0.8127.18.\n"
+                "Active sessions: 2")
     check("a Chrome for Testing session is caught",
           browser_problems(cft) and "Chrome for Testing" in browser_problems(cft)[0])
     check("a real Chrome session passes", browser_problems(real) == [])
     check("a reply with no Browser: line is a refusal, not a pass",
           browser_problems(plain) and "no `Browser:` line" in browser_problems(plain)[0])
     check("an empty reply is a refusal too", browser_problems("") != [])
+    check("an ATTACHED session is refused even when its Browser: line looks clean",
+          browser_problems(attached)
+          and "attached to the operator's own browser" in browser_problems(attached)[0])
+    check("the attached browser's real version is named in the refusal",
+          "158.0.8127.18" in browser_problems(attached)[0])
+    check("a bare engine word with no binary is unknown, not clean",
+          browser_problems("Browser: chromium\nHeadless: false")
+          and "no binary" in browser_problems("Browser: chromium\nHeadless: false")[0])
+    check("attached_info is None for a detached session", attached_info(real) is None)
+    check("attached_info reads the version out of the Mode line",
+          attached_info(attached) == "Chrome 158.0.8127.18.")
     check("the binary is read back for the record, not just the verdict",
           launched_binary(real) == "chrome — channel chrome")
     check("an older build's engine-only line is still read",
@@ -817,6 +875,7 @@ def self_test():
           is_chrome_for_testing("CHROME FOR TESTING fallback"))
     check("is_chrome_for_testing does not match a real Chrome",
           not is_chrome_for_testing("chrome — channel chrome"))
+
 
     # The live run refuses to search when the page can tell it is a robot, so this check must be
     # shown to FIRE — a headless check that cannot fail is worse than none, because it reads as
