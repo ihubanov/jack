@@ -1361,6 +1361,38 @@ where
 /// to the teammate inbox exactly as it does for a name this session never spawned.
 const CONTINUABLE_AGENTS: usize = 8;
 
+/// #564: how many **bytes** of continuable child transcripts this session keeps alive.
+///
+/// `CONTINUABLE_AGENTS` bounds how MANY named spawns survive; it says nothing about how BIG they
+/// are. A child that surveyed a large tree keeps every tool result it saw, and `record` is called
+/// with a **clone** of the transcript the child ended on — so eight entries can hold far more than
+/// their count suggests, and the count bound alone would never evict any of them.
+///
+/// The byte budget is the second bound: a session stays continuable up to a size, not just up to a
+/// count. It is deliberately generous, and the LAST entry is never evicted for size — a single
+/// large spawn stays addressable, which is what `SendMessage` to that name needs.
+const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
+/// The bytes one continuable child holds, measured the same way the resident fold measures a live
+/// transcript.
+fn one_entry_bytes(agent: &SpawnedAgent) -> usize {
+    match agent {
+        SpawnedAgent::Idle { messages, .. } => jack_dynmem::retained_payload_bytes(
+            messages,
+            jack_dynmem::DEFAULT_RESIDENT_STUB_HEAD_BYTES,
+        ),
+        SpawnedAgent::Busy => 0,
+    }
+}
+
+/// The bytes every currently-continuable child holds together.
+fn retained_bytes(entries: &[(String, SpawnedAgent)]) -> usize {
+    entries
+        .iter()
+        .map(|(_, agent)| one_entry_bytes(agent))
+        .sum()
+}
+
 /// The named spawns this session can continue (#420).
 ///
 /// The captured `Agent` description promises two separate behaviours a lead must not confuse:
@@ -1408,16 +1440,34 @@ impl SpawnedAgents {
     /// Keep `child` continuable under `name`, replacing any earlier child of the same name — the
     /// newest spawn is the one a bare name addresses.
     pub fn record(&self, name: &str, child: Agent, messages: Vec<Message>) {
+        self.record_within(name, child, messages, MAX_RETAINED_BYTES);
+    }
+
+    /// [`Self::record`] with an explicit byte budget, so a test can prove the budget without
+    /// allocating the shipping 32 MiB.
+    fn record_within(&self, name: &str, child: Agent, messages: Vec<Message>, max_bytes: usize) {
         let mut entries = self.entries.lock_ok();
         entries.retain(|(existing, _)| existing != name);
-        entries.push((
+        let entry = (
             name.to_owned(),
             SpawnedAgent::Idle {
                 child: Arc::new(child),
                 messages,
             },
-        ));
-        if entries.len() > CONTINUABLE_AGENTS {
+        );
+        // A single spawn larger than the whole budget is not kept continuable at all. Recording it
+        // first would evict every older spawn that DOES fit, to make room for one the budget cannot
+        // hold anyway. Its report already reached the lead; what is lost is `SendMessage`-by-name,
+        // which the caller already scores as "not one of this session's children".
+        if one_entry_bytes(&entry.1) > max_bytes {
+            return;
+        }
+        entries.push(entry);
+        // Evict oldest-first until BOTH bounds hold. The entry just pushed is never evicted: it fits
+        // (the check above), and a bare name addresses it.
+        while entries.len() > CONTINUABLE_AGENTS
+            || (entries.len() > 1 && retained_bytes(&entries) > max_bytes)
+        {
             entries.remove(0);
         }
     }
@@ -3342,6 +3392,82 @@ mod tests {
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].messages.len(), 1, "{:?}", fresh[0].messages);
         assert_eq!(text_of(&fresh[0].messages[0]), "find the lexer again");
+    }
+
+    /// #564: a spawn whose transcript alone exceeds the byte budget is NOT kept continuable, and
+    /// keeping it must not cost the older spawns that do fit.
+    ///
+    /// This is the finalisation-side accumulator: `record` is handed a **clone** of the transcript
+    /// the child ended on, so an oversized child is held twice (its own run, plus this copy) for as
+    /// long as it stays continuable. The count bound alone never evicts it.
+    #[test]
+    fn an_oversized_spawn_is_dropped_without_evicting_the_spawns_that_fit() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        spawned.record_within(
+            "small",
+            stub_child(),
+            vec![tool_result_message(4 * 1024)],
+            budget,
+        );
+
+        // 8x the whole budget: unaffordable on its own.
+        spawned.record_within(
+            "huge",
+            stub_child(),
+            vec![tool_result_message(budget * 8)],
+            budget,
+        );
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["small"],
+            "the unaffordable spawn is not kept, and the spawn that fits is untouched"
+        );
+    }
+
+    /// #564: several affordable spawns that together exceed the budget evict oldest-first, and the
+    /// newest stays addressable — a bare name points at it.
+    #[test]
+    fn the_byte_budget_evicts_oldest_first_and_keeps_the_newest() {
+        let budget = 64 * 1024;
+        let spawned = SpawnedAgents::new();
+        for name in ["a", "b", "c"] {
+            spawned.record_within(name, stub_child(), vec![tool_result_message(30 * 1024)], budget);
+        }
+
+        let entries = spawned.entries.lock_ok();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        // Two 30 KiB entries fit; the third pushes the total over, so the oldest leaves.
+        assert_eq!(names, vec!["b", "c"]);
+        assert!(
+            retained_bytes(&entries) <= budget,
+            "the survivor set is within the budget"
+        );
+    }
+
+    fn stub_child() -> Agent {
+        Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            crate::AgentConfig::default(),
+        )
+    }
+
+    /// A transcript holding one tool result of `bytes` bytes — the payload shape the resident fold
+    /// measures, so the budget arithmetic in these tests is the shipping arithmetic.
+    fn tool_result_message(bytes: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: serde_json::Value::String("x".repeat(bytes)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        }
     }
 
     /// Records the observer calls a live tree would receive (#319).
