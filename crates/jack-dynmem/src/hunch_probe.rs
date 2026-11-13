@@ -623,8 +623,13 @@ pub fn classify(output: &Output) -> ProbeOutcome {
                 .get("message")
                 .and_then(Value::as_str)
                 .map_or_else(|| truncate(&error.to_string(), 200), str::to_string);
-            let code = error.get("code").and_then(Value::as_str).unwrap_or("unknown");
-            return ProbeOutcome::Failed(format!("the probe failed on Hunch's side ({code}): {message}"));
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return ProbeOutcome::Failed(format!(
+                "the probe failed on Hunch's side ({code}): {message}"
+            ));
         }
         if let Some(result) = ProbeResult::from_json_object(&parsed) {
             return ProbeOutcome::Ok(result);
@@ -686,9 +691,8 @@ fn unsupported_from(output: &Output, stdout: &str, stderr: &str) -> Option<Unsup
         && NO_PROBE_MARKERS
             .iter()
             .any(|marker| haystack.contains(marker));
-    let help_for_unknown_invocation = output.status.code() == Some(2)
-        && stdout.trim().is_empty()
-        && !stderr.trim().is_empty();
+    let help_for_unknown_invocation =
+        output.status.code() == Some(2) && stdout.trim().is_empty() && !stderr.trim().is_empty();
     if !(named_probe || help_for_unknown_invocation) {
         return None;
     }
@@ -1839,7 +1843,10 @@ exit 2"#,
         // in-flight installer or a sibling thread's `fork` would.
         let busy = scratch_child(&scratch, "hunch-busy", "echo ok");
         let mut command = Command::new(&busy);
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         let holder = std::fs::OpenOptions::new()
             .write(true)
@@ -1874,7 +1881,10 @@ exit 2"#,
         // the retry budget — if the retry keyed on "any spawn error" this would take ~35 ms.
         let missing = scratch.0.join("no-such-binary");
         let mut absent = Command::new(&missing);
-        absent.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        absent
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let started = Instant::now();
         let err = spawn_with_busy_retry(&mut absent).expect_err("no such binary cannot spawn");
         assert_ne!(
@@ -1928,7 +1938,10 @@ exit 2"#,
         };
         match classify(&output) {
             ProbeOutcome::Failed(msg) => {
-                assert!(msg.contains("connection refused"), "the reason survives: {msg}");
+                assert!(
+                    msg.contains("connection refused"),
+                    "the reason survives: {msg}"
+                );
                 assert!(msg.contains("backend"), "the code survives: {msg}");
             }
             other => panic!("a JSON error envelope must be Failed, got {other:?}"),

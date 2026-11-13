@@ -392,7 +392,10 @@ fn split_url(url: &str) -> (String, String) {
         Some(at) => (&rest[..at], &rest[at..]),
         None => (rest, ""),
     };
-    (strip_authority(authority).to_ascii_lowercase(), path.to_ascii_lowercase())
+    (
+        strip_authority(authority).to_ascii_lowercase(),
+        path.to_ascii_lowercase(),
+    )
 }
 
 /// Drop userinfo and port from an authority. An IPv6 literal is bracketed, so its colons are not
@@ -444,7 +447,10 @@ fn is_openai_reasoning(model: &str) -> bool {
     let trimmed = model.trim().to_ascii_lowercase();
     let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
     const REASONING_PREFIXES: [&str; 6] = ["o1", "o3", "o4", "gpt-5", "gpt5", "gpt-6"];
-    REASONING_PREFIXES.iter().any(|prefix| base.starts_with(prefix)) || base.contains("reasoning")
+    REASONING_PREFIXES
+        .iter()
+        .any(|prefix| base.starts_with(prefix))
+        || base.contains("reasoning")
 }
 
 /// The extra request-body fields a provider requires, as an exact JSON object.
@@ -1222,15 +1228,16 @@ mod tests {
     fn row_a_constraint_honoured_with_logprobs_is_one_token_constrained() {
         let decision = choose_mode(Provision::SelfHosted, &Facts::default());
         let JudgeDecision::Run {
-            mode,
-            constrained,
-            ..
+            mode, constrained, ..
         } = decision
         else {
             panic!("row (a) must run Hunch");
         };
         assert_eq!(mode, HunchMode::OneToken);
-        assert!(constrained, "the constraint bound, so constrained stays true");
+        assert!(
+            constrained,
+            "the constraint bound, so constrained stays true"
+        );
         assert!(
             env_fragments(&decision).is_empty(),
             "row (a) adds no fragment: nothing about it differs from Hunch's default"
@@ -1277,8 +1284,15 @@ mod tests {
         else {
             panic!("row (c) must run Hunch");
         };
-        assert_eq!(*mode, HunchMode::OneToken, "not sample: the logprobs are real");
-        assert!(!constrained, "row (c) is exactly the unconstrained one_token");
+        assert_eq!(
+            *mode,
+            HunchMode::OneToken,
+            "not sample: the logprobs are real"
+        );
+        assert!(
+            !constrained,
+            "row (c) is exactly the unconstrained one_token"
+        );
         assert_eq!(
             extra_body,
             &json!({"provider": {"require_parameters": true}, "reasoning": {"enabled": false}}),
@@ -1332,7 +1346,10 @@ mod tests {
         };
         let text = reason.as_str();
         assert!(text.contains("anthropic"), "the class is named: {text}");
-        assert!(text.contains("logprobs=no"), "the missing fact is named: {text}");
+        assert!(
+            text.contains("logprobs=no"),
+            "the missing fact is named: {text}"
+        );
         assert!(
             text.contains("sample=unavailable"),
             "the second missing fact is named: {text}"
@@ -1360,11 +1377,41 @@ mod tests {
     fn the_decision_table_holds_as_a_whole() {
         let rows: &[(bool, bool, bool, Provision, Option<HunchMode>)] = &[
             // constraint_honoured, logprobs, thinks_only, provision, expected mode
-            (true, true, false, Provision::SelfHosted, Some(HunchMode::OneToken)),
-            (false, false, true, Provision::SelfHosted, Some(HunchMode::Deliberate)),
-            (false, true, false, Provision::OpenRouter, Some(HunchMode::OneToken)),
-            (false, false, false, Provision::Anthropic, Some(HunchMode::Sample)),
-            (false, false, true, Provision::OpenRouter, Some(HunchMode::Sample)),
+            (
+                true,
+                true,
+                false,
+                Provision::SelfHosted,
+                Some(HunchMode::OneToken),
+            ),
+            (
+                false,
+                false,
+                true,
+                Provision::SelfHosted,
+                Some(HunchMode::Deliberate),
+            ),
+            (
+                false,
+                true,
+                false,
+                Provision::OpenRouter,
+                Some(HunchMode::OneToken),
+            ),
+            (
+                false,
+                false,
+                false,
+                Provision::Anthropic,
+                Some(HunchMode::Sample),
+            ),
+            (
+                false,
+                false,
+                true,
+                Provision::OpenRouter,
+                Some(HunchMode::Sample),
+            ),
         ];
         for (honoured, logprobs, thinks_only, provision, want) in rows {
             let facts = Facts {
@@ -1511,7 +1558,11 @@ mod tests {
             None
         );
         assert_eq!(
-            chat_url_for(ChatUrlShape::AzureDeployment, "https://a.openai.azure.com", ""),
+            chat_url_for(
+                ChatUrlShape::AzureDeployment,
+                "https://a.openai.azure.com",
+                ""
+            ),
             None
         );
     }
@@ -1602,7 +1653,10 @@ mod tests {
     #[test]
     fn the_flag_is_off_by_default_and_needs_an_explicit_truthy_value() {
         assert!(!provider_auto_enabled_from(|_| None), "absent ⇒ off");
-        assert!(!provider_auto_enabled_from(|_| Some(String::new())), "empty ⇒ off");
+        assert!(
+            !provider_auto_enabled_from(|_| Some(String::new())),
+            "empty ⇒ off"
+        );
         for on in ["1", "true", "TRUE", " yes ", "on"] {
             assert!(
                 provider_auto_enabled_from(|_| Some(on.into())),
@@ -1640,10 +1694,9 @@ mod tests {
         );
         // Flag on, no backend URL: nothing to classify.
         assert_eq!(
-            provider_choice(
-                env(&[("JACK_JUDGE_PROVIDER_AUTO", "1")]),
-                |_, _, _| Some(Box::new(Facts::default()))
-            ),
+            provider_choice(env(&[("JACK_JUDGE_PROVIDER_AUTO", "1")]), |_, _, _| Some(
+                Box::new(Facts::default())
+            )),
             ProviderChoice::Unmeasured
         );
         // Flag on, backend present, but no measurement: no plan rather than a guessed mode.
@@ -1749,7 +1802,11 @@ mod tests {
         // Zero is unbounded: a self-hosted endpoint's operator owns its own capacity plan.
         let unbounded = AdmissionGate::new(0);
         let slots: Vec<_> = (0..16)
-            .map(|_| unbounded.acquire(0).expect("an unbounded gate never refuses"))
+            .map(|_| {
+                unbounded
+                    .acquire(0)
+                    .expect("an unbounded gate never refuses")
+            })
             .collect();
         assert_eq!(slots.len(), 16);
         assert_eq!(unbounded.in_flight(), 0, "unbounded tracks no slots");

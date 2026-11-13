@@ -131,13 +131,14 @@ pub use judge_child::{
 };
 pub use judge_provider::{
     active_plan, chat_url_for, choose_mode, choose_provider, classify_provision, env_fragments,
-    extra_body_for, max_top_logprobs_for, off_after_sample_failure, plan_for, provider_auto_enabled,
-    provider_auto_enabled_from, provider_choice, provider_choice_from_env, provider_choice_with,
-    register_probe_index, ActivePlan, AdmissionGate, AdmissionSlot, ChatUrlShape, HunchMode,
-    JudgeDecision, OffReason, ProbeIndex, ProviderChoice, ProviderProbe, Provision, TokenLimitField,
-    Unprobed, DEFAULT_AZURE_API_VERSION, DEFAULT_HOSTED_MAX_CONCURRENCY,
-    DEFAULT_SELF_HOSTED_MAX_CONCURRENCY, HUNCH_CHAT_URL_ENV, HUNCH_CONSTRAINED_ENV,
-    HUNCH_EXTRA_BODY_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV, PROVIDER_TOP_LOGPROBS_CAP,
+    extra_body_for, max_top_logprobs_for, off_after_sample_failure, plan_for,
+    provider_auto_enabled, provider_auto_enabled_from, provider_choice, provider_choice_from_env,
+    provider_choice_with, register_probe_index, ActivePlan, AdmissionGate, AdmissionSlot,
+    ChatUrlShape, HunchMode, JudgeDecision, OffReason, ProbeIndex, ProviderChoice, ProviderProbe,
+    Provision, TokenLimitField, Unprobed, DEFAULT_AZURE_API_VERSION,
+    DEFAULT_HOSTED_MAX_CONCURRENCY, DEFAULT_SELF_HOSTED_MAX_CONCURRENCY, HUNCH_CHAT_URL_ENV,
+    HUNCH_CONSTRAINED_ENV, HUNCH_EXTRA_BODY_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV,
+    PROVIDER_TOP_LOGPROBS_CAP,
 };
 pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 pub use recall::{

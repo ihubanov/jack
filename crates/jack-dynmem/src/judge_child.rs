@@ -297,10 +297,7 @@ fn child_env(
 /// A flag-off environment emits **nothing**, so a flag-off session's debug file is byte-identical
 /// too. Anything else is logged: a decision nobody can see is a decision nobody can check, and
 /// row (e)'s off path must never be silent.
-fn emit_provider_line(
-    sink: Option<&Path>,
-    choice: &crate::judge_provider::ProviderChoice,
-) {
+fn emit_provider_line(sink: Option<&Path>, choice: &crate::judge_provider::ProviderChoice) {
     match choice {
         crate::judge_provider::ProviderChoice::Disabled => {}
         crate::judge_provider::ProviderChoice::Unmeasured => crate::debug::emit(
@@ -1693,7 +1690,7 @@ done"#
     /// the flag on and no measurement, the inert state still adds nothing.
     #[test]
     fn the_provider_selection_adds_nothing_when_the_flag_is_off() {
-        use crate::judge_provider::{choose_provider, ChatUrlShape, Provision, ProviderProbe};
+        use crate::judge_provider::{choose_provider, ChatUrlShape, ProviderProbe, Provision};
 
         /// The measured facts for the row this test exercises. Declared here (not borrowed from the
         /// provider module's private test helper) because the seam is a *trait*: any implementor is
