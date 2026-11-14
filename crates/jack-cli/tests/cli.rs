@@ -219,7 +219,7 @@ fn the_ten_accept_and_ignore_flags_parse_and_change_nothing() {
 fn compatibility_noops_are_hidden_from_help_and_still_parse() {
     // #312: the accept-and-ignore compatibility flags stay ACCEPTED (behaviour unchanged) but no
     // help surface advertises them. A printed list of "Accepted and ignored" flags reads as "this
-    // is a clone of another tool" — it is what taught a model to describe Jack that way.
+    // is a copy of another tool" — it is what taught a model to describe Jack that way.
     let hidden = [
         "--chrome",
         "--no-chrome",

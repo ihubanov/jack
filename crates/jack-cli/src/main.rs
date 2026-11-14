@@ -815,7 +815,7 @@ struct Cli {
     // correct behaviour for a local-gateway build, and the reason is on each line. They are read
     // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them.
     // **Hidden from every help surface (#312):** a list of accepted-but-ignored compatibility
-    // flags reads as "this is a clone of another tool" and taught a model to describe Jack that
+    // flags reads as "this is a copy of another tool" and taught a model to describe Jack that
     // way. Acceptance is unchanged — only the advertisement is gone. ---
     // Accepted and ignored: this build ships no browser bridge (#155 A).
     /// Accepted and ignored: no browser bridge.

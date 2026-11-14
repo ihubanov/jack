@@ -159,7 +159,7 @@ fn is_live_name(path: &Path) -> bool {
 /// Rewrite every embedded source-root path to Jack's config home (§6).
 ///
 /// Prefix-anchored and textual: the source root string becomes Jack's home, everywhere it appears.
-/// This is deliberately NOT a general path search — a blanket rewrite of "anything that looks like a
+/// This is deliberately NOT a general path search — a blanket replacement of "anything that looks like a
 /// home directory" corrupts content, so relative paths, URLs and unrelated absolute paths stay
 /// byte-identical. Idempotent: after one import the prefix is gone, so a second finds nothing to do.
 #[must_use]

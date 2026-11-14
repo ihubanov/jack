@@ -93,7 +93,23 @@ has_hits() {
 
 # #242 denylist, case-insensitive ERE. `claude` covers `claude-local`; `rewrite[ _-]?plan` covers
 # "rewrite plan", "rewrite-plan", "rewrite_plan" and JACK_REWRITE_PLAN.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas'
+#
+# The REIMPLEMENTATION terms (operator ruling 2026-10-18): `port of`, `clone of`, `drop-in`,
+# `compatible with`, `rewrite`. Each is scoped to its provenance sense, because the bare form is
+# ordinary English/idiom and a bare term turns the gate into a false-positive machine that lanes
+# would answer by allowlisting real code:
+#   - `port of` / `clone of` carry a LEFT boundary excluding the letters they hide inside
+#     (`report of`, `import of`, `transport of`, `export of`, and Rust's `Clone` in `a clone of
+#     the sender`). Without it the term matched 13 legitimate lines and no leak.
+#   - bare `rewrite` is 76 lines of correct imperative English in the export ("a session may not
+#     rewrite its own evidence log", "Rewrite the path to the bytes") — those are product docs and
+#     must NOT be reddened. The leak sense is "a rewrite OF <thing>" / "rewritten FROM <thing>", so
+#     only those two forms are listed; `rewrite[ _-]?plan` stays.
+#   - `drop-in` is `drop` + one separator + `in` (`drop-in`, `drop_in`, `drop in`), never `dropped`.
+# A leak that names an already-denied product ("a rewrite of the reference") is caught by the
+# product term itself (`the[[:space:]]+reference`); these terms add cover against the case where the
+# wording is the only trace, e.g. "a port of `SubmitClass`" with no vendor name to key on.
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from'
 
 # ---------------------------------------------------------------------------------------------
 # allow_rows : print `<path><TAB><exact full line text><TAB><reason>` for every pin (#431).

@@ -2791,7 +2791,7 @@ impl<B: Backend> TuiUi<B> {
         }
         // A block that is still streaming keeps its partial-tail clip (the T-18 rule): the summary
         // counts the rows the block actually holds, so an unclipped rewrite would claim a line that
-        // is not drawn yet. A sealed block has an empty `thinking_buf`; its rows are rewritten from
+        // is not drawn yet. A sealed block has an empty `thinking_buf`; its rows are re-rendered from
         // the recorded range by `rerender_committed_thinking` below.
         let live = !self.thinking_buf.lock().unwrap().is_empty();
         self.render_thinking(live);

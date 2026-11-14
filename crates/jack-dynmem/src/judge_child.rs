@@ -1504,7 +1504,7 @@ done"#
                 .with_session_model(Some("session-main")),
         );
 
-        // The five sites of #443 all take a clone of the ONE transport: the sufficiency judge and
+        // The five sites of #443 all take a cloned handle to the ONE transport: the sufficiency judge and
         // auto-dispatch take the raw transport, the report-back gate and the deferred path take the
         // same, and the thread judge wraps it.
         let sufficiency = Arc::clone(&shared);
