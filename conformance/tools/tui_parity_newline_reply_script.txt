@@ -1,0 +1,29 @@
+# TUI #295/U8 keystroke script: an answer whose rows come from NEWLINES, not from the fold.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A FOURTH SCRIPT: `tui_parity_long_reply_script.txt` answers with MOCK_REPLY_LONG, which is one
+# paragraph of 211 characters and NO interior newline, so every row after its first is a BUDGET
+# FOLD continuation. It therefore witnesses the fold and is structurally silent about the newline
+# indent (`docs/provenance/tui/295-u8-answer.md`). `--mock-reply lines` serves MOCK_REPLY_LINES
+# instead: three short lines ("PARITYOK." / "SECONDROW." / "THIRDROW.") each well inside ROW_WRAP,
+# separated by real newlines in the message text. Every row after the first is attributable to a
+# newline, because no line is long enough for the budget to fold.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply lines
+# --script conformance/tools/tui_parity_newline_reply_script.txt`. The manifest then says
+# `mock_reply: "lines"`, and such a capture refuses to diff against either a `"long"` or a
+# default (absent) one — three distinct scenarios on one axis, exit 2 on a mismatch.
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `submit` step the grid
+# carries THREE rows after the `[jack]` speaker row — one per sentinel (`PARITYOK`, `SECONDROW`,
+# `THIRDROW`) — and each of those rows opens with the `│ ` answer gutter rather than at column 0.
+# A single row carrying all three sentinels is a renderer that dropped the message's newlines; a
+# continuation flush-left at column 0 is the defect the indent removes. Both are red, not a pass.
+# Assert on `submit.raw.txt`: `normalise()` rewrites `│ …` rows to `<REPLY>` and DROPS indented
+# continuation rows, so the indented shape exists only in the raw sidecar.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the newline reply) -> ctrl-c.
+paint
+type show me the newline answer
+submit
+ctrl-c

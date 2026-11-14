@@ -1998,6 +1998,7 @@ tui-parity:
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/tui_parity_tool_result_script.txt"
         - "conformance/tools/tui_parity_long_reply_script.txt"
+        - "conformance/tools/tui_parity_newline_reply_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
