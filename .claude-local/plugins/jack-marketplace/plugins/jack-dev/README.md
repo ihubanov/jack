@@ -18,6 +18,30 @@ Enabled project-wide via `.claude-local/settings.json` (a `directory`-sourced ma
 `jack-local` exposing the `jack-dev` plugin). As a guaranteed fallback, `run-jack-session.sh`
 also passes `--plugin-dir` explicitly.
 
+## Keep the loaded copy fresh (#477)
+
+The marketplace source is THIS tree, but a session loads the installed copy under
+`~/.claude-local/plugins/cache/jack-local/jack-dev/<version>/`. That cache is keyed by the
+`version` in `.claude-plugin/plugin.json`; while the version does not move, a version-keyed refresh
+cannot notice that the content did. This actually happened: the cache served a 2026-09-30 snapshot
+for weeks after `ops/ci-watch.py` and the #477 work loop landed, so lanes kept watching the pipeline
+`status` and missed early blocking reds.
+
+```
+python3 ops/jack-plugin-freshness.py --check     # non-zero on source/stamp/cache drift
+python3 ops/jack-plugin-freshness.py --install   # replace the registered cache from this tree
+python3 ops/jack-plugin-freshness.py --stamp     # only as part of a deliberate plugin change
+```
+
+`--check` recomputes a sha256 over this plugin's files and compares it to the checked-in
+`ops/jack-plugin.stamp`; where a claude-local registry exists it also compares the installed cache
+byte-for-byte and names every differing, missing or extra file. `--install` is the refresh path and
+never edits the repo — run it from a plain terminal after merging a plugin change. A running session
+keeps the copy it loaded at startup, so the refresh takes effect on the NEXT session.
+
+CI runs `--check --no-cache`: the runner has no plugin install, so that job proves the source
+matches its stamp and version, not that any particular host's cache is fresh.
+
 ## Verify on first run
 Two things depend on claude-local's exact plugin contract — confirm them the first time a
 session loads this plugin, and fix here if they differ:

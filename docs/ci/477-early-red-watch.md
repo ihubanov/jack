@@ -146,3 +146,36 @@ command line: it goes into a mode-600 curl `-K` config that is removed at proces
 an explicit item on issue #477 assigned to `jack-architect`, not a sentence in an MR description.
 Until it lands the self-test runs where it is invoked (this MR ran it by hand; its output is quoted
 in the MR), and the fixtures below are the recorded evidence.
+
+## Why the merged fix stayed invisible: the plugin cache is keyed by version
+
+`ops/ci-watch.py` and the corrected `skills/work-issue/SKILL.md` were on `main`, yet lanes still
+missed early reds. The reason was not the watcher: the model was reading an **installed plugin
+cache snapshot**, not the repository.
+
+The marketplace source is THIS tree, but a session loads the installed copy under
+`~/.claude-local/plugins/cache/jack-local/jack-dev/<version>/`. That cache is keyed by the
+`version` in `.claude-plugin/plugin.json` — which is `0.1.0` in BOTH trees. A refresh keyed on
+version therefore had no reason to replace anything, and nothing compared the two trees.
+
+Measured on the dev host (2026-11-14), `python3 ops/jack-plugin-freshness.py --check` exits 1 with
+**13 named drifts**: five hooks absent from the cache (`credential-argv-guard.sh`,
+`credential-file-guard.sh`, `guard-by-jack-merge.sh`, `no-local-build.sh`, `push-storm-guard.sh`),
+one extra task script the source does not ship, and seven differing files including
+`skills/work-issue/SKILL.md` and `tasks/ci-watch.sh` — the two files this work loop depends on.
+
+The fix ships as `ops/jack-plugin-freshness.py`:
+
+* `--check` recomputes a sha256 over the plugin tree, compares it with the checked-in
+  `ops/jack-plugin.stamp`, and — where a claude-local registry exists — compares the installed cache
+  byte-for-byte, naming every differing, missing or extra file. Exit 1 on drift.
+* `--install` is the refresh path: staged copy, digest verified, then moved over the registered
+  `installPath`, updating `installed_plugins.json` and `known_marketplaces.json`. It never edits the
+  repo. A running session keeps the copy it loaded at startup, so a refresh affects the NEXT session.
+* `--stamp` is the only way to move the digest, so a plugin edit without a stamp update REDS.
+* `--self-test` proves every arm can fail on a temp tree (mutated file, missing stamp, version-only
+  mismatch, drifted cache, extra cache file, registry mismatch) and that `--install` repairs one.
+
+**Declared limit:** CI runs `--check --no-cache`. The runner has no plugin install, so that job
+proves the source matches its stamp and version — never that any host's cache is fresh. The cache
+arm is exercised by `--self-test` (fake home) and by `--check` on a host that has the plugin.
