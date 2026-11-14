@@ -21,10 +21,9 @@
 //!
 //! # AWAITING OPERATOR — the exact strings
 //!
-//! The tier's `threadState.ts` is not readable here (the staging bundle has no `threadState.ts`; the
-//! live copy is clean-room-blocked). The **constants** below are the operator's, quoted verbatim in
-//! the issue notes; the header string for the handles item is **provisional** (modelled on the two
-//! sanctioned sibling headers) and flagged for the operator to pin.
+//! The tier's check strings are not settled: the **constants** below are the operator's, quoted
+//! verbatim in the issue notes; the header string for the handles item is **provisional** (modelled
+//! on the two sanctioned sibling headers) and flagged for the operator to pin.
 
 use std::collections::HashMap;
 
