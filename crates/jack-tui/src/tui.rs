@@ -7337,7 +7337,10 @@ mod tests {
         }
         // No text is dropped: the indent sits *between* the chunks, so count the content rather
         // than looking for the run contiguously.
-        let kept = drawn.iter().map(|row| row.matches('w').count()).sum::<usize>();
+        let kept = drawn
+            .iter()
+            .map(|row| row.matches('w').count())
+            .sum::<usize>();
         assert_eq!(
             kept, 300,
             "reasoning folds, it does not truncate: {drawn:?}"
