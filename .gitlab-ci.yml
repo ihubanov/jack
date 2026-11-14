@@ -1486,6 +1486,13 @@ export-test-compile:
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
+  # #570: start at t=0 instead of behind the `test` STAGE BARRIER. Measured on 9946 (green, 59
+  # jobs, 57.7 min): thirteen lint jobs held this job until +14.2 min and it then ran 34.6 min, so
+  # its finish at +48.9 min was what the pipeline actually waited on — and NOTHING in this file
+  # declares `needs: [msrv-floor]`. It builds all seven feature sets and restores only
+  # `.cargo/registry/` on its own 1.86 toolchain, so it consumes no artifact and no upstream job.
+  # `needs: []` moves it to the front and changes nothing it proves; its `rules:` are untouched.
+  needs: []
   # #309: restore ONLY the registry, not `target/`. There is a single cargo archive (default,
   # `paths: [.cargo/registry/, target/]`) shared by ~18 cargo jobs whose compilers are mutually
   # incompatible — this one runs rustc 1.86, while the sole writer (`test`, main push only) leaves a
@@ -1546,6 +1553,10 @@ msrv-floor:
 msrv-tightness:
   stage: test
   image: rust:1.85-bookworm
+  # #570: same unconsumed barrier as `msrv-floor` (see the note there). Nothing needs this job
+  # either, and it restores registry-only on its own 1.85 toolchain. `needs: []` only moves its
+  # START; the tightness verdict and its `rules:` are unchanged.
+  needs: []
   # #309: registry-only restore, for the same reason as `msrv-floor` — this job runs rustc 1.85, so
   # the dev-profile `target/` in the shared archive is unusable here. See the note there.
   cache:
@@ -1866,6 +1877,12 @@ feature-tui:
 conformance:
   image: rust:1-bookworm
   stage: conformance
+  # #570: start at t=0 instead of behind the `test` stage barrier. Measured on 9946: this job sat
+  # `created` until +48.9 min — the entire test stage, whose long pole was `msrv-floor` — then ran
+  # 6.5 min. It consumes nothing from `test`: it runs `cargo build --workspace --all-features`
+  # itself and points JACK_BIN at that fresh binary. No job declares `needs: [conformance]`.
+  # The `changes:` list below is untouched, so it runs on exactly the inputs it always did.
+  needs: []
   rules:
     - changes:
         - "conformance/**/*"
@@ -1930,6 +1947,10 @@ conformance:
 tui-parity:
   extends: .cargo-job
   stage: conformance
+  # #570: same unconsumed barrier as `conformance` above — measured `created` until +49.0 min, ran
+  # 8.7 min, and finished LAST in the pipeline at +57.7 min purely because it waited for `test`.
+  # It builds its own `cargo build -p jack-cli --features tui` and needs no upstream artifact.
+  needs: []
   rules:
     - changes:
         - "crates/jack-tui/**/*"
