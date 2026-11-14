@@ -1313,16 +1313,21 @@ impl SageSurface {
     /// read from it. A write the queue does not list is **not** reported held: the queue is what
     /// the node actually says.
     ///
-    /// Empty when the gate is not active, nothing was submitted, or the queue cannot be read (a
-    /// loud `--debug` line names that case — a held write must not vanish silently).
+    /// `Some` when the node's queue was read — possibly with no matching row, which is the
+    /// queue's own answer. `None` when the gate is not active, nothing was submitted, or the
+    /// queue cannot be read (a loud `--debug` line names that case — a held write must not vanish
+    /// silently); the caller then falls back to the startup probe's reason rather than treating
+    /// an unreadable queue as "nothing was held for lack of a verdict".
     #[cfg(feature = "live-transport")]
-    pub(crate) fn held_verdicts(&self, submitted: &[String], gate_active: bool) -> Vec<String> {
+    pub(crate) fn held_verdicts(
+        &self,
+        submitted: &[String],
+        gate_active: bool,
+    ) -> Option<Vec<String>> {
         if submitted.is_empty() || !gate_active {
-            return Vec::new();
+            return None;
         }
-        let Some(endpoint) = self.sage.client().transport().node_endpoint() else {
-            return Vec::new();
-        };
+        let endpoint = self.sage.client().transport().node_endpoint()?;
         let queue =
             match jack_sage::ReviewClient::new(endpoint).queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
                 Ok(queue) => queue,
@@ -1331,16 +1336,18 @@ impl SageSurface {
                     "jack-memory: the node's held-memory queue could not be read, so a write its \
                      judge held may be counted as committed (#448): {err}"
                 ));
-                    return Vec::new();
+                    return None;
                 }
             };
         let wanted: Vec<&str> = submitted.iter().map(|content| content.trim()).collect();
-        queue
-            .items
-            .iter()
-            .filter(|item| !item.content_unavailable && wanted.contains(&item.content.trim()))
-            .map(held_verdict_text)
-            .collect()
+        Some(
+            queue
+                .items
+                .iter()
+                .filter(|item| !item.content_unavailable && wanted.contains(&item.content.trim()))
+                .map(held_verdict_text)
+                .collect(),
+        )
     }
 
     /// `sage_backlog` (spec §5): Jack's task board, from the local store (#436).
@@ -1889,14 +1896,31 @@ impl SageMemorySink {
                     // to list something, and a record the gate is holding must not be reported
                     // durable because the submit returned 2xx.
                     let held = counts.held;
-                    // #448: the verdict TEXT still comes from the node — its judge's reason and
-                    // probability. When the managed judge could not load at startup every
-                    // accepted submit is held for review, so the reason is uniform; otherwise
-                    // ask the node which of these writes its gate held, and why.
-                    let mut held_verdicts = match crate::sage_node::judge_unavailable() {
-                        Some(reason) => vec![format!("judge unavailable: {reason}"); held],
-                        None => self.surface.held_verdicts(&submitted, gate_active),
-                    };
+                    // #448/#503: the verdict TEXT comes from the node — its judge's reason and
+                    // probability. Ask the queue FIRST: its reason is per-row, so it separates a
+                    // row the judge scored (`lasting-memory uncertain (p=…)`) from one it never
+                    // judged (`judge unavailable`). The startup probe is only a snapshot; it must
+                    // not label a later, judged hold as unjudged. Fall back to it only when the
+                    // queue cannot be read, which is the case it was written for.
+                    let (mut held_verdicts, unjudged) =
+                        match self.surface.held_verdicts(&submitted, gate_active) {
+                            Some(mut verdicts) => {
+                                // Truncate BEFORE classifying: the count must describe the
+                                // verdicts the receipt will actually quote.
+                                verdicts.truncate(held);
+                                let unjudged = verdicts
+                                    .iter()
+                                    .filter(|v| jack_sage::is_unjudged_hold(v.as_str()))
+                                    .count();
+                                (verdicts, unjudged)
+                            }
+                            None => match crate::sage_node::judge_unavailable() {
+                                Some(reason) => {
+                                    (vec![format!("judge unavailable: {reason}"); held], held)
+                                }
+                                None => (Vec::new(), 0),
+                            },
+                        };
                     // Never carry more verdicts than the read-back says are held: each verdict
                     // is a claim about one held record.
                     held_verdicts.truncate(held);
@@ -1905,6 +1929,7 @@ impl SageMemorySink {
                         dropped: 0,
                         held,
                         held_verdicts,
+                        unjudged,
                     }
                 })
                 // #364: a refused commit during first-time setup is EXPECTED, not a mystery. Name
@@ -1920,6 +1945,7 @@ impl SageMemorySink {
                 dropped: self.surface.drop_staged(),
                 held: 0,
                 held_verdicts: Vec::new(),
+                unjudged: 0,
             })
         }
     }

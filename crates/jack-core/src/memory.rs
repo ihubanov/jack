@@ -95,6 +95,12 @@ pub struct TurnCommit {
     /// reason and the probability it scored (#448). Empty when nothing was held, or when the
     /// node's review queue could not be read; it is never invented.
     pub held_verdicts: Vec<String>,
+    /// Of the `held` records, how many were **never judged at all** (#503): the node's local
+    /// judge could not answer (it was still loading after an upgrade, or unavailable), so SAGE
+    /// cached a `judge unavailable` hold instead of a verdict. Such a row is not "pending
+    /// consensus" — SAGE does not re-ask the judge for it, and only `/review accept|reject` (or a
+    /// judge-version change) resolves it. Always `<= held`.
+    pub unjudged: usize,
 }
 
 impl TurnCommit {
@@ -130,6 +136,36 @@ impl TurnCommit {
             } else {
                 format!(" The node's verdict: {}.", self.held_verdicts.join("; "))
             };
+            let unjudged = self.unjudged.min(self.held);
+            if unjudged > 0 {
+                // #503: a hold is not always `pending consensus`. When the node's local judge
+                // could not answer (it was still loading after an upgrade, or unavailable) SAGE
+                // caches a `judge unavailable` hold with NO verdict, and it never re-asks the
+                // judge for that row. Say so plainly: the user must not wait for a consensus
+                // vote that was never taken.
+                let held = self.held;
+                let scope = if unjudged == held {
+                    format!("{held} fact(s)")
+                } else {
+                    format!("{unjudged} of {held} fact(s)")
+                };
+                let rest = if unjudged == held {
+                    String::new()
+                } else {
+                    format!(
+                        " The other {} are pending consensus at read-back.",
+                        held - unjudged
+                    )
+                };
+                return Some(format!(
+                    "memory: {scope} were NOT JUDGED — the memory judge could not answer (it was \
+                     still loading after an upgrade, or unavailable), so SAGE held them with no \
+                     verdict (unjudged={unjudged}; held={held}). They are not durable, and SAGE \
+                     does not re-judge them automatically: recall lists them as proposed and \
+                     `/review accept|reject` decides each one.{rest} Nothing from this turn is \
+                     lost.{verdicts}"
+                ));
+            }
             return Some(format!(
                 "memory: {} fact(s) were accepted by the node and the turn-end read-back saw \
                  status `proposed` — pending consensus at read-back, not durable yet (held={}; \
@@ -895,6 +931,7 @@ mod tests {
             dropped: 0,
             held: 2,
             held_verdicts: vec!["lasting-memory uncertain (p=0.66)".into()],
+            unjudged: 0,
         };
         let receipt = commit
             .receipt(true, None)
@@ -943,9 +980,87 @@ mod tests {
             dropped: 0,
             held: 0,
             held_verdicts: Vec::new(),
+            unjudged: 0,
         };
         let receipt = stored.receipt(true, None).expect("a stored commit reports");
         assert!(receipt.contains("stored 2"));
+    }
+
+    /// #503: a row held because the judge could not answer was NEVER judged. It must not be
+    /// described as "pending consensus" (a vote that was taken and is still being tallied), and
+    /// the receipt must say SAGE will not re-ask the judge for it on its own.
+    #[test]
+    fn an_unjudged_commit_says_the_judge_never_ran() {
+        let commit = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 2,
+            held_verdicts: vec![
+                "judge unavailable: HTTP 404: model 'sage-memory-judge:v17b' not found".into(),
+            ],
+            unjudged: 2,
+        };
+        let receipt = commit
+            .receipt(true, None)
+            .expect("an unjudged hold must leave a receipt");
+        assert!(
+            receipt.contains("NOT JUDGED") && receipt.contains("unjudged=2"),
+            "the receipt must name the unjudged state: {receipt}"
+        );
+        assert!(
+            !receipt.contains("pending consensus at read-back"),
+            "an unjudged row is not a pending vote: {receipt}"
+        );
+        assert!(
+            receipt.contains("does not re-judge"),
+            "the receipt must say SAGE will not re-ask the judge: {receipt}"
+        );
+        assert!(
+            receipt.contains("/review accept|reject"),
+            "the receipt must name the only recovery: {receipt}"
+        );
+        assert!(
+            receipt.contains("HTTP 404"),
+            "the node's/judge's own reason must be quoted: {receipt}"
+        );
+        assert!(
+            !receipt.contains("stored"),
+            "an unjudged fact must never be reported as durable: {receipt}"
+        );
+    }
+
+    /// #503: a mixed hold names the unjudged rows apart from the ones the judge actually scored.
+    #[test]
+    fn a_mixed_hold_separates_unjudged_from_scored_rows() {
+        let commit = TurnCommit {
+            committed: 0,
+            dropped: 0,
+            held: 2,
+            held_verdicts: vec![
+                "held for review: judge unavailable".into(),
+                "held for review: lasting-memory uncertain (p=0.66)".into(),
+            ],
+            unjudged: 1,
+        };
+        let receipt = commit
+            .receipt(true, None)
+            .expect("a mixed held write must leave a receipt");
+        assert!(
+            receipt.contains("1 of 2 fact(s) were NOT JUDGED"),
+            "the unjudged share must be named: {receipt}"
+        );
+        assert!(
+            receipt.contains("The other 1 are pending consensus at read-back"),
+            "the judged hold must keep its own description: {receipt}"
+        );
+        assert!(
+            receipt.contains("p=0.66"),
+            "the judged row's verdict must still be quoted: {receipt}"
+        );
+        assert!(
+            !receipt.contains("stored"),
+            "a held fact must never be reported as durable: {receipt}"
+        );
     }
 
     /// #488: a held write is its OWN count. It must never be folded into a dropped, failed or
@@ -958,6 +1073,7 @@ mod tests {
             dropped: 0,
             held: 1,
             held_verdicts: Vec::new(),
+            unjudged: 0,
         };
         let receipt = held
             .receipt(true, None)
@@ -983,6 +1099,7 @@ mod tests {
             dropped: 2,
             held: 0,
             held_verdicts: Vec::new(),
+            unjudged: 0,
         };
         let receipt = dropped
             .receipt(false, None)

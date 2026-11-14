@@ -119,9 +119,9 @@ pub use response::{
     MemoryRecord, RecallEnvelope, RecallOutcome, RecallStatus, StagedRecord, MEMORY_SENTINEL,
 };
 pub use review::{
-    DecisionReceipt, GateStatus, HeldItem, ReviewClient, ReviewDecision, ReviewQueue,
-    REVIEW_DEFAULT_LIMIT, REVIEW_MAX_VISIBLE, REVIEW_QUEUE_PATH, REVIEW_ROUTE, REVIEW_SEGMENT,
-    REVIEW_TIMEOUT,
+    is_unjudged_hold, DecisionReceipt, GateStatus, HeldItem, ReviewClient, ReviewDecision,
+    ReviewQueue, REVIEW_DEFAULT_LIMIT, REVIEW_MAX_VISIBLE, REVIEW_QUEUE_PATH, REVIEW_ROUTE,
+    REVIEW_SEGMENT, REVIEW_TIMEOUT, UNJUDGED_HOLD_REASON,
 };
 pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,

@@ -49,6 +49,23 @@ pub const REVIEW_DEFAULT_LIMIT: usize = 50;
 /// the composer for the recall path's 60 s.
 pub const REVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The reason the node stores for a memory its local judge could **not judge at all** (#503): the
+/// judge model was still loading (or unavailable), so the gate recorded an abstaining hold with
+/// this exact reason instead of a verdict. Unlike a scored hold (`held for review: … (p=0.66)`),
+/// this row was never judged, and the node does not re-ask the judge for it.
+pub const UNJUDGED_HOLD_REASON: &str = "held for review: judge unavailable";
+
+/// Whether a held row's reason means the judge never ran (#503).
+///
+/// Two spellings reach the receipt: the node's stored reason ([`UNJUDGED_HOLD_REASON`]) and the
+/// startup probe's synthetic `judge unavailable: HTTP …`. A scored abstain carries a different
+/// reason (`… lasting-memory uncertain (p=…)`), so the two kinds of hold stay distinguishable.
+#[must_use]
+pub fn is_unjudged_hold(reason: &str) -> bool {
+    let reason = reason.trim();
+    reason.starts_with(UNJUDGED_HOLD_REASON) || reason.starts_with("judge unavailable")
+}
+
 /// What the node reports about the gate itself (`gate` on the queue response).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GateStatus {
@@ -393,4 +410,28 @@ fn path_segment(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_unjudged_hold, UNJUDGED_HOLD_REASON};
+
+    /// #503: the node's `judge unavailable` abstain is an UNJUDGED hold; a scored abstain is a
+    /// judged hold. Only the first may be reported as "not judged".
+    #[test]
+    fn the_judge_unavailable_reason_is_the_unjudged_hold() {
+        assert!(is_unjudged_hold(UNJUDGED_HOLD_REASON));
+        // The startup probe's synthetic spelling reaches the same classifier.
+        assert!(is_unjudged_hold(
+            "judge unavailable: HTTP 404: model 'sage-memory-judge:v17b' not found"
+        ));
+        assert!(!is_unjudged_hold(
+            "held for review: lasting-memory uncertain (p=0.66)"
+        ));
+        assert!(!is_unjudged_hold(
+            "held for review: support by its evidence uncertain (p=0.70)"
+        ));
+        assert!(!is_unjudged_hold("lasting p=0.95"));
+        assert!(!is_unjudged_hold(""));
+    }
 }
