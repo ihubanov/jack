@@ -307,7 +307,9 @@ mod tests {
             macos_tmpdir.len() >= 46,
             "the budget below is only meaningful with a realistic macOS TMPDIR"
         );
-        for tag in ["both", "gone", "spawn", "stderr", "publish", "noserve", "busy"] {
+        for tag in [
+            "both", "gone", "spawn", "stderr", "publish", "noserve", "busy",
+        ] {
             let sock = Path::new(macos_tmpdir)
                 .join(scratch_name(tag, 1_234_567))
                 .join("stream.sock");
