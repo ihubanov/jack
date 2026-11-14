@@ -81,7 +81,7 @@ pub struct DescriptionEnv {
     /// The dedicated tools this session advertises.
     pub dedicated: Dedicated,
     /// Whether to render the captured **vision-on** image bullet. [`Self::captured`] sets this to
-    /// reproduce the pinned reference bytes; a live session sets it `false` because the bridge
+    /// reproduce the pinned bytes; a live session sets it `false` because the bridge
     /// forwards images as-is (the caption path was removed with #431).
     pub vision: bool,
     /// `Read`'s default line cap.

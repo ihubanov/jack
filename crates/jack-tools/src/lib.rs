@@ -23,9 +23,9 @@
 //!
 //! ## Clean-room note
 //!
-//! This trait is Jack's own design (§5 names `Tool` as a seam). It reproduces no specific
-//! reference behavior, so it carries no fixture. The per-tool *behavior* a built-in must
-//! match is captured later, per tool, against the running reference CLI — see
+//! This trait is Jack's own design (§5 names `Tool` as a seam). It reproduces no behaviour
+//! of another implementation, so it carries no fixture. The per-tool *behavior* a built-in must
+//! match is captured later, per tool, against the shipped CLI — see
 //! `docs/provenance.md`.
 
 #![deny(missing_docs)]

@@ -1,10 +1,10 @@
-//! The **reference `stream-json` vocabulary** — the shapes `jack -p --output-format
-//! stream-json` must emit, pinned from the running reference by `docs/spec/tui/stream-json.md`
+//! The **`stream-json` vocabulary** — the shapes `jack -p --output-format
+//! stream-json` must emit, pinned by `docs/spec/tui/stream-json.md`
 //! (#20) and its fixtures (`conformance/fixtures/tui/stream-json.jsonl`).
 //!
 //! This module owns only the *serialization* of that vocabulary. It reproduces **observable
-//! output**, not reference source: every field name, nesting, and ordering here is taken from
-//! the captured fixture, not from any reference implementation.
+//! output**, not any implementation's source: every field name, nesting, and ordering here is
+//! taken from the captured fixture, not from another implementation.
 //!
 //! The renderer ([`crate::headless::HeadlessUi`]) maps Jack's own [`crate::UiEvent`] stream onto
 //! these shapes: `system`/`init` once, an `assistant` message per turn, a terminal `result`.

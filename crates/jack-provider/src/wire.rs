@@ -893,7 +893,7 @@ mod tests {
     #[test]
     fn effort_rides_as_output_config_and_absent_by_default() {
         // #167: a resolved effort level is emitted as `output_config: {effort: <level>}`; no effort
-        // means the key is absent (the neutral default). Mirrors the observed reference mapping.
+        // means the key is absent (the neutral default). Mirrors the observed request shape.
         let mut request = probe_request();
         let without: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn inference_guard_refuses_a_denylisted_base_url_in_jacks_own_voice() {
-        // Jack's reworded long form (#153 class 1/2). The captured reference wording lives in
+        // Jack's reworded long form (#153 class 1/2). The wording it replaces lives in
         // conformance/fixtures/egress/provider-denylisted.log (evidence).
         let wire = AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));
         let err = match wire.stream(probe_request()) {

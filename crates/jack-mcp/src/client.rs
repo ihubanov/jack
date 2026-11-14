@@ -235,7 +235,7 @@ impl jack_tools::McpResourceServers for SessionServers {
 ///
 /// The client-info **name** is Jack's own ([`CLIENT_NAME`]); the protocolVersion, the `roots` and
 /// `elicitation` capabilities, and the ids match the observation. The `sampling` key is Jack's
-/// **DESIGN**: the observed reference client advertised only `roots` and `elicitation`, and the
+/// **DESIGN**: the client we observed advertised only `roots` and `elicitation`, and the
 /// issue-specific exchange that capability implies was never captured (spec §7), so this is an
 /// advertisement of something Jack implements itself, not a copied frame. See
 /// `docs/spec/mcp/sampling.md`.

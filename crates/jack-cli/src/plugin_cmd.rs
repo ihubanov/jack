@@ -10,10 +10,10 @@
 //! marketplace` LEAF still refuses, and a supplied flag on any other top-level command still
 //! refuses by name before that command acts.
 //!
-//! The help text is deliberately Jack's own voice. The captured reference `--help` describes a third
-//! party's plugin registry; copying those sentences into a clap doc comment would ship the upstream
-//! product name in Jack's `--help`, which REDs `ops/vendor-voice-gate.sh` (direction A). Same reason
-//! `mcp_cmd` omits its eighth leaf.
+//! The help text is deliberately Jack's own voice. The pinned `--help` capture describes a third
+//! party's plugin registry; copying those sentences into a clap doc comment would ship that
+//! product's name in Jack's `--help`, which REDs `ops/vendor-voice-gate.sh` (direction A). Same
+//! reason `mcp_cmd` omits its eighth leaf.
 //!
 //! Live wire-up: [`PluginCommand`] is the clap subtree, [`run`] is the refusal dispatcher.
 

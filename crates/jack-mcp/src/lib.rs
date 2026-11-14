@@ -17,7 +17,7 @@
 //!
 //! ## Clean-room note
 //!
-//! The shapes here reproduce **observed** behavior of the running reference MCP client (never
+//! The shapes here reproduce **observed** behavior of an MCP client (never
 //! its source); see the spec page and `docs/provenance/mcp.md`. The bridge translation (§6 of
 //! the spec) is implemented from those fixtures. Bits the spec marks **not established**
 //! (`params._meta.progressToken`, non-text result content, `resources/templates/list`) are

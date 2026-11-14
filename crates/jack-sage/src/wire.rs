@@ -23,7 +23,7 @@
 //! query string.
 //!
 //! This is **observed**, not inferred. A forward-proxy that does not redact `X-Signature` captured
-//! fresh signed requests from the running reference while ONE field was varied at a time (issue
+//! fresh signed requests from a live peer while ONE field was varied at a time (issue
 //! #108): an identical method/path/body pair with a different nonce/timestamp yields a different
 //! signature, and a one-field body change likewise. The canonicalisation that reproduces those
 //! RECORDED signatures was then found offline with the agent seed: the recorded pairs are the

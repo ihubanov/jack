@@ -150,7 +150,8 @@ fn invalid_effort_is_the_reference_parser_error() {
         "error: option '--effort <level>' argument 'bogus' is invalid. \
          It must be one of: low, medium, high, max\n"
     );
-    // `xhigh` is a newer-build level, absent from the pinned reference: it must be rejected too.
+    // `xhigh` is a newer-build level, absent from the pinned `--help` capture: it must be
+    // rejected too.
     let (code, _, _) = run(&["--effort", "xhigh", "-p", "hi"]);
     assert_eq!(code, Some(1));
 }
@@ -813,7 +814,7 @@ fn missing_input_format_argument_is_the_documented_diagnostic() {
 
 #[test]
 fn stream_json_input_requires_stream_json_output() {
-    // Observed reference contract (entrypoint, stdin closed): the requirement is on
+    // Entrypoint rule (stdin closed): the requirement is on
     // `--output-format`, not on `--print`.
     let (code, stdout, stderr) = run(&["--input-format", "stream-json"]);
     assert_eq!(code, Some(1));
@@ -1057,7 +1058,7 @@ fn setting_sources_accepts_valid_sources() {
 #[test]
 fn setting_sources_takes_the_next_token_as_the_value() {
     // #168: the value is GREEDY — `--setting-sources -p hi` consumes `-p` as the value and then
-    // refuses it as an invalid source (the observed reference behavior), rather than reporting a
+    // refuses it as an invalid source (the observed behaviour), rather than reporting a
     // missing argument.
     let (code, stdout, stderr) = run(&["--setting-sources", "-p", "hi"]);
     assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");

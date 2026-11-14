@@ -6,7 +6,7 @@
 //! ## Contract
 //!
 //! Pinned by `docs/spec/herdr/pane-protocol.md` (§1–§8) — observed from herdr-web's prose spec +
-//! its reference implementation and **real captured frames** (`conformance/fixtures/herdr/*`).
+//! its implementation and **real captured frames** (`conformance/fixtures/herdr/*`).
 //! This module is the **wire vocabulary + codec** (the first slice): the typed client/agent frames
 //! and newline-delimited JSON, exactly as the spec records them.
 //!
