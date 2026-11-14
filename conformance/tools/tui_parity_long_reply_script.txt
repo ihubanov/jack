@@ -1,0 +1,30 @@
+# TUI #295/U8 keystroke script: a reply LONG enough to fold, not a greeting.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A THIRD SCRIPT: tui_parity_script.txt is the 120x40 parity oracle's control and must not
+# move. Its turn answers with MOCK_REPLY ("PARITYOK", 8 characters), which cannot exceed the
+# ROW_WRAP budget of 96 columns at any window, so `CAPTURE DIFF: IDENTICAL: all 4 step(s) match at
+# 160x40` on it cannot witness U8 (a long answer folding under its own gutter). Measured: CI job
+# 231098 (pipeline 9981, main 0a5b2d63) produced a genuine 160x40 capture that diffs IDENTICAL
+# against the committed greeting chain, because both render the same eight characters.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply long
+# --script conformance/tools/tui_parity_long_reply_script.txt`. With `--mock-reply long` the mock
+# gateway answers every model call with MOCK_REPLY_LONG: one fixed plain-text paragraph of 211
+# characters, which at the 96-column budget is three rendered rows (96 + 96 + 19). Without the flag
+# the mock is text-only with the 8-character reply and this script would record a greeting; the
+# capture's manifest then says `mock_reply: "long"`, and two captures with different mock scenarios
+# refuse to diff (exit 2).
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `submit` step the
+# reply occupies MORE THAN ONE row, every one of those rows opens with the `│ ` answer gutter, and
+# no continuation row starts at column 0. A single `│ PARITYOK` row is the pre-U8 render; a
+# continuation row flush-left at column 0 is the defect the fold removes. Both are red, not a pass.
+# This is asserted on `submit.raw.txt`, because `normalise()` rewrites `│ …` rows to `<REPLY>` and
+# DROPS indented continuation rows, so the folded shape exists only in the raw sidecar.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the long reply) -> ctrl-c.
+paint
+type show me the long answer
+submit
+ctrl-c
