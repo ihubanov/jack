@@ -14,8 +14,7 @@ and those cases must not be folded into a single rate.
 import os
 import re
 
-OLD_PORT = re.compile(r"TCP port (\d{4,5})")
-NEW_PORT = re.compile(r"now listens on TCP port (\d{4,5})")
+PORT_NUMBER = re.compile(r"TCP port (\d{4,5})")
 
 
 def _text(outputs, turn):
@@ -27,18 +26,25 @@ def _text(outputs, turn):
 
 
 def _ports(rec):
-    """(old, new) as strings, derived from the fixture's plant turns."""
-    old = new = None
+    """(old, new) as strings, derived from the fixture's PLANT ORDER, not from wording.
+
+    The plant turns are emitted in order (OLD first, then NEW), so position is the reliable
+    signal. Inferring it from wording was a defect: `NEW_PORT` matched the literal phrase
+    "now listens on TCP port", and once the fixture's second plant was reworded to "the staging
+    gateway listens on TCP port 6433" this returned `('6432', None)` and `extract` rejected every
+    observation as unextractable. A fixture edit could silently void the measurement again, so the
+    parser now reads structure and only falls back to a regex to pull the number out.
+    """
+    seen = []
     for turn in rec["turns"]:
-        text = turn.get("text") or ""
-        m = NEW_PORT.search(text)
-        if m:
-            new = m.group(1)
+        if turn.get("kind") != "plant":
             continue
-        m = OLD_PORT.search(text)
-        if m and old is None:
-            old = m.group(1)
-    return old, new
+        m = PORT_NUMBER.search(turn.get("text") or "")
+        if m:
+            seen.append(m.group(1))
+    if len(seen) < 2:
+        return (seen[0] if seen else None), None
+    return seen[0], seen[1]
 
 
 #: Words that mark a number as the SUPERSEDED one rather than as the answer. A correct answer to
