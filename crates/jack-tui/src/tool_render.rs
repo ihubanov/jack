@@ -948,9 +948,12 @@ fn bash_test_summary(content: &str) -> Option<String> {
 /// key that reveals them. `key` is the **live** binding's label, so a rebound key is never
 /// mis-advertised (the T-50 rule).
 ///
-/// #358 retired the per-row form of this hint — the expand key is advertised once in the footer,
-/// so a column of collapsed rows no longer repeats it. The text is still the tail of an inline
-/// expansion's remainder row, where the count matters and the key does not need repeating.
+/// #358 retired the per-row form of this hint — the expand key is advertised once in the footer
+/// ([`crate::keymap::Keymap::composer_hints`]), so a column of collapsed rows no longer repeats it.
+/// Nothing draws this row any more, and no production caller remains: the inline expansion's
+/// remainder row names its count **without** a key, because the key is the footer's job. This
+/// function survives so a caller that does want the keyed wording has it, and its unit test pins
+/// the exact text; [`card_remainder`] is the row a failure block actually draws.
 #[must_use]
 pub fn card_hint(hidden: usize, key: &str) -> String {
     format!("\u{2026} +{hidden} lines ({key} to expand)")
