@@ -3,4 +3,4 @@
 # `--check` recomputes this digest and refuses a plugin edit that did not update it.
 version 0.1.0
 files 31
-sha256 2c8f65186fc68c36f616d3bae34944087ede74c52a66f3df03fba3d181c18dc5
+sha256 b55bb4c0f92f4621694f35117bf5a03f76bdcbb1a5255588f888bbfcde7c0d65
