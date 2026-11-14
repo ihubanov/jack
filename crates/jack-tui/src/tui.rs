@@ -411,9 +411,11 @@ impl AgentTranscript {
         )));
         let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
         for line in body {
-            let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
-            spans.extend(line.spans);
-            out.push(Line::from(spans));
+            for row in fold_answer_spans(&line.spans) {
+                let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
+                spans.extend(row);
+                out.push(Line::from(spans));
+            }
         }
         if self.assistant_start <= self.lines.len() {
             self.lines.truncate(self.assistant_start);
@@ -680,6 +682,11 @@ struct SelectionRow {
     /// True when this row is a wrapped continuation — the copy joins it to the previous row with
     /// no newline.
     continuation: bool,
+    /// True when the transcript line this row came from is a **fold continuation** (#295/U8): the
+    /// answer renderer split one logical reply row across several transcript lines because it
+    /// exceeded the row budget. Such a row is still part of the line above it, so the copy joins
+    /// with no newline and skips the 2 gutter cells the renderer prefixed (#343).
+    fold: bool,
 }
 
 /// The placeholder kept for a wide glyph's continuation cell, so `cells` stays one entry per pane
@@ -703,6 +710,16 @@ pub struct TuiUi<B: Backend> {
     terminal: Mutex<Terminal<B>>,
     /// The scrollback transcript, as styled ratatui lines.
     transcript: Mutex<Vec<Line<'static>>>,
+    /// One flag per [`TuiUi::transcript`] row (#295/U8): `true` when the row is a **fold
+    /// continuation** — a row the answer renderer split out of ONE logical reply row because it
+    /// exceeded the row budget. The pane draws such a row under the answer's gutter, but the copy
+    /// path must rejoin it to the row above with no newline and without those gutter cells, or a
+    /// long answer copies as several lines with `│ ` embedded (#343).
+    ///
+    /// Lockstep with `transcript`: every mutation writes both, always taking the transcript guard
+    /// first, so nothing ever takes this one first. Readers use `get(..).unwrap_or(false)`, so a
+    /// table that somehow lags degrades to "no fold rows" rather than breaking the copy path.
+    fold_rows: Mutex<Vec<bool>>,
     /// Bumped on every transcript mutation (append / in-place re-render). Paired with the pane
     /// width it keys [`TuiUi::line_heights`], so the wrapped-height cache is rebuilt only when the
     /// content or the width actually changed (T-20/T-22).
@@ -1120,6 +1137,7 @@ impl<B: Backend> TuiUi<B> {
         let ui = Self {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
+            fold_rows: Mutex::new(Vec::new()),
             transcript_version: Mutex::new(0),
             heights_key: Mutex::new((0, 0)),
             line_heights: Mutex::new(Vec::new()),
@@ -2035,13 +2053,22 @@ impl<B: Backend> TuiUi<B> {
         // `heights` takes the transcript lock itself, so it must run before we hold it.
         let heights = self.heights(width);
         let (a, b) = ordered_selection(sel);
-        let source: Vec<Line<'static>> = {
+        let (source, fold_flags): (Vec<Line<'static>>, Vec<bool>) = {
             let transcript = self.transcript.lock().unwrap();
             let last = b.line.min(transcript.len().saturating_sub(1));
             if transcript.is_empty() || a.line > last {
                 return String::new();
             }
-            transcript[a.line..=last].to_vec()
+            // #295/U8: which of those rows are fold continuations, read WITH the rows and in the
+            // same order the mutations write them (transcript first, then the flag table), so the
+            // two can never be read out of step.
+            let folds = self.fold_rows.lock().unwrap();
+            (
+                transcript[a.line..=last].to_vec(),
+                (a.line..=last)
+                    .map(|i| folds.get(i).copied().unwrap_or(false))
+                    .collect(),
+            )
         };
         let theme = self.theme.lock().unwrap().clone();
         let lines: Vec<Line<'static>> = source
@@ -2078,6 +2105,7 @@ impl<B: Backend> TuiUi<B> {
                 wrap,
                 cells,
                 continuation: wrap > 0,
+                fold: fold_flags.get(line - a.line).copied().unwrap_or(false),
             });
             wrap += 1;
             left -= 1;
@@ -2549,16 +2577,26 @@ impl<B: Backend> TuiUi<B> {
 
     /// Append a fresh plain line.
     fn push_line(&self, line: impl Into<String>) {
-        self.transcript
-            .lock()
-            .unwrap()
-            .push(Line::from(line.into()));
+        // #295/U8: the fold table is written under the SAME guard as the rows, so a reader can
+        // never find the two tables out of step.
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        t.push(Line::from(line.into()));
+        // A row nobody folded is its own logical line.
+        fr.push(false);
+        drop(fr);
+        drop(t);
         self.bump_transcript_append();
     }
 
     /// Append a styled line.
     fn push_styled(&self, spans: Vec<Span<'static>>) {
-        self.transcript.lock().unwrap().push(Line::from(spans));
+        let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
+        t.push(Line::from(spans));
+        fr.push(false);
+        drop(fr);
+        drop(t);
         self.bump_transcript_append();
     }
 
@@ -2674,21 +2712,40 @@ impl<B: Backend> TuiUi<B> {
             ),
         ]));
         let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
+        // #295/U8: the rows a fold splits out of ONE reply row are still that one logical line, so
+        // record which rows are fold continuations in lockstep with `out`. The header row is not a
+        // fold; within a reply row the first piece is the line itself and the rest are folds.
+        let mut folds: Vec<bool> = Vec::with_capacity(out.len() + lines.len());
+        folds.push(false);
         for line in lines {
             // A blank separator keeps the bar: the gutter runs the full height of the reply, so
-            // a paragraph break is a bar with no text after it, not a hole in the mark.
-            let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
-            spans.extend(line.spans);
-            out.push(Line::from(spans));
+            // a paragraph break is a bar with no text after it, not a hole in the mark. A row too
+            // wide for the pane is folded, and every fold is prefixed with the same gutter, so a
+            // wrapped reply hangs under its own lead-in instead of restarting at column 0
+            // (#295/U8).
+            let mut first = true;
+            for row in fold_answer_spans(&line.spans) {
+                let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
+                spans.extend(row);
+                out.push(Line::from(spans));
+                folds.push(!first);
+                first = false;
+            }
         }
         let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
         // #478: the row the rewrite actually starts from — `start` when the block still exists,
         // else the live tail (the truncate below is skipped, so the append happens there).
         let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
+            fr.truncate(start);
         }
+        // Both tables are written to the same length in one place, so they cannot drift (#295/U8).
+        fr.resize(t.len(), false);
         t.extend(out);
+        fr.extend(folds);
+        drop(fr);
         drop(t);
         self.bump_transcript_from(from);
     }
@@ -2734,13 +2791,20 @@ impl<B: Backend> TuiUi<B> {
         let start = *self.thinking_start.lock().unwrap();
         let n = lines.len();
         let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
         // #478: same rule as `render_assistant` — the prefix that survives is whatever the rewrite
         // did not touch.
         let from = start.min(t.len());
         if start <= t.len() {
             t.truncate(start);
+            fr.truncate(start);
         }
+        // Both tables are written to the same length in one place, so they cannot drift (#295/U8).
+        fr.resize(t.len(), false);
         t.extend(lines);
+        // Reasoning rows are never a reply fold, so every one of them is its own logical line.
+        fr.extend(vec![false; n]);
+        drop(fr);
         drop(t);
         *self.thinking_len.lock().unwrap() = n;
         self.bump_transcript_from(from);
@@ -2883,12 +2947,16 @@ impl<B: Backend> TuiUi<B> {
         let mut runs = self.tool_runs.lock().unwrap();
         let mut thinking_start = self.thinking_start.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
+        // #295/U8: the fold table is spliced in lockstep with the transcript, always after it.
+        let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
         let end = (start + old_len).min(t.len());
         if start > end {
             return;
         }
         drop(t.splice(start..end, rows.iter().cloned()));
+        // Spliced-in rows are tool cards / notices / reasoning, never a reply fold (#295/U8).
+        drop(fr.splice(start..end, vec![false; rows.len()]));
         let delta = rows.len() as isize - (end - start) as isize;
         if delta != 0 {
             for block in thoughts.iter_mut() {
@@ -3024,6 +3092,7 @@ impl<B: Backend> TuiUi<B> {
         // in opposite orders is a deadlock, not a slowdown.
         let mut tool_runs = self.tool_runs.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
+        let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
         for i in (0..blocks.len()).rev() {
             let new_lines = thinking_lines(
@@ -3041,6 +3110,8 @@ impl<B: Backend> TuiUi<B> {
             // The `Splice` applies on drop; drop it before touching `t` again.
             drop(t.splice(start..end, new_lines.iter().cloned()));
             let new_len = new_lines.len();
+            // Reasoning rows are never a reply fold (#295/U8).
+            drop(fr.splice(start..end, vec![false; new_len]));
             blocks[i].len = new_len;
             let delta = new_len as isize - old_len as isize;
             if delta != 0 {
@@ -3264,6 +3335,8 @@ impl<B: Backend> TuiUi<B> {
         let mut runs = self.tool_runs.lock().unwrap();
         let mut thinking_start = self.thinking_start.lock().unwrap();
         let mut t = self.transcript.lock().unwrap();
+        // #295/U8: spliced in lockstep with the transcript, after it.
+        let mut fr = self.fold_rows.lock().unwrap();
         let mut assistant_start = self.assistant_start.lock().unwrap();
         let tail = t.len();
         let merge = runs
@@ -3298,6 +3371,8 @@ impl<B: Backend> TuiUi<B> {
             };
             let start = run.start;
             drop(t.splice(start..tail, next.iter().cloned()));
+            // A merged run's rows are tool cards, never a reply fold (#295/U8).
+            drop(fr.splice(start..tail, vec![false; next.len()]));
             run.len = next.len();
             // The span `start..tail` held the run PLUS any absorbed thinking rows; only anchors
             // below it move.
@@ -3343,6 +3418,8 @@ impl<B: Backend> TuiUi<B> {
             let start = cursor;
             let len = collapsed.len();
             drop(t.splice(start..tail, collapsed.iter().cloned()));
+            // Tool-run rows are never a reply fold (#295/U8).
+            drop(fr.splice(start..tail, vec![false; len]));
             let delta = len as isize - (tail - start) as isize;
             if delta != 0 {
                 for block in thoughts.iter_mut() {
@@ -4102,6 +4179,13 @@ impl<B: Backend> TuiUi<B> {
             Some((lines, version)) => (lines, Some(version)),
             None => (self.transcript.lock().unwrap().clone(), None),
         };
+        // #295/U8: which rows are fold continuations, read in lockstep with the transcript above.
+        // An agent view keeps no folded answer, so it has no fold rows at all.
+        let fold_rows = if agent_version.is_some() {
+            Vec::new()
+        } else {
+            self.fold_rows.lock().unwrap().clone()
+        };
         let status = self.status.lock().unwrap().clone();
         let working = *self.working.lock().unwrap();
         let turn_started = *self.turn_started.lock().unwrap();
@@ -4616,6 +4700,7 @@ impl<B: Backend> TuiUi<B> {
                             wrap: (k + skip) as u16,
                             cells,
                             continuation: k + skip > 0,
+                            fold: fold_rows.get(cursor).copied().unwrap_or(false),
                         });
                     }
                     skip = 0;
@@ -5441,20 +5526,33 @@ fn join_rows(rows: &[SelectionRow], a: &SelectionPoint, b: &SelectionPoint) -> S
     let mut prev_reached_edge = false;
     for (i, r) in (first..=last).enumerate() {
         let row = &rows[r];
-        let start = if (row.line, row.wrap) == (a.line, a.wrap) {
+        let mut start = if (row.line, row.wrap) == (a.line, a.wrap) {
             a.col as usize
         } else {
             0
         };
+        // #295/U8: a folded row repeats the answer's gutter glyph, which the renderer — not the
+        // author — put there. Only the row that actually CARRIES that prefix (a fold line's first
+        // screen row) may drop it; a pane-width soft wrap inside the same fold line has no gutter
+        // and must not lose its first two characters. Dropped only when the row's own left edge is
+        // selected, so a drag that starts inside the gutter still copies what was pointed at.
+        if row.fold && row.wrap == 0 && start == 0 {
+            start = JACK_GUTTER.chars().count();
+        }
         let end = if (row.line, row.wrap) == (b.line, b.wrap) {
             (b.col as usize + 1).min(row.cells.len())
         } else {
             row.cells.len()
         };
         if i > 0 {
-            if row.continuation && !prev_reached_edge {
+            // #295/U8: a fold line's OWN first row is a HARD split at the row budget, not a word
+            // wrap — the reply continues with no separator, which is what keeps one long token a
+            // single line through OSC 52 (#343). A soft wrap INSIDE that fold line is still an
+            // ordinary wrap, so it takes the separator rules.
+            let hard_fold = row.fold && row.wrap == 0;
+            if !hard_fold && row.continuation && !prev_reached_edge {
                 out.push(' ');
-            } else if !row.continuation {
+            } else if !hard_fold && !row.continuation {
                 out.push('\n');
             }
         }
@@ -6331,6 +6429,55 @@ fn table_rule(widths: &[usize], left: char, mid: char, right: char) -> String {
     s
 }
 
+/// Fold one markdown answer row into the physical rows the transcript draws (#295/U8).
+///
+/// A reply row is folded at [`tool_render::ROW_WRAP`], the same content budget a tool result keeps,
+/// so an answer and a tool block break at the same column and the transcript still reads as one
+/// grid. Every row this returns is handed back to the caller, which prefixes the answer's own
+/// gutter to each one — so a continuation hangs *under* the gutter instead of restarting at column
+/// 0, where it would read as another actor's row.
+///
+/// Two deliberate departures from [`tool_render::visual_rows`]:
+///
+/// * **It never truncates.** A tool result may be cut short (its detail is re-derivable from the
+///   tool), but the model's own answer is the thing the user is here to read, so a long row folds
+///   and stays whole. This is the same contract [`tool_render::thought_rows`] holds for reasoning.
+/// * **It splits spans instead of re-emitting text.** A markdown row is *several* styled spans —
+///   `**bold**`, `` `code` `` and a link each carry their own style — so the string-flattening that
+///   is correct for a one-span tool row would silently recolour the whole reply. The fold cuts at a
+///   char boundary inside a span and gives each piece the span's own style back.
+fn fold_answer_spans(spans: &[Span<'static>]) -> Vec<Vec<Span<'static>>> {
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut len = 0usize;
+    for span in spans {
+        let mut rest: &str = &span.content;
+        while !rest.is_empty() {
+            if len == tool_render::ROW_WRAP {
+                rows.push(std::mem::take(&mut row));
+                len = 0;
+                // Never open a folded row on the space the fold itself landed on: the first row
+                // keeps its own leading indent on purpose, a continuation does not (#295/U6).
+                rest = rest.trim_start_matches(' ');
+                continue;
+            }
+            let room = tool_render::ROW_WRAP - len;
+            let take = rest.chars().take(room).count();
+            let cut = rest.char_indices().nth(take).map_or(rest.len(), |(i, _)| i);
+            let (head, tail) = rest.split_at(cut);
+            if !head.is_empty() {
+                row.push(Span::styled(head.to_string(), span.style));
+                len += take;
+            }
+            rest = tail;
+        }
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 /// Split `text` into styled spans, recognising `**bold**` and `` `code` `` (no nesting). An
 /// unterminated marker is emitted literally rather than swallowing the rest of the line.
 fn inline_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
@@ -7160,6 +7307,10 @@ mod tests {
             let mut t = ui.transcript.lock().unwrap();
             t.clear();
             t.push(Line::from("short"));
+            // The flag table is kept in lockstep with the rows (#295/U8), transcript first.
+            let mut fr = ui.fold_rows.lock().unwrap();
+            fr.clear();
+            fr.push(false);
         }
         ui.bump_transcript();
         let short = frame(&ui);
@@ -7382,6 +7533,20 @@ mod tests {
                 wrap,
                 cells,
                 continuation: wrap > 0,
+                fold: false,
+            }
+        }
+        /// A row the answer renderer folded out of the line above it (#295/U8): it carries the
+        /// reply's 2-cell gutter, and the copy must drop that gutter and join with no separator.
+        fn folded(line: usize, text: &str, width: usize) -> SelectionRow {
+            let mut cells: Vec<char> = format!("{JACK_GUTTER}{text}").chars().collect();
+            cells.resize(width, ' ');
+            SelectionRow {
+                line,
+                wrap: 0,
+                cells,
+                continuation: false,
+                fold: true,
             }
         }
         let point = |line: usize, wrap: u16, col: u16| SelectionPoint { line, wrap, col };
@@ -7400,6 +7565,27 @@ mod tests {
         let words = vec![row(0, 0, "foo", 10), row(0, 1, "bar", 10)];
         let joined = join_rows(&words, &point(0, 0, 0), &point(0, 1, 2));
         assert_eq!(joined, "foo bar");
+
+        // #295/U8: a row the ANSWER RENDERER folded out of the line above is still that one
+        // logical line. The copy drops the repeated gutter (renderer chrome, not reply text) and
+        // joins with NO separator — a fold is a hard split, so restoring a space would corrupt a
+        // token that was split mid-word.
+        let folded_rows = vec![
+            row(0, 0, "\u{2502} COPYTOKEN", 20),
+            folded(1, "QQQQQQQQ", 20),
+            folded(2, "QQQQ", 20),
+        ];
+        let token = join_rows(&folded_rows, &point(0, 0, 2), &point(2, 0, 5));
+        assert_eq!(
+            token, "COPYTOKENQQQQQQQQQQQQ",
+            "a folded answer must copy as ONE line with no gutter and no inserted space"
+        );
+        // A fold is NOT a soft wrap: even though this row's text stops well short of the pane's
+        // edge, no space is restored at the join (that rule belongs to `continuation` rows only).
+        assert!(
+            !token.contains('\n') && !token.contains('\u{2502}'),
+            "no newline and no gutter may survive a folded answer: {token:?}"
+        );
     }
 
     /// #351: the auto-scroll speed grows with how far past the pane edge the drag has reached — a
@@ -10697,6 +10883,87 @@ mod tests {
                     .collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A reply row past the fold budget is folded under its own gutter, and keeps its ink
+    /// (#295/U8).
+    ///
+    /// The defect this pins: `render_assistant` handed each markdown row to the transcript
+    /// unshaped, so a row too wide for the pane was wrapped by the paragraph widget to column 0
+    /// and its continuation read as another actor's row — exactly the shape U6 removed from a long
+    /// tool result. Three arms, because the obvious fold gets two of them wrong: the continuation
+    /// carries the gutter, the row is **not** cut short (the model's words are the thing being
+    /// read, so it folds rather than truncating), and a bold run that the fold splits keeps its
+    /// styling on the continuation instead of being recoloured by a string-flattening fold.
+    #[tokio::test]
+    async fn a_long_answer_row_folds_under_its_gutter_and_keeps_its_ink() {
+        let ui = TuiUi::new(TestBackend::new(120, 30));
+        // Past the fold budget, with the bold run deliberately landing on a CONTINUATION row so
+        // the ink arm measures the fold itself rather than only the row the gutter already fits.
+        let text = format!(
+            "{}**ANSWER_BOLD**{}`ANSWER_CODE`{}\n",
+            "A".repeat(100),
+            "B".repeat(100),
+            "C".repeat(60)
+        );
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta { turn: 1, text }).await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let rows: Vec<String> = frame(&ui).lines().map(str::to_string).collect();
+        let drawn = rows.join("\n");
+        {
+            let transcript = ui.transcript.lock().unwrap();
+            // Select the answer rows by their own gutter rather than by index: anything the
+            // renderer draws above the reply (a greeting, a rule) would shift a positional slice
+            // and quietly turn this test into a check of the wrong rows.
+            let body: Vec<Vec<String>> = transcript
+                .iter()
+                .filter(|l| l.spans.first().is_some_and(|s| s.content == JACK_GUTTER))
+                .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+                .collect();
+            assert!(
+                body.len() >= 2,
+                "a row past the fold budget must occupy several transcript rows: {body:?}"
+            );
+            for (i, line) in body.iter().enumerate() {
+                assert_eq!(
+                    line.first().map(String::as_str),
+                    Some(JACK_GUTTER),
+                    "answer row {i} must open with the gutter, never at column 0: {line:?}"
+                );
+            }
+        }
+        // The fold keeps the whole reply: no `… +N chars` tail, and the tokens survive intact.
+        assert!(
+            !drawn.contains("\u{2026} +"),
+            "an answer row folds rather than truncating: \n{drawn}"
+        );
+        assert!(
+            drawn.contains("ANSWER_BOLD") && drawn.contains("ANSWER_CODE"),
+            "every styled run survives the fold: \n{drawn}"
+        );
+        // The bold run sits on a continuation row, not the first body row.
+        let first_body = rows
+            .iter()
+            .find(|r| r.starts_with(JACK_GUTTER))
+            .unwrap_or_else(|| panic!("no gutter-prefixed answer row: \n{drawn}"))
+            .clone();
+        assert!(
+            !first_body.contains("ANSWER_BOLD"),
+            "the fixture must place the bold run on a continuation row: \n{drawn}"
+        );
+        // Ink: the continuation that carries the bold run still paints it bold. Read back out of
+        // the painted buffer, so a fold that flattens spans to plain text cannot pass by content.
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let text = buffer_text(buf);
+        let row = text
+            .lines()
+            .position(|r| r.contains("ANSWER_BOLD"))
+            .unwrap_or_else(|| panic!("the bold run is not drawn: \n{text}"));
+        let bold =
+            (0..buf.area.width).any(|x| buf[(x, row as u16)].modifier.contains(Modifier::BOLD));
+        assert!(bold, "a folded continuation keeps its bold run: \n{text}");
     }
 
     /// The ink `(fg, modifier)` of the first non-blank cell of the row containing `needle`
