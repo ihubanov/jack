@@ -65,12 +65,12 @@ removes.
 
 | directory | what it is |
 |---|---|
-| `<NNN>-<slice>-<sha>/` | a U8 capture, file-for-file from the `tui-parity` job's `artifacts/tui-capture-u8/capture`. The chain holds only this README until a CI artifact is recorded here. |
+| `<NNN>-<slice>-<sha>/` | a U8 capture, file-for-file from the `tui-parity` job's `artifacts/tui-capture-u8/capture`. |
+| `003-main-gca393239/` | main's own U8 render at CI job **232048** (pipeline **9999**, main **ca393239**), captured 2026-11-14. File-for-file from that job's `artifacts/tui-capture-u8/capture`; the job's `capture-b` re-record matched on all eight sidecars (only the `manifest.json` label differs, which names its own job), and `submit.raw.txt` measures 6439 characters, the 160×40 geometry the job asserts. |
 
-No entry exists yet. This branch delivers the mechanism, the CI wiring and this README. The
-capture needs a built `jack` binary, which a laptop build cannot produce, so the grid enters the
-chain when a `tui-parity` artifact for this scenario is committed. The job id is named in the MR
-body for that follow-up.
+The `003-` prefix continues the greeting chain's numbering rather than matching an entry there:
+that chain's newest recording is `002-main-g3caea861`, and no greeting capture exists for this
+build, so a shared number would name a capture that is not on the tree.
 
 ## Preconditions (inherited unchanged from the 120×40 gate)
 
