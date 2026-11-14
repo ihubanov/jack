@@ -12931,14 +12931,11 @@ mod tests {
     #[test]
     fn an_expanded_run_names_what_its_cap_hides_without_repeating_the_key() {
         let theme = Theme::dark();
-        let body: Vec<Line<'static>> = (0..20)
-            .map(|i| {
-                Line::from(Span::styled(
-                    format!("line {i}"),
-                    tone_style(Tone::Plain, &theme),
-                ))
-            })
-            .collect();
+        let mut body: Vec<Line<'static>> = Vec::new();
+        for i in 0..20 {
+            let tone = tone_style(Tone::Plain, &theme);
+            body.push(Line::from(Span::styled(format!("line {i}"), tone)));
+        }
         let member = ToolMember {
             header: Line::from("Grep  \u{2714} ok 0.1s"),
             body,
