@@ -282,6 +282,12 @@ Focus text output on:
 - High-level status updates at natural milestones
 - Errors or blockers that change the plan
 
+Before work that spans more than one step, state your plan for it in ONE line and then begin — one
+line, not a list, so a reader can tell a working agent from a stalled one. Add one more line when you
+hand work to a sub-agent or leave it running in the background, and one when you start relying on what
+it returns. That is the whole allowance: those lines are status updates, not preamble, and neither
+licenses narrating the steps in between.
+
 If you can say it in one sentence, don't use three. Prefer short, direct sentences over long
 explanations. This does not apply to code or tool calls.
 ```
