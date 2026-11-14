@@ -4253,10 +4253,21 @@ impl<B: Backend> TuiUi<B> {
                     // items): close it rather than leave a view of nothing.
                     *self.task_list_open.lock().unwrap() = false;
                 } else {
-                    let block = Block::default().borders(Borders::ALL).title(format!(
-                        "task list \u{b7} {} \u{b7} ctrl+t to close",
-                        tasks.len()
-                    ));
+                    // T-50: the close key is read from the LIVE table, exactly as its sibling
+                    // background panel below and the idle footer's `tasks` chip already do. A
+                    // rebound `toggle-task-list` must be named under its new key, and an unbound
+                    // one drops the hint instead of advertising a `ctrl+t` that does nothing.
+                    let close = self
+                        .keymap
+                        .lock()
+                        .unwrap()
+                        .composer_binding(ComposerKey::ToggleTaskList)
+                        .map_or_else(String::new, |key| {
+                            format!(" \u{b7} {} to close", key.label())
+                        });
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!("task list \u{b7} {}{close}", tasks.len()));
                     let body = Paragraph::new(
                         tasks
                             .iter()
@@ -12296,6 +12307,54 @@ mod tests {
         assert!(
             !text.contains("TASK_ALPHA_DONE"),
             "the closed list is still on screen:\n{text}"
+        );
+    }
+
+    /// T-50: the panel's close key comes from the LIVE table, like the `tasks` chip in the footer
+    /// and the background panel beside it. A rebound `toggle-task-list` is named under its new
+    /// key, and an unbound one drops the hint rather than advertising a key that cannot close
+    /// anything.
+    #[tokio::test]
+    async fn the_task_panel_close_hint_follows_the_live_binding() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        let mut rebound = crate::keymap::Keymap::defaults();
+        rebound.bind_composer(
+            ComposerKey::ToggleTaskList,
+            Key::parse("ctrl+n").expect("ctrl+n"),
+        );
+        ui.set_keymap(rebound);
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "todo1".into(),
+            name: "TodoWrite".into(),
+            input: serde_json::json!({
+                "todos": [
+                    {"content": "PANEL_ALPHA", "status": "in_progress", "activeForm": "a"}
+                ]
+            }),
+        })
+        .await;
+        ui.toggle_task_list();
+        assert!(ui.task_list_open(), "the task panel did not open");
+        let text = frame(&ui);
+        assert!(
+            text.contains("\u{b7} ^N to close"),
+            "the panel must name the LIVE binding, not a hard-coded ctrl+t (T-50):\n{text}"
+        );
+        assert!(
+            !text.contains("ctrl+t"),
+            "the old key must not be advertised after a rebind:\n{text}"
+        );
+
+        // Unbound: no close hint at all, rather than a key that does nothing.
+        let mut unbound = crate::keymap::Keymap::defaults();
+        unbound.unbind_composer(ComposerKey::ToggleTaskList);
+        ui.set_keymap(unbound);
+        let text = frame(&ui);
+        assert!(
+            !text.contains("to close"),
+            "an unbound close key must drop the hint, not name a dead key (T-50):\n{text}"
         );
     }
 
