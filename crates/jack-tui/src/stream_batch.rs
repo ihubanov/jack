@@ -193,7 +193,10 @@ mod tests {
             think(1, "file."),
         ]);
         assert_eq!(out.len(), 1, "the whole burst is one state update: {out:?}");
-        assert_eq!(thoughts(&out), vec![(1, "Let me check the file.".to_string())]);
+        assert_eq!(
+            thoughts(&out),
+            vec![(1, "Let me check the file.".to_string())]
+        );
         assert!(deltas(&out).is_empty(), "no answer text was invented");
     }
 
@@ -201,10 +204,7 @@ mod tests {
     /// answer are different blocks, so splicing them would put reasoning inside the answer.
     #[test]
     fn thinking_and_answer_never_merge_into_one_delta() {
-        let out = coalesce_stream_events(vec![
-            think(1, "reasoning"),
-            delta(1, "answer"),
-        ]);
+        let out = coalesce_stream_events(vec![think(1, "reasoning"), delta(1, "answer")]);
         assert_eq!(out.len(), 2, "two streams stay two events: {out:?}");
         assert_eq!(thoughts(&out), vec![(1, "reasoning".to_string())]);
         assert_eq!(deltas(&out), vec![(1, "answer".to_string())]);
