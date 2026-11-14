@@ -301,6 +301,33 @@ lint-gates:
     - echo "=== ci-needs-coherence (#204) ==="
     - python3 conformance/gates/ci-needs-coherence/check.py --self-test
     - python3 conformance/gates/ci-needs-coherence/check.py
+    #
+    # #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
+    # non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate
+    # was never run. `--self-test` is the whole step: it proves RED is reachable for both lies AND
+    # enforces the #191 mirror by PARSING `WIRE_BLOCK_TYPES` out of crates/jack-cli/src/turn.rs and
+    # comparing — a hand-copied list with a comment asserting its own correctness is the stale-env
+    # family in soft form, and this gate was sent back twice for exactly that. A source it cannot
+    # parse FAILS. Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that
+    # forgot that path would make the mirror silently optional.
+    #
+    # NOTE the banner has no space before either `#`. A `#` preceded by whitespace starts a YAML
+    # comment even mid-string in an unquoted flow scalar, so the previous form
+    # `"=== kanban-node-gate (#185, #191) ==="` was truncated to `"=== kanban-node-gate (#185,` and
+    # the step died on `unexpected EOF while looking for matching '"'`. That is what reddened
+    # `ci-freshness` in pipeline 10036: the truncation is invisible in review and only appears at run
+    # time. Keep every banner in this file in the `(#477)` shape, with the `#` hard against a `(`.
+    - echo "=== kanban-node-gate (#185,#191) ==="
+    - python3 conformance/gates/kanban-node/check.py --self-test
+    #
+    # parity-selftest. Unconditional, not `changes:`-gated: no compilation (cache emptied like every
+    # other lint row), ~1 s for both, and a self-test wired only to its own paths is one indirect
+    # break away from going silent — the same reasoning as `clean-room-guard-selftest` above.
+    # The live verdict is INDETERMINATE by construction (it can only answer on a second run), so it
+    # is the architect's manual evidence in `docs/gates/parity-live.evidence`, not a CI job.
+    - echo "=== parity-selftest ==="
+    - bash ops/parity/run.sh --self-test
+    - bash ops/parity/staleness.sh --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -421,17 +448,13 @@ ci-freshness:
     - bash ops/ci-freshness.sh --self-test
     - bash ops/ci-freshness.sh
 
-# #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
-# non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate was
-# never run. `--self-test` is the whole job: it proves RED is reachable for both lies AND enforces
-# the #191 mirror by PARSING `WIRE_BLOCK_TYPES` out of crates/jack-cli/src/turn.rs and comparing —
-# a hand-copied list with a comment asserting its own correctness is the stale-env family in soft
-# form, and this gate was sent back twice for exactly that. A source it cannot parse FAILS.
-# Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that forgot that path
-# would make the mirror silently optional.
-# (#309: this was the `kanban-node-gate` JOB; it is now a step of `lint-gates` above.)
-    - echo "=== kanban-node-gate (#185, #191) ==="
-    - python3 conformance/gates/kanban-node/check.py --self-test
+# #185/#191 and parity-selftest are STEPS of `lint-gates` above (#309). The two blocks that used to
+# sit here — under this comment — were orphaned leftovers of that consolidation: a bare `- ...` list
+# item under a top-level comment does not error, it is APPENDED to the nearest preceding `script:`,
+# so the kanban pair landed in `ci-freshness` (and broke it: see the `#`-in-quote note there) and the
+# parity pair landed in `m7-crown-jewels-selftest`, which is `changes:`-gated and therefore never
+# created on an ordinary MR. Both gates read as present and ran nowhere. `ci-freshness` is a
+# MR-only staleness guard and must carry its own two steps and nothing else.
 
 # #175 — SAGE is the single task store (operator ruling 143cabe) and the board is a VIEW over it.
 # This gate checks the DIRECTION, not an on-disk shape: an on-disk-shape check would pass a second
@@ -1150,11 +1173,13 @@ m7-crown-jewels-selftest:
 # Unconditional, not `changes:`-gated: no compilation (cache emptied like every other lint row),
 # ~1 s for both, and a self-test wired only to its own paths is one indirect break away from going
 # silent — the same reasoning as `clean-room-guard-selftest` above.
-# (#309: this was the `parity-selftest` JOB; it is now a step of `lint-gates` above, with the same
-# unconditional scope. The `cache:` key went with the job row.)
-    - echo "=== parity-selftest ==="
-    - bash ops/parity/run.sh --self-test
-    - bash ops/parity/staleness.sh --self-test
+#
+# (#309: this was the `parity-selftest` JOB; its two steps now run in `lint-gates` above, with the
+# same unconditional scope. The `cache:` key went with the job row.) The bare step list that used to
+# end this comment was NOT deleted with the job, and YAML appended it to `m7-crown-jewels-selftest`'s
+# `script:` — a job is `changes:`-gated on the m7 paths, so on an ordinary MR it is never created and
+# both self-tests ran nowhere while the job list still showed them. This `#304`-style comment block
+# now ends at a comment, not at a step, so nothing can be absorbed from it again.
 
 # #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
 # SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
