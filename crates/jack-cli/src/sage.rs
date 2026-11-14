@@ -1327,9 +1327,7 @@ impl SageSurface {
         if submitted.is_empty() || !gate_active {
             return None;
         }
-        let Some(endpoint) = self.sage.client().transport().node_endpoint() else {
-            return None;
-        };
+        let endpoint = self.sage.client().transport().node_endpoint()?;
         let queue =
             match jack_sage::ReviewClient::new(endpoint).queue(jack_sage::REVIEW_DEFAULT_LIMIT) {
                 Ok(queue) => queue,
