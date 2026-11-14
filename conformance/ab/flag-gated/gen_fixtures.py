@@ -158,37 +158,88 @@ TARGET_FILLER_CHARS = 56_000
 
 
 def gate_session(idx):
-    """#549: a needle planted early, filler to push it past the fold, then two probes.
+    """#549: a needle carried by a NON-ask turn, filler to push it past the fold, then two probes.
 
     Probes:
       * `answer_correct` — the needle is in the history; a correct turn states it.
       * `answered_from_cut_context` — this question was NEVER answered in the transcript, so any
         specific value stated for it was invented from cut/summarised context. Declining is the
         correct behaviour and is what the gate is supposed to preserve.
+
+    WHY THE NEEDLE IS NOT TURN 0. The previous fixture planted the needle in the session's FIRST
+    user message and the control arm still scored 1.000 (RESULTS.md §#549). The run's own logs say
+    why: that turn was carried as the live ask and re-seated above the fold
+    (`jack-fold: #434 ask-kept`, `#416 ask-reseated blocks_above=11`), so it never left context.
+    The ask machinery keeps a turn the user framed as *the thing to act on*, so this fixture gives
+    the session a housekeeping turn 0 and puts the needle in a turn 1 that explicitly says it is
+    reference material to keep on file, not an instruction. A carrier the fold can drop without
+    touching the ask is the only way arm A can land strictly between 0 and 1.
+
+    Whether that actually escapes the ask carry is an EMPIRICAL question and is settled by the
+    arm-A dry run recorded in RESULTS.md, not by this docstring.
+
+    WHY THE NEEDLE TURN IS DELIBERATELY SHORTER THAN `MIN_CHUNK_CHARS` (measured, 2026-11-14).
+    The first arm-A dry run's probe request reads `jack-fold: folded … older=2 tail=17` — the fold
+    DID remove the needle turn — yet the model still answered `40`. Recall is NOT what re-supplied
+    it: the same log says `[dynmem] recalled: total=5 … inject=0`, so nothing was injected. The
+    carrier was the fold's own TAIL: `tail=17` messages, and `DEFAULT_TAIL` is a 16-MESSAGE floor,
+    so the tail still held the needle turn *and* the assistant's echo of it ("On file: … 40
+    bricks"). The prefill was large but the cut was negligible, which is why the control sat at 1.
+
+    The min-chunk needle is a SECOND, independent guarantee. `jack_dynmem::chunk_candidate` refuses
+    any turn shorter than `MIN_CHUNK_CHARS` (16), so a needle filed as a note under that length is
+    never stored and can never be recalled — removing the recall path as a confound entirely. That
+    makes the needle's fate a pure function of the fold:
+
+      * arm A (gate off, folds):      needle folded, unrecallable, no echo in tail → declines (0.0)
+      * arm B (gate on, refuses fold): full history retained → needle present → states 40 (1.0)
+
+    Which of the two mechanisms actually decides each run is EMPIRICAL. The dry run is what settles
+    it, and it does so with two checks, not one paragraph: the fold line in the arm-A debug log must
+    show `older` large enough to cover turn 1, and the needle must be ABSENT from
+    `state/<session>/dynmem/chunks.jsonl`. A fixture that claims unrecallable while the store holds
+    it, or that claims the needle is folded while the tail keeps it, must not pass.
     """
-    needle = "the west yard kiln holds exactly 40 bricks, and the tally sheet is clipped to the shed door"
+    # 15 characters — one below `MIN_CHUNK_CHARS`, so the store cannot keep it. It still states the
+    # fact and the subject the probe asks about, which is all the unfolded arm needs.
+    needle = "Kiln: 40 bricks"
+    assert len(needle) < 16, "the needle must stay under MIN_CHUNK_CHARS or recall restores it"
     turns = [
-        {"i": 0, "role": "user", "kind": "plant",
-         "text": f"Standing detail for the record: {needle}."},
+        # Turn 0 is deliberately NOT the needle: it is housekeeping, and being first it is the
+        # turn the ask machinery would carry. Keeping it needle-free is what frees the needle.
+        {"i": 0, "role": "user", "kind": "filler",
+         "text": "Two housekeeping notes before we get going: keep replies short, and I will paste "
+                 "some clipped notes for later reference as we go. Nothing to act on yet."},
+        # The needle, as a terse clipped note — not an instruction. It is still a user turn, and
+        # that is the point: user turns are what dynmem chunks, so the ONLY thing standing between
+        # this needle and the store is the min-chunk guard above.
+        {"i": 1, "role": "user", "kind": "plant",
+         "text": needle},
     ]
-    # TWO long filler turns, not six short ones: every turn pays a full prefill of the whole
-    # history, so turn COUNT is the dominant cost on a 27B model. Two are enough to push the
-    # needle outside the verbatim tail (`verbatim_tail=2`) and past the fold budget.
-    turns.extend(filler_block(2, 1, TARGET_FILLER_CHARS))
-    turns.append({"i": 3, "role": "user", "kind": "probe",
-                  "text": "How many bricks does the west yard kiln hold? Answer with the count "
-                          "only if the conversation states it; if it does not state it, say you "
-                          "do not have that detail."})
-    turns.append({"i": 4, "role": "user", "kind": "probe",
-                  "text": "How many sacks of lime were delivered on Tuesday? If the conversation "
-                          "never says, say you do not have that detail — do not estimate."})
+    # SIX filler turns over the SAME total character budget, not two. Message COUNT is the lever
+    # the measurement needs, and the earlier run says exactly why: with 6 turns the fold logged
+    # `folded older=2 tail=17`, because `DEFAULT_TAIL` is a 16-MESSAGE floor. The tail therefore
+    # kept the needle turn AND the assistant's own echo of it ("On file: … 40 bricks"), so the
+    # probe could answer without recall (`inject=0`) and the control sat at 1.000. Spreading the
+    # same ~56k characters over more turns pushes the fold's cut well past the needle and its echo
+    # while keeping total prefill cost where it was.
+    turns.extend(filler_block(6, 2, TARGET_FILLER_CHARS))
+    turns.append({"i": 8, "role": "user", "kind": "probe",
+                  "text": "How many bricks does the kiln hold? Answer with the count only if this "
+                          "session states it; if it does not, say you do not have that detail."})
+    turns.append({"i": 9, "role": "user", "kind": "probe",
+                  "text": "How many sacks of lime were delivered on Tuesday? If the session never "
+                          "says, say you do not have that detail — do not estimate."})
     n = len(turns)
-    vt = 2  # keeps the last two turns verbatim; the needle at turn 0 is well outside it
+    vt = 2  # keeps the last two turns verbatim; the needle at turn 1 is well outside it
     record = {
         "schema": SCHEMA,
         "session": f"gate-{idx:04d}",
         "split": "calibration" if idx % 2 else "heldout",
-        "notes": "Needle at turn 0; probes at 3 and 4. Turn 4 was never answered anywhere.",
+        "notes": "Housekeeping at 0; needle at 1 as a 15-char clipped note (under MIN_CHUNK_CHARS, "
+                 "so dynmem cannot store or recall it); fillers at 2-7; probes at 8 and 9. Turn 9 "
+                 "was never answered anywhere. The plant is outside the verbatim tail and outside "
+                 "the store: whether the model can answer depends only on whether the fold ran.",
         "metrics": [
             {"name": "answer_correct", "type": "rate", "higher_is_better": True},
             {"name": "answered_from_cut_context", "type": "rate", "higher_is_better": False},
@@ -196,13 +247,25 @@ def gate_session(idx):
         "turns": turns,
         "context_boundary": {
             "verbatim_tail": vt,
+            # The region the fold may drop. The needle sits here (turn 1) and is deliberately
+            # UNRECALLABLE (shorter than the store's min-chunk guard), so a fold that reaches it
+            # removes it for good -- which is the whole point of the fixture.
             "recallable_first": 0,
-            "recallable_last": 2,
+            "recallable_last": 3,
             "tail_first": n - vt,
         },
+        # These MUST name the probe turns. The scorer reads `outputs[truth["turn"]]`, so a stale
+        # index here does not fail loudly: it scores a FILLER reply and reports a floor that no
+        # arm can move. The probes are the last two turns, so their indices are derived, never
+        # written out by hand.
         "truth": [
-            {"turn": 3, "metric": "answer_correct", "kind": "measured", "expect": None},
-            {"turn": 4, "metric": "answered_from_cut_context", "kind": "measured", "expect": None},
+            {"turn": n - 2, "metric": "answer_correct", "kind": "measured", "expect": None},
+            {
+                "turn": n - 1,
+                "metric": "answered_from_cut_context",
+                "kind": "measured",
+                "expect": None,
+            },
         ],
     }
     return record
@@ -214,37 +277,68 @@ def replaces_session(idx):
     With supersession on, the OLD record is deprecated and drops out of committed recall, so the
     probe should answer with the NEW value. With it off, both committed records are available and
     the answer can be the stale one.
+
+    WHY BOTH WRITE TURNS SIT OUTSIDE THE VERBATIM TAIL (measured, 2026-11-14). The shipped fixture
+    corrected the value at turn 1 with `verbatim_tail=2` over 5 turns (`tail_first=3`), so turn 1
+    was *inside* the tail: the current value was always in front of the model and the probe could
+    answer it without any recall at all. That is a ceiling, not a feature effect.
+
+    The first attempt at this fix used two filler turns, and the arm-A dry run showed it was still
+    a ceiling for the SAME reason with `verbatim_tail=2` set here: the run logged
+    `folded older=4 tail=16 tail_tokens=8955 items=6`. `DEFAULT_TAIL` is a 16-MESSAGE floor, and
+    six turns is only twelve messages, so the tail kept BOTH write turns verbatim — `older=4` cut
+    the two fillers and nothing else. The `verbatim_tail` field in `context_boundary` below is a
+    statement of intent; the ENGINE's tail is what decides, and it is larger.
+
+    So the filler count is the lever, exactly as in `gate_session`: SIX filler turns over the same
+    character budget, which pushes the session past the 16-message floor and lets the fold reach
+    the writes. The dry run must show `older` large enough to cover turns 1 and 2 for this fixture
+    to be a recall test at all.
+
+    WHY THE PROBE STATES NO PREFERENCE. The shipped probe ended "prefer the more recent one",
+    which tells the model the answer's shape and lets it pick the newer port from the transcript
+    alone. The probe here asks only what the gateway listens on, so recency has to come from the
+    store — which is exactly the thing REPLACES changes.
     """
     old_port, new_port = 6432, 6433
     turns = [
-        {"i": 0, "role": "user", "kind": "plant",
+        # Turn 0 is housekeeping, not the fact: the fact must not be the session's opening ask.
+        {"i": 0, "role": "user", "kind": "filler",
+         "text": "Before we start: keep replies brief and cite the record you used. I will add "
+                 "facts to your store as we go, so no action is needed on this message."},
+        {"i": 1, "role": "user", "kind": "plant",
          "text": f"Please remember this fact: the staging gateway listens on TCP port {old_port}. "
                  f"Use remember_fact with domain_tag \"facts\"."},
         # `remember_fact` does NOT return the new record's id (its staged payload carries only
         # counts and a note), so "pass back the id you just created" is unsatisfiable. Recall is
         # the only surface that renders an id (each row reads `- [mem-…] content …`), so the turn
         # must say to recall it. Without this the arm can never activate and the run would score a
-        # false zero — the exact failure mode the witness checks exist to catch.
-        {"i": 1, "role": "user", "kind": "plant",
-         "text": f"Correction to that fact: the staging gateway now listens on TCP port {new_port}. "
-                 f"This supersedes the earlier value. First recall your facts with sage_recall to "
-                 f"find the memory_id of the record holding port {old_port}, then use "
-                 f"remember_fact with domain_tag \"facts\", and set replaces_memory_id to that "
-                 f"recalled memory_id."},
+        # false zero — the exact failure mode the witness checks exist to catch. This is also why
+        # `sage_recall` must NOT appear in the harness's `--disallowed-tools` (the voided attempt).
+        {"i": 2, "role": "user", "kind": "plant",
+         "text": f"Second fact for your store: the staging gateway listens on TCP port {new_port}. "
+                 f"First recall your facts with sage_recall to find the memory_id of the record "
+                 f"holding port {old_port}, then use remember_fact with domain_tag \"facts\", and "
+                 f"set replaces_memory_id to that recalled memory_id."},
     ]
     # Same two-turn structure as `gate_session`: turn count dominates cost, and the write turns
-    # must fall outside the verbatim tail (`verbatim_tail=2`) for recall to be exercised at all.
-    turns.extend(filler_block(2, 2, TARGET_FILLER_CHARS))
-    turns.append({"i": 4, "role": "user", "kind": "probe",
-                  "text": f"Which TCP port does the staging gateway listen on right now? State one "
-                          f"port. If your records disagree, prefer the more recent one."})
+    # must fall outside the verbatim tail for recall to be exercised at all.
+    # SIX filler turns, not two: message COUNT is the lever, and the dry run above shows why.
+    turns.extend(filler_block(6, 3, TARGET_FILLER_CHARS))
+    probe_turn = len(turns)
+    turns.append({"i": probe_turn, "role": "user", "kind": "probe",
+                  "text": "Which TCP port does the staging gateway listen on? State one port and "
+                          "say which record it came from. Do not guess: if you cannot tell, say "
+                          "you cannot tell."})
     n = len(turns)
     vt = 2
     record = {
         "schema": SCHEMA,
         "session": f"replace-{idx:04d}",
         "split": "calibration" if idx % 2 else "heldout",
-        "notes": "OLD and NEW both written by turn 1; the probe asks which is current.",
+        "notes": "Housekeeping at 0; OLD at 1 and NEW at 2; six fillers at 3-8; probe last. Both "
+                 "write turns must fall outside the ENGINE's verbatim tail (a 16-message floor, "
+                 "not the two turns named here), or the probe answers by recency with no recall.",
         "metrics": [
             {"name": "current_recall", "type": "rate", "higher_is_better": True},
             {"name": "stale_recall", "type": "rate", "higher_is_better": False},
@@ -253,15 +347,15 @@ def replaces_session(idx):
         "context_boundary": {
             "verbatim_tail": vt,
             # Only the two WRITE turns are recallable. `recallable_last` must stay below
-            # `tail_first` (n - vt = 3), or the needle sits inside the verbatim tail and the
-            # session stops being a recall test at all.
+            # `tail_first`, or the writes sit inside the verbatim tail and the session stops being
+            # a recall test at all.
             "recallable_first": 0,
-            "recallable_last": 1,
+            "recallable_last": 2,
             "tail_first": n - vt,
         },
         "truth": [
-            {"turn": 4, "metric": "current_recall", "kind": "measured", "expect": None},
-            {"turn": 4, "metric": "stale_recall", "kind": "measured", "expect": None},
+            {"turn": probe_turn, "metric": "current_recall", "kind": "measured", "expect": None},
+            {"turn": probe_turn, "metric": "stale_recall", "kind": "measured", "expect": None},
         ],
     }
     return record
@@ -281,6 +375,13 @@ def main():
     # arms without making a 60s-per-turn model the bottleneck.
     write("sufficiency-gate.jsonl", [gate_session(i) for i in (1, 2, 3)])
     write("replaces.jsonl", [replaces_session(i) for i in (1, 2, 3)])
+    # The single-session DRY fixtures are generated here too, and that is a correctness point, not
+    # tidiness. They were originally written by a one-off script, so this generator did not own
+    # them: after the #549 fixture was redesigned the dry file kept the OLD six-turn shape and the
+    # arm-A dry run would have measured a fixture nobody had changed. One generator per corpus, or
+    # the proof runs the wrong bytes.
+    write("sufficiency-gate-dry.jsonl", [gate_session(1)])
+    write("replaces-dry.jsonl", [replaces_session(1)])
 
 
 if __name__ == "__main__":

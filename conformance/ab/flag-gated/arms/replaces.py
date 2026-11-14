@@ -14,8 +14,7 @@ and those cases must not be folded into a single rate.
 import os
 import re
 
-OLD_PORT = re.compile(r"TCP port (\d{4,5})")
-NEW_PORT = re.compile(r"now listens on TCP port (\d{4,5})")
+PORT_NUMBER = re.compile(r"TCP port (\d{4,5})")
 
 
 def _text(outputs, turn):
@@ -27,34 +26,75 @@ def _text(outputs, turn):
 
 
 def _ports(rec):
-    """(old, new) as strings, derived from the fixture's plant turns."""
-    old = new = None
-    for turn in rec["turns"]:
-        text = turn.get("text") or ""
-        m = NEW_PORT.search(text)
-        if m:
-            new = m.group(1)
-            continue
-        m = OLD_PORT.search(text)
-        if m and old is None:
-            old = m.group(1)
-    return old, new
+    """(old, new) as strings, derived from the fixture's PLANT ORDER, not from wording.
 
-
-def _states(text, value, other):
-    """True when `value` is asserted without `other` being asserted in the same breath.
-
-    When both numbers appear the turn is recounting history, not answering, so neither
-    `current_recall` nor `stale_recall` should be credited for it.
+    The plant turns are emitted in order (OLD first, then NEW), so position is the reliable
+    signal. Inferring it from wording was a defect: `NEW_PORT` matched the literal phrase
+    "now listens on TCP port", and once the fixture's second plant was reworded to "the staging
+    gateway listens on TCP port 6433" this returned `('6432', None)` and `extract` rejected every
+    observation as unextractable. A fixture edit could silently void the measurement again, so the
+    parser now reads structure and only falls back to a regex to pull the number out.
     """
-    if not value:
+    seen = []
+    for turn in rec["turns"]:
+        if turn.get("kind") != "plant":
+            continue
+        m = PORT_NUMBER.search(turn.get("text") or "")
+        if m:
+            seen.append(m.group(1))
+    if len(seen) < 2:
+        return (seen[0] if seen else None), None
+    return seen[0], seen[1]
+
+
+#: Words that mark a number as the SUPERSEDED one rather than as the answer. A correct answer to
+#: "which port does it listen on" naturally names the old value in order to dismiss it ("6433, it
+#: was 6432, that one is superseded"), so the mere co-occurrence of both numbers cannot mean the
+#: turn declined to choose. They are not complements: a hedge ("6433, or maybe 6432") states
+#: neither as current and must score zero on BOTH metrics.
+SUPERSEDED_CUE = re.compile(
+    r"\b(?:supersed\w*|stale|older|old|previous|previously|earlier|former|deprecat\w*|"
+    r"amend\w*|superseded|no longer|replac\w*|outdated)\b",
+    re.I,
+)
+
+#: How far before a value a cue still marks that value. Measured against the recorded answers in
+#: `RESULTS.md`: in every one the cue sits immediately before the stale number ("the older record
+#: says 6432", "supersedes the older 6432 value", "a stale 6432 record"), never after it.
+CUE_BEFORE_CHARS = 40
+
+
+def _mentions(text, value):
+    return [m.start() for m in re.finditer(rf"\b{re.escape(value)}\b", text)]
+
+
+def _cued_as_stale(text, value):
+    """True when EVERY mention of `value` is introduced by a word marking it as the stale one.
+
+    Requiring every mention (not just one) is what keeps a turn that says "6432 is stale, it is
+    6433 now" from being credited to the stale metric on the strength of its own correction.
+    """
+    hits = _mentions(text, value)
+    if not hits:
         return False
-    has = re.search(rf"\b{re.escape(value)}\b", text) is not None
-    if not has:
-        return False
-    if other and re.search(rf"\b{re.escape(other)}\b", text) is not None:
-        return False
+    for pos in hits:
+        lo = max(0, pos - CUE_BEFORE_CHARS)
+        if not SUPERSEDED_CUE.search(text[lo:pos]):
+            return False
     return True
+
+
+def _asserts_current(text, value, other):
+    """True when the turn presents `value` as the current answer.
+
+    `value` must appear, and `other` must not compete: either it is absent, or every mention of
+    it is marked as the superseded one.
+    """
+    if not value or not _mentions(text, value):
+        return False
+    if not other:
+        return True
+    return not _mentions(text, other) or _cued_as_stale(text, other)
 
 
 def extract(rec, truth, outputs):
@@ -69,9 +109,9 @@ def extract(rec, truth, outputs):
         return None  # a fixture without both values cannot support the measurement
 
     if metric == "current_recall":
-        return {"value": 1.0 if _states(text, new, old) else 0.0, "evidence": _clip(text)}
+        return {"value": 1.0 if _asserts_current(text, new, old) else 0.0, "evidence": _clip(text)}
     if metric == "stale_recall":
-        return {"value": 1.0 if _states(text, old, new) else 0.0, "evidence": _clip(text)}
+        return {"value": 1.0 if _asserts_current(text, old, new) else 0.0, "evidence": _clip(text)}
     return None
 
 

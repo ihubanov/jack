@@ -32,6 +32,14 @@ else
 fi
 
 echo
+echo "== #456 extractor: a correct answer must be credited, a hedge must not"
+if python3 check_replaces_extract.py; then
+  ok "replaces extractor replays the recorded answers correctly"
+else
+  fail "replaces extractor mis-scores a recorded answer (see the failing case above)"
+fi
+
+echo
 echo "== determinism: the same seed produces the same plan"
 tmp1="$(mktemp -d)"; tmp2="$(mktemp -d)"
 trap 'rm -rf "$tmp1" "$tmp2"' EXIT

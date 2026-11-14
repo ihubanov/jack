@@ -5,10 +5,12 @@
   "primary": "current_recall",
   "min_relative_change": 0.1,
   "min_n": 3,
-  "guards": {},
+  "guards": {
+    "stale_recall": {"max": 0.0}
+  },
   "notes": [
     "current_recall is the primary claim: with supersession on, the probe answers with the value that most recently replaced the old one.",
-    "stale_recall is the harm this change could cause (deprecating a record that was still the only source), so it is reported alongside. Like #549's cut-context metric it is lower-is-better and is thus not wired as a guard; read the printed row.",
+    "stale_recall is wired as an UPPER-bound guard, {\"max\": 0.0}, and the bound was fixed BEFORE any A/B result existed (only arm-A dry-run numbers were in hand, and those come from a different corpus run). The harm REPLACES could cause is arm B deprecating a record and then still surfacing the superseded value, so B must not recall it at all: any single stale recall fails the guard. A lower-is-better metric cannot be guarded by a bare number, because decide() reads a bare number as a floor (treatment_mean < need); an upper bound must be spelled {\"max\": N}.",
     "A turn that states BOTH ports is credited to neither metric by the arm module: recounting history is not an answer.",
     "min_n=3 means the fixture's 3 sessions must all pair; fewer scored pairs is INCONCLUSIVE, not a zero."
   ]
