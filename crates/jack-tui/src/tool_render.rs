@@ -179,8 +179,29 @@ impl ToolRow {
 /// truncated with a `… +N chars` tail rather than wrapping into a stripe.
 #[must_use]
 pub fn visual_rows(text: &str) -> Vec<String> {
+    fold_rows(text, TOOL_RESULT_CONT, Some(ROW_SHOW))
+}
+
+/// Shape one logical **reasoning** row into the physical rows the transcript draws (#295/U1).
+///
+/// Two things deliberately differ from [`visual_rows`]. It never truncates: an expanded thought
+/// block exists to show the reasoning whole, so a long line folds rather than being cut with a
+/// `… +N chars` tail. And the caller supplies the continuation indent (`cont`), because reasoning
+/// hangs under its own `⋯` lead-in, not under a tool result's `⎿` — the row must read as the same
+/// block, which is the whole defect: under `Wrap { trim: false }` an unfolded row restarts at
+/// column 0 and reads as another answer line.
+#[must_use]
+pub fn thought_rows(text: &str, cont: &str) -> Vec<String> {
+    fold_rows(text, cont, None)
+}
+
+/// Fold one logical row at [`ROW_WRAP`], indenting every continuation by `cont`.
+///
+/// `show` caps how many columns survive before the rest is dropped, and the last row names what
+/// was cut (`… +N chars`); `None` keeps the row whole.
+fn fold_rows(text: &str, cont: &str, show: Option<usize>) -> Vec<String> {
     let total = text.chars().count();
-    let shown = total.min(ROW_SHOW);
+    let shown = show.map_or(total, |cap| total.min(cap));
     let mut rows: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut len = 0usize;
@@ -202,7 +223,7 @@ pub fn visual_rows(text: &str) -> Vec<String> {
         rows.push(current.trim_end().to_string());
     }
     for row in rows.iter_mut().skip(1) {
-        row.insert_str(0, TOOL_RESULT_CONT);
+        row.insert_str(0, cont);
     }
     let dropped = total - shown;
     if dropped > 0 {

@@ -86,6 +86,11 @@ const EXCHANGE_RULE: &str = "\u{2500}";
 /// drag-select copies only the text (#173). Laid out beside Jack's gutter (#319).
 const THINKING_PREFIX: &str = "  \u{22ef} ";
 
+/// Continuation indent for a long reasoning row (#295/U1): a fold lands under the `⋯`, so a
+/// wrapped thought reads as the same block. Same width as the prefix, so the block's left edge is
+/// one straight line.
+const THINKING_CONT: &str = "    ";
+
 // The tool-call header bullet, result lead-in and continuation indent live in
 // `crate::tool_render` (T-23): the per-kind dispatcher owns the row shape so the headless sink and
 // the ratatui transcript draw the same rows.
@@ -6158,7 +6163,12 @@ fn thinking_lines(
         ))];
     }
     text.lines()
-        .map(|line| Line::from(Span::styled(format!("{THINKING_PREFIX}{line}"), style)))
+        .flat_map(|line| {
+            let row = format!("{THINKING_PREFIX}{line}");
+            tool_render::thought_rows(&row, THINKING_CONT)
+                .into_iter()
+                .map(|folded| Line::from(Span::styled(folded, style)))
+        })
         .collect()
 }
 
@@ -7293,6 +7303,59 @@ mod tests {
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(rendered, format!("  {THINK_GLYPH} thought 5m00s"));
+    }
+
+    /// #295/U1: a long reasoning row folds under its own `⋯` instead of restarting at column 0.
+    ///
+    /// Under `Wrap { trim: false }` an unfolded row restarts flush left, where it reads as another
+    /// answer line — the defect U6 fixed for tool results, still live for reasoning. Reasoning
+    /// folds rather than truncates: the expanded block exists to show the reasoning whole, so the
+    /// text survives across the rows and no `… +N chars` tail is drawn.
+    #[test]
+    fn a_long_thought_folds_under_its_lead_in_and_is_never_truncated() {
+        fn text(line: &Line<'static>) -> String {
+            line.spans.iter().map(|s| s.content.to_string()).collect()
+        }
+        let theme = Theme::dark();
+        let reasoning = "w".repeat(300);
+        let rows = thinking_lines(&reasoning, false, &theme, None);
+        let drawn: Vec<String> = rows.iter().map(text).collect();
+
+        assert!(
+            drawn.len() > 1,
+            "a 300-char thought must fold, not stripe the pane: {drawn:?}"
+        );
+        assert!(
+            drawn[0].starts_with(THINKING_PREFIX),
+            "the first row keeps the lead-in: {drawn:?}"
+        );
+        for row in drawn.iter().skip(1) {
+            assert!(
+                row.starts_with(THINKING_CONT),
+                "a fold lands under the `⋯`, never at column 0: {drawn:?}"
+            );
+        }
+        // No text is dropped: the indent sits *between* the chunks, so count the content rather
+        // than looking for the run contiguously.
+        let kept = drawn
+            .iter()
+            .map(|row| row.matches('w').count())
+            .sum::<usize>();
+        assert_eq!(
+            kept, 300,
+            "reasoning folds, it does not truncate: {drawn:?}"
+        );
+        assert!(
+            !drawn.iter().any(|row| row.contains('\u{2026}')),
+            "no `… +N chars` tail belongs on reasoning: {drawn:?}"
+        );
+
+        // The counter-promise: a thought that fits is still one row.
+        assert_eq!(
+            thinking_lines("short", false, &theme, None).len(),
+            1,
+            "a short thought must not be folded"
+        );
     }
 
     /// #343: OSC 52's payload is standard Base64 — the RFC 4648 vectors, both pad widths.
