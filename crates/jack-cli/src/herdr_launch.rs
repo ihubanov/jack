@@ -269,15 +269,56 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// A per-test scratch dir, deliberately SHORT-named: the producer socket sits at
+    /// `{dir}/stream.sock`, and `socket2` rejects a Unix path of `sun_path.len()` bytes or longer
+    /// (104 on macOS), so `Server::bind` fails before any of this module's logic runs. macOS's
+    /// per-user `TMPDIR` (`/var/folders/…`) is ~48 bytes on its own, so the old
+    /// `jack-herdr-launch-{tag}-{pid}-{ThreadId}` name pushed a 7-byte tag over the limit while
+    /// 4–6-byte tags still fitted — `test-macos-census` red with `path must be shorter than
+    /// SUN_LEN`. Tags are already unique per test and the pid separates processes, so the thread
+    /// id bought nothing but bytes.
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jack-herdr-launch-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
+        let dir = std::env::temp_dir().join(scratch_name(tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The scratch DIRECTORY name, split out so the budget test measures the real string rather
+    /// than a copy of it. Keep it short — see [`the_test_socket_path_fits_the_sun_path_budget`].
+    fn scratch_name(tag: &str, pid: u32) -> String {
+        format!("jack-hl-{tag}-{pid}")
+    }
+
+    /// The regression guard for the name above. Measured against a synthetic macOS `TMPDIR`, not
+    /// this host's: a Linux run has a ~5-byte `/tmp`, so pinning the real `temp_dir()` would pass
+    /// trivially and catch nothing — which is exactly how the census went red on macOS while
+    /// every Linux job stayed green. The budget is the whole reason the name is short, so this
+    /// asserts the WORST tag against the LONGEST plausible TMPDIR rather than today's value.
+    #[test]
+    fn the_test_socket_path_fits_the_sun_path_budget() {
+        // `socket2` rejects `len >= sun_path.len()`; macOS sun_path is 104.
+        const SUN_PATH: usize = 104;
+        // The per-user macOS `TMPDIR` shape: /var/folders/<2>/<32>/T. This one is 48 bytes, close
+        // to the runner that caught the red; the check below is length-driven, so an exact match
+        // is not required — a longer TMPDIR is simply the stricter case.
+        let macos_tmpdir = "/var/folders/2k/9x1q3z8d5mw7c4vbn6rt0yhq0000gn/T";
+        assert!(
+            macos_tmpdir.len() >= 46,
+            "the budget below is only meaningful with a realistic macOS TMPDIR"
+        );
+        for tag in ["both", "gone", "spawn", "stderr", "publish", "noserve", "busy"] {
+            let sock = Path::new(macos_tmpdir)
+                .join(scratch_name(tag, 1_234_567))
+                .join("stream.sock");
+            let len = sock.to_string_lossy().len();
+            assert!(
+                len < SUN_PATH,
+                "the producer socket path must stay under the {SUN_PATH}-byte sun_path limit, \
+                 but `{tag}` makes it {len} bytes: {}",
+                sock.display()
+            );
+        }
     }
 
     /// Install `body` at `path` as an executable without ever holding a write fd for the inode
