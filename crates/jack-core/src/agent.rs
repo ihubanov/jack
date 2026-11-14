@@ -6177,9 +6177,15 @@ pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
 /// History is rewritten in place. The transcript on disk is not touched here: a resumed session
 /// rebuilds its history from the same deposits, and re-running this over it converges on the same
 /// bounded form.
+/// Where one report unit sits in the history: (message index, block index, byte start, byte end).
+type UnitSpan = (usize, usize, usize, usize);
+
+/// One pending rewrite inside a text block: (byte start, byte end, the digest to put there).
+type UnitEdit = (usize, usize, String);
+
 fn bound_monitor_windows(messages: &mut [Message]) {
     // One pass to find every monitor unit, grouped by the watch it belongs to, in history order.
-    let mut by_monitor: std::collections::BTreeMap<String, Vec<(usize, usize, usize, usize)>> =
+    let mut by_monitor: std::collections::BTreeMap<String, Vec<UnitSpan>> =
         std::collections::BTreeMap::new();
     for (message_ix, message) in messages.iter().enumerate() {
         for (block_ix, block) in message.content.iter().enumerate() {
@@ -6197,7 +6203,7 @@ fn bound_monitor_windows(messages: &mut [Message]) {
         }
     }
     // Evict all but the last N of each watch, then apply the replacements per block.
-    let mut replacements: std::collections::BTreeMap<(usize, usize), Vec<(usize, usize, String)>> =
+    let mut replacements: std::collections::BTreeMap<(usize, usize), Vec<UnitEdit>> =
         std::collections::BTreeMap::new();
     let mut elided = 0usize;
     let watches = by_monitor.len();
