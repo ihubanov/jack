@@ -45,6 +45,14 @@ default-OFF, valid only with `--record`, and recorded in the manifest (`mock_rep
 refuses a pair whose scenarios differ, because a folded-answer capture must never be compared
 against an eight-character one. See `conformance/tools/tui_parity_long_reply_script.txt`.
 
+A capture that must SHOW THE NEWLINE INDENT (#295/U8) adds `--mock-reply lines` instead: the mock
+serves `MOCK_REPLY_LINES`, several SHORT lines separated by real newlines in the message text, each
+well inside `ROW_WRAP`. The long reply above cannot stand in for it, because its rows after the
+first are BUDGET FOLD continuations and it carries no interior newline by construction, so a grid of
+it is structurally silent about how the renderer treats the message's own line breaks. The two
+names are separate scenarios on the same axis, and `--diff` refuses to pair them with each other or
+with the default turn.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -141,9 +149,39 @@ MOCK_REPLY_LONG = (
     "row becomes several rows, and each continuation row opens with the answer gutter rather than "
     "restarting at column zero."
 )
+# The #295/U8 NEWLINE reply: several SHORT lines, each well inside `ROW_WRAP`, separated by real
+# newlines in the message text. `MOCK_REPLY_LONG` above cannot witness the newline indent for the
+# same reason it exists to witness the fold: it is ONE paragraph with no interior newline, so every
+# row after the first is a BUDGET FOLD continuation, and a grid of it says nothing about how the
+# renderer treats the message's own line breaks. `docs/provenance/tui/295-u8-answer.md` pins the
+# newline indent and recorded `capture: DEFERRED` for exactly this gap.
+#
+# Constraints on the text, and why each is load-bearing:
+#   * EVERY LINE IS SHORT (see `MOCK_REPLY_LINE_MAX`): the point is that a second row appears
+#     WITHOUT the budget fold having produced it. A long line here would make the capture
+#     indistinguishable from `MOCK_REPLY_LONG`'s and the two scenarios would prove the same thing.
+#   * ONE SENTINEL TOKEN PER LINE (`PARITYOK`, `SECONDROW`, `THIRDROW`): a reader of the grid, and
+#     the CI witness, can assert that each logical line of ONE message occupies its own row under
+#     the answer gutter. `PARITYOK` leads so the `submit` settle detector — which waits for that
+#     token — keeps working unchanged.
+#   * PLAIN TEXT, for the same `has_markdown_syntax` reason as the long reply above.
+MOCK_REPLY_LINES = "PARITYOK.\nSECONDROW.\nTHIRDROW."
+# The longest line the newline reply may carry. Strictly less than `ROW_WRAP`, so no line can fold
+# and every row after the first is attributable to a newline rather than to the budget.
+MOCK_REPLY_LINE_MAX = 24
 # The one accepted `--mock-reply` value. A free-text reply would be a second place to drift, and the
 # capture's determinism precondition depends on this being a constant, not a caller argument.
 MOCK_REPLY_LONG_NAME = "long"
+# The second accepted value: the NEWLINE scenario (#295/U8). Two names, not a free-text reply, for
+# the same drift reason.
+MOCK_REPLY_LINES_NAME = "lines"
+# Name -> the exact text served. Kept as one table so a name cannot be accepted by the CLI and then
+# fail to reach the gateway, which would record a capture whose manifest claims a scenario it did
+# not run.
+MOCK_REPLY_BY_NAME = {
+    MOCK_REPLY_LONG_NAME: MOCK_REPLY_LONG,
+    MOCK_REPLY_LINES_NAME: MOCK_REPLY_LINES,
+}
 
 # #321: the ONE set of render pins a capture applies so a frame depends on WHAT was drawn, not WHEN
 # it was captured. `JACK_TUI_CLOCK` pins the `[jack] HH:MM:SSZ` header string; `JACK_TUI_ELAPSED_MS`
@@ -1867,6 +1905,58 @@ def self_test():
             else:
                 bad(f"a mock-reply mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # The #295/U8 NEWLINE scenario. The long reply above witnesses the BUDGET FOLD and, because it
+    # deliberately carries no interior newline, is structurally silent about the newline indent. The
+    # failure mode this arm exists to prevent is the same one the long-reply arm guards: a name
+    # accepted by the CLI, recorded in a manifest, and never actually served — a scenario stored but
+    # not enforced. Each assertion below is a property the scenario is worthless without.
+    lines = MOCK_REPLY_LINES.split("\n")
+    if len(lines) > 1:
+        ok("the newline reply is more than one logical line, so a row break comes from a newline")
+    else:
+        bad(f"the newline reply must carry interior newlines: {MOCK_REPLY_LINES!r}")
+    over = [ln for ln in lines if len(ln) > MOCK_REPLY_LINE_MAX]
+    if not over and MOCK_REPLY_LINE_MAX < ROW_WRAP:
+        ok("every newline-reply line is short enough that the budget fold cannot produce its rows")
+    else:
+        bad(f"a newline-reply line may not reach the budget ({MOCK_REPLY_LINE_MAX} < {ROW_WRAP}): "
+            f"{over!r}")
+    if MOCK_REPLY_LINES.startswith(MOCK_REPLY):
+        ok("the newline reply leads with the mock's first token, so the submit settle still fires")
+    else:
+        bad(f"the newline reply must start with {MOCK_REPLY!r} (the settle token): "
+            f"{MOCK_REPLY_LINES[:24]!r}")
+    # Distinct from BOTH neighbours: the short turn and the long one. A `lines` scenario that
+    # served either body would be a second name for a capture that already exists.
+    bodies = {MOCK_REPLY_LONG_NAME: _sse_body(MOCK_REPLY_LONG),
+              MOCK_REPLY_LINES_NAME: _sse_body(MOCK_REPLY_LINES)}
+    if len(set(bodies.values())) == len(bodies) and \
+            set(bodies.values()).isdisjoint({_sse_body(MOCK_REPLY)}):
+        ok("the newline-reply turn carries its own body, distinct from both neighbours")
+    else:
+        bad("the newline reply must serve a body neither the short nor the long turn serves")
+    if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME]):
+        ok("every accepted --mock-reply name maps to a body the gateway can serve")
+    else:
+        bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
+    with tempfile.TemporaryDirectory() as td:
+        lines_dir = os.path.join(td, "lines")
+        long_dir = os.path.join(td, "long")
+        st = [("paint", ""), ("type hello world", "")]
+        grids = [("paint", "\u2502 PARITYOK"), ("type hello world", "\u2502 PARITYOK")]
+        record_baseline(lines_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_reply=MOCK_REPLY_LINES_NAME)
+        record_baseline(long_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_reply=MOCK_REPLY_LONG_NAME)
+        try:
+            compare_captures(lines_dir, long_dir)
+            bad("a newline-reply capture compared against a long-reply one must not PASS")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a newline-vs-long reply mismatch is exit 2, never a PASS")
+            else:
+                bad(f"a newline-vs-long mismatch must exit 2 for the CI wrapper, got {e.code}")
+
     # #321: the pins are a SET. Deleting either key silently unpins a fixture — the failure mode
     # is a green gate over a grid that embedded the capture time — so both arms assert on the
     # mutable set and on the validator, not on prose.
@@ -2130,9 +2220,9 @@ def main(argv):
         if not use_mock:
             sys.exit("tui_parity_gate: --mock-reply needs the mock gateway; it conflicts "
                      "with --no-mock")
-        if mock_reply != MOCK_REPLY_LONG_NAME:
+        if mock_reply not in MOCK_REPLY_BY_NAME:
             sys.exit(f"tui_parity_gate: unsupported --mock-reply {mock_reply!r}; the gate knows "
-                     f"{MOCK_REPLY_LONG_NAME!r}")
+                     f"{sorted(MOCK_REPLY_BY_NAME)!r}")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -2157,7 +2247,7 @@ def main(argv):
         tool_turn = (MOCK_TOOL_NAME, json.dumps({"file_path": tool_path}))
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
-    mock = (_MockGateway(tool_turn, MOCK_REPLY_LONG if mock_reply else None)
+    mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None)
             if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
