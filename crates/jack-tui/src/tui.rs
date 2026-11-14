@@ -4671,7 +4671,13 @@ impl<B: Backend> TuiUi<B> {
             let badge = format!(" {mode} ");
             let first_line = c_lines.first().map_or(0, |l| l.chars().count()) as u16;
             let badge_w = badge.chars().count() as u16;
-            if chunks[5].width > badge_w + first_line + 4 {
+            // #295 U4: the mode must never be unobservable. When the first composer line is long
+            // there is no room beside it, and the badge used to be skipped entirely — so the mode
+            // disappeared exactly while the operator was typing, the one moment it matters. The
+            // footer carries it instead (U4: "footer shows mode in words"), so exactly one of the
+            // two rows always names the mode; the flag below keeps it from being drawn twice.
+            let badge_here = chunks[5].width > badge_w + first_line + 4;
+            if badge_here {
                 let badge_area = Rect {
                     x: chunks[5].x + chunks[5].width - badge_w,
                     y: chunks[5].y,
@@ -4836,6 +4842,14 @@ impl<B: Backend> TuiUi<B> {
                         }
                         let base = keymap.composer_hints();
                         drop(keymap);
+                        // #295 U4: when the composer had no room for its badge, the footer names
+                        // the mode instead — the one row that can always spare the words. Pushed
+                        // as a chip so `fit_footer` protects it from clipping: the mode is state,
+                        // the hints are optional copy. In the ordinary case (badge drawn) this
+                        // adds nothing, so every pinned idle frame is byte-identical.
+                        if !badge_here {
+                            chips.push(mode);
+                        }
                         // The monitor / detached-child counts are appended to this same row after
                         // the match, so the hints must leave room for them. Their width is measured
                         // from the row that actually carries them — building it with empty hints —
@@ -7008,6 +7022,62 @@ mod tests {
         assert!(
             live.contains("\u{2191}\u{2193} scroll") && !live.contains("starting\u{2026}"),
             "setting input live must restore the idle hints:\n{live}"
+        );
+    }
+
+    /// #295 U4: the permission mode must be observable **whichever** row can carry it.
+    ///
+    /// The badge sits right-aligned on the composer's first line, but it was only drawn when that
+    /// line left it room — so a long composer made the mode vanish exactly while the operator was
+    /// typing, the one moment the mode matters. The footer now carries it in that case, and the
+    /// two rows are mutually exclusive: the mode is drawn once, never twice and never zero times.
+    ///
+    /// Both halves read the drawn `TestBackend` buffer, so they witness what an operator sees.
+    #[test]
+    fn the_permission_mode_survives_a_long_composer() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.set_permission_mode(crate::keymap::PermMode::BypassPermissions.label());
+        let mode = crate::keymap::PermMode::BypassPermissions.label();
+
+        // Short composer: the badge has room beside it, so the composer row carries the mode and
+        // the footer must NOT repeat it — one statement of the mode, not two.
+        ui.set_composer("hi");
+        let short = frame(&ui);
+        witness(&format!(
+            "#295 U4 short-composer status row: {:?}",
+            short.lines().last().unwrap_or("")
+        ));
+        assert!(
+            short.contains(mode),
+            "the mode must be named beside a short composer:\n{short}"
+        );
+        assert_eq!(
+            short.matches(mode).count(),
+            1,
+            "the mode must be named exactly once when the badge has room:\n{short}"
+        );
+
+        // Long composer: no room beside the text, so the FOOTER must name the mode instead of the
+        // badge silently disappearing. This is the case the fix exists for.
+        let long = "x".repeat(60);
+        ui.set_composer(long.as_str());
+        let wide = frame(&ui);
+        witness(&format!(
+            "#295 U4 long-composer status row: {:?}",
+            wide.lines().last().unwrap_or("")
+        ));
+        assert!(
+            wide.contains(&"x".repeat(20)),
+            "precondition: the long composer text must really be drawn:\n{wide}"
+        );
+        assert!(
+            wide.contains(mode),
+            "a long composer must not make the mode unobservable — the footer carries it:\n{wide}"
+        );
+        assert_eq!(
+            wide.matches(mode).count(),
+            1,
+            "the mode must be named exactly once when the footer carries it:\n{wide}"
         );
     }
 
