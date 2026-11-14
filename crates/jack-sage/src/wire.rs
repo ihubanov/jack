@@ -3543,7 +3543,7 @@ fn classify_register(status: u16, detail: &str, requested: &str) -> Enrollment {
             // different name keeps it. Say so instead of reporting the lane as enrolled-as-asked.
             Some(registered) if registered != requested => Enrollment::NameMismatch {
                 requested: requested.to_string(),
-                registered: registered.to_string(),
+                registered,
             },
             _ => Enrollment::Registered,
         },
@@ -3627,13 +3627,14 @@ fn pending_review_body(detail: &str) -> bool {
 /// status:"already_registered"`, and both echo the name the identity holds. `None` when the body is
 /// not JSON or names no such field — the caller must then treat an accepted answer as enrolled,
 /// because an absent field is not evidence of a mismatch.
-fn registered_name_body(detail: &str) -> Option<&str> {
+fn registered_name_body(detail: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(detail).ok()?;
     value
         .get("registered_name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 impl HttpSageTransport {
@@ -3762,7 +3763,11 @@ mod egress_tests {
         // CONTROL 2 — no `registered_name` in the body: we cannot prove a mismatch from an absent
         // field, so it stays Registered. This is the shape the #523 fixtures use.
         assert_eq!(
-            classify_register(201, r#"{"status":"registered","agent_id":"ab"}"#, "jack-dev"),
+            classify_register(
+                201,
+                r#"{"status":"registered","agent_id":"ab"}"#,
+                "jack-dev"
+            ),
             Enrollment::Registered
         );
         // CONTROL 3 — an empty name is absent, not a mismatch, and must not warn with "".
