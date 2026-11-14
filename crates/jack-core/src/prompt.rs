@@ -531,6 +531,12 @@ Focus text output on:
 - High-level status updates at natural milestones
 - Errors or blockers that change the plan
 
+Before work that spans more than one step, state your plan for it in ONE line and then begin — one
+line, not a list, so a reader can tell a working agent from a stalled one. Add one more line when you
+hand work to a sub-agent or leave it running in the background, and one when you start relying on what
+it returns. That is the whole allowance: those lines are status updates, not preamble, and neither
+licenses narrating the steps in between.
+
 If you can say it in one sentence, don't use three. Prefer short, direct sentences over long
 explanations. This does not apply to code or tool calls."##;
 
@@ -931,6 +937,48 @@ mod tests {
             assert!(
                 got.ends_with(&fence),
                 "the summarize reminder must be the LAST section (\"near the end\"):\n{got}"
+            );
+        }
+    }
+
+    /// #567: §2.8 must make a lane OBSERVABLE while it works, not only concise. Before this, "skip
+    /// preamble" left a local model silent from its first tool call to its last, so a supervisor
+    /// could not tell a working lane from a stalled one. The prompt now asks for a ONE-line plan
+    /// before multi-step work and a line at each hand-off.
+    ///
+    /// Pins the BEHAVIOUR words, not the prose, so a reflow that keeps the behaviour does not red
+    /// this. The two negative assertions are the other half: the bound is what stops a local model
+    /// over-narrating, and the licence must not extend to narrating the steps between.
+    #[test]
+    fn the_output_efficiency_section_asks_for_a_one_line_plan_and_hand_offs() {
+        let got = assemble(&facts());
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "ONE line",
+            "not a list",
+            "more than one step",
+            "hand work to a sub-agent",
+            "background",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "§2.8 is missing the `{expected}` behaviour (a silent lane):\n{got}"
+            );
+        }
+        // The bound, stated as the bound: the allowance is those lines and nothing between them.
+        assert!(
+            flat.contains("not preamble"),
+            "§2.8 must call the plan line a status update, not licence to narrate:\n{got}"
+        );
+        assert!(
+            flat.contains("neither licenses narrating the steps in between"),
+            "§2.8 must close the over-narration hole the bound exists to close:\n{got}"
+        );
+        // Concision is NOT traded away for observability.
+        for kept in ["Go straight to the point", "Be extra concise"] {
+            assert!(
+                flat.contains(kept),
+                "§2.8 must keep its concision rule `{kept}` — observability is the addition:\n{got}"
             );
         }
     }

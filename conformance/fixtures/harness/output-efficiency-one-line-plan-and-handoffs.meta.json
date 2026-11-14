@@ -1,0 +1,23 @@
+{
+  "name": "output-efficiency-one-line-plan-and-handoffs",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/HARNESS_AGENT_PROMPTS.md §2.8",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "regex",
+      "value": "state your plan for it in ONE\\s+line[\\s\\S]{0,400}?hand work to a sub-agent[\\s\\S]{0,400}?status updates, not preamble"
+    }
+  },
+  "notes": "Jack-internal acceptance for #567. §2.8 used to say only 'skip preamble', which on local models made a lane silent from its first tool call until the final answer — a supervisor could not tell a working lane from a stalled one. The section now asks for a ONE-line plan before multi-step work and a line at each sub-agent/background hand-off, and bounds the allowance explicitly (those lines are status updates, not a licence to narrate the steps between).\n\nThe three anchors are asserted TOGETHER on purpose: any one alone can survive a reword that drops the behaviour, whereas the plan line, the hand-off line and the bound have to co-exist for the section to mean what it says. The regex gaps use `[\\s\\S]` so a reflow that moves words to the next line does not red the case; the words themselves are still literal. Case words are pinned exactly, so this does NOT match a generic 'be concise' rewrite, which is the drift it exists to catch.\n\n`--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends (see conformance/fixtures/skills/bundled-*.meta.json), so this grades the bytes the model actually receives, not a source constant. `setup` isolates config home and cwd so the host's settings cannot change the section under test. NOT a reference-parity case: the wording is Jack's own (clean-room behaviour parity, #567), and no reference text is carried here."
+}
