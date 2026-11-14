@@ -1461,7 +1461,7 @@ mod tests {
         let payload = json!({
             "capabilities": {"logprobs": true},
             "max_top_logprobs": 1000,
-            "vendor_note": "wide",
+            "extra_note": "wide",
         });
         let parsed = ProbeResult::from_json_object(&payload).expect("an object is always readable");
         assert!(parsed.logprobs);
@@ -1475,7 +1475,7 @@ mod tests {
             "a named key is never duplicated into raw (a duplicate key makes the entry unreadable)"
         );
         assert_eq!(
-            parsed.raw["vendor_note"], "wide",
+            parsed.raw["extra_note"], "wide",
             "an unknown key is still preserved"
         );
     }
@@ -1493,12 +1493,12 @@ mod tests {
             },
             "max_top_logprobs": 5,
             "chat_url": "http://x/v1/chat/completions",
-            "vendor_note": "extra",
+            "extra_note": "extra",
         });
         let parsed = ProbeResult::from_json_object(&payload).expect("readable");
         let written = serde_json::to_value(&parsed).expect("serialisable");
         let object = written.as_object().expect("an object");
-        // Five named fields, plus two extras: `vendor_note` and `capabilities`. The probe's nested
+        // Five named fields, plus two extras: `extra_note` and `capabilities`. The probe's nested
         // `capabilities` object is NOT a named field of this struct (only the three booleans it
         // carries are), so it is preserved verbatim in `raw` and written back inline — which is the
         // forward-compatibility behaviour we want: a future Hunch adding a capability keeps it.
@@ -1507,7 +1507,7 @@ mod tests {
             7,
             "five named fields plus two extras, no duplicates: {written}"
         );
-        assert_eq!(object["vendor_note"], "extra");
+        assert_eq!(object["extra_note"], "extra");
         assert_eq!(
             object["capabilities"]["constraint_enforced"], false,
             "the nested capabilities object survives verbatim"

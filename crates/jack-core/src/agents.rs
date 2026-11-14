@@ -56,10 +56,10 @@ its tool output out of your context — so you can keep chatting with the user w
 it when research or multi-step implementation work would otherwise fill your context with raw output you
 won't need again. **If you ARE the fork** — execute directly; do not re-delegate."##;
 
-/// The `Agent` tool's model-facing description — the **observed reference scaffold**, verbatim
+/// The `Agent` tool's model-facing description — the **observed sub-agent scaffold**, verbatim
 /// (#304).
 ///
-/// It is the captured reference description (`conformance/fixtures/tools/tools.json`, `Agent`)
+/// It is the captured description (`conformance/fixtures/tools/tools.json`, `Agent`)
 /// with exactly one generated region replaced: the capture's
 /// `Available agent types and the tools they have access to:` block (the capture machine's
 /// installed agents) is removed and [`AGENT_TYPES_POINTER`] takes its place. Everything else —
@@ -78,7 +78,7 @@ won't need again. **If you ARE the fork** — execute directly; do not re-delega
 /// gap-filling prose is dropped because the observed `## Writing the prompt` section covers the
 /// same ground.
 ///
-/// The `input_schema` below mirrors the observed reference schema; the schema *prose* is a concise
+/// The `input_schema` below mirrors the observed schema; the schema *prose* is a concise
 /// stand-in.
 pub const AGENT_TOOL_DESCRIPTION: &str = include_str!("descriptions/Agent.txt");
 
@@ -103,7 +103,7 @@ pub const BACKGROUND_RELAY_PROMPT: &str =
 
 /// The `Agent` tool definition as advertised to the model.
 ///
-/// The `input_schema` mirrors the observed reference schema (parameter names, types,
+/// The `input_schema` mirrors the observed schema (parameter names, types,
 /// `mode`/`isolation` enumerations, `required`, `additionalProperties: false`); the
 /// per-property prose is a concise stand-in.
 pub fn agent_tool_definition() -> ToolDefinition {
@@ -337,7 +337,7 @@ pub fn agent_types_reminder_text() -> String {
 /// inside a `<system-reminder>` block ([`agent_types_reminder_text`]).
 ///
 /// Meta means the dynmem fold does not read it as the user's ask (neither a recall cue nor an
-/// objective pin), exactly like the other harness-authored turns.
+/// objective pin), exactly like the other meta turns Jack writes.
 #[must_use]
 pub fn agent_types_reminder_message() -> Message {
     Message {
@@ -844,9 +844,10 @@ Guidelines:
 /// The `session-takeover` sub-agent's own system prompt (P-31).
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §8 fence, verbatim as written** — the doc marks this agent's
 /// prompt *generalised* (2026-10-18 supervisor ruling: the generalised text **is** the spec). It names
-/// command-line *applications* ("an upstream CLI installation", "this CLI"), not the product stand-in,
-/// so — per the bare-`CLI` ruling — those tokens stay exactly as written and the voice table does not
-/// touch them. Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+/// command-line *applications* ("an upstream CLI installation", "this CLI") — the source install
+/// and the target install — not the product stand-in, so — per the bare-`CLI` ruling — those tokens
+/// stay exactly as written and the voice table does not touch them. Pinned to the fence by
+/// `every_agent_prompt_matches_its_spec_fence`.
 pub const SESSION_TAKEOVER_SUBAGENT_PROMPT: &str = r##"You are the session-takeover agent. Your job is to migrate assets from an upstream CLI installation
 into this one and to set up chat-session takeover, so the user can continue work they started in the
 upstream CLI.
@@ -4634,7 +4635,7 @@ mod tests {
 
     #[test]
     fn the_agent_description_is_the_observed_scaffold_with_the_list_moved_out() {
-        // #304: the captured reference scaffold, with exactly one generated region replaced —
+        // #304: the captured scaffold, with exactly one generated region replaced —
         // the per-machine agent-type list becomes a static pointer. Everything a model needs to
         // know *when* and *how* to delegate is here, in the observation's own words.
         let d = AGENT_TOOL_DESCRIPTION;
@@ -4795,7 +4796,7 @@ mod tests {
     }
 
     /// §8 (2026-10-18 supervisor ruling): the session-takeover prompt is the document's *generalised*
-    /// text verbatim as written. Its `CLI` tokens name command-line **applications** (the upstream
+    /// text verbatim as written. Its `CLI` tokens name command-line **applications** (the source
     /// tool, "this CLI" install), not the product stand-in, so the voice rename leaves them alone.
     #[test]
     fn takeover_prompt_is_the_generalised_spec_text_verbatim() {

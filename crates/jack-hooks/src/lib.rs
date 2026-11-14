@@ -136,7 +136,7 @@ impl HooksConfig {
 
 /// The **`SubagentStart`** payload (§3.1) — built when a subagent spawns (jack-spec #174).
 ///
-/// Observed from a running reference `Agent`-tool spawn (fixture `hooks/subagent-start.json`): the
+/// Observed from an `Agent`-tool spawn (fixture `hooks/subagent-start.json`): the
 /// **common** four fields (`session_id`, `transcript_path`, `cwd`, `hook_event_name`) plus
 /// `agent_id` and `agent_type`. It carries **no** `permission_mode` — unlike its sibling
 /// `SubagentStop`. `transcript_path` is the **parent** session's transcript, not the child's.
@@ -160,7 +160,7 @@ pub fn subagent_start_payload(
 
 /// The **`SubagentStop`** payload (§3.1) — built when a subagent joins (jack-spec #174).
 ///
-/// Observed from the same running-reference spawn that captured `SubagentStart`
+/// Observed from the same `Agent`-tool spawn that captured `SubagentStart`
 /// (fixture `hooks/subagent-start.json`): the **common** four fields, plus
 /// `permission_mode`, `agent_id`, `agent_type`, `stop_hook_active`,
 /// `agent_transcript_path` and `last_assistant_message`. `agent_id` is the **same** opaque id
@@ -198,7 +198,7 @@ pub fn subagent_stop_payload(
 
 /// The **`SessionStart`** payload (§3) — built when a session begins.
 ///
-/// Observed from the running reference (fixture `hooks/hook-payloads.json`, `-p` one-tool turn):
+/// Observed from a one-tool `-p` turn (fixture `hooks/hook-payloads.json`):
 /// the **common** four fields plus `source`. The capture recorded a fresh session, so `source` is
 /// `"startup"`; the resume/fork variants are **unobserved** and are declared non-coverage rather
 /// than invented (umbrella #256).

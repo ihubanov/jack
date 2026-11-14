@@ -38,8 +38,9 @@ use serde_json::Value;
 pub const DEFAULT_JUDGE_URL: &str = "http://127.0.0.1:8791";
 
 /// The env names selecting how the judge is reached (#224): **Jack's own** `JACK_JUDGE_MODE`, and
-/// nothing else (#454). The harness name `HUNCH_MODE` is Hunch's own judging mode — a `jack-local`
-/// deployment exports it for *its* Hunch use — so reading it here let an unrelated export select
+/// nothing else (#454). The companion name `HUNCH_MODE` is Hunch's own judging mode — a
+/// `jack-local` deployment exports it for *its* Hunch use — so reading it here let an unrelated
+/// export select
 /// (and, with `library`, silently disable) Jack's judge: the #443 trap that resurfaced. A value
 /// other than `library` (case-insensitive) resolves to [`JudgeMode::Http`] — the mode is fail-safe
 /// to the path that is always available.

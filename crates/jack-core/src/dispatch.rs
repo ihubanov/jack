@@ -1,4 +1,4 @@
-//! §11.5 **auto-dispatch** — the harness-side decision to hand a real request to a teammate.
+//! §11.5 **auto-dispatch** — Jack's own decision to hand a real request to a teammate.
 //!
 //! The harness never spawns programmatically. At turn start it decides whether the user's request
 //! is work that belongs on a teammate, and if so it **arms** a directive injected into that turn's

@@ -36,7 +36,7 @@ pub struct Edit {
 }
 
 impl Edit {
-    /// An `Edit` tool described for the captured reference environment.
+    /// An `Edit` tool described for the captured environment.
     ///
     /// Session code builds the tool with [`Self::with_env`] so the description follows the
     /// session's `Read` mode.

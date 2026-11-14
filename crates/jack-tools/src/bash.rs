@@ -296,7 +296,7 @@ pub struct Bash {
 }
 
 impl Bash {
-    /// A `Bash` tool described for the captured reference environment.
+    /// A `Bash` tool described for the captured environment.
     ///
     /// Session code builds the tool with [`Self::with_env`] so the guidance matches the tools it
     /// actually advertises.
@@ -1561,7 +1561,7 @@ mod tests {
     #[test]
     fn description_is_rendered_from_the_session_environment() {
         // #304: the description is BUILT per session. The captured environment renders the
-        // pinned reference bytes; a session outside a git repository must not be told to
+        // pinned bytes; a session outside a git repository must not be told to
         // commit, and a session with no `Grep` must not be told to prefer it.
         let captured = crate::description::DescriptionEnv::captured();
         let reference = Bash::with_env(&captured);

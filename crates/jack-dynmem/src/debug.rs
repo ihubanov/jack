@@ -10,8 +10,8 @@
 //!
 //! ## One gate, and it is the file (#225)
 //!
-//! the earlier harness gated pin **count** and pin **text** on two different flags, so a session
-//! could log counts while the contents stayed dark — making a diluted, stale pin set look identical
+//! gating pin **count** and pin **text** on two different flags let a session
+//! log counts while the contents stayed dark — making a diluted, stale pin set look identical
 //! to a healthy one. Here there is **one** gate: a sink exists iff a non-empty debug-file path
 //! resolves. The master switch (`JACK_DYN_MEM_DEBUG`) is accepted for compatibility but is
 //! **inert without a file** — see [`sink_from`]. Nothing is ever written to stdout/stderr.
@@ -24,8 +24,7 @@
 //!
 //! ## Line shapes
 //!
-//! The record shapes are the observed ones, so a Jack debug file reads the same way as the harness
-//! it replaces:
+//! The record shapes are part of the contract, so a Jack debug file reads the same way every time:
 //!
 //! * `[thread] sid=<sid> tid=<tid> <msg>` — every thread-tier line starts `[thread] ` and carries
 //!   the session id (#225 note), with Jack's **thread id** beside it (#220).

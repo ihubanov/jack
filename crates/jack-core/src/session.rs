@@ -265,8 +265,9 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound { id } => write!(f, "No conversation found with session ID: {id}"),
-            // Reference wording, reproduced byte-for-byte except the program name: Jack's
-            // banner is `jack`, an intentional divergence (docs/spec/core/cli-surface.md §1).
+            // The usage message's wording is reproduced byte-for-byte except the program
+            // name: Jack's banner is `jack`, an intentional divergence
+            // (docs/spec/core/cli-surface.md §1).
             Self::MalformedResume { value } => write!(
                 f,
                 "Error: --resume requires a valid session ID when used with --print. \
@@ -615,12 +616,12 @@ impl Session {
         })
     }
 
-    /// Journal an inbound peer message exactly as the observed harness does on receipt: the two
+    /// Journal an inbound peer message on receipt: the two
     /// `queue-operation` records then a `user` text record carrying the wrapped
     /// `<peer-message …>` body.
     ///
-    /// The body, the self-asserted-sender warning, and the reply instruction are the observed
-    /// text (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05 receive-path row); the record
+    /// The body, the self-asserted-sender warning, and the reply instruction are reproduced
+    /// exactly (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05 receive-path row); the record
     /// is a chain root (`parentUuid: null`) with its own `promptId`/`uuid`.
     ///
     /// # Errors

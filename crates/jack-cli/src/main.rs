@@ -1340,8 +1340,8 @@ async fn run(cli: Cli) -> ExitCode {
             );
             return ExitCode::from(1);
         }
-        // Observed reference contract (entrypoint, stdin closed): `stream-json` input requires
-        // `stream-json` output regardless of `--print` — adapted, not invented.
+        // Entrypoint rule (stdin closed): `stream-json` input requires `stream-json` output
+        // regardless of `--print` — Jack's own wording for a fixed requirement.
         if format == "stream-json" && cli.output_format.as_deref() != Some("stream-json") {
             eprintln!("Error: --input-format=stream-json requires output-format=stream-json.");
             return ExitCode::from(1);
@@ -2112,9 +2112,9 @@ fn system_append(cli: &Cli) -> Option<String> {
     cli.append_system_prompt.clone()
 }
 
-/// The four effort levels the pinned reference's `--effort` accepts (#167), read from its captured
-/// `--help` (`conformance/fixtures/core/cli-help.txt`): `(low, medium, high, max)`. `xhigh` is
-/// accepted by newer reference builds but **not** by the pinned reference, so it is rejected.
+/// The four effort levels `--effort` accepts (#167), read from the pinned `--help` capture
+/// (`conformance/fixtures/core/cli-help.txt`): `(low, medium, high, max)`. `xhigh` arrived in a
+/// later build, so it is rejected.
 const EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
 
 /// The default effort level when `--effort` is absent (`high`; observed on the wire as
