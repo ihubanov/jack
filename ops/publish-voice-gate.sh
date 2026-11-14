@@ -16,8 +16,9 @@
 # precise allowlist, so it is a different gate. Both run on the export (ops/publish-sync.sh).
 #
 # DENYLIST (case-insensitive) — #242. Any hit refuses the sync until it is scrubbed:
-#   claude (covers claude-local) · anthropic · beast · sharpshooter · "the reference" ·
-#   reimplement* · "parity with" · "rewrite plan" / REWRITE_PLAN · nirholas
+#   claude (covers claude-local) · anthropic · beast · sharpshooter · "the reference" and the BARE
+#   noun (`observed reference`, `reference schema` — the article-less reveal) · reimplement* ·
+#   "parity with" · "rewrite plan" / REWRITE_PLAN · nirholas
 #
 # ALLOWLIST — ops/publish-voice-allow.txt, EXACT PATH + EXACT FULL LINE TEXT, each with a reason
 # (ruling 2: the wire names stay, as protocol identifiers in code only, with no prose around them).
@@ -112,7 +113,61 @@ has_hits() {
 # A leak that names an already-denied product ("a rewrite of the reference") is caught by the
 # product term itself (`the[[:space:]]+reference`); these terms add cover against the case where the
 # wording is the only trace, e.g. "a port of `SubmitClass`" with no vendor name to key on.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from'
+#
+# THE BARE NOUN. `the[[:space:]]+reference` requires the ARTICLE, so the exact reveal — the witness
+# word a lane writes when it records what it looked at, with the article dropped — passed GREEN. It
+# was found by running the gate on a real export (ops/publish-export.sh) and reading the tree by
+# hand: the shipped `crates/jack-tui/src/lib.rs` carried "event, against the running reference CLI."
+# and `crates/jack-core/src/agents.rs` carried "The `input_schema` below mirrors the observed
+# reference schema". Both say what "the reference" says; only the article is missing. Two branches
+# close it, and each is deliberately NARROW — the same trade the terms above already make:
+#   - `(observed|captured|pinned|running)[[:space:]_-]+reference` — the WITNESS qualifier. NO left
+#     boundary, unlike `port of`: the word it would exclude is one it should match (`unobserved
+#     reference` is the same claim, inverted — a left boundary would be defeated by a one-letter
+#     prefix), and no English word hides `observed`/`captured`/`pinned`/`running` the way `report`
+#     hides `port`. The separator class takes `_` and `-` because the same reveal is written as an
+#     identifier and as a test name: `pinned_reference_request` and `running-reference spawn` are
+#     prose in snake_case.
+#   - `reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|
+#     definition|output|request|agent|client)` — the NOUN the witness word usually displaces
+#     entirely ("our reference implementation" names no witness at all). The list is CLOSED ON
+#     PURPOSE. A bare `reference[[:space:]]+` would red 164 lines of the current export and 2,283 of
+#     this repo, and nearly all are correct English ("for reference only", "see the reference for
+#     the byte layout"): a term that reds the product's own prose is answered by allowlisting real
+#     code, which is the failure this whole header is written against. So each listed noun is one
+#     whose referent, with `reference` in front of it, is an artefact the observed product PRODUCES —
+#     its CLI, implementation, behaviour, schema, mapping, contract, scaffold, definition, output,
+#     request, agent, client. A noun is added when a leak shows it, never speculatively.
+#   - `reference bytes` is deliberately ABSENT from the noun list. It matches twelve lines of the
+#     export, and TEN of them are the SAME innocent identifier — `description_is_the_verbatim_
+#     reference_bytes`, the correct name for a correct assertion, repeated across
+#     `crates/jack-tools/src/**`. It also buys nothing: the two PROSE lines that genuinely leak
+#     ("pinned reference bytes", `jack-tools/src/{description,bash}.rs:84`/`:1564`) are caught by the
+#     WITNESS branch, which is the term that should catch them. A noun earns its place by catching a
+#     leak the other branches miss; this one catches none.
+#
+# `vendor` IS NOT A TERM, AND THAT IS EVIDENCED, NOT PREFERRED (#242). Bare `vendor` is the same class
+# of reveal — supplier prose in place of a product name — and it was rejected because adding it REDs
+# three legitimate senses that this change cannot fix, each verified against the tree:
+#   - `bench/judge-qualify/pairs/{lasting,support}.jsonl` — "The vendor contract renews on
+#     2027-03-01" is the Hunch judge's supplier-sense QUALIFICATION CORPUS. The word IS the fixture:
+#     the pairs exist to test whether the judge keeps a supplier fact, so rewriting them changes what
+#     is measured. `bench/` SHIPS (it is not in ops/publish-exclude.txt).
+#   - `.github/workflows/windows.yml:51,53` — the comments name `ops/sage-vendor.sh` as the build the
+#     workflow reproduces, which is how a reader learns why it is written out longhand. The file
+#     SHIPS (`.github/` is not excluded).
+#   - `crates/jack-cli/src/sage_node.rs` — `SAGE_VENDORED_AGENT_KEY_FILE` and
+#     `VENDORED_AGENT_HOME_DOMAIN` are EXPORTED INTO A CHILD PROCESS (:6562-:6567), and the
+#     `vendored_agent` block they drive is read back out of SAGE's `GET /ready` (:1257-:1268).
+#     Renaming them breaks the child: load-bearing external contract names, the class this allowlist
+#     already carries (ruling 2).
+# Adding the term would force ops/publish-voice-allow.txt to grow against load-bearing names — the
+# exact answer this header calls the wrong one. PRECONDITION FOR REVISITING: all three senses are off
+# the publish surface first — `bench/` and `.github/` excluded from the export (or the corpus and the
+# workflow rewritten into a supplier-free sense), and SAGE's child env names changed UPSTREAM so no
+# external contract depends on the word. Until then `vendor` stays out, and the self-test keeps a
+# `vendor-neutral prose` GREEN control so a later lane cannot add it silently.
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)'
 
 # ---------------------------------------------------------------------------------------------
 # allow_rows : print `<path><TAB><exact full line text><TAB><reason>` for every pin (#431).
@@ -494,6 +549,67 @@ do_self_test() {
   done
   rm -rf "$t4"
 
+  # 5e. THE BARE NOUN (#242). `the[[:space:]]+reference` needs the ARTICLE, so the article-less
+  #     reveal — the form that actually shipped — passed GREEN. Each case below is the exact shape
+  #     found in a real export, one file each, and MUST red at `f:1`: the witness-qualifier branch
+  #     (`observed|captured|pinned|running` + separator + `reference`) and the closed noun list
+  #     (`reference` + separator + the artefact it names). The negatives below carry three `vendor`
+  #     GREEN controls: bare `vendor` is deliberately NOT a term (see the header), and those cases
+  #     make a later lane's silent addition RED here rather than in the export.
+  local t5="$tmp/bare"; mkdir -p "$t5"
+  for t_case in \
+    'a.rs|// event, against the observed reference.|observed reference' \
+    'b.rs|// match is captured later, per tool, against the captured reference.|captured reference' \
+    'c.rs|    fn the_default_output_cap_matches_the_pinned_reference_request() {}|pinned_reference_request' \
+    'd.rs|/// Observed from a running-reference spawn (fixture hooks/subagent-start.json).|running-reference spawn' \
+    'e.rs|//! event, against the running reference CLI.|reference CLI' \
+    'f.rs|//! its reference implementation and **real captured frames**.|reference implementation' \
+    'g.rs|//! reproduce a specific reference behaviour, so it carries no fixture.|reference behaviour' \
+    'h.rs|/// The `input_schema` below mirrors the observed reference schema.|reference schema' \
+    'i.rs|// means the key is absent (the neutral default). Mirrors the observed reference mapping.|reference mapping' \
+    'j.rs|// Observed reference contract (entrypoint, stdin closed): the requirement is on.|reference contract' \
+    'k.rs|/// The `Agent` tool'"'"'s model-facing description — the **observed reference scaffold**, verbatim.|reference scaffold' \
+    'l.rs|/// Name, description and input schema are the captured reference definition.|reference definition' \
+    'm.rs|/// The shipped default must be the observed reference output cap.|reference output' \
+    'n.rs|// the pinned reference request capture records `max_tokens: 32000`.|reference request' \
+    'o.rs|/// The observed reference agent advertised only `roots` and `elicitation`.|reference agent' \
+    'p.rs|/// the observed reference client advertised only `roots` and `elicitation`.|reference client'
+  do
+    local f5="${t_case%%|*}"; local rest5="${t_case#*|}"
+    t_line="${rest5%%|*}"; local why5="${rest5##*|}"
+    rm -f "$t5"/*; printf '%s\n' "$t_line" > "$t5/$f5"
+    if out="$(run "$t5")"; then bad "bare noun '$why5': expected RED, got GREEN"
+    elif printf '%s' "$out" | grep -q "$f5:1"; then ok "bare noun '$why5' -> RED ($f5:1)"
+    else bad "bare noun '$why5': RED for the WRONG reason: $out"; fi
+  done
+  # THE NEGATIVES. These are the false-positive classes the noun list is closed against: ordinary
+  # English, Rust ownership idiom, and correct identifiers. Each MUST stay GREEN, or the widen has
+  # become the false-positive machine the header warns about.
+  for t_line in \
+    '// reference-counted handle' \
+    '// an Arc<T> reference' \
+    '// dereference the pointer' \
+    '// for reference only' \
+    '// cross-reference the two tables' \
+    '// Reference the issue in the MR' \
+    '// Rc<T> reference' \
+    '// a bare &T reference is enough here' \
+    'fn description_is_the_verbatim_reference_bytes() {}' \
+    'fn invalid_effort_is_the_reference_parser_error() {}' \
+    'fn remember_is_unreachable_exactly_as_the_reference_reports() {}' \
+    'fn init_matches_reference_key_set_and_order() {}' \
+    'fn assistant_matches_reference_shape() {}' \
+    'fn discovery_loads_all_three_like_the_reference_probe() {}' \
+    '// The vendor contract renews on 2027-03-01.' \
+    '// The monitoring vendor'"'"'s notice said the outage lasted 31 minutes.' \
+    '// vendor-neutral prose: the supplier shipped it, and bare `vendor` is not a term the gate holds'
+  do
+    rm -f "$t5"/*; printf '%s\n' "$t_line" > "$t5/ok.rs"
+    if out="$(run "$t5")"; then ok "bare-noun scoping: stays GREEN: ${t_line:0:56}"
+    else bad "bare-noun scoping: REDDENED a legitimate line: $t_line -> $out"; fi
+  done
+  rm -rf "$t5"
+
   # 6. a denylisted DIRECTORY/name in the path is caught through the file content path
   printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-beast-marker.rs"
   # a path is not content; the gate judges CONTENT. A path-only leak (e.g. crates/jack-beast/) is
@@ -716,6 +832,7 @@ do_self_test() {
 
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
   echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls)."
+  echo "SELF-TEST PASS (+#242 bare noun): the ARTICLE-LESS reveal — 'observed reference', 'captured reference', 'pinned_reference_request', 'running-reference spawn', and 'reference <cli|implementation|behaviour|schema|mapping|contract|scaffold|definition|output|request|agent|client>' — all RED, which 'the reference' alone let through GREEN; and the false-positive classes stay GREEN: 'for reference only', 'cross-reference', 'Reference the issue', 'reference-counted', 'dereference', 'Arc<T>'/'Rc<T>'/'&T' references, the 'reference_' test-name identifiers (_bytes, _parser, _reports, _key_set, _shape, _probe), and vendor-neutral supplier prose (bare 'vendor' is deliberately NOT a term — the header records the three evidenced senses that keep it out)."
   exit 0
 }
 
