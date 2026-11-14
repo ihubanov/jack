@@ -13602,3 +13602,125 @@ fn gate99_a_normal_return_restores_every_flag() {
     assert!(sess.wait_exit(10), "the `/exit` return never completed");
     expect_full_restore(&sess, "normal return");
 }
+
+/// GATE 100 (#295 U7) — the model's task list is a **view of its own**, opened and closed by
+/// `ctrl+t` through the shipped binary.
+///
+/// U7's "done when" is that a task list is *shown* when the model uses tasks. Before this slice the
+/// only witness was `jack-tui`'s unit tests, which construct `TuiUi` directly and call
+/// `toggle_task_list` themselves — so nothing proved that the key reader in `crates/jack-cli`
+/// actually routes `ctrl+t` to that toggle, that a real `TodoWrite` turn fills the list, or that the
+/// footer advertises the key only once there is something to open. Those are three different layers
+/// and the unit seam spans none of them.
+///
+/// What this asserts end-to-end: the idle footer names `^T tasks` after a `TodoWrite` turn (and the
+/// toggle is live, not a label); nothing from the list is on screen until the key is pressed; the
+/// open panel carries its own title, all three items, and three DISTINCT status marks, so the list
+/// can answer "what is still open?" rather than being a bag of words; and the same key closes it,
+/// returning the frame to the conversation.
+///
+/// **Non-coverage:** the panel replaces the whole frame (it is a view, not an overlay), so this says
+/// nothing about drawing it over a chat row; and the pty grid carries no colour, so the per-status
+/// tones are graded at the renderer seam by `tui::tests`, not here.
+#[test]
+fn gate100_ctrl_t_draws_the_models_task_list() {
+    let _serial = pty_lock();
+    let todos = serde_json::json!({
+        "todos": [
+            {"content": "U7_TASK_DONE", "status": "completed", "activeForm": "done"},
+            {"content": "U7_TASK_NOW", "status": "in_progress", "activeForm": "now"},
+            {"content": "U7_TASK_NEXT", "status": "pending", "activeForm": "next"},
+        ]
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("call_u7_todo", "TodoWrite", &todos),
+        text_turn_body("U7_TURN_DONE"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("U7_TURN_DONE")),
+        "the TodoWrite turn never completed (U7):\n{}",
+        sess.grid_text()
+    );
+
+    // The list is FED but CLOSED: the footer names the key (so the operator can find it), and none
+    // of the items are on screen yet. A list that draws itself would bury the answer.
+    //
+    // WAIT for the idle row rather than sampling the frame: the working row carries no hint line at
+    // all (the chips are appended to `Row::idle`), so a read taken while the turn is still settling
+    // would fail for a reason that has nothing to do with the hint being drawn.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("^T tasks")),
+        "the idle footer never named the task-list key once a list exists (U7):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    for leak in ["U7_TASK_DONE", "U7_TASK_NOW", "U7_TASK_NEXT"] {
+        assert!(
+            !grid.contains(leak),
+            "the task list drew itself without `ctrl+t` (U7):\n{grid}"
+        );
+    }
+
+    // Ctrl+T opens it. The panel is its own full frame, so the composer is gone while it is up —
+    // asserted, because a panel that merely appended would leave the prompt on screen and the user
+    // typing into a view that cannot take input.
+    sess.send(&[0x14]); // Ctrl+T
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("U7_TASK_NOW")),
+        "ctrl+t did not open the task list (U7):\n{}",
+        sess.grid_text()
+    );
+    let open = sess.grid_text();
+    assert!(
+        open.contains("task list"),
+        "the open panel did not carry its own title (U7):\n{open}"
+    );
+    // The panel is a full frame, not an overlay: the composer is gone while it is up. A panel that
+    // merely appended would leave the prompt on screen and the user typing into a view that cannot
+    // take input.
+    assert!(
+        sess.composer_row_index().is_none(),
+        "the composer is still on screen under an open task list (U7):\n{open}"
+    );
+    // Three DIFFERENT marks: completed `✔`, in progress `◼`, pending `◻`. If they collapse to one
+    // glyph the panel cannot answer "what is still open?", which is the whole reason it exists.
+    for (mark, item) in [
+        ("\u{2714}", "U7_TASK_DONE"),
+        ("\u{25fc}", "U7_TASK_NOW"),
+        ("\u{25fb}", "U7_TASK_NEXT"),
+    ] {
+        assert!(
+            open.contains(&format!("{mark} {item}")),
+            "the open task list is missing `{mark} {item}` (U7):\n{open}"
+        );
+    }
+    assert!(
+        !open.contains("activeForm"),
+        "the panel rendered its JSON envelope instead of a checklist (U7):\n{open}"
+    );
+
+    // The same key closes it and the conversation comes back.
+    sess.send(&[0x14]); // Ctrl+T — close
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "closing the task list did not return the composer (U7):\n{}",
+        sess.grid_text()
+    );
+    let closed = sess.grid_text();
+    assert!(
+        !closed.contains("U7_TASK_DONE"),
+        "the closed task list is still on screen (U7):\n{closed}"
+    );
+    sess.quit();
+}
