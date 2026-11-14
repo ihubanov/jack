@@ -580,6 +580,21 @@ pub struct CompletionNotification {
     pub handle: SpawnHandle,
     /// The child's full final report text — retained as evidence, folded before it is shown.
     pub report: String,
+    /// #568: the **child-bound note** for a child the progress bound stopped, carried separately
+    /// from [`Self::report`] so no fold can ever cut it.
+    ///
+    /// `ReportFold::fold` keeps the HEAD of a long report and appends [`FOLD_MARKER`] at the tail.
+    /// A note appended to the RAW text is therefore the first thing a long write-up pushes past
+    /// `max_chars` — and a PARTIAL report that lost its `child-bound:` tag reads as a finished one.
+    /// The foreground path already appends its note AFTER the fold for exactly this reason
+    /// (`agents::append_bound_note`); a background child's report is folded at the LEAD's drain
+    /// ([`Self::folded`]), which is the only place that can append it after folding. Carrying it in
+    /// its own field is what makes that append reachable, and what keeps the note out of the folded
+    /// body it must survive.
+    ///
+    /// `None` for every producer that did not reach the bound (and for a shell job or a monitor
+    /// window, neither of which is a child-agent run).
+    pub bound_note: Option<String>,
     /// Whether the child ended in failure.
     pub is_error: bool,
     /// Whether this report **closes** the spawn (#463).
@@ -642,12 +657,20 @@ impl CompletionNotification {
             SpawnKind::Subagent => REPORT_MARKER,
             SpawnKind::Shell => SHELL_REPORT_MARKER,
         };
+        // #568: the bound note is appended AFTER the fold, never inside it. `fold.fold` keeps the
+        // head of a long report and appends `FOLD_MARKER` at the tail, so a note that travelled in
+        // `self.report` would be cut by any report longer than `max_chars` — and a PARTIAL report
+        // that lost its `child-bound:` tag reads as a finished one. This mirrors the foreground
+        // append (`agents::append_bound_note`, applied after `report_fold.fold`) at the only seam
+        // the background path has: the lead's drain.
+        let body = fold.fold(&self.report);
+        let body = match &self.bound_note {
+            Some(note) => format!("{body}\n\n{note}"),
+            None => body,
+        };
         format!(
-            "{} {} (\"{}\") {status}]\n{}",
-            marker,
-            self.handle.id,
-            self.handle.description,
-            fold.fold(&self.report)
+            "{} {} (\"{}\") {status}]\n{body}",
+            marker, self.handle.id, self.handle.description,
         )
     }
 
@@ -802,6 +825,10 @@ impl ReportLog {
                 SpawnKind::Shell => "shell",
             },
             "report": notification.report,
+            // #568: a bound note is part of the report the lead is owed, so a resumed session must
+            // restore it — otherwise the PARTIAL tag is lost across a restart, which is the same
+            // defect one restart later. Omitted when absent, so an ordinary record is unchanged.
+            "bound_note": notification.bound_note,
             "is_error": notification.is_error,
             // #463: every persisted record is terminal (non-terminal windows are skipped above),
             // so a record written before this field existed also decodes as terminal.
@@ -841,6 +868,12 @@ fn decode_report(line: &str) -> Option<CompletionNotification> {
     Some(CompletionNotification {
         handle,
         report: value.get("report")?.as_str()?.to_owned(),
+        // #568: absent in every record written before the field existed, and absent for every
+        // producer that did not reach the bound — both decode as "no note".
+        bound_note: value
+            .get("bound_note")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         is_error: value.get("is_error")?.as_bool()?,
         // #463: a record with no `terminal` predates the progress/ending split, and only endings
         // were ever written, so it is terminal.
@@ -11845,6 +11878,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-7", "find the bug"),
             report: "the bug is on line 7".into(),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -11934,6 +11968,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-w", "watch"),
             report: "done".into(),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -12347,6 +12382,7 @@ mod tests {
             .notify(CompletionNotification {
                 handle: SpawnHandle::new("spawn-7", "find the bug"),
                 report: "the bug is on line 7".into(),
+                bound_note: None,
                 is_error: false,
                 terminal: true,
             });
@@ -12419,6 +12455,7 @@ mod tests {
             .notify(CompletionNotification {
                 handle: SpawnHandle::new("spawn-7", "find the bug"),
                 report: "the bug is on line 7".into(),
+                bound_note: None,
                 is_error: false,
                 terminal: true,
             });
@@ -12458,6 +12495,7 @@ mod tests {
             channel.notify(CompletionNotification {
                 handle: SpawnHandle::new("spawn-1", "a"),
                 report: report.into(),
+                bound_note: None,
                 is_error: false,
                 terminal: true,
             });
@@ -12465,6 +12503,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-2", "b"),
             report: "other".into(),
+            bound_note: None,
             is_error: true,
             terminal: true,
         });
@@ -12486,6 +12525,7 @@ mod tests {
             .notify(CompletionNotification {
                 handle: SpawnHandle::new("spawn-99", "another session's child"),
                 report: "not yours".into(),
+                bound_note: None,
                 is_error: false,
                 terminal: true,
             });
@@ -12634,6 +12674,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-9", "big job"),
             report: long.clone(),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -12703,6 +12744,7 @@ mod tests {
             channel.notify(CompletionNotification {
                 handle: SpawnHandle::new(format!("spawn-{i}"), "watch"),
                 report: report.clone(),
+                bound_note: None,
                 is_error: false,
                 terminal: false,
             });
@@ -12739,6 +12781,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("big", "one big read"),
             report: "y".repeat(EVIDENCE_MAX_BYTES * 2),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -12947,6 +12990,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: SpawnHandle::new("spawn-7", "find the bug"),
             report: "the bug is on line 7".into(),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -18701,6 +18745,69 @@ mod tests {
             ok.content.contains("the shed original"),
             "the redeemed bytes come back verbatim: {}",
             ok.content
+        );
+    }
+
+    /// #568: a background child's **child-bound note** must survive the lead's fold.
+    ///
+    /// The defect this pins: the note was concatenated onto the RAW report, and the lead folds a
+    /// background report from its HEAD at `ReportFold::default().max_chars`. A write-up longer
+    /// than that cut pushed the note — the only thing marking the report PARTIAL — past the fold,
+    /// so the lead read a stopped child's truncated findings as a finished answer.
+    ///
+    /// The test asserts the defect and the cure in one body: folding the note still tacked onto
+    /// the raw text drops it (red on the pre-#568 path), and carrying it in `bound_note` keeps it
+    /// (green now). The fixture must exceed the fold's budget or both halves would pass vacuously.
+    #[test]
+    fn a_bound_note_survives_the_lead_fold() {
+        let bound = crate::child_bound::Bound {
+            tag: "child-bound:wall-clock",
+            reason: "the child ran past its wall-clock limit".to_string(),
+            calls: 412,
+            elapsed_secs: 1_800,
+            limit: "1800s".to_string(),
+        };
+        let note = bound.note(&crate::ChildPartial::Report);
+
+        // Longer than `max_chars` (24 000) and than `max_lines` (1 500), so the fold truncates.
+        let long_report =
+            "PROBE-FINDING: what the child established before it stopped.\n".repeat(2_000);
+        assert!(
+            long_report.len() > ReportFold::default().max_chars,
+            "the fixture must exceed the fold's character budget"
+        );
+
+        // The pre-#568 path: the note glued to the raw text, then folded. It falls off.
+        let broken = ReportFold::default().fold(&format!("{long_report}\n\n{note}"));
+        assert!(
+            broken.ends_with(FOLD_MARKER),
+            "the fold must really truncate, or this witness cannot distinguish the two builds"
+        );
+        assert!(
+            !broken.contains(&note),
+            "pre-#568 the fold pushes the note past the cut — this is the defect being pinned"
+        );
+
+        // The cure: the note rides in its own field and is rendered after the fold.
+        let notification = CompletionNotification {
+            handle: SpawnHandle::new("spawn-568", "measure the growth"),
+            report: long_report,
+            bound_note: Some(note.clone()),
+            is_error: false,
+            terminal: true,
+        };
+        let shown = notification.folded(ReportFold::default());
+        assert!(
+            shown.contains(&note),
+            "the bound note must reach the lead even when the report was folded: {shown}"
+        );
+        assert!(
+            shown.contains("child-bound:wall-clock"),
+            "the PARTIAL tag must stay readable by the lead: {shown}"
+        );
+        assert!(
+            shown.contains(FOLD_MARKER),
+            "the body is still folded — the note rides outside the fold, it does not defeat it"
         );
     }
 }

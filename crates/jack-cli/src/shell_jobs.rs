@@ -89,6 +89,7 @@ impl BackgroundShells for ShellJobs {
         self.channel.notify(CompletionNotification {
             handle: SpawnHandle::shell(completion.id.clone(), completion.description.clone()),
             report: completion.report(),
+            bound_note: None,
             is_error: completion.is_error(),
             terminal: true,
         });

@@ -165,7 +165,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 }
                 (None, None) => child.run(messages).await,
             };
-            let (report, is_error, cancelled) = match outcome {
+            let (report, bound_note, is_error, cancelled) = match outcome {
                 Ok(result) => {
                     let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
                     let text = crate::turn::final_text(&result.messages);
@@ -179,7 +179,16 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     // spawn succeeded, the findings are real, and only the tag says it was stopped.
                     // The note names where the text lives: this report, or the task's file when one
                     // is recorded (a subagent normally has none — `TaskRegistry::output_path`).
-                    let report = match &result.outcome {
+                    //
+                    // #568: the note is carried OUT of the report, in its own field, and NOT
+                    // concatenated here. The lead folds a background report at its own drain
+                    // (`CompletionNotification::folded`), which keeps the HEAD of a long report —
+                    // so a note glued to the raw text is the first thing a write-up longer than
+                    // `ReportFold::max_chars` pushes past the cut, and the lead then reads a
+                    // PARTIAL report as a finished one. `folded()` renders this field AFTER the
+                    // fold, mirroring the foreground `append_bound_note`, which has always been
+                    // applied after `report_fold.fold` for precisely this reason.
+                    let bound_note = match &result.outcome {
                         jack_core::TurnOutcome::ChildBound(bound) => {
                             let partial = job
                                 .tasks
@@ -189,18 +198,29 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                                     jack_core::ChildPartial::Report,
                                     jack_core::ChildPartial::File,
                                 );
-                            format!("{report}\n\n{}", bound.note(&partial))
+                            Some(bound.note(&partial))
                         }
-                        _ => report,
+                        _ => None,
                     };
-                    (report, false, cancelled)
+                    (report, bound_note, false, cancelled)
                 }
-                Err(err) => (format!("background subagent failed: {err}"), true, false),
+                Err(err) => (
+                    format!("background subagent failed: {err}"),
+                    None,
+                    true,
+                    false,
+                ),
             };
             // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
             // child actually completed — not where it was dispatched. Emission is fire-and-forget.
+            // The payload keeps the note: the hook reports what the child said, and a bound stop's
+            // last message carries the PARTIAL tag end to end, as it did before #568 split the two.
             if let Some(hooks) = &job.hooks {
-                hooks.stop(&job.handle.id, &job.agent_type, None, &report);
+                let message = match &bound_note {
+                    Some(note) => format!("{report}\n\n{note}"),
+                    None => report.clone(),
+                };
+                hooks.stop(&job.handle.id, &job.agent_type, None, &message);
             }
             // #501 A: the END half, on the path a background child actually finishes through —
             // `spawn_background` hands the job here, so `run_child_for_report`'s foreground
@@ -231,6 +251,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             job.channel.notify(CompletionNotification {
                 handle: job.handle.clone(),
                 report,
+                bound_note,
                 is_error,
                 terminal: true,
             });

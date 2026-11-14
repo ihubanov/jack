@@ -4062,6 +4062,7 @@ mod tests {
         channel.notify(CompletionNotification {
             handle: handle.clone(),
             report: "the bug is on line 7".into(),
+            bound_note: None,
             is_error: false,
             terminal: true,
         });
@@ -4145,6 +4146,7 @@ mod tests {
                     job.channel.notify(CompletionNotification {
                         handle: job.handle,
                         report: report.clone(),
+                        bound_note: None,
                         is_error,
                         terminal: true,
                     });
