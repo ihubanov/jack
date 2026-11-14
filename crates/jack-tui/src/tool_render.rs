@@ -865,9 +865,10 @@ pub fn card_summary(name: &str, input: &Value) -> String {
 /// is red**. The header carries the call summary, the verdict/duration, the `result` phrase and the
 /// output's line count — the `· N lines` tail the #319 contract pins (the `tui-parity` U6 capture
 /// asserts it on the call row). The phrase is **additive** (#358): it rides between the verdict and
-/// that tail, so a header with no phrase is byte-for-byte the #319 shape. The [`card_hint`] row
-/// beneath it repeats the hidden count with the expand key (#336), so the collapsed block is a
-/// header plus a one-line affordance; expansion adds the body only.
+/// that tail, so a header with no phrase is byte-for-byte the #319 shape. The collapsed block is
+/// this header **alone**: #358 retired the per-row hint that #336 used to draw beneath it, and the
+/// expand key is now advertised once in the footer ([`crate::keymap::Keymap::composer_hints`]), so
+/// expansion adds the body only.
 #[must_use]
 pub fn card_header(
     summary: &str,
@@ -968,9 +969,12 @@ fn bash_test_summary(content: &str) -> Option<String> {
 /// key that reveals them. `key` is the **live** binding's label, so a rebound key is never
 /// mis-advertised (the T-50 rule).
 ///
-/// #358 retired the per-row form of this hint — the expand key is advertised once in the footer,
-/// so a column of collapsed rows no longer repeats it. The text is still the tail of an inline
-/// expansion's remainder row, where the count matters and the key does not need repeating.
+/// #358 retired the per-row form of this hint — the expand key is advertised once in the footer
+/// ([`crate::keymap::Keymap::composer_hints`]), so a column of collapsed rows no longer repeats it.
+/// Nothing draws this row any more, and no production caller remains: the inline expansion's
+/// remainder row names its count **without** a key, because the key is the footer's job. This
+/// function survives so a caller that does want the keyed wording has it, and its unit test pins
+/// the exact text; [`card_remainder`] is the row a failure block actually draws.
 #[must_use]
 pub fn card_hint(hidden: usize, key: &str) -> String {
     format!("\u{2026} +{hidden} lines ({key} to expand)")
