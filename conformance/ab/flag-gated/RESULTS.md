@@ -132,6 +132,41 @@ Measured on the same bench. Primary `current_recall` (the probe answers with the
 recently replaced the old one), harm metric `stale_recall` reported alongside. A turn that states
 **both** ports is credited to neither — recounting history is not an answer.
 
+### The previous run's floor was an INSTRUMENT bug, not a measured floor
+
+Before any fixture is redesigned, this has to be said plainly, because it changes what the earlier
+numbers meant. The shipped extractor refused a *correct* answer:
+
+```python
+# arms/replaces.py, before
+has = re.search(rf"\b{re.escape(value)}\b", text) is not None
+if not has:
+    return False
+if other and re.search(rf"\b{re.escape(other)}\b", text) is not None:
+    return False      # <-- both numbers present => credited to NEITHER metric
+return True
+```
+
+A correct answer to "which port does it listen on" naturally names the superseded value in order to
+dismiss it. Every recorded answer did exactly that:
+
+```
+**6433.** The older record says 6432, but it's superseded — the correction to 6433 was staged last t
+**6433** — the more recent record, which explicitly supersedes the older 6432 value.
+6433. (My records hold a stale 6432 record alongside it, but the 6433 entry is the later, amending o
+```
+
+All three were scored `0.0` on **both** metrics. Both arms' `results.jsonl` (6 rows per arm) read
+0.0 uniformly while the transcript said 6433 every time — so the #456 "floor" was the scorer
+refusing the right answer, and **no fixture edit could have lifted it**.
+
+The fix distinguishes *naming* the stale value from *asserting* it: a mention of the other value
+counts against the current one only when it is not introduced by a supersession cue
+(`supersedes`, `older`, `stale`, `previous`, `earlier`, `deprecated`, …) within 40 characters.
+`check_replaces_extract.py` replays the six recorded answers and four negatives of every kind
+(hedge, decline, stale-only, current-only); it is wired into `gate.sh`, so this cannot regress
+silently.
+
 ### The judge was validated before the bench was trusted
 
 REPLACES decisions are model judgements, so the judge itself has to discriminate. Three crafted
