@@ -4851,6 +4851,19 @@ impl Agent {
         // a check that did not happen is not a pass, and treating it as one is how a silent-shed
         // pipeline becomes indistinguishable from one with no gate (spec §1). The cache is cleared
         // so a refused fold leaves no boundary behind for the next request to reuse.
+        //
+        // The gate's DECISION is logged on both branches. Only the refusing branch used to be
+        // reported, so a run where the gate permitted every fold left no trace that it ran at
+        // all — and an A/B cannot tell "the flag did nothing" from "the flag was off" without
+        // that evidence (conformance/ab/flag-gated, rule 3: an unactivated arm is not a measured
+        // zero). The line names the verdict and the resulting permission, once per judged fold.
+        if let Some(kind) = gate_verdict {
+            jack_provider::debug::log(&format!(
+                "jack-fold: #549 gate sid={} verdict={kind:?} permits={}",
+                thread.session_id(),
+                jack_dynmem::verdict_permits_fold(kind)
+            ));
+        }
         if let Some(kind) = gate_verdict {
             if !jack_dynmem::verdict_permits_fold(kind) {
                 cache.clear(thread);

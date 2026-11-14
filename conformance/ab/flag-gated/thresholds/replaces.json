@@ -1,0 +1,15 @@
+{
+  "issue": 456,
+  "feature": "REPLACES memory supersession",
+  "flag": "JACK_SAGE_REPLACES",
+  "primary": "current_recall",
+  "min_relative_change": 0.1,
+  "min_n": 3,
+  "guards": {},
+  "notes": [
+    "current_recall is the primary claim: with supersession on, the probe answers with the value that most recently replaced the old one.",
+    "stale_recall is the harm this change could cause (deprecating a record that was still the only source), so it is reported alongside. Like #549's cut-context metric it is lower-is-better and is thus not wired as a guard; read the printed row.",
+    "A turn that states BOTH ports is credited to neither metric by the arm module: recounting history is not an answer.",
+    "min_n=3 means the fixture's 3 sessions must all pair; fewer scored pairs is INCONCLUSIVE, not a zero."
+  ]
+}
