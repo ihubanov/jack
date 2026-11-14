@@ -1,0 +1,16 @@
+<BANNER>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+operator@jack ❯ show me the long answer
+[jack] 00:00:00Z
+│ PARITYOK. A long answer is folded at the same row budget a tool result keeps, so one answer row
+│ becomes several rows, and each continuation row opens with the answer gutter rather than restart
+│ ing at column zero.
+[jack] 00:00:00Z
+│ PARITYOK. A long answer is folded at the same row budget a tool result keeps, so one answer row
+│ becomes several rows, and each continuation row opens with the answer gutter rather than restart
+│ ing at column zero.
+[note] Press Ctrl-C again to exit
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+the turn was ended by the verification gate (it blocked the turn twice)
