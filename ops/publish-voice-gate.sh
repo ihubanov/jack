@@ -449,6 +449,44 @@ do_self_test() {
   else bad "duplicate-listed: the second pin did not excuse the second occurrence: $out"; fi
   cp "$tmp/allow-seed" "$tmp/ops/publish-voice-allow.txt"
 
+  # 5d. THE REIMPLEMENTATION TERMS (operator ruling 2026-10-18: `port of`, `clone of`,
+  #     `drop-in`, `compatible with`, `rewrite`). Each MUST red on its provenance sense — this is
+  #     the control that stops a later edit silently dropping a term from DENY — and must NOT red
+  #     on the ordinary-English/idiomatic forms that scoped them, which is why the terms carry
+  #     boundaries rather than being bare.
+  local t4="$tmp/terms"; mkdir -p "$t4"
+  local t_case t_line
+  for t_case in \
+    'submit.rs|//! A direct port of the operator'"'"'s classifier.|port of' \
+    'handle.rs|// the store is a clone of the lead'"'"'s handle|clone of' \
+    'swap.rs|// It stops being a drop-in replacement.|drop-in' \
+    'compat.rs|// The wire shape stays compatible with the node.|compatible with' \
+    'plan.rs|// A rewrite of the whole fold path.|rewrite of' \
+    'from.rs|// The row is rewritten from the recorded range.|rewritten from'
+  do
+    local f="${t_case%%|*}"; local rest="${t_case#*|}"
+    t_line="${rest%%|*}"; local why="${rest##*|}"
+    rm -f "$t4"/*; printf '%s\n' "$t_line" > "$t4/$f"
+    if out="$(run "$t4")"; then bad "term '$why': expected RED, got GREEN"
+    elif printf '%s' "$out" | grep -q "$f:1"; then ok "term '$why' -> RED ($f:1)"
+    else bad "term '$why': RED for the WRONG reason: $out"; fi
+  done
+  # the scoping controls: these are ordinary English / Rust idiom and MUST stay GREEN, or the term
+  # is bare and the gate reds correct product prose.
+  for t_line in \
+    '// this is a report of what changed' \
+    '// one-time import of the legacy rows' \
+    '// every writer shares a transport of the same shape' \
+    '// a session may not rewrite its own evidence log' \
+    '// rewrite the path to the bytes stored here' \
+    '// it was dropped in a later pass'
+  do
+    rm -f "$t4"/*; printf '%s\n' "$t_line" > "$t4/ok.rs"
+    if out="$(run "$t4")"; then ok "scoping: ordinary English stays GREEN: ${t_line:0:52}"
+    else bad "scoping: ordinary English was REDDENED (term is bare): $t_line -> $out"; fi
+  done
+  rm -rf "$t4"
+
   # 6. a denylisted DIRECTORY/name in the path is caught through the file content path
   printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-beast-marker.rs"
   # a path is not content; the gate judges CONTENT. A path-only leak (e.g. crates/jack-beast/) is
