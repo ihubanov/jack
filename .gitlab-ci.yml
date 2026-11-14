@@ -83,6 +83,24 @@ workflow:
     # `schedule` (arm-mrs), `web` (Run pipeline / manual re-run) and `api`.
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
+    # #309: an `api` branch build is DUPLICATE WORK when that branch already has an open MR.
+    # Measured over the 25 finished pipelines before this change (2026-11-14 18:37-20:54Z): 7 were
+    # `api` pipelines and EVERY ONE was a second pipeline for a sha that already had an MR pipeline
+    # — 2410 of 4289 runner-minutes, 56% of all fleet CI time in that window, at 87-467 runner-min
+    # and 63-75 min of wall time each. In all 7 pairs the MR pipeline was created FIRST (+12s to
+    # +72s), so `CI_OPEN_MERGE_REQUESTS` is already populated when the `api` pipeline is created.
+    # This is NOT the #367 race: there the MR does not exist yet at push time, the variable is
+    # empty, and a branch pipeline gets created anyway. Here the MR demonstrably precedes the `api`
+    # trigger, so the variable answers the question it is being asked.
+    #
+    # Nothing that blocks a release is lost. The MR pipeline is the ref that gates a merge, and
+    # main's push pipeline verifies the merged tree; both are untouched. A branch with NO open MR
+    # still gets its `api` pipeline (the rule below), which is why that source is preserved at all.
+    # A lane that deliberately wants a full branch build on a branch that HAS an MR passes an
+    # explicit opt-in in the trigger body, so the capability is disabled by default, not removed:
+    #   POST /projects/13/pipeline  {"ref": "...", "variables": [{"key": "JACK_FORCE_PIPELINE", "value": "true"}]}
+    - if: $CI_PIPELINE_SOURCE == "api" && $CI_OPEN_MERGE_REQUESTS != "" && $JACK_FORCE_PIPELINE != "true"
+      when: never
     - if: $CI_PIPELINE_SOURCE == "api"
     # EVERYTHING ELSE — in particular a PUSH to a non-default branch — creates NO pipeline (#367).
     - when: never
