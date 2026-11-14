@@ -75,6 +75,41 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// number would only delay the close it cannot improve.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// How many bytes of one window are held in memory to hand to the sink (#564).
+///
+/// The drain accumulates every byte the script printed since the last sample, and the soak
+/// measured that at 1 310 775 bytes per window — memory held and re-copied roughly once a second
+/// for output the lead mostly never reads. The bytes past this bound are already on disk at the
+/// job's `output_path` (written before the bound is applied, so the file still holds every byte)
+/// and every rendered window names that path.
+///
+/// The lead only ever reads the HEAD of a window: its fold keeps the first 24 000 chars. This
+/// bound is well above that in any encoding, so no text the model sees is lost.
+///
+/// Measured effect on the #564 soak: **none on RSS growth** (7.32 → 6.98 MiB/min for the byte-
+/// heavy arm, inside run-to-run noise, with the cap demonstrably live at 262 144 bytes/window
+/// against 1 310 775). Bounding the buffer is therefore hardening against a needlessly large
+/// allocation, not the cause of the linear term — which the same soak located in monitor text
+/// retained in conversation history (29.4 MB vs 2.9 MB transcripts between arms).
+const WINDOW_INLINE_MAX_BYTES: usize = 256 * 1024;
+
+/// Append `text` to `buf`, stopping at `max` bytes on a char boundary.
+///
+/// The bytes that do not fit are dropped from the in-memory window only — the log file is
+/// written before this is called, so the job's `output_path` still holds every byte and every
+/// rendered window names it.
+fn push_capped(buf: &mut String, text: &str, max: usize) {
+    let room = max.saturating_sub(buf.len());
+    if room == 0 {
+        return;
+    }
+    let mut cut = room.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    buf.push_str(&text[..cut]);
+}
+
 /// One batch of output, or the script's exit — what a [`MonitorSink`] is handed.
 ///
 /// Mid-stream windows and the terminal event are the **same** type so a sink has one ordering to
@@ -511,19 +546,30 @@ impl Tool for MonitorTool {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
                             // The log is written and flushed per chunk, so a `tail -f` on the
                             // path the tool result names shows what the lead has been told. A log
                             // that could not be created is skipped, never fatal: the script's
-                            // output still reaches the lead through the window.
+                            // output still reaches the lead through the window. The exact bytes
+                            // are written, not a re-encoded copy, so the file is a faithful
+                            // record even across a chunk boundary that splits a character.
                             if let Ok(mut guard) = log.lock() {
                                 if let Some(file) = guard.as_mut() {
-                                    let _ = file.write_all(text.as_bytes());
+                                    let _ = file.write_all(&chunk[..n]);
                                     let _ = file.flush();
                                 }
                             }
                             if let Ok(mut buf) = pending.lock() {
-                                buf.push_str(&text);
+                                // #564: no `into_owned()` per chunk — the common case borrows the
+                                // chunk and appends it straight into the bounded window buffer.
+                                match std::str::from_utf8(&chunk[..n]) {
+                                    Ok(text) => {
+                                        push_capped(&mut buf, text, WINDOW_INLINE_MAX_BYTES)
+                                    }
+                                    Err(_) => {
+                                        let text = String::from_utf8_lossy(&chunk[..n]);
+                                        push_capped(&mut buf, &text, WINDOW_INLINE_MAX_BYTES);
+                                    }
+                                }
                             }
                         }
                     }
@@ -543,11 +589,24 @@ impl Tool for MonitorTool {
         let path = output_path.clone();
         let limit = Duration::from_secs(timeout_secs);
         std::thread::spawn(move || {
+            // #564: `pending` used to be emptied with `std::mem::take`, which hands the grown
+            // buffer to the event and leaves a fresh empty one for the drains to grow again to
+            // the same size — once per window, forever. Taking the buffer to the event and
+            // installing an empty one with the SAME capacity keeps the drains from repeating the
+            // doubling chain, and copies no bytes to do it.
+            //
+            // This is hygiene, not the #564 fix: the same re-soak showed the RSS linear term
+            // unchanged when the buffer was bounded, so the growth is not this allocation.
             let take = |pending: &Arc<Mutex<String>>| -> String {
-                pending
-                    .lock()
-                    .map(|mut buf| std::mem::take(&mut *buf))
-                    .unwrap_or_default()
+                match pending.lock() {
+                    Ok(mut buf) => {
+                        let capacity = buf.capacity();
+                        let window = std::mem::take(&mut *buf);
+                        *buf = String::with_capacity(capacity);
+                        window
+                    }
+                    Err(_) => String::new(),
+                }
             };
             let deadline = Instant::now() + limit;
             let exit = loop {
@@ -785,6 +844,39 @@ fn next_job_id() -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// #564: a window stops growing at the bound, so the per-window buffer cannot be re-grown to
+    /// the full byte volume the script printed.
+    #[test]
+    fn a_window_buffer_stops_at_the_bound() {
+        let mut buf = String::new();
+        for _ in 0..64 {
+            push_capped(&mut buf, &"x".repeat(8192), WINDOW_INLINE_MAX_BYTES);
+        }
+        assert_eq!(buf.len(), WINDOW_INLINE_MAX_BYTES);
+        assert!(
+            buf.capacity() < WINDOW_INLINE_MAX_BYTES * 4,
+            "capacity ran away"
+        );
+    }
+
+    /// A window under the bound is passed through untouched — the `until` loop that prints once
+    /// is the documented pattern and must not be truncated.
+    #[test]
+    fn a_small_window_is_not_truncated() {
+        let mut buf = String::new();
+        push_capped(&mut buf, "ready\n", WINDOW_INLINE_MAX_BYTES);
+        assert_eq!(buf, "ready\n");
+    }
+
+    /// The cut lands on a char boundary, so a multi-byte script line cannot panic the drain. The
+    /// one-byte prefix puts the naive cut mid-character on purpose.
+    #[test]
+    fn the_window_cut_lands_on_a_char_boundary() {
+        let mut buf = String::new();
+        push_capped(&mut buf, &format!("a{}", "\u{20ac}".repeat(10)), 4);
+        assert_eq!(buf, "a\u{20ac}");
+    }
 
     /// A sink that keeps every event, so the assertions read the delivered sequence itself.
     struct Recorder {
