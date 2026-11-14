@@ -4164,9 +4164,20 @@ impl<B: Backend> TuiUi<B> {
             // scrolling here. A pending dialog/rewind is still drawn over it, so a decision the user
             // is mid-answer on is never hidden.
             if transcript_screen {
+                // T-50: the close key comes from the LIVE table, as the footer's `expand` hint
+                // already does. A rebound `toggle-transcript` must be named under its new key,
+                // and an unbound one must not leave a `ctrl+o` on the frame that cannot honour it.
+                let close = self
+                    .keymap
+                    .lock()
+                    .unwrap()
+                    .composer_binding(ComposerKey::ToggleTranscript)
+                    .map_or_else(String::new, |key| {
+                        format!(" \u{b7} {} to close", key.label())
+                    });
                 let block = Block::default()
                     .borders(Borders::ALL)
-                    .title("transcript \u{b7} ctrl+o to close");
+                    .title(format!("transcript{close}"));
                 let inner = block.inner(f.area());
                 // #336: the full-detail view is where a finished tool's output is EXPANDED; the
                 // prompt screen keeps the collapsed header + hint. Expansion is applied here, to a
@@ -4209,11 +4220,26 @@ impl<B: Backend> TuiUi<B> {
             // #319: the expand pager for the last finished tool card. It owns the whole frame (like
             // the transcript pager) so the full output can be read without moving a single chat row;
             // the scroll keys are routed to it while it is open.
-            if let Some(card) = self.card_pager.lock().unwrap().clone() {
-                let block = Block::default().borders(Borders::ALL).title(format!(
-                    "{} \u{b7} output \u{b7} ctrl+g to close",
-                    card.title
-                ));
+            // T-50, as for the transcript pager above: the close key is the live binding of
+            // `toggle-card-pager`, so a rebind renames it and an unbind drops the hint.
+            //
+            // The card is cloned into a local FIRST so the guard is released before `keymap` is
+            // taken: an `if let Some(card) = self.card_pager.lock()…` scrutinee would hold that
+            // guard for the whole block and nest the two mutexes. It also means the keymap lock is
+            // only taken when a pager is actually open, not on every frame.
+            let card = self.card_pager.lock().unwrap().clone();
+            if let Some(card) = card {
+                let card_close = self
+                    .keymap
+                    .lock()
+                    .unwrap()
+                    .composer_binding(ComposerKey::ToggleCardPager)
+                    .map_or_else(String::new, |key| {
+                        format!(" \u{b7} {} to close", key.label())
+                    });
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!("{} \u{b7} output{card_close}", card.title));
                 let body = Paragraph::new(
                     card.lines
                         .iter()
@@ -7522,8 +7548,11 @@ mod tests {
             "prompt screen shows the composer: {prompt:?}"
         );
         assert!(!ui.transcript_screen(), "the prompt screen is the default");
+        // The close hint is now built from the live binding, so absence is asserted on the hint
+        // rather than on a hard-coded key — the fixture line `hello-transcript` would match a bare
+        // `transcript` substring and make this pass for the wrong reason.
         assert!(
-            !prompt.contains("ctrl+o to close"),
+            !prompt.contains("to close"),
             "no transcript title on the prompt screen: {prompt:?}"
         );
 
@@ -7531,8 +7560,8 @@ mod tests {
         assert!(ui.transcript_screen(), "the toggle turns the view on");
         let view = frame(&ui);
         assert!(
-            view.contains("ctrl+o to close"),
-            "the transcript view titles the frame: {view:?}"
+            view.contains("^O to close"),
+            "the transcript view titles the frame with the live key: {view:?}"
         );
         assert!(
             view.contains("hello-transcript"),
@@ -7549,8 +7578,82 @@ mod tests {
             "the toggle turns the view back off"
         );
         assert!(
-            !frame(&ui).contains("ctrl+o to close"),
+            !frame(&ui).contains("to close"),
             "toggling back restores the prompt screen"
+        );
+    }
+
+    /// T-50: both full-frame overlays name their close key from the LIVE table, as the footer's
+    /// `expand` hint and the task/background panels already do. A rebound action is renamed under
+    /// its new key — the overlays used to hard-code `ctrl+o` / `ctrl+g`, so a rebind left a dead
+    /// key on the one screen an operator is trapped in until they find the real one — and an
+    /// unbound one drops the hint rather than promising a key that does nothing.
+    #[tokio::test]
+    async fn both_overlay_close_hints_follow_the_live_binding() {
+        let ui = TuiUi::new(TestBackend::new(80, 20));
+        let mut rebound = crate::keymap::Keymap::defaults();
+        rebound.bind_composer(
+            ComposerKey::ToggleTranscript,
+            Key::parse("ctrl+n").expect("ctrl+n"),
+        );
+        rebound.bind_composer(
+            ComposerKey::ToggleCardPager,
+            Key::parse("ctrl+y").expect("ctrl+y"),
+        );
+        ui.set_keymap(rebound);
+
+        // The transcript overlay.
+        ui.push_line("hello-transcript");
+        ui.toggle_transcript_screen();
+        let view = frame(&ui);
+        assert!(
+            view.contains("transcript \u{b7} ^N to close"),
+            "the transcript title must name the LIVE binding (T-50): {view:?}"
+        );
+        assert!(
+            !view.contains("^O to close"),
+            "the old key must not be advertised after a rebind: {view:?}"
+        );
+        ui.toggle_transcript_screen();
+
+        // The card pager, over a finished call so there is a card to expand.
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "pager1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "seq 1 40"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "pager1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "PAGER_OUT_01\nPAGER_OUT_02\n".into(),
+                data: None,
+            },
+        })
+        .await;
+        ui.toggle_card_pager();
+        assert!(ui.card_pager_open(), "the pager did not open");
+        let text = frame(&ui);
+        assert!(
+            text.contains("\u{b7} ^Y to close"),
+            "the pager title must name the LIVE binding (T-50): {text:?}"
+        );
+        assert!(
+            !text.contains("^G to close"),
+            "the old pager key must not be advertised after a rebind: {text:?}"
+        );
+
+        // Unbound: no close hint at all, rather than a key that cannot close the view.
+        let mut unbound = crate::keymap::Keymap::defaults();
+        unbound.unbind_composer(ComposerKey::ToggleTranscript);
+        unbound.unbind_composer(ComposerKey::ToggleCardPager);
+        ui.set_keymap(unbound);
+        let text = frame(&ui);
+        assert!(
+            !text.contains("to close"),
+            "an unbound close key must drop the hint, not name a dead key (T-50): {text:?}"
         );
     }
 
@@ -7982,7 +8085,7 @@ mod tests {
             "the full-detail view did not expand the call's output: \n{expanded}"
         );
         assert!(
-            expanded.contains("transcript \u{b7} ctrl+o to close"),
+            expanded.contains("transcript \u{b7} ^O to close"),
             "the expanded rows are the full-screen transcript view: \n{expanded}"
         );
         // ...and toggling it off re-collapses the block, without having mutated the transcript.
@@ -8166,7 +8269,7 @@ mod tests {
         assert!(ui.card_pager_open(), "ctrl+g opens the last card");
         let text = frame(&ui);
         assert!(
-            text.contains("output \u{b7} ctrl+g to close"),
+            text.contains("output \u{b7} ^G to close"),
             "the pager titles itself: \n{text}"
         );
         assert!(

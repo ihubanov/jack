@@ -2572,14 +2572,14 @@ fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
         sess.grid_text()
     );
     assert!(
-        !sess.grid_text().contains("ctrl+o to close"),
+        !sess.grid_text().contains("^O to close"),
         "the transcript view is up before it was toggled on:\n{}",
         sess.grid_text()
     );
     // ctrl+o → the full-screen transcript view: its title appears, the composer is gone.
     sess.send(&[0x0f]); // Ctrl+O
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
         "ctrl+o did not open the full-screen transcript view (T-44):\n{}",
         sess.grid_text()
     );
@@ -2596,7 +2596,7 @@ fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
         sess.grid_text()
     );
     assert!(
-        !sess.grid_text().contains("ctrl+o to close"),
+        !sess.grid_text().contains("^O to close"),
         "the transcript view is still up after toggling off:\n{}",
         sess.grid_text()
     );
@@ -6016,7 +6016,7 @@ fn gate52_tool_results_render_per_kind() {
     // both the same way.
     sess.send(&[0x0f]); // Ctrl+O
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
         "the full-detail view did not open (#358):\n{}",
         sess.grid_text()
     );
@@ -8704,7 +8704,7 @@ fn gate60_tool_output_collapses_and_keeps_failures_visible() {
     //    re-collapses it.
     sess.send(&[0x0f]); // Ctrl+O — the full-detail transcript view
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
         "the full-detail view did not open (#336):\n{}",
         sess.grid_text()
     );
@@ -8822,7 +8822,7 @@ fn gate67_prompt_runs_collapse_to_one_pill() {
     // Ctrl+O opens the full-detail transcript; the run expands IN PLACE into its per-call headers.
     sess.send(&[0x0f]); // Ctrl+O
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
         "the full-detail view did not open (#358):\n{}",
         sess.grid_text()
     );
@@ -8966,7 +8966,7 @@ fn gate69_ctrl_o_expands_everything_once() {
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
-            g.contains("ctrl+o to close") && g.contains(a) && g.contains("echo GLOBAL_TOOL")
+            g.contains("^O to close") && g.contains(a) && g.contains("echo GLOBAL_TOOL")
         }),
         "Ctrl+O did not expand BOTH the reasoning and the tool run (#358):\n{}",
         sess.grid_text()
@@ -8978,7 +8978,7 @@ fn gate69_ctrl_o_expands_everything_once() {
         sess.wait_until(|s| {
             let g = s.grid_text();
             s.composer_row_index().is_some()
-                && !g.contains("ctrl+o to close")
+                && !g.contains("^O to close")
                 && g.contains("thought")
                 && !g.contains(&a)
         }),
@@ -9326,7 +9326,7 @@ fn gate76_a_failed_call_is_visible_on_the_collapsed_run_summary() {
     // the collapsed run above a fold rather than a run whose output never rendered.
     sess.send(&[0x0f]); // Ctrl+O — the full-detail view
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        sess.wait_until(|s| s.grid_text().contains("^O to close")),
         "the full-detail view did not open (#358):\n{}",
         sess.grid_text()
     );
