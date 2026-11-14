@@ -402,6 +402,18 @@ gap, not a silent claim. Attribution is by exact content because the queue carri
 so an older held row whose text is identical would also match — and a verdict the node has not
 stored yet when the turn ends is indistinguishable from committed.
 
+**An unjudged hold is not pending consensus (#503).** When the node's local judge cannot answer —
+its model is still loading after an in-place upgrade, or the runtime is unavailable — SAGE records
+an abstaining hold whose reason is `held for review: judge unavailable` instead of a verdict, and
+it does **not** re-ask the judge: the stored abstain is cached under the judge version, so only an
+operator decision (`/review accept|reject`) or a judge-version change resolves the row. The
+turn-end receipt therefore splits the held case: a row carrying that unavailable reason is
+reported as **NOT JUDGED** (`unjudged=N`, held apart from `held`), with the judge's own failure
+quoted, while a row the judge actually scored keeps `pending consensus at read-back`. The
+classification comes from the review queue's per-row `reason`; the startup probe's synthetic
+`judge unavailable: …` is used only when the queue cannot be read, so a hold the judge settled
+later in the same session is never mislabelled as unjudged.
+
 ## 5. Junk must never be accepted
 
 The gate holds in `[0.5, 0.9)`, rejects below `0.5` (irreversibly) and accepts at `>= 0.9`.

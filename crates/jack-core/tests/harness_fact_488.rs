@@ -87,6 +87,7 @@ impl MemorySink for FactStagingSink {
             dropped: if verified { 0 } else { drained.len() },
             held: 0,
             held_verdicts: Vec::new(),
+            unjudged: 0,
         })
     }
 }
