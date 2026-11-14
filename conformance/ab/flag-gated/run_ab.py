@@ -1216,6 +1216,20 @@ def decide(rows, thresholds):
         g = next((r for r in rows if r["metric"] == name), None)
         if g is None or g["treatment_mean"] is None:
             guard_failures.append(f"guard {name}: not measured")
+            continue
+        # A guard bounds the TREATMENT mean. A bare number is a LOWER bound, which is the right
+        # shape for a higher-is-better metric. A lower-is-better metric needs an upper bound
+        # instead, spelled {"max": N}: `stale_recall` guards the harm of arm B recalling a
+        # superseded value, so the bound is "B must not exceed this". Comparing it against a
+        # floor would enforce the inverse of that harm, and a floor of 0.0 can never fire.
+        if isinstance(need, dict):
+            cap = need.get("max")
+            if cap is None:
+                guard_failures.append(f"guard {name}: spec {need!r} names no bound")
+            elif g["treatment_mean"] > cap:
+                guard_failures.append(
+                    f"guard {name}: B mean {g['treatment_mean']:.4f} > allowed max {cap}"
+                )
         elif g["treatment_mean"] < need:
             guard_failures.append(
                 f"guard {name}: B mean {g['treatment_mean']:.4f} < required {need}"
