@@ -1596,7 +1596,7 @@ feature-live-transport:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
@@ -1606,6 +1606,16 @@ feature-live-transport:
         # The held-session acceptance (#96) drives the real `jack` binary against a local
         # mock gateway — it needs the live transport compiled in, so it EXECUTES here.
         cargo test  -p jack-cli --features live-transport
+        # #566: the judge's HTTP arm must never wedge a turn. `crates/jack-dynmem/**/*` is in this
+        # job's `changes:` for exactly this reason — before it was added, dynmem's live-transport
+        # tests ran in NO job: the required `test` job builds the workspace without this feature, so
+        # a `#![cfg(feature = "live-transport")]` file compiled to zero tests and every pipeline
+        # reported it green (the vacuous-pass class #330 exists to stop). The loopback judge needs no
+        # model, no network and no `hunch.pyz`.
+        cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
+        # #566 regression: a judge whose request capture blocks must not wedge the caller. The
+        # case sets the process-global `JACK_JUDGE_CAPTURE` to a FIFO, so it runs serially.
+        cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
       else
         echo "live-transport feature not declared yet — skipping"
       fi

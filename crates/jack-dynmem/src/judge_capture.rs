@@ -109,28 +109,105 @@ pub fn request_record(id: Option<u64>, body: &Map<String, Value>) -> Value {
     Value::Object(record)
 }
 
-/// Append one request record to `path`, capped at [`MAX_CAPTURE_BYTES`], fail-open.
+/// Queue one request record for the background writer, fail-open.
 ///
 /// A `None` path (capture off) does no I/O at all. Parent directories are created for a path that
-/// does not exist yet; any failure — an unwritable path, a serialisation error, a full disk — is
+/// does not exist yet; any failure — an unwritable path, a full disk, a queue that is full — is
 /// ignored, because a diagnostic must never affect a turn.
+///
+/// The record is **handed to another thread**, not written here: see [`capture_writer`].
 pub fn append(path: Option<&Path>, record: &Value) {
     let Some(path) = path else {
         return;
     };
-    append_capped(path, record, MAX_CAPTURE_BYTES);
+    // `try_send`, never `send`: when the writer is parked on a bad path the queue fills and this
+    // record is dropped. A capture record is worth losing; a turn is not.
+    if capture_writer()
+        .try_send((path.to_path_buf(), record.clone()))
+        .is_ok()
+    {
+        #[cfg(test)]
+        CAPTURE_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
-/// [`append`] with an explicit ceiling, so the cap is testable with a handful of bytes. The check
-/// and the write run under one process-wide lock: the file is a hard ceiling, not a target.
+/// Test-only counters behind [`flush`]: records handed to the writer, and records the writer has
+/// finished with. `WRITTEN` is bumped only after the write completes, so a reader that waits for it
+/// sees a complete line.
+#[cfg(test)]
+static CAPTURE_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static CAPTURE_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Block until every record handed to the writer so far has been written (or 5 s elapse, so a
+/// genuinely wedged writer fails a test instead of hanging it).
+///
+/// Needed because [`append`] is a handoff: a test that reads the capture file right after calling it
+/// would race the writer thread. Test-only — production code never waits on the capture.
+#[cfg(test)]
+pub(crate) fn flush() {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while CAPTURE_WRITTEN.load(Ordering::Relaxed) < CAPTURE_QUEUED.load(Ordering::Relaxed) {
+        if std::time::Instant::now() > deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// How many records may be waiting for the background writer before new ones are dropped. The
+/// capture is a diagnostic, so a full queue drops rather than grows without bound.
+const CAPTURE_QUEUE: usize = 64;
+
+/// The one background writer thread and its queue.
+///
+/// #566 — why the write cannot happen on the caller's thread. [`append`] is **blocking file I/O**
+/// and [`crate::judge::judge_yes_no`] is `async`, so calling it from inside that future put a
+/// blocking syscall on the async runtime. A task parked in a syscall never polls, so *nothing* on
+/// that runtime advances: the judge's reply sits unread in the socket and no tokio timer can fire —
+/// the reported pair of symptoms from one cause. Measured directly on the Jetson: with
+/// `JACK_JUDGE_CAPTURE` pointed at a FIFO (so `open(2)` blocks with no reader) the caller hung for
+/// the full 10 s watchdog. Moving the write to `spawn_blocking` with a `tokio::time::timeout` did
+/// **not** rescue it — the caller was still parked when the watchdog fired, because the timer also
+/// needs the runtime to be driven.
+///
+/// So the caller hands the record to this dedicated OS thread and never waits: [`append`] only
+/// copies it into a bounded queue. A capture must never affect a turn — not its latency, not its
+/// success — and the writer may block on a bad path while every judge call proceeds.
+fn capture_writer() -> &'static std::sync::mpsc::SyncSender<(PathBuf, Value)> {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(PathBuf, Value)>> =
+        std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, Value)>(CAPTURE_QUEUE);
+        let _ = std::thread::Builder::new()
+            .name("jack-judge-capture".to_string())
+            .spawn(move || {
+                // A path that blocks (FIFO, hung mount) parks THIS thread alone; the queue then
+                // fills and later records are dropped by `try_send`.
+                for (path, record) in rx {
+                    append_capped(&path, &record, MAX_CAPTURE_BYTES);
+                    // Bumped only AFTER the write completes, so `flush` implies a complete line.
+                    #[cfg(test)]
+                    CAPTURE_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        tx
+    })
+}
+
+/// [`append`] with an explicit ceiling, so the cap is testable with a handful of bytes.
+///
+/// This runs on the background writer thread ([`capture_writer`]), never on a caller's thread, so
+/// the blocking `open`/`write` here cannot stall a turn.
 pub(crate) fn append_capped(path: &Path, record: &Value, cap: u64) {
     let Ok(mut line) = serde_json::to_string(record) else {
         return;
     };
     line.push('\n');
-    let _guard = APPEND_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Reject anything that cannot fit BEFORE opening: `open` would otherwise create an empty file
+    // for a record that is then dropped, and "never written past the cap" would become "written as
+    // an empty file".
     let current = std::fs::metadata(path).map_or(0, |meta| meta.len());
     let next = current.saturating_add(line.len() as u64);
     if current >= cap || next > cap {
@@ -139,13 +216,22 @@ pub(crate) fn append_capped(path: &Path, record: &Value, cap: u64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    // `open` is the call that can BLOCK — a FIFO with no reader parks here indefinitely, and so
+    // does a hung network mount. It is safe to block here only because this is the writer thread.
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    else {
+        return;
+    };
+    // In production only the writer thread reaches this, so the lock is not load-bearing for the
+    // cap; it is kept because unit tests call `append_capped` directly and could otherwise
+    // interleave with a queued record for the same path.
+    let _guard = APPEND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = file.write_all(line.as_bytes());
 }
 
 #[cfg(test)]
@@ -242,6 +328,20 @@ mod tests {
         assert_eq!(without_id["context"]["turn"], "build the table");
     }
 
+    /// Wait (briefly) for `path` to hold `want` lines. The write is handed to the background writer
+    /// thread, so a read immediately after [`append`] would otherwise race it — the wait is on the
+    /// handoff being *processed*, not on a fixed sleep.
+    fn wait_for_lines(path: &Path, want: usize) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.lines().count() >= want || std::time::Instant::now() > deadline {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn each_request_is_one_json_line() {
         let dir = scratch("lines");
@@ -249,7 +349,7 @@ mod tests {
         append(Some(&path), &request_record(Some(1), &body()));
         append(Some(&path), &request_record(Some(2), &body()));
 
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = wait_for_lines(&path, 2);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines.len(),
