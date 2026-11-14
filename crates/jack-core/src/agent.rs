@@ -552,6 +552,37 @@ const EMPTY_CAP_RETRY: &str = "[output-cap] Your last turn reached the output to
      hidden reasoning and produced no visible text. Answer now — keep the thinking short and write \
      the answer the user is waiting for.";
 
+/// #564: how many windows of ONE monitor stay verbatim in the lead's history.
+///
+/// A monitor deposits a window every sample interval for as long as it runs, and each one is folded
+/// to [`ReportFold::max_chars`] and then kept in the conversation **forever**. The soak measured
+/// what that costs: two arms with the same window count and the same non-monitor content differed
+/// only in the bytes their windows carried, and their transcripts came out 29.4 MB vs 2.9 MB —
+/// 28.3 MB of it monitor text, across 4 561 requests, so the cost is re-paid per request rather
+/// than once.
+///
+/// N is small on purpose. A live watch is followed by its **latest** output, and everything a
+/// window no longer carries is already on disk at the path every window names — so an older window
+/// is replaced by a one-line digest that names the count and the log. That keeps the history bounded
+/// without making the model answer from silently cut information: the digest says it is a digest and
+/// says where the real output is.
+const MONITOR_WINDOWS_KEPT: usize = 3;
+
+/// The prefix that identifies a monitor window's text block in the lead's history (#564).
+///
+/// Must stay in step with `monitor_relay::render`, which is the only writer of this shape.
+const MONITOR_WINDOW_PREFIX: &str = "[monitor \"";
+
+/// The prefix of a **folded** window's one-line digest (#564). Deliberately not
+/// [`MONITOR_WINDOW_PREFIX`], so a digest is never mistaken for a real window — which is what makes
+/// [`bound_monitor_windows`] idempotent across turns.
+const MONITOR_DIGEST_PREFIX: &str = "[monitor-digest \"";
+
+/// The line `monitor_relay::render` writes **last** in every window, naming the log that holds the
+/// complete output. It is what terminates a window's range in [`monitor_window_spans`], and it is
+/// what a digest carries forward so an evicted window is still reachable on disk.
+const MONITOR_FULL_OUTPUT_TAG: &str = "full output: ";
+
 /// #398: the one-shot continuation injected when a reply spelled a tool call as **markup** in the
 /// plain-text channel and the markup could not be parsed. The fragment is already stripped before
 /// this point (it is never stored as text); the model is asked once to re-issue the call through
@@ -2594,6 +2625,11 @@ impl Agent {
                     None => text,
                 });
             }
+            // #564: a live monitor deposits a window per sample interval and every one used to stay
+            // in the history for the rest of the session, re-sent with every later request. Bound it
+            // here — the same seam the deposits arrive at — so the history stops growing with the
+            // watched script's output rather than with the conversation.
+            bound_monitor_windows(&mut messages);
             // #252 / #332: peek the queued-user-prompt channel at the SAME seam, so a prompt typed
             // into a busy REPL surfaces at the next tool round even when it carries no id. The
             // insertion marks it delivered; the REPL decides later whether a follow-up turn runs.
@@ -6116,6 +6152,130 @@ pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
         .collect()
 }
 
+/// #564: keep only the last [`MONITOR_WINDOWS_KEPT`] windows of each monitor verbatim in the lead's
+/// history, and fold every older one to a single-line digest.
+///
+/// Runs over the whole history, not just the new deposit, because the windows that cost the most are
+/// the ones that have been sitting there for an hour. A window is identified by the `[monitor "`
+/// prefix `monitor_relay::render` writes; the monitor it belongs to is the description on its first
+/// line, so two concurrent watches each keep their own last N rather than competing for one budget.
+///
+/// The digest keeps the two things the model needs from an evicted window: WHICH watch it was, and
+/// where the complete output lives. A digest is never re-digested — it starts with
+/// [`MONITOR_DIGEST_PREFIX`], not [`MONITOR_WINDOW_PREFIX`] — so this is idempotent across the many
+/// turns a live watch spans.
+///
+/// History is rewritten in place. The transcript on disk is not touched here: a resumed session
+/// rebuilds its history from the same deposits, and re-running this over it converges on the same
+/// bounded form.
+fn bound_monitor_windows(messages: &mut [Message]) {
+    // One pass to find every window segment, grouped by the monitor it belongs to, in history order.
+    let mut by_monitor: std::collections::BTreeMap<String, Vec<(usize, usize, usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (message_ix, message) in messages.iter().enumerate() {
+        for (block_ix, block) in message.content.iter().enumerate() {
+            let ContentBlock::Text { text } = block else {
+                continue;
+            };
+            for (start, end) in monitor_window_spans(text) {
+                if let Some(description) = monitor_window_description(&text[start..end]) {
+                    by_monitor
+                        .entry(description.to_string())
+                        .or_default()
+                        .push((message_ix, block_ix, start, end));
+                }
+            }
+        }
+    }
+    // Evict all but the last N of each monitor, then apply the replacements per block.
+    let mut replacements: std::collections::BTreeMap<(usize, usize), Vec<(usize, usize, String)>> =
+        std::collections::BTreeMap::new();
+    for (_, spans) in by_monitor {
+        let keep_from = spans.len().saturating_sub(MONITOR_WINDOWS_KEPT);
+        for &(message_ix, block_ix, start, end) in &spans[..keep_from] {
+            let ContentBlock::Text { text } = &messages[message_ix].content[block_ix] else {
+                continue;
+            };
+            let segment = &text[start..end];
+            let description = monitor_window_description(segment)
+                .unwrap_or("monitor")
+                .to_string();
+            let path = monitor_window_path(segment).unwrap_or("(path unknown)");
+            let digest = format!(
+                "{MONITOR_DIGEST_PREFIX}{description}\"] window elided to bound the history \
+                 (only the last {MONITOR_WINDOWS_KEPT} are kept verbatim); full output: {path}"
+            );
+            replacements
+                .entry((message_ix, block_ix))
+                .or_default()
+                .push((start, end, digest));
+        }
+    }
+    for ((message_ix, block_ix), mut edits) in replacements {
+        let ContentBlock::Text { text } = &mut messages[message_ix].content[block_ix] else {
+            continue;
+        };
+        edits.sort_by_key(|(start, _, _)| *start);
+        for (start, end, digest) in edits.into_iter().rev() {
+            text.replace_range(start..end, &digest);
+        }
+    }
+}
+
+/// The `[start, end)` byte ranges of the monitor windows inside one text block (#564).
+///
+/// A window begins at a `[monitor "` prefix that is either the first thing in the block or the start
+/// of a line, and ends at the end of the `full output:` line that `monitor_relay::render` always
+/// writes LAST in a window.
+///
+/// The end is that line, deliberately not "the next `[monitor \"`": each window in the history is
+/// wrapped by its own fold header (`[background subagent …]`) and joined to the next by a blank line,
+/// so terminating at the next prefix would swallow the following window's attribution line and leave
+/// the history with an orphan header. It would also put that next prefix at a non-line-start, where a
+/// later pass stops recognising the window at all — so the bound would silently stop applying.
+///
+/// Bodies are opaque: a window's output may contain blank lines or even its own text, which is why
+/// the terminator is the render-written `full output:` line rather than a blank line.
+fn monitor_window_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(MONITOR_WINDOW_PREFIX) {
+        let start = from + found;
+        if start != 0 && bytes[start - 1] != b'\n' {
+            from = start + MONITOR_WINDOW_PREFIX.len();
+            continue;
+        }
+        // The window runs to the end of the FIRST `full output:` line after its prefix: `render`
+        // writes exactly one, and it is the last line of the window.
+        let Some(rel) = text[start..].find(MONITOR_FULL_OUTPUT_TAG) else {
+            // No path line — not a shape `render` produces, so leave it alone rather than cut blind.
+            break;
+        };
+        let tag_at = start + rel + MONITOR_FULL_OUTPUT_TAG.len();
+        let end = text[tag_at..]
+            .find('\n')
+            .map_or(text.len(), |nl| tag_at + nl);
+        spans.push((start, end));
+        from = end;
+    }
+    spans
+}
+
+/// The monitor description on a window's first line — the key two windows are grouped by (#564).
+fn monitor_window_description(window: &str) -> Option<&str> {
+    let rest = window.strip_prefix(MONITOR_WINDOW_PREFIX)?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// The `full output:` path a window names, so a digest can still reach the whole log (#564).
+fn monitor_window_path(window: &str) -> Option<&str> {
+    window
+        .rfind("full output: ")
+        .map(|at| window[at + "full output: ".len()..].trim())
+}
+
 /// #383: the reports `log` holds for spawns the restored `messages` still owe — the spawns this
 /// transcript recorded whose report never folded back, filtered to those that finished.
 ///
@@ -7182,6 +7342,148 @@ mod tests {
         let token = crate::tasks::CancelToken::new();
         token.cancel();
         token
+    }
+
+    /// One monitor window in the exact shape `monitor_relay::render` writes it (#564).
+    fn window_for(description: &str, body: &str, log: &str) -> String {
+        format!("[monitor \"{description}\" output]\n{body}\nfull output: {log}")
+    }
+
+    /// The same, for the single-watch tests.
+    fn window(body: &str, log: &str) -> String {
+        window_for("watch", body, log)
+    }
+
+    /// A history message holding `windows`, joined the way `fold_background_reports` joins reports.
+    fn history_of(windows: &[String]) -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: windows.join("\n\n"),
+            }],
+            is_meta: true,
+        }]
+    }
+
+    fn only_text(messages: &[Message]) -> &str {
+        match &messages[0].content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("expected a text block, got {other:?}"),
+        }
+    }
+
+    /// #564: one monitor's history keeps only its last `MONITOR_WINDOWS_KEPT` windows whole and
+    /// folds every older one to a single-line digest that still names the full log.
+    #[test]
+    fn only_the_last_monitor_windows_stay_verbatim() {
+        let windows: Vec<String> = (1..=6)
+            .map(|n| window(&format!("bodynum{n}marker"), "/tmp/watch.log"))
+            .collect();
+        let mut messages = history_of(&windows);
+
+        bound_monitor_windows(&mut messages);
+        let text = only_text(&messages);
+
+        assert_eq!(
+            text.matches(MONITOR_WINDOW_PREFIX).count(),
+            MONITOR_WINDOWS_KEPT,
+            "only N windows stay whole: {text}"
+        );
+        assert_eq!(
+            text.matches(MONITOR_DIGEST_PREFIX).count(),
+            6 - MONITOR_WINDOWS_KEPT,
+            "every older window became a digest: {text}"
+        );
+        assert!(
+            text.contains("bodynum6marker"),
+            "the newest window survives byte for byte: {text}"
+        );
+        assert!(
+            !text.contains("bodynum1marker"),
+            "the oldest body is evicted: {text}"
+        );
+        assert!(
+            text.contains("full output: /tmp/watch.log"),
+            "the log holding the evicted output is still named: {text}"
+        );
+    }
+
+    /// #564: a live watch spans many turns, and this pass re-runs at each one — so re-running it over
+    /// its own output must be a no-op, never a second round of digestion.
+    #[test]
+    fn the_bound_is_idempotent_across_turns() {
+        let windows: Vec<String> = (1..=6)
+            .map(|n| window(&format!("bodynum{n}marker"), "/tmp/watch.log"))
+            .collect();
+        let mut messages = history_of(&windows);
+
+        bound_monitor_windows(&mut messages);
+        let once = only_text(&messages).to_string();
+        bound_monitor_windows(&mut messages);
+
+        assert_eq!(
+            only_text(&messages),
+            once,
+            "the second pass changed nothing"
+        );
+        assert_eq!(
+            once.matches(MONITOR_DIGEST_PREFIX).count(),
+            6 - MONITOR_WINDOWS_KEPT,
+            "digests are not re-digested: {once}"
+        );
+    }
+
+    /// #564: two concurrent watches each keep their own last N windows — the bound is per monitor,
+    /// not one shared budget that one chatty watch could consume.
+    #[test]
+    fn each_monitor_keeps_its_own_last_windows() {
+        let mut windows: Vec<String> = Vec::new();
+        for n in 1..=5 {
+            windows.push(window_for("alpha", &format!("alphabody{n}"), "/tmp/a.log"));
+            windows.push(window_for("beta", &format!("betabody{n}"), "/tmp/b.log"));
+        }
+        let mut messages = history_of(&windows);
+
+        bound_monitor_windows(&mut messages);
+        let text = only_text(&messages);
+
+        assert_eq!(
+            text.matches(MONITOR_WINDOW_PREFIX).count(),
+            MONITOR_WINDOWS_KEPT * 2,
+            "each monitor keeps N: {text}"
+        );
+        for newest in ["alphabody5", "betabody5", "alphabody4", "betabody4"] {
+            assert!(
+                text.contains(newest),
+                "{newest} is recent enough to keep: {text}"
+            );
+        }
+        for oldest in ["alphabody1", "betabody1"] {
+            assert!(!text.contains(oldest), "{oldest} is evicted: {text}");
+        }
+    }
+
+    /// #564: the terminator is the `full output:` line, so a body that contains blank lines — which a
+    /// real window's output routinely does — cannot end the range early and leave junk behind.
+    #[test]
+    fn a_body_with_blank_lines_is_still_one_window() {
+        let windows: Vec<String> = (1..=5)
+            .map(|n| window(&format!("first{n}\n\nafter{}-blank", n), "/tmp/watch.log"))
+            .collect();
+        let mut messages = history_of(&windows);
+
+        bound_monitor_windows(&mut messages);
+        let text = only_text(&messages);
+
+        assert_eq!(
+            text.matches(MONITOR_WINDOW_PREFIX).count(),
+            MONITOR_WINDOWS_KEPT,
+            "each window read as one unit: {text}"
+        );
+        assert!(
+            !text.contains("after1-blank"),
+            "an evicted body's tail is gone too, not left dangling: {text}"
+        );
     }
 
     /// #313 follow-up: the default output cap is the pinned capture's `32000`, not `4096`. A
