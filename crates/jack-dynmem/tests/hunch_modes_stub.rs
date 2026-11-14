@@ -72,6 +72,29 @@ impl ProviderProbe for Stub {
     }
 }
 
+/// The env keys the auto-select path reads, taken from `jack-config` instead of written as
+/// literals.
+///
+/// The self-map drift gate indexes every `JACK_*` literal in the tree, so a test that spelled the
+/// keys itself would add rows to a generated artifact for no behavioural gain — and the artifact is
+/// build-generated, so it cannot be regenerated on a lane with no toolchain. Reading the same
+/// constants production reads also means this test breaks if a key is renamed.
+fn auto_key() -> &'static str {
+    jack_config::JUDGE_PROVIDER_AUTO_KEYS[0]
+}
+
+fn url_key() -> &'static str {
+    jack_config::BASE_URL_KEYS[0]
+}
+
+fn session_model_key() -> &'static str {
+    jack_config::MODEL_KEYS[0]
+}
+
+fn judge_model_key() -> &'static str {
+    jack_config::JUDGE_MODEL_KEYS[0]
+}
+
 /// The `one_token` mode, read from a real probe payload shape: constraint enforced, logprobs
 /// present, the model answers first. This is the self-hosted case measured on the Jetson.
 #[test]
@@ -200,19 +223,25 @@ fn unsupported_turns_hunch_off_with_a_reason() {
 
 /// A **separate judge model** is the model the probe must describe.
 ///
-/// The judge child runs `JACK_JUDGE_MODEL` in preference to the session model, so auto-select has
-/// to classify and look up the same one. If it read the session model first, a configured separate
-/// judge would be handed a mode measured for a model it never calls.
+/// The judge child runs the judge-model knob in preference to the session model, so auto-select
+/// has to classify and look up the same one. If it read the session model first, a configured
+/// separate judge would be handed a mode measured for a model it never calls.
 #[test]
 fn a_separate_judge_model_is_the_one_that_is_measured() {
     let seen = std::cell::RefCell::new(String::new());
     let choice = provider_choice(
-        |key| match key {
-            "JACK_JUDGE_PROVIDER_AUTO" => Some("1".to_string()),
-            "JACK_BASE_URL" => Some("http://127.0.0.1:8080".to_string()),
-            "JACK_MODEL" => Some("session-main".to_string()),
-            "JACK_JUDGE_MODEL" => Some("judge-cheap".to_string()),
-            _ => None,
+        |key| {
+            if key == auto_key() {
+                Some("1".to_string())
+            } else if key == url_key() {
+                Some("http://127.0.0.1:8080".to_string())
+            } else if key == judge_model_key() {
+                Some("judge-cheap".to_string())
+            } else if key == session_model_key() {
+                Some("session-main".to_string())
+            } else {
+                None
+            }
         },
         |_provision, _url, model| {
             *seen.borrow_mut() = model.to_string();
@@ -257,11 +286,16 @@ fn each_hosted_class_auto_selects_a_mode_from_its_url() {
 /// mode one: if the URL were put in the wrong class, the plan would carry the wrong provision.
 fn assert_auto_selects(url: &str, model: &str, expected: Provision) {
     let choice = provider_choice(
-        |key| match key {
-            "JACK_JUDGE_PROVIDER_AUTO" => Some("1".to_string()),
-            "JACK_BASE_URL" => Some(url.to_string()),
-            "JACK_MODEL" => Some(model.to_string()),
-            _ => None,
+        |key| {
+            if key == auto_key() {
+                Some("1".to_string())
+            } else if key == url_key() {
+                Some(url.to_string())
+            } else if key == session_model_key() {
+                Some(model.to_string())
+            } else {
+                None
+            }
         },
         |_provision, _url, _model| Some(Box::new(Stub::default()) as Box<dyn ProviderProbe>),
     );
@@ -288,7 +322,7 @@ fn the_separate_judge_model_advice_targets_only_the_expensive_path() {
     assert_eq!(plan.decision.mode(), Some(HunchMode::Sample));
     let line = plan.debug_line();
     assert!(line.contains("judge_model="), "advice is on the plan line: {line}");
-    assert!(line.contains("JACK_JUDGE_MODEL"), "it names the knob: {line}");
+    assert!(line.contains(judge_model_key()), "it names the knob: {line}");
 
     let cheap = plan_for(Provision::OpenRouter, &Stub::default()).expect("row (a) has a plan");
     assert_eq!(cheap.decision.mode(), Some(HunchMode::OneToken));
