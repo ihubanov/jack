@@ -142,10 +142,14 @@ command line: it goes into a mode-600 curl `-K` config that is removed at proces
 
 ## Wiring
 
-`ops/ci-watch.py --self-test` needs a CI job line. `.gitlab-ci.yml` is Architect-owned, so that is
-an explicit item on issue #477 assigned to `jack-architect`, not a sentence in an MR description.
-Until it lands the self-test runs where it is invoked (this MR ran it by hand; its output is quoted
-in the MR), and the fixtures below are the recorded evidence.
+The self-test is wired into CI and runs on every pipeline that reaches it. It landed with
+`970f360f` as its own `ci-watch-selftest` job (stage `lint`, `before_script: []`, compiles nothing);
+on main pipeline 10023 that job passed in 326 s. It is now a STEP of the merged `lint-gates` job,
+which is still stage `lint`, still blocking, still `before_script: []` — the job name changed and the
+gate did not (#309: the six always-run lint gates cost 24.4 runner-min for 161 s of work, 74 % of it
+per-job runner overhead, so they share one job and pay that overhead once). Because `ops/ci-watch.py`
+is the thing that reports a red, its own self-test goes first, ahead of the live watch it is trusted
+to drive.
 
 ## Why the merged fix stayed invisible: the plugin cache is keyed by version
 
