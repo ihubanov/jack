@@ -490,6 +490,10 @@
           "path": "crates/jack-config/src/lib.rs"
         },
         {
+          "name": "JACK_JUDGE_CAPTURE",
+          "path": "crates/jack-dynmem/tests/judge_blocking.rs"
+        },
+        {
           "name": "JACK_JUDGE_CHILD",
           "path": "crates/jack-config/src/lib.rs"
         },
