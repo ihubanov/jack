@@ -21,7 +21,7 @@
 use jack_dynmem::{
     choose_mode, choose_provider, env_fragments, plan_for, provider_choice, ChatUrlShape,
     HunchMode, JudgeDecision, Measured, ProbeResult, ProviderChoice, ProviderProbe, Provision,
-    HUNCH_CONSTRAINED_ENV, HUNCH_MAX_TOP_LOGPROBS_ENV,
+    HUNCH_CONSTRAINED_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV,
 };
 
 /// A hand-built measurement, so a test can state one capability at a time instead of writing a
@@ -128,7 +128,7 @@ fn one_token_is_selected_from_a_constraint_enforcing_payload() {
     let fragments = env_fragments(&plan.decision);
     assert_eq!(
         fragments,
-        vec![(HUNCH_MAX_TOP_LOGPROBS_ENV, "20".to_string())]
+        vec![(HUNCH_MAX_TOP_LOGPROPS_ENV, "20".to_string())]
     );
 }
 
