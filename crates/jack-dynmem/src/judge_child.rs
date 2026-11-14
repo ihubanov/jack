@@ -1425,6 +1425,9 @@ done"#
         let dir = temp_dir("capture-record");
         let path = dir.join("cap.jsonl");
         crate::judge_capture::append(Some(&path), &record);
+        // `append` hands the record to the capture writer thread (#566), so wait for it to land
+        // rather than racing it.
+        crate::judge_capture::flush();
         let text = std::fs::read_to_string(&path).unwrap();
         let line: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(line["id"], 7, "one JSON object per line: {text:?}");

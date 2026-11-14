@@ -557,8 +557,17 @@ impl ThreadJudge for HttpThreadJudge {
 #[cfg(feature = "live-transport")]
 struct LiveTransport {
     cfg: JudgeConfig,
-    rt: Option<tokio::runtime::Runtime>,
+    rt: Option<Arc<tokio::runtime::Runtime>>,
 }
+
+/// Extra time the caller allows above `timeout_ms` before it stops waiting (#566).
+///
+/// The judged work reaches its own `timeout_ms` bound first — the client's request timeout — so in
+/// the normal failure it is that inner bound that reports the failure, with its own message. The
+/// caller's deadline is the outer backstop for the case the inner one cannot cover: a runtime that
+/// never polls the timer at all.
+#[cfg(feature = "live-transport")]
+const CALLER_GRACE_MS: u64 = 250;
 
 #[cfg(feature = "live-transport")]
 impl JudgeTransport for LiveTransport {
@@ -576,9 +585,59 @@ impl JudgeTransport for LiveTransport {
             emit_judge(&self.cfg.mode, "verdict: unavailable (no runtime)");
             return None;
         };
-        let verdict = rt.block_on(crate::judge::judge_yes_no(
-            context, checks, &self.cfg, effort, timeout_ms,
-        ));
+        // #566: the deadline has to be the CALLER's, not the runtime's. `timeout_ms` used to reach
+        // only the client's `.timeout(...)`, which is a tokio timer — and a timer cannot fire on a
+        // runtime whose core is not being polled (a blocking call inside the future freezes it).
+        // That is why `DEFAULT_JUDGE_TIMEOUT_MS` never fired and the turn simply never came back.
+        // Driving the judgement on its own thread and waiting here with a plain OS timeout means
+        // the caller always returns, whatever the runtime is doing.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let transport_rt = Arc::clone(rt);
+        let cfg = self.cfg.clone();
+        let context = context.clone();
+        let checks_owned = checks.clone();
+        let spawned = std::thread::Builder::new()
+            .name("jack-judge-call".to_string())
+            .spawn(move || {
+                let verdict = transport_rt.block_on(crate::judge::judge_yes_no(
+                    &context,
+                    &checks_owned,
+                    &cfg,
+                    effort,
+                    timeout_ms,
+                ));
+                // The receiver is gone when the caller gave up; the verdict is simply dropped.
+                let _ = tx.send(verdict);
+            });
+        let verdict = match spawned {
+            Err(_) => {
+                emit_judge(
+                    &self.cfg.mode,
+                    "verdict: FAILED (could not start the judgement thread)",
+                );
+                return None;
+            }
+            Ok(_) => match rx.recv_timeout(
+                std::time::Duration::from_millis(timeout_ms)
+                    .saturating_add(std::time::Duration::from_millis(CALLER_GRACE_MS)),
+            ) {
+                Ok(verdict) => verdict,
+                Err(_) => {
+                    emit_judge(
+                        &self.cfg.mode,
+                        &format!(
+                            "verdict: FAILED (no reply within the caller budget of {} ms; the \
+                             judgement thread is still parked) checks={} mode={} url={}",
+                            timeout_ms.saturating_add(CALLER_GRACE_MS),
+                            checks.keys().cloned().collect::<Vec<_>>().join(","),
+                            self.cfg.mode.as_str(),
+                            self.cfg.url
+                        ),
+                    );
+                    return None;
+                }
+            },
+        };
         match &verdict {
             Some(verdict) => {
                 let answered = verdict
@@ -730,7 +789,8 @@ impl SessionJudge {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .ok();
+            .ok()
+            .map(Arc::new);
         let shared: Arc<dyn JudgeTransport> = Arc::new(LiveTransport { cfg, rt });
         // #454: the HTTP arm is counted too, so a dead service reads as calls>0/verdicts=0.
         let stats = Arc::new(JudgeStats::new(debug_sink));
