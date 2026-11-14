@@ -1,6 +1,6 @@
 //! #431 acceptance: the built-in Squire roster is ADVERTISED and CALLABLE — offline.
 //!
-//! Squire was UNMEASURED. `crates/jack-cli/builtin/squire-tools.json` ships 32 browser-driving
+//! Squire was UNMEASURED. `crates/jack-cli/builtin/squire-tools.json` ships 34 browser-driving
 //! descriptors and `builtin_mcp.rs` launches them with `npx -y @sniffski/squire@1.31.2`, but no CI
 //! job ever started that launch and nothing asserted that a session offers one of those tools or
 //! can call one. A manifest in the tree proves only that a file exists. This test is the missing

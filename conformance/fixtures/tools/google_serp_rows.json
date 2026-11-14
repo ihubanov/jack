@@ -1,0 +1,143 @@
+{
+  "_provenance": {
+    "source": "live Google results page, captured through Squire (playwright_evaluate) on the Jetson test host",
+    "query": "cgroup v2 memory.max documentation",
+    "url": "https://www.google.com/search?q=cgroup+v2+memory.max+documentation",
+    "captured": "2026-11 (see the accompanying run log)",
+    "note": "Real markup. Every result anchor's href is an opaque /goto?url=CAES... token; no anchor carries data-href; the token does not decode to a URL (measured 0/5). The readable destination is the <cite> breadcrumb. This fixture pins those facts so the test exercises the real shape rather than a hope about it.",
+    "h3_count": 10,
+    "anchor_count": 48
+  },
+  "rows": [
+    {
+      "title": "Support cgroups memory limit detection for cgroups V2",
+      "href": "/goto?url=CAESbAHEIkXXoQE44TgvwzKQSClJuh6_gEVZuRe4kqfRr_N8bsNXLrz4mihvMlYUmkwarlhM9NU2bYsihDOeLf34FoDHgla0fhsf6yOUPnF26cWXHW1vqXsTAOGdnUN6pWg3eCmY8JQC6qzG7Nk0bA&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESbAHEIkXXoQE44TgvwzKQSClJuh6_gEVZuRe4kqfRr_N8bsNXLrz4mihvMlYUmkwarlhM9NU2bYsihDOeLf34FoDHgla0fhsf6yOUPnF26cWXHW1vqXsTAOGdnUN6pWg3eCmY8JQC6qzG7Nk0bA&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCYQAQ&uoh=1",
+      "cite": "https://github.com \u203a dask \u203a issues",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "Limiting Container Resources",
+      "href": "/goto?url=CAESbQHEIkXXJgWx0KYD1UNT_vGLtf_PbW3apnUsXRwbXA7y7yzcfIvg-ChZjKF3pMxSVcBgy0o7ylBQuDm9PbbjDBHSdaRoi7oSgE2MVBd5QGHUr_N60vsoBqlkRrKhGLDTJu7rYwlGdtMAN3tPFBA&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESbQHEIkXXJgWx0KYD1UNT_vGLtf_PbW3apnUsXRwbXA7y7yzcfIvg-ChZjKF3pMxSVcBgy0o7ylBQuDm9PbbjDBHSdaRoi7oSgE2MVBd5QGHUr_N60vsoBqlkRrKhGLDTJu7rYwlGdtMAN3tPFBA&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCkQAQ&uoh=1",
+      "cite": "https://apptainer.org \u203a cgroups",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "How does memory.max.swap work in linux's cgroup v2?",
+      "href": "/goto?url=CAESngEBxCJF180wM34WgWIVvDUED6vzuiM0PsfN-TT49fI9ymOgDQOG5oHIoeWH735K4yOgUOzKIxDTeoRrDusZB6C_VTkhjP5nAct1gSm60tYlnoNcW6EHK-p6kr2exRl9kNl3JFIXw6z5BVTUdtNYsb43Vsikec8sNRpwt8CVWSSVcVPcsk8c3c7wpstEbeBT83NBh1WzugmZh0vi31K6qA&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESngEBxCJF180wM34WgWIVvDUED6vzuiM0PsfN-TT49fI9ymOgDQOG5oHIoeWH735K4yOgUOzKIxDTeoRrDusZB6C_VTkhjP5nAct1gSm60tYlnoNcW6EHK-p6kr2exRl9kNl3JFIXw6z5BVTUdtNYsb43Vsikec8sNRpwt8CVWSSVcVPcsk8c3c7wpstEbeBT83NBh1WzugmZh0vi31K6qA&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCAQAQ&uoh=1",
+      "cite": "https://unix.stackexchange.com \u203a ...",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "Control Groups",
+      "href": "/goto?url=CAESdwHEIkXX5qZsJ43ZPW0cFOmfcDJijuQHdaw1Su9dnrhH0ZR2mVnDSddpUOkBwEBvGzOSk-fDWzOIx6uQ7gl085ka7qQj_tmeUx6NmFOEbEBI1q9L-jw2vGCCgSkptfz9Tf8YOrJ57NKUvfbler4-x66nnbeFtE5C&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESdwHEIkXX5qZsJ43ZPW0cFOmfcDJijuQHdaw1Su9dnrhH0ZR2mVnDSddpUOkBwEBvGzOSk-fDWzOIx6uQ7gl085ka7qQj_tmeUx6NmFOEbEBI1q9L-jw2vGCCgSkptfz9Tf8YOrJ57NKUvfbler4-x66nnbeFtE5C&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECB4QAQ&uoh=1",
+      "cite": "https://docs.kernel.org \u203a cgroups",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "Respect cgroup v2 memory limits on Linux \u00b7 Issue #234",
+      "href": "/goto?url=CAESbQHEIkXXuc6PwfDruNK-qeIw3N8Hnj-XAfbhU6_J-oKPo7YkpqqnBC4XCtieV-t0CSXbdz1UcgXVWZ6prM7c3g1pEsXj3l4mJyn5NISfmTfG8gDabyoTs2v791qhamdc_gkdDHGWOVlPZ7OU1Ks&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESbQHEIkXXuc6PwfDruNK-qeIw3N8Hnj-XAfbhU6_J-oKPo7YkpqqnBC4XCtieV-t0CSXbdz1UcgXVWZ6prM7c3g1pEsXj3l4mJyn5NISfmTfG8gDabyoTs2v791qhamdc_gkdDHGWOVlPZ7OU1Ks&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCMQAQ&uoh=1",
+      "cite": "https://github.com \u203a issues",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "cgroups v2 and Kubernetes Pod Memory Limits Explained",
+      "href": "/goto?url=CAESdgHEIkXXcf_POVFIQh08lA_KmXOy9UDaq9MYOWTqqCcdr29xx143plSqQQ7BpIfE4YbeLc9Tt-pA6qkHkfocMi3O1rQtePaoqJfY1PTGomjrY573du6hfME6KvpnbDnAVxJpIu741TJ8m6gO5mp29TcO6VGs8SI&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESdgHEIkXXcf_POVFIQh08lA_KmXOy9UDaq9MYOWTqqCcdr29xx143plSqQQ7BpIfE4YbeLc9Tt-pA6qkHkfocMi3O1rQtePaoqJfY1PTGomjrY573du6hfME6KvpnbDnAVxJpIu741TJ8m6gO5mp29TcO6VGs8SI&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCQQAQ&uoh=1",
+      "cite": "https://devopsbeast.com \u203a blog",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "An introduction to control groups (cgroups) v2",
+      "href": "/goto?url=CAESmAEBxCJF14duF29BZp8EhnYuUSPq_QtkaPd-h0Abmk-YbDw1LYsauRZ_qKHxrRjbqi3ryFms5Vg9L-WuOZ7ogCp726lP9YkSPWpLECF6o5SmCagN5hSFxmIFLU29q7hThVY9k6Gg6rj1z5OVl4qxqAPaYClYf2_ktvSJZq4NnrmD9LaRXtifRAsCrxoO88mdcYausXZVBUI_Pg&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESmAEBxCJF14duF29BZp8EhnYuUSPq_QtkaPd-h0Abmk-YbDw1LYsauRZ_qKHxrRjbqi3ryFms5Vg9L-WuOZ7ogCp726lP9YkSPWpLECF6o5SmCagN5hSFxmIFLU29q7hThVY9k6Gg6rj1z5OVl4qxqAPaYClYf2_ktvSJZq4NnrmD9LaRXtifRAsCrxoO88mdcYausXZVBUI_Pg&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECCgQAQ&uoh=1",
+      "cite": "https://man7.org \u203a conf \u203a ndctechtown2021 \u203a cgr...",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "Detailed Explanation of cgroup v1/cgroup v2 Features",
+      "href": "/goto?url=CAESdwHEIkXXdvv5Iy-jXpV2FVL1apXtb00HjPuXigCTJLQAsdJJYgw0YCFaLVrsWNXvSbY9hzN4q1tW6qNThpZTaehB1ifx502TBy7NzvGK7uyH176ijlfb3bbvNCbOyIltz0KlsAyXY6yAFPlpG6XKgX7_Suw3BpZ6&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESdwHEIkXXdvv5Iy-jXpV2FVL1apXtb00HjPuXigCTJLQAsdJJYgw0YCFaLVrsWNXvSbY9hzN4q1tW6qNThpZTaehB1ifx502TBy7NzvGK7uyH176ijlfb3bbvNCbOyIltz0KlsAyXY6yAFPlpG6XKgX7_Suw3BpZ6&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECEQQAQ&uoh=1",
+      "cite": "https://intl.cloud.tencent.com \u203a ...",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "The-DevOps-Daily/cgroup-memory-high-vs-max",
+      "href": "/goto?url=CAESegHEIkXX9RgKqqTxP_XkA1ksyCtCCEr9mdxTaOT9LJVgK9qbaN7fQnknJqhf7YeouAQGr_-ywaRHFE4q9K6ZvzmfnsvfK5_r_rroa3fj6EzlaUCGrL8YmgLbSCMBlS0vINcxZ7Bx5hNN3WAo8VNWhqTm4-qRJ49RhThM&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAESegHEIkXX9RgKqqTxP_XkA1ksyCtCCEr9mdxTaOT9LJVgK9qbaN7fQnknJqhf7YeouAQGr_-ywaRHFE4q9K6ZvzmfnsvfK5_r_rroa3fj6EzlaUCGrL8YmgLbSCMBlS0vINcxZ7Bx5hNN3WAo8VNWhqTm4-qRJ49RhThM&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECEcQAQ&uoh=1",
+      "cite": "https://github.com \u203a cgroup-m...",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    },
+    {
+      "title": "cgroups v2 CPU, Memory and I/O Limits on Ubuntu 24.04",
+      "href": "/goto?url=CAEShQEBxCJF1wckRIpL0et_qjhHhiDmGw4OyUSdC4-9IWKvpAP3rjZHYXCRlWRPpwfpoDBKEAxi1qyE4-JwejWFdFn8ZTwJ-SIzr2HJZFH6QSzJffdjjvtVp0Ep86CMjWkw0cY5M4QD_3KfeBfNuBqHYTO_7SbJBQ2Nts_25LiVmu86RJA5OtRa&gsessionid=dStWwAfCKIP3gMzqn42H4Y995-ae7s9dG2lZ8AnQXOJWpoB0Pf1hYA",
+      "ping": "/url?sa=t&source=web&rct=j&opi=89978449&url=CAEShQEBxCJF1wckRIpL0et_qjhHhiDmGw4OyUSdC4-9IWKvpAP3rjZHYXCRlWRPpwfpoDBKEAxi1qyE4-JwejWFdFn8ZTwJ-SIzr2HJZFH6QSzJffdjjvtVp0Ep86CMjWkw0cY5M4QD_3KfeBfNuBqHYTO_7SbJBQ2Nts_25LiVmu86RJA5OtRa&ved=2ahUKEwi-xKm5iISYAxWT1TQHHZ68GiwQFnoECEIQAQ&uoh=1",
+      "cite": "https://cubepath.com \u203a docs \u203a c...",
+      "attrs": [
+        "class",
+        "data-ved",
+        "href",
+        "jsname",
+        "ping"
+      ]
+    }
+  ]
+}

@@ -94,6 +94,12 @@ pub mod replaces;
 /// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
 #[cfg(feature = "provider-msg")]
 pub mod resident;
+/// #555 §10 — the `WebSearch` A/B's judgement seam: **Hunch picks; code counts**. Holds the §4.2
+/// attempt record and its §4.3 ordering invariant, §10.4's page-opened unit, and the §10.3/§11.7
+/// vision-capability seam. Deliberately no browser and no HTTP client: everything here is a pure
+/// function of a record list or of configuration, which is why §10's claims are testable without a
+/// live Google (§9.1).
+pub mod search_pick;
 pub mod thread;
 pub mod thread_judge;
 pub mod vector;
