@@ -652,9 +652,9 @@ mod tests {
     }
 
     /// The declared substitutions, read at RUNTIME: the publish export prunes `ops/` (the
-    /// declaration names the vendor), so a compile-time embed made the exported tree's test
-    /// binaries unbuildable (#304). `None` means the declaration is ABSENT and the caller reports
-    /// it and skips — never a vacuous pass.
+    /// declaration carries product-name rows), so a compile-time embed made the exported tree's
+    /// test binaries unbuildable (#304). `None` means the declaration is ABSENT and the caller
+    /// reports it and skips — never a vacuous pass.
     fn voice_substitutions() -> Option<Vec<(String, String)>> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -711,7 +711,7 @@ mod tests {
             // No product name survives: the substitution rows that carry the config home must be
             // the LAST ones, or the short product pair scars it first. The needles are READ from
             // the declaration — the product rows are exactly those that ship as `Jack` — so this
-            // test carries no vendor literal of its own.
+            // test carries no product-name literal of its own.
             let product_rows: Vec<&str> = rows
                 .iter()
                 .filter(|(_, shipped_row)| shipped_row == "Jack")

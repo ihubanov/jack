@@ -295,7 +295,7 @@ mod tests {
         );
     }
 
-    /// Every tool name the captured reference surface uses, so a description that names one is
+    /// Every tool name the captured surface carries, so a description that names one is
     /// checked against what this surface advertises.
     fn captured_tool_names() -> Vec<String> {
         let raw = std::fs::read_to_string(concat!(

@@ -1,4 +1,4 @@
-//! §10.2 **turn-end verification gate** (#303 S3) — the harness-side judgement that decides
+//! §10.2 **turn-end verification gate** (#303 S3) — Jack's own turn-end judgement that decides
 //! whether a tool-free turn is safe to conclude (spec `docs/AGENTIC_HARNESS_SPEC.md` §10.2 :307-320).
 //!
 //! Three axes, asked of the same judge in one call:

@@ -2113,7 +2113,7 @@ pub(crate) fn stream_init_slash_commands() -> Vec<String> {
 }
 
 /// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
-/// observed reference order; the `system`/`init` preamble leads every turn).
+/// observed order; the `system`/`init` preamble leads every turn).
 ///
 /// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
 /// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
@@ -2685,7 +2685,7 @@ impl ToolRunner for PermittedRunner {
 ///
 /// `allowed_tools` is the `--allowed-tools` / `--allowedTools` **pre-approval** list (#164): each
 /// named tool becomes an `Allow` rule. It is NOT a whitelist — a tool that is not named keeps the
-/// mode's default, so nothing is removed (matching the observed reference). The engine's
+/// mode's default, so nothing is removed (matching the observed behaviour). The engine's
 /// `deny beats allow` still governs a tool that is also in `JACK_PERM_DENY` (§3.4).
 pub(crate) fn engine_from_env(mode: PermissionMode, allowed_tools: &[String]) -> ModeEngine {
     engine_from_env_with_latch(mode, allowed_tools, Arc::new(AtomicBool::new(false)))

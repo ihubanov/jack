@@ -20,7 +20,7 @@
 //! ## Clean-room note
 //!
 //! Everything here is derived from the harness specification (`docs/AGENTIC_HARNESS_SPEC.md`
-//! §5.1, §15.6), not from a running reference. The constants are the spec's own numbers; the
+//! §5.1, §15.6), not from a live agent. The constants are the spec's own numbers; the
 //! bounded behaviour (e.g. the equal warning/error buffers) is reproduced **as specified**, with
 //! the quirk named rather than silently "fixed".
 

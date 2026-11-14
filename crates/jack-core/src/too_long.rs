@@ -1083,12 +1083,12 @@ mod tests {
             !lower.contains("prompt is too long") && !lower.contains("request too large"),
             "must not surface the provider's wording: {msg}"
         );
-        // Built from parts, the same idiom `thresholds.rs` uses so the vendor-name gate is not
-        // tripped by this test's own literal.
-        let vendor_host = concat!("api.an", "thropic.com");
+        // Built from parts so this test's own literal holds no contiguous host string for the
+        // published-text gates to match.
+        let banned_host = concat!("api.an", "thropic.com");
         assert!(
-            !msg.contains(vendor_host),
-            "must not name the vendor host: {msg}"
+            !msg.contains(banned_host),
+            "must not name the blocked host: {msg}"
         );
     }
 

@@ -246,7 +246,7 @@ tool when you need to terminate a long-running task\n";
 
 /// The `TaskOutput` tool as advertised to the model (#431): read a background task's output.
 ///
-/// Name, description and input schema are the captured reference definition
+/// Name, description and input schema are the captured definition
 /// (`conformance/fixtures/tools/tools.json`), reproduced exactly; `tasks::tests` pins it against
 /// the fixture so a drift in any of the three is a test failure.
 #[must_use]
@@ -283,7 +283,7 @@ pub fn task_output_tool_definition() -> ToolDefinition {
 
 /// The `TaskStop` tool as advertised to the model (#431): stop one background task by its ID.
 ///
-/// Name, description and input schema are the captured reference definition
+/// Name, description and input schema are the captured definition
 /// (`conformance/fixtures/tools/tools.json`), reproduced exactly. `shell_id` is the capture's
 /// deprecated alias for `task_id`; both are accepted.
 #[must_use]

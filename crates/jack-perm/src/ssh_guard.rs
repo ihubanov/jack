@@ -58,8 +58,8 @@
 //!
 //! ## Clean-room note
 //!
-//! This is Jack's own design; no reference behaviour was observed. The incident is the
-//! observation, and the contract is stated against it.
+//! This is Jack's own design; no behaviour of another implementation was observed. The incident
+//! is the observation, and the contract is stated against it.
 
 use std::collections::BTreeSet;
 

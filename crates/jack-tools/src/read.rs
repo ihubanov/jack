@@ -44,7 +44,7 @@ pub struct Read {
 }
 
 impl Read {
-    /// A `Read` tool described for the captured reference environment.
+    /// A `Read` tool described for the captured environment.
     ///
     /// Session code builds the tool with [`Self::with_env`] so the guidance matches the model's
     /// vision bridge and the reader's configured limits.

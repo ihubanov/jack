@@ -32,9 +32,9 @@
 //! ## Clean-room note
 //!
 //! This trait is Jack's own design (§5 of the plan names `Ui` as a seam). It does not
-//! reproduce a specific reference behavior, so it carries no fixture — see
+//! reproduce behaviour of another implementation, so it carries no fixture — see
 //! `docs/provenance.md`. The *behavior* a renderer must match is captured later, per
-//! event, against the running reference CLI.
+//! event, against the shipped CLI.
 
 #![deny(missing_docs)]
 

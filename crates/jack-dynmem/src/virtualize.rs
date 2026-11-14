@@ -506,7 +506,7 @@ pub fn chunk_candidate<'a>(id: &'a str, text: &'a str) -> Option<(&'a str, &'a s
 /// The **thread** a fold or a store write is attributable to.
 ///
 /// Keying by session id alone is WRONG: Agent-tool sub-agents and agent-type hooks run in the same
-/// process under the **same session id** (found live in the operator's harness !187). Every
+/// process under the **same session id** (found live in the operator's fleet, !187). Every
 /// cache entry and every store write must be attributable to the thread that produced it. A
 /// [`ThreadKey`] therefore carries the session id *and* the agent id: [`ThreadKey::main`] is the
 /// user-facing thread, and [`ThreadKey::sub_agent`] is a child that shares the session id but has
@@ -585,7 +585,7 @@ pub trait HistoryItem {
     /// Whether this item is a **synthetic/meta** user message rather than the user's own words
     /// (ledger #228 row `a93727b`): a folded background report, a resume note, the report-back
     /// nudge, or the recalled-memory attachment itself. A meta message is still sent to the model,
-    /// but it is **never** a recall cue and never a pin candidate — otherwise the harness's own
+    /// but it is **never** a recall cue and never a pin candidate — otherwise Jack's own meta
     /// feedback would define (and later recall) the user's objective.
     fn is_meta(&self) -> bool {
         false
@@ -2665,8 +2665,8 @@ mod tests {
 
     #[test]
     fn a_meta_turn_is_never_the_cue() {
-        // Ledger #228 row a93727b: harness feedback (a folded report or reminder) is not the
-        // user's ask, so it must not become the recall cue.
+        // Ledger #228 row a93727b: Jack's own meta feedback (a folded report or reminder) is not
+        // the user's ask, so it must not become the recall cue.
         let h = [
             TItem::UserText("the real ask"),
             TItem::MetaUserText("A background teammate finished: the bug is on line 7."),

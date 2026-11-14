@@ -1,4 +1,4 @@
-//! #303 S2b — the **active-turn shadow**: the harness-side memory writer's mid-turn record.
+//! #303 S2b — the **active-turn shadow**: the mid-turn memory-writer record.
 //!
 //! The persisted state ([`ThreadState`](crate::ThreadState), the done ledger, the transcript) is the
 //! authority **at a turn boundary**. During a turn, the live tier state is only in process memory;

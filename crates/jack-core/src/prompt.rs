@@ -14,8 +14,9 @@
 //! ## Provenance
 //!
 //! Every lead-prompt section is the text of `docs/HARNESS_AGENT_PROMPTS.md` §2 **verbatim** — the
-//! operator's own document (#230 operator ruling, 2026-10-17), not a paraphrase and not a copy of
-//! any reference source (provenance class `operator-specified`, never `observed`). Each `SPEC_*`
+//! operator's own document (#230 operator ruling, 2026-10-17), not a paraphrase and not copied
+//! from an observed implementation (provenance class `operator-specified`, never `observed`).
+//! Each `SPEC_*`
 //! constant is the fence byte-for-byte; `every_static_section_matches_its_spec_fence` asserts the
 //! constant equals the fence, and `assembled_prompt_contains_every_spec_fence` asserts the assembled
 //! prompt carries each fence (after the assembly-time voice rename) exactly, so the code cannot drift
@@ -25,13 +26,13 @@
 //! ([`environment`]).
 //!
 //! **Product voice is renamed at assembly, not in the text.** The scrubbed document calls the
-//! application **"the CLI"** and its persona **"the Assistant"** (§1 "Scrubbing") — stand-ins for the
-//! real product/vendor names, not prompt content. The `SPEC_*` constants therefore carry the
-//! document's bytes **exactly**, stand-ins and all (so each stays pinned to its fence); the stand-ins
-//! become Jack's own name only in the **assembled** output, through the single [`VOICE_SUBSTITUTIONS`]
-//! table — the supervisor ruling (2026-10-18): render the stand-in as the product's own name in the
-//! binary, everything else byte-for-byte. The document names no vendor, so the `vendor-voice` /
-//! vendor-trace gates stay quiet.
+//! application **"the CLI"** and its persona **"the Assistant"** (§1 "Scrubbing") — generic
+//! stand-ins, not prompt content. The `SPEC_*` constants therefore carry the document's bytes
+//! **exactly**, stand-ins and all (so each stays pinned to its fence); the stand-ins become Jack's
+//! own name only in the **assembled** output, through the single [`VOICE_SUBSTITUTIONS`] table —
+//! the supervisor ruling (2026-10-18): render the stand-in as the product's own name in the binary,
+//! everything else byte-for-byte. The document names no product but Jack, so the voice gates stay
+//! quiet.
 //!
 //! **Two sections are Jack's own, not the document's.** `self_description` (issue #312, operator
 //! requirement 2026-10-25) states positively what Jack is and how it works — its own design, the
@@ -282,7 +283,8 @@ pub fn assemble(facts: &Facts) -> String {
 /// Deliberately **not** an entry: the bare token `CLI` where the document uses it as a *generic* term
 /// (a command-line interface in general) — "**CLI**/script changes" in §6 (a category of change, like
 /// "frontend changes"), and every `CLI` token in §8 (which names a command-line *application* —
-/// the upstream tool and "this CLI" install — not the product stand-in) — stays exactly as written.
+/// the source tool and the "this CLI" install — not the product stand-in) — stays exactly as
+/// written.
 ///
 /// The bare `CLI` that **does** stand for the product is listed here explicitly (supervisor ruling,
 /// 2026-10-18), each with its own golden test — never a blanket `CLI → Jack`:
@@ -353,9 +355,9 @@ const SPEC_IDENTITY: &str = r##"You are the CLI, an interactive command-line cod
 
 /// Jack's own identity paragraph (#312, operator requirement 2026-10-25) — the one section **not**
 /// taken from `docs/HARNESS_AGENT_PROMPTS.md`. Stated positively, as #146 requires: what Jack *is*
-/// and how it works, with no vendor names and no negations. The last line makes the text itself the
-/// answer a model gives when asked what it is, instead of inferring a story from help text or the
-/// environment.
+/// and how it works, with no product name but Jack's and no negations. The last line makes the text
+/// itself the answer a model gives when asked what it is, instead of inferring a story from help
+/// text or the environment.
 const SPEC_SELF_DESCRIPTION: &str = r##"You are Jack — a local-first coding agent with your own design. Your long-term memory is your
 built-in SAGE brain: recall, remember, reflect, and a kanban of open work. Within a session you also
 carry dynamic memory that keeps the task and its facts current, and a hunch judge that weighs what
@@ -628,7 +630,7 @@ const SPEC_SESSION_GUIDANCE: &str = r##"# Session-specific guidance
 
 /// §2.11 `# Environment` — the document's fence verbatim, `{{PLACEHOLDER}}`s kept as placeholders and
 /// **filled at assembly** ([`environment`], P-13). The `{{MODEL_INFO}}` line carries the document's
-/// own `← …` note explaining what that placeholder expands to (the vendor-specific model bullets it
+/// own `← …` note explaining what that placeholder expands to (the model-identification it
 /// stands in for); the whole line, note and all, is filled at render, never shipped. Pinned to the
 /// fence — placeholders and all — by `the_environment_section_matches_its_spec_fence`. The document's
 /// prose (§2.11) adds the worktree warning and any additional working directories after the fence.
@@ -889,7 +891,7 @@ mod tests {
     /// #312: the assembled prompt states **positively** what Jack is and how it works, right under
     /// the identity line — so a model asked "what are you?" answers from Jack's own description
     /// instead of inventing one from help text or the environment. Pins the required content and
-    /// the position; no vendor name and no negation enters the text (#146).
+    /// the position; no foreign product name and no negation enters the text (#146).
     #[test]
     fn the_self_description_names_jacks_design() {
         let got = assemble(&facts());
@@ -1417,8 +1419,8 @@ mod tests {
     /// a stand-in in the overlay would be silently rewritten and the slip would never surface —
     /// the assembled output would read correctly while the source said otherwise.
     ///
-    /// The vendor half of this contract is NOT asserted here: `ops/vendor-voice-gate.sh` scans the
-    /// built binary's `--dump-system-prompt` output against the live denylist, which is strictly
+    /// The product-name half of this contract is NOT asserted here: the built-binary voice gate
+    /// scans the `--dump-system-prompt` output against the live denylist, which is strictly
     /// stronger than reading the source, and `ops/publish-voice-gate.sh` refuses the literals in
     /// this file (ruling 2: no prose around the wire names, and this test is not a wire line).
     #[test]

@@ -24,8 +24,8 @@
 //! [`thread`] is the **active-thread tier** (#221, flag `JACK_DYN_MEM_THREAD`, default **ON**): a
 //! cheap judge pins the user's own objective-defining turns **verbatim**, a second check supersedes
 //! completed ones, and the set — capped at [`thread::MAX_PINS`] — is injected **first** in the
-//! recalled-memory attachment. It differs from the earlier harness in two ways that are in the contract
-//! from the first commit: pins are retired on a **topic switch or abandonment** (not only on
+//! recalled-memory attachment. Two requirements are in the contract from the first commit:
+//! pins are retired on a **topic switch or abandonment** (not only on
 //! same-topic completion), and the cap **evicts by relevance** — anchor the newest and most
 //! cue-relevant, drop the oldest untouched. A pin the reply **resolved** is not deleted: it moves to
 //! a capped, **verbatim** done ledger ([`thread::done_ledger`], `thread://done`) injected after the
@@ -48,7 +48,7 @@
 
 #![deny(missing_docs)]
 
-/// #303 S2b — the **active-turn shadow**: the harness-side writer's mid-turn record, replaced
+/// #303 S2b — the **active-turn shadow**: the mid-turn memory-writer record, replaced
 /// atomically per phase and discarded at the turn boundary.
 pub mod active;
 pub mod debug;

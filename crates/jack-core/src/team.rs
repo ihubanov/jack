@@ -64,7 +64,7 @@ pub const SEND_MESSAGE_TOOL_DESCRIPTION: &str = include_str!("descriptions/SendM
 ///
 /// `description` is the captured text (`conformance/fixtures/tools/tools.json`, 1,990 chars) after
 /// the declared voice substitutions — not a hand-written summary (#307). The `to` / `summary` /
-/// `message` parameter set and the required list mirror the observed reference schema
+/// `message` parameter set and the required list mirror the observed schema
 /// (`conformance/fixtures/agents/tools-agents.json`); the per-property schema prose is still a
 /// concise stand-in, and the `message` union keeps only the plain-text branch (the structured
 /// `*_request`/`*_response` branches are protocol responses not exercised here).
@@ -1312,7 +1312,7 @@ mod tests {
     #[test]
     fn send_message_description_is_the_captured_text() {
         // The captured `description` is 1,990 chars / 2,002 bytes; the declared voice
-        // substitutions (vendor name → `Jack`) bring it to 1,988 chars / 2,000 bytes (six em
+        // substitutions (the product name → `Jack`) bring it to 1,988 chars / 2,000 bytes (six em
         // dashes cost 3 bytes each, so bytes = chars + 12). Both units are asserted and
         // both are named in the failure messages: the pin is on BYTES so a re-wrap or a
         // silent edit reds here, and the gate (`ops/tool-descriptions-gate.py`) is what
@@ -1337,10 +1337,10 @@ mod tests {
                 .starts_with("# SendMessage\n\nSend a message to another agent."),
             "the observed opening is missing"
         );
-        // The absence of the captured vendor token is covered by the CHARACTER/BYTE pin above
+        // The absence of the captured product token is covered by the CHARACTER/BYTE pin above
         // (the one occurrence is exactly the 2 chars 1,990 → 1,988) rather than by a negative
-        // literal: the emitted-vendor-name gate refuses ANY vendor name, and a literal written
-        // to assert its own absence is still an emitted name. The positive arm below names the
+        // literal: the emitted-name gate refuses ANY product name, and a literal written to
+        // assert its own absence is still an emitted name. The positive arm below names the
         // declared substitution instead.
         assert!(
             def.description.contains("Local Jack session's socket"),

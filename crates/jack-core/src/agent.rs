@@ -35,14 +35,13 @@ use crate::MutexExt;
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146, #312).
 ///
-/// The observed harness always sends a non-empty `system` block that establishes its identity
-/// (observed: a 4-block list, whose second block is the one-line identity; spec
-/// `docs/spec/core/system-prompt.md`). Jack previously sent **no** system block at all, so a
-/// model answered from its own priors. Jack sends its own identity instead — a plain, positive
-/// statement of who Jack is and how it works, with no vendor names and no negations (#146: a
-/// negation keeps the negated entity in context and is weak technique; and naming a vendor is a
-/// trace Jack must not carry). This is what Jack *sends*; it cannot guarantee how a model
-/// replies (see the spec's non-coverage note).
+/// The request carries a non-empty `system` block that establishes the sender's identity — a
+/// 4-block list whose second block is the one-line identity (spec
+/// `docs/spec/core/system-prompt.md`). Jack sends its own identity there — a plain, positive
+/// statement of who Jack is and how it works, with no product names other than its own and no
+/// negations (#146: a negation keeps the negated entity in context and is weak technique, and
+/// naming a foreign product is a trace Jack must not carry). This is what Jack *sends*; it cannot
+/// guarantee how a model replies (see the spec's non-coverage note).
 pub const JACK_SYSTEM_PROMPT: &str =
     "You are Jack — a local-first coding agent with your own design, living in the terminal.\n\
 \n\
@@ -212,8 +211,8 @@ pub struct ToolOutput {
     pub transcript: Option<Value>,
     /// Optional **per-tool structured outcome** — the tool's own result object, kept separately
     /// from the model-facing [`Self::content`] string (#283). Bash returns
-    /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`; the observed CLI's
-    /// `PostToolUse.tool_response` carries exactly that object, so the hook seam needs it as data,
+    /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`; the `PostToolUse` payload's
+    /// `tool_response` carries exactly that object, so the hook seam needs it as data,
     /// not as re-parsed text. `None` for every runner that supplies no structured outcome.
     pub outcome: Option<Value>,
     /// Whether the tool reported failure.
@@ -1527,7 +1526,7 @@ pub struct Agent {
     /// raced against an in-flight tool call, so a cancel stops the call itself, not only the next
     /// round (#371).
     cancel: Option<CancelToken>,
-    /// §13 (#303 S2): the harness-side memory write path. `None` keeps the turn path
+    /// §13 (#303 S2): the turn-end memory write path. `None` keeps the turn path
     /// byte-identical — no nudge in the system prompt, no writes at turn end.
     memory: Option<MemoryCapture>,
     /// #303 S2b: the active-turn shadow's phase gate, shared with the thread state. Held here so
@@ -7191,18 +7190,18 @@ mod tests {
     /// report never fit. Reading the pinned capture (rather than asserting a literal) keeps the
     /// shipped default tied to the observation that justifies it.
     #[test]
-    fn the_default_output_cap_matches_the_pinned_reference_request() {
+    fn the_default_output_cap_matches_the_recorded_request_cap() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../conformance/fixtures/provider/request-wire.json"
         );
         let raw = std::fs::read_to_string(path)
-            .expect("the pinned reference request capture must be present on this base");
+            .expect("the recorded request capture must be present on this base");
         let capture: Value = serde_json::from_str(&raw).expect("request-wire.json must parse");
         assert_eq!(
             Value::from(AgentConfig::default().max_tokens),
             capture["field_values"]["max_tokens"],
-            "the shipped default must be the observed reference output cap"
+            "the shipped default must be the recorded output cap"
         );
     }
 
@@ -10269,9 +10268,9 @@ mod tests {
     /// #297: the error the SHIPPED Messages decoder raises for a status-less HTML error page —
     /// the exact shape a `200`-then-HTML gateway swap produces.
     ///
-    /// A body FRAGMENT, not a copied vendor page: the decoder's only HTML signal is a line that
+    /// A body FRAGMENT, not a copied gateway page: the decoder's only HTML signal is a line that
     /// opens a tag (`crate::looks_like_html`), and the classifier reads the canonical status
-    /// phrase. Reproducing the vendor's markup byte-for-byte would add nothing this test asserts
+    /// phrase. A byte-for-byte copy of a real gateway's markup would add nothing this test asserts
     /// and would embed third-party material in the published tree.
     fn gateway_page_error() -> ProviderError {
         let page = "<title>504 Gateway Time-out</title>\n<h1>504 Gateway Time-out</h1>";

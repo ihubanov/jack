@@ -13,9 +13,9 @@
 //! ## Clean-room note
 //!
 //! Everything here is Jack's own design (§5 names `Provider`, `Event`, and `Quirks` as
-//! seams). No type reproduces a specific reference behavior, so nothing here carries a
+//! seams). No type reproduces behaviour of another implementation, so nothing here carries a
 //! fixture — see `docs/provenance.md`. The *behaviors* an adapter must match are
-//! captured later, per request/response, against the running reference CLI.
+//! captured later, per request/response, against the shipped CLI.
 
 #![deny(missing_docs)]
 

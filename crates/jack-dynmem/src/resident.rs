@@ -5,7 +5,7 @@
 //! shrinks the **resident** conversation (`Vec<Message>`), so the live process keeps the full content
 //! of every past tool result — including a Read tool's base64 image and a document Read's binary
 //! `tool_use_result` — and of every past tool-use **input body** (a `Write`'s `content`, an
-//! `Edit`'s replacement text) for the whole session. That is the leak measured on the sibling harness
+//! `Edit`'s replacement text) for the whole session. That is the leak measured in the field
 //! (0.9 → 1.5–2.5 GB RSS over 13.5 h, with helper children at 20–34 MB), and Jack's shape is the
 //! same: [`crate::virtualize`] doc says the fold is a copy, while `jack-cli`'s interactive loop
 //! assigns `history = result.messages` and keeps every byte.

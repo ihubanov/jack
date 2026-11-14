@@ -22,8 +22,8 @@
 //! ## Clean-room note
 //!
 //! This contract is Jack's own design (§5 names the permission model as a seam). It
-//! reproduces no specific reference behavior, so it carries no fixture. The *behavior* a
-//! rule must produce is captured against the running CLI — see `docs/provenance.md`.
+//! reproduces no behaviour of another implementation, so it carries no fixture. The *behavior* a
+//! rule must produce is captured against the shipped CLI — see `docs/provenance.md`.
 
 #![deny(missing_docs)]
 

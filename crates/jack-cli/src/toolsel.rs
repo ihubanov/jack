@@ -3,14 +3,14 @@
 //!
 //! Both flags are TWINS in the declared gap list: the kebab and camelCase spellings are ONE
 //! option, and each accepts a comma- **or** space-separated list of tool names and is
-//! repeatable. The semantics below are pinned from the running reference by execution (a local
+//! repeatable. The semantics below are pinned by execution against the shipped binary (a local
 //! capture gateway recorded the request `tools` array; `docs/spec/perm/permission-model.md`
-//! §2.1), never read from its source.
+//! §2.1), never read from any source.
 //!
 //! - `--allowed-tools` is a **pre-approval list**, NOT a whitelist: a tool that is not named is
 //!   **not** removed. Jack records the pre-approval as `Allow` rules in its permission engine;
-//!   because Jack's default engine already allows, this changes nothing observable — exactly the
-//!   reference's `--allowedTools Read` → "Bash still ran".
+//!   because Jack's default engine already allows, this changes nothing observable — the same
+//!   `--allowedTools Read` → "Bash still ran" result.
 //! - `--disallowed-tools` **removes** the named tool(s) from the session: the tool is dropped
 //!   from the advertised set and its dispatch returns the observed "No such tool available"
 //!   outcome. A bare tool name only — a scoped `name(pattern)` entry is invocation-scoped and
