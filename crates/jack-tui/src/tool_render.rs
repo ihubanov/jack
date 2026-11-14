@@ -40,7 +40,9 @@ const CAP: usize = 12;
 /// reading as more answer. This is a *content* budget like [`CAP`], not a width measure: every
 /// folded row is a real transcript line, so the pane's ratatui-measured heights stay authoritative
 /// at any terminal width (a hand-rolled width wrap would have to mirror ratatui's word-wrap).
-const ROW_WRAP: usize = 96;
+/// Public because the answer row folds at the same budget (#295/U8): a reply and a tool result
+/// must break at the same column, or the transcript stops reading as one grid.
+pub const ROW_WRAP: usize = 96;
 
 /// How many columns of one logical row survive before the rest is named (#295/U6). A single-line
 /// JSON result is truncated, not allowed to swallow the pane.
