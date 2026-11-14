@@ -1960,10 +1960,12 @@ tui-parity:
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/tui_parity_tool_result_script.txt"
+        - "conformance/tools/tui_parity_long_reply_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -2170,6 +2172,90 @@ tui-parity:
       print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows))
       print("\n".join(rows[call[0]:(lead[0]+6) if lead else (call[0]+6)]))' "$CI_PIPELINE_ID"
+    # --- #295/U8: the LONG-ANSWER capture. The two scripts above both answer with MOCK_REPLY
+    # ("PARITYOK", 8 characters), which cannot exceed the 96-column ROW_WRAP budget at any window,
+    # so neither the 120x40 oracle nor the 160x40 greeting chain can witness the answer fold:
+    # measured on job 231098 (pipeline 9981, main 0a5b2d63), a genuine 160x40 capture of that
+    # script diffs IDENTICAL against the committed greeting entry because both draw the same eight
+    # characters. `--mock-reply long` serves MOCK_REPLY_LONG instead, one fixed plain-text
+    # paragraph of 211 characters, which is three rendered rows at the 96-column budget, so the
+    # folded shape exists to be asserted at all.
+    #
+    # U8 grids must live in `conformance/fixtures/tui/capture-160x40-u8/`, never in
+    # `capture-160x40/`: that chain's slice diff selects `[0-9]*/ | sort | tail -1`, so a
+    # 211-character reply would become "the latest fixture" and be diffed against a text-only
+    # capture, exit 2 with nothing wrong with the product. That is the same reason the U6 chain is
+    # a separate directory.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_long_reply_script.txt
+      --mock-reply long --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8"
+    # Same determinism precondition as both chains above: a U8 grid is evidence only once the same
+    # binary reproduces it byte-for-byte. `--diff` refuses a mock-reply mismatch on its own, so this
+    # pair cannot silently compare a folded answer against an eight-character one.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_long_reply_script.txt --mock-reply long
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u8/capture-b" | tee /tmp/capture-repro-u8.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8.txt'
+    # The U8 witness, asserted on the RAW RECORDED GRID (`submit.raw.txt`), not on the normalised
+    # `submit.txt` and not on the diff. It MUST read the raw sidecar: `normalise()` DROPS indented
+    # continuation rows and rewrites every gutter row, so the folded shape this asserts exists only
+    # in the raw grid. Three things are asserted, and the pre-U8 renderer fails all three: the
+    # reply occupies MORE THAN ONE gutter row, the rows carry the WHOLE reply (a truncating fold
+    # would drop its tail), and no row carrying the reply starts at column 0 instead of under the
+    # answer gutter. The reply text is read out of the gate module rather than copied here, so this
+    # assertion cannot drift from the constant the mock actually serves.
+    #
+    # No row COUNT is asserted: the raw file is not row-count-faithful to the rendered grid. The
+    # reply is compared with whitespace removed, because the fold cuts at a character boundary and
+    # can land mid-word or mid-space.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the same measured reason as the U6 block above: a `>-`
+    # folded scalar joins every line into one `python -c` line, so a `#` inside the payload would
+    # swallow every statement after it and leave a green job that asserted nothing.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os,re
+      d="artifacts/tui-capture-u8/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="long", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      reply=re.sub(r"\s+","",gate.MOCK_REPLY_LONG)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the folded answer cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      gutter=[r for r in rows if r.startswith("\u2502 ")]
+      assert len(gutter)>1, "the long reply occupies %d gutter row(s): a reply wider than the 96-column budget was not folded at all" % len(gutter)
+      joined=re.sub(r"\s+","","".join(r[2:] for r in gutter))
+      assert joined.startswith("PARITYOK"), "the first gutter row does not open with the mock first token: " + repr(joined[:40])
+      assert reply in joined, "the folded rows do not carry the WHOLE reply (%d characters expected, %d found): the fold truncated instead of folding" % (len(reply), len(joined))
+      chunks=[reply[i:i+24] for i in range(0, len(reply)-24, 24)]
+      flush=[r for r in rows if r.strip() and not r.startswith("\u2502 ") and any(c in re.sub(r"\s+","",r) for c in chunks)]
+      assert not flush, "a reply row starts at column 0 instead of under the answer gutter: " + repr([r[:48] for r in flush])
+      assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry the gutter glyph, so this is not the reply block"
+      print("U8 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
+      print("U8 RAW SUBMIT GRID (folded answer), %d gutter row(s) of %d row(s):" % (len(gutter), len(rows)))
+      print("\n".join(gutter))' "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
@@ -2177,6 +2263,7 @@ tui-parity:
     paths:
       - artifacts/tui-capture-160x40/
       - artifacts/tui-capture-u6/
+      - artifacts/tui-capture-u8/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

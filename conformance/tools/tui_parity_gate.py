@@ -34,6 +34,17 @@ valid only with `--record` and is recorded in the manifest, because a capture th
 row must never be compared against one that had no tool turn. See
 `conformance/tools/tui_parity_tool_result_script.txt` for the matching keystroke script.
 
+A capture that must SHOW A FOLDED ANSWER (#295/U8) adds `--mock-reply long`: the mock gateway then
+answers every model call with a FIXED long assistant reply, `MOCK_REPLY_LONG`, one plain-text
+paragraph wider than `ROW_WRAP` (96 columns, `crates/jack-tui/src/tool_render.rs`) so the renderer
+must fold it into several rows, each prefixed with the answer's own gutter. The words matter only
+as a constant: nothing about a model is involved, so two captures of the same binary are
+byte-identical. The default reply (`PARITYOK`, 8 characters) cannot fold at any window, which is
+why the greeting capture chain cannot witness U8 at all. Like `--mock-tool` this flag is
+default-OFF, valid only with `--record`, and recorded in the manifest (`mock_reply`); `--diff`
+refuses a pair whose scenarios differ, because a folded-answer capture must never be compared
+against an eight-character one. See `conformance/tools/tui_parity_long_reply_script.txt`.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -102,6 +113,37 @@ ECHO_WAIT = 5.0           # seconds to wait for typed keystrokes to be echoed in
 # post-turn grid is stable. Without it the in-flight turn state (`· esc to interrupt`, spinner) is
 # timing-dependent and even reference-vs-reference diverges.
 MOCK_REPLY = "PARITYOK"
+
+# `crate::tool_render::ROW_WRAP`, mirrored. The answer fold and the tool-row fold break at this same
+# content budget, which is what lets one reply be shaped like a tool block. The gate needs the number
+# only to prove its long-reply scenario is long ENOUGH to fold; the fold itself is the renderer's.
+ROW_WRAP = 96
+
+# The #295/U8 LONG reply: one plain-text paragraph, fixed, wider than `ROW_WRAP` so the renderer
+# must fold it. This is what makes the answer fold WITNESSABLE from a pty grid at all. The default
+# reply above is 8 characters and can never exceed a 96-column budget, so a capture recorded with
+# it is structurally silent about U8 no matter what the renderer does.
+#
+# Constraints on the text, and why each is load-bearing:
+#   * PLAIN TEXT: no `**`, no backtick, no `#`/`- `/`|`/`> ` lead, no `](`. `has_markdown_syntax`
+#     (crates/jack-tui/src/tui.rs) would take the general path otherwise and the fast path is what
+#     produces exactly one logical row per paragraph, which is the row the fold then shapes.
+#   * NO interior newline, so the fold (not the message's own line breaks) is what makes the
+#     second row. `docs/provenance/tui/295-u8-answer.md` covers the newline indent; this covers the
+#     budget fold, and the two must not be confused in one capture.
+#   * `PARITYOK` stays the FIRST TOKEN, so a reader of the grid can see at a glance that the mock
+#     still answered and that the long text is its continuation rather than a tool row.
+#   * 211 CHARACTERS. At the 96-column budget that is three rendered rows (96 + 96 + 19), so the
+#     grid shows a first row AND at least two continuations; a fold that only produced one
+#     continuation could pass a two-row assertion by accident.
+MOCK_REPLY_LONG = (
+    "PARITYOK. A long answer is folded at the same row budget a tool result keeps, so one answer "
+    "row becomes several rows, and each continuation row opens with the answer gutter rather than "
+    "restarting at column zero."
+)
+# The one accepted `--mock-reply` value. A free-text reply would be a second place to drift, and the
+# capture's determinism precondition depends on this being a constant, not a caller argument.
+MOCK_REPLY_LONG_NAME = "long"
 
 # #321: the ONE set of render pins a capture applies so a frame depends on WHAT was drawn, not WHEN
 # it was captured. `JACK_TUI_CLOCK` pins the `[jack] HH:MM:SSZ` header string; `JACK_TUI_ELAPSED_MS`
@@ -430,13 +472,17 @@ class _MockGateway:
     `tool_use` and every later one (the follow-up carrying the tool result) with the end-turn text.
     Without it every request gets the text-only turn, byte-identical to what this gateway has
     always served.
+
+    `reply` is the end-turn text for the U8 scenario (#295): pass `MOCK_REPLY_LONG` to serve a reply
+    wide enough that the renderer must fold it. Omitting it keeps `MOCK_REPLY`, so the 120x40 oracle
+    and every existing capture are untouched byte for byte.
     """
-    def __init__(self, tool_use=None):
+    def __init__(self, tool_use=None, reply=None):
         import http.server
         import threading
         self._lock = threading.Lock()
         self._hits = 0
-        self._text = _sse_body(MOCK_REPLY)
+        self._text = _sse_body(MOCK_REPLY if reply is None else reply)
         self._tool = (_sse_tool_body("parity-tool-1", tool_use[0], tool_use[1])
                       if tool_use else None)
 
@@ -906,7 +952,7 @@ def load_baseline(dir_path, steps):
 
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
-                    mock_tool=None):
+                    mock_tool=None, mock_reply=None):
     """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -956,6 +1002,11 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         # A capture that rendered a TOOL ROW must never be diffed against one that had no tool
         # turn: the manifest carries the scenario so the comparison can refuse, not mislead.
         manifest["mock_tool"] = mock_tool
+    if mock_reply:
+        # Same contract one axis over (#295/U8): a capture whose reply was long enough to FOLD must
+        # never be diffed against one whose reply could not. `0`/absent means the default text turn,
+        # so every capture recorded before this key existed keeps its meaning.
+        manifest["mock_reply"] = mock_reply
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
@@ -1014,6 +1065,13 @@ def compare_captures(before_dir, after_dir):
     if bm.get("mock_tool") != am.get("mock_tool"):
         refuse(f"tui_parity_gate: mock-tool mismatch {bm.get('mock_tool')!r} vs "
                f"{am.get('mock_tool')!r} — a before/after pair must run the SAME mock scenario")
+    # The reply LENGTH is the second scenario axis (#295/U8). The script label and the tool key are
+    # both blind to it: the same script and the same `--mock-tool` with and without `--mock-reply
+    # long` differ only in how wide the answer is, and a folded grid compared against an
+    # eight-character one is a before/after pair whose whole delta is the scenario.
+    if bm.get("mock_reply") != am.get("mock_reply"):
+        refuse(f"tui_parity_gate: mock-reply mismatch {bm.get('mock_reply')!r} vs "
+               f"{am.get('mock_reply')!r}: a before/after pair must run the SAME mock scenario")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -1778,6 +1836,37 @@ def self_test():
             else:
                 bad(f"a mock-tool mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # The #295/U8 long-reply scenario: a DIFFERENT text turn (the same SSE shape, a wider body) and
+    # a comparison that refuses to pair it with a short-reply capture even when the script labels
+    # and the tool key are identical. Without this arm the new key could be written to a manifest
+    # and never read, which is a scenario stored but not enforced.
+    if len(MOCK_REPLY_LONG) > ROW_WRAP and MOCK_REPLY_LONG.startswith(MOCK_REPLY):
+        ok("the long reply exceeds the fold budget and still leads with the mock's first token")
+    else:
+        bad(f"the long reply must exceed ROW_WRAP and start with {MOCK_REPLY!r}: "
+            f"{len(MOCK_REPLY_LONG)} chars, {MOCK_REPLY_LONG[:24]!r}")
+    if b"PARITYOK" in _sse_body(MOCK_REPLY_LONG) and \
+            _sse_body(MOCK_REPLY_LONG) != _sse_body(MOCK_REPLY):
+        ok("the long-reply turn carries its own body, distinct from the short-reply turn")
+    else:
+        bad("the long-reply turn must serve a body the short-reply turn does not")
+    with tempfile.TemporaryDirectory() as td:
+        long_dir = os.path.join(td, "long")
+        short_dir = os.path.join(td, "short")
+        st = [("paint", ""), ("type hello world", "")]
+        grids = [("paint", "\u2502 PARITYOK"), ("type hello world", "\u2502 PARITYOK")]
+        record_baseline(long_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_reply=MOCK_REPLY_LONG_NAME)
+        record_baseline(short_dir, st, grids, "jack", True, cols=160, rows=40)
+        try:
+            compare_captures(long_dir, short_dir)
+            bad("a mock-reply mismatch must not compare")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a mock-reply mismatch is exit 2, never a PASS")
+            else:
+                bad(f"a mock-reply mismatch must exit 2 for the CI wrapper, got {e.code}")
+
     # #321: the pins are a SET. Deleting either key silently unpins a fixture — the failure mode
     # is a green gate over a grid that embedded the capture time — so both arms assert on the
     # mutable set and on the validator, not on prose.
@@ -1952,6 +2041,7 @@ def main(argv):
         return 0
 
     ref = jack = script = outdir = baseline = record = diff = label = mock_tool = None
+    mock_reply = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -1996,6 +2086,8 @@ def main(argv):
             attempts = int(v)
         elif k == "--mock-tool":
             mock_tool = v
+        elif k == "--mock-reply":
+            mock_reply = v
         elif k == "--no-mock":
             use_mock = False
         else:
@@ -2029,6 +2121,18 @@ def main(argv):
         if mock_tool != MOCK_TOOL_NAME:
             sys.exit(f"tui_parity_gate: unsupported --mock-tool {mock_tool!r}; the gate knows "
                      f"{MOCK_TOOL_NAME!r}")
+    if mock_reply is not None:
+        # Same contract one axis over (#295/U8): the long reply is a CAPTURE input, because only
+        # Jack runs under the mock (the reference ignores it), so a parity run against a baseline
+        # could never compare the fold.
+        if not record:
+            sys.exit("tui_parity_gate: --mock-reply is a capture input; it requires --record")
+        if not use_mock:
+            sys.exit("tui_parity_gate: --mock-reply needs the mock gateway; it conflicts "
+                     "with --no-mock")
+        if mock_reply != MOCK_REPLY_LONG_NAME:
+            sys.exit(f"tui_parity_gate: unsupported --mock-reply {mock_reply!r}; the gate knows "
+                     f"{MOCK_REPLY_LONG_NAME!r}")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -2053,7 +2157,8 @@ def main(argv):
         tool_turn = (MOCK_TOOL_NAME, json.dumps({"file_path": tool_path}))
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
-    mock = _MockGateway(tool_turn) if use_mock else None
+    mock = (_MockGateway(tool_turn, MOCK_REPLY_LONG if mock_reply else None)
+            if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
     # Jack asks a first-run workspace-trust question the reference does not; pre-record the fixture
@@ -2128,7 +2233,7 @@ def main(argv):
 
     if record:
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
-                        cols, rows, label, mock_tool=mock_tool)
+                        cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0
