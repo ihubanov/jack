@@ -665,7 +665,9 @@ impl CompletionNotification {
 /// The lead drains the *pending* reports at the top of every turn
 /// ([`Agent::with_background_reports`]), so a child's report reaches the lead **without the user
 /// prompting** for it. Every report is *also* retained whole — evidence the lead can cite on
-/// request (requirement 3), kept out of the reply by default.
+/// request (requirement 3), kept out of the reply by default. That retained log is **bounded**
+/// (#564): a `Monitor` deposits a full output window per sample interval, so an unbounded log grew
+/// without limit for as long as a watch stayed live.
 ///
 /// #306 S2 (note 15456 R1): this is a **pure report queue**. The S1 wake hook that lived here moved
 /// to [`crate::TaskRegistry::on_change`] — the registry is the one wake decision point, because it
@@ -678,11 +680,49 @@ impl CompletionNotification {
 #[derive(Clone, Default)]
 pub struct NotificationChannel {
     queue: Arc<Mutex<Vec<CompletionNotification>>>,
-    evidence: Arc<Mutex<Vec<CompletionNotification>>>,
+    evidence: Arc<Mutex<EvidenceLog>>,
     /// #383: this session's durable report log. `None` (the default, and every in-memory test's
     /// shape) keeps the channel a pure queue. The mutex makes the idempotence check and the
     /// append one step, so two channels sharing one log cannot interleave them.
     log: Option<Arc<Mutex<ReportLog>>>,
+}
+
+/// How many reports the evidence log keeps at most (#564).
+const EVIDENCE_MAX_REPORTS: usize = 256;
+
+/// How many bytes of report text the evidence log keeps at most (#564).
+const EVIDENCE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// The retained-evidence log behind [`NotificationChannel::retained`], **bounded** (#564).
+///
+/// The original was an unbounded `Vec` that every `notify` pushed into and nothing ever cleared.
+/// That is a leak on any session that deposits while the lead keeps running, and a *fast* one for a
+/// `Monitor`: the relay deposits a full output window per sample interval (measured at 1 310 775
+/// bytes per window with three chatty watches), so the log grew by ~2.4 MB of RSS per window and
+/// never released it — 297 windows took a lead process to 705 MB, still climbing.
+///
+/// The bound is oldest-first and keeps the newest entry unconditionally, so a single oversized
+/// report can never empty the log. What `retained` promises is the newest report *for a spawn*, and
+/// a bounded suffix still answers that for every recent spawn.
+#[derive(Debug, Default)]
+struct EvidenceLog {
+    entries: Vec<CompletionNotification>,
+    bytes: usize,
+}
+
+impl EvidenceLog {
+    fn push(&mut self, notification: CompletionNotification) {
+        self.bytes += notification.report.len();
+        self.entries.push(notification);
+        // `len() > 1` first: a lone report over the byte budget is kept rather than evicting the
+        // very thing that was just deposited.
+        while self.entries.len() > 1
+            && (self.entries.len() > EVIDENCE_MAX_REPORTS || self.bytes > EVIDENCE_MAX_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.report.len());
+        }
+    }
 }
 
 impl std::fmt::Debug for NotificationChannel {
@@ -876,11 +916,13 @@ impl NotificationChannel {
     }
 
     /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
-    /// carrying the child's output into the reply. `None` if that spawn left no report.
+    /// carrying the child's output into the reply. `None` if that spawn left no report, or if the
+    /// entry aged out of the bounded log (#564).
     #[must_use]
     pub fn retained(&self, handle_id: &str) -> Option<CompletionNotification> {
         self.evidence
             .lock_ok()
+            .entries
             .iter()
             .rev()
             .find(|n| n.handle.id == handle_id)
@@ -12647,6 +12689,61 @@ mod tests {
         let full = channel.retained("spawn-9").expect("retained evidence");
         assert_eq!(full.report, long, "the whole report survives as evidence");
         assert!(full.report.contains("detail line 2000"));
+    }
+
+    /// #564: the evidence log is bounded. A `Monitor` deposits one full output window per sample
+    /// interval, and before this bound every window was appended to a `Vec` that nothing cleared —
+    /// 297 windows of 1.31 MB took a lead process to 705 MB and it was still climbing.
+    #[test]
+    fn the_evidence_log_is_bounded_oldest_first() {
+        let channel = NotificationChannel::new();
+        let report = "x".repeat(64 * 1024);
+        // More reports than the cap allows, each one big enough that the byte budget also bites.
+        for i in 0..(EVIDENCE_MAX_REPORTS + 64) {
+            channel.notify(CompletionNotification {
+                handle: SpawnHandle::new(format!("spawn-{i}"), "watch"),
+                report: report.clone(),
+                is_error: false,
+                terminal: false,
+            });
+        }
+        let log = channel.evidence.lock_ok();
+        assert!(
+            log.entries.len() <= EVIDENCE_MAX_REPORTS,
+            "the log must not grow past its report cap, got {}",
+            log.entries.len()
+        );
+        assert!(
+            log.bytes <= EVIDENCE_MAX_BYTES,
+            "the log must not grow past its byte cap, got {}",
+            log.bytes
+        );
+        // Eviction is oldest-first, so the newest report is always still answerable.
+        let newest = format!("spawn-{}", EVIDENCE_MAX_REPORTS + 63);
+        drop(log);
+        assert!(
+            channel.retained(&newest).is_some(),
+            "the newest report must survive eviction"
+        );
+        assert!(
+            channel.retained("spawn-0").is_none(),
+            "the oldest report must have aged out"
+        );
+    }
+
+    /// #564: a single report larger than the whole byte budget is still kept — the bound evicts
+    /// *older* entries and must never empty the log it was just handed.
+    #[test]
+    fn one_oversized_report_is_kept_no_matter_its_size() {
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("big", "one big read"),
+            report: "y".repeat(EVIDENCE_MAX_BYTES * 2),
+            is_error: false,
+            terminal: true,
+        });
+        let kept = channel.retained("big").expect("the oversized report stays");
+        assert_eq!(kept.report.len(), EVIDENCE_MAX_BYTES * 2);
     }
 
     // ---- #223 report-back gate -------------------------------------------------------------
