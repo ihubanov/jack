@@ -704,15 +704,36 @@ fn enrollment_warning(
         // #335: while OUR OWN freshly-initialized node climbs to app-v24 the companion is not
         // admitted yet. Report the one-time wait instead of an approval remedy (which is a
         // different, wrong fix).
-        _ if grace_active => Some(format!(
-            "warning: {}",
-            crate::sage_node::startup_grace_message()
-        )),
+        // #260: a name mismatch is decided BEFORE this arm for the same reason Root is. The grace
+        // window excuses a companion that is not admitted YET; a mismatch is not a refusal at all
+        // (the node accepted us) and it will not change when app-v24 activates, so reporting it as
+        // a wait would both misdescribe it and bury the one fact the operator needs.
+        _ if grace_active && !matches!(outcome, Ok(jack_sage::Enrollment::NameMismatch { .. })) => {
+            Some(format!(
+                "warning: {}",
+                crate::sage_node::startup_grace_message()
+            ))
+        }
         Ok(jack_sage::Enrollment::PendingReview { detail }) => Some(format!(
             "warning: SAGE identity {id} is enrolled but PENDING APPROVAL ({}). Until it is \
              approved the node refuses memory writes (`principal_pending_review`). Remedy: \
              approve the agent's enrollment and assign its role and named profile.",
             detail.trim()
+        )),
+        // #260: the node ACCEPTED this lane but under a different name. `name` is write-once, so a
+        // key that already holds one keeps it — this lane is not addressable as the name it was
+        // launched with, and before this it was told nothing. Say it is accepted (not refused), and
+        // name the discriminator that DOES apply: `agent_id`, never the name (#537 §2.3).
+        Ok(jack_sage::Enrollment::NameMismatch {
+            requested,
+            registered,
+        }) => Some(format!(
+            "warning: SAGE identity {id} is enrolled as `{registered}`, NOT as `{requested}`. The \
+             node accepted this lane — nothing was refused and memory writes work — but a signing \
+             key's registration name is bound at first registration and cannot be changed, and one \
+             key per user means every lane of this user shares it. So this lane is not addressable \
+             as `{requested}`: lane records key off the agent id, never the name. This is PERMANENT \
+             for this key, not a transient error — retrying will not change it."
         )),
         Ok(jack_sage::Enrollment::Rejected { status, detail }) => Some(format!(
             "warning: SAGE node refused enrollment for identity {id} (HTTP {status}): {}",
@@ -2687,6 +2708,48 @@ mod tests {
                 "an enrolled identity stays silent (grace={grace})"
             );
         }
+    }
+
+    /// #260: a lane the node accepted under a DIFFERENT name must not stay silent. Name is
+    /// write-once and one key per user means every lane shares it, so "registered as jack-dev" and
+    /// "silently still jack" are the same output without this — and the first is false. The line
+    /// must say it was ACCEPTED (nothing was refused, writes work), name both names, and point at
+    /// the agent id as the discriminator. It is permanent, so grace must not paper over it.
+    #[test]
+    fn a_lane_enrolled_under_another_name_is_told_it_is_not_addressable_as_itself() {
+        let mismatch = Ok(jack_sage::Enrollment::NameMismatch {
+            requested: "jack-dev".to_string(),
+            registered: "jack".to_string(),
+        });
+        for grace in [false, true] {
+            let line = enrollment_warning(&mismatch, grace, "1adbefc9", "jack-dev")
+                .expect("a name mismatch must NOT stay silent");
+            for needle in ["jack-dev", "jack", "1adbefc9", "addressable", "agent id"] {
+                assert!(line.contains(needle), "must name `{needle}`: {line}");
+            }
+            assert!(
+                line.contains("accepted"),
+                "it must not read as a refusal — the node accepted this lane: {line}"
+            );
+            assert!(
+                line.contains("PERMANENT"),
+                "a write-once name does not change on retry: {line}"
+            );
+            assert!(
+                !line.contains("app-v24"),
+                "grace must not replace the mismatch with the startup wait (grace={grace}): {line}"
+            );
+        }
+        // Control: the name actually asked for stays silent, so this cannot pass by always warning.
+        assert_eq!(
+            enrollment_warning(
+                &Ok(jack_sage::Enrollment::Registered),
+                false,
+                "1adbefc9",
+                "jack"
+            ),
+            None
+        );
     }
 
     /// #537: a lane must register under ITS OWN name. The name was hardcoded `"jack"`, so a lane
