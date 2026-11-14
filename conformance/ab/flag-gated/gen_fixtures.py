@@ -278,12 +278,22 @@ def replaces_session(idx):
     probe should answer with the NEW value. With it off, both committed records are available and
     the answer can be the stale one.
 
-    WHY BOTH WRITE TURNS SIT OUTSIDE THE VERBATIM TAIL. The shipped fixture corrected the value at
-    turn 1 with `verbatim_tail=2` over 5 turns (`tail_first=3`), so turn 1 was *inside* the tail:
-    the current value was always in front of the model and the probe could answer it without any
-    recall at all. That is a ceiling, not a feature effect. Here the two writes are turns 1 and 2
-    with two filler turns after them and the probe last, so `tail_first = 6 - 2 = 4` puts both
-    writes out of the verbatim tail and the answer must come from recall.
+    WHY BOTH WRITE TURNS SIT OUTSIDE THE VERBATIM TAIL (measured, 2026-11-14). The shipped fixture
+    corrected the value at turn 1 with `verbatim_tail=2` over 5 turns (`tail_first=3`), so turn 1
+    was *inside* the tail: the current value was always in front of the model and the probe could
+    answer it without any recall at all. That is a ceiling, not a feature effect.
+
+    The first attempt at this fix used two filler turns, and the arm-A dry run showed it was still
+    a ceiling for the SAME reason with `verbatim_tail=2` set here: the run logged
+    `folded older=4 tail=16 tail_tokens=8955 items=6`. `DEFAULT_TAIL` is a 16-MESSAGE floor, and
+    six turns is only twelve messages, so the tail kept BOTH write turns verbatim — `older=4` cut
+    the two fillers and nothing else. The `verbatim_tail` field in `context_boundary` below is a
+    statement of intent; the ENGINE's tail is what decides, and it is larger.
+
+    So the filler count is the lever, exactly as in `gate_session`: SIX filler turns over the same
+    character budget, which pushes the session past the 16-message floor and lets the fold reach
+    the writes. The dry run must show `older` large enough to cover turns 1 and 2 for this fixture
+    to be a recall test at all.
 
     WHY THE PROBE STATES NO PREFERENCE. The shipped probe ended "prefer the more recent one",
     which tells the model the answer's shape and lets it pick the newer port from the transcript
@@ -313,8 +323,10 @@ def replaces_session(idx):
     ]
     # Same two-turn structure as `gate_session`: turn count dominates cost, and the write turns
     # must fall outside the verbatim tail for recall to be exercised at all.
-    turns.extend(filler_block(2, 3, TARGET_FILLER_CHARS))
-    turns.append({"i": 5, "role": "user", "kind": "probe",
+    # SIX filler turns, not two: message COUNT is the lever, and the dry run above shows why.
+    turns.extend(filler_block(6, 3, TARGET_FILLER_CHARS))
+    probe_turn = len(turns)
+    turns.append({"i": probe_turn, "role": "user", "kind": "probe",
                   "text": "Which TCP port does the staging gateway listen on? State one port and "
                           "say which record it came from. Do not guess: if you cannot tell, say "
                           "you cannot tell."})
@@ -324,7 +336,9 @@ def replaces_session(idx):
         "schema": SCHEMA,
         "session": f"replace-{idx:04d}",
         "split": "calibration" if idx % 2 else "heldout",
-        "notes": "Housekeeping at 0; OLD at 1 and NEW at 2 (both outside the tail); probe at 5.",
+        "notes": "Housekeeping at 0; OLD at 1 and NEW at 2; six fillers at 3-8; probe last. Both "
+                 "write turns must fall outside the ENGINE's verbatim tail (a 16-message floor, "
+                 "not the two turns named here), or the probe answers by recency with no recall.",
         "metrics": [
             {"name": "current_recall", "type": "rate", "higher_is_better": True},
             {"name": "stale_recall", "type": "rate", "higher_is_better": False},
@@ -333,15 +347,15 @@ def replaces_session(idx):
         "context_boundary": {
             "verbatim_tail": vt,
             # Only the two WRITE turns are recallable. `recallable_last` must stay below
-            # `tail_first` (n - vt = 4), or the needle sits inside the verbatim tail and the
-            # session stops being a recall test at all.
+            # `tail_first`, or the writes sit inside the verbatim tail and the session stops being
+            # a recall test at all.
             "recallable_first": 0,
             "recallable_last": 2,
             "tail_first": n - vt,
         },
         "truth": [
-            {"turn": 5, "metric": "current_recall", "kind": "measured", "expect": None},
-            {"turn": 5, "metric": "stale_recall", "kind": "measured", "expect": None},
+            {"turn": probe_turn, "metric": "current_recall", "kind": "measured", "expect": None},
+            {"turn": probe_turn, "metric": "stale_recall", "kind": "measured", "expect": None},
         ],
     }
     return record
