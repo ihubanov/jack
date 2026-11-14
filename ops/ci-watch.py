@@ -214,10 +214,30 @@ def early_reds(pipeline_status, jobs, already_reported=None):
                             % (pipeline_status, note)))
     return events
 
-def not_run_count(events):
-    """How many blocking gates did not run. The exit code and the POLL line both read this, so the
-    number is computed once and never re-derived from the printed text."""
-    return sum(1 for e in events if e.kind == "NOT-RUN")
+def blocking_counts(jobs):
+    """(blocking reds, blocking gates not run) in the CURRENT inventory.
+
+    These counts are STATE, not events (#477). The event stream is deduped across polls — a red is
+    printed once per job id — so deriving the POLL number from it made the number fall to 0 on the
+    very next poll while the same jobs were still failed. The exit code reads those same numbers, so
+    a terminal poll could return 0 ("the blocking gates passed") for a pipeline whose blocking gate
+    never ran, which is exactly what #217 forbids.
+
+    The predicate is the `allow_failure` flag alone. A job's NAME is never consulted: any `failed`
+    job with `allow_failure=false` is a blocking red, `test` included.
+
+    The inventory is assumed already validated: `early_reds` raises on a malformed or empty list and
+    every caller runs it first, so a bad read never reaches this as a quiet "0 and 0".
+    """
+    reds = not_run = 0
+    for job in jobs:
+        status = job.get("status")
+        blocking = not job.get("allow_failure")
+        if status == "failed" and blocking:
+            reds += 1
+        elif status in DID_NOT_RUN and blocking:
+            not_run += 1
+    return reds, not_run
 
 
 # --------------------------------------------------------------------------------------------------
@@ -343,20 +363,31 @@ def fetch_jobs(project, pipeline_id):
 # The poll loop
 # --------------------------------------------------------------------------------------------------
 
-def report(events, pipeline_id, pipeline_status, n_jobs, reds):
+def report(events, pipeline_id, pipeline_status, jobs):
     for event in events:
         print(event.line)
     # #217: the count is part of the summary line, not only of the event stream. A reader (or a
     # log-scraper) that takes the POLL line as "the state" must not see a green pipeline reported
     # identically whether its blocking gates ran or were filtered out.
+    # #477: both counts come from the INVENTORY, never from `events`, which is deduped — so a
+    # still-failed job does not disappear from the number on the next poll, and the exit code
+    # downstream reads the same numbers this line prints.
+    reds, not_run = blocking_counts(jobs)
     print("POLL pipeline %s status=%s %d job(s), %d blocking red(s), %d blocking gate(s) NOT RUN "
-          "at %s" % (pipeline_id, pipeline_status, n_jobs, reds, not_run_count(events),
+          "at %s" % (pipeline_id, pipeline_status, len(jobs), reds, not_run,
                      time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     sys.stdout.flush()
 
 
-def watch(pipeline_id, project, interval, once, max_failures):
-    reported = set()
+def watch(pipeline_id, project, interval, once, max_failures, reported=None):
+    """Poll until a terminal status (or the fetch budget runs out).
+
+    `reported` is an optional pre-seeded dedupe set (#477). The loop keeps ONE set across every
+    poll, and that persistence is exactly where the event-derived counts collapsed to 0 — so a test
+    must be able to hand one in and drive two consecutive polls of one real loop. Production callers
+    pass nothing.
+    """
+    reported = set() if reported is None else reported
     failures = 0
     while True:
         try:
@@ -380,9 +411,12 @@ def watch(pipeline_id, project, interval, once, max_failures):
             continue
 
         failures = 0
-        reds = sum(1 for e in events if e.kind == "EARLY-RED")
-        not_run = not_run_count(events)
-        report(events, pipeline_id, status, len(jobs), reds)
+        # #477: counts are STATE, read from the inventory. Deriving them from `events` made them
+        # fall to 0 on the next poll while the same jobs stayed failed, and the exit codes below
+        # read these very numbers — so a terminal poll could report 0 ("all clear") for a pipeline
+        # whose blocking gate never ran.
+        reds, not_run = blocking_counts(jobs)
+        report(events, pipeline_id, status, jobs)
         if status in TERMINAL:
             # Order matters: a red is the stronger statement, and `failed` already means "not
             # green". A green pipeline with a blocking gate that never ran is 5, never 0 — the
@@ -447,8 +481,12 @@ def _runner(scenario):
     return fetch
 
 
-def _run(scenario, pipeline_id=8501):
-    """Run the real watch() against a scenario and return (exit code, emitted text)."""
+def _run(scenario, pipeline_id=8501, reported=None):
+    """Run the real watch() against a scenario and return (exit code, emitted text).
+
+    `reported` is the cross-poll dedupe set (#477); pass one set to two calls to drive two polls of
+    the SAME loop — which is where the event-derived counts collapsed to 0.
+    """
     global _FETCH
     import io
     from contextlib import redirect_stdout
@@ -456,10 +494,25 @@ def _run(scenario, pipeline_id=8501):
     _FETCH = _runner(scenario)
     try:
         with redirect_stdout(buf):
-            code = watch(pipeline_id, "13", 0, True, 5)
+            code = watch(pipeline_id, "13", 0, True, 5, reported)
     finally:
         _FETCH = None
     return code, buf.getvalue()
+
+
+def _poll(status, jobs, reported, pipeline_id=8692):
+    """One production poll (decision + POLL line) over an in-memory inventory, captured.
+
+    `reported` is the caller's cross-poll set, so two calls sharing one set reproduce exactly what
+    the loop does — which is where the event-derived counts collapsed to 0 (#477).
+    """
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    events = early_reds(status, jobs, reported)
+    with redirect_stdout(buf):
+        report(events, pipeline_id, status, jobs)
+    return buf.getvalue()
 
 
 def self_test(argv):
@@ -598,6 +651,50 @@ def self_test(argv):
     check("DEDUPE: TERMINAL is also reported once",
           [e.kind for e in early_reds("failed", p8501["jobs"], reported)].count("TERMINAL") == 1
           and "TERMINAL" not in [e.kind for e in early_reds("failed", p8501["jobs"], reported)])
+
+    # ---- #477: the POLL counts and the exit code come from STATE, not from the deduped stream.
+    # The inventory is pipeline 8692's real shape: two failed blocking jobs and one blocking gate
+    # that never ran. `test` is the name a hypothetical allow/deny list might have skipped; the
+    # predicate must never consult the name.
+    state_jobs = [
+        {"id": 172335, "name": "test", "status": "failed", "stage": "test",
+         "allow_failure": False, "created_at": "x", "started_at": "x",
+         "finished_at": "2026-11-05T11:30:55.567Z"},
+        {"id": 172338, "name": "msrv-floor", "status": "failed", "stage": "test",
+         "allow_failure": False, "created_at": "x", "started_at": "x",
+         "finished_at": "2026-11-05T11:32:19.607Z"},
+        {"id": 172340, "name": "conformance", "status": "skipped", "stage": "conformance",
+         "allow_failure": False, "created_at": "x", "started_at": None, "finished_at": None},
+    ]
+    code_s, out_s = _run({"pipeline_status": "running", "jobs": state_jobs[:1]}, pipeline_id=8692)
+    check("#477 a failed `test` job (allow_failure=false) IS a blocking red, whatever its name",
+          code_s == 3 and "EARLY-RED  test 172335" in out_s and "1 blocking red(s)" in out_s, out_s)
+
+    # Two consecutive polls over the SAME inventory sharing ONE dedupe set: the events dedupe, the
+    # counts must not. Under the event-derived counters poll 2 printed "0 blocking red(s)".
+    reported_state = set()
+    poll1 = _poll("running", state_jobs, reported_state)
+    poll2 = _poll("running", state_jobs, reported_state)
+    check("#477 MONOTONIC: poll 1 on the failed set reports 2 blocking red(s)",
+          "2 blocking red(s)" in poll1, poll1)
+    check("#477 MONOTONIC: poll 2 on the SAME failed set still reports 2, not 0",
+          "2 blocking red(s)" in poll2 and "0 blocking red(s)" not in poll2, poll2)
+    check("#477 MONOTONIC: the not-run count is state too (1 on both polls, not 1 then 0)",
+          "1 blocking gate(s) NOT RUN" in poll1 and "1 blocking gate(s) NOT RUN" in poll2,
+          poll1 + "\n" + poll2)
+    check("#477 the event stream is STILL deduped: poll 1 prints EARLY-RED, poll 2 does not",
+          "EARLY-RED" in poll1 and "EARLY-RED" not in poll2, poll1 + "\n" + poll2)
+
+    # The terminal consequence: a SETTLED pipeline whose blocking gate never ran must be 5, never
+    # 0 — 0 means "the blocking gates passed" (#217). Driven through one real loop, poll 1 running
+    # then poll 2 terminal, so the second poll sees an already-reported job set.
+    skipped_only = [state_jobs[2]]
+    reported_term = set()
+    _run({"pipeline_status": "running", "jobs": skipped_only}, reported=reported_term)
+    code_term, out_term = _run({"pipeline_status": "success", "jobs": skipped_only},
+                               reported=reported_term)
+    check("#477 TERMINAL: a green pipeline whose blocking gate never ran exits 5, never 0",
+          code_term == 5 and "1 blocking gate(s) NOT RUN" in out_term, out_term)
 
     # ---- FAILED FETCH is loud, never "unchanged".
     code, out_f = _run({"planted_error": "non-JSON body for /jobs (Expecting value: line 1)"})

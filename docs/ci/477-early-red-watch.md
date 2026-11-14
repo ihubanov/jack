@@ -26,7 +26,7 @@ reportable.
 
 ```
 EARLY-RED  feature-tui 164366 — failed (allow_failure=false, stage=test, finished=2026-11-04T12:53:59.659Z); PIPELINE STILL RUNNING (status=running) — the badge will not say failed until it terminalises
-POLL pipeline 8501 status=running 49 job(s), 1 blocking red(s) at 2026-11-04T14:34:36Z
+POLL pipeline 8501 status=running 49 job(s), 1 blocking red(s), 2 blocking gate(s) NOT RUN at 2026-11-04T14:34:36Z
 ```
 
 The line carries **both the job name and the job id**: the name says what broke, the id is what
@@ -80,6 +80,14 @@ never fires for a job that ran.
 
 Each reported job is deduped across polls by job id, so a long watch prints a red once and not once
 per poll.
+
+**The event stream is deduped; the POLL counts are not** (#477). The `N blocking red(s)` and
+`N blocking gate(s) NOT RUN` numbers — and the exit code that reads them — are computed from the
+CURRENT job inventory, not from the printed events. So they stay monotonic while the same jobs stay
+failed: a watch that printed `2 blocking red(s)` on one poll prints `2` again on the next, rather
+than falling to `0` because the reds were already reported. Without this a terminal poll could
+return `0` ("the blocking gates passed") for a pipeline whose blocking gate never ran, which is
+exactly what `5` exists to prevent.
 
 ## Exit codes
 
