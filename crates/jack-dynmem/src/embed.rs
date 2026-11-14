@@ -2,17 +2,17 @@
 //!
 //! An OpenAI-compatible `POST /v1/embeddings` with body `{ model, input: [...] }`, reading
 //! `data[].embedding`. The endpoint and model are read through Jack's **own** knobs
-//! `JACK_EMBED_URL` / `JACK_EMBED_MODEL` (via [`jack_config::env_first_set`]) — never a
-//! vendor-shared or tool-shared name (#153 class 2; #207 is what happens when that rule breaks).
+//! `JACK_EMBED_URL` / `JACK_EMBED_MODEL` (via [`jack_config::env_first_set`]) — never a name
+//! another product or tool also reads (#153 class 2; #207 is what happens when that rule breaks).
 //!
 //! **Fail-open, deliberately.** Every failure — config absent, endpoint unreachable, a non-2xx, a
 //! timeout, or a shape mismatch — returns `None`. The embedding tier *degrades* (the caller falls
 //! back to token-overlap scoring); it never fails the turn. The operator supplies the endpoint
 //! value; this crate supplies the knob and the degradation path.
 //!
-//! The config is **absent by default**: there is no baked-in endpoint. A tool- or vendor-shared
-//! default is exactly the class-2 defect, so an unset `JACK_EMBED_URL` means "no embedding tier",
-//! not "some other service".
+//! The config is **absent by default**: there is no baked-in endpoint. A default shared with
+//! another tool or product is exactly the class-2 defect, so an unset `JACK_EMBED_URL` means
+//! "no embedding tier", not "some other service".
 
 #[cfg(feature = "live-transport")]
 use std::time::Duration;
@@ -196,7 +196,7 @@ mod tests {
             }
         })
         .is_none());
-        // The knobs are Jack's own names — never a vendor/tool-shared one.
+        // The knobs are Jack's own names — never one shared with another tool or product.
         assert_eq!(EMBED_URL_KEYS, &["JACK_EMBED_URL"]);
         assert_eq!(EMBED_MODEL_KEYS, &["JACK_EMBED_MODEL"]);
     }

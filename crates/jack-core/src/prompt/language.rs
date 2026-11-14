@@ -2,12 +2,12 @@
 //!
 //! **Always present**, including at the default. The anchor is one short line naming the session's
 //! response language — the configured language, or **English** at the default — so the language is
-//! **stated, not assumed**. A model's own language prior is not guaranteed to match the harness's
+//! **stated, not assumed**. A model's own language prior is not guaranteed to match Jack's
 //! default, and an unanchored session can drift into that prior (#515).
 //!
 //! The **heading `# Language` is load-bearing** (a model keys off it; `docs/HARNESS_AGENT_PROMPTS.md`
 //! §2.12 pins it). The body is Jack's own prose carrying the same instruction; per the register's §1
-//! ruling the earlier harness's reproduced string is not a copy source.
+//! ruling it is written, never copied from an earlier reproduction.
 //!
 //! **Dynamic** — the language is a per-session configuration fact, so the section lives below the
 //! cache boundary.

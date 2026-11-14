@@ -17,11 +17,11 @@
 //! Pins are injected **first** in the recalled-memory attachment, ahead of every recall tier, so the
 //! latest ask is never buried behind recalled memory. The set is capped at [`MAX_PINS`].
 //!
-//! # The defect this tier must not inherit
+//! # The defect this tier must not carry
 //!
-//! The earlier harness tier saturates at `MAX_PINS = 8` and retires a pin **only** when a new objective
-//! completes/replaces it *on the same topic*. A clean **topic switch** to unrelated work therefore
-//! cannot evict the old objectives: at the cap the tier injects a stack of stale objectives first
+//! A tier capped at `MAX_PINS = 8` that retires a pin only when a new objective
+//! completes/replaces it *on the same topic* cannot evict old objectives on a clean
+//! **topic switch** to unrelated work: at the cap it injects a stack of stale objectives first
 //! and **dilutes the latest ask**. Two requirements are in the contract from the first commit:
 //!
 //! 1. **Retirement on topic switch or abandonment**, not only on completion-supersede —
@@ -652,7 +652,7 @@ impl ThreadState {
             retired.extend(dead);
             self.pins = live;
         }
-        // 3. topic switch: retire the unrelated objectives the earlier harness could not evict.
+        // 3. topic switch: retire the unrelated objectives the cap would otherwise keep.
         if obj.topic_switch {
             let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
                 .into_iter()
@@ -955,8 +955,8 @@ pub fn inject_heads_first(
     combine_recall(&head, recalled, cap)
 }
 
-/// Emit the pin **count and every pin's text together** under the one debug gate (#225). The earlier
-/// harness gated the count and the text on two different flags, so a session could log `pins=8` while
+/// Emit the pin **count and every pin's text together** under the one debug gate (#225). Gating
+/// the count and the text on two different flags let a session log `pins=8` while
 /// the contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
 /// dilution is legible from the log.
 pub fn log_pins(sink: Option<&std::path::Path>, sid: &str, tid: &str, pins: &[Pin]) {
