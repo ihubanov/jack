@@ -574,7 +574,26 @@ def cmd_run(args):
     return rc
 
 
-RESULT_TIMEOUT_SECS = 600
+#: The product's own request deadline (`DEFAULT_MODEL_TIMEOUT_SECS` in
+#: `crates/jack-provider/src/live.rs`), in seconds. A turn may legitimately spend this long before
+#: its first byte, so the harness must outlast it.
+PRODUCT_MODEL_TIMEOUT_SECS = 600
+
+#: How long the harness waits for a turn's terminal result. This MUST exceed the product's deadline
+#: with margin. It used to be exactly 600 — equal to `PRODUCT_MODEL_TIMEOUT_SECS` — so a
+#: legitimately slow turn could consume its whole product-side budget and then be killed by the
+#: harness at the same instant, and recorded as a wedge. On the Jetson a Qwen3.8-27B turn takes
+#: 70-430 s, which sits inside that race.
+#:
+#: Rule 2 of this harness says an observation that could not be taken is `scored: false` with a
+#: reason, never a 0. A turn killed by the instrument's own clock is exactly that observation, so
+#: the clock must never be the thing that ends a healthy turn.
+RESULT_TIMEOUT_SECS = PRODUCT_MODEL_TIMEOUT_SECS * 2
+
+#: Per-turn timeouts are marked unmeasured and the session CONTINUES by default. One slow turn used
+#: to `break` out of the session entirely, discarding the other turns' observations with it — which
+#: turns a single slow turn into a lost arm. Set this to stop at the first timeout instead.
+STOP_ON_TURN_TIMEOUT = os.environ.get("JACK_AB_STOP_ON_TIMEOUT", "") not in ("", "0", "false")
 
 
 def turn_line(text):
@@ -745,12 +764,16 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
         trust_workspace(jack, sess_env, os.getcwd())
         sess = HeldSession(jack, sess_env, os.getcwd(), stderr_path, debug_path, jack_args)
         outputs = {}
+        unmeasured = 0
         try:
             for turn in rec["turns"]:
                 try:
                     sess.send(turn["text"])
                     wall, result, _ = sess.wait_result()
                 except (TimeoutError, RuntimeError, BrokenPipeError) as exc:
+                    # A turn the instrument could not observe is UNMEASURED, not wrong: record it
+                    # with its reason and keep whatever else the session gives us. The old code set
+                    # `rc = 1` and broke here, so a single slow turn discarded the whole arm.
                     append_jsonl(
                         turns_path,
                         {
@@ -758,12 +781,23 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
                             "i": turn["i"],
                             "kind": turn["kind"],
                             "wall_s": None,
+                            "scored": False,
+                            "unscored_reason": f"turn did not terminate: {exc}",
                             "error": str(exc),
                         },
                     )
-                    say(f"{session}: turn {turn['i']} — {exc}")
-                    rc = 1
-                    break
+                    say(f"{session}: turn {turn['i']} — UNMEASURED: {exc}")
+                    unmeasured += 1
+                    # A dead pipe/process cannot continue, whatever the policy says; a timeout on a
+                    # still-live process can, and by default does.
+                    if (
+                        STOP_ON_TURN_TIMEOUT
+                        or not isinstance(exc, TimeoutError)
+                        or sess.proc.poll() is not None
+                    ):
+                        rc = 1
+                        break
+                    continue
                 outputs[turn["i"]] = result
                 append_jsonl(
                     turns_path,
@@ -782,6 +816,12 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
         if code not in (None, 0):
             say(f"{session}: jack exited {code}")
             rc = 1
+        if unmeasured:
+            # Visible, not silent: an arm that lost turns must not look like a clean arm.
+            say(
+                f"{session}: {unmeasured} turn(s) UNMEASURED (no terminal result in "
+                f"{RESULT_TIMEOUT_SECS}s); they are scored:false, not failures"
+            )
 
         # --- observe every truth entry this session declared
         for t in rec["truth"]:
