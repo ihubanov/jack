@@ -321,6 +321,43 @@ tool-descriptions-gate:
     - python3 ops/tool-descriptions-gate.py --self-test
     - python3 ops/tool-descriptions-gate.py
 
+# #477 (plugin-source-vs-stamp half) — the repository IS the jack-dev marketplace source, but a
+# session loads the INSTALLED copy under `~/.claude-local/plugins/cache/jack-local/jack-dev/<ver>/`,
+# and that cache is keyed by `plugin.json`'s `version`. While the version stays 0.1.0 a version-keyed
+# refresh cannot notice the content moved, so the merged #477 watcher was invisible to lanes reading
+# the cache. Nothing compared the two trees; this job compares the source against a checked-in digest.
+#
+# The gate proves the SOURCE: a plugin edit that does not update `ops/jack-plugin.stamp` REDS here
+# instead of shipping silently. `--check --no-cache` is deliberate — the CI runner has no
+# claude-local plugin install, so the cache arm would compare against nothing. That arm is exercised
+# by `--self-test` (a fake home, every drift shape) and by running `--check` on a host that has the
+# plugin. Read this job as "the source and its stamp agree", never "any host's cache is fresh".
+#
+# `--self-test` FIRST, per the docs-gate convention: a gate only ever seen to pass is a claim
+# (plan §6.4.1), so a mutated file, a missing stamp, a version-only mismatch, a drifted cache and an
+# extra cache file each have to go RED before the live check is worth anything.
+plugin-freshness:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "plugin-freshness", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  rules:
+    # `.gitlab-ci.yml` is in the list so this job's OWN wiring is exercised by the pipeline that
+    # adds it; without that the introducing MR could not run its own gate.
+    - changes:
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/**/*"
+        - "ops/jack-plugin-freshness.py"
+        - "ops/jack-plugin.stamp"
+        - ".gitlab-ci.yml"
+  script:
+    # python3 is ASSERTED, never installed: an apt fetch is not guaranteed on a DNS-less runner
+    # and exits 0 without it (same note as tool-descriptions-gate above).
+    - python3 --version
+    - python3 ops/jack-plugin-freshness.py --self-test
+    - python3 ops/jack-plugin-freshness.py --check --no-cache
+
 # needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question one
 # level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but is
 # created on pipelines where X is filtered out does not fail: it makes GitLab reject the WHOLE

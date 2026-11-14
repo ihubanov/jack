@@ -1,0 +1,6 @@
+# jack-dev marketplace source stamp (#477) — regenerate with:
+#   python3 ops/jack-plugin-freshness.py --stamp
+# `--check` recomputes this digest and refuses a plugin edit that did not update it.
+version 0.1.0
+files 31
+sha256 2c8f65186fc68c36f616d3bae34944087ede74c52a66f3df03fba3d181c18dc5
