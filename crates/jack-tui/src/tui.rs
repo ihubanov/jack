@@ -12431,7 +12431,10 @@ mod tests {
         assert_eq!(fit_hints(base, 100), base);
         // A narrow budget drops whole hints and marks the cut.
         let cut = fit_hints(base, 20);
-        assert!(cut.ends_with('\u{2026}'), "a shortened line ends in `…`: {cut:?}");
+        assert!(
+            cut.ends_with('\u{2026}'),
+            "a shortened line ends in `…`: {cut:?}"
+        );
         assert!(
             !cut.contains("comple"),
             "no hint may be cut mid-word: {cut:?}"
