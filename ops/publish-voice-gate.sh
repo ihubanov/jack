@@ -98,9 +98,12 @@ has_hits() {
 # `compatible with`, `rewrite`. Each is scoped to its provenance sense, because the bare form is
 # ordinary English/idiom and a bare term turns the gate into a false-positive machine that lanes
 # would answer by allowlisting real code:
-#   - `port of` / `clone of` carry a LEFT boundary excluding the letters they hide inside
-#     (`report of`, `import of`, `transport of`, `export of`, and Rust's `Clone` in `a clone of
-#     the sender`). Without it the term matched 13 legitimate lines and no leak.
+#   - `port of` / `ported from` / `clone of` carry a LEFT boundary excluding the letters they hide
+#     inside (`report of`, `import of`, `transport of`, `export of`, `reported from`,
+#     `re-exported from`, and Rust's `Clone` in `a clone of the sender`). Without it the term
+#     matched 13 legitimate lines and no leak. `ported from` is the VERB form of the same leak and
+#     does NOT match `port of`: `crates/jack-sage/src/lib.rs` shipped "— ported from the
+#     operator's `memory-orchestration/sageSubmitClassify.ts`" past the merged widen.
 #   - bare `rewrite` is 76 lines of correct imperative English in the export ("a session may not
 #     rewrite its own evidence log", "Rewrite the path to the bytes") — those are product docs and
 #     must NOT be reddened. The leak sense is "a rewrite OF <thing>" / "rewritten FROM <thing>", so
@@ -109,7 +112,7 @@ has_hits() {
 # A leak that names an already-denied product ("a rewrite of the reference") is caught by the
 # product term itself (`the[[:space:]]+reference`); these terms add cover against the case where the
 # wording is the only trace, e.g. "a port of `SubmitClass`" with no vendor name to key on.
-DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from'
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from'
 
 # ---------------------------------------------------------------------------------------------
 # allow_rows : print `<path><TAB><exact full line text><TAB><reason>` for every pin (#431).
@@ -458,6 +461,7 @@ do_self_test() {
   local t_case t_line
   for t_case in \
     'submit.rs|//! A direct port of the operator'"'"'s classifier.|port of' \
+    'verb.rs|// The classifier was ported from the operator'"'"'s module.|ported from' \
     'handle.rs|// the store is a clone of the lead'"'"'s handle|clone of' \
     'swap.rs|// It stops being a drop-in replacement.|drop-in' \
     'compat.rs|// The wire shape stays compatible with the node.|compatible with' \
@@ -477,6 +481,9 @@ do_self_test() {
     '// this is a report of what changed' \
     '// one-time import of the legacy rows' \
     '// every writer shares a transport of the same shape' \
+    '// the symbol is re-exported from the crate root' \
+    '// the count is reported from the caller'"'"'s own branch' \
+    '// the rows were exported from the ledger' \
     '// a session may not rewrite its own evidence log' \
     '// rewrite the path to the bytes stored here' \
     '// it was dropped in a later pass'
