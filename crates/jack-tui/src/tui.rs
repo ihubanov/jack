@@ -12920,4 +12920,68 @@ mod tests {
         let whole = full.iter().any(|r| r == &long);
         assert!(whole, "the ctrl+o view is never capped: {full:?}");
     }
+
+    /// #295: an expanded run past [`INLINE_CAP`] names what it still hides, ONCE, and never brings
+    /// back the per-row expand key #358 moved to the footer.
+    ///
+    /// This is the remainder row `tool_render::card_hint`'s doc used to claim it produced.
+    /// `card_hint` has no production caller — only its own unit test — and the row is emitted here,
+    /// without a key. The pin keeps doc and renderer from drifting apart again, and it covers a cap
+    /// branch no other test drove: nothing else builds a run longer than [`INLINE_CAP`].
+    #[test]
+    fn an_expanded_run_names_what_its_cap_hides_without_repeating_the_key() {
+        let theme = Theme::dark();
+        let body: Vec<Line<'static>> = (0..20)
+            .map(|i| {
+                Line::from(Span::styled(
+                    format!("line {i}"),
+                    tone_style(Tone::Plain, &theme),
+                ))
+            })
+            .collect();
+        let member = ToolMember {
+            header: Line::from("Grep  \u{2714} ok 0.1s"),
+            body,
+            error_preview: Vec::new(),
+            remainder: None,
+            name: "Grep".to_string(),
+            failed: false,
+            elapsed: Duration::from_millis(100),
+            pre: Vec::new(),
+        };
+        fn text(line: &Line<'static>) -> String {
+            line.spans.iter().map(|s| s.content.to_string()).collect()
+        }
+
+        let inline: Vec<String> = run_inline(std::slice::from_ref(&member), &theme)
+            .iter()
+            .map(text)
+            .collect();
+        let kept = inline.iter().filter(|r| r.starts_with("line ")).count();
+        assert_eq!(
+            kept, INLINE_CAP,
+            "the cap draws exactly INLINE_CAP result rows: {inline:?}"
+        );
+        let remainder = inline
+            .iter()
+            .find(|r| r.contains('\u{2026}'))
+            .unwrap_or_else(|| panic!("a capped run must name its remainder: {inline:?}"));
+        assert_eq!(
+            remainder,
+            &format!("  \u{2026} +{} lines", 20 - INLINE_CAP),
+            "the remainder counts exactly what the cap hid: {inline:?}"
+        );
+        assert!(
+            !remainder.contains("to expand"),
+            "the expand key is advertised once, in the footer, never per row (#358): {inline:?}"
+        );
+
+        // The counter-promise, as in the U6 test above: the `ctrl+o` view is never capped.
+        let full: Vec<String> = run_full(&[member], &theme).iter().map(text).collect();
+        assert_eq!(
+            full.iter().filter(|r| r.starts_with("line ")).count(),
+            20,
+            "the ctrl+o view is never capped: {full:?}"
+        );
+    }
 }

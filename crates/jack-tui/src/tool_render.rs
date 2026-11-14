@@ -844,9 +844,10 @@ pub fn card_summary(name: &str, input: &Value) -> String {
 /// is red**. The header carries the call summary, the verdict/duration, the `result` phrase and the
 /// output's line count — the `· N lines` tail the #319 contract pins (the `tui-parity` U6 capture
 /// asserts it on the call row). The phrase is **additive** (#358): it rides between the verdict and
-/// that tail, so a header with no phrase is byte-for-byte the #319 shape. The [`card_hint`] row
-/// beneath it repeats the hidden count with the expand key (#336), so the collapsed block is a
-/// header plus a one-line affordance; expansion adds the body only.
+/// that tail, so a header with no phrase is byte-for-byte the #319 shape. The collapsed block is
+/// this header **alone**: #358 retired the per-row hint that #336 used to draw beneath it, and the
+/// expand key is now advertised once in the footer ([`crate::keymap::Keymap::composer_hints`]), so
+/// expansion adds the body only.
 #[must_use]
 pub fn card_header(
     summary: &str,
