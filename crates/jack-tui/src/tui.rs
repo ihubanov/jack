@@ -12522,7 +12522,7 @@ mod tests {
             line.spans.iter().map(|s| s.content.to_string()).collect()
         }
 
-        let inline: Vec<String> = run_inline(&[member.clone()], &theme)
+        let inline: Vec<String> = run_inline(std::slice::from_ref(&member), &theme)
             .iter()
             .map(text)
             .collect();
