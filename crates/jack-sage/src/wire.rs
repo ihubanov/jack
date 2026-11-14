@@ -3482,6 +3482,21 @@ pub const REGISTER_PATH: &str = "/v1/agent/register";
 pub enum Enrollment {
     /// The node accepted the registration, or reported the identity already enrolled.
     Registered,
+    /// #260: the node accepted the enrollment, but under a **different** `registered_name` than
+    /// the one requested. `name` is bound at first registration and cannot move (§2.2), and names
+    /// are not unique (§2.3) — the `agent_id` is the discriminator, never the name. So a lane that
+    /// asks to register as `jack-dev` on a key that already holds `jack` is accepted **as `jack`**.
+    ///
+    /// Nothing was refused and writes still work, so this is deliberately NOT
+    /// [`Enrollment::Rejected`]. But the lane is not addressable as the name it asked for, and
+    /// without this outcome "the lane registered as jack-dev" and "the lane is still jack" are
+    /// indistinguishable — the collision that §3.1 says must never look like success.
+    NameMismatch {
+        /// The name this lane asked the node to record.
+        requested: String,
+        /// The name the node actually holds, echoed verbatim in its own body.
+        registered: String,
+    },
     /// #523: the node accepted the *request* but the principal is still awaiting a human
     /// approval. The pinned handler answers **201 Created** with
     /// `{"status":"pending_review","approval_required":true,…}`
@@ -3510,14 +3525,28 @@ pub enum Enrollment {
 /// A 2xx whose body reports `approval_required: true` or `status: "pending_review"` is
 /// [`Enrollment::PendingReview`], never `Registered`. The node's `403 root-not-agent` body stays
 /// its own [`Enrollment::RootIdentity`], and any *other* answer keeps its status + body.
-fn classify_register(status: u16, detail: &str) -> Enrollment {
+///
+/// #260: an accepted enrollment is only `Registered` when the node holds the name we asked for.
+/// `requested` is the name this lane registered as; when the body echoes a *different*
+/// `registered_name`, the answer is [`Enrollment::NameMismatch`] — accepted, but not who we asked
+/// to be. A body that names no `registered_name` at all stays `Registered` (we cannot prove a
+/// mismatch from an absent field, and every observed success body carries one).
+fn classify_register(status: u16, detail: &str, requested: &str) -> Enrollment {
     match status {
         200..=202 if pending_review_body(detail) => Enrollment::PendingReview {
             detail: detail.to_string(),
         },
         // 202 Accepted is the observed register success; 200/201 mean the node converged on an
         // already-enrolled identity. 409 is the same convergence reported as a conflict.
-        200..=202 | 409 => Enrollment::Registered,
+        200..=202 | 409 => match registered_name_body(detail) {
+            // `name` is write-once and names are not unique, so a key that already holds a
+            // different name keeps it. Say so instead of reporting the lane as enrolled-as-asked.
+            Some(registered) if registered != requested => Enrollment::NameMismatch {
+                requested: requested.to_string(),
+                registered,
+            },
+            _ => Enrollment::Registered,
+        },
         // The node's own refusal for the genesis-admin identity. Matched on its documented
         // error body so a *different* 403 (e.g. pending review) is never miscalled Root.
         403 if names_root_identity(detail) => Enrollment::RootIdentity,
@@ -3592,6 +3621,22 @@ fn pending_review_body(detail: &str) -> bool {
         || value.get("status").and_then(Value::as_str) == Some("pending_review")
 }
 
+/// The name the node actually holds, as echoed in its own register body (#260).
+///
+/// §2.4 records `registered_name` in the `201` body; the repeat shape is `200
+/// status:"already_registered"`, and both echo the name the identity holds. `None` when the body is
+/// not JSON or names no such field — the caller must then treat an accepted answer as enrolled,
+/// because an absent field is not evidence of a mismatch.
+fn registered_name_body(detail: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(detail).ok()?;
+    value
+        .get("registered_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
 impl HttpSageTransport {
     /// Enroll this signing identity as an ordinary agent on its node (#322).
     ///
@@ -3631,7 +3676,8 @@ impl HttpSageTransport {
         let detail = response.body_text();
         // #523: read the body before calling a 2xx "registered" — the node answers a newly
         // registered principal with 201 + `{"status":"pending_review","approval_required":true}`.
-        Ok(classify_register(response.status, &detail))
+        // #260: and compare the name the node holds against the one we asked for.
+        Ok(classify_register(response.status, &detail, name))
     }
 }
 
@@ -3648,7 +3694,7 @@ mod egress_tests {
     fn a_201_pending_body_is_pending_review_not_registered() {
         let pending = r#"{"status":"pending_review","approval_required":true,"agent_id":"ab"}"#;
         assert_eq!(
-            classify_register(201, pending),
+            classify_register(201, pending, "jack"),
             Enrollment::PendingReview {
                 detail: pending.to_string()
             },
@@ -3656,13 +3702,13 @@ mod egress_tests {
         );
         // Either field alone names the same posture.
         assert_eq!(
-            classify_register(200, r#"{"approval_required":true}"#),
+            classify_register(200, r#"{"approval_required":true}"#, "jack"),
             Enrollment::PendingReview {
                 detail: r#"{"approval_required":true}"#.to_string()
             }
         );
         assert_eq!(
-            classify_register(201, r#"{"status":"pending_review"}"#),
+            classify_register(201, r#"{"status":"pending_review"}"#, "jack"),
             Enrollment::PendingReview {
                 detail: r#"{"status":"pending_review"}"#.to_string()
             }
@@ -3671,17 +3717,78 @@ mod egress_tests {
         // (including a non-JSON one) is not a pending verdict.
         for status in [200, 201, 202, 409] {
             assert_eq!(
-                classify_register(status, r#"{"message":"ok","committed":true}"#),
+                classify_register(status, r#"{"message":"ok","committed":true}"#, "jack"),
                 Enrollment::Registered,
                 "HTTP {status} with a non-pending body is enrolled"
             );
         }
-        assert_eq!(classify_register(202, ""), Enrollment::Registered);
+        assert_eq!(classify_register(202, "", "jack"), Enrollment::Registered);
         // A pending body on a NON-2xx answer is a refusal, never quietly softened to pending.
         assert_eq!(
-            classify_register(403, pending),
+            classify_register(403, pending, "jack"),
             Enrollment::Rejected {
                 status: 403,
+                detail: pending.to_string()
+            }
+        );
+    }
+
+    /// #260: an accepted enrollment is NOT proof the node holds the name we asked for. `name` is
+    /// write-once and names are not unique, so a lane that asks to register as `jack-dev` on a key
+    /// that already holds `jack` is accepted **as `jack`**. Before this, every 2xx was `Registered`
+    /// and the lane was told nothing — "registered as jack-dev" and "still jack" were the same
+    /// output, which is the collision that must never look like success.
+    ///
+    /// The three controls below are what stop this passing by classifying every 2xx as a mismatch.
+    #[test]
+    fn an_accepted_enrollment_under_a_different_name_is_a_mismatch() {
+        // The repeat-register shape §2.4 records: `200 status:"already_registered"`.
+        let already = r#"{"status":"already_registered","registered_name":"jack","agent_id":"ab"}"#;
+        for status in [200, 201, 202, 409] {
+            assert_eq!(
+                classify_register(status, already, "jack-dev"),
+                Enrollment::NameMismatch {
+                    requested: "jack-dev".to_string(),
+                    registered: "jack".to_string(),
+                },
+                "HTTP {status} accepted as `jack` while we asked for `jack-dev`"
+            );
+        }
+        // CONTROL 1 — the name we asked for: enrolled, silent.
+        assert_eq!(
+            classify_register(200, already, "jack"),
+            Enrollment::Registered,
+            "the name we asked for is not a mismatch"
+        );
+        // CONTROL 2 — no `registered_name` in the body: we cannot prove a mismatch from an absent
+        // field, so it stays Registered. This is the shape the #523 fixtures use.
+        assert_eq!(
+            classify_register(
+                201,
+                r#"{"status":"registered","agent_id":"ab"}"#,
+                "jack-dev"
+            ),
+            Enrollment::Registered
+        );
+        // CONTROL 3 — an empty name is absent, not a mismatch, and must not warn with "".
+        assert_eq!(
+            classify_register(200, r#"{"registered_name":"  "}"#, "jack-dev"),
+            Enrollment::Registered
+        );
+        // The name never softens a REFUSAL: a mismatch on a non-2xx stays its own class.
+        assert_eq!(
+            classify_register(403, already, "jack-dev"),
+            Enrollment::Rejected {
+                status: 403,
+                detail: already.to_string()
+            }
+        );
+        // And pending approval outranks a name comparison — the remedy is approval, not the name.
+        let pending =
+            r#"{"status":"pending_review","approval_required":true,"registered_name":"jack"}"#;
+        assert_eq!(
+            classify_register(201, pending, "jack-dev"),
+            Enrollment::PendingReview {
                 detail: pending.to_string()
             }
         );
@@ -3692,12 +3799,16 @@ mod egress_tests {
     #[test]
     fn the_root_refusal_and_other_refusals_keep_their_classes() {
         assert_eq!(
-            classify_register(403, r#"{"type":"https://sage.dev/errors/root-not-agent"}"#),
+            classify_register(
+                403,
+                r#"{"type":"https://sage.dev/errors/root-not-agent"}"#,
+                "jack"
+            ),
             Enrollment::RootIdentity
         );
         let other = r#"{"detail":"agent enrollment is pending local review","status":403}"#;
         assert_eq!(
-            classify_register(403, other),
+            classify_register(403, other, "jack"),
             Enrollment::Rejected {
                 status: 403,
                 detail: other.to_string()
