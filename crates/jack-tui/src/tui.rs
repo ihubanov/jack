@@ -7274,6 +7274,64 @@ mod tests {
         );
     }
 
+    /// #295/U5: the header must never fuse into a rule.
+    ///
+    /// The anti-fusion assertion beside `a_fresh_renderer_paints_an_initial_frame` holds on a frame
+    /// whose header was **never set** — `TuiUi::new` leaves `header` empty and only
+    /// [`TuiUi::set_header`] fills it — so it passed vacuously and could never have caught the
+    /// regression it names. This test sets a real header first: that row must be drawn (the
+    /// precondition the old pin lacked), it must carry no rule glyph, and the row directly beneath
+    /// it must not be a bare rule. The `jack────…` shape the issue measured was the transcript's
+    /// top border **titled** with the header; #295/U5 removed the border, so nothing may re-grow in
+    /// its place — the composer already draws a rule above and below itself (#200), and a third
+    /// here would stack two.
+    #[test]
+    fn a_populated_header_never_fuses_into_a_rule() {
+        let ui = TuiUi::new(TestBackend::new(60, 20));
+        // A session with content: this is the shape the issue measured (`jack──────…` was the
+        // transcript's top border, titled with the header), and it also clears the startup banner
+        // so the header sits at the top of the frame.
+        ui.push_line("hello-transcript");
+        ui.set_header("jack \u{b7} test-model \u{b7} ~/w \u{b7} main");
+        let text = frame(&ui);
+        // The precondition that makes the assertions below mean anything: both rows really drew.
+        // Without it this is the same vacuous pass the old pin was.
+        assert!(
+            text.contains("test-model") && text.contains("hello-transcript"),
+            "header and transcript must both be drawn to witness the layout: {text:?}"
+        );
+        assert!(
+            !text.contains("jack\u{2500}"),
+            "the header must not fuse into a rule: {text:?}"
+        );
+        let rows: Vec<&str> = text.lines().collect();
+        let header_at = rows
+            .iter()
+            .position(|r| r.contains("test-model"))
+            .expect("the drawn header row must be locatable by its own text");
+        assert!(
+            !rows[header_at].contains('\u{2500}'),
+            "the header row must carry no rule glyph: {:?}",
+            rows[header_at]
+        );
+        // Nothing may sit between the header and the transcript except the pane's own blank band.
+        // A rule here would be the removed top border returning — the composer already draws one
+        // above and below itself (#200), so a third would stack two.
+        //
+        // Deliberately "not a rule" rather than "the content": #472 bottom-anchors a conversation
+        // shorter than its chunk, so a one-line session is padded DOWN to touch the activity pane
+        // and the rows directly under the header are legitimately blank. Asserting the content sat
+        // at `header_at + 1` would pin that padding, not U5.
+        if let Some(below) = rows.get(header_at + 1) {
+            let trimmed = below.trim();
+            let is_rule = !trimmed.is_empty() && trimmed.chars().all(|c| c == '\u{2500}');
+            assert!(
+                !is_rule,
+                "a rule must not sit between the header and the transcript: {below:?}"
+            );
+        }
+    }
+
     /// T-44: the full-screen transcript view is a **render mode**, not a second terminal —
     /// toggling swaps the frame (the prompt chrome is replaced by the transcript view's title) and
     /// toggling again restores the prompt screen. This is the renderer-level pin; the END-TO-END
@@ -10296,6 +10354,86 @@ mod tests {
                     .map(|s| s.content.to_string())
                     .collect::<Vec<_>>())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// The ink `(fg, modifier)` of the first non-blank cell of the row containing `needle`
+    /// (#295/U8), read back out of the painted buffer — so a render that changes what a row
+    /// *says* without changing how it is *drawn* is still caught.
+    fn row_ink(ui: &TuiUi<TestBackend>, needle: &str) -> (Color, Modifier) {
+        ui.draw();
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let text = buffer_text(buf);
+        let row = text
+            .lines()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("`{needle}` is not drawn"));
+        for x in 0..buf.area.width {
+            let cell = &buf[(x, row as u16)];
+            if !cell.symbol().trim().is_empty() {
+                return (cell.fg, cell.modifier);
+            }
+        }
+        panic!("`{needle}` is drawn but its row has no ink");
+    }
+
+    /// #295 U8: the answer is drawn at a **different weight** from tool activity, not merely in a
+    /// different place.
+    ///
+    /// The shape pin beside this one proves the gutter/column-0 separation. That is satisfiable
+    /// while both layers are painted the same ink — which is precisely the issue's complaint that
+    /// the answer is "otherwise same weight as everything else". Placement is not weight, so this
+    /// reads the two layers' cells out of the frame and compares how they are painted.
+    #[tokio::test]
+    async fn the_answer_is_drawn_at_a_heavier_weight_than_tool_activity() {
+        let ui = TuiUi::new(TestBackend::new(100, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "ANSWER_BODY_ZZZ\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 2,
+            call_id: "u8w".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "echo WEIGHT_TOOL"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "u8w".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "WEIGHT_RESULT".into(),
+                data: None,
+            },
+        })
+        .await;
+
+        // The speaker label IS the answer's weight: bold, in Jack's one accent.
+        let (label_fg, label_mod) = row_ink(&ui, JACK_LABEL);
+        assert!(
+            label_mod.contains(Modifier::BOLD),
+            "the answer's speaker label must be bold, got {label_mod:?}"
+        );
+        assert_eq!(
+            label_fg,
+            Theme::dark().resolve(Token::SpeakerJack),
+            "the answer's speaker label carries Jack's accent"
+        );
+
+        // Tool activity stays in the neutral, non-bold ink — the weight the answer must NOT share.
+        let (tool_fg, tool_mod) = row_ink(&ui, "echo WEIGHT_TOOL");
+        assert!(
+            !tool_mod.contains(Modifier::BOLD),
+            "tool activity must not adopt the answer's bold weight, got {tool_mod:?}"
+        );
+        // Negative arm: the two layers must not collapse to one ink. A render that accented the
+        // tool row too would satisfy the presence asserts above while undoing U8 entirely.
+        assert_ne!(
+            tool_fg, label_fg,
+            "the answer and tool activity must not be painted the same colour"
         );
     }
 

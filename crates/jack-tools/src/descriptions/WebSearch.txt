@@ -18,7 +18,16 @@ CRITICAL REQUIREMENT - You MUST follow this:
     - [Source Title 2](https://example.com/2)
 
 Usage notes:
-  - Domain filtering is supported to include or block specific websites
+  - Domain filtering works two ways: pass `allowed_domains` / `blocked_domains`, or write
+    `site:` and `-site:` into the query yourself. Either is translated into each engine's own
+    operator syntax, so the narrower query is what the engine searches for.
+  - Use search operators whenever the question is specific. They are passed to the engine exactly
+    as you write them, so a precise query beats a broad one:
+    - exact phrase: "memory.max is not writable"   (quotes require those words together)
+    - one site: site:docs.kernel.org cgroup v2   (or allowed_domains: ["docs.kernel.org"])
+    - docs or PDFs: filetype:pdf cgroup v2 memory.max
+    - exclude noise: io_uring tutorial -site:medium.com -site:reddit.com
+  - Operators supported: "phrase", site:, filetype:, intitle:, inurl:, -term, OR, before:, after:
   - Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)
   - Follow up with WebFetch on the best results to read the page and answer from it
 

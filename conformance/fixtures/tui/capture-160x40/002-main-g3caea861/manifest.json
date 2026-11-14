@@ -1,0 +1,17 @@
+{
+  "raw_steps": true,
+  "window": [
+    160,
+    40
+  ],
+  "script": [
+    "paint",
+    "type hello world",
+    "submit",
+    "ctrl-c"
+  ],
+  "oracle": "/builds/dreamteam/jack/target/debug/jack",
+  "oracle_exited_on_ctrl_c": false,
+  "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
+  "capture_label": "CI pipeline 9823 job 222162 sha 3caea861a686c036a6956e91c705f27ef4b2a730"
+}

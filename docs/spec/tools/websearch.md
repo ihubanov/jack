@@ -82,6 +82,15 @@ page requires appears in `content`.
 A query is submitted to **Google**, through the browser, as a person would. Google is the default and
 primary engine. A configured rule may change this for locale or region; nothing else may.
 
+The Google URL carries **`udm=14`**, which restricts the answer to web results. It is required, not
+cosmetic: the surface served without it does not apply `site:` (and the other result operators),
+while its search box still echoes them, so an operator looks honoured and is not. Measured on real
+Chrome 157 with one query and one profile, `site:docs.kernel.org cgroup` returned **0 of 9** results
+on the pinned host through the bare URL and **10 of 10** with `udm=14`; `site:docs.kernel.org
+memory.max` behaved identically (0/9 without, 10/10 with). The same mistake read as "Google ignores
+`site:` in automation" once, and it is not true — dropping `udm=14` breaks operator support on the
+primary engine and is how that misreading happens.
+
 The fallback set is **Bing, Brave, DuckDuckGo** — in that order, chosen deterministically so a run is
 reproducible. To add a fourth engine is a new decision, not a silent extension.
 
@@ -107,6 +116,121 @@ error the tool reports to the model, and it is not an engine change. It is a cha
 **A fallback that fires before a solve attempt is a bug.** So is a solve attempt that is skipped
 because a challenge was classified as a hard block without evidence that it was.
 
+### 4.0 The reCAPTCHA ruling (operator, 2026-11)
+
+The ordering above is confirmed for reCAPTCHA, with one addition that is part of the contract:
+
+1. **The Squire solver is asked first**, with `provider: auto`, which dispatches to the reCAPTCHA
+   solver for a Google widget and to the dial solver otherwise. **1.34.7 is the release that
+   contains the reCAPTCHA solver**, so that is the floor Jack requires; `@latest` will only be
+   newer. There is **no separate `playwright_captcha_recaptcha` tool** — one tool,
+   `playwright_captcha_solve`, with `provider: auto` (or an explicit `v2`/`v3`).
+2. **The fallback stays mandatory.** A solve that fails, or a host that has no solver registered
+   (`APPIUM_MCP_CAPTCHA` unset, §11.1), falls back to another engine. A failure never means "give up
+   on this search".
+3. **`provider: auto` fits this tree's unsolved-provider problem**: this side does not know which
+   challenge it is looking at, so it never hardcodes one.
+
+**What the solver accepts.** `playwright_captcha_solve` takes `provider` (`auto`/`v2`/`v3`), the
+grid `tiles` argument, `vision` and `visionMs` for the grid, and `action`/`enterprise` for v3.
+**Audio is not used**: it needs an external transcript script, which would be a dependency Jack does
+not ship and a step that leaves the browser doing something a person would not.
+
+**What is proven, and what is not.** The **v2 checkbox was verified live**. The **image grid is
+EXPERIMENTAL**, and its record is now measured rather than disputed: from Squire's own run logs the
+grid **passed live on Google's demo in 2 of 4 runs**, each pass taking about **50 s**; a failure
+takes about **70 s** and ends in `retry_cap` with **no token**. Those runs were **headless**, and
+Jack's browser is headed on Xvfb, so **Jack measures its own rate** in the live run rather than
+inheriting theirs. A v3 call returns an **unverified token**: a token, never a claimed pass.
+
+### 4.0.1 One solve call, no grid retry (operator ruling, 2026-11)
+
+The policy is exactly one `playwright_captcha_solve` call, with Squire's **own internal round cap**
+(`maxAttempts`). Then:
+
+- **A token means the solve succeeded.**
+- **No token means go straight to the fallback engine.** The grid is **not retried** from this side.
+
+A retry would spend another ~70 s to learn the same thing and would turn a bounded failure into an
+unbounded one. There is consequently **no second chance path in this tree**: the tile-picker seam
+that used to answer a `needs_answer` grid once has been **removed**, because the no-retry ruling
+supersedes it and nothing in the shipped binary ever wired it (no provider adapter can send an image,
+§11.7). The live run records, per challenge, the **solve outcome and its elapsed seconds**, so our
+headed rate is a measurement rather than an assumption.
+
+**The earlier "second chance", superseded.** A prior draft retried a `needs_answer` grid once, with
+tiles chosen by a vision-capable model under the §10.2 Hunch flag. That is withdrawn by the ruling
+above. What remains true is the reason it never shipped: Jack sets no vision endpoint on Squire and
+its provider adapters cannot send an image, so a grid returns `needs_answer` and is a solve failure —
+which now takes the fallback immediately.
+
+**The vision-endpoint caveat, stated plainly.** A grid challenge is classified by the Squire server
+only when *it* has a vision endpoint: `APPIUM_MCP_CAPTCHA_VLM_URL`, or a claude-local hunch config it
+can reach. Without one the grid always comes back `needs_answer`, which counts as a solve failure, so
+the path always falls back. **Jack does not set or override Squire's environment** — it inherits
+Squire as shipped (`@latest`) — so this is a host-side fact an operator provisions, and a host
+without it solves the checkbox case and falls back on the grid case.
+
+**What the browser host actually runs (measured 2026-11-12, not assumed).** The Jetson's Squire is
+**1.34.5**, launched as `squire --httpStream --port=8477` with `APPIUM_MCP_CAPTCHA=1` and **no**
+`APPIUM_MCP_CAPTCHA_VLM_URL` and no Hunch config. Its tool roster answers **68** tools and *does*
+register `playwright_captcha_solve`, so the solver is present — but 1.34.5's only solver is the
+**rotation dial** (`dial` 41 references, zero for `recaptcha`), and it has no `provider` parameter.
+Asked to solve `https://www.google.com/recaptcha/api2/demo`, it returned an **empty reply with no
+error**: no challenge it recognises. So on this host a Google reCAPTCHA is a recorded solve failure
+and §4's mandatory fallback is what runs — which is the contract working, not a defect. The
+reCAPTCHA solver and the `provider` switch arrived in **1.34.6**, and **1.34.7** is the first release
+that carries both, verified in that release's own package.
+
+**Resolved (operator, 2026-11-13; raised again 2026-11-14): the floor is 1.34.13.** It was 1.34.7,
+then 1.34.9 (the release that registers the captcha tools by default rather than behind
+`APPIUM_MCP_CAPTCHA=1`), and is now **1.34.13**, which adds the one thing the two earlier floors
+could not offer: a DataDome hard block arrives as a **typed error** (`datadome_hard_block: …`,
+`create-session.js:737`) thrown *before* the session returns, instead of arriving as a page that
+merely looks empty. That distinction is what lets the tool read a block as an **engine-level**
+block and fall back to the next engine, rather than reporting an unreachable browser and giving up
+the search. 1.34.13 also prefers installed Google Chrome, then a distro Chromium, then bundled
+Chromium (`create-session.js:518`), and `channel: 'chrome'` pins real Chrome.
+
+`bundled_squire::SOLVER_FLOOR` enforces the floor at launch. An operator who pins anything below
+1.34.13 is refused, with a message naming the release and the `JACK_SQUIRE_VERSION` setting. That
+is intended, not a gap: the floor is checked so a pin below it fails loudly at start rather than
+costing a mandatory engine fallback on every reCAPTCHA page.
+
+**The `Browser:` line is asserted, not just logged.** A Chrome-for-Testing fallback means the host
+has neither Google Chrome nor a distro Chromium, and a browser sites treat as automation produces
+results that look fine and are not. The session reply's `Browser:` line is read and a CfT launch is
+refused with what to install, because #555's first measurements were wrong precisely because that
+fallback was invisible behind a log line.
+
+**That makes the host paragraph above a warning, not just a record (re-measured 2026-11-12).** The
+long-running test server on the Jetson at `:8477` is the **1.34.5** install described above, and
+1.34.5 is now **below the floor**, so a `JACK_SQUIRE_VERSION` pin pointed at it is refused at launch,
+and an unpinned run against it exercises a build with no `provider` switch and no reCAPTCHA solver.
+The `@latest` instance on `:18400` is **1.34.7** and reports **70** tools of which three are
+`playwright_captcha_solve`, `playwright_captcha_recaptcha` and `playwright_captcha_turnstile`, with
+`APPIUM_MCP_CAPTCHA=1` in its environment. So a §9.2 live acceptance run must target `:18400`, not
+`:8477`, or it measures the old host and reads a solver failure as a product defect.
+
+**The vision endpoint: absent on this host, and it is a host fact (§11.7).** Checked on the same run
+— the Squire processes carry no `APPIUM_MCP_CAPTCHA_VLM_URL` (nor any `..._VLM_*`) and no
+claude-local hunch config is present anywhere Jack can read. Jack does not set or override Squire's
+environment, so this is an operator-side provisioning gap, not a Jack change: on this host the
+reCAPTCHA **checkbox** case can be solved, and an **image-grid** case returns `needs_answer`, which
+§4 counts as a solve failure and sends straight to the mandatory fallback engine. Stated here because
+the ruling's reCAPTCHA path cannot be accepted end-to-end on the grid case until a vision endpoint
+reachable from the Jetson exists.
+
+Two consequences a reader must not have to infer:
+
+- `provider: "auto"` is sent unconditionally. On 1.34.5 the tool's zod object is **not** `.strict()`,
+  so the key is stripped rather than rejected — the call is compatible in both directions, and no
+  version sniffing is needed.
+- The empty reply is classified as **`Failed`**, naming it (`"the solver returned an empty reply …
+  it found no challenge it knows how to solve (a dial-only solver on a reCAPTCHA page does exactly
+  this)"`), never as a pass and never as `absent` — the tool *is* registered; it just cannot answer
+  this challenge kind. That distinction is what makes the fallback look deliberate in the record.
+
 ### 4.1 The hard-block distinction
 
 "Hard block" is a **rendered page that is not a solvable challenge** — the block is the answer, there
@@ -127,6 +251,7 @@ Every search attempt emits **one record line per engine attempt**, carrying at m
 | `challenge` | `none`, `captcha`, `hard-block` | what the page was |
 | `solve` | `not-needed`, `attempted`, `failed` | whether the solver ran, and how it ended |
 | `fallback` | `no`, `yes` | whether this attempt is a fallback from an earlier engine |
+| `reason` | `operator-violation` | **optional** — emitted only when it applies. Why the attempt was abandoned. |
 
 The line is matchable by a **named constant prefix**, following the tree's standing precedent
 (`RESIDENT_EVICTED_TAG`, `crates/jack-dynmem/src/resident.rs:89`, matched by a test rather than by
@@ -135,13 +260,26 @@ table's order. The exact spelling of each value is core's choice **only** for va
 `engine`, `challenge`, `solve` and `fallback` values are fixed exactly as tabled, because §4.4
 asserts on them.
 
+`reason=` is **emitted only when it has a value**, so an ordinary attempt's line stays byte-identical
+to the one §4.4 asserts on. A field appended to every line would change the shape this section pins;
+a field that appears only when it applies does not. The one value defined is
+`operator-violation`: the engine returned results and **not one** satisfied the query's own
+`site:`/`-site:`, so it ignored them (see §4.5).
+
 ### 4.3 The invariant a reviewer and a test both check
 
 > An attempt with `fallback=yes` is legal **only if** some earlier attempt in the same call carries
-> `solve=attempted` (whatever its outcome) or `challenge=hard-block`.
+> `solve=attempted` (whatever its outcome), `challenge=hard-block`, or
+> `reason=operator-violation`.
 
 That is the whole of "fallback is the exception path". It is a statement about the record, which is
 why it is testable without a live Google.
+
+The third clause is deliberately narrow: it admits exactly one abandonment that is neither a solve
+attempt nor a block, and only where the record **names** it. Without it, moving off Google because
+Google ignored an operator would emit a `fallback=yes` with nothing legalising it, and the only
+alternatives would be to report `fallback=no` — false by §4.2's own definition of the field — or to
+stop escalating. Its being absent from the record is what keeps the first two clauses exclusive.
 
 ### 4.4 The observation
 
@@ -150,12 +288,60 @@ why it is testable without a live Google.
 - **Present:** for a call where solving was made to fail, that line, **followed by** a line with
   `fallback=yes` and a different `engine`.
 - **ABSENT:** any line with `fallback=yes` and `engine!=google` where **no earlier line in the same
-  call** has `solve=attempted` or `challenge=hard-block`. This is the inversion §4 forbids, and it is
-  the assertion that fails when someone "simplifies" the ordering.
+  call** has `solve=attempted`, `challenge=hard-block`, or `reason=operator-violation`. This is the
+  inversion §4 forbids, and it is the assertion that fails when someone "simplifies" the ordering.
 - **ABSENT:** an engine change reported to the model as though it were the result of the search.
 
 §4.4's first two arms need a real captcha and therefore a live run (§9.2). The **third** arm is a
-pure function of the record list and must be a unit test.
+pure function of the record list and must be a unit test — including the third clause, whose absence
+would make the escalation in §4.5 illegal.
+
+### 4.5 The operator ruling — ignored operators, and the escalation it earns
+
+Measured on the live browser (Squire on the Jetson, the run recorded at `results/fixed-0928` in the
+A/B evidence, asking `site:github.com rust async`):
+
+| engine | what came back | verdict |
+|---|---|---|
+| Google | nothing on `github.com`, while the search box echoed the operator verbatim | **ignored** |
+| Bing | "One last step / Please solve the challenge" | **unmeasurable** — a bot challenge |
+| Brave | 28 of 40 result links on `github.com`, against **0 of 40** on the bare query | **honoured** |
+| DuckDuckGo | every external link `github.com`/`gist.github.com`, flipping the same way | **honoured** |
+
+Brave's 0-of-40 on the bare query is what makes this a restriction rather than a coincidence of
+ranking, and Brave prints its own "Only showing results from …" chip. Bing is absent from this table's
+verdicts deliberately: it served a challenge rather than a results page, so it has no measured answer
+to give, and an engine is not credited on the grounds that its failure was uninformative.
+
+The ruling, from those measurements:
+
+1. **Derive the constraints read-only.** When the query carries `site:`/`-site:` — whether written by
+   the model or passed as `allowed_domains`/`blocked_domains` — derive a constraint set from the
+   operator text. The model's query is **passed through intact**; parsing it to filter results is not
+   editing it. Filtering results against what was asked for is honouring the query, not rewriting it.
+2. **Filter the results against them.** A result that violates a stated constraint is dropped, and
+   **the count is stated** to the model — a silently dropped result would let it believe the engine
+   obeyed.
+3. **Escalate when nothing survives.** If a `site:`-bearing query returns results and **not one**
+   satisfies it, that engine ignored the operator. Move to the next engine that honours operators,
+   **in §3's relative order** (Brave, then DuckDuckGo), record the abandonment as
+   `reason=operator-violation`, and say so in the result.
+4. **An empty page is a different finding.** If the engine returned **no** results, the operator was
+   not ignored — there was nothing to violate. Only a non-empty page can be an operator violation,
+   and the two must never be reported as each other (§6.1, §6.2).
+
+**ABSENT:** a result list that reports "No results" for a page that returned results which the
+query's own operators rejected. **ABSENT:** an operator the model wrote being silently stripped from
+the query or silently dropped from the results.
+
+`filetype:` and date bounds **do not trigger the escalation**, and the tool derives **only**
+`site:`/`-site:` into its post-filter (`Constraints::from_query`): no row above carries a measured
+verdict on whether an engine honours `filetype:`, and escalating on an unmeasured operator would
+spend a second engine's request on a guess. `filetype:` is a fact about a URL's extension, so it is
+*mechanically checkable* and the A/B instrument does check it (§10.6) — but a date bound is not
+checkable from a URL at all, so both are carried into the relevance question rather than turned into
+a tool-side filter that would have to guess. Widening the tool's filter to `filetype:` is a
+follow-up, not a claim this page makes.
 
 ---
 
@@ -241,12 +427,27 @@ there were 23. A marker that cannot know its total must not invent one — it sa
 
 ---
 
-## 7. The Jetson host is remote — an unreachable host is named, never empty
+## 7. The browser is bundled with Jack — a remote host is optional
 
-The browser, its Xvfb display and its profile live on the **Jetson**. The laptop sends requests and
-receives extracted text. Nothing about the browser runs on the laptop.
+> **Spec deviation (operator ruling, 2026-11).** This section previously said the browser, its
+> display and its profile live on the **Jetson**, and that the laptop only sends requests. That is
+> wrong for the product and is superseded here. The default is a Squire that **Jack starts itself**,
+> on the machine Jack runs on, needing no tunnel, no second host and no configuration. A remote
+> Squire is an **option**, selected by the setting in §7.2, and our Jetson is only the live test host
+> that exercises that optional path. The rules below about naming an unreachable endpoint all still
+> apply — to the remote case.
 
-When the Jetson (or the Squire endpoint) is unreachable, the tool **names the failure**:
+**Default (no setting):** Jack starts its own bundled Squire on a free loopback port and speaks MCP
+to it. The browser, its private display and its profile all live on this machine, and nothing has to
+be configured for a search to work.
+
+**Remote (setting present):** Jack dials the named endpoint instead, and never starts a local one.
+
+**A local browser that will not start fails just as loudly as an unreachable one** — naming what is
+missing (`npx`/Node, `Xvfb` and its package, a free port, a child that exited). It never degrades to
+an empty list, and it never silently falls back to a remote host the operator did not name.
+
+When the configured remote endpoint is unreachable, the tool **names the failure**:
 
 1. the **endpoint it tried**, in full;
 2. the **setting that changes it**, named verbatim;
@@ -254,21 +455,57 @@ When the Jetson (or the Squire endpoint) is unreachable, the tool **names the fa
 
 This preserves the shape #316 already established for SearXNG, which is the model to copy:
 `websearch.rs:379-383` names the base URL *and* `SETTING`, and `:386-391` does the same for a non-2xx
-answer. The only thing that changes is the setting and the endpoint.
+answer.
 
-**ABSENT:** an empty result list, `No results for …`, or a partial set, on an unreachable host. An
-unreachable host is a failure, and §6.1's second case is the form it takes.
+**ABSENT:** an empty result list, `No results for …`, or a partial set, on an unreachable host or a
+browser that will not start. Either is a failure, and §6.1's second case is the form it takes.
 
-### 7.1 The setting name is one naming decision this page leaves open
+### 7.1 The display is private, and never the operator's screen
 
-The issue retires `JACK_SEARCH_URL` and its `http://localhost:8484` default
-(`websearch.rs:27-30`). The replacement must name the **Squire endpoint on the Jetson**.
+This is an operator ruling, and it holds **even on a machine that has a display**:
 
-**`JACK_SQUIRE_ENDPOINT` is proposed here, not decided.** Naming a config key is user-facing and
-hard to change once documented, so it is flagged for the operator rather than fixed silently. What
-*is* pinned: a setting exists, it names the Squire endpoint, and **the failure text of §7 names it
-verbatim** — a failure message that names a stale or wrong key is the exact defect this section
-prevents. Core must not ship this section with the key left implicit.
+- **Linux:** always a **private Xvfb that Jack starts**, on a display number chosen by probing for a
+  free socket. **Never `$DISPLAY` and never `:0`** — a developer laptop has `DISPLAY=:0`, and using
+  it would open the window on the screen the operator is looking at.
+- **macOS and Windows:** no Xvfb exists, so the browser is **headed**, and its window is to be
+  placed **off-screen** (negative coordinates) and **never focused**.
+  **This half is not implemented yet** — Squire's `create_session` accepts no window position, so
+  nothing applies the placement and a macOS/Windows host currently runs headed and visible. It is
+  stated here as the intended behaviour, not a claim about the code; see `browser_display.rs`'s
+  "Known gap" note. On those hosts there is no `--headless` fallback either.
+- **Never `--headless`** (old or new), and **never a spoofed header** (§8.2).
+- **Xvfb missing on Linux is a loud failure**, naming the package (`xvfb`, with `apt`/`dnf`/`pacman`
+  forms). There is **no fallback** to a visible window and none to headless.
+
+### 7.2 The setting names a remote Squire endpoint
+
+`JACK_SQUIRE_ENDPOINT` names a Squire to use **instead of** the bundled one. Unset or empty means
+"start our own", which is the default and the only path that needs no configuration.
+
+Naming a config key is user-facing and hard to change once documented, so the *name* stays flagged
+for the operator rather than fixed silently. What **is** pinned: the setting exists, it names a
+remote Squire endpoint, unset means bundled, and **the failure text of §7 names it verbatim** — a
+failure message that names a stale or wrong key is the exact defect this section prevents.
+
+### 7.3 The live check: the page must see no headless signs
+
+The launch arguments cannot prove the browser is invisible-and-headed — a headed browser on the
+wrong display, or one that quietly fell back to headless, looks identical from outside. So the page
+is asked what it sees, **before an engine is spent**, and the search is **refused** if it can tell:
+
+| signal | required |
+| --- | --- |
+| `navigator.webdriver` | `false` |
+| `navigator.userAgent` | contains no `HeadlessChrome` |
+| `navigator.plugins.length` | `> 0` |
+| `navigator.languages.length` | `> 0` |
+| `window.outerWidth/outerHeight` | non-zero, and not the 800×600 headless default |
+
+**A check that cannot be performed is not a pass.** A probe that fails or returns something
+unparseable refuses the search with that reason; it never reads as a clean browser. The refusal is
+its own outcome, is never retried on another engine (the browser would be the same), and never
+becomes an empty list.
+
 
 ---
 
@@ -296,7 +533,8 @@ legitimately accumulates cookies.
 
 The profile survives a full stop and start of the browser: cookies and history are present on both
 sides of a restart. That is done-when (2) and (f), and it is the reason `headless` stays `false` — a
-headed browser on a virtual display is the point, because headless Chrome is what engines detect.
+headed browser on a private display is the point, because headless Chrome is what engines detect.
+The profile lives in Jack's own home directory, one per Jack installation (§7).
 
 ### 8.2 Headed, one profile, no disguise
 
@@ -304,6 +542,10 @@ headed browser on a virtual display is the point, because headless Chrome is wha
 a browser"** — it is a browser. This is not a stylistic preference: §1's intent is that a person's
 traffic and Jack's are not distinguishable, and a spoofed user-agent is precisely the signal that
 distinguishes automation.
+
+"Never visible" and "never headless" are **not in tension** and are both satisfied by §7.1: the
+browser is genuinely headed, and the display it runs on is one the operator cannot see. Making it
+invisible by going headless would trade one forbidden property for the other.
 
 ---
 
@@ -313,7 +555,8 @@ distinguishes automation.
 
 | Observation | Kind |
 |---|---|
-| §4.3's record invariant: no `fallback=yes` without a prior `solve=attempted` or `challenge=hard-block` | **unit** — a function of the record list |
+| §4.3's record invariant: no `fallback=yes` without a prior `solve=attempted`, `challenge=hard-block`, or `reason=operator-violation` | **unit** — a function of the record list |
+| §4.5's escalation: a non-empty page that violates every stated `site:` moves to the next honouring engine, and an empty page does not (§4.5) | **unit** — a fake host serving a fixed page per engine |
 | The rate refusal carries engine, cap and wait seconds, and is an error not an empty list (§5) | **unit** |
 | A capped result list carries `showing N of M results` (§6.1) | **unit** |
 | A failed load carries status+engine+URL and is not `No results` (§6.1) | **unit** |
@@ -464,6 +707,69 @@ recorded as the result**, not passed by default and not omitted.
 
 An A/B reported as "looked better" without those three numbers has not been measured.
 
+### 10.6 Precision@5, and the relevance question the judge is actually asked
+
+A fourth number is recorded per arm: **precision@5** — of the five results the arm was shown, how
+many help answer the question. It is judged by **Hunch, never by the model that wrote the query**
+(a model scoring its own query reports what it hoped for), and each result gets its own `yesno`
+check.
+
+Two rules make the number mean something, and both were violated in the first implementation:
+
+1. **The check must carry the result.** A `yesno` check sees only its own question. Building the
+   candidate text into a separate `items` map and sending the generic question instead makes every
+   check in a call byte-identical, so the judge scores the *question*, not the results. Measured on
+   the recorded operator rows: the old judge returned 5-of-5 on every one of five questions —
+   uniform by construction. **The candidate's URL and snippet belong in the question.**
+2. **The check must carry the query's constraints.** A result on the wrong domain can be topically
+   perfect, so a judge told only "does this help answer the question" answers topicality while the
+   row is filed under operators. The constraints the query states — `site:`, `-site:`,
+   `filetype:`, a date bound — are put into the question, and a result breaking any of them is
+   judged **not relevant** even when on topic.
+
+**Their absence is not "unjudged".** A result the judge had no verdict for counts as `None`, is
+excluded from the ratio, and is never scored as irrelevant; an arm with no verdicts reports `None`
+rather than 0.0 or 1.0.
+
+**The mechanical cross-check is the ground truth on operator rows.** Where the query pins a domain,
+an exclusion or a filetype, whether a URL satisfies it is a fact, so it is checked independently of
+the judge and reported beside it. It is checked even where Hunch gave no opinion, because
+correlating the two would let the cross-check only ever confirm the judge on the rows it already
+spoke about. A **date bound is not mechanically checkable** from a URL — it is a fact about a page —
+so it never manufactures a verdict, and the rows that pin only a date report no mechanical number
+rather than a guessed one.
+
+**Re-measured after the fix**, on the same recorded top-5s (`results/fixed-0928`, 5 operator
+questions, both arms shown the identical list):
+
+| | relevant | ratio over shown | domain-pinned rows (15) |
+|---|---|---|---|
+| old judge (candidate built, never sent) | 15 | 15/25 = 0.60 | 5/15 |
+| **new judge (result + constraints)** | **3–4** | **3/25 = 0.12** to **4/25 = 0.16** | **0/15** |
+| mechanical cross-check | 5 | 5/20 checked | **0/15** |
+
+The mechanical ratio is over **20**, not 25, because the unconstrained question contributes no
+verdict. Its 5 hits are all from the one `-site:` exclusion row (5/5 — an exclusion is satisfied by
+absence, which is why that operator never failed); the three `site:`/`filetype:` rows are **0/15**
+together. So the mechanical `5` and the pinned `0/15` are one dataset cut two ways, not a
+disagreement.
+
+Two things to read correctly here. The **old** number is exactly stable across runs (15, three
+times) because its checks are byte-identical: the same question gets the same answer, and a
+per-question 5/5 is a coin landing the same way five times. The **new** number varies by one verdict
+between runs (3, 4, 3) — it is a real judgement of five different results, so it has real variance,
+and reporting a single value would overstate its precision. The range is what is claimed.
+
+The mechanical column is over the **20** rows with a mechanical verdict, not all 25: the
+unconstrained question pins nothing, so it gets no verdict and is not silently counted as a pass.
+
+The new judge now **agrees with the mechanical check on the pinned rows — 0 of 15**, where the old
+one claimed 5 of 15 relevant. The old 0.60 was the judge's prior on the question text; the 0.12 is
+a verdict about the results. Neither number is engine precision: the underlying failure is that
+Google did not restrict on the operator (§4.5), which is why these rows are reported as the trigger
+for the escalation rather than as a quality score.
+
+
 ---
 
 ## 11. Conflicts between #555 and the tree at `fd90c171`
@@ -471,20 +777,27 @@ An A/B reported as "looked better" without those three numbers has not been meas
 Recorded rather than resolved, per the brief. Each is a place where implementing the issue as written
 would either fail or silently contradict something shipped.
 
-### 11.1 There is no captcha-solving tool in the Squire manifest
+### 11.1 The solver exists in Squire 1.34.6 but not in the shipped manifest
 
 #555 §2 specifies "ask **Squire's built-in captcha solving** to solve it" as step 2, and done-when
-(3) tests on it. The shipped manifest
-(`crates/jack-cli/builtin/squire-tools.json`, **33** tools) contains **no captcha tool**. The word
-"captcha" appears only in *descriptions* — `create_session`, `playwright_navigate` and
-`playwright_new_tab` each say captchas "behave like for a human user", which describes an ordinary
-browser, not a solver.
+(3) tests on it.
 
-**Consequence for core:** step 2 of §4 has no tool to call today. Either the solver arrives as a new
-Squire tool (and this page's §4.2 record is where its outcome is reported), or the ordering cannot be
-implemented as written. This page pins the **ordering and the record** so that whichever happens, the
-inversion stays detectable — but it does not claim a solver exists. That is a dependency on
-`area::tools` outside this page.
+**The solver exists.** Squire 1.34.6 registers `playwright_captcha_solve` (plus
+`playwright_captcha_answer`), and it solves both dial and Google reCAPTCHA challenges
+(`captcha.js:622`, `captcha-recaptcha.js:801`). It is **opt-in on the server**: the captcha tools
+appear only when `APPIUM_MCP_CAPTCHA=1` is set, which is why an unregistered solver is read as "this
+host cannot solve a captcha" and takes §4's fallback rather than failing the search.
+
+**The shipped manifest has not caught up.** `crates/jack-cli/builtin/squire-tools.json` is a
+**1.31.6** capture (`ops/squire-roster-capture.py`), **33** tools, and it contains **no** captcha
+tool; the word "captcha" appears there only in *descriptions*. So the model is never offered the
+solver, even on a host where it is registered.
+
+**Consequence.** The search tool calls the solver through its own host seam (§4), not through the
+model's roster, so step 2 works today without a manifest edit. Regenerating the roster to 1.34.6 —
+`python3 ops/squire-roster-capture.py --version 1.34.6 --out crates/jack-cli/builtin/squire-tools.json`
+— is the fix that also lets the model see the solver, and it is a manifest change this page does not
+make. Flagged rather than assumed, and tracked outside this page.
 
 ### 11.2 The shipped manifest tells the model to use SearXNG, and never Google
 
@@ -572,6 +885,27 @@ Similarly, the **screenshot tool itself does not exist**: §10.3 requires a page
 to look at, and the roster offers only Appium's screen/element capture on a mobile session. That is a
 second `area::tools` dependency outside this page, recorded here so core does not assume it.
 
+### 11.8 A grid's tile indices are not its array positions
+
+Squire's `playwright_captcha_solve` takes `tiles: number[]` — "tile indices (0-based, row-major) to
+press" — and hands them to the page **verbatim**. Its own vision path does *not* pass positions
+either: it maps a position `k` back through `challenge.tiles[k].index` before sending
+(`captcha-recaptcha.js:568-573`), because the capture skips a tile it cannot measure
+(`if (!b) continue`) so an emitted index can skip a value.
+
+Any caller feeding a selection back therefore has to carry the **emitted `index`**, not the offset in
+the reply array. Passing `0..len` would press the wrong squares whenever a tile was skipped. This
+matters to anyone who reintroduces a tile-feeding path: the solver takes indices, and it takes them
+verbatim.
+
+**The picker seam has been removed.** It used to be `TilePicker` plus `parse_grid_challenge`, a
+test-only `with_picker`, and a `retry_grid` that answered a `needs_answer` grid once. §4.0.1's
+no-retry ruling supersedes it, and it was never wired in production — no Jack provider adapter can
+send an image to a model (§11.7), so nothing could implement it. Carrying a tested-but-unreachable
+seam would leave a reader to wonder why a retry exists that the contract forbids, so the code and its
+tests are gone rather than left disabled. The tile-index rule above is kept because it is a fact
+about Squire's API, not about the removed code.
+
 ---
 
 ## 12. Status ledger at the anchor `fd90c171`
@@ -580,7 +914,7 @@ second `area::tools` dependency outside this page, recorded here so core does no
 |---|---|---|
 | §2 surface preserved | **implemented** — and pinned by the capture gate | `lib.rs:535`, `websearch.rs:287-307`, `description.rs:158-159`, `ops/tool-descriptions-gate.py:41` |
 | §3 Google-first | **absent** — SearXNG is the only backend | `websearch.rs:1-30`, `:27-30` |
-| §4 solve-then-fallback ordering | **absent** — no solver, no record line | no captcha tool in the 33-tool manifest (§11.1) |
+| §4 solve-then-fallback ordering | **implemented** — the solver is called first (`provider: auto`, rounds capped 1–4) and only a failure falls back; the record line is not yet emitted | `SquireHost::solve` `websearch.rs`; §4.0, §11.1 |
 | §5 human-pace cap | **absent** — no rate limit anywhere in the tool | `call()` `websearch.rs:309-366` has no pacing |
 | §6 truncation marked | **absent, and violated** — the cap is silent | `.take(MAX_RESULTS)` `websearch.rs:215` |
 | §6.1 failed-load named | **absent** — a non-2xx is an error, but a page reader is a new path | `:386-391` is the SearXNG analogue to copy |
@@ -589,12 +923,12 @@ second `area::tools` dependency outside this page, recorded here so core does no
 | §8 profile / no operator logins | **absent** — no browser profile exists yet | — |
 | §8.1 persistence, §8.2 headed | **absent** | — |
 | §10.1 Hunch picks / code counts | **absent** — no picker in the search tool; the judge itself is provisioned separately | `crates/jack-dynmem/src/judge.rs`; no search-side caller |
-| §10.2 flag, off by default | **absent** — no search-integration flag exists | no `JACK_*` key for it |
-| §10.3 vision detection from the configured model | **absent, and blocked** | §11.7 — no capability probe anywhere in `crates` |
+| §10.2 flag, off by default | **implemented** — `JACK_WEBSEARCH_HUNCH_PICK`, off unless `1`/`true`/`yes`/`on` | `search_pick.rs` (`SEARCH_PICK_KEYS`) owns the flag; the search tool no longer reads it (§4.0.1 removed the picker) |
+| §10.3 vision detection from the configured model | **absent, and blocked** — and now blocked a second way | §11.7: no probe; §11.8: no adapter can send an image, and the tile-picker seam is removed |
 | §10.3 page screenshot tool | **absent** | §11.7 — only `appium_screenshot` / `appium_element_screenshot` |
 | §10.3 screenshots charged to the §5 pace budget | **absent** — depends on §5, which is also absent | — |
 | §10.4 the page-opened unit | **defined here, not implemented** | this page; unit-testable without a browser (§9.1) |
-| §10.5 A/B recorded on the issue | **not yet run** — needs the live Jetson run | #555 done-when (10), (11) |
+| §10.5 A/B recorded on the issue | **RUN — no measured difference** — arm A (plain) 0.852 answer quality at 2.27 pages/question; arm B (Hunch) 0.714 at 1.86 pages/question; paired mean gap +0.034, t=0.70, 2 wins / 2 losses / 18 ties, sign test p=1.0. 44/44 rows, **0 failed opens**, 105 page opens, **0 google redirects among them**, 98% landing on a path deeper than the origin (median body 4.6k chars). The gap is inside the noise at n=22, so neither a win nor a loss is established and this does **not** satisfy done-when (10)/(11) on its own. Vision sub-case **not** run (§10.3 has no probe in the product; the instrument's own vision probe passes, but no image-only question was asked). Instrument: `conformance/ab/websearch-555/run_ab.py`, run `results/twoarm4` on the Jetson with Jack's own bundled Hunch child | #555 done-when (10), (11) |
 
 **No conformance fixture pins the current behaviour, deliberately.** A fixture recording today's
 SearXNG shapes would encode the very defects §6.1 and §11.5 name as expected output. The fixture that

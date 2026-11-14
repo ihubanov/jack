@@ -419,6 +419,27 @@ impl ToolSet {
 
 mod ask_user_question;
 mod bash;
+// #555: the browser's private display. WebSearch must never put a window on the operator's screen
+// and must never run headless, so the display decision (a private Xvfb on Linux, an off-screen
+// headed window elsewhere) lives here, away from the search logic.
+//
+// Gated on `webfetch`: every item here exists to start or position a browser, so a build with no
+// HTTP client has no caller for it and would fail `-D warnings` on genuinely dead code. The
+// headless **verdict** — the part the ruling actually asserts — is `headless_signals` below, whose
+// tests and field contract run in every build that has tests at all.
+#[cfg(feature = "webfetch")]
+mod browser_display;
+// #555: the headless tells a page can see, and the verdict on them. Pure data, no browser. Gated on
+// `any(webfetch, test)` because its only runtime caller is the (webfetch-gated) search path: a
+// default lib build with no tests has no browser to check, and an ungated copy would fail
+// `-D warnings` as dead code.
+#[cfg(any(feature = "webfetch", test))]
+mod headless_signals;
+// #555: the DEFAULT browser host — a Squire Jack starts on this machine, with no tunnel and no
+// config. The remote endpoint stays an option (`JACK_SQUIRE_ENDPOINT`); the Jetson is only the
+// live test host that exercises it. Gated with `browser_display`: it starts one and owns it.
+#[cfg(feature = "webfetch")]
+mod bundled_squire;
 // #504: `Write`/`Edit`/`Bash` refuse to rewrite Jack's own `--debug` evidence log (`<config-home>
 // debug/`). Reading it stays allowed; the Bash half is a lexical best-effort catch.
 mod debug_sink;
