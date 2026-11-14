@@ -2428,11 +2428,17 @@ test-macos-census:
     # (`git grep -l /proc crates/`) UNION the python3 stand-in scripts
     # (`git grep -l '#!/usr/bin/env python3' crates/jack-cli/tests`, which is FOUR files, not three) —
     # or the CI file itself, so the MR that changes THIS job exercises it rather than main after the fact.
+    # `crates/jack-cli/src/herdr_launch.rs` runs in the `clilib` arm and needs a Unix path under
+    # `sun_path`'s limit, which macOS (104 bytes, and a ~48-byte per-user TMPDIR) hits far sooner
+    # than Linux (108, `/tmp`): its two #350 tests went red on main for exactly that and every
+    # Linux job stayed green. Without this entry a fix here merges unexercised and only main
+    # finds out — the after-the-fact case this list exists to prevent.
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - "crates/jack-peer/**/*"
         - "crates/jack-cli/src/sage_node.rs"
         - "crates/jack-cli/src/peer.rs"
+        - "crates/jack-cli/src/herdr_launch.rs"
         - "crates/jack-cli/tests/sage_later_agent.rs"
         - "crates/jack-cli/tests/sage_node_signal.rs"
         - "crates/jack-cli/tests/sage_setup.rs"
