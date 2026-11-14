@@ -251,6 +251,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             job.channel.notify(CompletionNotification {
                 handle: job.handle.clone(),
                 report,
+                bound_note,
                 is_error,
                 terminal: true,
             });
