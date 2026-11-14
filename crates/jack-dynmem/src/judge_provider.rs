@@ -690,6 +690,49 @@ pub fn off_after_sample_failure(cause: &str) -> JudgeDecision {
     }
 }
 
+/// The **separate judge model** suggestion for a decision that landed on `sample`, or `None`.
+///
+/// #562 asks for a judge model distinct from the session's own, and the reason is cost: `sample`
+/// is the no-logprobs path at 7–50× per call. The knob already exists
+/// (`JACK_JUDGE_MODEL`, read by [`crate::judge::judge_config`] and preferred over the session model
+/// by the child's spawn) — what was missing was any path that *says* so at the moment the expensive
+/// mode is chosen. This is that path, kept pure and beside the table so the recommendation cannot
+/// drift from the row that makes it necessary.
+///
+/// `None` means "say nothing": either the mode is cheap already, or nothing about this class is
+/// grounded enough to recommend a model. A guessed model name is worse than silence — it would be
+/// advice the reader cannot distinguish from a measured one.
+///
+/// Grounded in this module's own measurement (see row (c) above): unconstrained `one_token` on
+/// hosted open models was measured at 98.8% / 99.6%, so the cheaper path really does hold there.
+/// The Messages API returns no logprobs at all, so **no** model on it leaves the sample path — the
+/// honest advice there is a different endpoint, not a different model.
+#[must_use]
+pub fn separate_judge_model_advice(
+    provision: Provision,
+    decision: &JudgeDecision,
+) -> Option<&'static str> {
+    if decision.mode() != Some(HunchMode::Sample) {
+        return None;
+    }
+    match provision {
+        Provision::OpenAiReasoning => Some(
+            "set JACK_JUDGE_MODEL to a non-reasoning model on the same provider: a reasoning model \
+             serves no logprobs, so every call takes the sample path",
+        ),
+        Provision::MessagesApi => Some(
+            "this API serves no logprobs, so no model on it leaves the sample path — set \
+             JACK_JUDGE_MODEL to a model on a provider that returns logprobs, or run a self-hosted \
+             judge",
+        ),
+        Provision::OpenRouter => Some(
+            "set JACK_JUDGE_MODEL to one of the router's open models: those were measured reaching \
+             one-token unconstrained, which the sample path cannot match for cost",
+        ),
+        _ => None,
+    }
+}
+
 /// The `HUNCH_*` environment fragments for a decision — the **seam** hunch-dev defined for
 /// Hunch v2.3.0.
 ///
@@ -782,16 +825,24 @@ impl ActivePlan {
                 chat_url,
                 token_limit,
                 ..
-            } => format!(
-                "provider-auto: provider={} mode={} constrained={constrained} top_logprobs={} \
-                 token_field={} chat_url={} concurrency={}",
-                self.provision.as_str(),
-                mode.as_str(),
-                max_top_logprobs.map_or_else(|| "-".to_string(), |cap| cap.to_string()),
-                token_limit.as_str(),
-                chat_url.as_deref().unwrap_or("-"),
-                self.max_concurrency,
-            ),
+            } => {
+                let line = format!(
+                    "provider-auto: provider={} mode={} constrained={constrained} top_logprobs={} \
+                     token_field={} chat_url={} concurrency={}",
+                    self.provision.as_str(),
+                    mode.as_str(),
+                    max_top_logprobs.map_or_else(|| "-".to_string(), |cap| cap.to_string()),
+                    token_limit.as_str(),
+                    chat_url.as_deref().unwrap_or("-"),
+                    self.max_concurrency,
+                );
+                // Only a decision that actually took the expensive path carries a suggestion, so
+                // the common line stays exactly as it was.
+                match separate_judge_model_advice(self.provision, &self.decision) {
+                    Some(advice) => format!("{line} judge_model={advice}"),
+                    None => line,
+                }
+            }
             JudgeDecision::Off { reason } => {
                 format!("provider-auto: HUNCH OFF — {}", reason.as_str())
             }
@@ -947,8 +998,13 @@ pub fn provider_choice(
     let Some(url) = jack_config::first_set(&get, jack_config::BASE_URL_KEYS) else {
         return ProviderChoice::Unmeasured;
     };
-    let model = jack_config::first_set(&get, jack_config::MODEL_KEYS)
-        .or_else(|| jack_config::first_set(&get, jack_config::JUDGE_MODEL_KEYS))
+    // **`JACK_JUDGE_MODEL` wins**, matching the model the child actually runs: the spawn resolves
+    // `cfg.model.or(session_model)` (`judge_child.rs`), where `cfg.model` *is* `JACK_JUDGE_MODEL`.
+    // Reading the session model first here would measure one model and run another — with a
+    // separate judge model configured, auto-select would pick a mode for a model the judge never
+    // sends a request to. The session model is the fallback, exactly as in the spawn.
+    let model = jack_config::first_set(&get, jack_config::JUDGE_MODEL_KEYS)
+        .or_else(|| jack_config::first_set(&get, jack_config::MODEL_KEYS))
         .unwrap_or_default();
     let provision = classify_provision(&url, &model);
     let probe = index(provision, &url, &model);
