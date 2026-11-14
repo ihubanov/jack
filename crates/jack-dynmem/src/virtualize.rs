@@ -1,10 +1,9 @@
-//! The **virtualization half** of the dynamic-memory port (#220): fold the middle of the history
+//! The **virtualization half** of the dynamic-memory tier (#220): fold the middle of the history
 //! away behind a stable recalled-memory attachment and keep a bounded verbatim tail, so the request
 //! stops growing monotonically as a session lengthens.
 //!
-//! A port of the operator's own `dynmem/requestVirtualize.ts` (the pure policy) — operator-authored,
-//! not vendor-forked, so the clean-room discipline is not engaged. The storage-and-ranking half it
-//! sits on already exists ([`crate::vector`] / [`crate::hybrid`] / [`crate::embed`]); this module is
+//! The storage-and-ranking half it sits on already exists ([`crate::vector`] / [`crate::hybrid`] /
+//! [`crate::embed`]); this module is
 //! **additive**.
 //!
 //! # Fail-open, by construction

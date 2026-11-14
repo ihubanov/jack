@@ -886,7 +886,7 @@ pub fn agent_tool_runner(
     // #319: the spawn observer behind the live sub-agent tree. `None` (headless `-p`) observes
     // nothing; the interactive host passes one that forwards into the turn's UI channel.
     observer: Option<Arc<dyn jack_core::TurnObserver>>,
-    // #346: the session's dynmem store — a **clone of the lead's handle**, so the child's fold
+    // #346: the session's dynmem store — a **cloned handle to the lead's store**, so the child's fold
     // recalls what this session already wrote. `None` leaves every child fold inert (fail-open).
     dynmem: Option<jack_core::dynmem::DynmemStore>,
     // #388d: the `--plugin-dir` agents advertised this session; a spawn by a plugin-qualified

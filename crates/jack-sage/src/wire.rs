@@ -1264,7 +1264,7 @@ fn collapse_superseded(
         .collect()
 }
 
-/// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, port of the
+/// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, following the
 /// operator's ruling that one user has one signing key, so concurrent sessions contend for it).
 ///
 /// Up to three retries — four attempts in total — of the **identical** call. This is safe because
@@ -6346,7 +6346,7 @@ mod egress_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every clone of a transport shares **one** write lock, so the process allows at most one SAGE
+    /// Every cloned transport handle shares **one** write lock, so the process allows at most one SAGE
     /// write in flight (#238).
     #[test]
     fn clones_share_the_single_process_write_lock() {

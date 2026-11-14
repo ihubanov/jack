@@ -1,6 +1,5 @@
-//! The SAGE memory-**write** result classifier (#210, H-57) — a direct port of the operator's
-//! `memory-orchestration/sageSubmitClassify.ts`, which is the authority for how the write path must
-//! treat the signing-key fence.
+//! The SAGE memory-**write** result classifier (#210, H-57). The operator's ruling on how the
+//! write path must treat the signing-key fence is the authority here.
 //!
 //! Two cases matter, both from the node's tx/nonce layer, and **conflating them is a silent
 //! double-write**:
@@ -20,7 +19,7 @@
 
 use serde_json::Value;
 
-/// How a `/v1/memory/submit` response is classified (port of `SubmitClass`).
+/// How a `/v1/memory/submit` response is classified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitClass {
     /// 2xx and not indeterminate — the write committed.
@@ -61,7 +60,7 @@ pub const HELD_ATTEMPTS: u8 = 3;
 /// The bounded retry the fence gets: the gap between attempts, in milliseconds (spec §13.2).
 pub const HELD_DELAY_MS: u64 = 150;
 
-/// Classify a `/v1/memory/submit` response. Port of `classifySubmitResult(status, json)` — the order
+/// Classify a `/v1/memory/submit` response. The order
 /// of the checks is load-bearing (`Indeterminate` first; a generic 503 is not `Held`).
 pub fn classify_submit(status: u16, body: &Value) -> SubmitClass {
     let get = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");

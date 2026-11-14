@@ -1,9 +1,8 @@
 //! The **judge client** (#221/#224) — the one place Jack asks a model for a *calibrated* yes/no.
 //!
-//! A port of the operator's own `judge/hunch.ts` (operator-authored, not vendor-forked, so the
-//! clean-room discipline is not engaged). The judge turns a typed question into the probability
-//! that its answer is *yes*, read off a model's constrained verdict token; the active-thread tier
-//! ([`crate::thread`]) is its first caller, but the client is deliberately generic so the recall /
+//! The judge turns a typed question into the probability that its answer is *yes*, read off a
+//! model's constrained verdict token; the active-thread tier ([`crate::thread`]) is its first
+//! caller, but the client is deliberately generic so the recall /
 //! sufficiency checks share one call shape.
 //!
 //! # The wire contract

@@ -31,15 +31,14 @@
 //!   [`JUDGE_BAR`], `0.7`) retires that pin. Asked once **per pin**, all in one
 //!   request so a full set rides one cached prefix.
 //!
-//! **AWAITING OPERATOR — the exact wording.** The tier's source (`threadState.ts`) is not readable
-//! from here (the staging bundle has no `threadState.ts`; the live copy is clean-room-blocked), and
-//! the issue/ledger give the *behaviour* but not the check strings. The wording below is modelled on
-//! the two sanctioned, operator-authored analogue judges that ARE staged —
-//! `memory-orchestration/turnJudge.ts` (a tailored check about a `request`, with the near-miss named
-//! in `no_if`) and `memory-orchestration/supersedeJudge.ts` (the restatement trap in `no_if`) — and
-//! carries the ledger #228 constraints (`441614b0`: retire bar 0.7; `1a817c45`: an acknowledgement
+//! **AWAITING OPERATOR — the exact wording.** The tier's check strings are not settled: the
+//! issue/ledger give the *behaviour* but not the check strings. The wording below is modelled on
+//! the two sanctioned, operator-authored analogue judges that ARE staged — one a tailored check
+//! about a `request`, with the near-miss named in `no_if`, the other carrying the restatement trap
+//! in `no_if` — and carries the ledger #228 constraints (`441614b0`: retire bar 0.7;
+//! `1a817c45`: an acknowledgement
 //! never retires). It is **provisional**: the mechanism is the deliverable, the strings are flagged
-//! for the operator to pin against the real `threadState.ts`.
+//! for the operator to pin.
 
 use std::collections::BTreeMap;
 #[cfg(any(feature = "live-transport", test))]
@@ -56,8 +55,7 @@ use crate::thread::{Objective, Pin, ThreadJudge};
 pub const JUDGE_BAR: f64 = 0.7;
 
 /// Budget for the **per-turn pin check**. The per-turn gate uses the fast path; sized above the tail
-/// so a slow judgement fails open rather than cutting off a real answer (`hunch.ts`,
-/// `DEFAULT_HUNCH_TIMEOUT_MS`).
+/// so a slow judgement fails open rather than cutting off a real answer.
 pub const PIN_TIMEOUT_MS: u64 = 30_000;
 
 /// Budget for the **batched retire check**: one request carries a check per existing pin, and a full

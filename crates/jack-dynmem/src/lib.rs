@@ -1,8 +1,6 @@
 //! # jack-dynmem — the dynamic-memory **transcript tier**
 //!
-//! A port of the operator's own `dynMem/` modules (operator-authored; not vendor-forked, so the
-//! clean-room discipline is not engaged). This crate is the storage-and-ranking half the
-//! virtualization port sits on:
+//! This crate is the storage-and-ranking half the virtualization tier sits on:
 //!
 //! - [`embed`] — the **embedding client** ([`embed`]): an OpenAI-compatible `POST /v1/embeddings`
 //!   read through Jack's own knobs `JACK_EMBED_URL` / `JACK_EMBED_MODEL`
@@ -45,9 +43,8 @@
 //! onto that async client: [`thread_judge::pin_check`] / [`thread_judge::switch_check`] answer check
 //! 1, [`thread_judge::retire_check`] answers check 2 (one check per pin, batched into a single
 //! request), and [`thread_judge::HttpThreadJudge`] maps the calibrated `p_yes` back to the tier's
-//! [`thread::Objective`] and retired ids. The check strings are **provisional** (the tier's
-//! `threadState.ts` is not readable here); the mechanism is the deliverable and the wording is
-//! flagged for the operator.
+//! [`thread::Objective`] and retired ids. The check strings are **provisional**; the mechanism is
+//! the deliverable and the wording is flagged for the operator.
 
 #![deny(missing_docs)]
 

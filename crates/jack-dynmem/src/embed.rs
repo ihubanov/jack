@@ -1,4 +1,4 @@
-//! The embedding client for the dynamic-memory transcript tier (`dynMem/embed.ts`, ported).
+//! The embedding client for the dynamic-memory transcript tier.
 //!
 //! An OpenAI-compatible `POST /v1/embeddings` with body `{ model, input: [...] }`, reading
 //! `data[].embedding`. The endpoint and model are read through Jack's **own** knobs

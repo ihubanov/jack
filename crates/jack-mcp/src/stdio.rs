@@ -258,7 +258,7 @@ fn spawn_child(
 /// They always travel together and are meaningless apart: the receiver of queued writes, the two
 /// pipes, the response correlator every writer must be able to fill, and the sender the reader
 /// uses to queue its own frames. Passing them bundled also documents the invariant that there is
-/// **one** writer for this transport — `writer` is a clone of the sender `inbox` is drained from.
+/// **one** writer for this transport — `writer` is a cloned handle to the sender `inbox` is drained from.
 struct Wire {
     /// Writes queued by this transport's callers, drained on the runtime in `serve`.
     inbox: mpsc::UnboundedReceiver<Job>,

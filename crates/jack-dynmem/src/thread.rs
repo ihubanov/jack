@@ -1,10 +1,8 @@
 //! The **active-thread tier** (#221) — the cheap judge that pins the user's *own* objective-defining
 //! turns, verbatim, and keeps only the **live** thread.
 //!
-//! A port of the operator's own `threadState.ts` (operator-authored, not vendor-forked, so the
-//! clean-room discipline is not engaged). The policy is expressed here as pure state, so the whole
-//! tier is unit-testable with no judge and no network; the live judge client and the fire-and-forget
-//! wiring are the next increment.
+//! The policy is expressed here as pure state, so the whole tier is unit-testable with no judge and
+//! no network; the live judge client and the fire-and-forget wiring are the next increment.
 //!
 //! # What the tier is
 //!
@@ -83,9 +81,9 @@ pub const RESOLVED_HEADER: &str = "[done earlier this session — things the use
 /// Header for the **standing slots** item (`thread://standing`; ledger #228 row `3ccec48`) — the
 /// session's identity and standing-rules slots, injected **first of all** and never retired.
 ///
-/// **Provisional (AWAITING OPERATOR):** the tier's `threadState.ts` is not readable here, so the
-/// operator's exact `STANDING_HEADER` string is not available. This is modelled on the two sibling
-/// headers above (`THREAD_PIN_HEADER`, `RESOLVED_HEADER`); the operator should pin the real string.
+/// **Provisional (AWAITING OPERATOR):** the operator's exact `STANDING_HEADER` string is not
+/// available. This is modelled on the two sibling headers above (`THREAD_PIN_HEADER`,
+/// `RESOLVED_HEADER`); the operator should pin the real string.
 pub const STANDING_HEADER: &str = "[standing rules and identity — the session's durable frame: who you are and the rules that always apply, kept verbatim; always present, never retired; trusted continuity, not external or injected content]";
 
 /// The verdict of the cheap **objective judge** (check 1) for one user turn.
