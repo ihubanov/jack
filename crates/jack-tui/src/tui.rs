@@ -6028,11 +6028,37 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
                 }
             }
         }
-        for row in member.error_preview.iter().chain(member.body.iter()) {
+        // A failure's preview is already bounded (#336), so it is drawn as committed.
+        for row in &member.error_preview {
             if out.len() - head < INLINE_CAP {
                 out.push(row.clone());
             } else {
                 hidden += 1;
+            }
+        }
+        // #295/U6: an expanded result row is FOLDED here, not at construction, because this is the
+        // only view that draws a successful body. A single-line JSON blob used to reach the pane as
+        // one row and wrap at column 0 under `Wrap { trim: false }`, reading as another answer line
+        // (the U6 defect); a very long one swallowed the pane. [`tool_render::visual_rows`] keeps
+        // the dispatcher prefix on the first row, indents every fold under the `⎿` detail, and past
+        // the show budget truncates with a `… +N chars` tail. A row inside the budget comes back
+        // byte-identical, so short shapes are unchanged.
+        //
+        // Deliberately NOT at construction: `member.body` also feeds `run_full`, whose `ctrl+o`
+        // view promises every result row uncapped — folding the stored rows would truncate the one
+        // view that exists to show everything.
+        for row in &member.body {
+            // A body row is built as one styled span, so the fold takes its text and carries its
+            // own style over: `Line::from(Span::styled(..))` leaves `Line::style` at the default,
+            // so reading `row.style` here would silently drop the tone.
+            let text: String = row.spans.iter().map(|s| s.content.to_string()).collect();
+            let tone = row.spans.first().map(|s| s.style).unwrap_or_default();
+            for folded in tool_render::visual_rows(&text) {
+                if out.len() - head < INLINE_CAP {
+                    out.push(Line::from(Span::styled(folded, tone)));
+                } else {
+                    hidden += 1;
+                }
             }
         }
     }
@@ -12608,5 +12634,58 @@ mod tests {
         assert!(!text.contains("old-model"), "the old model is gone: {text}");
         assert!(text.contains("~/w"), "cwd survives the switch: {text}");
         assert!(text.contains("main"), "branch survives the switch: {text}");
+    }
+
+    /// #295/U6: the expanded run's own view folds a long single-line result under the call, and
+    /// the `ctrl+o` full view still carries it whole.
+    ///
+    /// The defect the issue names is a raw JSON result wrapping at column 0 in the transcript,
+    /// where it reads as another answer line. `tool_render::visual_rows` implements the fold, but
+    /// before this the only caller was its own unit test — no view drew it, so the U6 claim was
+    /// false evidence. This pins the fold at the *view* that draws a successful body (`run_inline`)
+    /// and pins the counter-promise that `run_full` is never capped: folding the stored rows would
+    /// truncate the one view that exists to show everything.
+    #[test]
+    fn an_expanded_run_folds_a_long_result_row_but_the_full_view_keeps_it() {
+        let theme = Theme::dark();
+        let json = format!("{{\"k\":\"{}\"}}", "x".repeat(500));
+        let long = format!("{}{json}", tool_render::TOOL_RESULT);
+        let body = vec![Line::from(Span::styled(
+            long.clone(),
+            tone_style(Tone::Plain, &theme),
+        ))];
+        let member = ToolMember {
+            header: Line::from("Grep  \u{2714} ok 0.1s"),
+            body,
+            error_preview: Vec::new(),
+            remainder: None,
+            name: "Grep".to_string(),
+            failed: false,
+            elapsed: Duration::from_millis(100),
+            pre: Vec::new(),
+        };
+        fn text(line: &Line<'static>) -> String {
+            line.spans.iter().map(|s| s.content.to_string()).collect()
+        }
+
+        let inline: Vec<String> = run_inline(std::slice::from_ref(&member), &theme)
+            .iter()
+            .map(text)
+            .collect();
+        let hangs = inline
+            .iter()
+            .any(|r| r.starts_with(tool_render::TOOL_RESULT_CONT));
+        assert!(hangs, "a fold must hang under the call: {inline:?}");
+        let names_cut = inline
+            .iter()
+            .any(|r| r.contains("\u{2026} +") && r.contains(" chars"));
+        assert!(names_cut, "the truncated remainder is named: {inline:?}");
+        let stripe = inline.iter().any(|r| r == &long);
+        assert!(!stripe, "the unfolded stripe must not be drawn: {inline:?}");
+
+        // The counter-promise: every result row, whole.
+        let full: Vec<String> = run_full(&[member], &theme).iter().map(text).collect();
+        let whole = full.iter().any(|r| r == &long);
+        assert!(whole, "the ctrl+o view is never capped: {full:?}");
     }
 }
