@@ -102,7 +102,7 @@ fn apply(
     for (context, entries) in table {
         let Some(context) = Context::parse(context) else {
             warnings.push(format!(
-                "keybindings: unknown context `{context}` (expected `composer`, `dialog` or `pointer`)"
+                "keybindings: unknown context `{context}` (expected: composer, dialog, pointer)"
             ));
             continue;
         };
