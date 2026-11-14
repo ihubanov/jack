@@ -890,14 +890,17 @@ fn an_over_budget_engine_is_rejected_and_the_next_engine_serves() {
         .expect("spawn jack");
 
     let snap = wait_for_jack_record(&dir, &mut jack);
-    let log = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     let rerank = snap.get("rerank").expect("rerank record");
     assert_eq!(
         rerank.get("engine").and_then(serde_json::Value::as_str),
         Some("vulkan"),
-        "the over-budget CUDA engine must be replaced by the next candidate; \
-         jack.err:\n{log}\n{snap:#}"
+        "the over-budget CUDA engine must be replaced by the next candidate; {snap:#}"
     );
+    // #565: the evidence line is emitted AFTER the sentinel is written (`record_jack_rerank`
+    // then `rerank_line` in `finish_accepted_rerank`), so a loaded runner can hand the record
+    // back before the child has flushed its stderr. Poll for the accepted server's line; it
+    // carries BOTH needles asserted below.
+    let log = wait_for_log_line(&dir.join("jack.err"), "rejected cuda:", &mut jack);
     assert!(
         log.contains("EXCEEDS SAGE_RERANK_TIMEOUT_MS"),
         "the rejection names the measured number: jack.err:\n{log}"
