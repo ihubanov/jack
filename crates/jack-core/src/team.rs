@@ -791,6 +791,7 @@ impl ToolRunner for ChildMessageRunner {
         self.reports.notify(CompletionNotification {
             handle: SpawnHandle::new(self.from.clone(), self.description.clone()),
             report: message,
+            bound_note: None,
             is_error: false,
             terminal: false,
         });

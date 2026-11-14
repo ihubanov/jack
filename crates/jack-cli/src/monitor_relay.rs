@@ -326,6 +326,7 @@ impl MonitorSink for MonitorRelay {
         self.reports.notify(CompletionNotification {
             handle: SpawnHandle::new(event.id.clone(), event.description.clone()),
             report: render(&event.description, &event),
+            bound_note: None,
             is_error: event.exit.is_some_and(|exit| exit.is_error()),
             // #463: a window (`exit: None`) is progress; only the event that carries the exit
             // closes the watch. Folding a window as `completed` told the lead the job was over
