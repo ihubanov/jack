@@ -1874,6 +1874,30 @@ def self_test():
             else:
                 bad(f"a mock-tool mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # A BOOLEAN flag must advance by ONE, not by the loop's usual two. `--no-mock` used to swallow
+    # the flag after it — `--no-mock --mock-tool Read` ate "Read" and then rejected a token that was
+    # never on the command line (`unknown option 'Read'`), a usage error naming the wrong argument
+    # from a line that was correct. It survived because the flag in LAST position happened to work,
+    # which is the only order the CI jobs and the docs used. Asserted on the MESSAGE, not the exit
+    # code: `sys.exit(<str>)` raises SystemExit with the string as `.code` and prints nothing while
+    # the exception is caught, so a stderr read sees "" and a code-only check passes either way.
+    for after in (["--mock-tool", MOCK_TOOL_NAME], ["--mock-reply", MOCK_REPLY_LONG_NAME]):
+        code = None
+        try:
+            main(["--record", os.path.join(tempfile.gettempdir(), "no-mock-parse"),
+                  "--jack", "x", "--script", "y", "--no-mock"] + after)
+        except SystemExit as e:
+            code = e.code
+        got = "" if code is None else str(code)
+        if "unknown option" in got:
+            bad(f"--no-mock swallows the flag after it: {after!r} -> {got.strip()!r}")
+            break
+        if "conflicts with --no-mock" not in got:
+            bad(f"--no-mock must reach the conflict check, not some other exit: {got.strip()!r}")
+            break
+    else:
+        ok("--no-mock advances by one, so it never swallows the flag that follows it")
+
     # The #295/U8 long-reply scenario: a DIFFERENT text turn (the same SSE shape, a wider body) and
     # a comparison that refuses to pair it with a short-reply capture even when the script labels
     # and the tool key are identical. Without this arm the new key could be written to a manifest
@@ -2179,7 +2203,17 @@ def main(argv):
         elif k == "--mock-reply":
             mock_reply = v
         elif k == "--no-mock":
+            # A BOOLEAN flag takes no value, so it must advance by ONE, not by the loop's usual
+            # two. Advancing by two swallowed the flag after it: `--no-mock --mock-tool Read`
+            # consumed "Read" as if it were --no-mock's argument, then rejected the *following*
+            # option with `unknown option 'Read'` — a usage error naming the wrong token, from a
+            # command line that was correct. Measured on main 5d857875 with three flag pairs
+            # (`--mock-tool`, `--mock-reply`, and `--mock-reply` last), all of which misparsed;
+            # with the flag in LAST position the command line happened to work, which is how it
+            # survived. `continue` skips the shared `i += 2` below.
             use_mock = False
+            i += 1
+            continue
         else:
             sys.exit(f"tui_parity_gate: unknown option {k!r}")
         i += 2
