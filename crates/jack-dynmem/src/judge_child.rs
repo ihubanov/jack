@@ -383,7 +383,24 @@ fn inherited_backend_env(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static 
 /// so a call never runs past the caller's own ceiling; a warm child's is exactly the judgement
 /// budget. Exceeding it is reported as a cold-start failure, not as a slow judgement (see
 /// [`LibraryTransport::judge`]).
-pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 10_000;
+///
+/// # Sized against the measured cold tail, not the idle startup (#569)
+///
+/// This bound must cover the **whole** first answer of a cold child, not just the zipapp's own
+/// startup: the child process starting *and* the model's first (possibly cold-loaded) reply. The
+/// measured tail for that window is **18.6 s** — `docs/spec/sage/sage-memory-gate.md` §2.2, one
+/// judge call on a fresh create+load — and it is **5.5-7.4 s** for a cold child over an unloaded
+/// model on the Jetson (2026-11-14, the real `hunch.pyz`), against **1.0-1.7 s** warm.
+///
+/// The former 10 s was below every one of those cold numbers but the 3.4 s idle startup, so it cut
+/// the first judgement of a session while the caller had already granted more: the session's first
+/// judge call is the startup smoke, whose budget is
+/// [`crate::thread_judge::STARTUP_SMOKE_TIMEOUT_MS`] (20 s), and `min(20 s, 10 s) = 10 s` made this
+/// constant — not the caller — the binding bound. Raising it to the caller's own 20 s ceiling
+/// removes this constant as the binding constraint (the caller's budget is then the true bound) and
+/// still leaves the 18.6 s measured tail inside it. It does not weaken the dead-judge case: a child
+/// that never answers is still cut at the caller's budget, which for the smoke is unchanged at 20 s.
+pub const DEFAULT_SPAWN_TIMEOUT_MS: u64 = 20_000;
 
 /// How many **consecutive** timed-out exchanges a kept child may accumulate before it is treated as
 /// wedged and dropped (#514). A timeout is not a desync: a slow model leaves the child usable, so
@@ -2260,6 +2277,61 @@ done"#
         assert_eq!(spawn_count(&spawn_log), 1);
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The **measured cold tail** a cold child's first answer must be allowed to finish in (#569).
+    ///
+    /// `docs/spec/sage/sage-memory-gate.md` §2.2 records 18.6 s for one judge call on a fresh
+    /// create+load; the Jetson measured 5.5-7.4 s for a cold child over an unloaded model on
+    /// 2026-11-14, against 1.0-1.7 s warm. The largest recorded number is the one that binds, so
+    /// this constant is the 18.6 s tail rather than the journal's lower observations.
+    const COLD_TAIL_MEASURED_MS: u64 = 18_600;
+
+    /// #569: the **default** cold budget must cover the measured cold tail, and must not be the
+    /// bound that cuts the session's first judgement.
+    ///
+    /// This is the regression the issue measured: the session's first judge call is the startup
+    /// smoke ([`crate::STARTUP_SMOKE_TIMEOUT_MS`], 20 s) and the child is cold then, so the
+    /// effective window is `min(20_000, DEFAULT_SPAWN_TIMEOUT_MS)`. With the former
+    /// `DEFAULT_SPAWN_TIMEOUT_MS = 10_000` that window was 10 s — below the 18.6 s tail the spec
+    /// records — so a cold first answer longer than 10 s was reported as a cold-start failure while
+    /// the caller had already granted 20 s.
+    ///
+    /// Asserted from the **constants**, not from a wall clock, on purpose: an 18.6 s sleep in the
+    /// suite is exactly the fixed-budget wall-clock race #532/#554 removed, and it would fail on a
+    /// saturated runner for the runner's reasons. A constant comparison cannot flake, and it pins
+    /// the property that actually broke (a budget smaller than the measured tail).
+    ///
+    /// Both sides are compile-time constants, so they are read through `black_box`: without it the
+    /// assertion folds to a literal `true`/`false` and clippy rightly rejects it as a constant
+    /// assertion. The point is to read the value this crate actually ships.
+    #[test]
+    fn the_default_cold_budget_covers_the_measured_cold_tail() {
+        let budget = std::hint::black_box(DEFAULT_SPAWN_TIMEOUT_MS);
+        let tail = std::hint::black_box(COLD_TAIL_MEASURED_MS);
+        assert!(
+            budget >= tail,
+            "the cold budget ({budget} ms) is below the measured cold tail ({tail} ms): a cold \
+             first answer in the tail is cut and reported as a cold-start failure while the caller \
+             still had budget left (#569)"
+        );
+    }
+
+    /// #569: under the startup-smoke budget the **caller's** budget is the bound, not the cold
+    /// budget's default — i.e. `min(smoke, spawn) == smoke`. This is the same defect stated as the
+    /// expression [`LibraryTransport::judge`] actually evaluates, so a future shrink of the default
+    /// cannot silently become binding again.
+    #[test]
+    fn the_startup_smoke_budget_is_the_binding_cold_window() {
+        let smoke = std::hint::black_box(crate::STARTUP_SMOKE_TIMEOUT_MS);
+        let spawn = std::hint::black_box(DEFAULT_SPAWN_TIMEOUT_MS);
+        let window = smoke.min(spawn);
+        assert_eq!(
+            window, smoke,
+            "the cold budget ({spawn} ms) undercuts the startup smoke's own budget ({smoke} ms), \
+             so the session's FIRST judgement is cut by the cold bound rather than by the caller \
+             (#569)"
+        );
     }
 
     /// #514 second defect: the spawn line names the transport **actually in effect**, not
