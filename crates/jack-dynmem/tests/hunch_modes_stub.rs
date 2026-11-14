@@ -19,8 +19,8 @@
 //! actually emits breaks these tests rather than passing silently.
 
 use jack_dynmem::{
-    choose_mode, choose_provider, env_fragments, plan_for, provider_choice, ChatUrlShape, HunchMode,
-    JudgeDecision, Measured, ProbeResult, ProviderChoice, ProviderProbe, Provision,
+    choose_mode, choose_provider, env_fragments, plan_for, provider_choice, ChatUrlShape,
+    HunchMode, JudgeDecision, Measured, ProbeResult, ProviderChoice, ProviderProbe, Provision,
     HUNCH_CONSTRAINED_ENV, HUNCH_MAX_TOP_LOGPROBS_ENV,
 };
 
@@ -126,7 +126,10 @@ fn one_token_is_selected_from_a_constraint_enforcing_payload() {
         "the probe's own spelling travels to the managed config"
     );
     let fragments = env_fragments(&plan.decision);
-    assert_eq!(fragments, vec![(HUNCH_MAX_TOP_LOGPROBS_ENV, "20".to_string())]);
+    assert_eq!(
+        fragments,
+        vec![(HUNCH_MAX_TOP_LOGPROBS_ENV, "20".to_string())]
+    );
 }
 
 /// Row (c): logprobs arrive but the constraint was ignored — the hosted-router case the feature
@@ -193,7 +196,10 @@ fn sample_is_selected_when_there_are_no_logprobs() {
     let decision = choose_mode(Provision::MessagesApi, &no_logprobs);
     assert_eq!(decision.mode(), Some(HunchMode::Sample));
     let fragments = env_fragments(&decision);
-    assert_eq!(fragments, vec![(HUNCH_CONSTRAINED_ENV, "false".to_string())]);
+    assert_eq!(
+        fragments,
+        vec![(HUNCH_CONSTRAINED_ENV, "false".to_string())]
+    );
 }
 
 /// Row (e): no logprobs and no working sample path. Hunch must go **off visibly** — with a
@@ -211,7 +217,11 @@ fn unsupported_turns_hunch_off_with_a_reason() {
     let ProviderChoice::Off(reason) = &choice else {
         panic!("row (e) must turn Hunch off, got {choice:?}");
     };
-    assert!(reason.as_str().contains("messages-api"), "{}", reason.as_str());
+    assert!(
+        reason.as_str().contains("messages-api"),
+        "{}",
+        reason.as_str()
+    );
 
     // The probe's own `mode: "unsupported"` reaches the same visible-off path.
     let payload = serde_json::json!({ "mode": "unsupported", "capabilities": {} });
@@ -248,7 +258,11 @@ fn a_separate_judge_model_is_the_one_that_is_measured() {
             Some(Box::new(Stub::default()) as Box<dyn ProviderProbe>)
         },
     );
-    assert_eq!(seen.borrow().as_str(), "judge-cheap", "the child's model wins");
+    assert_eq!(
+        seen.borrow().as_str(),
+        "judge-cheap",
+        "the child's model wins"
+    );
     assert!(matches!(choice, ProviderChoice::Run(_)), "got {choice:?}");
 }
 
@@ -262,11 +276,27 @@ fn a_separate_judge_model_is_the_one_that_is_measured() {
 /// class directly — the classifier is not what that test is about.
 #[test]
 fn each_hosted_class_auto_selects_a_mode_from_its_url() {
-    assert_auto_selects("https://openrouter.ai/api/v1", "open-model", Provision::OpenRouter);
+    assert_auto_selects(
+        "https://openrouter.ai/api/v1",
+        "open-model",
+        Provision::OpenRouter,
+    );
     assert_auto_selects("https://api.openai.com/v1", "gpt-4.1", Provision::OpenAi);
-    assert_auto_selects("https://api.openai.com/v1", "o3-mini", Provision::OpenAiReasoning);
-    assert_auto_selects("https://api.together.ai/v1", "open-model", Provision::Together);
-    assert_auto_selects("https://api.fireworks.ai/inference/v1", "open", Provision::Fireworks);
+    assert_auto_selects(
+        "https://api.openai.com/v1",
+        "o3-mini",
+        Provision::OpenAiReasoning,
+    );
+    assert_auto_selects(
+        "https://api.together.ai/v1",
+        "open-model",
+        Provision::Together,
+    );
+    assert_auto_selects(
+        "https://api.fireworks.ai/inference/v1",
+        "open",
+        Provision::Fireworks,
+    );
     assert_auto_selects(
         "https://generativelanguage.googleapis.com/v1beta",
         "gemini",
@@ -277,7 +307,11 @@ fn each_hosted_class_auto_selects_a_mode_from_its_url() {
         "gpt-4.1",
         Provision::Azure,
     );
-    assert_auto_selects("http://127.0.0.1:8080", "local-model", Provision::SelfHosted);
+    assert_auto_selects(
+        "http://127.0.0.1:8080",
+        "local-model",
+        Provision::SelfHosted,
+    );
 }
 
 /// Assert that `url` + `model` classify to `expected` and auto-select the one-token row.
@@ -302,8 +336,15 @@ fn assert_auto_selects(url: &str, model: &str, expected: Provision) {
     let ProviderChoice::Run(plan) = &choice else {
         panic!("{url} must auto-select a mode, got {choice:?}");
     };
-    assert_eq!(plan.provision, expected, "{url} classified as the wrong class");
-    assert_eq!(plan.decision.mode(), Some(HunchMode::OneToken), "{url}: row (a)");
+    assert_eq!(
+        plan.provision, expected,
+        "{url} classified as the wrong class"
+    );
+    assert_eq!(
+        plan.decision.mode(),
+        Some(HunchMode::OneToken),
+        "{url}: row (a)"
+    );
 }
 
 /// The **separate judge model** recommendation appears only where it applies.
@@ -321,11 +362,20 @@ fn the_separate_judge_model_advice_targets_only_the_expensive_path() {
     let plan = plan_for(Provision::MessagesApi, &no_logprobs).expect("row (d) has a plan");
     assert_eq!(plan.decision.mode(), Some(HunchMode::Sample));
     let line = plan.debug_line();
-    assert!(line.contains("judge_model="), "advice is on the plan line: {line}");
-    assert!(line.contains(judge_model_key()), "it names the knob: {line}");
+    assert!(
+        line.contains("judge_model="),
+        "advice is on the plan line: {line}"
+    );
+    assert!(
+        line.contains(judge_model_key()),
+        "it names the knob: {line}"
+    );
 
     let cheap = plan_for(Provision::OpenRouter, &Stub::default()).expect("row (a) has a plan");
     assert_eq!(cheap.decision.mode(), Some(HunchMode::OneToken));
     let cheap_line = cheap.debug_line();
-    assert!(!cheap_line.contains("judge_model="), "no advice: {cheap_line}");
+    assert!(
+        !cheap_line.contains("judge_model="),
+        "no advice: {cheap_line}"
+    );
 }
