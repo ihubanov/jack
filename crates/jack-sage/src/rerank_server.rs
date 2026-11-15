@@ -2291,50 +2291,66 @@ while True:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #575, the proof the issue asks for: the over-budget placement decides the SAME way on every
-    /// run, so a false red under CI load cannot come from this path.
+    /// #575, the proof the issue asks for: the over-budget placement decides the SAME way for many
+    /// CONCURRENT placements, so a false red under CI load cannot come from this path.
     ///
-    /// Each run spawns the slow engine (over budget), kills it, and must accept the fast one. A
-    /// port lost to a concurrent test is recovered by the retry instead of failing the run.
+    /// Concurrency is the point, not a flourish. The flake was a lost `free_port` race, so a
+    /// sequential loop would never exercise the failure mode: it would pass on the broken code too.
+    /// These threads place engines at the same time, which is exactly the contention that made the
+    /// real suite flake, and every one of them must still reject the over-budget engine and accept
+    /// the fast one.
+    ///
+    /// The slow engine is 1000 ms against a 500 ms budget and the fast one is 0 ms. That 2x gap is
+    /// deliberate: a tighter budget would let load jitter decide a verdict here, reintroducing the
+    /// very flake this test exists to disprove.
     #[cfg(unix)]
     #[test]
-    fn the_budget_placement_is_stable_across_repeated_runs() {
+    fn the_budget_placement_is_stable_under_concurrent_runs() {
         let dir = unique_scratch("budget-stress");
-        // 1000 ms against a 500 ms budget: the slow engine is over by 2x and the fast one is under
-        // by a wide margin, so load-induced jitter cannot move either verdict. A tight budget here
-        // would reintroduce the very flake this test exists to disprove.
         let slow = fake_rerank_engine(&dir.join("cuda"), 1_000);
         let fast = fake_rerank_engine(&dir.join("vulkan"), 0);
         let gguf = dir.join("bge.gguf");
         std::fs::write(&gguf, b"g").unwrap();
         let log = dir.join("jack-rerankd.log");
-        for run in 1..=6 {
-            let loc = RerankLocation {
-                bin: slow.clone(),
-                cuda_bin: Some(slow.clone()),
-                gpu_bin: Some(fast.clone()),
-                cpu_bin: None,
-                gguf: gguf.clone(),
-                ollama_dir: None,
-            };
-            let warming =
-                WarmingRerank::spawn_first(&loc, EmbedTier::Gpu, Some("cuda_v12"), None, &log)
-                    .expect("the slow engine spawns");
-            let server = warming
-                .finish_best(
-                    &HttpRerankProbe,
-                    Duration::from_secs(20),
-                    Duration::from_millis(300),
-                    |_| {},
-                )
-                .unwrap_or_else(|err| panic!("run {run} must accept the fast engine: {err}"));
-            assert_eq!(
-                server.engine(),
-                "vulkan",
-                "run {run} must reject the over-budget CUDA engine"
-            );
-            let _ = server.stop();
-        }
+        let loc = RerankLocation {
+            bin: slow.clone(),
+            cuda_bin: Some(slow),
+            gpu_bin: Some(fast),
+            cpu_bin: None,
+            gguf,
+            ollama_dir: None,
+        };
+        const THREADS: usize = 4;
+        const RUNS: usize = 3;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let loc = &loc;
+                let log = &log;
+                scope.spawn(move || {
+                    for run in 0..RUNS {
+                        let warming =
+                            WarmingRerank::spawn_first(loc, EmbedTier::Gpu, Some("cuda_v12"), None, log)
+                                .expect("the slow engine spawns");
+                        let server = warming
+                            .finish_best(
+                                &HttpRerankProbe,
+                                Duration::from_secs(30),
+                                Duration::from_millis(500),
+                                |_| {},
+                            )
+                            .unwrap_or_else(|err| {
+                                panic!("thread {thread} run {run} must accept the fast engine: {err}")
+                            });
+                        assert_eq!(
+                            server.engine(),
+                            "vulkan",
+                            "thread {thread} run {run} must reject the over-budget CUDA engine"
+                        );
+                        let _ = server.stop();
+                    }
+                });
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
