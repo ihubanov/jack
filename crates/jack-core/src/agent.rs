@@ -1619,6 +1619,20 @@ pub struct Agent {
     /// [`Self::request_messages`]: a fold that silently dropped ten thousand messages is the same
     /// class of defect as a failure that did not explain itself (#295 U3).
     folded_older: AtomicUsize,
+    /// #574: the write seam's **watermark** — how many entries of the resident transcript have
+    /// already been offered to the dynmem sink. `record_transcript` used to walk the *whole*
+    /// history on *every* model call, and for each not-yet-stored turn it called
+    /// `DynmemStore::record`, which ranks the new text against the entire corpus
+    /// (`search_scoped` → a fresh `build_index` over every chunk's cloned text). Work therefore
+    /// grew with the square of the session: a 3213-message session re-scanned ~5 million
+    /// entries, and the measured per-turn cost rose from 116 ms at turn 25 to 616 ms at turn
+    /// 3000 (3.23x).
+    ///
+    /// The resident list is append-only — nothing inserts mid-history, and every in-place
+    /// mutator (`release_resident_into`, `bound_monitor_windows`) takes `&mut [Message]` and so
+    /// cannot change its length — which is what makes a position watermark sound: an index that
+    /// has been recorded once never refers to a different message later.
+    recorded_upto: AtomicUsize,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1688,6 +1702,7 @@ impl Agent {
             verification_report_asked: AtomicBool::new(false),
             first_run: AtomicBool::new(true),
             folded_older: AtomicUsize::new(0),
+            recorded_upto: AtomicUsize::new(0),
         }
     }
 
@@ -5694,7 +5709,20 @@ impl Agent {
             return;
         };
         let session = thread.session_id();
-        for (index, message) in messages.iter().enumerate() {
+        // #574: start where the LAST call stopped, never at zero. Re-walking the whole history
+        // here made the seam quadratic: every model call re-offered every past turn, and each
+        // turn the store had not seen yet cost a whole-corpus `build_index`. The resident list is
+        // append-only, so a position once recorded is always the same message and the watermark
+        // can never skip one.
+        //
+        // A list SHORTER than the mark is the one case where the mark is not a prefix of this
+        // list: the history was reset (a cleared transcript on the same agent), so the positions
+        // no longer mean what they did. Start again from the beginning rather than skipping —
+        // new turns land below the old mark and would otherwise never be stored. The session id
+        // in the chunk id keeps a re-record from colliding with the pre-reset rows.
+        let mark = self.recorded_upto.load(Ordering::Relaxed);
+        let start = resume_index(messages.len(), mark);
+        for (index, message) in messages.iter().enumerate().skip(start) {
             // A meta turn is harness feedback, not "a message you sent" (#228 row a93727b) — it
             // must not seed the recall store, or the harness would recall its own scaffolding.
             if !message.is_user_turn() || message.is_meta() {
@@ -5709,6 +5737,12 @@ impl Agent {
             let id = format!("{session}:u{index}");
             sink.record(session, &id, &text);
         }
+        // Everything up to here has been offered. Advance only AFTER the pass: a panic mid-loop
+        // must not leave the mark ahead of what was actually recorded, or those turns could never
+        // be stored. `fetch_max` keeps a concurrent shorter list from rewinding the mark.
+        let _ = self
+            .recorded_upto
+            .fetch_max(messages.len(), Ordering::Relaxed);
     }
 
     /// Decide why a tool-free turn ends the loop (plan §3).
@@ -6186,6 +6220,25 @@ type UnitSpan = (usize, usize, usize, usize);
 
 /// One pending rewrite inside a text block: (byte start, byte end, the digest to put there).
 type UnitEdit = (usize, usize, String);
+
+/// Where the write seam resumes: the watermark when it is still a prefix of this list, else `0`.
+///
+/// #574. `record_transcript` used to walk the whole history on every model call, so the seam was
+/// quadratic in session length: every past turn was re-offered to the store, and each turn the
+/// store had not yet seen cost a whole-corpus index build. The watermark makes each entry be
+/// offered once.
+///
+/// The one case where the mark is **not** a prefix of this list is a history that shrank below it
+/// (a cleared or rewritten transcript on the same agent). The positions then no longer mean what
+/// they did, and resuming at `len` would skip every new turn, so the walk starts again from the
+/// beginning. Re-offering is harmless — the store dedupes by id.
+fn resume_index(len: usize, mark: usize) -> usize {
+    if len < mark {
+        0
+    } else {
+        mark
+    }
+}
 
 fn bound_monitor_windows(messages: &mut [Message]) {
     // One pass to find every monitor unit, grouped by the watch it belongs to, in history order.
@@ -17173,6 +17226,23 @@ mod tests {
     }
 
     // ---- #303 S4: the mid-turn read side (note 15730) -------------------------------------------
+
+    /// #574: the write seam's watermark. An append longer than the mark resumes AT the mark, so
+    /// only the new turns are offered — this is what stops the seam re-walking the whole history on
+    /// every request (the O(n²) growth). A list that SHRANK below the mark is the reset case: it
+    /// must start again from zero, because resuming at the mark would skip every new turn.
+    #[test]
+    fn the_write_seam_resumes_at_its_watermark_but_restarts_after_a_reset() {
+        // Nothing recorded yet: the whole (short) history is offered.
+        assert_eq!(resume_index(3, 0), 0);
+        // A grown append: resume exactly at the mark, so earlier turns are never re-offered.
+        assert_eq!(resume_index(10, 4), 4);
+        // Nothing new since the last pass: no work at all.
+        assert_eq!(resume_index(10, 10), 10);
+        // A shrunk list (cleared/rewritten history) is NOT a prefix of the mark — start over.
+        assert_eq!(resume_index(2, 7), 0);
+        assert_eq!(resume_index(0, 7), 0);
+    }
 
     /// A recall dep that answers every query with `items` numbered items and records its cues.
     struct NumberedRecall {

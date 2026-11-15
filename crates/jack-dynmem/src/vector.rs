@@ -95,22 +95,40 @@ pub struct VectorStore {
 
 /// Open (or create) the store at `dir`, loading any persisted chunks. A corrupt line is skipped,
 /// never thrown.
+///
+/// #574: the file is read **line by line** through a `BufReader`, never with `fs::read_to_string`.
+/// The whole-file form allocated the entire store as one contiguous `String` before any chunk was
+/// parsed — so a 3 GB chunk file demanded a single 3 GB mapping, on top of the parsed `Vec<Chunk>`
+/// that duplicates the same text. That is the shape a long session's growth takes: one enormous
+/// anonymous mapping that no amount of dropping the *producer* (a stopped sub-agent) can free,
+/// because it is held by the loading process itself.
 #[must_use]
 pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     let dir = dir.as_ref().to_path_buf();
     let file = dir.join("chunks.jsonl");
     let _ = std::fs::create_dir_all(&dir);
     let mut chunks = Vec::new();
-    if let Ok(contents) = std::fs::read_to_string(&file) {
-        for line in contents.split('\n') {
-            let s = line.trim();
-            if s.is_empty() {
-                continue;
+    if let Ok(f) = std::fs::File::open(&file) {
+        let mut reader = std::io::BufReader::new(f);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            // A read error ends the load: the contract is fail-open, so whatever parsed so far is
+            // kept rather than the store failing to open.
+            match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let s = line.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Ok(c) = serde_json::from_str::<Chunk>(s) {
+                        chunks.push(c);
+                    }
+                    // else: skip a corrupt line — never let the store fail to open.
+                }
+                Err(_) => break,
             }
-            if let Ok(c) = serde_json::from_str::<Chunk>(s) {
-                chunks.push(c);
-            }
-            // else: skip a corrupt line — never let the store fail to open.
         }
     }
     let store = VectorStore { dir, file, chunks };
@@ -395,6 +413,27 @@ mod tests {
         let s = open_vector_store(&d);
         assert_eq!(size(&s), 1);
         assert_eq!(s.chunks[0].id, "ok");
+    }
+
+    /// #574: the loader streams lines instead of holding the file as one `String`, and the end of
+    /// the file is the edge that breaks a naive line loop — `read_line` returns the unterminated
+    /// last line and then `Ok(0)`. A store whose final append landed without a trailing newline
+    /// must still load in full.
+    #[test]
+    fn a_final_line_without_a_trailing_newline_is_loaded() {
+        let d = tmpdir("no-final-newline");
+        std::fs::create_dir_all(&d).unwrap();
+        let a = serde_json::to_string(&mk("a", "first", vec![1.0])).unwrap();
+        let b = serde_json::to_string(&mk("b", "last", vec![0.0, 1.0])).unwrap();
+        // No "\n" after `b`: the last record is unterminated.
+        std::fs::write(d.join("chunks.jsonl"), format!("{a}\n{b}")).unwrap();
+        let s = open_vector_store(&d);
+        assert_eq!(
+            size(&s),
+            2,
+            "the unterminated final line must not be dropped"
+        );
+        assert_eq!(s.chunks[1].id, "b");
     }
 
     #[test]
