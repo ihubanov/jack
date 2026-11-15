@@ -2253,6 +2253,7 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u8-para/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
