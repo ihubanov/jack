@@ -197,12 +197,43 @@ MOCK_REPLY_LONG_NAME = "long"
 # The second accepted value: the NEWLINE scenario (#295/U8). Two names, not a free-text reply, for
 # the same drift reason.
 MOCK_REPLY_LINES_NAME = "lines"
+# The third accepted value: the MARKDOWN scenario (#295/U8). Both replies above are deliberately
+# marker-free, so `has_markdown_syntax` answers "no" for them and `render_markdown_cached` takes its
+# plain-text fast path, drawing every line exactly as it arrived. That makes every committed answer
+# grid structurally silent about what the GENERAL path does to a marker — and the two transformations
+# that separate the paths are both OBSERVABLE in a grid: a heading loses its hashes
+# (`crates/jack-tui/src/tui.rs:6274-6282`) and a list item's `- ` becomes a bullet glyph (`:5995-5998`).
+# A grid showing the marker verbatim therefore proves the fast path ran, which is the defect this
+# scenario exists to name. `docs/provenance/tui/295-u8-answer.md`, `295-u8-capture.md` and
+# `295-u8-newline-capture.md` each list markdown-styled answers as the remaining uncovered shape.
+#
+# Constraints, and why each is load-bearing:
+#   * `PARITYOK` LEADS: the `submit` settle detector waits for that token, so every reply this gate
+#     serves must open with it or no capture ever settles.
+#   * ONE MARKER OF EACH OBSERVABLE KIND: a `##` heading (marker dropped, text kept) and a `- ` list
+#     item (marker replaced by a bullet). Both draw text that DIFFERS from the message text, so the
+#     grid can tell the general path from the fast path.
+#   * NO BLANK INTERIOR LINE: a paragraph break draws as a bar with no text and is a third shape,
+#     deliberately out of scope (see `295-u8-newline-capture.md`).
+#   * NO LINE REACHES `ROW_WRAP`: no row may be produced by the budget fold, or this capture would
+#     re-prove the long-reply scenario instead of saying anything about styling.
+MOCK_REPLY_MARKED = "PARITYOK.\n## MARKHEAD\n- MARKBULLET"
+# The third accepted `--mock-reply` value, alongside "long" and "lines".
+MOCK_REPLY_MARKED_NAME = "marked"
+# The heading text and the list-item text. Read by both the rule and the self-test rather than
+# re-spelled, so neither can drift from the text the mock serves; the scenario arms below assert
+# that both really do occur in `MOCK_REPLY_MARKED`.
+MOCK_MARK_HEADING = "MARKHEAD"
+MOCK_MARK_BULLET = "MARKBULLET"
+# The bullet glyph the renderer synthesises in place of a `- ` marker.
+MOCK_MARK_BULLET_GLYPH = "\u2022"
 # Name -> the exact text served. Kept as one table so a name cannot be accepted by the CLI and then
 # fail to reach the gateway, which would record a capture whose manifest claims a scenario it did
 # not run.
 MOCK_REPLY_BY_NAME = {
     MOCK_REPLY_LONG_NAME: MOCK_REPLY_LONG,
     MOCK_REPLY_LINES_NAME: MOCK_REPLY_LINES,
+    MOCK_REPLY_MARKED_NAME: MOCK_REPLY_MARKED,
 }
 
 # The #295/U1 STREAMED-REASONING text: what the mock thinks before it answers when
@@ -1515,6 +1546,98 @@ def check_answer_newline_indent(raw_rows, sentinels):
     return True, ""
 
 
+def _has_markdown_marker(text):
+    """Whether `text` would trip the renderer's plain-text fast-path guard (T-28).
+
+    A PYTHON MIRROR of `has_markdown_syntax` (`crates/jack-tui/src/tui.rs:6027`), kept here because
+    this gate is Python and cannot call the Rust guard. It mirrors the guard's marker CLASSES, not
+    its exact predicate: the real guard is deliberately over-inclusive (a false "yes" only forgoes
+    the fast path, never a false "no" that would draw a marker as prose), and the same holds here —
+    a false "yes" can only make a scenario arm skip, never make the renderer look correct when it
+    is not.
+
+    Used by the self-test to assert that `MOCK_REPLY_MARKED` really does take the general path while
+    its two siblings really do not. That is the one way the markdown scenario can be worthless while
+    looking correct: a marker-free body would silently re-witness the fast path.
+    """
+    for line in text.split("\n"):
+        t = line.strip()
+        if t.startswith("#") or t.startswith("- ") or t.startswith("* ") or t.startswith("> ") \
+                or t.startswith("```") or t.startswith("|"):
+            return True
+        if any(m in line for m in ("**", "`", "](")):
+            return True
+    return False
+
+
+def check_markdown_answer(raw_rows, heading=MOCK_MARK_HEADING, bullet=MOCK_MARK_BULLET):
+    """Judge the RAW grid of a MARKDOWN answer for U8's styling claim. Returns `(ok, reason)`.
+
+    The other two answer scenarios are marker-free by design, so `has_markdown_syntax` answers "no"
+    for them and the renderer takes its plain-text fast path — which draws every line exactly as it
+    arrived. Every committed answer grid is therefore silent about the GENERAL path, and that is the
+    shape three provenance fragments still list as uncovered (`295-u8-answer.md`,
+    `295-u8-capture.md`, `295-u8-newline-capture.md`).
+
+    This rule reads a frame whose message carried a `##` heading and a `- ` list item. Both markers
+    are transformed by the general path and both transformations survive into a monochrome grid, so
+    the grid can tell the two paths apart WITHOUT colour:
+      * a heading DROPS its hashes and keeps its text (`crates/jack-tui/src/tui.rs:6274-6282`), so a
+        row still carrying `## ` is the fast path having drawn the marker verbatim;
+      * a list item's `- ` REPLACES with a bullet glyph (`:5995-5998`), so a row carrying the bullet
+        text without that glyph is, again, the marker drawn as prose.
+
+    `heading`/`bullet` are read from `MOCK_MARK_HEADING`/`MOCK_MARK_BULLET` by the caller rather than
+    copied, so this rule cannot drift from the text the mock serves.
+    """
+    if not heading or not bullet:
+        return False, "the rule was given no heading/bullet text to look for"
+    speaker = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_JACK)]
+    if not speaker:
+        return False, (f"no {_SPEAKER_JACK!r} speaker row in the raw grid: the answer block was "
+                       "never drawn, so this capture cannot witness markdown styling")
+    block = []
+    for r in raw_rows[speaker[0] + 1:]:
+        if not r.startswith(_ANSWER_GUTTER):
+            break
+        block.append(r)
+    if not block:
+        return False, (f"no row after the first {_SPEAKER_JACK!r} row opens with the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: the answer was not drawn, so this capture cannot "
+                       "witness markdown styling")
+    joined = " ".join(block)
+    if heading not in joined:
+        return False, (f"the heading text {heading!r} is absent from the answer block: the general "
+                       f"path keeps a heading's TEXT and drops only its marker, so its absence "
+                       f"means the heading line was not drawn at all: {[r[:48] for r in block]!r}")
+    if bullet not in joined:
+        return False, (f"the list-item text {bullet!r} is absent from the answer block: the general "
+                       f"path keeps an item's TEXT and swaps only its marker, so its absence means "
+                       f"the item line was not drawn at all: {[r[:48] for r in block]!r}")
+    # The marker still drawn verbatim IS the fast path. Both tests are on the marker immediately
+    # before its own text, so ordinary prose containing `##` or a hyphen cannot trip them.
+    literal_head = [r for r in block if "##" in r.split(heading)[0][-4:]]
+    if literal_head:
+        return False, (f"a heading's `##` marker is drawn verbatim before {heading!r}: the "
+                       "plain-text fast path ran over marked text, so the general path never "
+                       f"lexed it and the marker became prose: {[r[:48] for r in literal_head]!r}")
+    marker = "- " + bullet
+    literal_item = [r for r in block if marker in r]
+    if literal_item:
+        return False, (f"a list item's `- ` marker is drawn verbatim before {bullet!r}: the "
+                       "plain-text fast path ran over marked text, so the bullet glyph was never "
+                       f"substituted: {[r[:48] for r in literal_item]!r}")
+    # The glyph must sit on the row that carries the bullet text — the substitution is per-line, so a
+    # glyph elsewhere in the block is a different line's, not evidence for this one.
+    bullet_rows = [r for r in block if bullet in r]
+    if not any(MOCK_MARK_BULLET_GLYPH in r for r in bullet_rows):
+        return False, (f"no row carrying {bullet!r} carries the bullet glyph "
+                       f"{MOCK_MARK_BULLET_GLYPH!r}: the general path replaces a list marker with "
+                       f"that glyph, so its absence means the fast path drew the marker as prose: "
+                       f"{[r[:48] for r in bullet_rows]!r}")
+    return True, ""
+
+
 def check_task_list(raw_rows, items=MOCK_TASK_ITEMS):
     """Judge the RAW grid of an opened task panel for U7's claim. Returns `(ok, reason)`.
 
@@ -2757,6 +2880,69 @@ def self_test():
                 bad("a one-line reply must not pass a newline-indent rule")
         except NameError:
             bad("check_answer_newline_indent is not defined")
+        # ── #295/U8: a MARKDOWN answer took the general path, not the fast one ────────────────
+        # The value of this rule is that it can tell the two paths apart from a MONOCHROME grid, so
+        # the accept arm is the styled frame and each defect is rejected on its own.
+        md_ok = (
+            ["", _SPEAKER_JACK + " 00:00:00Z"]
+            + [_ANSWER_GUTTER + MOCK_REPLY.split("\n")[0]]
+            + [_ANSWER_GUTTER + MOCK_MARK_HEADING]
+            + [_ANSWER_GUTTER + MOCK_MARK_BULLET_GLYPH + " " + MOCK_MARK_BULLET]
+            + ["", "\u276f "]
+        )
+        try:
+            rc, why = check_markdown_answer(md_ok)
+            if rc:
+                ok("the markdown rule ACCEPTS a stripped heading and a bulleted item")
+            else:
+                bad(f"a correctly styled markdown answer must pass the rule: {why}")
+        except NameError:
+            bad("check_markdown_answer is not defined")
+        # Each negative arm isolates ONE defect. The two marker-verbatim arms are the ones that
+        # matter: they are the fast path having drawn a marker as prose, which is the exact failure
+        # this whole scenario exists to catch, and each names its own marker.
+        for name, rows in (
+            ("a heading marker drawn verbatim",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + "## " + MOCK_MARK_HEADING,
+              _ANSWER_GUTTER + MOCK_MARK_BULLET_GLYPH + " " + MOCK_MARK_BULLET, "", "\u276f "]),
+            ("a list marker drawn verbatim",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_MARK_HEADING,
+              _ANSWER_GUTTER + "- " + MOCK_MARK_BULLET, "", "\u276f "]),
+            ("no answer block at all",
+             ["", _SPEAKER_JACK + " 00:00:00Z", "", "\u276f "]),
+            ("the heading text never drawn",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_MARK_BULLET_GLYPH + " " + MOCK_MARK_BULLET, "", "\u276f "]),
+            ("the list-item text never drawn",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_MARK_HEADING, "", "\u276f "]),
+        ):
+            try:
+                if not check_markdown_answer(rows)[0]:
+                    ok(f"the markdown rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_markdown_answer is not defined")
+        # The two marker-verbatim arms must be DISTINGUISHABLE from each other and from a missing
+        # text arm: they send a reader to different places (the heading lexer vs. the list lexer).
+        try:
+            _, head_why = check_markdown_answer(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + "## " + MOCK_MARK_HEADING,
+                 _ANSWER_GUTTER + MOCK_MARK_BULLET_GLYPH + " " + MOCK_MARK_BULLET, "", "\u276f "])
+            _, list_why = check_markdown_answer(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + MOCK_MARK_HEADING,
+                 _ANSWER_GUTTER + "- " + MOCK_MARK_BULLET, "", "\u276f "])
+            if "heading's `##` marker" in head_why and "list item's `- ` marker" in list_why:
+                ok("the markdown rule names WHICH marker was drawn verbatim")
+            else:
+                bad(f"heading and list marker reasons must differ: {head_why!r} vs {list_why!r}")
+        except NameError:
+            bad("check_markdown_answer is not defined")
         # The #295/U7 task-list rule. Its value is the NEGATIVE arms: the words `task list` alone
         # are satisfied by a grid that shows a title over nothing, or the conversation frame with
         # the keypress ignored, so the accept arm is the measured panel and each defect is rejected
@@ -3124,10 +3310,62 @@ def self_test():
         ok("the newline-reply turn carries its own body, distinct from both neighbours")
     else:
         bad("the newline reply must serve a body neither the short nor the long turn serves")
-    if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME]):
+    if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME,
+                                             MOCK_REPLY_MARKED_NAME]):
         ok("every accepted --mock-reply name maps to a body the gateway can serve")
     else:
         bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
+
+    # The #295/U8 MARKDOWN scenario. Same failure mode as its two siblings — a name accepted,
+    # recorded, and never served — plus one of its own: a scenario that claims to exercise the
+    # general path while its text is marker-free, which would quietly re-prove the fast path.
+    marked_lines = MOCK_REPLY_MARKED.split("\n")
+    if len(marked_lines) > 1:
+        ok("the markdown reply spans several logical lines")
+    else:
+        bad(f"the markdown reply must carry interior newlines: {MOCK_REPLY_MARKED!r}")
+    over = [ln for ln in marked_lines if len(ln) > MOCK_REPLY_LINE_MAX]
+    if not over:
+        ok("no markdown-reply line reaches the per-line budget, so no row comes from a fold")
+    else:
+        bad(f"a markdown-reply line must stay under {MOCK_REPLY_LINE_MAX} chars so the fold "
+            f"cannot produce its rows: {over!r}")
+    if MOCK_REPLY_MARKED.startswith(MOCK_REPLY):
+        ok("the markdown reply leads with the mock's first token, so the submit settle still fires")
+    else:
+        bad(f"the markdown reply must start with {MOCK_REPLY!r} (the settle token): "
+            f"{MOCK_REPLY_MARKED[:24]!r}")
+    # It must actually carry BOTH markers, or the rule it feeds would pass on text that never took
+    # the general path — the one way this scenario can be worthless while looking correct.
+    if _has_markdown_marker(MOCK_REPLY_MARKED):
+        ok("the markdown reply trips the fast-path guard, so the general path really runs")
+    else:
+        bad("the markdown reply carries no marker, so it would take the plain-text fast path and "
+            "witness nothing about styling")
+    if ("## " + MOCK_MARK_HEADING) in MOCK_REPLY_MARKED and \
+            ("- " + MOCK_MARK_BULLET) in MOCK_REPLY_MARKED:
+        ok("the markdown reply carries both the heading and the list-item marker the rule reads")
+    else:
+        bad(f"the markdown reply must carry `## {MOCK_MARK_HEADING}` and `- {MOCK_MARK_BULLET}`: "
+            f"{MOCK_REPLY_MARKED!r}")
+    # And the two neighbours must NOT trip it, or their captures would stop being fast-path
+    # evidence the moment this scenario was added.
+    fast = [n for n, t in ((MOCK_REPLY_LONG_NAME, MOCK_REPLY_LONG),
+                           (MOCK_REPLY_LINES_NAME, MOCK_REPLY_LINES)) if _has_markdown_marker(t)]
+    if not fast:
+        ok("both earlier replies stay marker-free, so their grids remain fast-path evidence")
+    else:
+        bad(f"these scenarios must stay marker-free or their captures change meaning: {fast!r}")
+    # Distinct from every neighbour: a `marked` scenario serving an existing body would be a second
+    # name for a capture that already exists.
+    all_bodies = {MOCK_REPLY_LONG_NAME: _sse_body(MOCK_REPLY_LONG),
+                  MOCK_REPLY_LINES_NAME: _sse_body(MOCK_REPLY_LINES),
+                  MOCK_REPLY_MARKED_NAME: _sse_body(MOCK_REPLY_MARKED)}
+    if len(set(all_bodies.values())) == len(all_bodies) and \
+            set(all_bodies.values()).isdisjoint({_sse_body(MOCK_REPLY)}):
+        ok("the markdown turn carries its own body, distinct from every neighbour")
+    else:
+        bad("the markdown reply must serve a body no other scenario serves")
 
     # The #295/U1 STREAMED-REASONING scenario. The failure mode is the one every axis here guards:
     # a flag accepted, recorded in a manifest, and never actually served — a capture that claims to
