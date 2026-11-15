@@ -263,7 +263,7 @@ impl VectorStore {
     /// replaced or unreadable file. The caller keeps the hit (a recall that arrived and lost its
     /// text is visible; a hit silently dropped is not) and the failure is reported to the debug sink.
     #[must_use]
-    pub fn text(&self, chunk: &Chunk) -> Option<Cow<'_, str>> {
+    pub fn text<'a>(&self, chunk: &'a Chunk) -> Option<Cow<'a, str>> {
         match &chunk.text {
             ChunkText::Pending(text) | ChunkText::Resident(text) => Some(Cow::Borrowed(text)),
             ChunkText::OnDisk { off, len } => match read_range(&self.file, *off, *len) {
