@@ -1,0 +1,10 @@
+<BANNER>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+operator@jack ❯ fail this turn please
+[error] provider: provider transport error: HTTP 400 Bad Request: {"type": "error", "error": {"type": "invalid_request_error", "message": "the request was
+rejected by the parity fault scenario"}}
+[note] Press Ctrl-C again to exit
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+provider: provider transport error: HTTP 400 Bad Request: {"type": "error", "error": {"type": "invalid_request_error", "message": "the request was rejected by t
