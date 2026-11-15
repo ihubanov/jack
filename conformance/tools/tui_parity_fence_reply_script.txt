@@ -1,0 +1,34 @@
+# TUI #295/U8 keystroke script: an answer carrying a FENCED CODE BLOCK, so the general path runs and
+# the fence arm of `render_markdown_line` is exercised. Consumed by tui_parity_gate.py. One step per
+# line; '#' comments and blanks are ignored.
+#
+# WHY THIS SCRIPT: the marked script (`tui_parity_markdown_reply_script.txt`) drives a heading and a
+# list item, which both REWRITE a marker and keep the text in place. A fence is a different KIND of
+# marker: the general path DROPS both ``` markers, suppresses the inline rules over the body, and
+# draws each body line behind `CODE_INDENT` (`crates/jack-tui/src/tui.rs:102`, arm at `:5927-5946`).
+# So its evidence is an INDENT rather than a consumed marker, and it cannot be folded into the marked
+# scenario as a third line: that would let one claim pass for the other's reason.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply fence
+# --script conformance/tools/tui_parity_fence_reply_script.txt`. The manifest then says
+# `mock_reply: "fence"`, and such a capture refuses to diff against a `"marked"`, a `"lines"`, a
+# `"long"` or a default one — five distinct scenarios on one axis, exit 2 on a mismatch. The capture
+# belongs in its own chain directory (`capture-160x40-u8-fence/`).
+#
+# WHAT A GREEN MUST SHOW (judge the RAW grid): in the `submit` step the first contiguous `│ ` gutter
+# run after the first `[jack]` row carries the body token on a row indented EXACTLY `CODE_INDENT`
+# (two columns) past where an ordinary answer line sits, with NO ``` marker visible anywhere in the
+# block. A body at the ordinary column is the plain-text fast path having drawn the fence as three
+# prose lines; a visible ``` is the fence leaking into the render. Judge it with
+# `check_fence_answer`, which is self-tested in CI and reads its token and indent from the gate's own
+# `MOCK_FENCE_BODY` / `MOCK_CODE_INDENT` rather than copying them.
+#
+# The reply is a PLAIN fence on purpose: a language-named fence is syntax-highlighted, and a pty grid
+# carries no colour, so a highlighted body would be judged on geometry alone while the row claimed to
+# witness highlighting.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the fenced reply) -> ctrl-c.
+paint
+type show me the fenced answer
+submit
+ctrl-c

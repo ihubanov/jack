@@ -2236,6 +2236,7 @@ tui-parity:
         - "conformance/tools/tui_parity_long_reply_script.txt"
         - "conformance/tools/tui_parity_newline_reply_script.txt"
         - "conformance/tools/tui_parity_markdown_reply_script.txt"
+        - "conformance/tools/tui_parity_fence_reply_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
@@ -2245,6 +2246,8 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u8/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-marked/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8-fence/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8-quote/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
@@ -2854,6 +2857,143 @@ tui-parity:
       assert rc, "the markdown answer fails the U8 styling rule: " + why
       print("U8 MARKDOWN STYLING OK: heading marker stripped, list marker replaced by the bullet glyph")
       print("U8-MARKED CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
+    # --- #295/U8: the FENCED-CODE capture. A fence is the remaining marker whose transformation
+    # survives into a monochrome grid, and it is a different KIND of evidence from the heading and
+    # the list item above. Those two REWRITE a marker and keep the text in place, so their evidence
+    # is "the marker is gone". The general path instead DROPS both ``` markers, suppresses the inline
+    # rules over the body, and draws each body line behind `CODE_INDENT`
+    # (`crates/jack-tui/src/tui.rs:102`, fence arm `:5927-5946`, `code_line` `:6311-6318`). Its
+    # evidence is therefore an INDENT — so it needs its own scenario rather than a third line in the
+    # marked one, which would let one claim pass for the other's reason.
+    #
+    # A body drawn at the ordinary answer column is the plain-text fast path having treated the fence
+    # as three prose lines; a body drawn indented while a ``` is still visible is the inverse defect,
+    # a fence whose markers leaked into the render. Both are red below.
+    #
+    # The reply is a PLAIN fence with NO language on purpose: `code_line` syntax-highlights a
+    # language-named fence, and a pty grid carries no colour, so a highlighted body would be judged
+    # on geometry alone while the row claimed to witness highlighting.
+    #
+    # Its own chain directory for the same measured reason as its neighbours: the slice diff selects
+    # the newest `[0-9]*/` entry and `--diff` refuses a `mock_reply` mismatch at exit 2, so a `fence`
+    # entry inside another chain turns any newest-entry selection into a red for the scenario rather
+    # than for the render.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_fence_reply_script.txt
+      --mock-reply fence --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-fence"'
+    # The determinism precondition every chain here shares: the same binary captured twice must be
+    # byte-identical, or a before/after row diff is measuring capture noise.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_fence_reply_script.txt --mock-reply fence
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-fence (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u8-fence/capture-b" | tee /tmp/capture-repro-u8-fence.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-fence.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-fence.txt'
+    # The U8-fence witness, asserted on the RAW RECORDED GRID and delegated to the gate's own named,
+    # self-tested rule `check_fence_answer` rather than restated inline — so the shape CI enforces
+    # and the shape `--self-test` proves cannot drift apart. The rule reads its body token and its
+    # indent from `gate.MOCK_FENCE_BODY` / `gate.MOCK_CODE_INDENT`, so this payload cannot drift from
+    # the text the mock serves nor from `CODE_INDENT` either.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the measured reason the U6/U7/U8 blocks record above: a
+    # `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the payload
+    # would swallow every statement after it and leave a green job that asserted nothing. This
+    # payload therefore carries no `#` at all; the commentary lives in the YAML above it.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
+      d="artifacts/tui-capture-u8-fence/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="fence", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the fence indent cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_fence_answer(rows)
+      assert rc, "the fenced answer fails the U8 indent rule: " + why
+      print("U8 FENCE INDENT OK: body drawn behind CODE_INDENT, both fence markers dropped")
+      print("U8-FENCE CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
+    # --- #295/U8: the BLOCK-QUOTE capture. The last block construct the U8 provenance rows list as
+    # uncovered. It needs its own chain because a quote is a third kind of marker transformation:
+    # `marked` REWRITES a marker (a heading drops `##`, a list item swaps `- ` for `• `) and `fence`
+    # DROPS both ``` while indenting the body, whereas a quote KEEPS a glyph for the marker and draws
+    # it in front of the text. `--diff` refuses a `mock_reply` mismatch at exit 2, so a `quote`
+    # entry inside another chain would turn any newest-entry selection into a red for the scenario.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_quote_reply_script.txt
+      --mock-reply quote --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-quote"'
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_quote_reply_script.txt --mock-reply quote
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-quote (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u8-quote/capture-b" | tee /tmp/capture-repro-u8-quote.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-quote.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-quote.txt'
+    # The U8-quote witness, asserted on the RAW RECORDED GRID and delegated to the gate's own named,
+    # self-tested rule `check_quote_answer` rather than restated inline, so the shape CI enforces and
+    # the shape `--self-test` proves cannot drift apart. The rule reads its body token and lead-in
+    # from `gate.MOCK_QUOTE_BODY` / `gate.MOCK_QUOTE_LEADIN`, so this payload cannot drift from the
+    # text the mock serves nor from the glyph the renderer synthesises.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the measured reason the U6/U7/U8-fence blocks record: a
+    # `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the payload
+    # would swallow every statement after it and leave a green job that asserted nothing. This
+    # payload therefore carries no `#` at all; the commentary lives in the YAML above it.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
+      d="artifacts/tui-capture-u8-quote/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="quote", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the quote lead-in cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_quote_answer(rows)
+      assert rc, "the quoted answer fails the U8 lead-in rule: " + why
+      print("U8 QUOTE LEAD-IN OK: marker stripped and replaced by the lead-in glyph, no marker drawn")
+      print("U8-QUOTE CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
     # --- #295/U7: the TASK-LIST capture. No existing chain can witness it: the greeting chain
     # and the U6 chain make no `TodoWrite` call, and the U8 chains answer with reply TEXT. The
     # task panel is fed from a call's ARGUMENTS (`capture_tasks`, crates/jack-tui/src/tui.rs) and
