@@ -2885,6 +2885,17 @@ def main(argv):
         # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
         # SSE body a judge POST cannot parse) refuses at once and fails open to None.
         "JACK_JUDGE_URL": "http://127.0.0.1:9",
+        # And SWITCH THE VERIFICATION GATE OFF, which is a SEPARATE consequence of the same fact.
+        # The judge above is deliberately unreachable, and since #445 an unavailable judge is NOT a
+        # pass: it BLOCKS the tool-free turn once, injects a META correction turn, retries
+        # non-streaming, then ends the turn as `StopGatePrevented`. Measured on !1440 (job 237799):
+        # the submit grid drew the whole turn TWICE (`▸ thought 0s` / `[jack]` / `│ PARITYOK`,
+        # twice) and closed with `the turn was ended by the verification gate (it blocked the turn
+        # twice)` — so a capture was measuring the GATE, not the renderer. `crates/jack-cli/tests/
+        # tui_pty.rs:1111` pins the same value in its fork env for the same reason. Safe for the
+        # oracle: `project_post_turn` compares only `prompt_in_transcript`/`composer_cleared`, and
+        # no committed `parity/` baseline carries a gate row.
+        "JACK_VERIFY_GATE": "0",
         # #321: both render pins travel as ONE set — see `PINNED_RENDER_ENV`. Jack's
         # `[jack] HH:MM:SSZ` header reads the wall clock once per message and the status row's
         # spinner frame is `elapsed_ms / 120`, so a clock-only pin still depends on WHEN the frame
