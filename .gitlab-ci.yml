@@ -2546,6 +2546,21 @@ tui-parity:
     # above: a `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the
     # payload becomes a comment that swallows every statement after it — a green job asserting
     # nothing. A literal block keeps real newlines.
+    #
+    # AND THE PAYLOAD MUST CARRY NO APOSTROPHE. It is wrapped in `python -c '…'`, so a single `'`
+    # inside it CLOSES the shell string: everything after it becomes shell words and the truncated
+    # payload runs on its own. Measured on pipeline 10128 job 238074, a comment reading "U4's two
+    # claims…" ended the string right there and the job died with
+    # `IndexError: list index out of range` on the earlier `sys.argv[1]` line — a real red for a
+    # prose reason. Explanatory prose therefore goes HERE, above the block, never inside it.
+    #
+    # U4 rides on this same sidecar, and that is deliberate rather than convenient. Its two claims
+    # are about the SETTLED bottom chrome (`default permissions` on the composer row,
+    # `shift+⇥ mode` in the idle hint), which this script reaches because it ends on `ctrl-c` after
+    # the turn settles. The greeting chain cannot carry this witness: it is the chain whose
+    # committed latest grid records the verification-gate retry, so it is not a trustworthy settled
+    # frame. A second script would add a whole capture chain to assert two rows this one already
+    # draws, so the rule is applied here instead.
     - |
       /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
       d="artifacts/tui-capture-u1/capture"
@@ -2565,13 +2580,6 @@ tui-parity:
       assert rows, "submit.raw.txt is empty"
       rc,why=gate.check_reasoning_collapsed(rows)
       assert rc, "the reasoning block fails the U1 collapse rule: " + why
-      # #295/U4 rides on the same RAW sidecar, and that is deliberate rather than convenient. U4's
-      # two claims are about the SETTLED bottom chrome (`default permissions` on the composer row,
-      # `shift+\u21e5 mode` in the idle hint), which the U1 script reaches because it ends on
-      # `ctrl-c` after the turn settles. The greeting chain cannot carry this witness: it is the
-      # chain whose committed latest grid records the verification-gate retry, so it is not a
-      # trustworthy settled frame. A second script would add a whole capture chain to assert two
-      # rows that this one already draws, so the rule is applied here instead.
       rc,why=gate.check_footer_names_mode(rows)
       assert rc, "the bottom chrome fails the U4 footer rule: " + why
       print("U4 BOTTOM CHROME OK: worded chip + live mode-cycle hint")
