@@ -1813,7 +1813,11 @@ squire-stub-gate:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-cli/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
+    # `crates/jack-mcp/**/*` is included because this gate drives the shipped binary through the
+    # stdio MCP transport, which lives there: a change to that transport can break every arm here
+    # without touching `jack-cli`. Without the path, a dead-child regression in the transport — the
+    # #309 hang this row was narrowed to expose — would go ungraded by the only job that watches it.
+    - changes: ["crates/jack-cli/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
   script:
     - python3 --version
     # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
