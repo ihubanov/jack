@@ -1,0 +1,19 @@
+{
+  "raw_steps": true,
+  "window": [
+    160,
+    40
+  ],
+  "script": [
+    "paint",
+    "type show me the task list",
+    "submit",
+    "key ctrl-t",
+    "ctrl-c"
+  ],
+  "oracle": "/builds/dreamteam/jack/target/debug/jack",
+  "oracle_exited_on_ctrl_c": false,
+  "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
+  "capture_label": "CI pipeline 10080 job 236085 sha 30f6e27accbb50b606f9f16bfea846153b29de4f u7",
+  "mock_tool": "TodoWrite"
+}
