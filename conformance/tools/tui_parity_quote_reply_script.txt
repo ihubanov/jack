@@ -1,0 +1,38 @@
+# TUI #295/U8 keystroke script: an answer carrying a BLOCK QUOTE, so the GENERAL render path runs.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A SIXTH SCRIPT: the `marked` script covers the two markers that REWRITE themselves (a heading
+# drops its `##`, a list item swaps `- ` for `• `), and the `fence` script covers the marker that
+# DISAPPEARS while its body moves inward. A block quote is the third kind of transformation, and it
+# was the last block construct `docs/provenance/tui/295-u8-*` still listed as uncovered: the marker
+# is neither rewritten nor dropped — it is REPLACED BY A GLYPH, drawn in front of the text.
+#
+# THE HAZARD THIS SCENARIO EXISTS TO NAME: `blockquote_text` strips the `>` and the general path
+# synthesises a `│ ` lead-in (`crates/jack-tui/src/tui.rs:6005-6013`, `:6349-6353`). That lead-in is
+# BYTE-FOR-BYTE the answer gutter `│ ` the reply block already opens with. So the quoted row carries
+# a doubled `│ │ ` at its start, and any rule that counted gutter runs — or that measured "columns
+# past the gutter" the way `check_fence_answer` legitimately does — would read a quoted row as an
+# ordinary answer line, or land it on the same column a fence body occupies. The quote is therefore
+# the one shape where the gutter arithmetic is AMBIGUOUS, which is exactly why it needs its own rule
+# rather than a column assertion.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply quote
+# --script conformance/tools/tui_parity_quote_reply_script.txt`. The manifest then says
+# `mock_reply: "quote"`, and such a capture refuses to diff against a `"long"`, `"lines"`, `"marked"`,
+# `"fence"` or default (absent) one — five distinct scenarios on one axis, exit 2 on a mismatch. The
+# capture belongs in its own chain directory (`capture-160x40-u8-quote/`) for the reason the `lines`
+# README gives: one chain carries one scenario, and the slice diff selects the newest `[0-9]*/` entry.
+#
+# WHAT A GREEN MUST SHOW (judge the RAW grid, not only the diff): in the `submit` step the row
+# carrying `QUOTEBODY` opens with the answer gutter IMMEDIATELY FOLLOWED BY a second `│ ` lead-in,
+# and no row in the block shows a `>` marker. A grid showing `> QUOTEBODY` is the fast path having
+# drawn the marker as prose; a grid showing `QUOTEBODY` with no lead-in is the marker consumed but
+# the glyph never synthesised. Both are red. Judge it with `check_quote_answer`, which is self-tested
+# in CI and reads its text from the gate's own `MOCK_QUOTE_BODY` / `MOCK_QUOTE_LEADIN` rather than
+# copying it.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the quoted reply) -> ctrl-c.
+paint
+type show me the quoted answer
+submit
+ctrl-c
