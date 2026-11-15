@@ -1,0 +1,54 @@
+# TUI #295/U3 keystroke script: a turn that FAILS, so the status row must say WHY.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY THIS SCRIPT: every other answer script drives a turn that ENDS NORMALLY, so every grid the
+# parity harness has ever recorded draws a finished turn and is structurally silent about the
+# failure path. `--mock-fault` answers every model call with the gateway's 400 error, which walks
+# `TurnOutcome::failure_detail` (crates/jack-core/src/stop.rs) and lands its sentence on
+# `UiEvent::TurnFinished.detail`. The status-row handler resolves `detail` FIRST and only then falls
+# back to `StopReason::footer()`, whose Error arm is the generic `failed`
+# (crates/jack-tui/src/lib.rs:136) -- so the defect this scenario names is exactly "the generic
+# `failed` drawn where a cause should be".
+#
+# WHAT MAKES A FAULT SCRIPT DIFFERENT -- read this before editing the step list. The reply NEVER
+# STREAMS: the fault body refuses the call, so no assistant text is ever painted. The harness
+# normally settles the `submit` step on `PARITYOK` appearing in the grid, and that predicate can
+# never become true here. It is not merely unlikely -- `MOCK_FAULT_BODY` is built from an error
+# shape that carries no reply token at all, and `--self-test` asserts that separation, so a capture
+# that waited on `PARITYOK` would burn the whole `turn_wait` on every run and then snapshot whatever
+# the idle timer happened to catch. The harness therefore waits on the FAILURE ITSELF (the `[error]`
+# notice the turn emits when it ends in the provider arm) when the fault axis is active. The turn is
+# WAITED OUT, never timed: a fixed sleep would snapshot a grid mid-turn.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-fault
+# --script conformance/tools/tui_parity_fault_script.txt`. The manifest then says `mock_fault:
+# "400"`, and such a capture refuses to diff against a capture without that key -- `--diff` exits 2
+# on a `mock_fault` mismatch, so a failed-turn grid can never be paired with a successful one as a
+# before/after. The capture belongs in its own chain directory
+# (`capture-160x40-u3-fault/`).
+#
+# `--mock-fault` is a CAPTURE input: it requires `--record`, and it conflicts with `--mock-reply`,
+# `--mock-thinking` and `--mock-tool`, because a turn that fails on its first call can never serve
+# any of them. The gate refuses those combinations explicitly rather than recording a grid whose
+# content axis is a lie.
+#
+# 400 AND NOT 504, deliberately: `is_transient_error` (crates/jack-core/src/agent.rs) retries only
+# 502/503/504, so a 504 would drag the retry ladder's attempt count into every grid and make the
+# capture measure the backoff as much as the failure. A 400 fails on the FIRST call, so the grid
+# shows one failure and one cause.
+#
+# WHAT A GREEN MUST SHOW (judge the RAW grid, not the normalised one): the turn fails and the cause
+# is DRAWN -- the sentence naming the provider's 400, not a bare `failed`. Judge it with
+# `check_fail_reason`, which is self-tested in CI and reads its sentinel from the gate's own
+# `MOCK_FAULT_SENTINEL` rather than copying the wording.
+#
+# The RAW sidecar (`submit.raw.txt`) and not the normalised capture, for the reason the U8-para
+# chain gives: the judge compares the CAUSE against the STATUS ROW and against the transcript notice
+# region, and normalisation re-shapes precisely those rows. A truncated cause -- rule (3)'s case --
+# is a property of the raw 160-column grid and is erased by normalisation.
+#
+# Steps: paint -> type a prompt -> submit (the turn fails against the mock gateway) -> ctrl-c.
+paint
+type fail this turn please
+submit
+ctrl-c

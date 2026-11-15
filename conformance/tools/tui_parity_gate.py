@@ -367,10 +367,25 @@ MOCK_THINKING_NAME = "streamed"
 # text must not contain the reply token the harness settles on (`PARITYOK`) or a capture could
 # satisfy its settle predicate against a FAILED turn.
 MOCK_FAULT_CODE = 400
+# The SENTINEL the U3 rule hands to `check_fail_reason`: a distinctive slice of the fault body's
+# `message`, and the ONE phrase the rule asserts is actually DRAWN. Harness-owned for the same
+# reason `PARITYOK` / `MOCK_MARK_HEADING` are — the text the mock SERVES and the text the rule
+# REQUIRES are the same constant, so neither can drift from the other. The body below is built from
+# this constant, so a capture whose grid draws the cause at all draws this phrase.
+#
+# It is deliberately DISTINCTIVE rather than a fragment of the error template (`error`, `400`,
+# `invalid_request`): a rule that accepted any of those would pass on the template alone, which is
+# the vacuous shape this scenario exists to refuse.
+#
+# IF A REAL GRID EVER SHOWS THE DECODER TRANSFORMS THIS TEXT, the correct fix is to change this
+# constant to what the grid actually draws. It is NEVER correct to weaken the rule into "some error
+# text appears" — the row's whole claim is that the operator reads the CAUSE, not that a cause
+# exists somewhere in the buffer.
+MOCK_FAULT_SENTINEL = "rejected by the parity fault scenario"
 MOCK_FAULT_BODY = json.dumps({
     "type": "error",
     "error": {"type": "invalid_request_error",
-              "message": "the request was rejected by the parity fault scenario"},
+              "message": "the request was " + MOCK_FAULT_SENTINEL},
 }).encode()
 # The value recorded in the manifest for `--mock-fault`. A NAME for the same reason
 # `MOCK_THINKING_NAME` is one: it prints like its neighbours in a `--diff` refusal, and a future
@@ -983,7 +998,7 @@ def _utf8_stream_decoder():
 
 
 def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-                settled_outcome_label=None):
+                settled_outcome_label=None, fault=False):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -1076,7 +1091,18 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             os.write(fd, b"\r")
             # Wait for the deterministic mock reply to land, so the post-turn grid is settled
             # rather than caught mid-stream (the timing-dependent divergence).
-            wait_for(lambda g: MOCK_REPLY in g, turn_wait)
+            #
+            # #295/U3: but a FAILED turn streams no reply at all — the fault axis refuses every
+            # model call, and `MOCK_FAULT_BODY` is deliberately built so it never carries
+            # `MOCK_REPLY`. So on the fault axis this predicate can never become true: waiting on
+            # it would burn the whole `turn_wait` on every capture and then snapshot whatever the
+            # idle timer happened to catch. The right signal is the FAILURE itself — the `[error]`
+            # notice the turn emits when it ends in the provider arm — so the settle stays
+            # STATE-based, which is the same correction #421 made for the working row.
+            if fault:
+                wait_for(lambda g: _FAIL_NOTICE in g, turn_wait)
+            else:
+                wait_for(lambda g: MOCK_REPLY in g, turn_wait)
             # #421: the reply TEXT is not the end of the turn. Until the in-flight row is gone a
             # later Ctrl-C is consumed as an INTERRUPT (no `[note]`), so a quiet window alone is
             # not enough: the frame can be silent, match after normalisation (both states mask to
@@ -1147,7 +1173,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
 
 
 def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows,
-          settled_outcome_label=None):
+          settled_outcome_label=None, fault=False):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
@@ -1155,7 +1181,7 @@ def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, c
     for attempt in range(attempts):
         snaps, exited, raw, painted = _drive_once(
             cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-            settled_outcome_label=settled_outcome_label)
+            settled_outcome_label=settled_outcome_label, fault=fault)
         last = (snaps, exited, raw, painted)
         if painted or attempt == attempts - 1:
             return last
@@ -1423,6 +1449,25 @@ _THOUGHT_EXPANDED = "  \u22ef "
 _MODE_CHIP_LABEL = "default permissions"
 _MODE_CHIP_BARE = "default"
 _FOOTER_MODE_KEY = "shift+\u21e5 mode"
+# #295/U3: the FAILED TURN's one-line cause. `StopReason::footer()`'s Error arm is the generic
+# `failed` (`crates/jack-tui/src/lib.rs:136`); the cause that must REPLACE it is
+# `provider_failure_detail`'s sentence (`crates/jack-core/src/agent.rs:6643`, `provider: {err}`),
+# drawn with no prefix on the status row and with an `[error] ` prefix in the transcript.
+#
+# The STATUS ROW is the LAST row of the frame — the layout's final `Constraint::Length(1)` chunk
+# (`crates/jack-tui/src/tui.rs:4494`) — measured: row 39 of
+# `capture-160x40-u6/002-main-g3caea861/submit.raw.txt` carries the §10.2 gate sentence.
+#
+# The transcript NOTICE (`[error] ` from `UiEvent::Error`, `tui.rs:6975`) and its WRAP CONTINUATION
+# rows are the rest of the region: at 160 columns the sentence is ~183 characters, so the transcript
+# (a wrapping `Paragraph`) is the only place a full one is painted, while the one-row status row
+# clips at the pane edge. Both belong to the cause, so both are judged — and neither may be confused
+# with the VERDICT, which is what the status row must not be reduced to.
+_FAIL_NOTICE = "[error]"
+# A prefix of the sentinel this long is a cause CLIPPED past the pane rather than a coincidence.
+# Read against `MOCK_FAULT_SENTINEL`, so the probe is the served phrase's own opening words
+# (`rejected by …`), not generic prose any row could carry.
+_FAULT_MIN_PREFIX = 12
 # #295/U5: the defect is a title fused into a RULE, which drew as `jack──────…` — the transcript's
 # top border carrying the session header. A rule row is a run of U+2500; the identity header is the
 # `jack · …` line. They must never meet: not on the same row, and not on adjacent rows, because the
@@ -1579,6 +1624,110 @@ def check_footer_names_mode(raw_rows):
         return False, (f"no row carries the mode-cycle hint {_FOOTER_MODE_KEY!r}: the idle footer "
                        "must advertise the live key that makes the chip actionable")
     return True, ""
+
+
+def check_fail_reason(raw_rows, sentinel=MOCK_FAULT_SENTINEL, verdict="failed"):
+    """Judge the RAW grid of a FAILED turn for U3's claim. Returns `(ok, reason)`.
+
+    U3's claim is that a turn which did not end normally says WHY, and that the CAUSE REPLACES the
+    bare verdict rather than sitting beside it. Both halves are judged, because either one alone is
+    satisfiable by a render that leaves the operator no better off:
+
+      * the cause (`sentinel`) must be DRAWN somewhere the operator reads; and
+      * the bare verdict (`verdict`) must NOT be the failure text.
+
+    The defect this rule exists to catch is precisely the generic `failed` drawn where a cause
+    should be: the status-row handler resolves `detail` FIRST and only then falls back to
+    `StopReason::footer()` (`crates/jack-tui/src/tui.rs:6988-6993`), so a bare verdict on a turn
+    that carried a cause means the detail never arrived — the pre-fix shape `#290` measured.
+
+    REGION. The cause can be painted at two depths, and both are read (see `_FAIL_NOTICE` for the
+    measured geometry): the TRANSCRIPT notice rows (`[error] …` and its wrap continuations) and the
+    STATUS ROW, the frame's LAST laid-out row. A rule reading only one of them would either miss a
+    cause the operator can read from the status row or red on a cause the transcript legitimately
+    carries in preference.
+
+    Each refusal names its own cause, because they send a reader to different places:
+      1. no failed-turn row drawn at all — the capture cannot witness U3;
+      2. the bare verdict drawn as the failure text with no cause — the pre-fix DEFECT, and the arm
+         that earns this rule;
+      3. the cause drawn but CLIPPED past the pane — a cause the operator cannot read is not a
+         cause;
+      4. the sentinel absent entirely — a failure was named, but not this one.
+
+    `sentinel` and `verdict` default to the gate's own constants so the self-test, the CI witness
+    and the mock cannot drift; `verdict` is a default rather than a harness constant because it is
+    the renderer's own word (`StopReason::footer`), not text the mock serves.
+    """
+    # The transcript half of the region. A short notice (`[error] provider: …`, one rendered row)
+    # is short because the status row can carry it; a LONG one WRAPS, so its continuations are the
+    # rows after it that are neither the next notice nor the frame's bottom chrome (a blank row or
+    # a rule ends the pane). A continuation is a separate ROW, so the sentence is not contiguous in
+    # any single one — see the join below.
+    notice_rows = []
+    for i, row in enumerate(raw_rows):
+        if not row.startswith(_FAIL_NOTICE):
+            continue
+        notice_rows.append(i)
+        for j in range(i + 1, len(raw_rows)):
+            nxt = raw_rows[j]
+            if not nxt.strip() or nxt.startswith("[") or _is_rule_row(nxt):
+                break
+            notice_rows.append(j)
+    # The status row: the LAST laid-out row (`tui.rs:4494`), which raw rows keep even when blank.
+    status = raw_rows[-1].strip() if raw_rows else ""
+    status_rows = [len(raw_rows) - 1] if status else []
+
+    # JOIN the region before matching, and on this specific fact: `Paragraph::wrap` breaks at WORD
+    # boundaries, so a cause wrapped past the pane edge ends one row and resumes on the next with no
+    # characters lost and no marker to say so. A rule that searched rows one at a time would report
+    # that WRAP as a truncation — the exact false red `_FAULT_MIN_PREFIX` exists to avoid — because
+    # the sentinel would straddle two rows and match in neither. Collapsing the whitespace run to a
+    # single space reconstructs the phrase the moment the break landed on a space, and a genuine
+    # CLIP still fails to reconstruct it because its tail is simply not on screen.
+    def _join(idx):
+        return " ".join(" ".join(raw_rows[i] for i in idx).split())
+
+    notice_text = _join(notice_rows)
+    status_text = _join(status_rows)
+    if not notice_text and not status_text:
+        # (1) No failed-turn row at all: neither depth of the region was painted.
+        return False, ("no failed-turn row in the RAW grid: neither a transcript "
+                       f"{_FAIL_NOTICE!r} notice nor a status row was drawn, so this capture "
+                       "cannot witness U3")
+
+    def _drawn(text):
+        return bool(text) and sentinel in text
+
+    # (2) The bare verdict as the failure text — the pre-fix defect, and the arm that earns this
+    # rule. Compared against the status row's WHOLE text (`status == verdict`), not a substring:
+    # the defect is the generic `failed` drawn INSTEAD of the cause, and a substring test would
+    # also fire on a legitimate cause sentence containing the word (measured risk: the provider's
+    # own prose is not ours to constrain). `StopReason::footer()`'s Error arm IS that one word.
+    if status_text == verdict:
+        if _drawn(notice_text):
+            return False, (f"the status row is the bare verdict {verdict!r} while the cause sits "
+                           f"in the transcript: the cause must REPLACE the verdict on the row that "
+                           "ends the turn, not sit beside it where the operator must scroll")
+        return False, (f"the status row is the bare verdict {verdict!r} and no row carries the "
+                       f"cause ({sentinel!r}): the failure was reported as a verdict WORD, which "
+                       "is the defect U3 fixed — the cause must replace it")
+
+    if _drawn(status_text) or _drawn(notice_text):
+        return True, ""
+
+    # (3) The cause drawn but CLIPPED past the pane. A real cause cut off at the edge leaves its
+    # OPENING WORDS on screen and its tail gone; that is a row-budget problem, and reporting it as
+    # "absent" would send a reader to the capture instead of to the width.
+    probe = sentinel[:_FAULT_MIN_PREFIX]
+    if probe and (probe in notice_text or probe in status_text):
+        return False, (f"the failed-turn rows carry the cause's opening words ({probe!r}) but not "
+                       f"the whole sentinel ({sentinel!r}): the cause is TRUNCATED past the pane, "
+                       "so the operator cannot read why the turn failed")
+
+    # (4) Absent entirely: a failure WAS drawn, just not this one's cause.
+    return False, (f"no row carries the cause {sentinel!r}: a failure was drawn, but not the "
+                   "cause of THIS one, so the capture does not witness U3's reason")
 
 
 def check_answer_newline_indent(raw_rows, sentinels):
@@ -3136,6 +3285,123 @@ def self_test():
                     f"{absent_why!r}")
         except NameError:
             bad("check_footer_names_mode is not defined")
+        # ── #295/U3: a FAILED turn draws the CAUSE, not a bare verdict ────────────────────────
+        # The POSITIVE frame is the shape a settled capture draws, with the cause on the frame's
+        # LAST row — the status chunk (`tui.rs:4494`), which is where row 39 of the committed
+        # `capture-160x40-u6/002-main-g3caea861/submit.raw.txt` carries the §10.2 sentence. The
+        # sentinel is spliced from the gate's own constant, so this arm cannot pass against text
+        # the mock does not serve.
+        u3_ok = [
+            "operator@jack \u276f hello world",
+            _SPEAKER_JACK + " 00:00:00Z",
+            "\u2500" * 40,
+            "\u276f ",
+            "\u2500" * 40,
+            "provider: HTTP " + str(MOCK_FAULT_CODE) + " Bad Request: "
+            + MOCK_FAULT_SENTINEL,
+        ]
+        try:
+            rc, why = check_fail_reason(u3_ok)
+            if rc:
+                ok("the failure rule ACCEPTS a status row carrying the provider's cause")
+            else:
+                bad(f"a failed turn whose status row names the cause must pass the rule: {why}")
+        except NameError:
+            bad("check_fail_reason is not defined")
+        # The cause may instead sit in the TRANSCRIPT notice (`[error] ` from `UiEvent::Error`),
+        # because at 160 columns the sentence is ~183 characters and only the wrapping transcript
+        # paints it whole. An accept arm for that depth is load-bearing: without it the rule could
+        # be reading the status row only, and would red on a correct render.
+        u3_notice_ok = [
+            "operator@jack \u276f hello world",
+            "[error] provider: HTTP " + str(MOCK_FAULT_CODE) + " Bad Request: "
+            + MOCK_FAULT_SENTINEL,
+            "the rest of the wrapped cause",
+            "",
+            _SPEAKER_JACK + " 00:00:00Z",
+            "\u2500" * 40,
+            "\u276f ",
+            "\u2500" * 40,
+            _MODE_CHIP_BARE + " permissions",
+        ]
+        try:
+            rc, why = check_fail_reason(u3_notice_ok)
+            if rc:
+                ok("the failure rule ACCEPTS a cause painted in the transcript notice")
+            else:
+                bad(f"a cause carried by the `[error]` notice must pass the rule: {why}")
+        except NameError:
+            bad("check_fail_reason is not defined")
+        # Each negative arm isolates ONE defect, and each names its own cause, because they send a
+        # reader to different places. The bare-verdict arm is the one that earns the rule: it IS
+        # the pre-fix shape — `StopReason::footer()`'s Error arm, the generic `failed`, drawn where
+        # `TurnOutcome::failure_detail` should have put the cause.
+        for name, rows in (
+            ("the bare verdict with no cause",
+             ["operator@jack \u276f hi", _SPEAKER_JACK + " 00:00:00Z", "\u276f ", "failed"]),
+            ("no failed-turn row at all",
+             ["operator@jack \u276f hi", _SPEAKER_JACK + " 00:00:00Z", "\u2502 PARITYOK", ""]),
+            # The clipping arm's row must carry MORE than the probe (`_FAULT_MIN_PREFIX`) and LESS
+            # than the sentinel — that gap is the whole shape. `[:20]` sits inside it by the
+            # length invariant asserted below, so this frame is derived, not a lucky paste.
+            ("the cause truncated past the pane",
+             ["operator@jack \u276f hi", "[error] provider: HTTP 400 " + MOCK_FAULT_SENTINEL[:20],
+              "", "\u276f "]),
+            ("a failure named, but a different one",
+             ["operator@jack \u276f hi", "[error] provider: connection refused", "", "\u276f "]),
+            ("the verdict kept beside a cause held elsewhere",
+             ["[error] provider: " + MOCK_FAULT_SENTINEL, "", "\u276f ", "failed"]),
+        ):
+            try:
+                if not check_fail_reason(rows)[0]:
+                    ok(f"the failure rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_fail_reason is not defined")
+        # The four causes must be DISTINGUISHABLE, not merely "rejected": a rule reporting the
+        # generic reason for the bare-verdict shape would send a reader to the capture when the
+        # defect is in the detail path, which is the case this whole row exists for.
+        try:
+            _, bare_why = check_fail_reason(
+                ["[jack] 00:00:00Z", "\u276f ", "failed"])
+            _, clip_why = check_fail_reason(
+                ["[error] provider: " + MOCK_FAULT_SENTINEL[:20], "", "\u276f "])
+            _, absent_why = check_fail_reason(
+                ["[error] provider: connection refused", "", "\u276f "])
+            _, absentrow_why = check_fail_reason(
+                ["[jack] 00:00:00Z", "\u2502 PARITYOK", ""])
+            if ("bare verdict" in bare_why and "TRUNCATED" in clip_why
+                    and "cannot witness U3" in absentrow_why
+                    and "bare verdict" not in absent_why):
+                ok("the failure rule tells a bare verdict, a truncation and an absent cause apart")
+            else:
+                bad(f"the failure refusals must name different causes: {bare_why!r} vs "
+                    f"{clip_why!r} vs {absent_why!r} vs {absentrow_why!r}")
+        except NameError:
+            bad("check_fail_reason is not defined")
+        # The rule reads its whole case from the SERVED text, so it must be sensitive to the
+        # constant the mock actually delivers: the probe a truncated cause is caught by is a
+        # prefix of `MOCK_FAULT_SENTINEL`, and the body must really carry that phrase. This mirrors
+        # the existing fault arms (`MOCK_FAULT_CODE`, the reply-token check, the error shape)
+        # rather than restating them — what it adds is the tie between the judge and the BODY.
+        try:
+            served = json.loads(MOCK_FAULT_BODY.decode())["error"]["message"]
+            if MOCK_FAULT_SENTINEL in served:
+                ok("the failure sentinel is a slice of the message the fault body really serves")
+            else:
+                bad(f"the sentinel {MOCK_FAULT_SENTINEL!r} is not in the served message "
+                    f"{served!r}: the judge would assert text no capture can draw")
+        except (ValueError, KeyError, TypeError):
+            bad("the fault body is not the error shape the sentinel arm reads")
+        # And the sentinel must be long enough for the truncation probe to mean anything: a
+        # one-word sentinel would make `[:12]` the whole phrase, so a CLIPPED cause would read as
+        # a drawn one and arm (3) would be dead code.
+        if len(MOCK_FAULT_SENTINEL) > _FAULT_MIN_PREFIX * 2:
+            ok("the failure sentinel is long enough that a clipped cause cannot pass as drawn")
+        else:
+            bad(f"the sentinel ({len(MOCK_FAULT_SENTINEL)} chars) must exceed twice the probe "
+                f"({_FAULT_MIN_PREFIX}), or the truncation arm cannot fire")
         # ── #295/U5: no header text fused into a rule ─────────────────────────────────────────
         # The POSITIVE shape is the one the committed grid draws: the header, a BLANK gap, then the
         # composer rule. `_RULE_CHAR` is repeated rather than pasted so the arm reads as a shape.
@@ -4655,7 +4921,7 @@ def main(argv):
         # such gate and keeps the plain idle-composer settle.
         jack_snaps, jack_exited, jack_raw, jack_painted = drive(
             jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
-            cols, rows, settled_outcome_label=_STOP_GATE_PREVENTED)
+            cols, rows, settled_outcome_label=_STOP_GATE_PREVENTED, fault=bool(mock_fault))
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
