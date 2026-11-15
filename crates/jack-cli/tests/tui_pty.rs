@@ -10080,6 +10080,29 @@ fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
         "the background agent's shell (pid {child_pid}) was already gone at ^K — nothing to bind"
     );
 
+    // #295 U4: the count the operator reads while that child is detached. `push_background_tasks`
+    // (`status.rs:618`) draws ` · 1 background task` and returns early at `0`, so a row without it
+    // means the registry never counted the child. This is the pty-side witness the provenance
+    // recorded as missing — it needed REGISTERED WORK, and `agent_call`'s `run_in_background: true`
+    // (`:6443`) is exactly that. Same squash as the monitor count in `accept_431`: the pty's cursor
+    // escapes place the words without literal spaces (`1backgroundtask`).
+    let counted = sess.wait_until(|s| {
+        let squashed: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("1backgroundtask")
+    });
+    assert!(
+        counted,
+        "the footer never counted the detached background agent (#295 U4) — the registry's live \
+         count must reach the status row as ` · 1 background task` while the shell is running. \
+         status row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
     // The literal control byte, through the pty: `Ctrl-K`.
     sess.send(&[0x0b]);
 
