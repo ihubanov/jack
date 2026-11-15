@@ -3743,11 +3743,11 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
                       // against THIS, not against when the row was first observed, so "under 30 s"
                       // is a wall-clock fact about the turn rather than a guess.
     let started_at = std::time::Instant::now();
-                      // Let the turn actually be in-flight so the interrupt exercises the STREAMING path (§9.5),
-                      // not an idle keypress — by a BOUNDED WAIT on the OBSERVABLE commit of the submitted turn
-                      // (its attributed row), NOT a fixed tick (#209/#244). A fixed sleep measures the MACHINE's
-                      // speed: on a contended runner the 800 ms elapses before the turn has started, so the Esc
-                      // is an idle keypress and the cancellation marker is never drawn.
+    // Let the turn actually be in-flight so the interrupt exercises the STREAMING path (§9.5),
+    // not an idle keypress — by a BOUNDED WAIT on the OBSERVABLE commit of the submitted turn
+    // (its attributed row), NOT a fixed tick (#209/#244). A fixed sleep measures the MACHINE's
+    // speed: on a contended runner the 800 ms elapses before the turn has started, so the Esc
+    // is an idle keypress and the cancellation marker is never drawn.
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(&format!("{USER_LABEL}HANGLINE_7"))),
         "the submitted turn never became visible — cannot interrupt an un-started turn (T-45):\n{}",
@@ -3813,7 +3813,9 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         // what is being measured.
         let after_verb = row.split_once('\u{2026}').map_or("", |(_, rest)| rest);
         let revealed = after_verb.starts_with(char::is_whitespace)
-            && after_verb.trim_start().starts_with(|c: char| c.is_ascii_digit());
+            && after_verb
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit());
         assert!(
             !revealed,
             "the status row revealed an elapsed/token suffix after only {elapsed_since_submit:?}, \
