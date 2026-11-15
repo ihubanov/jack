@@ -428,7 +428,11 @@ mod tests {
         // No "\n" after `b`: the last record is unterminated.
         std::fs::write(d.join("chunks.jsonl"), format!("{a}\n{b}")).unwrap();
         let s = open_vector_store(&d);
-        assert_eq!(size(&s), 2, "the unterminated final line must not be dropped");
+        assert_eq!(
+            size(&s),
+            2,
+            "the unterminated final line must not be dropped"
+        );
         assert_eq!(s.chunks[1].id, "b");
     }
 

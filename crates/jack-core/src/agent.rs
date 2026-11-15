@@ -5740,7 +5740,9 @@ impl Agent {
         // Everything up to here has been offered. Advance only AFTER the pass: a panic mid-loop
         // must not leave the mark ahead of what was actually recorded, or those turns could never
         // be stored. `fetch_max` keeps a concurrent shorter list from rewinding the mark.
-        let _ = self.recorded_upto.fetch_max(messages.len(), Ordering::Relaxed);
+        let _ = self
+            .recorded_upto
+            .fetch_max(messages.len(), Ordering::Relaxed);
     }
 
     /// Decide why a tool-free turn ends the loop (plan §3).
