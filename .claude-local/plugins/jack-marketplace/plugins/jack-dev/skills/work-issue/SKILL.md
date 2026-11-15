@@ -21,12 +21,13 @@ description: The full work loop for a claimed issue — implement in Rust from t
    ask**; copying the expected diff in by hand is forbidden even when it is byte-identical —
    the artifact is evidence of what the tree produces, and a transcript of the diff is not.
    The `docs/provenance/<area>/` **fragments** are the source and are edited by hand as usual.
-5. Commit on your feature branch; push; **open an MR** (never commit to `main`).
-   **Arm it immediately** — `PUT /projects/:id/merge_requests/:iid/merge` with
-   `merge_when_pipeline_succeeds=true` — so it lands on green; an unarmed MR waits for a human
-   (the Architect) who may be asleep. Create the MR with an explicit `-X POST` and the
-   `mr-automerge` hook arms it for you; if you opened it another way, arm it yourself (a fresh MR
-   answers `405` until its pipeline registers — retry).
+5. Commit on your feature branch; push; **open the MR** with an explicit `-X POST`
+   (`POST /projects/:id/merge_requests`) and set `labels=by-jack` in that same request. Never
+   commit to `main`. Then leave it alone: **never arm it** (`merge_when_pipeline_succeeds`),
+   never merge it, never close it, and never toggle its Draft flag. The supervisor reviews and
+   merges; the Architect closes the issue. There is no arming step to remember and none to retry
+   (the `405`-until-the-pipeline-registers dance is gone with the arm) — `mr-automerge` now runs
+   only to report `not arming: supervisor merges`, and the reconciler refuses a `by-jack` MR.
 6. In the MR description link the **issue**, its **spec page**, and its **fixture**.
    Reference the issue as **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`):
    those keywords let GitLab auto-close the issue on merge, which bypasses the Architect-only
