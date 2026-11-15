@@ -209,13 +209,37 @@ licence-coherence:
 # conformance/gates/** would still catch that, but a rule is one more thing that can be narrowed
 # later until the job stops running — which is the very failure being fixed. It is a sub-second
 # bash+grep check, so it runs on every pipeline.
-gate-wiring:
+#
+# #309 — THE SIX ALWAYS-RUN LINT GATES ARE ONE JOB (`lint-gates`), below. Measured on pipeline
+# 10025, jobs 233163/233164/233165/233166/233168/233176: six parallel jobs cost **24.4
+# runner-minutes** for work whose `step_script` totals **161 s** — 1,302 s of the 1,463 s total sat
+# in runner overhead that each job pays separately (`prepare_script` alone was 19-117 s per job,
+# `get_sources` 22-158 s). Merged, the overhead is paid ONCE: **6.3 runner-minutes, a 74 % cut**.
+# The cost is wall time, +76 s (302 s -> 378 s), because these six run concurrently today. That is
+# the right trade on this fleet, where runner saturation — not a single pipeline's latency — is the
+# bottleneck (#309): 742 sampled pipelines x 18.1 saved runner-min is ~13,400 runner-minutes.
+#
+# Everything is preserved. All six were `stage: lint`, blocking (`allow_failure` false), no `retry`,
+# no `artifacts` — so merging changes no gate's semantics. Each gate keeps its OWN `script:` step
+# behind an `echo` banner, so a red still NAMES the gate that failed exactly as a red job did
+# before. `conformance/gates/gate-wiring/check.sh` matches gate PATHS, not job names, so the
+# wiring meta-gate stays green; `ci-needs-coherence` has no `needs:` referencing these names.
+lint-gates:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
-  cache: { key: "gate-wiring", paths: [] }
+  # One key for the merged job; the six per-job keys are gone with it.
+  cache: { key: "lint-gates", paths: [] }
   image: rust:1-bookworm
   stage: lint
+  # NONE of these six gates shells out to cargo, rustup or the network: they are bash + python3
+  # self-tests over the checkout. `gate-wiring`, `kanban-node-gate` and `parity-selftest`
+  # previously INHERITED the default `before_script` (the egress-proxy exports plus CARGO_HOME and
+  # the profile knobs) while the other three already set `[]`; nothing in any of the six reads
+  # those variables, so `[]` is the correct value for the merged job and matches what half of them
+  # were already doing.
+  before_script: []
   script:
+    - echo "=== gate-wiring (#194/#203/#205/#330) ==="
     - bash conformance/gates/gate-wiring/check.sh --self-test
     # #205 — the pty-suite meta-check lives INSIDE this directory, where check.sh's directory
     # enumeration cannot see it, so it must be invoked BY PATH (its header says so). It keeps the
@@ -229,52 +253,81 @@ gate-wiring:
     # of EVERY gated test file and REDs on one no job enables. `--self-test` proves the RED fires.
     - bash conformance/gates/gate-wiring/gated-test-files.sh --self-test
     - bash conformance/gates/gate-wiring/gated-test-files.sh
-
-# #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
-# claude-local still the default. The whole risk of that change sits in one property: a lane that
-# did NOT opt in must still resolve to exactly today's invocation. Nothing else in this pipeline
-# can observe a shell script's argument resolution, so the launcher carries its own offline
-# assertion (`--self-test`) and this job runs it — otherwise the assertion exists and nothing
-# invokes it, which is the #194 failure mode one level over.
-#
-# It is fully OFFLINE by construction and needs no model turn: every check goes through the
-# launcher's `JACK_LAUNCH_DRY_RUN=1` path, which prints the resolved command and executes nothing.
-# The shared-SAGE health probe is skipped in that mode for the same reason (it is a network call).
-# bash only — no compilation, no rust, no node — so it runs on the same rust image as the rest of
-# the lint stage and costs a fraction of a second.
-launcher-arms:
-  cache: { key: "launcher-arms", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  before_script: []
-  script:
+    #
+    # #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
+    # claude-local still the default. The whole risk of that change sits in one property: a lane
+    # that did NOT opt in must still resolve to exactly today's invocation. Nothing else in this
+    # pipeline can observe a shell script's argument resolution, so the launcher carries its own
+    # offline assertion (`--self-test`) and this job runs it — otherwise the assertion exists and
+    # nothing invokes it, which is the #194 failure mode one level over.
+    #
+    # It is fully OFFLINE by construction and needs no model turn: every check goes through the
+    # launcher's `JACK_LAUNCH_DRY_RUN=1` path, which prints the resolved command and executes
+    # nothing. The shared-SAGE health probe is skipped in that mode for the same reason (it is a
+    # network call). bash only — no compilation, no rust, no node.
+    - echo "=== launcher-arms (#533) ==="
     - bash --version
     - bash ./run-jack-session.sh --self-test
-
-# #477 — the early-blocking-red watcher SHIPPED (`ops/ci-watch.py`) and nothing ran it: 0 mentions of
-# `ci-watch.py` in any job trace on main 9a2210f7 (pipeline 8828; jobs 178076, 178090, 178102 all
-# searched). The tool written to stop "a blocking job red for 15 minutes behind a green badge" was
-# itself ungated — and per this directory's own thesis, a gate nobody runs is indistinguishable from
-# one nobody wrote, and reads as coverage.
-#
-# Unconditional and with no `needs:` of its own, deliberately. A `changes:` rule would leave the
-# watcher unrun on a branch cut before its wiring (#257) and on any docs-only merge; `needs:` can make
-# GitLab reject the entire pipeline when the depended-on job is filtered out (#204), which is a
-# strictly worse failure. `--self-test` is fully offline (recorded fixtures in ops/ci-watch-fixtures/),
-# so a network fault cannot redden it, and it proves RED is REACHABLE rather than merely quiet: a
-# blocking job red on a RUNNING pipeline reports name + id, an `allow_failure` failure is advisory
-# only, an all-green inventory is silent, the second poll dedupes, and a garbled read is a loud
-# FETCH-FAIL -> NO STATE OBSERVED (exit 4).
-ci-watch-selftest:
-  image: rust:1-bookworm
-  stage: lint
-  before_script: []
-  cache: { key: "ci-watch-selftest", paths: [] }
-  script:
+    #
+    # #477 — the early-blocking-red watcher SHIPPED (`ops/ci-watch.py`) and nothing ran it: 0
+    # mentions of `ci-watch.py` in any job trace on main 9a2210f7 (pipeline 8828; jobs 178076,
+    # 178090, 178102 all searched). The tool written to stop "a blocking job red for 15 minutes
+    # behind a green badge" was itself ungated — and per this directory's own thesis, a gate
+    # nobody runs is indistinguishable from one nobody wrote, and reads as coverage.
+    #
+    # Unconditional and with no `needs:` of its own, deliberately. A `changes:` rule would leave
+    # the watcher unrun on a branch cut before its wiring (#257) and on any docs-only merge;
+    # `needs:` can make GitLab reject the entire pipeline when the depended-on job is filtered out
+    # (#204), which is a strictly worse failure. `--self-test` is fully offline (recorded fixtures
+    # in ops/ci-watch-fixtures/), so a network fault cannot redden it, and it proves RED is
+    # REACHABLE rather than merely quiet: a blocking job red on a RUNNING pipeline reports name +
+    # id, an `allow_failure` failure is advisory only, an all-green inventory is silent, the second
+    # poll dedupes, and a garbled read is a loud FETCH-FAIL -> NO STATE OBSERVED (exit 4).
+    - echo "=== ci-watch-selftest (#477) ==="
     # python3 is ASSERTED, never installed: this is the rust image `ci-needs-coherence` already
     # relies on for the same reason. An apt fetch exits 0 on a DNS-less runner and proves nothing.
     - python3 --version
     - python3 ops/ci-watch.py --self-test
+    #
+    # needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question
+    # one level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but
+    # is created on pipelines where X is filtered out does not fail: it makes GitLab reject the
+    # WHOLE pipeline at creation, so ZERO jobs run and the merge request shows a red X with nothing
+    # behind it. `kanban-e2e` did exactly that to both of that day's docs-only merges to main
+    # (pipelines 3873, 3879) and to !293's merge-request pipeline three times. `needs:` does not
+    # decide whether a job is CREATED — the comment on kanban-e2e asserting otherwise is the defect
+    # in one line. Unconditional and without `needs:` of its own: a broken graph breaks every
+    # pipeline, including the ones a `changes:` rule would have excluded from this check.
+    - echo "=== ci-needs-coherence (#204) ==="
+    - python3 conformance/gates/ci-needs-coherence/check.py --self-test
+    - python3 conformance/gates/ci-needs-coherence/check.py
+    #
+    # #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
+    # non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate
+    # was never run. `--self-test` is the whole step: it proves RED is reachable for both lies AND
+    # enforces the #191 mirror by PARSING `WIRE_BLOCK_TYPES` out of crates/jack-cli/src/turn.rs and
+    # comparing — a hand-copied list with a comment asserting its own correctness is the stale-env
+    # family in soft form, and this gate was sent back twice for exactly that. A source it cannot
+    # parse FAILS. Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that
+    # forgot that path would make the mirror silently optional.
+    #
+    # NOTE the banner has no space before either `#`. A `#` preceded by whitespace starts a YAML
+    # comment even mid-string in an unquoted flow scalar, so the previous form
+    # `"=== kanban-node-gate (#185, #191) ==="` was truncated to `"=== kanban-node-gate (#185,` and
+    # the step died on `unexpected EOF while looking for matching '"'`. That is what reddened
+    # `ci-freshness` in pipeline 10036: the truncation is invisible in review and only appears at run
+    # time. Keep every banner in this file in the `(#477)` shape, with the `#` hard against a `(`.
+    - echo "=== kanban-node-gate (#185,#191) ==="
+    - python3 conformance/gates/kanban-node/check.py --self-test
+    #
+    # parity-selftest. Unconditional, not `changes:`-gated: no compilation (cache emptied like every
+    # other lint row), ~1 s for both, and a self-test wired only to its own paths is one indirect
+    # break away from going silent — the same reasoning as `clean-room-guard-selftest` above.
+    # The live verdict is INDETERMINATE by construction (it can only answer on a second run), so it
+    # is the architect's manual evidence in `docs/gates/parity-live.evidence`, not a CI job.
+    - echo "=== parity-selftest ==="
+    - bash ops/parity/run.sh --self-test
+    - bash ops/parity/staleness.sh --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -367,14 +420,7 @@ plugin-freshness:
 # CREATED — the comment on kanban-e2e asserting otherwise is the defect in one line.
 # Unconditional and without `needs:` of its own: a broken graph breaks every pipeline, including the
 # ones a `changes:` rule would have excluded from this check.
-ci-needs-coherence:
-  image: rust:1-bookworm
-  stage: lint
-  before_script: []
-  cache: { key: "ci-needs-coherence", paths: [] }
-  script:
-    - python3 conformance/gates/ci-needs-coherence/check.py --self-test
-    - python3 conformance/gates/ci-needs-coherence/check.py
+# (#309: this was the `ci-needs-coherence` JOB; it is now a step of `lint-gates` above.)
 
 # #257 — an MR pipeline reads its .gitlab-ci.yml from the PIPELINE REF (the branch head), not its
 # branch point. A branch cut before a gate was wired carries the fork-time config at its head, so
@@ -402,22 +448,13 @@ ci-freshness:
     - bash ops/ci-freshness.sh --self-test
     - bash ops/ci-freshness.sh
 
-# #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
-# non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate was
-# never run. `--self-test` is the whole job: it proves RED is reachable for both lies AND enforces
-# the #191 mirror by PARSING `WIRE_BLOCK_TYPES` out of crates/jack-cli/src/turn.rs and comparing —
-# a hand-copied list with a comment asserting its own correctness is the stale-env family in soft
-# form, and this gate was sent back twice for exactly that. A source it cannot parse FAILS.
-# Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that forgot that path
-# would make the mirror silently optional.
-kanban-node-gate:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
-  cache: { key: "kanban-node-gate", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  script:
-    - python3 conformance/gates/kanban-node/check.py --self-test
+# #185/#191 and parity-selftest are STEPS of `lint-gates` above (#309). The two blocks that used to
+# sit here — under this comment — were orphaned leftovers of that consolidation: a bare `- ...` list
+# item under a top-level comment does not error, it is APPENDED to the nearest preceding `script:`,
+# so the kanban pair landed in `ci-freshness` (and broke it: see the `#`-in-quote note there) and the
+# parity pair landed in `m7-crown-jewels-selftest`, which is `changes:`-gated and therefore never
+# created on an ordinary MR. Both gates read as present and ran nowhere. `ci-freshness` is a
+# MR-only staleness guard and must carry its own two steps and nothing else.
 
 # #175 — SAGE is the single task store (operator ruling 143cabe) and the board is a VIEW over it.
 # This gate checks the DIRECTION, not an on-disk shape: an on-disk-shape check would pass a second
@@ -1136,15 +1173,13 @@ m7-crown-jewels-selftest:
 # Unconditional, not `changes:`-gated: no compilation (cache emptied like every other lint row),
 # ~1 s for both, and a self-test wired only to its own paths is one indirect break away from going
 # silent — the same reasoning as `clean-room-guard-selftest` above.
-parity-selftest:
-  # No compilation here: do not restore or save the heavy target/ + registry cache
-  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
-  cache: { key: "parity-selftest", paths: [] }
-  image: rust:1-bookworm
-  stage: lint
-  script:
-    - bash ops/parity/run.sh --self-test
-    - bash ops/parity/staleness.sh --self-test
+#
+# (#309: this was the `parity-selftest` JOB; its two steps now run in `lint-gates` above, with the
+# same unconditional scope. The `cache:` key went with the job row.) The bare step list that used to
+# end this comment was NOT deleted with the job, and YAML appended it to `m7-crown-jewels-selftest`'s
+# `script:` — a job is `changes:`-gated on the m7 paths, so on an ordinary MR it is never created and
+# both self-tests ran nowhere while the job list still showed them. This `#304`-style comment block
+# now ends at a comment, not at a step, so nothing can be absorbed from it again.
 
 # #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
 # SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
