@@ -14034,3 +14034,128 @@ fn gate101_a_header_never_fuses_into_a_rule_on_a_six_row_frame() {
 
     sess.quit();
 }
+
+/// #295 gap 2b — `ctrl+b` OPENS the live background-task list, and `esc` closes it.
+///
+/// This is a layer the suite was missing, and a different layer from the two witnesses that already
+/// exist. `accept_371_ctrl_k_stops_a_running_background_agents_shell` proves the footer COUNTS a
+/// detached child and names its key; `tui::tests` proves the renderer toggles a panel it was asked
+/// to toggle. Neither proves the KEY READER routes the chord: `grep -c 0x02
+/// crates/jack-cli/tests/tui_pty.rs` returned 0 before this test, so on a real terminal nothing had
+/// ever pressed the key that opens the view. That is the same gap
+/// `gate100_ctrl_t_draws_the_models_task_list` closed for `ctrl+t` — dispatch
+/// (`interactive.rs:4342`), the full-frame posture, and the `esc` route back out
+/// (`interactive.rs:4374`) — and this is its `ctrl+b` counterpart.
+///
+/// The frame is the one that CAN carry the panel: the lead's turn has ENDED and the child it
+/// detached is still running (`sleep 300`, so it cannot have finished on its own). That is the only
+/// state in which a background list exists at all — the toggle is a documented no-op at zero.
+///
+/// **Non-coverage:** the pty grid is monochrome, so the per-status marks' colours stay graded at
+/// the renderer seam; and the shell is deliberately NOT stopped here (that is `accept_371`'s
+/// subject), so this says nothing about the `^K` stop path.
+#[test]
+fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
+    let _serial = pty_lock();
+    let home = private_home("295-bg-panel");
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-295bg",
+                "BG_PANEL_CHILD",
+                "Run the long command and stay with it.",
+                "child-295bg",
+            )),
+            GatewayReply::now(text_turn_body("It is running in the background.")),
+        ],
+        children: vec![(
+            "child-295bg".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "call-295bg",
+                    "Bash",
+                    &serde_json::json!({ "command": "sleep 300" }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("The long command finished.")),
+            ],
+        )],
+    });
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(
+        &sess,
+        "start that long job in the background and tell me when it ends",
+    );
+
+    // PRECONDITION, not the assertion: a list must exist before the key can open it. The footer
+    // count is the observable proof that the registry holds a live child. Squashed, because the
+    // pty's cursor escapes place the words without literal spaces (`1backgroundtask`).
+    let counted = sess.wait_until(|s| {
+        let squashed: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("1backgroundtask")
+    });
+    assert!(
+        counted,
+        "precondition failed: no detached child reached the status row, so `ctrl+b` would open \
+         nothing and the gate would measure a no-op.\nstatus row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    // The list is CLOSED until asked for: a panel that drew itself would bury the answer. Matched
+    // squashed, since the pty places the title's glyphs with cursor escapes.
+    let squashed_grid = |s: &Session| -> String {
+        s.grid_text().chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    assert!(
+        !squashed_grid(&sess).contains("backgroundtasks"),
+        "the background list drew itself without `ctrl+b` (#295 gap 2b):\n{}",
+        sess.grid_text()
+    );
+
+    // Ctrl+B — the literal control byte, through the pty.
+    sess.send(&[0x02]);
+    let opened = sess.wait_until(|s| {
+        let squashed: String = s.grid_text().chars().filter(|c| !c.is_whitespace()).collect();
+        squashed.contains("backgroundtasks")
+    });
+    assert!(
+        opened,
+        "`ctrl+b` did not open the background-task list (#295 gap 2b) — the child is live and the \
+         footer counts it, so the chord reached a reader that did not route it to \
+         `on_background_list()` (interactive.rs:4342).\ngrid:\n{}",
+        sess.grid_text()
+    );
+    let open = sess.grid_text();
+    // The panel owns the FRAME, not an overlay: a view that merely appended would leave the prompt
+    // on screen and the operator typing into a view that cannot take input.
+    assert!(
+        sess.composer_row_index().is_none(),
+        "the composer is still on screen under an open background-task list (#295 gap 2b):\n{open}"
+    );
+    // And it names the live child's identity, not only a figure — the reason the view exists.
+    assert!(
+        open.contains("BG_PANEL_CHILD") || open.contains("sleep 300"),
+        "the open background list named neither the child's label nor its activity, so it cannot \
+         answer 'which children are running?' (#295 gap 2b):\n{open}"
+    );
+
+    // ESC closes what the operator is reading rather than aborting a turn behind it (#295 gap 2b,
+    // `interactive.rs:4374`), and the conversation comes back.
+    sess.send(b"\x1b");
+    let closed = sess.wait_until(|s| s.composer_row_index().is_some());
+    assert!(
+        closed,
+        "`esc` did not close the background-task list (#295 gap 2b): the panel replaces the frame, \
+         so the close route is the only way back to the conversation.\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("background tasks \u{b7}"),
+        "the panel is still painted after `esc` (#295 gap 2b):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
