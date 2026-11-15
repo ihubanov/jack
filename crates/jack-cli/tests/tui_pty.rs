@@ -997,8 +997,9 @@ struct Session {
     pid: libc::pid_t,
     raw: Arc<Mutex<Vec<u8>>>,
     grid: Arc<Mutex<Grid>>,
-    /// The tty's line settings captured the instant the pty was created (before jack enabled raw
-    /// mode) — the pre-launch `(iflag, lflag)` a restore must return to.
+    /// The pty's pre-launch `(iflag, lflag)` — the state `forkpty` created, and the state a restore
+    /// must return to. Sampled while the child is parked on a pipe, so it is the real pre-launch
+    /// state and not whatever the child had already done to the tty (see `Session::start_with`).
     pre: Option<(libc::tcflag_t, libc::tcflag_t)>,
 }
 
@@ -1191,6 +1192,28 @@ impl Session {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
+        // The pre-launch sample below must be taken before the child can touch the tty, but
+        // `forkpty` returns as soon as the child exists and the child may reach `enable_raw_mode`
+        // first. Sampling a tty the child has already put in raw mode yields 0xa30 (ECHO|ICANON
+        // clear), so a CORRECT restore to the cooked default 0x8a3b fails the comparison — job
+        // 242061, pipeline 10214. Park the child on a one-byte pipe until the sample is taken.
+        let mut gate: [c_int; 2] = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(gate.as_mut_ptr()) },
+            0,
+            "a pipe to hold the child until the pre-launch termios is sampled"
+        );
+        // `pipe2(O_CLOEXEC)` would be the direct spelling, but libc declares `pipe2` for
+        // linux/bsd/solarish and NOT apple, and this file compiles on macOS. `fcntl` is the
+        // portable form of the same flag, and it is REQUIRED here, not tidiness: `forkpty` forks
+        // the whole process, so a SIBLING gate's child forked inside the window below would
+        // inherit this write end, keep it open across its own `execve`, and our child's blocking
+        // read would never see EOF — a hang instead of a flake.
+        for fd in [gate[0], gate[1]] {
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc, 0, "FD_CLOEXEC on the holding pipe");
+        }
+
         let pid = unsafe {
             libc::forkpty(
                 &mut master,
@@ -1201,16 +1224,29 @@ impl Session {
         };
         assert!(pid >= 0, "forkpty failed");
 
-        // Capture the pty's line settings NOW, before the child reaches `enable_raw_mode` — this is
-        // the pre-launch state the exit restore must return to.
-        let pre = tty_flags(master);
-
         if pid == 0 {
             // Post-fork: syscalls only (see the #442 note above). No alloc, no Rust lock, no panic.
+            // Close our own copy of the write end, then block until the parent has sampled the
+            // tty's pre-launch termios and dropped its copy: the read then returns EOF and the
+            // child proceeds. Until then it cannot have touched the tty.
             unsafe {
+                libc::close(gate[1]);
+                let mut held: u8 = 0;
+                libc::read(gate[0], &mut held as *mut u8 as *mut c_void, 1);
+                libc::close(gate[0]);
                 libc::execve(argv[0].as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 libc::_exit(127);
             }
+        }
+
+        // Capture the pty's line settings NOW, and this is a FACT rather than a sample: the child
+        // is parked on `gate`, so it cannot have reached `enable_raw_mode` yet.
+        let pre = tty_flags(master);
+        // Release the child: dropping BOTH ends is what turns its blocking read into EOF, so it
+        // proceeds to `execve`. Neither fd survives the exec — the child closed its own copies.
+        unsafe {
+            libc::close(gate[1]);
+            libc::close(gate[0]);
         }
 
         let raw = Arc::new(Mutex::new(Vec::<u8>::new()));
