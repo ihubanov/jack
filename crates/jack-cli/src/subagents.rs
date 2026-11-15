@@ -1789,6 +1789,97 @@ mod tests {
         assert!(payload.get("permission_mode").is_none());
     }
 
+    /// #576 / #568 — the **promoted** path delivers a child-bound report whose PARTIAL note
+    /// survives the fold.
+    ///
+    /// `dispatch` and `adopt` share [`Completion::report`], so a promoted child's note *should*
+    /// arrive; that argument was structural and went untested. Presence alone is too weak a gate,
+    /// because `folded()` keeps the HEAD of a report and appends [`jack_core::FOLD_MARKER`] at the
+    /// tail — a note that travelled inside the text would be the first thing a long report pushed
+    /// past the cut, and a PARTIAL report that lost its tag reads as a finished one. So this
+    /// asserts the note is present *and* renders after the cut.
+    #[tokio::test]
+    async fn an_adopted_long_child_bound_report_carries_its_partial_note_past_the_fold() {
+        let channel = NotificationChannel::new();
+        let child = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        // Long enough that a tiny fold must cut it, so the note's survival is exercised.
+        let long_report = "finding ".repeat(200);
+        let result = jack_core::RunResult {
+            messages: vec![Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: long_report }],
+                is_meta: false,
+            }],
+            outcome: jack_core::TurnOutcome::ChildBound(jack_core::ChildBoundNote {
+                tag: "child-bound:tool-calls",
+                reason: "the child reached its tool-call cap".into(),
+                calls: 600,
+                elapsed_secs: 42,
+                limit: "600".into(),
+            }),
+            turns: 1,
+            verified: false,
+            last_turn: Default::default(),
+            nudge_error: None,
+        };
+        RuntimeDispatcher::new(tokio::runtime::Handle::current())
+            .adopt(jack_core::AdoptedJob {
+                handle: jack_core::SpawnHandle::new("promoted-id", "find the bug"),
+                run: Box::pin(async move { (child, Ok(result)) }),
+                channel: channel.clone(),
+                hooks: None,
+                agent_type: "general-purpose".into(),
+                tasks: None,
+                tree: None,
+            })
+            .expect("adopting a suspended run cannot be refused");
+
+        // The join is asynchronous: the dispatcher resumes the run and then reports.
+        for _ in 0..10_000 {
+            if !channel.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!channel.is_empty(), "the adopted child never reported");
+
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        let notification = &notifications[0];
+        assert!(notification.terminal, "a report closes its spawn");
+        assert!(
+            !notification.is_error,
+            "a bound child still delivered real findings — only the tag says it was stopped"
+        );
+        assert!(
+            notification.bound_note.is_some(),
+            "the note travels in its own field, not inside the folded text (#568)"
+        );
+
+        // A fold small enough to cut the report. The note must still be there, and AFTER the cut.
+        let shown = notification.folded(jack_core::ReportFold {
+            max_lines: 1,
+            max_chars: 8,
+        });
+        let cut = shown
+            .find(jack_core::FOLD_MARKER)
+            .unwrap_or_else(|| panic!("the fold must mark the cut: {shown}"));
+        let note = shown
+            .find("child-bound:")
+            .unwrap_or_else(|| panic!("the note must survive the fold: {shown}"));
+        assert!(
+            cut < note,
+            "the note renders AFTER the fold, so no write-up can cut it: {shown}"
+        );
+        assert!(
+            shown.contains("PARTIAL"),
+            "the surviving note still marks the report partial: {shown}"
+        );
+    }
+
     /// #292: the lead's provider is wrapped so its one wire can be shared with children, and the
     /// wrapper must forward the **attempt tag**. The trait's default `stream_attempt` calls
     /// `stream`, which drops the tag — and every shipped `-p`/TUI turn goes through this wrapper,

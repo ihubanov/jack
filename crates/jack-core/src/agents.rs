@@ -4552,6 +4552,134 @@ mod tests {
         );
     }
 
+    /// Records the harness notices a lead would receive, so a `notice` can be graded (#576).
+    #[derive(Default)]
+    struct NoticeLog(std::sync::Mutex<Vec<String>>);
+
+    impl NoticeLog {
+        fn notices(&self) -> Vec<String> {
+            self.0.lock_ok().clone()
+        }
+    }
+
+    impl TurnObserver for NoticeLog {
+        // The four required methods; this observer exists only to watch `notice`.
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(
+            &self,
+            _call_id: &str,
+            _content: &Value,
+            _outcome: Option<&Value>,
+            _is_error: bool,
+        ) {
+        }
+        fn notice(&self, text: &str) {
+            self.0.lock_ok().push(text.to_owned());
+        }
+    }
+
+    /// #576 — the "still running" hint actually reaches the lead's observer.
+    ///
+    /// The existing promotion test could not catch a dead hint: it builds its runner without
+    /// `.with_observer(..)`, so the closure at the hand-off seam captures `observer == None` and
+    /// silently does nothing, while `hint_text`'s own unit test only ever checks the string. This
+    /// witnesses the delivery, and pairs it with a control (`hint: None`) that must stay silent —
+    /// without the control, a notice arriving from any other observer call would look like a pass.
+    #[tokio::test]
+    async fn the_still_running_hint_reaches_the_leads_observer() {
+        for (expected, hint) in [
+            (true, Some(std::time::Duration::from_millis(20))),
+            (false, None),
+        ] {
+            let gate = Gate::closed();
+            let channel = NotificationChannel::new();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let log = Arc::new(NoticeLog::default());
+            let factory = {
+                let gate = Arc::clone(&gate);
+                move |_spec: &SubagentSpec| {
+                    Agent::new(
+                        Box::new(GatedProvider {
+                            gate: Arc::clone(&gate),
+                            text: "child report: found it".into(),
+                        }),
+                        crate::AgentConfig::default(),
+                    )
+                }
+            };
+            let runner = SubagentRunner::new(factory)
+                .with_background(
+                    Arc::new(ThreadDispatcher {
+                        done: Arc::new(std::sync::Mutex::new(done_tx)),
+                    }),
+                    channel.clone(),
+                )
+                .with_auto_background(true)
+                .with_promote_thresholds(crate::promotion::Thresholds {
+                    promote: std::time::Duration::from_millis(120),
+                    hint,
+                })
+                // The wiring the old test omitted — without it the hint closure is a no-op.
+                .with_observer(Arc::clone(&log) as Arc<dyn TurnObserver>);
+
+            let lead = SharedStub::new(
+                StubProvider::new(Quirks::VANILLA)
+                    .with_script(spawn_turn("find the bug"))
+                    .with_script(text_turn("meanwhile, anything else?")),
+            );
+            let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+                .with_tools(
+                    vec![agent_tool_definition()],
+                    Box::new(AgentToolRunner::only(runner)),
+                )
+                .with_background_reports(channel.clone());
+
+            let first = agent.run(vec![user("delegate this")]).await.unwrap();
+            assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+
+            let notices = log.notices();
+            let hints: Vec<&String> = notices
+                .iter()
+                .filter(|text| text.contains("still running"))
+                .collect();
+            if expected {
+                assert_eq!(
+                    hints.len(),
+                    1,
+                    "the lead is told once that the run is still going: {notices:?}"
+                );
+                let hint = hints[0];
+                assert!(
+                    hint.contains("find the bug"),
+                    "the hint names the run it describes: {hint}"
+                );
+                assert!(
+                    !hint.contains(crate::promotion::PROMOTED_MARKER),
+                    "a hint must not read as the promotion itself: {hint}"
+                );
+            } else {
+                assert!(
+                    hints.is_empty(),
+                    "with the hint disabled the observer hears nothing: {notices:?}"
+                );
+            }
+
+            // The child is still live at this instant either way — the hint is a heads-up, never
+            // a report, and the promotion does not wait for the run.
+            assert!(
+                channel.is_empty(),
+                "no report until the child actually finishes"
+            );
+            gate.open();
+            let report = done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the released child finishes");
+            assert!(report.contains("child report"), "report: {report}");
+        }
+    }
+
     /// The child's provider blocks inside `stream` until the test releases it, so the registry is
     /// provably `Running` while the lead takes its second turn.
     struct BlockingProvider {
