@@ -30,6 +30,7 @@ Neither check reads a timestamp: mtimes are the very thing the cache extractor r
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import subprocess
 import sys
@@ -146,6 +147,46 @@ def gated_modules(crate_root: Path) -> set[str]:
     return gated
 
 
+# An INNER attribute gating a whole file: `#![cfg(all(feature = "tui", unix))]`.
+FILE_CFG = re.compile(r"^\s*#!\[cfg[!(]")
+
+
+def file_gated_test_files(crate_root: Path) -> set[str]:
+    """Test-BINARY stems whose whole file is behind `#![cfg(...)]` — `tests/tui_pty.rs` is the
+    live case, gated `#![cfg(all(feature = "tui", unix))]`.
+
+    Why this is separate from [`gated_modules`]: that one scans `mod` DECLARATIONS in `src/lib.rs`
+    and `src/main.rs`, so it is structurally blind to an integration test's own file-level gate. The
+    false red that blindness produced is on record — !1463's pipeline 10188: the `test` job compiles
+    `tests/tui_pty.rs` with `--features jack-tui/tui` (which does NOT enable `jack-cli/tui`), so the
+    binary reported `running 0 tests`, and the gate demanded a test that job could not run. The
+    `feature-tui` job, which does enable it, reported `144 tests` and the same test there.
+
+    A test binary is keyed by its stem because that is what `Running tests/<stem>.rs` and every
+    `test <test>::...` line name. Stems are unique across this workspace (verified: 67 files, no
+    duplicate basenames), and a duplicate would only ever ADD a gate, never excuse one wrongly —
+    the trace check below still has to prove the file's tests ran.
+    """
+    gated: set[str] = set()
+    tests = crate_root / "tests"
+    if not tests.is_dir():
+        return gated
+    for path in tests.glob("*.rs"):
+        for line in path.read_text(errors="replace").splitlines():
+            stripped = line.strip()
+            # Only the inner-attribute zone at the top of a file is legal Rust, but stop at the
+            # first non-comment, non-attribute line so a `#![cfg]` quoted in a string literal
+            # further down cannot be mistaken for the file's own gate.
+            if not stripped:
+                continue
+            if FILE_CFG.match(stripped):
+                gated.add(path.stem)
+                break
+            if not (stripped.startswith("//") or stripped.startswith("#![")):
+                break
+    return gated
+
+
 def compiled_crates(trace: str) -> set[str]:
     return set(COMPILING.findall(ANSI.sub("", trace)))
 
@@ -158,6 +199,36 @@ def ran_tests(trace: str) -> set[str]:
 def ran_modules(trace: str) -> set[str]:
     """Module names that reported at least one test — PROOF the module was compiled and ran."""
     return set(MOD_RESULT.findall(ANSI.sub("", trace)))
+
+
+BINARY_RUNNING = re.compile(r"Running\s+[^\s]*tests/([A-Za-z0-9_]+)\.rs")
+BINARY_COUNT = re.compile(r"(?:^|\s)running (\d+) tests?$")
+
+
+def live_binaries(trace: str) -> set[str]:
+    """Test-binary stems that ran at least ONE test.
+
+    Deliberately not "the binary was invoked": a file gated `#![cfg(all(feature = "tui", unix))]`
+    is still built and still announces itself when the feature is off — job 240988 printed
+    `Running tests/tui_pty.rs` and then `running 0 tests`. Treating that announcement as proof the
+    file compiled would demand an arm the job cannot run (the !1463 false red). Counting the tests
+    is what distinguishes "this job compiled the file" from "the binary exists and did nothing",
+    and it is the same test the module arm applies via `ran_modules`.
+    """
+    live: set[str] = set()
+    current: str | None = None
+    for raw in ANSI.sub("", trace).splitlines():
+        line = raw.strip()
+        running = BINARY_RUNNING.search(line)
+        if running:
+            current = running.group(1)
+            continue
+        count = BINARY_COUNT.search(line)
+        if count and current is not None:
+            if int(count.group(1)) > 0:
+                live.add(current)
+            current = None
+    return live
 
 
 def resolve_base(base: str) -> str:
@@ -216,6 +287,8 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
 
     ran = ran_tests(trace)
     seen = ran_modules(trace)
+    # Test-binary stems this trace PROVED actually executed at least one test.
+    live = live_binaries(trace)
     skipped: list[str] = []
     for name, path in sorted(added_tests(base, files).items()):
         if name in ran:
@@ -231,8 +304,29 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
         parts = Path(path).parts
         crate = parts[1] if len(parts) > 1 else ""
         module = Path(path).stem
-        if module in gated_modules(Path(root) / crate) and module not in seen:
+        crate_dir = Path(root) / crate
+        if module in gated_modules(crate_dir) and module not in seen:
             skipped.append(f"{name} ({crate}/{path.split('src/', 1)[-1]})")
+            continue
+        # The same rule for an integration test whose whole FILE is gated `#![cfg(...)]`, and for
+        # the same reason — decided by the trace, never by the declaration alone.
+        #
+        # The live case (!1463 / pipeline 10188): `tests/tui_pty.rs` opens with
+        # `#![cfg(all(feature = "tui", unix))]`. The `test` job runs `--features jack-tui/tui`,
+        # which does NOT enable `jack-cli/tui`, so that binary reported `running 0 tests` there
+        # while `feature-tui` reported 144. Demanding the new arm here red the whole test job for
+        # a test this job cannot compile — a false red, not a #578 shape.
+        #
+        # The guard against over-excusing: if the trace PROVES this binary executed tests, the
+        # missing test must be demanded. A file whose gate this job DOES satisfy is exactly the
+        # case that must still fail — excusing on the `#![cfg]` alone is how a false-red fix turns
+        # into a false green, the mistake fixture G already pins for the module arm.
+        binary = module
+        rel = path.split("src/", 1)[-1]
+        if parts[2:3] == ("tests",):
+            rel = f"tests/{module}.rs"
+        if binary in file_gated_test_files(crate_dir) and binary not in live:
+            skipped.append(f"{name} ({crate}/{rel})")
             continue
         problems.append(
             f"integrity: NOT RUN — '{name}' is defined by this change but reported no result line"
@@ -240,17 +334,34 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
 
     for entry in skipped:
         print(
-            f"integrity: not gated — '{entry}' lives behind a #[cfg] module this job's feature set "
-            "does not compile (the trace never mentions it); it is unproven here, not wrong",
+            f"integrity: not gated — '{entry}' lives behind a #[cfg] module or file gate this "
+            "job's feature set does not compile (its binary ran no tests); it is unproven here, "
+            "not wrong",
             file=sys.stderr,
         )
     return problems
 
 
-def self_test() -> int:
-    """Prove both arms over a real throwaway repo: the #578 shape REJECTED, a good run ACCEPTED."""
+def self_test(quiet: bool = False) -> int:
+    """Prove both arms over a real throwaway repo: the #578 shape REJECTED, a good run ACCEPTED.
+
+    `quiet` silences the fixtures' `not gated` lines. Those lines go to stderr from `check()`,
+    which the fixtures call on purpose — but in CI this self-test runs INSIDE the `test` job, so
+    without `quiet` they land in the job log and read as real verdicts about real files. They did
+    exactly that: job 240988's log carries
+    `not gated — 'added_behind_the_feature (jack-cli/behind_a_feature.rs)'`, echoing a fixture
+    path that does not exist in the tree, and it was mistaken for a verdict when that job was
+    triaged. A guard's self-test must not be able to produce output its reader cannot tell from
+    the guard's findings.
+    """
     tmp = Path(tempfile.mkdtemp())
     cwd = Path.cwd()
+    real_stderr = sys.stderr
+    if quiet:
+        # The fixtures call `check()` on purpose, and its `not gated` lines go to stderr. In CI
+        # this self-test runs inside the `test` job, so those lines would read as verdicts about
+        # real files; one did (job 240988, a fixture path absent from the tree).
+        sys.stderr = io.StringIO()
     try:
         import os
 
@@ -369,6 +480,59 @@ def self_test() -> int:
             return 1
         print("self-test ok: still demands the test when the trace proves the module ran")
 
+        # Fixture H: a test in a file gated `#![cfg(feature = ...)]` that this job compiled to
+        # ZERO tests must not be demanded — the !1463 false red (pipeline 10188, job 240988:
+        # `Running tests/tui_pty.rs` then `running 0 tests`). The binary ANNOUNCING itself is not
+        # proof it executed anything, which is why the excusal keys on the test COUNT.
+        (tmp / "crates/jack-cli/tests").mkdir(parents=True, exist_ok=True)
+        gated_file = tmp / "crates/jack-cli/tests/tui_pty.rs"
+        gated_file.write_text(
+            '//! A gated integration test, the `tui_pty.rs` shape.\n'
+            '#![cfg(all(feature = "tui", unix))]\n\n'
+            "#[test]\nfn an_existing_pty_gate() {}\n"
+        )
+        git("add", "-A")
+        git("commit", "-qm", "base for the file-gated case")
+        file_base = git("rev-parse", "HEAD").strip()
+        with gated_file.open("a") as fh:
+            fh.write("\n#[test]\nfn added_behind_the_file_gate() {}\n")
+        git("add", "-A")
+        git("commit", "-qm", "add a test behind the file gate")
+        empty_tests = (
+            "2026-11-15T16:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T16:35:18Z 01O      Running tests/tui_pty.rs (target/debug/deps/tui_pty-aa)\n"
+            "2026-11-15T16:35:18Z 01O \n"
+            "2026-11-15T16:35:18Z 01O running 0 tests\n"
+            "2026-11-15T16:35:18Z 01O \n"
+            "2026-11-15T16:35:18Z 01O test result: ok. 0 passed; 0 failed; 0 ignored\n"
+        )
+        (tmp / "h.log").write_text(empty_tests)
+        problems = check(file_base, "h.log", "crates")
+        if any("added_behind_the_file_gate" in p for p in problems):
+            print("SELFTEST FAILED: demanded a test from a file the job compiled to zero tests")
+            for p in problems:
+                print("   ", p)
+            return 1
+        print("self-test ok: reports a test behind an uncompiled file-level #[cfg] as unproven")
+
+        # Fixture I: the SAME file, but this job's feature set satisfied the gate and the binary
+        # ran its tests — so the missing arm must FAIL. Without this, the excusal above would
+        # excuse a test that genuinely should have run: the false green this gate exists to stop.
+        ran_tests_trace = (
+            "2026-11-15T16:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T16:31:10Z 01O      Running tests/tui_pty.rs (target/debug/deps/tui_pty-bb)\n"
+            "2026-11-15T16:31:10Z 01O \n"
+            "2026-11-15T16:31:10Z 01O running 144 tests\n"
+            "2026-11-15T16:31:10Z 01O \n"
+            "2026-11-15T16:31:10Z 01O test an_existing_pty_gate ... ok\n"
+        )
+        (tmp / "i.log").write_text(ran_tests_trace)
+        problems = check(file_base, "i.log", "crates")
+        if not any("added_behind_the_file_gate" in p for p in problems):
+            print("SELFTEST FAILED: excused a test from a file-gated binary the trace proves RAN")
+            return 1
+        print("self-test ok: still demands the test when the trace proves the file's binary ran")
+
         # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
         # are violations of a change set, so an empty-or-unavailable change set passes them
         # vacuously — the same false green by another road (#578).
@@ -381,6 +545,7 @@ def self_test() -> int:
         import os
         import shutil
 
+        sys.stderr = real_stderr
         os.chdir(cwd)
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -393,10 +558,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--test-cmd", default="")
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument(
+        "--verbose-self-test",
+        action="store_true",
+        help="let the fixtures' `not gated` lines reach stderr (useful when developing the fixtures)",
+    )
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return self_test()
+        # Quiet by default: this path is what CI runs inside the `test` job, and a fixture's
+        # `not gated` line must never be mistakable for a verdict about a real file.
+        return self_test(quiet=not args.verbose_self_test)
 
     base = resolve_base(args.base)
 
