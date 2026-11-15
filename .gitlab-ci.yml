@@ -351,6 +351,32 @@ lint-gates:
     - echo "=== parity-selftest ==="
     - bash ops/parity/run.sh --self-test
     - bash ops/parity/staleness.sh --self-test
+    #
+    # #295 — A JOB THAT RECORDS AN `artifacts/` DIR BUT DOES NOT UPLOAD IT. `tui-parity` on main
+    # `099e3f42` recorded eleven capture dirs and uploaded eight: the `artifacts: paths` list never
+    # named `tui-capture-u8-{fence,marked,quote}`, so a GREEN job produced three 160x40 scenario
+    # grids and threw them away (job artifact 242726, pipeline 10226, carries 7 — none of the three).
+    # Those grids are the ONLY evidence their slices have, and each chain README says the capture
+    # "must carry real CI provenance ... committed from that job's artifact", so the intended path
+    # was broken and the chain stayed README-only. The failure is silent BY CONSTRUCTION — nothing
+    # in the job's output mentions the upload list — which is why a human re-reading the YAML missed
+    # it three times running and why this is a gate and not a note.
+    #
+    # `--self-test` proves RED is reachable, then judges the live file. Its last arm is the witness
+    # that matters: it takes THIS `.gitlab-ci.yml`, deletes the three lines the fix adds, and
+    # asserts the gate reds naming exactly those three — so the guard is seen to catch THE OBSERVED
+    # DEFECT, on the real file, rather than only on a synthetic fixture a future edit could drift
+    # from. The gate ALSO refuses to pass if its two readers disagree (it cross-checks a stdlib
+    # parser against `yaml.safe_load` whenever PyYAML is importable), so a reader bug is a RED.
+    #
+    # Unconditional and stdlib-only, for the reasons this job's other rows give: it reads two keys
+    # of one file, needs no cargo/rustup/network, and a gate wired only to its own paths is one
+    # narrowed `changes:` rule away from going silent. python3 is ASSERTED by the step below, never
+    # installed — this job is `before_script: []`, where an `apt-get update` dies on DNS and exits 0
+    # (see `.artifact-gate`), so an installed dependency would be a green that proves nothing.
+    - echo "=== ci-artifact-paths (#295) ==="
+    - python3 --version
+    - python3 conformance/gates/ci-artifact-paths/check.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -2238,6 +2264,7 @@ tui-parity:
         - "conformance/tools/tui_parity_markdown_reply_script.txt"
         - "conformance/tools/tui_parity_fence_reply_script.txt"
         - "conformance/tools/tui_parity_para_reply_script.txt"
+        - "conformance/tools/tui_parity_fault_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
@@ -2250,7 +2277,9 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u8-fence/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-quote/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-para/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -3074,6 +3103,94 @@ tui-parity:
       assert rc, "the paragraph-break answer fails the U8 bare-bar rule: " + why
       print("U8 PARAGRAPH BREAK OK: interior blank line drawn as a gutter bar carrying no text")
       print("U8-PARA CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
+    # --- #295/U3: the FAILED-TURN capture. Every chain above drives a turn that ENDS NORMALLY, so
+    # every grid the harness had ever recorded drew a FINISHED turn and was structurally silent about
+    # the failure path: the status-row sentence was evidenced only by the renderer seam
+    # (`TurnOutcome::failure_detail`), the drawn `TestBackend` frames and the executed pty gate
+    # `gate58` — never by a 160-column capture. This chain closes that recording gap.
+    #
+    # The defect this grid is read against is exact, not generic. The status-row handler resolves
+    # `UiEvent::TurnFinished.detail` FIRST and only then falls back to `StopReason::footer()`, whose
+    # Error arm is the bare word `failed` (`crates/jack-tui/src/lib.rs:136`). A grid drawing `failed`
+    # with no cause therefore says the detail never arrived — that is the pre-fix shape.
+    #
+    # 400 AND NOT 504, deliberately: `is_transient_error` retries only 502/503/504, so a retried
+    # status would drag the retry ladder's attempt count into every grid and the capture would
+    # measure the backoff as much as the failure. A 400 fails on the FIRST call, so the grid shows
+    # one failure and one cause. `--self-test` asserts the axis stays non-transient for this reason.
+    #
+    # The settle predicate is the trap this axis sets, and the harness handles it: no reply ever
+    # streams under `--mock-fault`, so the usual wait on `PARITYOK` can never become true — the fault
+    # body is deliberately built to carry no reply token and `--self-test` asserts that separation.
+    # Waiting on it would burn the whole `turn_wait` on every run, so the harness waits on the
+    # FAILURE itself (the `[error]` notice) whenever the fault axis is active. The turn is still
+    # WAITED OUT rather than timed, for the reason every chain above gives.
+    #
+    # Its own chain directory: the slice diff selects the newest `[0-9]*/` entry, and this is a
+    # separate manifest axis (`mock_fault`, not `mock_reply`), so a failed-turn entry inside another
+    # chain would become "the latest fixture" and be diffed against a successful-turn capture —
+    # exit 2 with nothing wrong with the product.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_fault_script.txt
+      --mock-fault --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u3-fault"'
+    # Same determinism precondition every chain here shares: a failed-turn grid is evidence only once
+    # the same binary reproduces it byte-for-byte, or a before/after row diff is measuring capture
+    # noise. This matters MORE on the fault axis, which is the one scenario whose settle is driven by
+    # an error path rather than by streamed text.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_fault_script.txt --mock-fault
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u3-fault (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u3-fault/capture-b" | tee /tmp/capture-repro-u3-fault.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u3-fault.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u3-fault.txt'
+    # The U3 witness, asserted on the RAW RECORDED GRID and delegated to the gate's own named,
+    # self-tested rule `check_fail_reason` rather than restated inline, so the shape CI enforces and
+    # the shape `--self-test` proves cannot drift apart. The rule reads its sentinel from
+    # `gate.MOCK_FAULT_SENTINEL`, so this payload cannot drift from the text the mock serves either.
+    #
+    # The RAW sidecar and NOT the normalised capture: the judge compares the cause against the status
+    # row and the notice region, and `normalise()` re-shapes exactly those rows — a cause TRUNCATED
+    # past the pane is a property of the raw 160-column grid and normalisation erases it.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the measured reason the U6/U7/U8 blocks record: a `>-`
+    # folded scalar joins every line into one `python -c` line, so a `#` inside the payload would
+    # swallow every statement after it and leave a green job that asserted nothing. This payload
+    # therefore carries no `#` at all; the commentary lives in the YAML above it.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
+      d="artifacts/tui-capture-u3-fault/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_fault")=="400", m.get("mock_fault")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the failed turn cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_fail_reason(rows)
+      assert rc, "the failed turn fails the U3 cause rule: " + why
+      print("U3 FAILED-TURN CAUSE OK: the cause is drawn and the bare failed verdict is not what is left")
+      print("U3-FAULT CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_fault"], m["capture_label"])' "$CI_PIPELINE_ID"
     # --- #295/U7: the TASK-LIST capture. No existing chain can witness it: the greeting chain
     # and the U6 chain make no `TodoWrite` call, and the U8 chains answer with reply TEXT. The
     # task panel is fed from a call's ARGUMENTS (`capture_tasks`, crates/jack-tui/src/tui.rs) and
@@ -3164,8 +3281,12 @@ tui-parity:
       - artifacts/tui-capture-u8/
       - artifacts/tui-capture-u8-lines/
       - artifacts/tui-capture-u8-para/
+      - artifacts/tui-capture-u3-fault/
       - artifacts/tui-capture-u7/
       - artifacts/tui-capture-u1/
+      - artifacts/tui-capture-u8-fence/
+      - artifacts/tui-capture-u8-marked/
+      - artifacts/tui-capture-u8-quote/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
