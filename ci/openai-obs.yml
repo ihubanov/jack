@@ -5,30 +5,121 @@
 # `before_script:`, so the job it defines SHARES the parent pipeline's `default:` — the
 # authenticated-egress-proxy `before_script` and the `tags: [rust]` runner selection — instead of
 # copying them (a standalone CI_CONFIG_PATH override had to re-establish that proxy by hand; the
-# `include:` shape inherits it, so there is one source of truth). Its one `changes:` list lives in
-# the `.openai-obs-inputs` anchor below, so the rule list is defined once and referenced, never
-# reproduced inline.
+# `include:` shape inherits it, so there is one source of truth). The capture INPUT paths live in the
+# `.openai-obs-inputs` anchor below and the TRIGGERS in `.openai-obs-rules`, so each is defined once
+# and referenced, never reproduced inline.
 #
 # It brings up a REAL OpenAI-compatible server ON THE RUNNER — llama.cpp `llama-server` with a
 # sub-500MB Qwen2.5-0.5B-Instruct Q4_K_M GGUF — and captures six turns byte-for-byte through a
 # logging forward-proxy: plain streamed, non-streamed, one tool, two tools in one message, a token
 # ceiling, and a `logprobs`/`top_logprobs` turn (#208's judge input). Server build and model are
-# cached so runs after the first do not re-download. The captures it emits (`obs-out/`) are the
+# cached so runs after the first do not re-download. The captures it emits (`obs-out/`) ARE the
 # fixtures committed under `conformance/fixtures/provider/openai/`.
 
+# ==================================================================================================
+# CADENCE — why this job is rare rather than per-MR (#206 follow-up).
+#
+# It is a CAPTURE, not a verification. It costs 6-17 runner-minutes measured (job 233966 = 389 s,
+# 233424 = 1030 s) and it produces an ARTIFACT a human diffs and commits; the committed fixtures
+# barely change (two commits total, 2026-10-14 and 2026-10-15). Re-deriving them on every pipeline
+# buys a fresh copy of unchanged bytes.
+#
+# MEASURED BEHAVIOUR of the old rule (the bare `changes:` anchor used directly as `rules:`), from
+# the API, not from reading the YAML:
+#   * MR pipelines DID filter, both ways. NEGATIVE: pipelines 10044, 10038, 10036, 10033 (all
+#     `merge_request_event`) have no `openai-observe` job in the job list at all, and MRs !1413,
+#     !1414, !1416, !1415, !1417, !1418 touch neither input path. POSITIVE control: MR !333
+#     (`jack-core/206-mr1-fixtures`) DID change `conformance/tools/openai_observe.py`, and its MR
+#     pipelines 4071/4072 both created and ran the job (jobs 31386 and 31396, status `success`).
+#     So on the MR source the old rule was correct — which is why the fix must not break it.
+#   * On an MR pipeline `before_sha` is ALSO all-zero; GitLab compares the MR's own diff there
+#     instead. That is the distinction the new rules depend on.
+#   * Pipeline 5299 (`push`, `jack-tui/t29-markdown-cache`) is the case
+#     `ops/gate-verdict-fixtures/p5299-skipped.json` records: job 62852 `openai-observe` is
+#     `skipped`. Its own note says "rules matched, pipeline-level skip" — the job was CREATED
+#     (`changes:` matched) and then skipped because an earlier stage FAILED (the pipeline is
+#     `failed`, with `build`/`feature-tui`/`msrv-floor` red). That commit touched neither input
+#     path, so this is further evidence a `changes:` arm against an all-zero `before_sha` matches
+#     everything.
+#   * API-SOURCE PIPELINES ALWAYS RAN IT — and this is the real defect. An API-triggered pipeline
+#     is built with `before_sha` = 0000000000000000000000000000000000000000 (measured: ALL 35 api
+#     pipelines in the newest 100 had it), so a `changes:` arm matches UNCONDITIONALLY. Evidence:
+#     pipeline 9500 / job 206340 ran 902 s on a commit (`d60fefbf`) that touched only
+#     `crates/jack-cli/src/interactive.rs`, `crates/jack-cli/tests/tui_pty.rs` and a gate script;
+#     10039 / job 233966 and 10037 / job 233826 (a `.gitlab-ci.yml`-only commit) did the same. The
+#     job was therefore NOT gated on the capture inputs at all on the source this fleet uses most
+#     — it was a tax on every API pipeline. The rules below close that.
+#
+# WHAT RUNS IT NOW — four arms:
+#   1. `$OPENAI_OBSERVE_FORCE == "1"`: reachable on demand, from ANY source (web/api included).
+#      A VARIABLE, not `when: manual`, deliberately: a `rules:when: manual` job defaults to
+#      `allow_failure: false` and would park a pipeline in "blocked" waiting on a click — the
+#      opposite of cheap. An unset variable creates no job, so this costs nothing until a lane
+#      genuinely needs a fresh capture.
+#   2. a SCHEDULED pipeline: the deliberate cadence. NOTE: project 13 currently has ZERO pipeline
+#      schedules (`/pipeline_schedules` = []), so this arm is INERT until one is created to point
+#      at the default branch (e.g. nightly). Stated here rather than assumed.
+#   3. a change to a capture INPUT on a source where `changes:` MEANS something — the MR DIFF, or a
+#      `push`. This is the correctness arm and it is deliberately KEPT: an edit to `CASES` with no
+#      re-capture is exactly the drift this job exists to make visible. It is scoped with `if:`
+#      precisely because the same `changes:` cannot express "changed" on an api/web pipeline (see
+#      above), where it would match unconditionally.
+#   4. everything else: `when: never`. That includes every api/web pipeline, which is where the
+#      old rule leaked.
+#
+# WHAT CATCHES FIXTURE-vs-HARNESS DIVERGENCE while no capture is running (the correctness question
+# this cadence has to answer honestly):
+#   * The committed RESPONSES are NOT re-derived by anything. They carry per-run fields (`id`,
+#     `created`, `timings`, `prompt_ms`, `predicted_ms`), so a fresh capture can never be
+#     byte-identical and a naive diff gate is impossible — a gate comparing them would red on every
+#     run and get muted. Nothing today asserts that these bytes match what the instrument emits.
+#     That is a STATED GAP, not a covered one; closing it needs a contract check that parses a
+#     capture and compares only its stable subset (case list, finish_reason, tool-call count,
+#     logprob shape). Recorded as follow-up.
+#   * The INPUT edit IS caught: arm 3 runs the job when `openai_observe.py` or this file changes,
+#     so an edit to `CASES` cannot land without a fresh artifact being produced alongside it.
+#   * The fixtures remain EXERCISED: `openai-adapter-gate` replays four of them on every
+#     release-inputs pipeline and asserts specific values ("Alright", `input_tokens:36`, TWO
+#     parallel tool calls). A deleted or structurally broken fixture reds there; a merely STALE one
+#     does not — which is exactly the residual gap above.
+# ==================================================================================================
+
 # The capture INPUTS: the instrument, and this harness. Committing the captured fixtures (the
-# OUTPUTS) does not re-trigger the job. One anchor, referenced by the job's `rules:` below.
+# OUTPUTS) does not re-trigger the job.
 .openai-obs-inputs: &openai-obs-inputs
-  - changes:
-      - "conformance/tools/openai_observe.py"
-      - "ci/openai-obs.yml"
+  - "conformance/tools/openai_observe.py"
+  - "ci/openai-obs.yml"
+
+# The TRIGGERS, one anchor so the list cannot drift between the job and any future consumer.
+# Order matters: the first matching rule decides, so `when: never` is LAST.
+#
+# The input arm is spelled as TWO rules rather than one `if: $CI_PIPELINE_SOURCE =~ /.../`: every
+# `if:` in this repo uses `==`, and a construct that appears nowhere else is a construct nobody has
+# run here. Both arms reference the SAME `*openai-obs-inputs` alias, so the path list is still
+# written once.
+#
+# `merge_request_event` is the MR's own diff (GitLab compares the MR changes there, not
+# `before_sha`), so this is the precise "did the change set touch the instrument?" arm.
+# `push` is kept as the safety net: the repo does accept main pushes, and a harness edit made
+# directly on the default branch must still produce a capture — the fallback rule is
+# `when: never`, so without this arm such an edit would run nothing. The cost is that a harness
+# change which goes through an MR matches its MR pipeline AND the later main push: two captures for
+# one change. That is a deliberate trade (a rare, ~8 min duplicate) chosen over a silent gap.
+.openai-obs-rules: &openai-obs-rules
+  - if: '$OPENAI_OBSERVE_FORCE == "1"'
+  - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    changes: *openai-obs-inputs
+  - if: '$CI_PIPELINE_SOURCE == "push"'
+    changes: *openai-obs-inputs
+  - when: never
 
 openai-observe:
   image: rust:1-bookworm
   stage: conformance
   interruptible: true
   timeout: 30m
-  rules: *openai-obs-inputs
+  rules: *openai-obs-rules
   variables:
     # Pinned vintage: server release + model repo/revision. Bump = a NEW capture, never silent drift.
     LLAMA_TAG: "b11617"
