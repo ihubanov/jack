@@ -302,7 +302,21 @@ _SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
 # quadrant glyph plus the trailing ellipsis — because `jack ▸ ` also opens ordinary reply rows, and
 # a reply swallowed as process noise would hide a real content difference (the self-test's
 # negative arm watches exactly that).
-_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*…\s*$")
+#
+# #295/U2: the row does NOT end at the ellipsis once the turn passes `ELAPSED_REVEAL_MS` (30 s,
+# `crates/jack-tui/src/status.rs:226`). Past that bound the renderer appends ` <elapsed>` and then
+# the in/out token pair, a `ctx N%` figure and a sub-agent clause (`status.rs:564`-`:600`), so the
+# line reads `jack ▸ ▖ Thinking… 2m03s · ↓ 12.1k tokens`. An END-ANCHORED predicate rejects that
+# and the row falls through to the CONTENT path, carrying numbers that move between two captures of
+# one binary — the exactly-nondeterministic grid #321's pins exist to prevent. Measured: with `\s*$`
+# the three revealed forms above all miss the mask and normalise to their raw text.
+#
+# A live row that also carries the interrupt hint (`… · esc to interrupt`, the common case) already
+# masks, because `_HINTS` is tested BEFORE this predicate and matches anywhere on the line. The gap
+# is therefore the hint-less revealed row — a real state (`interrupt: None` when no key is bound,
+# `status.rs:356`), not a hypothetical one. Widening is safe: the quadrant glyph plus the ellipsis
+# is still required, so `jack ▸ hello world` and a reply gutter row stay CONTENT.
+_SPINNER_JACK = re.compile(r"^\s*jack\s*\u25b8\s+[\u2590-\u259f]\s*\S*\u2026(?:\s.*)?$")
 # #421: the status row that marks a turn STILL RUNNING. Both products paint "esc to interrupt"
 # there while a turn streams (measured: Jack's `jack ▸ ▖ Thinking… · esc to interrupt`, job 138994
 # @ 9c1deea2; the reference's working row / status bar), and an IDLE composer replaces it with the
@@ -1879,6 +1893,34 @@ def self_test():
         ok("a missing #319 status row still diverges (masking is not 'always equal')")
     else:
         bad("an absent #319 status row must remain a divergence")
+
+    # #295/U2: past the 30 s reveal the live row grows a clock and token pair, so an
+    # END-ANCHORED predicate let those numbers reach the compared grid. Each revealed form must
+    # mask to the SAME marker as the young one, or two captures of one binary disagree on numbers
+    # that are not the renderer's behaviour.
+    young = normalise("jack ▸ ▖ Thinking…")
+    for label, revealed in [
+        ("clock only", "jack ▸ ▖ Thinking… 2m03s"),
+        ("clock + tokens", "jack ▸ ▖ Thinking… 2m03s · ↓ 12.1k tokens"),
+        ("full pair", "jack ▸ ▖ Thinking… 12.4s · ↑ 1.2k / ↓ 12.1k tokens"),
+        ("ctx + sub-agent", "jack ▸ ▖ Thinking… 5m00s · ctx 42% · waiting on scout · 3 tools"),
+    ]:
+        if normalise(revealed) == young:
+            ok(f"the revealed live row ({label}) masks to <SPINNER> like the young one (#295/U2)")
+        else:
+            bad(f"the revealed live row ({label}) leaked past the mask: {normalise(revealed)!r}")
+    # And the widened predicate must still refuse CONTENT that shares the `jack ▸ ` lead — the
+    # widening is a suffix allowance, not a blanket `jack ▸ ` swallow.
+    for label, content in [
+        ("a reply row", "jack ▸ hello world"),
+        ("a gutter row", "jack ▸ │ PARITYOK"),
+        ("a reply ending in an ellipsis", "jack ▸ the fold is not done…"),
+    ]:
+        normalized = normalise(content)
+        if "<SPINNER>" not in "\n".join(normalized):
+            ok(f"{label} stays content, not <SPINNER> (#295/U2 widened mask)")
+        else:
+            bad(f"{label} was wrongly swallowed by the widened mask: {normalized!r}")
 
     # ...but NOT screen content.
     c = normalise("❯ hello world\n> bye")
