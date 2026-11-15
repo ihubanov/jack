@@ -1,0 +1,29 @@
+# TUI #295/U6 keystroke script — the LONG TOOL RESULT *EXPANDED*, so its fold is on screen.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A THIRD SCRIPT: tui_parity_tool_result_script.txt records the same turn but stops at the
+# COLLAPSED call row (`» read … ✔ ok 0.0s · 2 lines`). The fold lives in the INLINE expansion,
+# which `toggle_run` splices in only when a run's `expanded` is false — so a capture has to press
+# the two keys that expand it. `ctrl-o` is NOT that key: it opens the full-screen transcript view,
+# which renders `run_full` and is deliberately UNCAPPED (it exists to show everything), so a
+# `ctrl-o` capture is the one view guaranteed to stay unfolded.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-tool Read
+# --script conformance/tools/tui_parity_tool_fold_script.txt`. The `fold` step writes TAB then
+# Enter in one go: `tab` focuses the tool block (`FocusNext`) and `enter` on an EMPTY composer
+# toggles it (`BlockKey::Toggle`). `key enter` / `key tab` are refused by the gate on purpose —
+# the sequence is a step KIND, not a control byte.
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `fold` step the call
+# row carries the collapsed tail and — because the block now holds focus — leads with `▶` rather
+# than `»` (`mark_focus_row` swaps the first lead glyph). BENEATH it the result body is drawn, and
+# every row of it starts at column 5 (`  ⎿  ` for the first, five spaces for each continuation),
+# ending in `… +N chars`. The collapse into `· N lines` is GONE. A grid still showing only the
+# `» … · N lines` row means the step sent nothing; payload at column 0 is the pre-U6 flood.
+#
+# Steps: paint -> type a prompt -> submit (the turn runs Read) -> fold (expand it) -> ctrl-c.
+paint
+type read the long tool result fixture
+submit
+fold
+ctrl-c
