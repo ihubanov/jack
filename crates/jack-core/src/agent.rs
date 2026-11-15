@@ -1534,6 +1534,36 @@ pub fn render_brief_header(brief: &Value) -> String {
     header
 }
 
+/// #577 (spec §6.2): the sentence a run ends with when its `Brief` correction budget is spent.
+///
+/// The spec requires the failure to name **the schema and the offending value**, so both
+/// rejections are quoted rather than summarised: the first says what the model was told, and the
+/// second says what it did with that. When the two are identical the repeat is itself the
+/// diagnosis — the model saw the error and sent the same value again — so it is named as a repeat
+/// instead of printed twice. Mirrors [`crate::too_long::refusal`], which reports what the one
+/// narrowing pass actually shed for the same reason: the operator needs the real evidence, not a
+/// claim that something failed.
+#[must_use]
+pub fn brief_refusal(first: &str, second: &str) -> String {
+    let contract = "`Brief` takes one object with a `status` of \"done\" or \"unable\", a \
+                    `summary`, and an `unable_reason` whenever the status is \"unable\"";
+    if first.trim() == second.trim() {
+        format!(
+            "the `Brief` value was rejected twice with the same error, so the run ended instead \
+             of asking again — the contract is {contract}. Error: {}",
+            first.trim()
+        )
+    } else {
+        format!(
+            "the `Brief` value was rejected, the model was given one correction, and the \
+             corrected value was rejected too, so the run ended — the contract is {contract}. \
+             First rejection: {}. After the correction: {}",
+            first.trim(),
+            second.trim()
+        )
+    }
+}
+
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
@@ -1702,6 +1732,11 @@ pub struct Agent {
     /// not recover the value by scanning `RunResult::messages`. `None` for a run that never called
     /// `Brief` — every pre-#577 child, whose prose report is unchanged. Interior-mutable because
     /// the loop borrows the agent.
+    ///
+    /// **Cleared at the start of every run** ([`Self::run_with_inner`]): the value belongs to the
+    /// run that produced it, so a continuation on the same agent cannot inherit it. Without that,
+    /// a second run that never called `Brief` would hand its lead the FIRST run's result, and a
+    /// stale typed result reads as authoritative prose never did.
     brief: Mutex<Option<Value>>,
 }
 
@@ -2556,6 +2591,13 @@ impl Agent {
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
+        // #577: the typed result belongs to the run that produced it. Cleared HERE — once per run,
+        // at the one seam every entry point passes through — so a continuation on the same agent
+        // (a `SendMessage` reply, or the nudge pass in `agents.rs`) that never calls `Brief`
+        // reports `None` instead of silently handing its lead the PREVIOUS run's value. A stale
+        // typed result is worse than stale prose: it looks authoritative and the lead branches on
+        // it. Cleared at the boundary rather than at the read so every reader sees one answer.
+        *self.brief.lock_ok() = None;
         // #441: the child progress bound's run state. `bound_caps` is `None` for the lead — every
         // CHILD (`agent_id.is_some()`) is bounded, whatever its tool set, and the lead never is.
         // `bound_started` is the spawn instant the wall-clock axis measures from; a continuation
@@ -2696,6 +2738,15 @@ impl Agent {
         // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
         let mut child_bound: Option<crate::child_bound::Trip> = None;
         let mut bound_write_up_asked = false;
+        // #577 (spec §4/§6.2): the `Brief` correction budget for THIS run. `brief_rejected` is the
+        // first rejection the model was shown, kept only so the second one can quote it; the latch
+        // is spent the moment a second rejection arrives, and `brief_failed` carries the sentence
+        // the boundary turns into the run's error. Both are per run, like the latches above: a
+        // correction is never inherited from an earlier run, and a run that never briefs pays
+        // nothing. The harness reads the call RESULT rather than re-validating the value, because
+        // `jack-core` has no `jack-tools` dependency to call the tool with.
+        let mut brief_rejected: Option<String> = None;
+        let mut brief_failed: Option<String> = None;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -3344,11 +3395,31 @@ impl Agent {
                     // because the value never reaches the transcript: `tool_output` keeps
                     // `Outcome::Ok { data }` only as `ToolOutput::outcome`, and
                     // `route_read_payload` drops a generic object from the wire content entirely.
-                    // A failed call records nothing, so a corrected retry is the value the lead
-                    // receives.
-                    if !out.is_error && name == BRIEF_TOOL_NAME {
-                        if let Some(data) = out.outcome.clone() {
+                    //
+                    // Spec §4/§6.2: a rejection is the model's chance to correct the value, and it
+                    // gets exactly ONE. The harness reads the call RESULT rather than re-validating
+                    // (jack-core has no `jack-tools` dependency), so the bound lives here, shaped on
+                    // `too_long_retried`: the first rejection is recorded and returned to the model
+                    // as the ordinary error it already is; a second rejection in the same run ends
+                    // the run. A repeated mismatch proves the first error was not actionable, and
+                    // asking a third time spends context without improving the odds (spec §4).
+                    if name == BRIEF_TOOL_NAME {
+                        if out.is_error {
+                            // `clone` rather than a borrow: the latch is reassigned in the other
+                            // arm, and these strings are one short line, paid only on a rejection.
+                            if let Some(first) = brief_rejected.clone() {
+                                brief_failed = Some(brief_refusal(&first, &out.content));
+                            } else {
+                                brief_rejected = Some(out.content.clone());
+                            }
+                        } else if let Some(data) = out.outcome.clone() {
                             *self.brief.lock_ok() = Some(data);
+                            // A compliant call consumes the latch: the value arrived, so any later
+                            // `Brief` in this run earns its own single correction. It also clears a
+                            // failure recorded earlier in the SAME round — a run that holds a valid
+                            // value has its result, and failing it would discard one it was given.
+                            brief_rejected = None;
+                            brief_failed = None;
                         }
                     }
                     // One transcript. `content` is what the model receives (a block array for an
@@ -3418,6 +3489,16 @@ impl Agent {
                         last_turn,
                         nudge_error: None,
                     });
+                }
+                // #577 (spec §6.2): the correction budget is spent and the model still did not
+                // comply, so the run fails LOUDLY rather than asking again. Raised HERE, at the
+                // round boundary, because the round's `tool_result` is already in the transcript:
+                // returning from inside the call loop above would leave the `tool_use` unpaired,
+                // which #306 S2 forbids. `RetriesExhausted` is terminal, and its sentence is what
+                // the caller logs (`provider_failure_detail`), so the schema and the offending
+                // value reach the operator without a new error variant.
+                if let Some(message) = brief_failed.take() {
+                    return Err(ProviderError::RetriesExhausted(message));
                 }
                 // #441: the child progress bound, checked at every tool-round boundary — after the
                 // round's results are in the transcript and before the next model request. The
@@ -19521,6 +19602,179 @@ mod tests {
         assert!(
             !shown.contains("[brief]"),
             "a prose-only report must be unchanged: {shown}"
+        );
+    }
+
+    // #577: spec §4 / §6.2 — the correction bound. `StubToolRunner` answers every call the same
+    // way, so it cannot express "rejected, then accepted"; these tests need a runner whose answer
+    // changes per call.
+
+    /// A runner that rejects the first `rejections` `Brief` calls and accepts the rest, echoing a
+    /// message of the shape `jack_tools::Brief` really produces. `None` rejects every call.
+    struct BriefScript {
+        rejections: Option<usize>,
+        calls: std::sync::atomic::AtomicUsize,
+        accepted: Value,
+    }
+
+    impl BriefScript {
+        fn new(rejections: Option<usize>, accepted: Value) -> Self {
+            Self {
+                rejections,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                accepted,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ToolRunner for BriefScript {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let reject = self.rejections.is_none_or(|k| n < k);
+            if reject {
+                let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
+                return ToolOutput {
+                    content: rejection.into(),
+                    blocks: None,
+                    transcript: None,
+                    outcome: None,
+                    is_error: true,
+                };
+            }
+            ToolOutput {
+                content: "Brief recorded".into(),
+                blocks: None,
+                transcript: None,
+                outcome: Some(self.accepted.clone()),
+                is_error: false,
+            }
+        }
+    }
+
+    /// One scripted `Brief` call followed by a plain-text end of turn.
+    fn brief_call_script(id: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some(crate::BRIEF_TOOL_NAME.into()),
+                arguments_json: serde_json::json!({ "status": "maybe" }).to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    fn text_script(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// §6.2's first half: a rejection is returned to the model as an ordinary error, and the ONE
+    /// correction it produces is the value the lead receives.
+    #[tokio::test]
+    async fn a_rejected_brief_then_a_corrected_one_records_the_corrected_value() {
+        let accepted = serde_json::json!({
+            "status": "done",
+            "summary": "edited the file"
+        });
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(brief_call_script("brief-1"))
+                // The correction: a second `Brief` call, made after reading the rejection.
+                .with_script(brief_call_script("brief-2"))
+                .with_script(text_script("Filed my report.")),
+        );
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![brief_tool_definition()],
+            Box::new(BriefScript::new(Some(1), accepted.clone())),
+        );
+        agent
+            .run(Vec::new())
+            .await
+            .expect("one correction is allowed, so the run completes");
+        assert_eq!(
+            agent.brief(),
+            Some(accepted),
+            "the corrected value must be the run's typed result"
+        );
+    }
+
+    /// §6.2's second half: a second mismatch ends the run **visibly**, naming the contract and the
+    /// offending value. The assertion is on the sentence the operator would read, because "it
+    /// returned an error" is not the requirement.
+    #[tokio::test]
+    async fn a_second_rejected_brief_ends_the_run_naming_the_contract_and_the_value() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(brief_call_script("brief-1"))
+                .with_script(brief_call_script("brief-2")),
+        );
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![brief_tool_definition()],
+            // Every call is rejected, so the budget is spent on the second.
+            Box::new(BriefScript::new(None, serde_json::json!({}))),
+        );
+        let err = agent
+            .run(Vec::new())
+            .await
+            .expect_err("a second rejection must end the run, not ask a third time");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("status"),
+            "the failure must name the contract it violated: {shown}"
+        );
+        assert!(
+            shown.contains("unable"),
+            "the contract must name the accepted values: {shown}"
+        );
+        assert!(
+            shown.contains("got \"maybe\""),
+            "the failure must quote the offending value, not just say it failed: {shown}"
+        );
+        assert_eq!(
+            agent.brief(),
+            None,
+            "a run that never produced a valid value records no typed result"
+        );
+    }
+
+    /// The stale-Brief bug: the typed result belongs to the run that produced it, so a later run on
+    /// the same agent must not hand its lead the previous run's value. This is the shape a
+    /// continuation (`SendMessage`) and `agents.rs`'s nudge pass both take.
+    #[tokio::test]
+    async fn a_second_run_on_the_same_agent_does_not_inherit_the_first_runs_brief() {
+        let first = serde_json::json!({ "status": "done", "summary": "the first run's result" });
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(brief_call_script("brief-1"))
+                .with_script(text_script("Filed my report."))
+                // The second run never briefs: it just answers in prose.
+                .with_script(text_script("All done, no report this time.")),
+        );
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![brief_tool_definition()],
+            Box::new(BriefScript::new(Some(0), first.clone())),
+        );
+        agent.run(Vec::new()).await.expect("first run completes");
+        assert_eq!(
+            agent.brief(),
+            Some(first),
+            "the first run's value is its own"
+        );
+
+        agent.run(Vec::new()).await.expect("second run completes");
+        assert_eq!(
+            agent.brief(),
+            None,
+            "a run that never briefed must not inherit the previous run's typed result"
         );
     }
 }
