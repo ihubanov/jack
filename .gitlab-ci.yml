@@ -2552,7 +2552,8 @@ tui-parity:
     # payload runs on its own. Measured on pipeline 10128 job 238074, a comment reading "U4's two
     # claims…" ended the string right there and the job died with
     # `IndexError: list index out of range` on the earlier `sys.argv[1]` line — a real red for a
-    # prose reason. Explanatory prose therefore goes HERE, above the block, never inside it.
+    # prose reason; the same trap caught the greeting chain's rationale on pipelines 10128/10130.
+    # Explanatory prose therefore goes HERE, above the block, never inside it.
     #
     # U4 rides on this same sidecar, and that is deliberate rather than convenient. Its two claims
     # are about the SETTLED bottom chrome (`default permissions` on the composer row,
@@ -2561,6 +2562,11 @@ tui-parity:
     # committed latest grid records the verification-gate retry, so it is not a trustworthy settled
     # frame. A second script would add a whole capture chain to assert two rows this one already
     # draws, so the rule is applied here instead.
+    #
+    # U5 rides on this same sidecar too. Its claim is a NEGATIVE one — no header text may fuse into
+    # a rule — and the settled grid is exactly where the defect used to show: the pre-fix shape was
+    # `jack──────…`, the transcript border carrying the title. Judged here rather than in a chain of
+    # its own for the same reason as U4: the rows to judge are already drawn.
     - |
       /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
       d="artifacts/tui-capture-u1/capture"
@@ -2583,6 +2589,9 @@ tui-parity:
       rc,why=gate.check_footer_names_mode(rows)
       assert rc, "the bottom chrome fails the U4 footer rule: " + why
       print("U4 BOTTOM CHROME OK: worded chip + live mode-cycle hint")
+      rc,why=gate.check_header_not_fused(rows)
+      assert rc, "the identity header fails the U5 no-fusion rule: " + why
+      print("U5 HEADER OK: no header text on or beside a rule")
       print("U1 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_thinking"], m["capture_label"])
       print("U1 RAW submit GRID (collapsed pill), %d row(s):" % len(rows))
       print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
