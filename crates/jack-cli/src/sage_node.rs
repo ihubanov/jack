@@ -2151,23 +2151,16 @@ pub(crate) fn ensure() -> Result<String, String> {
         let boot_plan = placement::plan(&boot_requests, &devices, inventory.clone(), &overrides);
         let embed_record = start_embed(boot_plan.target(ModelKind::Embed));
         embed_up = embed_tier_answered(embed_record.as_ref());
-        // Safety arm (#452's remaining guarantee): if the device could not be probed but a LOCAL
-        // embedder won the GPU tier, pin the judge to the CPU rather than letting an unpinned
-        // engine race that embedder for the card. An explicit operator choice still wins.
-        let mut judge_overrides = overrides;
-        let local_gpu_embed = embed_record
-            .as_ref()
-            .and_then(|record| record.get("tier"))
-            .and_then(serde_json::Value::as_str)
-            == Some("gpu");
-        if inventory == Inventory::Unavailable && local_gpu_embed {
-            judge_overrides = judge_overrides.set_if_absent(ModelKind::Judge, Target::Cpu);
-            placement_debug(
-                "device inventory unavailable while a local embedder won the GPU tier — the judge \
-                 falls back to the CPU (#452 safety arm)",
-            );
-        }
-        placement_plan = placement::plan(&boot_requests, &devices, inventory, &judge_overrides);
+        // #452 removed: there is NO default CPU pin for the judge (#505). When the device
+        // inventory is unprobeable the fit answers `Unverified` and Jack pins no library at all, so
+        // the engine's own GPU-first autodetect decides — the same rule the embedder and the
+        // reranker follow. The old arm here pinned the judge to the CPU whenever a LOCAL embedder
+        // had won the GPU tier, which forced the judge off the card by default and contradicted
+        // #505's "GPU first, CPU only for a model that does not fit". A model still drops to the
+        // CPU on its own when it genuinely cannot fit, which the fit calculation decides from
+        // measured VRAM; and an explicit operator choice (`OLLAMA_LLM_LIBRARY`, the per-model
+        // overrides) still wins over both.
+        placement_plan = placement::plan(&boot_requests, &devices, inventory, &overrides);
         rerank_mode = resolve_rerank_mode(rerank_switch, placement_plan.target(ModelKind::Rerank));
         log_placement(&placement_plan, &boot_plan, embed_record.as_ref());
         // #505: a server recorded by a PREVIOUS node is stopped before this run starts its own —
