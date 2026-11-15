@@ -784,6 +784,11 @@ impl std::fmt::Debug for TaskRegistry {
 pub struct TaskExitGuard {
     registry: Arc<TaskRegistry>,
     id: String,
+    /// #576: disarmed when the run is handed to another executor. The guard's whole job is to
+    /// notice that the executor holding the entry went away — but a promoted run has not gone away,
+    /// it has changed hands, and its new executor closes the entry at its own true exit. Leaving
+    /// this armed would record a live promoted child as `Failed` the moment its caller returned.
+    armed: bool,
 }
 
 impl TaskExitGuard {
@@ -793,12 +798,25 @@ impl TaskExitGuard {
         Self {
             registry,
             id: id.into(),
+            armed: true,
         }
+    }
+
+    /// Hand the entry over: this executor is no longer the one that owns `id`'s exit.
+    ///
+    /// Called at the moment a run is promoted to the background (#576). Deliberately named for
+    /// what it does rather than for how, because the downstream invariant is the point: after
+    /// `disarm`, this guard will never close the entry, so exactly one executor is its witness.
+    pub fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for TaskExitGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         // Take the cancel lock and release it BEFORE the entries lock: `register` takes cancels
         // then entries, and a guard that reached back the other way would invert that order.
         let cancelled = self

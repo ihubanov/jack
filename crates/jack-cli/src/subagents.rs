@@ -136,143 +136,40 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             {
                 child = child.with_cancel(flag);
             }
-            let progress = job.tasks.as_ref().map(|tasks| {
-                jack_core::TaskProgress::new(Arc::clone(tasks), job.handle.id.clone())
+            let progress: Option<Arc<jack_core::TaskProgress>> = job.tasks.as_ref().map(|tasks| {
+                Arc::new(jack_core::TaskProgress::new(
+                    Arc::clone(tasks),
+                    job.handle.id.clone(),
+                ))
             });
             // #370: a background child's tool calls must ALSO reach the live tree. Before this,
             // the registry observer was the child's only sink, so a running child's row read
             // `0 tools` for its whole life — the calls went somewhere with no tool count.
             let tree_tools = tree.as_ref().map(|t| {
-                jack_core::ChildToolObserver::new(
+                Arc::new(jack_core::ChildToolObserver::new(
                     job.handle.id.clone(),
                     Arc::clone(t),
-                    progress.as_ref().map(|p| p as &dyn jack_core::TurnObserver),
-                )
+                    progress
+                        .as_ref()
+                        .map(|p| Arc::clone(p) as Arc<dyn jack_core::TurnObserver>),
+                )) as Arc<dyn jack_core::TurnObserver>
             });
             let outcome = match (tree_tools.as_ref(), progress.as_ref()) {
                 (Some(tree_observer), _) => {
-                    child
-                        .run_with(
-                            messages,
-                            Some(tree_observer as &dyn jack_core::TurnObserver),
-                        )
-                        .await
+                    child.run_with(messages, Some(tree_observer.as_ref())).await
                 }
-                (None, Some(observer)) => {
-                    child
-                        .run_with(messages, Some(observer as &dyn jack_core::TurnObserver))
-                        .await
-                }
+                (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, None) => child.run(messages).await,
             };
-            let (report, bound_note, is_error, cancelled) = match outcome {
-                Ok(result) => {
-                    let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
-                    let text = crate::turn::final_text(&result.messages);
-                    let report = if cancelled && text.trim().is_empty() {
-                        "background subagent cancelled before it finished".to_string()
-                    } else {
-                        text
-                    };
-                    // #441 / spec §4: a background child stopped by the progress bound delivers its
-                    // PARTIAL report with the bound note appended. `is_error` stays `false` — the
-                    // spawn succeeded, the findings are real, and only the tag says it was stopped.
-                    // The note names where the text lives: this report, or the task's file when one
-                    // is recorded (a subagent normally has none — `TaskRegistry::output_path`).
-                    //
-                    // #568: the note is carried OUT of the report, in its own field, and NOT
-                    // concatenated here. The lead folds a background report at its own drain
-                    // (`CompletionNotification::folded`), which keeps the HEAD of a long report —
-                    // so a note glued to the raw text is the first thing a write-up longer than
-                    // `ReportFold::max_chars` pushes past the cut, and the lead then reads a
-                    // PARTIAL report as a finished one. `folded()` renders this field AFTER the
-                    // fold, mirroring the foreground `append_bound_note`, which has always been
-                    // applied after `report_fold.fold` for precisely this reason.
-                    let bound_note = match &result.outcome {
-                        jack_core::TurnOutcome::ChildBound(bound) => {
-                            let partial = job
-                                .tasks
-                                .as_ref()
-                                .and_then(|tasks| tasks.output_path(&job.handle.id))
-                                .map_or(
-                                    jack_core::ChildPartial::Report,
-                                    jack_core::ChildPartial::File,
-                                );
-                            Some(bound.note(&partial))
-                        }
-                        _ => None,
-                    };
-                    (report, bound_note, false, cancelled)
-                }
-                Err(err) => (
-                    format!("background subagent failed: {err}"),
-                    None,
-                    true,
-                    false,
-                ),
-            };
-            // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
-            // child actually completed — not where it was dispatched. Emission is fire-and-forget.
-            // The payload keeps the note: the hook reports what the child said, and a bound stop's
-            // last message carries the PARTIAL tag end to end, as it did before #568 split the two.
-            if let Some(hooks) = &job.hooks {
-                let message = match &bound_note {
-                    Some(note) => format!("{report}\n\n{note}"),
-                    None => report.clone(),
-                };
-                hooks.stop(&job.handle.id, &job.agent_type, None, &message);
+            Completion {
+                handle: job.handle,
+                channel: job.channel,
+                hooks: job.hooks,
+                agent_type: job.agent_type,
+                tasks: job.tasks,
+                tree,
             }
-            // #501 A: the END half, on the path a background child actually finishes through —
-            // `spawn_background` hands the job here, so `run_child_for_report`'s foreground
-            // `subagent-end` never sees it. Emitted before the deposit and closing the same spawn
-            // the start named, so a report that arrived is a row rather than an inference. `ok` vs
-            // `error` is this run's own `is_error`, and `cancelled` is separate on purpose: a
-            // cancelled child delivered a real (partial) report, which `is_error=false` alone
-            // cannot distinguish from an ordinary finish.
-            log_background_line(
-                "end",
-                &job.handle,
-                &job.agent_type,
-                &format!(
-                    "outcome={} cancelled={} report_chars={}",
-                    if is_error { "error" } else { "ok" },
-                    cancelled,
-                    report.chars().count(),
-                ),
-            );
-            // #295 U3, one layer out: on a failed child the report IS the reason, so the tree
-            // header can say why instead of a bare `failed`. Captured BEFORE the report is moved
-            // into the completion notification below; the clone only happens on the error path.
-            let fail_detail = is_error.then(|| report.clone());
-            // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
-            // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
-            // reversing these two would let the driver wake, find nothing, and sleep past the
-            // report until the next unrelated event.
-            job.channel.notify(CompletionNotification {
-                handle: job.handle.clone(),
-                report,
-                bound_note,
-                is_error,
-                terminal: true,
-            });
-            // #319: the tree row closes at the same join that fires `SubagentStop`.
-            if let Some(tree) = tree {
-                tree.subagent_finished(&job.handle.id, !is_error, fail_detail.as_deref());
-            }
-            // #303 S1: close the registry entry the dispatch opened — a background child that
-            // never joins would hold the worker cap down forever.
-            if let Some(tasks) = &job.tasks {
-                tasks.finish(
-                    &job.handle.id,
-                    if cancelled {
-                        jack_core::TaskStatus::Cancelled
-                    } else if is_error {
-                        jack_core::TaskStatus::Failed
-                    } else {
-                        jack_core::TaskStatus::Completed
-                    },
-                );
-            }
+            .report(outcome);
         });
         // #563: this dispatcher cannot refuse a start, and must not pretend it can. `Handle::spawn`
         // returns a `JoinHandle`, never a `Result`, and tokio 1.x exposes no shutdown query on
@@ -282,6 +179,167 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         // watcher see it. Returning a fabricated error here would be worse than the honesty gap —
         // it would tell the lead a spawn failed when it had not.
         Ok(())
+    }
+
+    /// #576: take over a run that is **already in progress**.
+    ///
+    /// The aesthetics of the foreground path are irrelevant here: the run arrived suspended at the
+    /// await it had reached, so polling it continues the same transcript. Everything after the run
+    /// — the report, `SubagentStop`, the tree row, the registry entry — goes through [`Completion`],
+    /// the same join `dispatch` uses, so a promoted child is indistinguishable from a
+    /// `run_in_background` one once it lands.
+    fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
+        log_background_line("start", &job.handle, &job.agent_type, "adopted");
+        self.0.spawn(async move {
+            // #462: the dispatcher now owns this entry's exit. The foreground path disarmed its own
+            // guard before handing over, so this is the only thing that closes the row if the task
+            // is dropped.
+            let _exit = job.tasks.as_ref().map(|tasks| {
+                jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
+            });
+            let completion = Completion {
+                handle: job.handle,
+                channel: job.channel,
+                hooks: job.hooks,
+                agent_type: job.agent_type,
+                tasks: job.tasks,
+                tree: job.tree,
+            };
+            // Resumes at the await the run reached — never a fresh start.
+            let (_child, outcome) = job.run.await;
+            completion.report(outcome);
+        });
+        Ok(())
+    }
+}
+
+/// The join half of a background spawn: everything a completed run needs in order to be reported,
+/// closed and settled.
+///
+/// One type, used by both [`BackgroundDispatcher::dispatch`] and
+/// [`BackgroundDispatcher::adopt`] (#576). Two copies of this sequence would be two chances for a
+/// promoted child to be reported differently from a dispatched one — and the difference would only
+/// ever show up in a live session, as a PARTIAL note that stopped arriving or a row that never
+/// closed.
+struct Completion {
+    handle: jack_core::SpawnHandle,
+    channel: NotificationChannel,
+    hooks: Option<jack_core::hooks::SubagentHookSeam>,
+    agent_type: String,
+    tasks: Option<Arc<jack_core::tasks::TaskRegistry>>,
+    tree: Option<Arc<dyn jack_core::TurnObserver>>,
+}
+
+impl Completion {
+    fn report(self, outcome: Result<jack_core::RunResult, ProviderError>) {
+        let (report, bound_note, is_error, cancelled) = match outcome {
+            Ok(result) => {
+                let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
+                let text = crate::turn::final_text(&result.messages);
+                let report = if cancelled && text.trim().is_empty() {
+                    "background subagent cancelled before it finished".to_string()
+                } else {
+                    text
+                };
+                // #441 / spec §4: a background child stopped by the progress bound delivers its
+                // PARTIAL report with the bound note appended. `is_error` stays `false` — the
+                // spawn succeeded, the findings are real, and only the tag says it was stopped.
+                // The note names where the text lives: this report, or the task's file when one
+                // is recorded (a subagent normally has none — `TaskRegistry::output_path`).
+                //
+                // #568: the note is carried OUT of the report, in its own field, and NOT
+                // concatenated here. The lead folds a background report at its own drain
+                // (`CompletionNotification::folded`), which keeps the HEAD of a long report —
+                // so a note glued to the raw text is the first thing a write-up longer than
+                // `ReportFold::max_chars` pushes past the cut, and the lead then reads a
+                // PARTIAL report as a finished one. `folded()` renders this field AFTER the
+                // fold, mirroring the foreground `append_bound_note`, which has always been
+                // applied after `report_fold.fold` for precisely this reason.
+                let bound_note = match &result.outcome {
+                    jack_core::TurnOutcome::ChildBound(bound) => {
+                        let partial = self
+                            .tasks
+                            .as_ref()
+                            .and_then(|tasks| tasks.output_path(&self.handle.id))
+                            .map_or(
+                                jack_core::ChildPartial::Report,
+                                jack_core::ChildPartial::File,
+                            );
+                        Some(bound.note(&partial))
+                    }
+                    _ => None,
+                };
+                (report, bound_note, false, cancelled)
+            }
+            Err(err) => (
+                format!("background subagent failed: {err}"),
+                None,
+                true,
+                false,
+            ),
+        };
+        // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
+        // child actually completed — not where it was dispatched. Emission is fire-and-forget.
+        // The payload keeps the note: the hook reports what the child said, and a bound stop's
+        // last message carries the PARTIAL tag end to end, as it did before #568 split the two.
+        if let Some(hooks) = &self.hooks {
+            let message = match &bound_note {
+                Some(note) => format!("{report}\n\n{note}"),
+                None => report.clone(),
+            };
+            hooks.stop(&self.handle.id, &self.agent_type, None, &message);
+        }
+        // #501 A: the END half, on the path a background child actually finishes through —
+        // `spawn_background` hands the job here, so `run_child_for_report`'s foreground
+        // `subagent-end` never sees it. Emitted before the deposit and closing the same spawn
+        // the start named, so a report that arrived is a row rather than an inference. `ok` vs
+        // `error` is this run's own `is_error`, and `cancelled` is separate on purpose: a
+        // cancelled child delivered a real (partial) report, which `is_error=false` alone
+        // cannot distinguish from an ordinary finish.
+        log_background_line(
+            "end",
+            &self.handle,
+            &self.agent_type,
+            &format!(
+                "outcome={} cancelled={} report_chars={}",
+                if is_error { "error" } else { "ok" },
+                cancelled,
+                report.chars().count(),
+            ),
+        );
+        // #295 U3, one layer out: on a failed child the report IS the reason, so the tree
+        // header can say why instead of a bare `failed`. Captured BEFORE the report is moved
+        // into the completion notification below; the clone only happens on the error path.
+        let fail_detail = is_error.then(|| report.clone());
+        // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
+        // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
+        // reversing these two would let the driver wake, find nothing, and sleep past the
+        // report until the next unrelated event.
+        self.channel.notify(CompletionNotification {
+            handle: self.handle.clone(),
+            report,
+            bound_note,
+            is_error,
+            terminal: true,
+        });
+        // #319: the tree row closes at the same join that fires `SubagentStop`.
+        if let Some(tree) = self.tree {
+            tree.subagent_finished(&self.handle.id, !is_error, fail_detail.as_deref());
+        }
+        // #303 S1: close the registry entry the dispatch opened — a background child that
+        // never joins would hold the worker cap down forever.
+        if let Some(tasks) = &self.tasks {
+            tasks.finish(
+                &self.handle.id,
+                if cancelled {
+                    jack_core::TaskStatus::Cancelled
+                } else if is_error {
+                    jack_core::TaskStatus::Failed
+                } else {
+                    jack_core::TaskStatus::Completed
+                },
+            );
+        }
     }
 }
 
@@ -943,7 +1001,12 @@ pub fn agent_tool_runner(
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
         .with_background(Arc::new(dispatcher), channel)
-        .with_task_registry(tasks);
+        .with_task_registry(tasks)
+        // #576: a foreground spawn that outlives §11.3's budget detaches and reports through the
+        // background channel like any `run_in_background` child, so the lead's turn continues. On
+        // here and only here: the runner's default stays off, so an embedder or a test is never
+        // silently handed a child it did not ask to lose.
+        .with_auto_background(true);
     if let Some(spawned) = spawned {
         spawner = spawner.with_spawned(spawned);
     }

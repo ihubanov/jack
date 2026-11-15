@@ -1581,6 +1581,48 @@ pub trait BackgroundDispatcher: Send + Sync {
     /// reported through the job's [`NotificationChannel`] and closed by `TaskExitGuard` (#462), and
     /// conflating the two would tell the lead a spawn failed when it did not.
     fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError>;
+
+    /// Take over a run that is **already in progress** (#576), instead of starting a new one.
+    ///
+    /// This is what a promoted run needs and [`Self::dispatch`] cannot provide: `dispatch` starts a
+    /// child from its initial prompt, which for a run that has already taken fifteen tool calls
+    /// would redo that work and discard its transcript. The future here is suspended at the exact
+    /// await it reached, so polling it continues the same run.
+    ///
+    /// Defaulted to a refusal rather than to a no-op. A dispatcher that cannot adopt must make the
+    /// caller say so in the tool result: silently dropping the future would leave the lead waiting
+    /// for a report that no one is producing — the #563 failure shape, where the lead is told work
+    /// is in flight that does not exist.
+    fn adopt(&self, _job: AdoptedJob) -> Result<(), DispatchError> {
+        Err(DispatchError::new(
+            "this dispatcher cannot take over a running sub-agent",
+        ))
+    }
+}
+
+/// A suspended run handed to a [`BackgroundDispatcher::adopt`] (#576).
+///
+/// Carries the same completion context as [`BackgroundJob`], minus the prompt: the report must land
+/// on the same channel, fire the same `SubagentStop`, close the same registry entry and settle the
+/// same tree row, because from the lead's side nothing changed except *when* the answer arrives.
+pub struct AdoptedJob {
+    /// The spawn identity the completion notification must carry back to the lead.
+    pub handle: SpawnHandle,
+    /// The run, suspended where the promote budget interrupted it.
+    ///
+    /// Yields the child back with its outcome because the child outlives the run: the foreground
+    /// path records a named spawn *after* the report, and that record needs the `Agent` itself.
+    pub run: crate::promotion::RunFut<(Agent, Result<RunResult, ProviderError>)>,
+    /// Where the terminal report is deposited.
+    pub channel: NotificationChannel,
+    /// The lifecycle-hook seam, so `SubagentStop` fires where the run actually joins.
+    pub hooks: Option<SubagentHookSeam>,
+    /// The child's `agent_type`, for `SubagentStop`.
+    pub agent_type: String,
+    /// The lead's spawn record, so the join closes the entry the spawn opened.
+    pub tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// The spawn observer, so the live tree row closes at the join.
+    pub tree: Option<Arc<dyn TurnObserver>>,
 }
 
 /// Why a [`BackgroundDispatcher`] could not start a job (#563).
@@ -1658,6 +1700,16 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// path) reads the process's real ceiling via [`crate::mem_ceiling::evaluate`]; a test pins a
     /// verdict here so the gate is provable without mutating the process environment.
     ceiling: Option<crate::mem_ceiling::Ceiling>,
+    /// #576: whether a foreground run is raced against §11.3's budgets and handed to the
+    /// dispatcher when it crosses them. Off by default so every existing runner — every test,
+    /// every embedder — behaves exactly as before; the shipped session turns it on with
+    /// [`Self::with_auto_background`], which is where the spec's behaviour belongs.
+    auto_background: bool,
+    /// #576: the promotion budgets, when a caller pins them. `None` (and every shipping path)
+    /// reads the live [`crate::promotion::thresholds`] at each spawn, so the operator's environment
+    /// override applies. A test pins short budgets here instead of writing process-wide variables,
+    /// which would race every other test's children.
+    promote_thresholds: Option<crate::promotion::Thresholds>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1674,7 +1726,36 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             observer: None,
             spawned: None,
             ceiling: None,
+            auto_background: false,
+            promote_thresholds: None,
         }
+    }
+
+    /// #576: promote a long foreground run to the background (§11.3).
+    ///
+    /// A run still going after [`crate::promotion::thresholds`]' promote budget is handed to the
+    /// dispatcher **where it stands** and the lead's turn continues; its report arrives through the
+    /// same background completion path a `run_in_background` child uses. The lead is told at the
+    /// hint budget that the wait is getting long.
+    ///
+    /// Without a dispatcher there is nowhere to hand the run, so this is a no-op and the child is
+    /// awaited exactly as before — the seam never invents a scheduler it does not have.
+    #[must_use]
+    pub fn with_auto_background(mut self, enabled: bool) -> Self {
+        self.auto_background = enabled;
+        self
+    }
+
+    /// #576: pin the promotion budgets for this runner (tests only).
+    ///
+    /// A shipping runner leaves this `None` and reads the live
+    /// [`crate::promotion::thresholds`] at each spawn, so the operator's environment override
+    /// applies. A test pins short budgets here rather than writing process-wide variables, which
+    /// would race every other test's children — the same shape as [`Self::with_ceiling`].
+    #[must_use]
+    pub fn with_promote_thresholds(mut self, thresholds: crate::promotion::Thresholds) -> Self {
+        self.promote_thresholds = Some(thresholds);
+        self
     }
 
     /// #564: pin the memory-ceiling verdict for this runner (tests only). A shipping runner
@@ -1782,7 +1863,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // dropped lead the way a background task can — but a panic still unwinds past
         // `finish_task` and would leave the entry `Running`. The guard closes it at the true
         // exit; the normal outcome recorded below wins and the guard is then a no-op.
-        let _exit = self
+        let mut exit = self
             .tasks
             .as_ref()
             .map(|tasks| crate::tasks::TaskExitGuard::arm(Arc::clone(tasks), agent_id.clone()));
@@ -1819,24 +1900,118 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // `turn_settled`. Its row's tool and token counts therefore froze while it worked, and
         // the stall predicate could not tell its silence from a wedge — exactly the rescue-#2
         // report ("helpers whose tool counts froze"). One observer, both sinks.
-        let progress = self
-            .tasks
-            .as_ref()
-            .map(|tasks| crate::TaskProgress::new(Arc::clone(tasks), agent_id.clone()));
-        let child_observer = self.observer.as_ref().map(|tree| {
-            ChildToolObserver::new(
+        let progress: Option<Arc<crate::TaskProgress>> = self.tasks.as_ref().map(|tasks| {
+            Arc::new(crate::TaskProgress::new(
+                Arc::clone(tasks),
+                agent_id.clone(),
+            ))
+        });
+        let child_observer: Option<Arc<dyn TurnObserver>> = self.observer.as_ref().map(|tree| {
+            Arc::new(ChildToolObserver::new(
                 agent_id.clone(),
                 Arc::clone(tree),
-                progress.as_ref().map(|p| p as &dyn TurnObserver),
-            )
+                progress
+                    .as_ref()
+                    .map(|p| Arc::clone(p) as Arc<dyn TurnObserver>),
+            )) as Arc<dyn TurnObserver>
         });
-        let observer: Option<&dyn TurnObserver> = match (child_observer.as_ref(), progress.as_ref())
-        {
-            (Some(tree), _) => Some(tree as &dyn TurnObserver),
-            (None, Some(progress)) => Some(progress as &dyn TurnObserver),
-            (None, None) => None,
+        let observer: Option<Arc<dyn TurnObserver>> =
+            match (child_observer.as_ref(), progress.as_ref()) {
+                (Some(tree), _) => Some(Arc::clone(tree)),
+                (None, Some(progress)) => Some(Arc::clone(progress) as Arc<dyn TurnObserver>),
+                (None, None) => None,
+            };
+        let run_fut =
+            run_child_for_report_owned(child, spec.description.clone(), messages, observer.clone());
+        // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
+        // It needs all three of a dispatcher, a channel to report on, and the switch; without them
+        // there is nowhere to hand the run and it is awaited exactly as it always was.
+        let handoff = match (self.dispatcher.as_ref(), self.channel.as_ref()) {
+            (Some(dispatcher), Some(channel)) if self.auto_background => {
+                Some((dispatcher, channel))
+            }
+            _ => None,
         };
-        let run = run_child_for_report(&child, &spec.description, messages, observer).await;
+        let (child, run) = if let Some((dispatcher, channel)) = handoff {
+            let thresholds = self
+                .promote_thresholds
+                .unwrap_or_else(crate::promotion::thresholds);
+            let promote = thresholds.promote;
+            let hint_description = spec.description.clone();
+            let hint = {
+                let observer = self.observer.clone();
+                move || {
+                    if let Some(observer) = &observer {
+                        observer.notice(&crate::promotion::hint_text(&hint_description, promote));
+                    }
+                }
+            };
+            match crate::promotion::race_with_hint(run_fut, thresholds, hint).await {
+                // Finished inside the budget: nothing changed for the lead.
+                Ok(pair) => pair,
+                // The budget expired with the run still suspended. Hand the run itself over —
+                // never a fresh dispatch, which would redo every tool call it has already made.
+                Err(suspended) => {
+                    let adopted = dispatcher.adopt(AdoptedJob {
+                        handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
+                        run: suspended,
+                        channel: channel.clone(),
+                        hooks: self.hooks.clone(),
+                        agent_type: agent_type.to_owned(),
+                        tasks: self.tasks.clone(),
+                        tree: self.observer.clone(),
+                    });
+                    if let Err(err) = adopted {
+                        // #563's shape: the lead must not be told to wait for a report nobody is
+                        // producing. Close what this path opened and say why, as an error.
+                        let text = format!(
+                            "sub-agent (\"{}\") ran past {}s but could not be moved to the \
+                             background: {err}",
+                            spec.description,
+                            promote.as_secs()
+                        );
+                        if let Some(observer) = &self.observer {
+                            observer.subagent_finished(&agent_id, false, Some(&text));
+                        }
+                        if let Some(hooks) = &self.hooks {
+                            hooks.stop(
+                                &agent_id,
+                                agent_type,
+                                spec.mode.map(PermissionMode::wire),
+                                &text,
+                            );
+                        }
+                        return ToolOutput {
+                            content: text,
+                            blocks: None,
+                            transcript: None,
+                            is_error: true,
+                            outcome: None,
+                        };
+                    }
+                    // The dispatcher now witnesses this entry's exit, so this guard must let go:
+                    // it would otherwise record a live promoted child `Failed` on return. The
+                    // report, `SubagentStop` and the tree row all close at the join instead.
+                    if let Some(exit) = exit.as_mut() {
+                        exit.disarm();
+                    }
+                    return ToolOutput {
+                        content: crate::promotion::promoted_text(
+                            &agent_id,
+                            &spec.description,
+                            promote,
+                        ),
+                        blocks: None,
+                        transcript: None,
+                        is_error: false,
+                        outcome: None,
+                    };
+                }
+            }
+        } else {
+            // No dispatcher, no channel, or the switch is off: await exactly as before.
+            run_fut.await
+        };
         let last_message = match &run {
             Ok(result) => final_report(result),
             Err(err) => subagent_error(err),
@@ -2127,18 +2302,21 @@ const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
 /// while its model clock and streamed text feed the task registry that draws the activity line. The
 /// dispatcher used to pass only the registry, so a background child's row read `0 tools` forever —
 /// its calls went to a sink that has no tool count.
-pub struct ChildToolObserver<'a> {
+pub struct ChildToolObserver {
     agent_id: String,
     tree: Arc<dyn TurnObserver>,
-    inner: Option<&'a dyn TurnObserver>,
+    /// #576: owned, not borrowed. A promoted run moves to another executor, so its observer has to
+    /// outlive this call frame; `Arc` is what lets one observer type serve the foreground path and
+    /// the hand-off without a second forwarding impl that could drift from this one.
+    inner: Option<Arc<dyn TurnObserver>>,
 }
 
-impl<'a> ChildToolObserver<'a> {
+impl ChildToolObserver {
     /// A child observer that feeds the spawn tree, plus `inner` when there is a second sink.
     pub fn new(
         agent_id: String,
         tree: Arc<dyn TurnObserver>,
-        inner: Option<&'a dyn TurnObserver>,
+        inner: Option<Arc<dyn TurnObserver>>,
     ) -> Self {
         Self {
             agent_id,
@@ -2148,18 +2326,18 @@ impl<'a> ChildToolObserver<'a> {
     }
 }
 
-impl TurnObserver for ChildToolObserver<'_> {
+impl TurnObserver for ChildToolObserver {
     /// #433: the child's loop stopped — its work is over, though the §13 capture it is now inside
     /// has not returned and the dispatcher's `subagent_finished` therefore cannot fire. Forward the
     /// settle through the same tree seam so the lead's live row stops claiming the child is working.
     fn turn_settled(&self, ok: bool) {
         self.tree.subagent_settled(&self.agent_id, ok);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.turn_settled(ok);
         }
     }
     fn model_call_start(&self) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.model_call_start();
         }
     }
@@ -2167,31 +2345,31 @@ impl TurnObserver for ChildToolObserver<'_> {
         // #387: the child's own stream feeds its per-agent transcript as well as the second sink.
         // The lead's transcript still receives only the folded report.
         self.tree.subagent_text(&self.agent_id, text);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.text_delta(text);
         }
     }
     fn text_done(&self) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.text_done();
         }
     }
     fn thinking_delta(&self, text: &str) {
         // #387: keep the child's reasoning for its own view; it is display-only either way.
         self.tree.subagent_thinking(&self.agent_id, text);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.thinking_delta(text);
         }
     }
     fn thinking_done(&self) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.thinking_done();
         }
     }
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
         self.tree
             .subagent_tool(&self.agent_id, call_id, name, input);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.tool_call(call_id, name, input);
         }
     }
@@ -2205,14 +2383,14 @@ impl TurnObserver for ChildToolObserver<'_> {
         // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
         self.tree
             .subagent_tool_output(&self.agent_id, call_id, content, is_error);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.tool_result(call_id, content, _outcome, is_error);
         }
     }
     fn tool_round_complete(&self, messages: &[Message]) {
         // #387: a completed tool round is a message boundary in the child's own transcript.
         self.tree.subagent_tool_finished(&self.agent_id, messages);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.tool_round_complete(messages);
         }
     }
@@ -2224,12 +2402,12 @@ impl TurnObserver for ChildToolObserver<'_> {
             .is_some_and(|inner| inner.tool_rounds_are_journaled())
     }
     fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.model_retry(detail, attempt, max);
         }
     }
     fn usage(&self, input_tokens: u32, output_tokens: u32) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.usage(input_tokens, output_tokens);
         }
     }
@@ -2238,15 +2416,30 @@ impl TurnObserver for ChildToolObserver<'_> {
         // only a second sink — otherwise the user sees a child that keeps calling tools and never
         // learns why. Tool calls cross this seam already; this is the same seam, one line.
         self.tree.notice(text);
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.notice(text);
         }
     }
     fn user_message_injected(&self, text: &str) {
-        if let Some(inner) = self.inner {
+        if let Some(inner) = self.inner.as_ref() {
             inner.user_message_injected(text);
         }
     }
+}
+
+/// [`run_child_for_report`] over an **owned** child, handing the child back with its outcome.
+///
+/// #576: a promoted run must be able to move to another executor, so the future that produces the
+/// report cannot borrow the caller's frame. The child comes back because the foreground path records
+/// a named spawn after the report, and that record needs the `Agent` itself.
+async fn run_child_for_report_owned(
+    child: Agent,
+    label: String,
+    messages: Vec<Message>,
+    observer: Option<Arc<dyn TurnObserver>>,
+) -> (Agent, Result<RunResult, ProviderError>) {
+    let result = run_child_for_report(&child, &label, messages, observer.as_deref()).await;
+    (child, result)
 }
 
 async fn run_child_for_report(
@@ -3669,11 +3862,11 @@ mod tests {
     #[test]
     fn a_child_tool_call_is_forwarded_as_a_subagent_tool() {
         let log = Arc::new(TreeLog::default());
-        let inner = TreeLog::default();
+        let inner = Arc::new(TreeLog::default());
         let child = ChildToolObserver::new(
             "spawn-7".to_string(),
             log.clone(),
-            Some(&inner as &dyn TurnObserver),
+            Some(Arc::clone(&inner) as Arc<dyn TurnObserver>),
         );
         child.tool_call("t-1", "Read", &serde_json::json!({"file_path": "x"}));
         child.text_delta("child prose");
@@ -4158,6 +4351,205 @@ mod tests {
                 .map(|_join| ())
                 .map_err(|err| DispatchError::new(format!("could not start a child thread: {err}")))
         }
+
+        /// #576: take over a run already in progress. Same thread-per-child shape as `dispatch`,
+        /// but the future is polled as it stands instead of being rebuilt from a prompt.
+        fn adopt(&self, job: AdoptedJob) -> Result<(), DispatchError> {
+            let done = self.done.lock_ok().clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("a child runtime");
+                    let (_child, run) = runtime.block_on(job.run);
+                    let (report, is_error) = match run {
+                        Ok(result) => (final_report(&result), false),
+                        Err(err) => (format!("background subagent failed: {err}"), true),
+                    };
+                    if let Some(tasks) = &job.tasks {
+                        tasks.finish(
+                            &job.handle.id,
+                            if is_error {
+                                crate::TaskStatus::Failed
+                            } else {
+                                crate::TaskStatus::Completed
+                            },
+                        );
+                    }
+                    job.channel.notify(CompletionNotification {
+                        handle: job.handle,
+                        report: report.clone(),
+                        bound_note: None,
+                        is_error,
+                        terminal: true,
+                    });
+                    let _ = done.send(report);
+                })
+                // A thread that cannot be created is a REFUSED adoption, never a silent drop: the
+                // caller turns this into a visible error rather than letting the lead wait forever.
+                .map(|_join| ())
+                .map_err(|err| DispatchError::new(format!("could not adopt a child thread: {err}")))
+        }
+    }
+
+    /// #576: a gate that genuinely **yields** until the test opens it — the condition a real
+    /// provider satisfies while it waits on the wire. A provider that BLOCKED the thread would
+    /// deadlock the race: the promotion timer fires, but nothing can poll the run to observe it.
+    struct Gate {
+        open: std::sync::atomic::AtomicBool,
+        waker: futures_util::task::AtomicWaker,
+    }
+
+    impl Gate {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                open: std::sync::atomic::AtomicBool::new(false),
+                waker: futures_util::task::AtomicWaker::new(),
+            })
+        }
+        fn open(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.waker.wake();
+        }
+        async fn wait(&self) {
+            futures_util::future::poll_fn(|cx| {
+                self.waker.register(cx.waker());
+                if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    /// A child whose provider waits on a [`Gate`], so a test decides exactly when it finishes.
+    struct GatedProvider {
+        gate: Arc<Gate>,
+        text: String,
+    }
+
+    impl Provider for GatedProvider {
+        fn name(&self) -> &str {
+            "gated"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let gate = Arc::clone(&self.gate);
+            let text = self.text.clone();
+            let inner = futures_util::stream::once(async move {
+                gate.wait().await;
+                futures_util::stream::iter(vec![
+                    Ok(Event::TextDelta { text }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])
+            });
+            Ok(Box::pin(futures_util::StreamExt::flatten(inner)))
+        }
+    }
+
+    /// #576 (§11.3) — THE acceptance for auto-background: a **foreground** spawn that outlives the
+    /// promote budget is handed to the dispatcher where it stands, the lead's turn finishes without
+    /// it, and the child's report arrives later through the background-child notification path.
+    #[tokio::test]
+    async fn a_long_foreground_child_is_promoted_and_the_lead_keeps_its_turn() {
+        let gate = Gate::closed();
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone())
+            .with_auto_background(true)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_millis(120),
+                hint: Some(std::time::Duration::from_millis(20)),
+            });
+
+        // A FOREGROUND spawn: no `run_in_background`, so the lead expects to wait for it inline.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+
+        // The lead's turn ENDED on its own — it never received the child's report inline.
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(first.turns, 2, "the spawn round + the lead's wrap-up");
+        match &first.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let text = content.as_str().unwrap_or_default();
+                assert!(!is_error, "a promoted spawn is not an error: {text}");
+                assert!(
+                    text.contains(crate::promotion::PROMOTED_MARKER),
+                    "the lead must be told the run moved to the background: {text}"
+                );
+                assert!(
+                    !text.contains("child report"),
+                    "the report cannot be in hand yet: {text}"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert_eq!(tasks.running(), 1, "the promoted child is still running");
+        assert!(
+            channel.is_empty(),
+            "no report until the child actually finishes"
+        );
+        let spawn_id = tasks.snapshot()[0].id.clone();
+
+        // Release: the run finishes on the dispatcher's thread and reports on the channel.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        assert_eq!(
+            notifications[0].handle.id, spawn_id,
+            "the report is attributed to the promoted spawn"
+        );
+        assert!(notifications[0].terminal);
+        assert_eq!(
+            tasks.running(),
+            0,
+            "the entry closed at the join, not when the lead's turn returned"
+        );
     }
 
     /// The child's provider blocks inside `stream` until the test releases it, so the registry is
