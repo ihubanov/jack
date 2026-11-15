@@ -227,6 +227,36 @@ MOCK_MARK_HEADING = "MARKHEAD"
 MOCK_MARK_BULLET = "MARKBULLET"
 # The bullet glyph the renderer synthesises in place of a `- ` marker.
 MOCK_MARK_BULLET_GLYPH = "\u2022"
+# The fourth accepted value: the FENCED-CODE scenario (#295/U8). A fence is the remaining marker
+# whose transformation survives into a monochrome grid, and it differs from the heading and the list
+# item in kind: those two rewrite the MARKER and draw the text in place, whereas a fence DROPS both
+# markers entirely, SUPPRESSES the inline rules over its body, and draws each body line behind
+# `CODE_INDENT` (`crates/jack-tui/src/tui.rs:102`, `:6311-6318`, arm at `:5927-5946`). That indent is
+# the observable: an unindented body under a drawn ``` is the fast path having treated the fence as
+# three prose lines.
+#
+# Constraints, and why each is load-bearing:
+#   * A PLAIN FENCE, WITH NO LANGUAGE: `code_line` syntax-highlights a language-named fence
+#     (`:6319-6331`), and a pty grid carries no colour, so a highlighted body would be judged on
+#     geometry alone while claiming to witness highlighting. A langless fence takes the single-span
+#     branch (`:6312-6317`) and is honestly monochrome.
+#   * THE BODY CARRIES NO MARKDOWN MARKER ITSELF: a fence body is drawn VERBATIM, so a `#` or `- `
+#     inside it would also exercise the inline suppression. That is a distinct claim, kept out so
+#     this scenario cannot pass for the wrong reason.
+#   * THE BODY TEXT IS ONE UNIQUE TOKEN (`FENCEBODY`): the rule looks for it, and it must not occur
+#     in the lead line or it could be satisfied by the wrong row.
+#   * NO LINE REACHES `ROW_WRAP`, so no row comes from the budget fold.
+MOCK_REPLY_FENCE = "PARITYOK.\n```\nFENCEBODY\n```"
+# The fourth accepted `--mock-reply` value, alongside "long", "lines" and "marked".
+MOCK_REPLY_FENCE_NAME = "fence"
+# The token the fence body carries and the rule looks for.
+MOCK_FENCE_BODY = "FENCEBODY"
+# The fence marker. `is_fence` recognises a line whose trimmed start is ``` (`:6292-6294`).
+MOCK_FENCE_MARKER = "```"
+# The indent the renderer puts in front of every fence body line, mirrored from
+# `CODE_INDENT` (`crates/jack-tui/src/tui.rs:102`). The rule asserts the body is indented by exactly
+# this much relative to an ordinary answer line.
+MOCK_CODE_INDENT = "  "
 # Name -> the exact text served. Kept as one table so a name cannot be accepted by the CLI and then
 # fail to reach the gateway, which would record a capture whose manifest claims a scenario it did
 # not run.
@@ -234,6 +264,7 @@ MOCK_REPLY_BY_NAME = {
     MOCK_REPLY_LONG_NAME: MOCK_REPLY_LONG,
     MOCK_REPLY_LINES_NAME: MOCK_REPLY_LINES,
     MOCK_REPLY_MARKED_NAME: MOCK_REPLY_MARKED,
+    MOCK_REPLY_FENCE_NAME: MOCK_REPLY_FENCE,
 }
 
 # The #295/U1 STREAMED-REASONING text: what the mock thinks before it answers when
@@ -1638,6 +1669,80 @@ def check_markdown_answer(raw_rows, heading=MOCK_MARK_HEADING, bullet=MOCK_MARK_
     return True, ""
 
 
+def check_fence_answer(raw_rows, body=MOCK_FENCE_BODY, indent=MOCK_CODE_INDENT,
+                       marker=MOCK_FENCE_MARKER):
+    """Judge the RAW grid of a FENCED-CODE answer for U8's remaining marker. Returns `(ok, reason)`.
+
+    The heading and list-item scenarios (`check_markdown_answer`) both REWRITE a marker and draw the
+    text in place, so their evidence is "the marker is gone". A fence is different in kind: the
+    general path drops both ``` markers entirely, suppresses the inline rules over the body, and
+    draws each body line behind `CODE_INDENT` (`crates/jack-tui/src/tui.rs:5927-5946`, `:6311-6318`).
+    The indent is therefore the observable — and it is a MEASURED offset, compared against an
+    ordinary answer line in the same block, not an absolute column, because the answer gutter's own
+    width is not this rule's business.
+
+    A body drawn at the same column as ordinary answer text is the fast path having treated the
+    fence as three prose lines, which is exactly what this scenario exists to catch. A body drawn
+    indented WHILE the ``` marker is still visible is the opposite defect: a fence that was lexed but
+    whose markers leaked into the render.
+
+    `body`/`indent`/`marker` are read from the module constants by the caller rather than copied, so
+    this rule cannot drift from the text the mock serves or from `CODE_INDENT`.
+    """
+    if not body or not indent or not marker:
+        return False, "the rule was given no body/indent/marker to look for"
+    speaker = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_JACK)]
+    if not speaker:
+        return False, (f"no {_SPEAKER_JACK!r} speaker row in the raw grid: the answer block was "
+                       "never drawn, so this capture cannot witness a fence")
+    block = []
+    for r in raw_rows[speaker[0] + 1:]:
+        if not r.startswith(_ANSWER_GUTTER):
+            break
+        block.append(r)
+    if not block:
+        return False, (f"no row after the first {_SPEAKER_JACK!r} row opens with the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: the answer was not drawn, so this capture cannot "
+                       "witness a fence")
+    body_rows = [r for r in block if body in r]
+    if not body_rows:
+        return False, (f"the fence body token {body!r} is absent from the answer block: the body is "
+                       f"drawn verbatim once lexed, so its absence means the fence line was not "
+                       f"drawn at all: {[r[:48] for r in block]!r}")
+    # The markers must be GONE. A ``` anywhere in the block is the fence markers having leaked into
+    # the render, which is the inverse of the fast path and equally wrong.
+    leaked = [r for r in block if marker in r]
+    if leaked:
+        return False, (f"the fence marker {marker!r} is drawn in the answer block: the general path "
+                       f"drops both markers, so a visible one means the fence leaked into the "
+                       f"render: {[r[:48] for r in leaked]!r}")
+    # The measured claim: the body row sits further in than the first ordinary answer line of the
+    # block. Comparing ROW TO ROW keeps the gutter's own width out of it.
+    lead = [r for r in block if r.strip() and body not in r]
+    if not lead:
+        return False, ("the answer block carries no ordinary line to measure the body against: an "
+                       "offset needs a reference column, so this grid cannot witness the indent")
+    ref = lead[0]
+    # Measure the indent AFTER the answer gutter, not from the raw row start. `_ANSWER_GUTTER` is
+    # "│ " — U+2502 is not whitespace, so `lstrip()` does not remove it. Measuring from the raw
+    # start would put every row at column 0 and make the offset silently 0 for both sides, which is
+    # precisely the vacuous comparison this rule exists to avoid (caught by `--self-test`).
+    def _indent_after_gutter(row):
+        return len(row[len(_ANSWER_GUTTER):]) - len(row[len(_ANSWER_GUTTER):].lstrip())
+
+    ref_col = _indent_after_gutter(ref)
+    body_col = _indent_after_gutter(body_rows[0])
+    want = ref_col + len(indent)
+    if body_col != want:
+        return False, (f"the fence body is drawn {body_col} column(s) past the answer gutter, "
+                       f"expected {want} (an ordinary answer line at {ref_col}, plus the "
+                       f"{len(indent)}-character CODE_INDENT {indent!r}): " +
+                       ("an unindented body is the plain-text fast path drawing the fence as prose"
+                        if body_col <= ref_col else
+                        "the body is indented by the wrong amount"))
+    return True, ""
+
+
 def check_task_list(raw_rows, items=MOCK_TASK_ITEMS):
     """Judge the RAW grid of an opened task panel for U7's claim. Returns `(ok, reason)`.
 
@@ -2943,6 +3048,110 @@ def self_test():
                 bad(f"heading and list marker reasons must differ: {head_why!r} vs {list_why!r}")
         except NameError:
             bad("check_markdown_answer is not defined")
+        # ── #295/U8: a FENCED-CODE answer. The fence is the remaining marker whose transformation
+        # survives into a monochrome grid, and it is a different KIND of evidence from the heading
+        # and the list item: those rewrite a marker and keep the text in place, while a fence drops
+        # both markers and INDENTS the body (`CODE_INDENT`, tui.rs:102). So the accept arm is an
+        # indented body with no marker visible, and each defect is rejected on its own.
+        indent = MOCK_CODE_INDENT
+        fence_ok = (
+            ["", _SPEAKER_JACK + " 00:00:00Z"]
+            + [_ANSWER_GUTTER + "PARITYOK."]
+            + [_ANSWER_GUTTER + indent + MOCK_FENCE_BODY]
+            + ["", "\u276f "]
+        )
+        try:
+            rc, why = check_fence_answer(fence_ok)
+            if rc:
+                ok("the fence rule ACCEPTS a body indented under a dropped marker")
+            else:
+                bad(f"a correctly rendered fenced block must pass the rule: {why}")
+        except NameError:
+            bad("check_fence_answer is not defined")
+        # Each negative arm isolates ONE defect. The unindented arm is the one that matters most: it
+        # is the plain-text fast path having drawn the fence as three prose lines.
+        for name, rows in (
+            ("a body drawn at the ordinary answer column",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + "PARITYOK.",
+              _ANSWER_GUTTER + MOCK_FENCE_BODY, "", "\u276f "]),
+            ("a fence marker leaked into the render",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + "PARITYOK.",
+              _ANSWER_GUTTER + MOCK_FENCE_MARKER,
+              _ANSWER_GUTTER + indent + MOCK_FENCE_BODY, "", "\u276f "]),
+            ("the fence body never drawn",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + "PARITYOK.", "", "\u276f "]),
+            ("an over-indented body",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + "PARITYOK.",
+              _ANSWER_GUTTER + indent + indent + MOCK_FENCE_BODY, "", "\u276f "]),
+            ("no answer block at all",
+             ["", _SPEAKER_JACK + " 00:00:00Z", "", "\u276f "]),
+        ):
+            try:
+                if not check_fence_answer(rows)[0]:
+                    ok(f"the fence rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_fence_answer is not defined")
+        # The two column defects must be DISTINGUISHABLE from each other: they send a reader to
+        # different places (the lexer vs. the indent constant), and a shared reason would hide which.
+        try:
+            _, flat_why = check_fence_answer(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + "PARITYOK.",
+                 _ANSWER_GUTTER + MOCK_FENCE_BODY, "", "\u276f "])
+            _, deep_why = check_fence_answer(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + "PARITYOK.",
+                 _ANSWER_GUTTER + indent + indent + MOCK_FENCE_BODY, "", "\u276f "])
+            if "fast path drawing the fence as prose" in flat_why and "wrong amount" in deep_why:
+                ok("the fence rule distinguishes an unindented body from an over-indented one")
+            else:
+                bad(f"flat and deep fence reasons must differ: {flat_why!r} vs {deep_why!r}")
+        except NameError:
+            bad("check_fence_answer is not defined")
+        # The scenario arms below are the measured precondition for the whole rule: the body really
+        # occurs in the served text, the served text really is a fence, and the reply really trips
+        # the fast-path guard so the general path runs at all.
+        try:
+            if MOCK_FENCE_BODY in MOCK_REPLY_FENCE and MOCK_REPLY_FENCE.count(MOCK_FENCE_MARKER) >= 2:
+                ok("the fenced reply really carries its body between two fence markers")
+            else:
+                bad(f"the fenced reply is malformed: {MOCK_REPLY_FENCE!r}")
+            if "\n" in MOCK_REPLY_FENCE and all(
+                    len(ln) < MOCK_REPLY_LINE_MAX for ln in MOCK_REPLY_FENCE.split("\n")):
+                ok("no line of the fenced reply reaches MOCK_REPLY_LINE_MAX, so the fold cannot make its rows")
+            else:
+                bad(f"a line of the fenced reply reaches MOCK_REPLY_LINE_MAX: {MOCK_REPLY_FENCE!r}")
+            if MOCK_REPLY_FENCE.startswith("PARITYOK"):
+                ok("the fenced reply leads with the submit settle token, so the capture settles")
+            else:
+                bad(f"the fenced reply does not lead with PARITYOK: {MOCK_REPLY_FENCE!r}")
+            if _has_markdown_marker(MOCK_REPLY_FENCE):
+                ok("the fenced reply trips the fast-path guard, so the GENERAL path really runs")
+            else:
+                bad("the fenced reply is marker-free, so this capture would prove nothing about styling")
+            # A plain fence is deliberate: a language-named one is syntax-highlighted (grey to a pty
+            # grid), and a body carrying its own marker would also exercise inline suppression --
+            # a distinct claim this scenario must not absorb. Read the marker lines the way the
+            # renderer does: everything after the backticks, whitespace-separated, is the language.
+            opener = [ln for ln in MOCK_REPLY_FENCE.split("\n") if ln.strip().startswith(MOCK_FENCE_MARKER)]
+            lang = (opener[0].strip().lstrip("`").split() or [""])[0] if opener else ""
+            if opener and not lang:
+                ok("the fenced reply names NO language, so no highlighting claim is implied")
+            else:
+                bad(f"the fenced reply names a language, which a pty grid cannot witness: {MOCK_REPLY_FENCE!r}")
+            if not any(ln.lstrip().startswith(("#", "- ", "> ", "|"))
+                       for ln in MOCK_REPLY_FENCE.split("\n")[1:-1]):
+                ok("the fence body carries no markdown marker of its own")
+            else:
+                bad(f"the fence body carries a marker, which would fold inline suppression in: {MOCK_REPLY_FENCE!r}")
+        except NameError:
+            bad("_has_markdown_marker or fence_language_for is not defined")
         # The #295/U7 task-list rule. Its value is the NEGATIVE arms: the words `task list` alone
         # are satisfied by a grid that shows a title over nothing, or the conversation frame with
         # the keypress ignored, so the accept arm is the measured panel and each defect is rejected
@@ -3311,7 +3520,7 @@ def self_test():
     else:
         bad("the newline reply must serve a body neither the short nor the long turn serves")
     if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME,
-                                             MOCK_REPLY_MARKED_NAME]):
+                                             MOCK_REPLY_MARKED_NAME, MOCK_REPLY_FENCE_NAME]):
         ok("every accepted --mock-reply name maps to a body the gateway can serve")
     else:
         bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
