@@ -13932,8 +13932,7 @@ fn gate101_a_header_never_fuses_into_a_rule_on_a_six_row_frame() {
     };
     // `_opens_with_rule` (:1349) — the row BEGINS with a rule run, the title-wrapped-in-rules shape.
     // Deliberately weaker than `is_rule_row`: a row cannot be all rule glyphs AND carry the header.
-    let opens_with_rule =
-        |r: &str| r.trim().chars().take_while(|c| *c == rule).count() >= 8;
+    let opens_with_rule = |r: &str| r.trim().chars().take_while(|c| *c == rule).count() >= 8;
 
     let base_url = serve_sse("ok");
     let sess = Session::start_sized(
