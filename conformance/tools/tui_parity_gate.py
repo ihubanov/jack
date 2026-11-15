@@ -278,6 +278,44 @@ MOCK_QUOTE_BODY = "QUOTEBODY"
 # The glyph the renderer synthesises in place of a `> ` marker (`tui.rs:6009`), already suffixed with
 # its space. Deliberately equal to `_ANSWER_GUTTER` -- that coincidence is the whole trap.
 MOCK_QUOTE_LEADIN = "\u2502 "
+# The seventh accepted value: the PARAGRAPH-BREAK scenario (#295/U8). This is the shape
+# `docs/provenance/tui/295-u8-markdown-capture.md` names word for word under non-coverage -- "blank
+# interior lines (a paragraph break renders as a bar with no text and is a third shape again)" --
+# and no earlier scenario can reach it. `lines` carries one row per logical line with NO blank
+# between them, so its grid is silent about a blank one; `marked` reaches the general path but its
+# three lines are all text, so a blank row there would be a rendering fault rather than the shape
+# under test. A paragraph break is therefore a THIRD row kind, distinct from both: a bar, and
+# nothing after it.
+#
+# THE RENDERER IS ALREADY CORRECT HERE, which is why this scenario is a WITNESS and not a fix. Both
+# render paths emit `Line::from("")` for a blank message line -- the fast path's empty arm
+# (`crates/jack-tui/src/tui.rs:5911-5915`) and the general path's (`:5993-5994`) -- and
+# `render_assistant` (`:2666`) prefixes EVERY row it draws, including that empty one, with
+# `JACK_GUTTER` (`:78`, `"\u{2502} "`). The intent is stated in-source at `:2718-2728`: "a paragraph
+# break is a bar with no text after it, not a hole in the mark". The shape exists and was
+# UNWITNESSED; the capture and the rule below are the whole slice.
+#
+# Constraints, and why each is load-bearing:
+#   * `PARITYOK` LEADS: the `submit` settle detector waits for that token, so a reply that did not
+#     open with it would never settle and no capture would be written at all.
+#   * EVERY LINE IS UNDER `ROW_WRAP`, so no row can come from the budget fold. That is what makes
+#     the bare bar ATTRIBUTABLE to the blank message line rather than to a wrapped continuation.
+#   * MARKER-FREE ON PURPOSE, so the shape cannot be explained by marker processing. A `#` or a
+#     `> ` here would put this scenario on the general path for a styling reason (that is
+#     `marked`'s and `quote`'s job) and leave a reader unable to say which mechanism drew the bar.
+#     The two interpretive paths are covered separately by the rule's GENERAL-path self-test arm.
+#   * THE BLANK LINE IS INTERIOR, not leading and not trailing: a blank at either edge draws no
+#     distinguishable row (it is the mark's edge), so only an interior one witnesses the shape.
+MOCK_REPLY_PARA = "PARITYOK.\n\nPARABREAK."
+# The seventh accepted `--mock-reply` value, alongside "long", "lines", "marked", "fence" and
+# "quote".
+MOCK_REPLY_PARA_NAME = "para"
+# The two sentinel tokens the paragraphs carry, read by both the rule and the self-test rather than
+# re-spelled, so neither can drift from the text the mock serves. `MOCK_PARA_LEAD` is deliberately
+# the reply's own first line: the rule requires a text row BEFORE the bare bar, and reading that
+# expectation from the constant keeps it tied to what is actually served.
+MOCK_PARA_LEAD = "PARITYOK."
+MOCK_PARA_AFTER = "PARABREAK."
 # Name -> the exact text served. Kept as one table so a name cannot be accepted by the CLI and then
 # fail to reach the gateway, which would record a capture whose manifest claims a scenario it did
 # not run.
@@ -287,6 +325,7 @@ MOCK_REPLY_BY_NAME = {
     MOCK_REPLY_MARKED_NAME: MOCK_REPLY_MARKED,
     MOCK_REPLY_FENCE_NAME: MOCK_REPLY_FENCE,
     MOCK_REPLY_QUOTE_NAME: MOCK_REPLY_QUOTE,
+    MOCK_REPLY_PARA_NAME: MOCK_REPLY_PARA,
 }
 
 # The #295/U1 STREAMED-REASONING text: what the mock thinks before it answers when
@@ -1688,6 +1727,142 @@ def check_markdown_answer(raw_rows, heading=MOCK_MARK_HEADING, bullet=MOCK_MARK_
                        f"{MOCK_MARK_BULLET_GLYPH!r}: the general path replaces a list marker with "
                        f"that glyph, so its absence means the fast path drew the marker as prose: "
                        f"{[r[:48] for r in bullet_rows]!r}")
+    return True, ""
+
+
+def check_paragraph_break(raw_rows, before=MOCK_PARA_LEAD, after=MOCK_PARA_AFTER):
+    """Judge the RAW grid of an answer with an INTERIOR BLANK LINE for U8's third row shape.
+
+    `docs/provenance/tui/295-u8-markdown-capture.md` lists this shape word for word under
+    non-coverage: "blank interior lines (a paragraph break renders as a bar with no text and is a
+    third shape again)". It is the third kind of answer row, distinct from both shapes the sibling
+    rules judge: an ordinary text row (`check_markdown_answer`, `check_answer_newline_indent`) is a
+    gutter followed by text, and a fence body (`check_fence_answer`) is a gutter followed by an
+    indent. A paragraph break is a gutter followed by NOTHING.
+
+    The renderer is already correct here (both paths emit `Line::from("")`,
+    `crates/jack-tui/src/tui.rs:5911-5915` and `:5993-5994`, and `render_assistant` gutter-prefixes
+    every row including that one, `:2666`, `:78`), so this rule is a WITNESS, not a fix: it exists
+    because the shape was unwitnessed, and a renderer that later punched a hole in the mark would
+    otherwise change it silently.
+
+    `before`/`after` are read from `MOCK_PARA_LEAD`/`MOCK_PARA_AFTER` by the caller rather than
+    copied, so this rule cannot drift from the text the mock serves.
+
+    ADJACENCY IS THE WHOLE CLAIM, and it is judged on the FIRST CONTIGUOUS GUTTER RUN only. Every
+    committed 160x40 capture draws the answer block TWICE (two `[jack]` rows, two identical blocks),
+    so a whole-file count of bars would red on a correct render -- the same measured lesson as
+    `check_answer_newline_indent`. A bar must therefore sit INSIDE the first run with at least one
+    text row before it and at least one after it.
+
+    Judged as independent properties, each with its own message, so a failure names the shape that
+    actually appeared rather than a row count:
+      * the message's two paragraphs drawn as ADJACENT rows -- the break COLLAPSED, which is what a
+        renderer that swallowed a blank line produces;
+      * a fully blank row with NO gutter SPLITTING the block -- the hole in the mark, the defect
+        this rule exists to catch and the one most likely to be mistaken for a fix;
+      * text drawn ON the break row -- the break is drawn but not bare, so it is a paragraph, not
+        a break;
+      * a bare bar at the HEAD or the TAIL of the run -- that is the mark's edge, not an interior
+        break, and accepting it would pass a frame whose break is not interior at all;
+      * no answer block at all, and
+      * the after-sentinel never drawn -- capture defects both, reported as such rather than as
+        renderer regressions, because a capture that never drew the second paragraph cannot witness
+        the shape between the two.
+    """
+    if not before or not after:
+        return False, "the rule was given no before/after paragraph text to look for"
+    speaker = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_JACK)]
+    if not speaker:
+        return False, (f"no {_SPEAKER_JACK!r} speaker row in the raw grid: the answer block was "
+                       "never drawn, so this capture cannot witness a paragraph break")
+    # The FIRST CONTIGUOUS GUTTER RUN after the first speaker row. `run_end` is the index of the
+    # first row that does NOT open with the gutter, i.e. where the run stops.
+    run = []
+    for i in range(speaker[0] + 1, len(raw_rows)):
+        if not raw_rows[i].startswith(_ANSWER_GUTTER):
+            break
+        run.append(raw_rows[i])
+    run_end = speaker[0] + 1 + len(run)
+    if not run:
+        return False, (f"no row after the first {_SPEAKER_JACK!r} row opens with the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: the answer was not drawn, so this capture cannot "
+                       "witness a paragraph break")
+    # Raw rows are 160-wide SPACE-PADDED, so a bare bar row is `│ ` followed by the pad, not the two
+    # glyphs alone. Compare with the padding stripped, which is what makes "bare" mean "no text".
+    bar = _ANSWER_GUTTER.rstrip()
+    is_text = [bool(r.rstrip() != bar) for r in run]
+    lead = [n for n, r in enumerate(run) if before in r]
+    tail = [n for n, r in enumerate(run) if after in r]
+    # THE HOLE. A contiguously-collected run cannot contain a fully blank row by construction, so a
+    # hole shows up as the thing that ENDS the run early -- and the tell is that a gutter row
+    # resumes AFTER it, i.e. the block was split in two rather than finished. Judge that first: on
+    # the pre-fix shape the two halves would otherwise read as a short block and a second block,
+    # and a rule that only counted bars in the first half would call it a missing break.
+    if run_end < len(raw_rows) and not raw_rows[run_end].strip():
+        nxt = run_end + 1
+        if nxt < len(raw_rows) and raw_rows[nxt].startswith(_ANSWER_GUTTER):
+            return False, (f"row {run_end} is a fully blank row with NO answer gutter, and the "
+                           f"block resumes at row {nxt}: the paragraph break punched a HOLE in the "
+                           "mark, which is the defect this rule exists to catch -- the break must "
+                           "be drawn as a bar carrying no text, not as an absent row")
+    if not tail:
+        return False, (f"the after-sentinel {after!r} is absent from the first answer block: the "
+                       "second paragraph was never drawn, so this capture cannot witness the break "
+                       f"between the two: {[r[:48] for r in run]!r}")
+    if not lead:
+        return False, (f"the before-sentinel {before!r} is absent from the first answer block: the "
+                       "first paragraph was never drawn, so the row order the break sits in cannot "
+                       f"be judged: {[r[:48] for r in run]!r}")
+    # A break row is one that OPENS with the gutter, carries no text of its own, and sits between
+    # the two paragraphs. TEXT ON THAT ROW is a distinct defect: the blank line was drawn, but a
+    # paragraph's text was drawn ON it rather than kept off it. The scenario's two paragraphs are
+    # one row each (`MOCK_REPLY_LINE_MAX` < `ROW_WRAP`, asserted in `--self-test`), so any TEXT row
+    # strictly between the FIRST paragraph row and the LAST after-paragraph row is text occupying
+    # the break's slot. That is precisely the shape to reject, and it is why the fix for it is a
+    # BARE bar in the same position. Checked BEFORE the bare-bar arm, or a texted break row would be
+    # reported as a MISSING bar rather than as a bar that is not bare.
+    merged = [n for n in range(lead[0] + 1, tail[-1])
+              if is_text[n] and n not in lead]
+    if merged:
+        return False, (f"row(s) {merged!r} carry text strictly BETWEEN the two paragraphs: the "
+                       "break is drawn but not bare, so the renderer merged a paragraph onto the "
+                       "break row instead of keeping it a bar carrying no text: "
+                       f"{[run[n][:48] for n in merged]!r}")
+    bare = [n for n in range(len(run)) if not is_text[n]]
+    if not bare:
+        # No bare bar at all. If the two paragraphs are simply adjacent, the break COLLAPSED -- name
+        # that, rather than reporting a missing bar, because the operator's next question is whether
+        # the message's blank line survived at all.
+        for i in lead:
+            if i + 1 in tail:
+                return False, (f"the two paragraphs are drawn as ADJACENT rows ({i} and {i + 1}): "
+                               "the message's blank line was DROPPED entirely, so there is no bar "
+                               "between them at all")
+        return False, (f"no bare bar ({bar!r}) in the first answer block: a paragraph break must be "
+                       "drawn as the answer gutter with no text after it, so its absence means the "
+                       f"blank line was never rendered: {[r[:48] for r in run]!r}")
+    # From here a bare bar exists. It must be INTERIOR: a bar at the head or the tail of the run is
+    # the mark's own EDGE -- the block's first or last row -- not a break between two paragraphs.
+    texted = [n for n in range(len(run)) if is_text[n]]
+    interior = [n for n in bare
+                if any(t < n for t in texted) and any(t > n for t in texted)]
+    if not interior:
+        edge = [n for n in bare if n == 0 or n == len(run) - 1]
+        if edge:
+            return False, (f"the bare bar sits at row(s) {edge!r} of a {len(run)}-row answer block, "
+                           "which is the mark's EDGE: a bar at the head or the tail is not an "
+                           "interior paragraph break, and accepting it would pass a frame whose "
+                           "blank line never landed between two paragraphs")
+        return False, (f"bare bar row(s) {bare!r} have no text row on BOTH sides of them inside the "
+                       f"answer block: a paragraph break needs a paragraph BEFORE and AFTER it, and "
+                       f"this block has text only at {texted!r}")
+    # ORDER: the break must sit BETWEEN the paragraphs, not merely somewhere in the block.
+    if not any(lead[0] < n < tail[-1] for n in interior):
+        return False, (f"the bare bar row(s) {interior!r} do not sit BETWEEN the first paragraph "
+                       f"(row {lead[0]}) and the last (row {tail[-1]}): the bar is outside the span "
+                       "the break belongs in, so the row order is not the one a paragraph break "
+                       "produces")
     return True, ""
 
 
@@ -3344,6 +3519,163 @@ def self_test():
                     "a column comparison would now be unambiguous and this rule's rationale is stale")
         except NameError:
             bad("_has_markdown_marker is not defined")
+        # ── #295/U8: a PARAGRAPH BREAK drawn as a bar with no text after it ─────────────────
+        # The third answer row shape, and the one the U8 provenance rows record as still
+        # uncovered: a text row is a gutter plus text, a fence body is a gutter plus an indent,
+        # and a break is a gutter plus NOTHING. Its value is entirely in the NEGATIVE arms -- a
+        # rule that only looked for "a bar somewhere" would pass the very hole in the mark it
+        # exists to catch -- so each defect is rejected on its own.
+        para_ok = (
+            ["", _SPEAKER_JACK + " 00:00:00Z"]
+            + [_ANSWER_GUTTER + MOCK_PARA_LEAD]
+            + [_ANSWER_GUTTER]
+            + [_ANSWER_GUTTER + MOCK_PARA_AFTER]
+            + ["", "\u276f "]
+        )
+        try:
+            rc, why = check_paragraph_break(para_ok)
+            if rc:
+                ok("the paragraph-break rule ACCEPTS a bare bar between the two paragraphs")
+            else:
+                bad(f"a correctly drawn paragraph break must pass the rule: {why}")
+        except NameError:
+            bad("check_paragraph_break is not defined")
+        # PATH-INDEPENDENT. The same break drawn on the GENERAL path -- a styled heading ahead of
+        # the first paragraph, so the frame is one the markdown lexer produced rather than the
+        # plain-text fast path -- must pass unchanged. Both paths emit `Line::from("")` for a blank
+        # message line, so a rule that only accepted the fast path's frame would red on a correct
+        # render the moment the answer carried a marker.
+        try:
+            rc, why = check_paragraph_break(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + MOCK_MARK_HEADING,
+                 _ANSWER_GUTTER + MOCK_PARA_LEAD,
+                 _ANSWER_GUTTER,
+                 _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "])
+            if rc:
+                ok("the paragraph-break rule ACCEPTS a GENERAL-path frame (styled heading, bar, prose)")
+            else:
+                bad(f"the rule must not depend on which render path drew the frame: {why}")
+        except NameError:
+            bad("check_paragraph_break is not defined")
+        # Each negative arm isolates ONE defect and each has its OWN cause, because the fix differs
+        # per arm: collapsed means the lexer dropped the blank line, a hole means the gutter was
+        # lost, text-on-the-bar means the paragraphs were merged onto it, and an edge bar means the
+        # blank landed at the mark's boundary rather than between two paragraphs.
+        for name, rows in (
+            ("two paragraphs drawn as adjacent rows",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_PARA_LEAD,
+              _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "]),
+            ("a blank row with no gutter splitting the block",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_PARA_LEAD,
+              "",
+              _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "]),
+            ("text drawn on the break row",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_PARA_LEAD,
+              _ANSWER_GUTTER + "NOTE",
+              _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "]),
+            ("a bare bar at the HEAD of the run",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER,
+              _ANSWER_GUTTER + MOCK_PARA_LEAD,
+              _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "]),
+            ("a bare bar at the TAIL of the run",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_PARA_LEAD,
+              _ANSWER_GUTTER + MOCK_PARA_AFTER,
+              _ANSWER_GUTTER, "", "\u276f "]),
+            ("no answer block at all",
+             ["", _SPEAKER_JACK + " 00:00:00Z", "", "\u276f "]),
+            ("the after-sentinel never drawn",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + MOCK_PARA_LEAD, "", "\u276f "]),
+        ):
+            try:
+                if not check_paragraph_break(rows)[0]:
+                    ok(f"the paragraph-break rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_paragraph_break is not defined")
+        # The hole and the collapsed break are the two the operator is most likely to confuse, so
+        # assert the reasons DISAGREE: they send a reader to different places (a lost gutter vs. a
+        # dropped blank line), and a rule that reported one for the other would be misleading in
+        # exactly the case it exists for.
+        try:
+            _, hole_why = check_paragraph_break(
+                ["", _SPEAKER_JACK + " 00:00:00Z", _ANSWER_GUTTER + MOCK_PARA_LEAD, "",
+                 _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "])
+            _, collapse_why = check_paragraph_break(
+                ["", _SPEAKER_JACK + " 00:00:00Z", _ANSWER_GUTTER + MOCK_PARA_LEAD,
+                 _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "])
+            if "HOLE" in hole_why and "ADJACENT" in collapse_why:
+                ok("the paragraph-break rule tells a HOLE apart from a COLLAPSED break")
+            else:
+                bad(f"hole and collapse reasons must differ: {hole_why!r} vs {collapse_why!r}")
+        except NameError:
+            bad("check_paragraph_break is not defined")
+        # And the block-drawn-twice case: every committed 160x40 capture draws the answer block
+        # TWICE, so the rule must judge the FIRST run and still pass. A whole-file count of bars
+        # would red on a correct render -- the same measured lesson as `check_answer_newline_indent`.
+        try:
+            rc, why = check_paragraph_break(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + MOCK_PARA_LEAD,
+                 _ANSWER_GUTTER,
+                 _ANSWER_GUTTER + MOCK_PARA_AFTER, "",
+                 _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + MOCK_PARA_LEAD,
+                 _ANSWER_GUTTER,
+                 _ANSWER_GUTTER + MOCK_PARA_AFTER, "", "\u276f "])
+            if rc:
+                ok("the paragraph-break rule judges the FIRST run, so the twice-drawn block still passes")
+            else:
+                bad(f"a capture that draws the answer block twice must not red on its own render: {why}")
+        except NameError:
+            bad("check_paragraph_break is not defined")
+        # Scenario preconditions for `--mock-reply para`. Each is a property the scenario is
+        # WORTHLESS without: a body with no interior blank line witnesses nothing, one that trips
+        # the markdown guard lets marker processing explain the bar, one that does not lead with
+        # PARITYOK never settles, and one whose lines reach the budget could produce its rows from
+        # the fold instead of from the blank line.
+        para_lines = MOCK_REPLY_PARA.split("\n")
+        try:
+            if "" in para_lines[1:-1]:
+                ok("the paragraph reply really carries an INTERIOR blank line")
+            else:
+                bad(f"the paragraph reply has no interior blank line: {MOCK_REPLY_PARA!r}")
+            if not _has_markdown_marker(MOCK_REPLY_PARA):
+                ok("the paragraph reply stays marker-free, so the bar cannot be marker processing")
+            else:
+                bad(f"the paragraph reply must be marker-free: {MOCK_REPLY_PARA!r}")
+            if MOCK_REPLY_PARA.startswith("PARITYOK"):
+                ok("the paragraph reply leads with the submit settle token, so the capture settles")
+            else:
+                bad(f"the paragraph reply does not lead with PARITYOK: {MOCK_REPLY_PARA!r}")
+            over = [ln for ln in para_lines if len(ln) > MOCK_REPLY_LINE_MAX]
+            if not over:
+                ok("no paragraph-reply line reaches the per-line budget, so no row comes from a fold")
+            else:
+                bad(f"a paragraph-reply line must stay under {MOCK_REPLY_LINE_MAX} chars so the "
+                    f"fold cannot produce its rows: {over!r}")
+            if para_lines[1:-1].count("") == 1:
+                ok("the paragraph reply carries exactly ONE interior blank, so one bar is expected")
+            else:
+                bad(f"the paragraph reply must carry exactly one interior blank line: {MOCK_REPLY_PARA!r}")
+            if MOCK_PARA_LEAD in MOCK_REPLY_PARA and MOCK_PARA_AFTER in MOCK_REPLY_PARA:
+                ok("the paragraph reply carries both sentinels the rule reads")
+            else:
+                bad(f"the paragraph reply must carry {MOCK_PARA_LEAD!r} and {MOCK_PARA_AFTER!r}: "
+                    f"{MOCK_REPLY_PARA!r}")
+            if MOCK_PARA_LEAD in para_lines[0] and MOCK_PARA_AFTER in para_lines[-1]:
+                ok("each sentinel sits in its own paragraph, so the break lies between them")
+            else:
+                bad(f"the sentinels must sit in the FIRST and LAST paragraph: {MOCK_REPLY_PARA!r}")
+        except NameError:
+            bad("_has_markdown_marker or MOCK_REPLY_LINE_MAX is not defined")
         # The #295/U7 task-list rule. Its value is the NEGATIVE arms: the words `task list` alone
         # are satisfied by a grid that shows a title over nothing, or the conversation frame with
         # the keypress ignored, so the accept arm is the measured panel and each defect is rejected
@@ -3713,7 +4045,7 @@ def self_test():
         bad("the newline reply must serve a body neither the short nor the long turn serves")
     if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME,
                                              MOCK_REPLY_MARKED_NAME, MOCK_REPLY_FENCE_NAME,
-                                             MOCK_REPLY_QUOTE_NAME]):
+                                             MOCK_REPLY_QUOTE_NAME, MOCK_REPLY_PARA_NAME]):
         ok("every accepted --mock-reply name maps to a body the gateway can serve")
     else:
         bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
