@@ -33,12 +33,17 @@ stay unfolded.
 
 | directory | what it is |
 |---|---|
-| — | **no entry checked in yet.** The first one lands file-for-file from a green `tui-parity` job's `artifacts/tui-capture-u6-fold/capture`, the way `../capture-160x40-u6/002-main-g3caea861/` did. |
+| `005-main-g135ccc6c/` | main's own **folded** U6 render at CI job **236967** (pipeline **10095**, sha **135ccc6c**, the `jack-dev/j2-295-u6-fold` head whose merge is `6e87ef03`), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u6-fold/capture`: all eleven sidecars, the two recordings differing only in the `manifest.json` label (`… u6-fold` vs `… u6-fold (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 5 step(s) match at 160x40`. |
 
-The MR that introduces this chain delivers the instrument (the `fold` step), the recording script,
-the shape rule (`check_folded_block`) and the CI witness; the grid itself is a CI artifact and is
-committed by the follow-up that copies it out. Naming it here rather than leaving the table empty
-would be claiming a capture that does not exist.
+The `005-` prefix follows `../capture-160x40-u7/004-main-g30f6e27a/` in the shared numbering: this
+build's own recording is the fifth in the sequence. No greeting, U6-collapsed or U8 capture exists
+for `135ccc6c`, so reusing an earlier number would name a grid that is not on the tree.
+
+The previous revision of this table said "no entry checked in yet". The MR that introduced the
+chain delivered the instrument (the `fold` step), the recording script, the shape rule
+(`check_folded_block`) and the CI witness; this entry is the grid itself, copied out of that job's
+artifact. Every raw sidecar is 6439 characters — `160 × 40 + 39`, the 160×40 geometry the job
+asserts — and the `fold.raw.txt` grid passes `check_folded_block` as main ships it.
 
 ## What a committed grid must show
 
