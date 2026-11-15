@@ -61,6 +61,17 @@ all, however the renderer behaves — the axis did not exist until this flag did
 default-OFF, valid only with `--record`, and recorded in the manifest (`mock_thinking`), so `--diff`
 refuses to pair a reasoning capture with a text-only one.
 
+A capture that must SHOW A FAILED TURN (#295/U3) adds `--mock-fault`: every model call is answered
+with `MOCK_FAULT_CODE` (400) and a JSON error body instead of an SSE turn, so the turn ends in the
+provider arm rather than in an answer. Every other scenario here answers `200`, which is why no
+capture recorded with them can witness U3's reason reaching the status row: a fixed successful reply
+has no reason to show. 400 and not the 504 `gate58` uses, because `is_transient_error`
+(`crates/jack-core/src/agent.rs`) retries only 502/503/504 and connection-level cuts — a 400 fails
+the turn on the FIRST call, so a capture is fast and its grid is deterministic rather than carrying
+whatever attempt count the ladder happened to reach. Default-OFF, valid only with `--record`, and
+recorded in the manifest (`mock_fault`), so `--diff` refuses to pair a failed-turn capture with one
+that succeeded.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -218,6 +229,30 @@ MOCK_THINKING = (
 # prints like its neighbours in a `--diff` refusal (`mock-thinking mismatch None vs 'streamed'`)
 # and so a future second reasoning shape can be a second name, exactly as `--mock-reply` works.
 MOCK_THINKING_NAME = "streamed"
+
+# The #295/U3 FAULT scenario: every model call is refused so the turn ends in the provider arm and
+# the status row must name WHY. This is the one axis here that serves no SSE turn at all.
+#
+# 400 and not the 504 `gate58` uses: `is_transient_error` (`crates/jack-core/src/agent.rs:6690`)
+# retries ONLY 502/503/504 and connection-level cuts, so a 504 drags the capture through the whole
+# retry ladder (10 attempts, 121.5 s of backoff) and its grid would carry whatever attempt count the
+# ladder happened to reach. A 400 is classified non-transient, so the turn fails on the FIRST call:
+# fast, and deterministic in a way a retried failure cannot be.
+#
+# The body is the gateway's own JSON error shape rather than prose, because the sentence the status
+# row draws is `provider: {err}` and the decoder's wording for a status line is what U3 relays. The
+# text must not contain the reply token the harness settles on (`PARITYOK`) or a capture could
+# satisfy its settle predicate against a FAILED turn.
+MOCK_FAULT_CODE = 400
+MOCK_FAULT_BODY = json.dumps({
+    "type": "error",
+    "error": {"type": "invalid_request_error",
+              "message": "the request was rejected by the parity fault scenario"},
+}).encode()
+# The value recorded in the manifest for `--mock-fault`. A NAME for the same reason
+# `MOCK_THINKING_NAME` is one: it prints like its neighbours in a `--diff` refusal, and a future
+# second fault shape (a dropped connection, a mid-stream cut) can be a second name.
+MOCK_FAULT_NAME = "400"
 
 # #321: the ONE set of render pins a capture applies so a frame depends on WHAT was drawn, not WHEN
 # it was captured. `JACK_TUI_CLOCK` pins the `[jack] HH:MM:SSZ` header string; `JACK_TUI_ELAPSED_MS`
@@ -680,12 +715,18 @@ class _MockGateway:
     `thinking` is the streamed REASONING for the U1 scenario (#295): pass `MOCK_THINKING` to serve a
     `thinking_delta` block in front of the answer. Omitting it keeps the text-only body, which
     carries no thinking frame at all — so every existing capture stays byte-identical.
+
+    `fault` is the REFUSAL for the U3 scenario (#295): pass a `(code, body)` pair to answer every
+    model call with that status and body instead of an SSE turn, so the turn ends in the provider
+    arm. Omitting it keeps the `200` + SSE path, so every existing capture stays byte-identical —
+    and this is the only axis here that does not serve a turn at all.
     """
-    def __init__(self, tool_use=None, reply=None, thinking=None):
+    def __init__(self, tool_use=None, reply=None, thinking=None, fault=None):
         import http.server
         import threading
         self._lock = threading.Lock()
         self._hits = 0
+        self._fault = fault
         text = MOCK_REPLY if reply is None else reply
         self._text = (_sse_body(text) if thinking is None
                       else _sse_thinking_body(text, thinking))
@@ -711,13 +752,27 @@ class _MockGateway:
 
             def _reply(self, count=False):
                 self._drain()
-                body = owner._text
                 if count:
                     # Only a MODEL call advances the scenario: a health GET must not consume the
                     # tool turn and leave the capture with no tool row.
                     with owner._lock:
                         hit = owner._hits
                         owner._hits += 1
+                if owner._fault is not None:
+                    # The U3 scenario: refuse EVERY request, model call or health probe alike. A
+                    # health GET answering a refusal is deliberate — the axis is "the gateway is
+                    # down", not "the second call failed" — and it keeps the served bytes
+                    # independent of how many probes the client makes before submitting.
+                    code, fbody = owner._fault
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(fbody)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(fbody)
+                    return
+                body = owner._text
+                if count:
                     if owner._tool is not None and hit == 0:
                         body = owner._tool
                 self.send_response(200)
@@ -1459,7 +1514,7 @@ def load_baseline(dir_path, steps):
 
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
-                    mock_tool=None, mock_reply=None, mock_thinking=None):
+                    mock_tool=None, mock_reply=None, mock_thinking=None, mock_fault=None):
     """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -1520,6 +1575,12 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         # subject of the comparison. Absent means the text-only turn, so every earlier capture keeps
         # its meaning.
         manifest["mock_thinking"] = mock_thinking
+    if mock_fault:
+        # And again for the FAULT axis (#295/U3): a capture of a REFUSED turn must never be diffed
+        # against one that got an answer, because "the turn failed and said why" versus "the turn
+        # succeeded" is the entire subject. Absent means the successful turn, so every earlier
+        # capture keeps its meaning — and this is the only axis whose absence is the SUCCESS path.
+        manifest["mock_fault"] = mock_fault
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
@@ -1591,6 +1652,12 @@ def compare_captures(before_dir, after_dir):
     if bm.get("mock_thinking") != am.get("mock_thinking"):
         refuse(f"tui_parity_gate: mock-thinking mismatch {bm.get('mock_thinking')!r} vs "
                f"{am.get('mock_thinking')!r}: a before/after pair must run the SAME mock scenario")
+    # And the FAULT axis (#295/U3): with and without `--mock-fault` the same script renders one grid
+    # whose turn was REFUSED and one whose turn got an answer, so a pair spanning the two would
+    # report the failure sentence as if it were the renderer's behaviour.
+    if bm.get("mock_fault") != am.get("mock_fault"):
+        refuse(f"tui_parity_gate: mock-fault mismatch {bm.get('mock_fault')!r} vs "
+               f"{am.get('mock_fault')!r}: a before/after pair must run the SAME mock scenario")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -2876,6 +2943,52 @@ def self_test():
             else:
                 bad(f"a newline-vs-long mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # The #295/U3 FAULT scenario. Two properties the scenario is worthless or dangerous without:
+    # a status the retry ladder RETRIES would make every capture a different grid, and a body
+    # carrying the reply token would let a capture's settle predicate pass against a FAILED turn.
+    if MOCK_FAULT_CODE not in (502, 503, 504):
+        ok("the fault status is NON-transient, so the turn fails on the first call (#295/U3)")
+    else:
+        bad(f"a retried status ({MOCK_FAULT_CODE}) puts the retry ladder in every U3 capture")
+    if MOCK_REPLY.encode() not in MOCK_FAULT_BODY:
+        ok("the fault body never carries the reply token, so a failed turn cannot settle a capture")
+    else:
+        bad("the fault body must not contain the reply token: a failed turn would look settled")
+    try:
+        fdoc = json.loads(MOCK_FAULT_BODY)
+        if fdoc.get("type") == "error" and fdoc.get("error", {}).get("message"):
+            ok("the fault body is the gateway's JSON error shape, which is what the decoder reads")
+        else:
+            bad(f"the fault body must be an error shape: {fdoc!r}")
+    except ValueError:
+        bad("the fault body must be valid JSON: the gateway serves it as application/json")
+
+    with tempfile.TemporaryDirectory() as td:
+        fault_dir = os.path.join(td, "fault")
+        ok_dir = os.path.join(td, "ok")
+        st = [("paint", ""), ("type hi", ""), ("submit", "")]
+        fgrid = [("paint", "jack \u00b7 m \u00b7 /x \u00b7 main"), ("type hi", "\u276f hi"),
+                 ("submit", "provider: HTTP 400")]
+        ogrid = [("paint", "jack \u00b7 m \u00b7 /x \u00b7 main"), ("type hi", "\u276f hi"),
+                 ("submit", "\u2502 PARITYOK")]
+        record_baseline(fault_dir, st, fgrid, "jack", True, cols=160, rows=40,
+                        mock_fault=MOCK_FAULT_NAME)
+        record_baseline(ok_dir, st, ogrid, "jack", True, cols=160, rows=40)
+        try:
+            compare_captures(fault_dir, ok_dir)
+            bad("a failed-turn capture compared against a successful one must not PASS")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a fault-vs-success mismatch is exit 2, never a PASS (#295/U3)")
+            else:
+                bad(f"a fault-vs-success mismatch must exit 2 for the CI wrapper, got {e.code}")
+        # The positive control, so the refusal above cannot be a guard that fires on everything.
+        try:
+            compare_captures(fault_dir, fault_dir)
+            ok("two captures of the SAME fault scenario are still comparable")
+        except SystemExit as e:
+            bad(f"a fault capture must diff against itself, got exit {e.code}")
+
     # #321: the pins are a SET. Deleting either key silently unpins a fixture — the failure mode
     # is a green gate over a grid that embedded the capture time — so both arms assert on the
     # mutable set and on the validator, not on prose.
@@ -3052,6 +3165,7 @@ def main(argv):
     ref = jack = script = outdir = baseline = record = diff = label = mock_tool = None
     mock_reply = None
     mock_thinking = None
+    mock_fault = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -3104,6 +3218,13 @@ def main(argv):
             # NAME (not `True`), because the manifest key is read back by `--diff` and a bare
             # boolean would print as `True` in a refusal where every other axis prints a scenario.
             mock_thinking = MOCK_THINKING_NAME
+            i += 1
+            continue
+        elif k == "--mock-fault":
+            # A BOOLEAN flag for the same reason `--mock-thinking` is one: it takes no value, so it
+            # must advance by ONE or it swallows the flag after it. It records a NAME, not `True`,
+            # so the `--diff` refusal prints a scenario like every other axis.
+            mock_fault = MOCK_FAULT_NAME
             i += 1
             continue
         elif k == "--no-mock":
@@ -3173,6 +3294,23 @@ def main(argv):
         if not use_mock:
             sys.exit("tui_parity_gate: --mock-thinking needs the mock gateway; it conflicts "
                      "with --no-mock")
+    if mock_fault is not None:
+        # And the FAULT axis (#295/U3), the same three guards: parser-recorded name, capture-only,
+        # and it needs the mock gateway (a real gateway cannot be told to refuse).
+        if mock_fault != MOCK_FAULT_NAME:
+            sys.exit(f"tui_parity_gate: --mock-fault recorded {mock_fault!r}; the gate "
+                     f"knows only {MOCK_FAULT_NAME!r}")
+        if not record:
+            sys.exit("tui_parity_gate: --mock-fault is a capture input; it requires --record")
+        if not use_mock:
+            sys.exit("tui_parity_gate: --mock-fault needs the mock gateway; it conflicts "
+                     "with --no-mock")
+        if mock_tool is not None:
+            # A refused turn never reaches a tool call, so the two scenarios cannot both be true.
+            # Refused loudly rather than silently recording a capture whose manifest claims a tool
+            # row the grid cannot show.
+            sys.exit("tui_parity_gate: --mock-fault refuses every model call, so it cannot "
+                     "combine with --mock-tool: no tool turn can happen")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -3203,7 +3341,8 @@ def main(argv):
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
     mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None,
-                         MOCK_THINKING if mock_thinking else None)
+                         MOCK_THINKING if mock_thinking else None,
+                         (MOCK_FAULT_CODE, MOCK_FAULT_BODY) if mock_fault else None)
             if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
@@ -3291,7 +3430,7 @@ def main(argv):
     if record:
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
                         cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply,
-                        mock_thinking=mock_thinking)
+                        mock_thinking=mock_thinking, mock_fault=mock_fault)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0
