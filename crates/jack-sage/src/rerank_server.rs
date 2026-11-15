@@ -2328,30 +2328,34 @@ while True:
                 let log = &log;
                 scope.spawn(move || {
                     for run in 0..RUNS {
-                        let warming =
-                            WarmingRerank::spawn_first(loc, EmbedTier::Gpu, Some("cuda_v12"), None, log)
-                                .expect("the slow engine spawns");
-                        let server = warming
-                            .finish_best(
-                                &HttpRerankProbe,
-                                Duration::from_secs(30),
-                                Duration::from_millis(500),
-                                |_| {},
-                            )
-                            .unwrap_or_else(|err| {
-                                panic!("thread {thread} run {run} must accept the fast engine: {err}")
-                            });
-                        assert_eq!(
-                            server.engine(),
-                            "vulkan",
-                            "thread {thread} run {run} must reject the over-budget CUDA engine"
-                        );
-                        let _ = server.stop();
+                        place_one(loc, log)
+                            .unwrap_or_else(|err| panic!("thread {thread} run {run}: {err}"));
                     }
                 });
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One placement that must reject the over-budget CUDA engine and serve from the fast one.
+    ///
+    /// `Err` carries the reason, so the caller can name the thread and run it happened in.
+    #[cfg(unix)]
+    fn place_one(loc: &RerankLocation, log: &Path) -> Result<(), String> {
+        let warming = WarmingRerank::spawn_first(loc, EmbedTier::Gpu, Some("cuda_v12"), None, log)
+            .map_err(|e| format!("the slow engine must spawn: {e}"))?;
+        let server = warming.finish_best(
+            &HttpRerankProbe,
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            |_| {},
+        )?;
+        let engine = server.engine().to_string();
+        let _ = server.stop();
+        if engine != "vulkan" {
+            return Err(format!("expected vulkan to win, got {engine}"));
+        }
+        Ok(())
     }
 
     /// The manual save is the only supported way to write `reranker_managed=0`; it lives behind the
