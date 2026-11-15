@@ -2852,6 +2852,8 @@ tui-parity:
       assert len(m["script"])==5, m["script"]
       assert m.get("mock_tool")=="TodoWrite", m.get("mock_tool")
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
       raw=d+"/key-ctrl-t.raw.txt"
       assert os.path.exists(raw), "no key-ctrl-t.raw.txt sidecar: the panel frame was not written, so the task list cannot be judged at all"
       body=open(raw,encoding="utf-8").read()
@@ -2859,18 +2861,12 @@ tui-parity:
       assert len(body)==want, "key-ctrl-t.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
       rows=body.splitlines()
       assert rows, "key-ctrl-t.raw.txt is empty"
-      title=[r for r in rows if "task list" in r]
-      assert title, "no `task list` title row: the frame at the ctrl-t step is not the panel (the keypress did nothing)"
-      assert "task list \u00b7 3" in title[0], "the panel title does not carry the item count: " + repr(title[0][:64])
-      assert "\u276f" not in body, "the composer prompt is on screen while the panel is open: the panel owns the frame, so this frame is the conversation, not the list"
-      for anchor in ("TASK_ALPHA_DONE","TASK_BETA_NOW","TASK_GAMMA_NEXT"):
-          assert anchor in body, "the open task list is missing " + anchor
-      marks=[g for g in ("\u2714","\u25fc","\u25fb") if g in body]
-      assert len(marks)==3, "the panel shows %d of the 3 distinct status marks (\u2714 completed, \u25fc in_progress, \u25fb pending): %r" % (len(marks), marks)
+      rc,why=gate.check_task_list(rows,gate.MOCK_TASK_ITEMS)
+      assert rc, "the task panel fails the U7 task-list rule: " + why
       assert len(body.encode("utf-8"))>want, "key-ctrl-t.raw.txt bytes do not exceed its characters: the grid was expected to carry box and status glyphs, so this is not the panel"
       print("U7 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U7 RAW ctrl-t GRID (task panel), %d row(s):" % len(rows))
-      print("\n".join(rows[:12]))' "$CI_PIPELINE_ID"
+      print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
