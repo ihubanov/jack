@@ -12807,6 +12807,56 @@ mod tests {
         );
     }
 
+    /// #295 gap 2b: the background panel's own close hint follows the LIVE binding, the same T-50
+    /// discipline the task panel just above is graded by.
+    ///
+    /// The title derives its key from the table at draw time (`tui.rs:4425-4435`), but until now
+    /// only the FOOTER chip was graded for a rebind (`the_background_hint_follows_a_rebound_key`).
+    /// Those are different draws: the footer is suppressed at zero and lives in the idle arm, while
+    /// the title is painted only while the panel owns the frame — so a hard-coded `ctrl+b` in the
+    /// title would have passed every existing test.
+    #[tokio::test]
+    async fn the_background_panel_close_hint_follows_the_live_binding() {
+        let ui = TuiUi::new(TestBackend::new(120, 24));
+        let mut rebound = crate::keymap::Keymap::defaults();
+        rebound.bind_composer(
+            ComposerKey::ToggleBackgroundTasks,
+            Key::parse("ctrl+n").expect("ctrl+n"),
+        );
+        ui.set_keymap(rebound);
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnSettled { turn: 1 }).await;
+        ui.emit(UiEvent::BackgroundTasksChanged {
+            count: 1,
+            rows: vec![bg_row("bg1", "BG_ROW_REBIND", "idle")],
+        })
+        .await;
+        ui.toggle_background_tasks();
+        assert!(
+            ui.background_list_open(),
+            "the background panel did not open"
+        );
+        let text = frame(&ui);
+        assert!(
+            text.contains("\u{b7} ^N to close"),
+            "the panel must name the LIVE binding, not a hard-coded ctrl+b (T-50):\n{text}"
+        );
+        assert!(
+            !text.contains("^B to close"),
+            "the old key must not be advertised after a rebind:\n{text}"
+        );
+
+        // Unbound: no close hint at all, rather than a key that does nothing.
+        let mut unbound = crate::keymap::Keymap::defaults();
+        unbound.unbind_composer(ComposerKey::ToggleBackgroundTasks);
+        ui.set_keymap(unbound);
+        let text = frame(&ui);
+        assert!(
+            !text.contains("to close"),
+            "an unbound close key must drop the hint, not name a dead key (T-50):\n{text}"
+        );
+    }
+
     /// #295 gap 4: a LATER `TodoWrite` replaces the list rather than appending to it, and a
     /// malformed call (no `todos` array) leaves the list alone instead of erasing what the
     /// operator is reading.
