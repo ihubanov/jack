@@ -1,0 +1,33 @@
+# TUI #295/U8 keystroke script: an answer carrying MARKDOWN markers, so the GENERAL render path runs.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A FIFTH SCRIPT: the three earlier answer scripts all serve MARKER-FREE text
+# (`MOCK_REPLY`, `MOCK_REPLY_LONG`, `MOCK_REPLY_LINES`). That is deliberate — each one isolates a
+# row-shape claim — but it has a consequence nobody chose: `has_markdown_syntax` answers "no" for
+# every one of them, so `render_markdown_cached` takes its plain-text fast path and draws every line
+# exactly as it arrived. Every committed answer grid is therefore structurally silent about the
+# general path, and markdown-styled answers are listed as the remaining uncovered shape in
+# `docs/provenance/tui/295-u8-answer.md`, `295-u8-capture.md` and `295-u8-newline-capture.md`.
+# `--mock-reply marked` serves MOCK_REPLY_MARKED instead: a heading and a list item, the two markers
+# whose transformations SURVIVE into a monochrome grid.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply marked
+# --script conformance/tools/tui_parity_markdown_reply_script.txt`. The manifest then says
+# `mock_reply: "marked"`, and such a capture refuses to diff against a `"long"`, a `"lines"` or a
+# default (absent) one — four distinct scenarios on one axis, exit 2 on a mismatch. The capture
+# belongs in its own chain directory (`capture-160x40-u8-marked/`), for the reason the `lines` README
+# gives: one chain carries one scenario, and the slice diff selects the newest `[0-9]*/` entry.
+#
+# WHAT A GREEN MUST SHOW (judge the RAW grid, not only the diff): in the `submit` step the first
+# contiguous `│ ` gutter run after the first `[jack]` row carries the heading TEXT with no `##`
+# before it, and the list-item TEXT on a row that also carries the `•` glyph in place of its `- `
+# marker. A grid still showing `## MARKHEAD` or `- MARKBULLET` is the fast path having drawn a marker
+# as prose — the exact defect this scenario names — and is red, not a pass. Judge it with
+# `check_markdown_answer`, which is self-tested in CI and reads its text from the gate's own
+# `MOCK_MARK_HEADING` / `MOCK_MARK_BULLET` rather than copying it.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the markdown reply) -> ctrl-c.
+paint
+type show me the styled answer
+submit
+ctrl-c
