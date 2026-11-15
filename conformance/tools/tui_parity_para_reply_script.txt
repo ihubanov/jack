@@ -1,0 +1,48 @@
+# TUI #295/U8 keystroke script: an answer carrying an INTERIOR BLANK LINE, so the paragraph-break
+# row shape (a gutter bar with no text after it) is drawn and can be witnessed. Consumed by
+# tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A SEPARATE SCRIPT: `docs/provenance/tui/295-u8-markdown-capture.md` lists this shape word for
+# word as uncovered -- "blank interior lines (a paragraph break renders as a bar with no text and is
+# a third shape again)" -- and neither sibling answer script can reach it. The `lines` script serves
+# MOCK_REPLY_LINES, one row per logical line with NO blank between them, so its grid is silent about
+# a blank one; the `marked` script reaches the general path but its three lines are all text, so a
+# blank row there would be a rendering FAULT rather than the shape under test. A paragraph break is
+# therefore a third row kind, distinct from both: an ordinary answer row is the gutter plus text, a
+# fence body is the gutter plus an indent, and a break is the gutter plus NOTHING.
+#
+# THE RENDERER IS ALREADY CORRECT HERE, which is why this is a WITNESS and not a fix. Both render
+# paths emit `Line::from("")` for a blank message line -- the fast path's empty arm
+# (`crates/jack-tui/src/tui.rs:5911-5915`) and the general path's (`:5993-5994`) -- and
+# `render_assistant` (`:2666`) prefixes EVERY row it draws, including that empty one, with
+# `JACK_GUTTER` (`:78`, `"\u{2502} "`). The intent is stated in-source at `:2718-2728`: "a paragraph
+# break is a bar with no text after it, not a hole in the mark". The shape exists and was
+# UNWITNESSED; the capture and its rule are the whole slice.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply para
+# --script conformance/tools/tui_parity_para_reply_script.txt`. The manifest then says
+# `mock_reply: "para"`, and such a capture refuses to diff against a `"long"`, `"lines"`,
+# `"marked"`, `"fence"`, `"quote"` or default (absent) one -- six distinct scenarios on one axis,
+# exit 2 on a mismatch. The capture belongs in its own chain directory
+# (`capture-160x40-u8-para/`) for the reason the `lines` README gives: one chain carries one
+# scenario, and the slice diff selects the newest `[0-9]*/` entry.
+#
+# JUDGE THE RAW SIDECAR (`submit.raw.txt`), NOT THE NORMALISED GRID. `normalise()` strips blank
+# rows, so the very row this scenario is about is the one normalisation erases -- a judge reading
+# the normalised capture would see two adjacent text rows and could not tell a bare bar from a
+# missing one. That is exactly why this shape needs the raw sidecar, and it is why the rule reads
+# the raw grid rather than the diff.
+#
+# WHAT A GREEN MUST SHOW: in the `submit` step the FIRST contiguous `│ ` gutter run after the first
+# `[jack]` row carries `PARITYOK.`, then a row that is the answer gutter with NO text after it, then
+# `PARABREAK.`. A grid where the two paragraphs are ADJACENT rows is the break collapsed; a grid
+# with a fully blank row (no gutter) between them is a HOLE punched in the mark, which is the defect
+# this scenario names. Both are red, not a pass. Judge it with `check_paragraph_break`, which is
+# self-tested in CI and reads its sentinels from the gate's own `MOCK_PARA_LEAD` / `MOCK_PARA_AFTER`
+# rather than copying them.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the paragraph-break reply) -> ctrl-c.
+paint
+type show me the paragraph break
+submit
+ctrl-c
