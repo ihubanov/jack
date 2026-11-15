@@ -1075,8 +1075,10 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
 #   * a body lead-in row starting `  ⎿  ` (`TOOL_RESULT`, :30 — payload begins at column 5). The
 #     collapsed shape has NO such row, so its absence is the mutant detector for a `fold` step
 #     that sent nothing: a capture that never expanded fails here rather than passing quietly.
-#   * every further body row up to the first blank starting with the five-space `TOOL_RESULT_CONT`
-#     (:32). This is the U6 defect stated directly: a payload column of 0 is the pre-fold flood.
+#   * every further body row hanging at the five-space `TOOL_RESULT_CONT` (:32) indent. This is the
+#     U6 defect stated directly: a payload column of 0 is the pre-fold flood. The body is bounded
+#     by THAT INDENT and not by the first blank row, because the measured grid puts the reply layer
+#     directly under the call with no blank between (see the comment at the loop).
 #   * a `… +N chars` tail on the last body row (`ROW_SHOW`, :49 — a single logical row longer than
 #     192 columns is cut).
 # No row COUNT is asserted: the body is `card_body`'s lines and each folds to
