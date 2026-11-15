@@ -343,17 +343,22 @@ impl RecallDeps for StoreRecall {
         // §13.7's read-path reasoner applies an edge only when **both** endpoints are in the recalled
         // set — which is also what makes the annotation access-control-safe. The reader therefore
         // needs the whole returned id set before it can decide which stored edges survive.
-        let returned: HashSet<String> = hits.iter().map(|chunk| chunk.id.clone()).collect();
-        let mut inbound = incoming_links(&hits, &returned);
+        let returned: HashSet<String> = hits.iter().map(|hit| hit.id().to_string()).collect();
+        // The edge passes read only a hit's resident fields (`meta`), never its text.
+        let chunks: Vec<&Chunk> = hits.iter().map(|hit| hit.chunk).collect();
+        let mut inbound = incoming_links(&chunks, &returned);
         hits.into_iter()
-            .map(|chunk| {
+            .map(|hit| {
+                let chunk = hit.chunk;
                 let mut links = carried_links(chunk, &returned);
                 if let Some(mut reverse) = inbound.remove(&chunk.id) {
                     links.append(&mut reverse);
                 }
                 RecalledItem {
                     id: chunk.id.clone(),
-                    text: chunk.text.clone(),
+                    // #574: the text was fetched from disk for this returned hit alone — it is
+                    // moved into the recalled item here and not retained by the store.
+                    text: hit.text.into_owned(),
                     source: RecallSource::Transcript,
                     // The write seam records only text-bearing **user** turns
                     // (`Agent::record_transcript`), so every transcript chunk is a stored prompt
@@ -462,11 +467,13 @@ impl DynmemStore {
             let candidates = search_scoped(&store, None, text, EDGE_CANDIDATES, |chunk| {
                 chunk_session_id(chunk) == Some(session)
             });
+            // #574: the candidate text is fetched for this classification pass alone — the store
+            // does not retain it, so the pairs are borrowed from the hits held only for this scope.
             classify_edges(
                 text,
                 candidates
                     .iter()
-                    .map(|chunk| (chunk.id.as_str(), chunk.text.as_str())),
+                    .map(|hit| (hit.id(), hit.text.as_ref())),
             )
         };
         let mut meta = serde_json::json!({ "sessionId": session });
@@ -478,16 +485,18 @@ impl DynmemStore {
                 meta["edges"] = rows;
             }
         }
-        let chunk = Chunk {
-            id: id.to_string(),
-            text: text.to_string(),
-            vec: Vec::new(),
+        // #574: a new chunk is built *pending* — `add_chunk` writes the text and replaces it with
+        // the byte range it landed at, so the writer does not need a resident text field either.
+        let chunk = Chunk::new(
+            id,
+            text,
+            Vec::new(),
             // Sparse-only write: no embedder produced a vector for this chunk (#227).
-            model: None,
+            None,
             // …and so nothing to attribute (#475).
-            producer: None,
-            meta: Some(meta),
-        };
+            None,
+            Some(meta),
+        );
         let _ = add_chunk(&mut store, chunk);
     }
 
@@ -936,14 +945,14 @@ mod tests {
     use serde_json::json;
 
     fn chunk(id: &str, session: Option<&str>) -> Chunk {
-        Chunk {
-            id: id.into(),
-            text: "text long enough to be a chunk".into(),
-            vec: Vec::new(),
-            model: None,
-            producer: None,
-            meta: session.map(|s| json!({ "sessionId": s })),
-        }
+        Chunk::new(
+            id,
+            "text long enough to be a chunk",
+            Vec::new(),
+            None,
+            None,
+            session.map(|s| json!({ "sessionId": s })),
+        )
     }
 
     #[test]
@@ -1211,13 +1220,15 @@ mod tests {
             std::env::temp_dir().join(format!("jack-dynmem-supersedes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = open_vector_store(&dir);
-        let tagged = |id: &str, text: &str, edges: serde_json::Value| Chunk {
-            id: id.into(),
-            text: text.into(),
-            vec: Vec::new(),
-            model: None,
-            producer: None,
-            meta: Some(json!({ "sessionId": "sess-sup", "edges": edges })),
+        let tagged = |id: &str, text: &str, edges: serde_json::Value| {
+            Chunk::new(
+                id,
+                text,
+                Vec::new(),
+                None,
+                None,
+                Some(json!({ "sessionId": "sess-sup", "edges": edges })),
+            )
         };
         add_chunk(
             &mut store,

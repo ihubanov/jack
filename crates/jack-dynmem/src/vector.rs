@@ -1,9 +1,39 @@
 //! The on-disk vector store for the conversation transcript (`vectorStore.ts`, ported).
 //!
 //! Deliberately a plain, bundleable store — chunks persist as JSONL (`{id,text,vec,model,meta}`
-//! per line) and load into memory; brute-force cosine is milliseconds at transcript scale. It is
-//! **embedding-agnostic**: callers pass the query vector in, so it needs no network and is fully
-//! unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never thrown.
+//! per line) and the **index** loads into memory; brute-force cosine is milliseconds at transcript
+//! scale. It is **embedding-agnostic**: callers pass the query vector in, so it needs no network and
+//! is fully unit-testable with fixture vectors. **Fail-open**: a corrupt line is skipped, never
+//! thrown.
+//!
+//! # Chunk text stays on disk (#574)
+//!
+//! The store's text dominates its size and grows with session length, so holding every [`Chunk`]'s
+//! text in a `Vec<String>` made resident memory ~3× the file: a measured 512 MB store produced
+//! 1557 MiB peak RSS and one contiguous 1539 MiB anonymous mapping, which is the recurrence in
+//! #574. Capping that by **discarding** memories is explicitly refused — it silently loses
+//! recallable content. So this module splits the row instead:
+//!
+//! * **Resident**: the id, the vector, the namespace ([`Chunk::model`]), the producer
+//!   ([`Chunk::producer`]), `meta`, and the BM25 **corpus statistics**
+//!   ([`crate::hybrid::CorpusStats`]) — per-document token *lengths*, document frequencies and `n`.
+//! * **On disk**: the text. [`Chunk::text`] carries a byte `(offset, len)` into `chunks.jsonl`, not
+//!   the bytes. The offset is the text's position *inside its line*, recorded at open by locating it
+//!   in the line already being parsed, and at write by the file length before the append.
+//! * **Fetched per query**: the text of the `k` candidates a search returns, and — because a BM25
+//!   score cannot be computed without the document's own term frequencies — the text of each
+//!   *candidate* is streamed once per query to score it (see [`search_scoped`]). Nothing is
+//!   retained: the read is a `seek` + `read`, so no page is pinned after the call.
+//!
+//! **Ranking is unchanged, not merely similar.** [`crate::hybrid::Bm25Query`] reproduces
+//! [`crate::hybrid::bm25_scores`] bit-for-bit over the same statistics
+//! (`the_streaming_scorer_reproduces_the_in_memory_index_exactly` pins the equality of every score,
+//! not just the order). The statistics remain **store-wide** (#220), as they always were.
+//!
+//! A row whose text cannot be located in its line — a JSON escape (`\n`, `\"`, a non-ASCII
+//! surrogate pair) makes the field longer on disk than the string it decodes to — keeps its decoded
+//! text in [`ChunkText::Resident`] instead. That is a minority of rows, it is exact, and it is the
+//! one shape for which an `(offset, len)` is not honest.
 //!
 //! # Vectors are namespaced by the model that produced them (#227)
 //!
@@ -20,8 +50,9 @@
 //! an old vector is the silent corruption this field exists to stop. [`unnamespaced_rows`] makes
 //! their presence reportable rather than inferred.
 
+use std::borrow::Cow;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -29,16 +60,42 @@ use serde_json::Value;
 
 use crate::embed::cosine;
 use crate::hybrid::{
-    bm25_scores, build_index, order_desc, rrf_fuse_scores, BM25_B, BM25_K1, RRF_K0,
+    order_desc, rrf_fuse_scores, Bm25Query, CorpusStats, BM25_B, BM25_K1, RRF_K0,
 };
 
+/// Where a chunk's text lives — the #574 split between the resident index and the on-disk text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkText {
+    /// The text of a chunk that has not been persisted yet: the write path holds the bytes it is
+    /// about to append, and [`add_chunk`] replaces this with the offset it landed at.
+    Pending(String),
+    /// The text's byte range **inside `chunks.jsonl`** — `len` bytes starting at `off`, which is an
+    /// offset into the file, not into the line. Read with a `seek` + `read`; never retained.
+    OnDisk {
+        /// Byte offset of the text field's contents in the store file.
+        off: u64,
+        /// Byte length of the field's contents — the UTF-8 length of the text.
+        len: u32,
+    },
+    /// The decoded text held in memory, for a row whose text could not be addressed on disk (a JSON
+    /// escape makes it longer in the line than in the string) or whose file cannot be re-read.
+    Resident(String),
+}
+
 /// One stored transcript chunk.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// #574: **no `Serialize`/`Deserialize` on this type on purpose.** The on-disk row is not this
+/// struct any more — its `text` is a byte range, not the bytes — so the two shapes are kept apart
+/// deliberately rather than by a `skip` attribute that would silently serialize an empty string and
+/// truncate the store on the next append. Serialization happens in one place ([`RowOut`]) and
+/// parsing in one place ([`Row`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     /// Stable id (dedupe key).
     pub id: String,
-    /// The chunk text (also the sparse signal).
-    pub text: String,
+    /// **Where** the chunk text is — never the text itself unless it could not be addressed on disk
+    /// (#574). Read it with [`Chunk::text`] / [`VectorStore::text`].
+    pub text: ChunkText,
     /// The embedding.
     pub vec: Vec<f32>,
     /// The **model that produced `vec`** — the vector's namespace (#227).
@@ -53,7 +110,6 @@ pub struct Chunk {
     /// Jetson's `Alibaba-NLP/gte-Qwen2-1.5B-instruct` and this laptop's `gte-Qwen2-1.5B-instruct`
     /// are one measured-interchangeable space, so they must share one namespace or recall splits.
     /// Which endpoint actually wrote the row is [`Chunk::producer`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The **producing endpoint's own name** for the model, as the embedder reported it (#475).
     ///
@@ -62,11 +118,83 @@ pub struct Chunk {
     /// vector (the Jetson vs the local GPU/CPU tier). Recorded by [`add_chunk`] from the value the
     /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
     /// sparse-only rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<String>,
     /// Optional caller metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+}
+
+impl Chunk {
+    /// A chunk whose text is not persisted yet — the only way to build one for [`add_chunk`], which
+    /// replaces [`ChunkText::Pending`] with the on-disk range it wrote.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        text: impl Into<String>,
+        vec: Vec<f32>,
+        model: Option<String>,
+        producer: Option<String>,
+        meta: Option<Value>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: ChunkText::Pending(text.into()),
+            vec,
+            model,
+            producer,
+            meta,
+        }
+    }
+
+    /// The chunk's text, if this handle can produce it without the file — a [`ChunkText::Pending`]
+    /// or [`ChunkText::Resident`] chunk. An [`ChunkText::OnDisk`] chunk yields `None` here: its
+    /// bytes live in the store file, so read them through [`VectorStore::text`].
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match &self.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text),
+            ChunkText::OnDisk { .. } => None,
+        }
+    }
+}
+
+/// One parsed `chunks.jsonl` line, borrowed from the line buffer it was parsed out of (#574).
+///
+/// The borrow is the point: a `Cow::Borrowed` text points **into** the line, so the store can
+/// compute the field's byte range in the file from the buffer it already holds, with no second
+/// parse and no escaping guesswork. A text that needed JSON unescaping comes back `Cow::Owned` —
+/// decoded, no longer pointing at the file — and is kept resident by [`open_vector_store`].
+#[derive(Deserialize)]
+struct Row<'a> {
+    id: Cow<'a, str>,
+    #[serde(default, borrow)]
+    text: Cow<'a, str>,
+    #[serde(default)]
+    vec: Vec<f32>,
+    #[serde(default)]
+    model: Option<&'a str>,
+    #[serde(default)]
+    producer: Option<&'a str>,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+/// One `chunks.jsonl` line as it is written (#574).
+///
+/// The key set, the order and the `skip_serializing_if` rules are **unchanged** from the `Chunk`
+/// derive this replaces: `{"id","text","vec"[,"model"][,"producer"][,"meta"]}`. Operator machines
+/// hold stores written by that derive and other crates' tests parse the literal shape, so the format
+/// is pinned by `a_row_writes_the_same_shape_the_derive_did` rather than left to a derive to keep.
+#[derive(Serialize)]
+struct RowOut<'a> {
+    id: &'a str,
+    text: &'a str,
+    vec: &'a [f32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<&'a Value>,
 }
 
 /// A query embedding **together with the model that produced it** — one value, so a dense query
@@ -82,56 +210,147 @@ pub struct QueryVector<'a> {
     pub model: &'a str,
 }
 
-/// An open store: its directory, its JSONL file, and the chunks loaded into memory.
+/// One ranked hit: the matched chunk (resident index fields) **and** its text, which was fetched
+/// from disk for this hit alone (#574).
+///
+/// The text is a [`Cow`] borrowed from the chunk for a resident row and owned for an on-disk one, so
+/// the caller cannot tell the two apart and neither is retained after the call.
+#[derive(Debug, Clone)]
+pub struct SearchHit<'a> {
+    /// The chunk's resident fields — id, vector, namespace, producer, meta. Its [`Chunk::text`] is
+    /// the *locator*, not the text; [`SearchHit::text`] is the text.
+    pub chunk: &'a Chunk,
+    /// The chunk's text, fetched for this hit.
+    pub text: Cow<'a, str>,
+}
+
+impl SearchHit<'_> {
+    /// The hit's id (the dedupe key), for callers that only need the identifier.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.chunk.id
+    }
+}
+
+/// An open store: its directory, its JSONL file, its resident chunk index, and the store-wide BM25
+/// statistics (#574 — the statistics stay resident, the text does not).
 #[derive(Debug, Clone)]
 pub struct VectorStore {
     /// The store directory.
     pub dir: PathBuf,
     /// The JSONL chunk file.
     pub file: PathBuf,
-    /// Loaded chunks, in insertion order.
+    /// The resident chunk index, in insertion order. Each chunk's text is a locator (see
+    /// [`ChunkText`]), never a copy of the bytes.
     pub chunks: Vec<Chunk>,
+    /// Store-wide BM25 corpus statistics (#574, #220): per-document token lengths, document
+    /// frequencies and `n`. Index-aligned with `chunks` — `stats.len[i]` is `chunks[i]`'s length.
+    stats: CorpusStats,
+}
+
+impl VectorStore {
+    /// The store-wide BM25 statistics (#574). Global by design: the scoped read narrows the
+    /// **candidates**, never these (#220).
+    #[must_use]
+    pub fn stats(&self) -> &CorpusStats {
+        &self.stats
+    }
+
+    /// Fetch one chunk's text: straight out of the chunk when it is resident, otherwise a `seek` +
+    /// `read` of the chunk's byte range in the store file (#574).
+    ///
+    /// Returns `None` only when an on-disk chunk's bytes could not be read back — a truncated,
+    /// replaced or unreadable file. The caller keeps the hit (a recall that arrived and lost its
+    /// text is visible; a hit silently dropped is not) and the failure is reported to the debug sink.
+    #[must_use]
+    pub fn text(&self, chunk: &Chunk) -> Option<Cow<'_, str>> {
+        match &chunk.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(Cow::Borrowed(text)),
+            ChunkText::OnDisk { off, len } => match read_range(&self.file, *off, *len) {
+                Some(text) => Some(Cow::Owned(text)),
+                None => {
+                    crate::debug::emit(
+                        crate::debug::sink().as_deref(),
+                        &format!("[store] unreadable_text id={}", chunk.id),
+                    );
+                    None
+                }
+            },
+        }
+    }
+}
+
+/// Read `len` bytes at `off` from `file` and decode them as UTF-8 — the fetch half of #574.
+///
+/// A fresh handle per read is deliberate for the single-chunk accessor: the store is shared behind a
+/// `Mutex` across threads and a long-lived cursor would need its own lock or `&mut`. A query that
+/// reads many candidates shares one handle instead (see [`search_scoped`]).
+fn read_range(file: &Path, off: u64, len: u32) -> Option<String> {
+    let mut f = std::fs::File::open(file).ok()?;
+    read_at(&mut f, off, len)
+}
+
+/// The same read against an already-open handle — the form a multi-candidate query uses so it pays
+/// one `open` per query rather than one per candidate.
+fn read_at(f: &mut std::fs::File, off: u64, len: u32) -> Option<String> {
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }
 
 /// Open (or create) the store at `dir`, loading any persisted chunks. A corrupt line is skipped,
 /// never thrown.
 ///
-/// #574: the file is read **line by line** through a `BufReader`, never with `fs::read_to_string`.
-/// The whole-file form allocated the entire store as one contiguous `String` before any chunk was
-/// parsed — so a 3 GB chunk file demanded a single 3 GB mapping, on top of the parsed `Vec<Chunk>`
-/// that duplicates the same text. That is the shape a long session's growth takes: one enormous
-/// anonymous mapping that no amount of dropping the *producer* (a stopped sub-agent) can free,
-/// because it is held by the loading process itself.
+/// #574: the file is read **line by line** through a `BufReader`, never with `fs::read_to_string`
+/// (that whole-file form allocated the entire store as one contiguous `String`, so a 3 GB chunk file
+/// demanded a single 3 GB mapping). Each parsed line's text is **located, not copied**: the row is
+/// parsed *borrowing* the line buffer, the text's position inside that buffer becomes a file offset,
+/// and the text is then dropped with the buffer. Text that JSON-escaping makes unaddressable is kept
+/// resident instead (see [`ChunkText`]).
+///
+/// The same pass builds the store-wide BM25 statistics ([`CorpusStats`]) — one tokenization of every
+/// document, exactly as the old whole-store index did — so **open cost is unchanged in order** while
+/// nothing proportional to the text is retained.
 #[must_use]
 pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     let dir = dir.as_ref().to_path_buf();
     let file = dir.join("chunks.jsonl");
     let _ = std::fs::create_dir_all(&dir);
-    let mut chunks = Vec::new();
-    if let Ok(f) = std::fs::File::open(&file) {
+    let mut store = VectorStore {
+        dir,
+        file,
+        chunks: Vec::new(),
+        stats: CorpusStats::new(),
+    };
+    if let Ok(f) = std::fs::File::open(&store.file) {
         let mut reader = std::io::BufReader::new(f);
         let mut line = String::new();
+        // The byte offset of the line about to be read. A line's contents begin at `line_start`
+        // plus however much leading whitespace `trim` removes, which is what makes the recorded
+        // range address the text field and not the indentation before it.
+        let mut line_start: u64 = 0;
         loop {
             line.clear();
             // A read error ends the load: the contract is fail-open, so whatever parsed so far is
             // kept rather than the store failing to open.
-            match std::io::BufRead::read_line(&mut reader, &mut line) {
+            let read = match std::io::BufRead::read_line(&mut reader, &mut line) {
                 Ok(0) => break,
-                Ok(_) => {
-                    let s = line.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    if let Ok(c) = serde_json::from_str::<Chunk>(s) {
-                        chunks.push(c);
-                    }
-                    // else: skip a corrupt line — never let the store fail to open.
-                }
+                Ok(n) => n,
                 Err(_) => break,
+            };
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let indent = line.len() - line.trim_start().len();
+                let row_start = line_start + indent as u64;
+                if let Some(chunk) = parse_row(trimmed, row_start, &mut store.stats) {
+                    store.chunks.push(chunk);
+                }
+                // else: skip a corrupt line — never let the store fail to open.
             }
+            line_start += read as u64;
         }
     }
-    let store = VectorStore { dir, file, chunks };
     // #227: make legacy (NULL-namespace) rows VISIBLE at open, not inferred later. The rows stay
     // wildcards; nothing is relabelled. The sink is a file or nothing (#225), so this is a no-op
     // unless the operator enabled the debug file.
@@ -145,6 +364,60 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     store
 }
 
+/// Parse one trimmed line into a [`Chunk`] whose text is a locator, or `None` for a corrupt row.
+///
+/// `row_start` is the line's first content byte in the file, so a borrowed text's offset is
+/// `row_start + (its position in the line)`.
+///
+/// `stats` is fed here, from the **borrowed** text, before it is dropped: the store-wide BM25
+/// statistics are the only thing the open retains about a document's wording (#574).
+fn parse_row(line: &str, row_start: u64, stats: &mut CorpusStats) -> Option<Chunk> {
+    let row: Row<'_> = serde_json::from_str(line).ok()?;
+    let text = match row.text {
+        // No unescaping happened: the decoded text IS the bytes at this position in the line, so
+        // record its range and let the bytes go with the buffer. `u32` is ample for one chunk
+        // (a 4 GiB single chunk is not a transcript turn); a longer one falls back to resident text
+        // rather than a wrong offset.
+        Cow::Borrowed(text) => {
+            let offset_in_line = text.as_ptr() as usize - line.as_ptr() as usize;
+            // Guard the arithmetic rather than trust it: a borrow that somehow does not point into
+            // the line would otherwise record an offset into the wrong part of the file.
+            match (
+                line.get(offset_in_line..offset_in_line + text.len()),
+                u32::try_from(text.len()),
+            ) {
+                (Some(found), Ok(len)) if found == text => {
+                    // Feed the statistics from the borrow, then record only its range.
+                    stats.add_doc(text);
+                    ChunkText::OnDisk {
+                        off: row_start + offset_in_line as u64,
+                        len,
+                    }
+                }
+                _ => {
+                    stats.add_doc(&text);
+                    ChunkText::Resident(text.to_string())
+                }
+            }
+        }
+        // Escaped text is longer on disk than decoded, so no `(offset, len)` describes it. Keep the
+        // decoded string: exact, and the only rows it touches are ones containing a character JSON
+        // must escape.
+        Cow::Owned(text) => {
+            stats.add_doc(&text);
+            ChunkText::Resident(text)
+        }
+    };
+    Some(Chunk {
+        id: row.id.into_owned(),
+        text,
+        vec: row.vec,
+        model: row.model.map(str::to_string),
+        producer: row.producer.map(str::to_string),
+        meta: row.meta,
+    })
+}
+
 /// Append one chunk to memory and disk (durable + recallable next turn). Dedupes by id.
 ///
 /// Returns the write result so a caller can decide; the in-memory push happens regardless **of an
@@ -154,6 +427,9 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 /// **#227:** a vector whose producing model is unrecorded is refused rather than persisted — an
 /// unattributable vector is exactly the silent corruption this store must not accept. A chunk
 /// with no vector (the sparse-only path) is unaffected.
+///
+/// #574: `chunk`'s text is written and then **replaced by the byte range it was written at**, so a
+/// chunk written this turn is recalled without re-reading the file and without staying resident.
 ///
 /// # Errors
 /// Propagates any I/O error from appending to the JSONL file, and returns
@@ -186,15 +462,60 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
     if store.chunks.iter().any(|c| c.id == chunk.id) {
         return Ok(());
     }
-    let line = serde_json::to_string(&chunk).unwrap_or_default();
-    store.chunks.push(chunk);
+    // The bytes to write. A chunk that came back from the store has no in-hand text (its bytes are
+    // already in the file) — re-appending would duplicate the row, so it is a caller error.
+    let Some(text) = chunk.text().map(str::to_string) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "#574: refusing to append a chunk whose text is already on disk",
+        ));
+    };
+    let line = serde_json::to_string(&RowOut {
+        id: &chunk.id,
+        text: &text,
+        vec: &chunk.vec,
+        model: chunk.model.as_deref(),
+        producer: chunk.producer.as_deref(),
+        meta: chunk.meta.as_ref(),
+    })
+    .unwrap_or_default();
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&store.file)?;
+    // The append position is the file's length BEFORE this write — the base for the text's absolute
+    // offset. Read before the bytes go out, because after them it is the end of the row.
+    let base = f.metadata()?.len();
     f.write_all(line.as_bytes())?;
     f.write_all(b"\n")?;
+    // Locate the text inside the line that was just written, so the writer and the reader cannot
+    // disagree about where a text starts. `serde_json` escapes the field for a text containing a
+    // quote/backslash/control char; then the bytes in the line are not the bytes of the string and
+    // the row is addressed the resident way — exactly how the next open will read it back.
+    chunk.text = match located_text_range(&line, &text) {
+        Some((offset_in_line, len)) => ChunkText::OnDisk {
+            off: base + offset_in_line as u64,
+            len,
+        },
+        None => ChunkText::Resident(text.clone()),
+    };
+    store.stats.add_doc(&text);
+    store.chunks.push(chunk);
     Ok(())
+}
+
+/// Where `text`'s contents begin inside the one-line JSON `row` that carries it, and how many bytes
+/// they occupy — or `None` when the written field does not contain the text verbatim (JSON escaped
+/// it, e.g. a quote, a backslash or a control character).
+///
+/// The search is anchored on the `"text":"` key so a text that also occurs in `meta` cannot be
+/// mistaken for the field, and it verifies the exact byte run against `text`.
+fn located_text_range(row: &str, text: &str) -> Option<(usize, u32)> {
+    let key = "\"text\":\"";
+    let start = row.find(key)? + key.len();
+    let end = start.checked_add(text.len())?;
+    let len = u32::try_from(text.len()).ok()?;
+    (row.get(start..end)? == text).then_some((start, len))
 }
 
 /// Number of chunks in the store.
@@ -204,7 +525,8 @@ pub fn size(store: &VectorStore) -> usize {
 }
 
 /// Hybrid top-`k` search: `cosine(query.vec, chunk.vec)` UNION `BM25(query_text, chunk.text)`,
-/// fused by RRF. Returns the top chunks, best first. An empty store → empty.
+/// fused by RRF. Returns the top hits, best first, each with its text fetched from disk. An empty
+/// store → empty.
 ///
 /// When `query` is `None` (the embedding could not be produced — config absent, endpoint
 /// unreachable, any failure), search **degrades to the sparse token-overlap ranking alone** rather
@@ -219,7 +541,7 @@ pub fn search<'a>(
     query: Option<QueryVector<'_>>,
     query_text: &str,
     k: usize,
-) -> Vec<&'a Chunk> {
+) -> Vec<SearchHit<'a>> {
     // The store-wide default is exactly the scoped search with an always-true predicate, so the two
     // paths share one implementation.
     search_scoped(store, query, query_text, k, |_| true)
@@ -229,11 +551,18 @@ pub fn search<'a>(
 /// `true` are ranked and returned — the candidate pool a session-scoped recall draws from.
 ///
 /// **Corpus statistics stay store-wide** (issue #220, the read-scoping half of ledger #228 row 21):
-/// the BM25 index — `df`, `n`, `avgdl`, hence IDF and length normalisation — is built over the
+/// the BM25 statistics — `df`, `n`, `avgdl`, hence IDF and length normalisation — are kept over the
 /// WHOLE store, and only the *candidate* set is narrowed before ranking. A session-filtered corpus
 /// must never compute degenerate/zero IDF; the filter is for *ranking*, not for the statistics.
 /// The model namespace (#227) narrows the same candidate set, for the same reason: a foreign
 /// model's vector must never be scored, but it stays part of the corpus's own statistics.
+///
+/// #574: a candidate's BM25 term frequencies are recomputed from its **on-disk text**, read for the
+/// duration of this call and then dropped. The alternative — retaining the per-document frequency
+/// maps — is a resident structure proportional to the corpus text, i.e. the very block this issue is
+/// about. The cost is one read + one tokenization per candidate per query, served from the page
+/// cache; the *result* is bit-identical to the old whole-store index
+/// (`the_streaming_scorer_reproduces_the_in_memory_index_exactly`).
 #[must_use]
 pub fn search_scoped<'a>(
     store: &'a VectorStore,
@@ -241,14 +570,11 @@ pub fn search_scoped<'a>(
     query_text: &str,
     k: usize,
     eligible: impl Fn(&Chunk) -> bool,
-) -> Vec<&'a Chunk> {
+) -> Vec<SearchHit<'a>> {
     let chunks = &store.chunks;
-    if chunks.is_empty() {
+    if chunks.is_empty() || k == 0 {
         return Vec::new();
     }
-    // Corpus statistics over the ENTIRE store (global IDF / avgdl) — never the filtered subset.
-    let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-    let sparse_all = bm25_scores(query_text, &build_index(&texts), BM25_K1, BM25_B);
     // Candidate pool: only eligible chunks are rankable — and only they can ever be returned.
     // The model namespace (#227) is part of eligibility: a vector attributed to another model is
     // not a candidate at all. A NULL namespace is a wildcard — a candidate under every model.
@@ -258,7 +584,28 @@ pub fn search_scoped<'a>(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let sparse: Vec<f64> = candidates.iter().map(|&i| sparse_all[i]).collect();
+    // The sparse signal, over the store-wide statistics (#220, #574). A candidate whose text cannot
+    // be read back scores 0.0 rather than vanishing: it must still be *rankable*, just not on a
+    // signal we could not compute — the same fail-open posture the rest of this store takes.
+    //
+    // One file handle serves the whole query: the candidate set is bounded by the store, and an
+    // `open`-per-candidate would pay a syscall for a read the page cache already serves. The handle
+    // is dropped with this call, so nothing is pinned afterwards.
+    let mut handle = std::fs::File::open(&store.file).ok();
+    let read = |handle: &mut Option<std::fs::File>, chunk: &Chunk| -> Option<String> {
+        match &chunk.text {
+            ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text.clone()),
+            ChunkText::OnDisk { off, len } => read_at(handle.as_mut()?, *off, *len),
+        }
+    };
+    let bm25 = Bm25Query::new(query_text, &store.stats, BM25_K1, BM25_B);
+    let sparse: Vec<f64> = candidates
+        .iter()
+        .map(|&i| match read(&mut handle, &chunks[i]) {
+            Some(text) => bm25.score(&text, store.stats.len.get(i).copied().unwrap_or(0)),
+            None => 0.0,
+        })
+        .collect();
     let order = match query {
         Some(q) => {
             // Only a vector whose namespace is the query's model may be compared. A wildcard
@@ -285,7 +632,17 @@ pub fn search_scoped<'a>(
         .into_iter()
         .take(k)
         .filter_map(|j| candidates.get(j).copied())
-        .map(|i| &chunks[i])
+        .map(|i| {
+            let chunk = &chunks[i];
+            // Fetch the text for this returned hit alone (#574). An unreadable range yields an empty
+            // hit text rather than a dropped hit: a recall that arrived and lost its text is
+            // visible, one silently dropped is not.
+            let text = match read(&mut handle, chunk) {
+                Some(text) => Cow::Owned(text),
+                None => Cow::Borrowed(""),
+            };
+            SearchHit { chunk, text }
+        })
         .collect()
 }
 
@@ -379,14 +736,28 @@ mod tests {
         } else {
             Some(TEST_MODEL.to_string())
         };
-        Chunk {
-            id: id.into(),
-            text: text.into(),
+        // #574: a chunk is built pending — `add_chunk` replaces the text with the range it wrote.
+        Chunk::new(id, text, vec, model, None, None)
+    }
+
+    /// One `chunks.jsonl` line, written the way the store writes it — the test-side equivalent of
+    /// what `serde_json::to_string(&Chunk)` used to produce, for the fixtures that seed a file by
+    /// hand. Kept in this module so a change to the on-disk shape breaks here, not in five tests.
+    fn row_json(id: &str, text: &str, vec: &[f32]) -> String {
+        let model = if vec.is_empty() {
+            None
+        } else {
+            Some(TEST_MODEL)
+        };
+        serde_json::to_string(&RowOut {
+            id,
+            text,
             vec,
             model,
             producer: None,
             meta: None,
-        }
+        })
+        .unwrap()
     }
 
     #[test]
@@ -408,7 +779,7 @@ mod tests {
     fn a_corrupt_line_is_skipped_not_thrown() {
         let d = tmpdir("corrupt");
         std::fs::create_dir_all(&d).unwrap();
-        let good = serde_json::to_string(&mk("ok", "fine", vec![1.0])).unwrap();
+        let good = row_json("ok", "fine", &[1.0]);
         std::fs::write(d.join("chunks.jsonl"), format!("not json\n{good}\n{{}}\n")).unwrap();
         let s = open_vector_store(&d);
         assert_eq!(size(&s), 1);
@@ -423,8 +794,8 @@ mod tests {
     fn a_final_line_without_a_trailing_newline_is_loaded() {
         let d = tmpdir("no-final-newline");
         std::fs::create_dir_all(&d).unwrap();
-        let a = serde_json::to_string(&mk("a", "first", vec![1.0])).unwrap();
-        let b = serde_json::to_string(&mk("b", "last", vec![0.0, 1.0])).unwrap();
+        let a = row_json("a", "first", &[1.0]);
+        let b = row_json("b", "last", &[0.0, 1.0]);
         // No "\n" after `b`: the last record is unterminated.
         std::fs::write(d.join("chunks.jsonl"), format!("{a}\n{b}")).unwrap();
         let s = open_vector_store(&d);
@@ -456,7 +827,7 @@ mod tests {
         );
         assert_eq!(hits.len(), 3);
         // both a dense-strong and a sparse-strong chunk outrank the noise chunk.
-        assert_eq!(hits[2].id, "noise", "weak-on-both must be last");
+        assert_eq!(hits[2].id(), "noise", "weak-on-both must be last");
     }
 
     #[test]
@@ -469,7 +840,8 @@ mod tests {
         let hits = search(&s, None, "convention tabs", 2);
         assert_eq!(hits.len(), 2);
         assert_eq!(
-            hits[0].id, "tabs",
+            hits[0].id(),
+            "tabs",
             "the lexically matching chunk wins on the sparse signal"
         );
     }
@@ -486,7 +858,7 @@ mod tests {
         add_chunk(&mut s, mk("heavy", "tabs tabs tabs x", vec![])).unwrap();
         add_chunk(&mut s, mk("light", "tabs x x x", vec![])).unwrap();
         let hits = search(&s, None, "tabs", 3);
-        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
         assert_eq!(
             ids,
             vec!["heavy", "light", "noise"],
@@ -513,14 +885,14 @@ mod tests {
     }
 
     fn mk_session(id: &str, text: &str, session: &str) -> Chunk {
-        Chunk {
-            id: id.into(),
-            text: text.into(),
-            vec: Vec::new(),
-            model: None,
-            producer: None,
-            meta: Some(json!({ "sessionId": session })),
-        }
+        Chunk::new(
+            id,
+            text,
+            Vec::new(),
+            None,
+            None,
+            Some(json!({ "sessionId": session })),
+        )
     }
 
     fn session_of(c: &Chunk) -> Option<&str> {
@@ -640,7 +1012,7 @@ mod tests {
             "convention tabs",
             5,
         );
-        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
         assert!(
             ids.contains(&"remote"),
             "a remote-written vector must be found by a local query: {ids:?}"
@@ -664,7 +1036,7 @@ mod tests {
             "convention tabs",
             5,
         );
-        let reverse_ids: Vec<&str> = reverse.iter().map(|c| c.id.as_str()).collect();
+        let reverse_ids: Vec<&str> = reverse.iter().map(|c| c.id()).collect();
         assert!(
             reverse_ids.contains(&"local"),
             "a remote-spelled query must find the local vector: {reverse_ids:?}"
