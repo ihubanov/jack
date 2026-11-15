@@ -3739,6 +3739,10 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         std::thread::sleep(Duration::from_millis(20));
     }
     sess.send(b"\r"); // submit → the model call now hangs forever
+                      // The instant the prompt was submitted. The U2 reveal window is measured
+                      // against THIS, not against when the row was first observed, so "under 30 s"
+                      // is a wall-clock fact about the turn rather than a guess.
+    let started_at = std::time::Instant::now();
                       // Let the turn actually be in-flight so the interrupt exercises the STREAMING path (§9.5),
                       // not an idle keypress — by a BOUNDED WAIT on the OBSERVABLE commit of the submitted turn
                       // (its attributed row), NOT a fixed tick (#209/#244). A fixed sleep measures the MACHINE's
@@ -3773,6 +3777,67 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         sess.grid_text()
     );
     witness("295-U4-busy: interrupt_hint=\"esc to interrupt\" on a live pty grid, turn in flight");
+    // #295/U2 (the REVEAL rule, on a real pty grid). The row is the verb alone until 30 s, then it
+    // gains the elapsed clock and the in/out token counts (`status.rs:537`, `ELAPSED_REVEAL_MS`).
+    // U2's provenance recorded the whole row as graded at the RENDERER SEAM only — three unit tests
+    // on `status.rs` — and no pty gate anywhere drew a live status row (`grep ELAPSED_REVEAL
+    // crates/jack-cli/tests/tui_pty.rs` returned nothing). This turn is provably in flight and the
+    // model call never answers, so the grid below is a LIVE running frame.
+    //
+    // The assertion is the NEGATIVE half — the part a settled capture can never reach: while the
+    // turn is young the row carries the verb and the interrupt hint but NOT the revealed
+    // ` <elapsed>` / `<tokens>` suffixes. That is "the verb alone before thirty seconds", drawn by
+    // the shipped binary.
+    //
+    // TIME-SAFE BY MEASUREMENT, not by assumption: if this host were slow enough that 30 s elapsed
+    // before we got here, the suffix would be CORRECTLY present and a bare absence assertion would
+    // red for the wrong reason. So the wall clock from submit is measured and the negative half is
+    // asserted only when we are provably inside the window; past it the gate still asserts the verb
+    // (the always-true half) and says so rather than passing silently.
+    let elapsed_since_submit = started_at.elapsed();
+    let row = sess.status_row();
+    let verb_shown = jack_tui::status::SPINNER_VERBS
+        .iter()
+        .copied()
+        .find(|v| row.contains(&format!("{v}\u{2026}")));
+    assert!(
+        verb_shown.is_some(),
+        "the live status row drew no spinner verb (#295/U2): the row must open with one of \
+         {:?} followed by `…` while a turn is in flight, and this turn is in flight.\nrow: {row:?}",
+        jack_tui::status::SPINNER_VERBS
+    );
+    if elapsed_since_submit < std::time::Duration::from_secs(30) {
+        // Past the verb, an elapsed clock or a token count would begin with a space and a digit
+        // (`… 12.4s`, `… 2m03s`) or the `↑`/`↓` arrow. Before `ELAPSED_REVEAL_MS` none may appear.
+        // Split on the FIRST `…` — the verb's — so anything a later segment appends cannot shift
+        // what is being measured.
+        let after_verb = row.split_once('\u{2026}').map_or("", |(_, rest)| rest);
+        let revealed = after_verb.starts_with(char::is_whitespace)
+            && after_verb.trim_start().starts_with(|c: char| c.is_ascii_digit());
+        assert!(
+            !revealed,
+            "the status row revealed an elapsed/token suffix after only {elapsed_since_submit:?}, \
+             which is under ELAPSED_REVEAL_MS (30 s) — the row must be the verb alone until then \
+             (#295/U2).\nrow: {row:?}"
+        );
+        assert!(
+            !after_verb.contains("tokens"),
+            "the status row drew a token count under the 30 s reveal (#295/U2).\nrow: {row:?}"
+        );
+        witness(&format!(
+            "295-U2: live status row is the verb alone at {elapsed_since_submit:?} (< 30 s) — \
+             verb={:?}, no elapsed and no token suffix on a real pty grid",
+            verb_shown.unwrap_or("?")
+        ));
+    } else {
+        // The window closed before we could read it. Assert only the always-true half and record
+        // the miss explicitly — never let an expired measurement read as a passed rule.
+        witness(&format!(
+            "295-U2: PARTIAL — {} elapsed before the row was read, past the 30 s reveal, so the \
+             verb-alone half was NOT witnessed on this run",
+            elapsed_since_submit.as_secs()
+        ));
+    }
     // The user-turn row is drawn BEFORE the key reader is ARMED to interrupt: the driver renders
     // it, records the prompt, spawns the turn thread, and only THEN sets `turn_active`
     // (`crates/jack-cli/src/interactive.rs:1275`). An Esc delivered in that window is
