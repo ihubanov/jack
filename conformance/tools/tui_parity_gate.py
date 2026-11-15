@@ -462,6 +462,27 @@ def _key_bytes(name: str) -> bytes:
     return bytes([ord(m.group(1)) - ord("a") + 1])
 
 
+# The U6 fold witness is a SEQUENCE of two ordinary keys, not one control byte: `tab` focuses the
+# tool block and `enter` on an EMPTY composer toggles it, splicing the inline expansion that
+# `tool_render::visual_rows` folds (`crates/jack-tui/src/tui.rs:6210`, reached from `BlockKey::
+# Toggle`). Neither is a control letter, so this is a separate step kind and `_KEY_RE` is NOT
+# widened: `key enter` and `key tab` stay refused at parse time, as the block comment above
+# promises. TAB is 0x09 and Enter 0x0d — byte-for-byte what a user's terminal sends.
+#
+# THE TOGGLE EXPANDS, IT DOES NOT COLLAPSE. `toggle_run` splices the inline body only when the
+# run's `expanded` is false, and every new run is built `expanded: false`, so a freshly recorded
+# tool run is collapsed and this step opens it. The step is named for what it reaches (the fold),
+# not for a direction — a `collapse` name would be a lie on every capture this step records.
+_FOLD_BYTES = b"\t\r"
+
+
+def _fold_bytes(arg: str) -> bytes:
+    if arg.strip():
+        sys.exit(f"tui_parity_gate: `fold` takes no argument, got {arg!r} — "
+                 "it is tab-then-enter, fixed by the keymap")
+    return _FOLD_BYTES
+
+
 def parse_script(path: str) -> list[tuple[str, str]]:
     steps = []
     for raw in open(path):
@@ -470,10 +491,12 @@ def parse_script(path: str) -> list[tuple[str, str]]:
             continue
         cmd, _, arg = line.partition(" ")
         cmd = cmd.lower()
-        if cmd not in ("paint", "type", "submit", "key", "ctrl-c", "wait"):
+        if cmd not in ("paint", "type", "submit", "key", "fold", "ctrl-c", "wait"):
             sys.exit(f"tui_parity_gate: unknown step {cmd!r} in {path}")
         if cmd == "key":
             _key_bytes(arg)          # validate here, so a bad name fails before anything is driven
+        if cmd == "fold":
+            _fold_bytes(arg)         # no argument: the sequence is fixed by the keymap
         steps.append((cmd, arg))
     if not steps:
         sys.exit(f"tui_parity_gate: empty script {path}")
@@ -804,6 +827,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # composer — so the settle is the quiet window, and the snapshot is the grid it left.
             os.write(fd, _key_bytes(arg))
             quiet(settle)
+        elif cmd_name == "fold":
+            # The U6 fold witness: focus the tool block, then toggle it. Written as ONE write of
+            # two bytes because the key reader dispatches them in order — `tab` (FocusNext) lands
+            # before `enter` (Toggle) — and settling between them would snapshot a focus ring the
+            # step exists to move past. Same settle reasoning as `key`: the toggle paints
+            # asynchronously and echoes nothing into the composer, so the quiet window is the
+            # only honest settle.
+            os.write(fd, _fold_bytes(arg))
+            quiet(settle)
         elif cmd_name == "ctrl-c":
             os.write(fd, b"\x03")
             end = time.time() + exit_wait
@@ -1024,6 +1056,72 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
             return False, "a continuation row is not indented: " + repr(r[:24])
     if require_truncation and not any(_TRUNC_RE.search(r) for r in block):
         return False, "no truncation marker (… +N chars): a long result was not truncated"
+    return True, ""
+
+
+# --- the U6 FOLD rule: the EXPANDED block, which `check_tool_block` cannot judge --------------
+# `check_tool_block` above cannot witness this slice, and the reason is structural rather than a
+# gap in its assertions: on the #319 `»` shape it takes the LAYER branch, asserts the `· N lines`
+# tail and that no payload sits flush-left, then RETURNS without ever looking at a body row —
+# because the collapsed shape HAS no body. Wiring a fold capture to that rule would produce a
+# green that asserts nothing about the fold, which is precisely the "printed shape with a green
+# job" failure. So this is a second rule, not a stricter flag on the first.
+#
+# What it judges, from the renderer's own constants (`crates/jack-tui/src/tool_render.rs`):
+#   * the call row, now led by `▶` because `mark_focus_row` (`crates/jack-tui/src/tui.rs:6067`)
+#     swaps the row's first lead glyph for `FOCUS_GLYPH` when the block holds focus. AFTER A
+#     `fold` STEP THE `»` LEAD IS GONE, so a rule keyed on `»` alone would red on a correct
+#     capture. Both leads are accepted here.
+#   * a body lead-in row starting `  ⎿  ` (`TOOL_RESULT`, :30 — payload begins at column 5). The
+#     collapsed shape has NO such row, so its absence is the mutant detector for a `fold` step
+#     that sent nothing: a capture that never expanded fails here rather than passing quietly.
+#   * every further body row up to the first blank starting with the five-space `TOOL_RESULT_CONT`
+#     (:32). This is the U6 defect stated directly: a payload column of 0 is the pre-fold flood.
+#   * a `… +N chars` tail on the last body row (`ROW_SHOW`, :49 — a single logical row longer than
+#     192 columns is cut).
+# No row COUNT is asserted: the body is `card_body`'s lines and each folds to
+# ceil(min(len, ROW_SHOW)/ROW_WRAP) rows, so the count moves with the fixture while the shape does
+# not. Row counts are the brittle thing to pin here, not the indentation.
+_FOLD_CALL = re.compile(r"^\s*[»▶]\s+")
+_FOLD_CONT = "     "          # TOOL_RESULT_CONT: five spaces, payload at column 5
+
+
+def check_folded_block(raw_rows, tool="Read"):
+    """Judge the RAW grid of an EXPANDED tool block. Returns `(ok, reason)`.
+
+    Distinguishes the fold from the flood: the payload must hang at column 5 under its call, and a
+    long logical row must carry a truncation marker. See the block comment above for why this
+    cannot be folded into `check_tool_block`.
+    """
+    calls = [i for i, r in enumerate(raw_rows) if _FOLD_CALL.match(r) and tool.lower() in r.lower()]
+    if not calls:
+        return False, f"no call row (» or ▶ {tool}) in the RAW grid"
+    call = calls[0]
+    if not _LAYER_TAIL.search(raw_rows[call]):
+        return False, "the call row carries no result tail (✔/✘ … · N lines): " \
+            + repr(raw_rows[call][:64])
+    leads = [i for i, r in enumerate(raw_rows) if i > call and r.startswith(_RAW_LEAD)]
+    if not leads:
+        return False, ("no result lead-in row starting " + repr(_RAW_LEAD)
+                       + ": the block is still COLLAPSED, so the `fold` step never expanded it")
+    i = leads[0]
+    if not raw_rows[i][len(_RAW_LEAD):].strip():
+        return False, "the ⎿ lead-in row carries no payload (the result must start on it)"
+    # The body runs lead-in plus every row that hangs at column 5. NOT "until the first blank row":
+    # the measured grid puts the reply layer directly under the call with no blank between
+    # (`… ✔ ok 0.0s · 2 lines`, then `[jack] …`, then `│ PARITYOK` — rows 29-31 of the committed
+    # `capture-160x40-u6/002-main-g3caea861/submit.raw.txt`), so a blank-row bound would swallow
+    # the reply and red on a CORRECT expanded capture. The indent itself is the boundary, which is
+    # also what makes a flush-left payload end the body early and then fail the marker check below.
+    block = [raw_rows[i]]
+    j = i + 1
+    while j < len(raw_rows) and raw_rows[j].startswith(_FOLD_CONT):
+        block.append(raw_rows[j])
+        j += 1
+    if not any(_TRUNC_RE.search(r) for r in block):
+        return False, ("no truncation marker (… +N chars) on any row hanging at column 5: a long "
+                       "result was not folded/truncated — a payload that ended the body early is "
+                       "the flush-left flood")
     return True, ""
 
 
@@ -1878,6 +1976,79 @@ def self_test():
             ok("a » call row with no result tail is rejected on its own")
         else:
             bad("a » call row without a · N lines tail must be rejected")
+        # The U6 FOLD rule. The REJECT arm is measured: these rows are the committed collapsed grid
+        # from `capture-160x40-u6/002-main-g3caea861/submit.raw.txt` (rows 29-31), i.e. a capture
+        # that never expanded. The ACCEPT arm is DERIVED from the renderer's own constants
+        # (`TOOL_RESULT`, `TOOL_RESULT_CONT`, `ROW_SHOW`) and has NOT been observed in a pty grid
+        # yet — the first `fold` artifact is what confirms it. Said plainly rather than implying
+        # both sides were measured: the reject side is what guards against a vacuous green today.
+        collapsed_grid = [
+            "operator@jack ❯ read the long tool result fixture",
+            "» read /tmp/tui-parity-fixture/long-tool-result.json  ✔ ok 0.0s · 2 lines",
+            "[jack] 00:00:00Z",
+            "│ PARITYOK",
+            "",
+        ]
+        folded_grid = [
+            "operator@jack ❯ read the long tool result fixture",
+            "▶ read /tmp/tui-parity-fixture/long-tool-result.json  ✔ ok 0.0s · 2 lines",
+            '  ⎿  {"matches":["crates/jack-tui/src/tool_render.rs:1:0","crates/jack-tui/src/tool_',
+            '     render.rs:2:0","crates/jack-tui/src/tool_render.rs:3:0"] … +825 chars',
+            "[jack] 00:00:00Z",
+            "│ PARITYOK",
+            "",
+        ]
+        try:
+            rc, why = check_folded_block(folded_grid)
+            if rc:
+                ok("the fold rule ACCEPTS a hanging-indent expanded block")
+            else:
+                bad(f"the derived expanded block must pass the fold rule: {why}")
+        except NameError:
+            bad("check_folded_block is not defined")
+        try:
+            rc, why = check_folded_block(collapsed_grid)
+            if not rc:
+                ok(f"the fold rule REJECTS the measured collapsed grid ({why})")
+            else:
+                bad("a COLLAPSED grid passed the fold rule — the rule is blind")
+        except NameError:
+            bad("check_folded_block is not defined")
+        # Each fold defect ALONE must fire, so one collapsed arm cannot hide another.
+        for name, rows in (
+            ("a continuation at column 0", [
+                folded_grid[0], folded_grid[1], folded_grid[2],
+                'render.rs:2:0"] … +825 chars', ""]),
+            ("a missing … +N chars marker", [
+                folded_grid[0], folded_grid[1], folded_grid[2], '     "x"', ""]),
+            ("a ⎿ lead-in with no payload", [
+                folded_grid[0], folded_grid[1], "  ⎿", "     x", ""]),
+        ):
+            try:
+                if not check_folded_block(rows)[0]:
+                    ok(f"the fold rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_folded_block is not defined")
+        # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
+        # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
+        # separate step kind precisely because `_KEY_RE` must not be widened.
+        try:
+            got = _fold_bytes("")
+            if got == bytes([0x09, 0x0d]):
+                ok(f"the `fold` step sends tab-then-enter as {got!r}")
+            else:
+                bad(f"`fold` must send tab-then-enter, got {got!r}")
+        except NameError:
+            bad("_fold_bytes is not defined")
+        for fold_arg in ("now", "collapse", "enter"):
+            try:
+                _fold_bytes(fold_arg)
+            except SystemExit:
+                ok(f"`fold` refuses the argument {fold_arg!r} instead of ignoring it")
+            else:
+                bad(f"`fold {fold_arg}` must be refused, not silently dropped")
         nl = normalise("\n".join(folded_rows))
         if not any("⎿" in r or "+825 chars" in r for r in nl):
             ok("normalise drops the fold markers (the shape rule must read the raw grid)")
