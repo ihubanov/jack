@@ -10240,10 +10240,24 @@ mod tests {
     }
 
     /// #295 U4 — the bottom chrome names runtime state in words instead of a bare wire token, says
-    /// which key changes that mode, and a running turn advertises the key that interrupts it. No
-    /// background-work count is drawn: the process has no in-flight source for one (the dispatcher
-    /// keeps no registry and the notification channel carries only completed reports — see the MR
-    /// body). No `ctrl+t` hint is drawn either: nothing in the composer binds it (#145/T-50).
+    /// which key changes that mode, and a running turn advertises the key that interrupts it.
+    ///
+    /// The two clauses that used to sit here — that no background-work count is drawn because the
+    /// process has no in-flight source for one, and that no `ctrl+t` hint is drawn because nothing
+    /// in the composer binds it — were true when U4 landed and are not any more. Both counts now
+    /// have a live source and are drawn: `MonitorsChanged` feeds the monitor count from
+    /// `MonitorRelay::with_on_change` (`crates/jack-cli/src/interactive.rs:1009-1012`) and
+    /// `BackgroundTasksChanged` feeds the detached-child count from `live_background()`
+    /// (`:1391-1398`), pushed onto the row by `push_monitors` / `push_background_tasks`
+    /// (`crates/jack-tui/src/status.rs:604`, `:618`) as ` · N monitors` and ` · N background task(s)`.
+    /// The idle row names both toggles, each derived from the live keymap and each suppressed when
+    /// it would open nothing: `ctrl+t tasks` when `task_count() > 0`, `ctrl+b bg` when
+    /// `background_task_count() > 0` (`crates/jack-tui/src/tui.rs:4947-4971`).
+    ///
+    /// What this test grades is the part of U4 that is still only asserted here — the worded mode
+    /// and the interrupt key. The counts are graded by `the_live_row_names_live_background_tasks`
+    /// and by the monitor row unit in `status.rs`; this test keeps them out of scope rather than
+    /// re-asserting them.
     #[tokio::test]
     async fn footer_names_the_mode_and_the_interrupt_key() {
         let ui = TuiUi::new(TestBackend::new(80, 8));
@@ -10269,7 +10283,9 @@ mod tests {
         witness(
             "WITNESS #295-U4: idle_mode=\"default permissions\"; \
              idle_mode_key=\"shift+tab\"; busy_interrupt=\"esc to interrupt\"; \
-             background_count_source=none; ctrl_t_source=none",
+             background_count_source=BackgroundTasksChanged+MonitorsChanged \
+             (status.rs push_background_tasks/push_monitors); \
+             ctrl_t_source=keymap ComposerKey::ToggleTaskList, drawn when task_count()>0",
         );
     }
 
