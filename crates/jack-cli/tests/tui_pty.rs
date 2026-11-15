@@ -3749,6 +3749,30 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
         "the submitted turn never became visible — cannot interrupt an un-started turn (T-45):\n{}",
         sess.grid_text()
     );
+    // #295/U4 (the BUSY half, on a real pty grid). The footer's interrupt hint belongs to a
+    // running turn: `Row::working(.., interrupt)` draws it from the caller's live keymap
+    // (`crates/jack-tui/src/tui.rs:4931`, `crates/jack-tui/src/status.rs:590`) and an idle
+    // composer does not. U4's provenance recorded this half as absent BY CONSTRUCTION — every
+    // capture settles before snapshotting, so no committed grid could carry the row — and left it
+    // graded only at the renderer seam (`footer_names_the_mode_and_the_interrupt_key`). This turn
+    // is provably in flight: the prompt is on screen and the model call never answers, so the
+    // grid here is a LIVE running frame, which is the state the settled captures cannot reach.
+    // Every other `esc to interrupt` in this suite is a NEGATIVE assertion (waiting for the row to
+    // go away); this is the one that requires it to be there.
+    //
+    // A BOUNDED WAIT, not an immediate read: the user-turn row lands before the driver arms the
+    // turn (`turn_active`, `interactive.rs:1275`), and the working row follows it — the same
+    // window the Esc re-drive below exists for. The stall cue does not drop the hint (the
+    // `if let Some(hint) = interrupt` arm in `status.rs` is outside the stall branch), so a hung
+    // turn keeps offering it and the wait is on arrival, not on speed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("esc to interrupt")),
+        "the running turn's status row never offered the interrupt key (#295/U4): the busy half \
+         is advertised only while a turn is in flight, and this turn is in flight — its prompt is \
+         drawn and the model call never answers.\n{}",
+        sess.grid_text()
+    );
+    witness("295-U4-busy: interrupt_hint=\"esc to interrupt\" on a live pty grid, turn in flight");
     // The user-turn row is drawn BEFORE the key reader is ARMED to interrupt: the driver renders
     // it, records the prompt, spawns the turn thread, and only THEN sets `turn_active`
     // (`crates/jack-cli/src/interactive.rs:1275`). An Esc delivered in that window is
