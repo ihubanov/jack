@@ -86,6 +86,12 @@ mod progress_ledger;
 // and compared against the model window BEFORE the request is sent, so an overhead that alone
 // cannot fit fails loudly instead of being sent.
 pub mod preflight;
+// Parity gap #2 (#572 / #576): auto-background — a foreground sub-agent that outlives a threshold
+// moves to the background while its lead keeps its turn, and the report arrives on the existing
+// background-child channel. `promotion::Thresholds` pins §11.3's numbers with the operator
+// overrides, and `promotion::race` hands back the still-suspended run so a handed-over run
+// continues at the await it reached instead of restarting.
+pub mod promotion;
 pub mod session;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.
