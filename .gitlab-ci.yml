@@ -83,6 +83,24 @@ workflow:
     # `schedule` (arm-mrs), `web` (Run pipeline / manual re-run) and `api`.
     - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "web"
+    # #309: an `api` branch build is DUPLICATE WORK when that branch already has an open MR.
+    # Measured over the 25 finished pipelines before this change (2026-11-14 18:37-20:54Z): 7 were
+    # `api` pipelines and EVERY ONE was a second pipeline for a sha that already had an MR pipeline
+    # — 2410 of 4289 runner-minutes, 56% of all fleet CI time in that window, at 87-467 runner-min
+    # and 63-75 min of wall time each. In all 7 pairs the MR pipeline was created FIRST (+12s to
+    # +72s), so `CI_OPEN_MERGE_REQUESTS` is already populated when the `api` pipeline is created.
+    # This is NOT the #367 race: there the MR does not exist yet at push time, the variable is
+    # empty, and a branch pipeline gets created anyway. Here the MR demonstrably precedes the `api`
+    # trigger, so the variable answers the question it is being asked.
+    #
+    # Nothing that blocks a release is lost. The MR pipeline is the ref that gates a merge, and
+    # main's push pipeline verifies the merged tree; both are untouched. A branch with NO open MR
+    # still gets its `api` pipeline (the rule below), which is why that source is preserved at all.
+    # A lane that deliberately wants a full branch build on a branch that HAS an MR passes an
+    # explicit opt-in in the trigger body, so the capability is disabled by default, not removed:
+    #   POST /projects/13/pipeline  {"ref": "...", "variables": [{"key": "JACK_FORCE_PIPELINE", "value": "true"}]}
+    - if: $CI_PIPELINE_SOURCE == "api" && $CI_OPEN_MERGE_REQUESTS != "" && $JACK_FORCE_PIPELINE != "true"
+      when: never
     - if: $CI_PIPELINE_SOURCE == "api"
     # EVERYTHING ELSE — in particular a PUSH to a non-default branch — creates NO pipeline (#367).
     - when: never
@@ -193,6 +211,10 @@ licence-coherence:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["licensing/**/*", "Cargo.toml", "crates/*/Cargo.toml", "conformance/gates/licence-coherence/**/*"]
     - changes: ["licensing/**/*", "Cargo.toml", "crates/*/Cargo.toml", "conformance/gates/licence-coherence/**/*"]
   script:
     - bash conformance/gates/licence-coherence/run.sh --self-test
@@ -851,6 +873,10 @@ m5-report:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["docs/evidence/**/*", "conformance/tools/side_by_side.py", "conformance/tools/m5_checklist.py"]
     - changes: ["docs/evidence/**/*", "conformance/tools/side_by_side.py", "conformance/tools/m5_checklist.py"]
   script:
     - |
@@ -927,6 +953,10 @@ m7-crown-jewels-report:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["docs/evidence/**/*", "conformance/gates/m7-crown-jewels/**/*"]
     - changes: ["docs/evidence/**/*", "conformance/gates/m7-crown-jewels/**/*"]
   script:
     - |
@@ -957,6 +987,10 @@ m6-peer-gate-selftest:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
     - changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
   script:
     - bash ops/m6-peer-gate.sh --self-test
@@ -1017,6 +1051,14 @@ clean-room-guard-selftest:
   stage: lint
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
+        - "run-jack-session.sh"
     - changes:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/guard-by-jack-merge.sh"
@@ -1069,6 +1111,12 @@ no-local-build-selftest:
   stage: lint
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
     - changes:
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/no-local-build.sh"
         - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
@@ -1100,6 +1148,15 @@ bundle-install-gate-selftest:
   stage: lint
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "ops/bundle-install-gate.sh"
+        - "ops/bundle-pin-check.sh"
+        - "ops/bundle-health-check.sh"
+        - "install.sh"
+        - "bundle.lock"
     - changes:
         - "ops/bundle-install-gate.sh"
         - "ops/bundle-pin-check.sh"
@@ -1123,6 +1180,10 @@ m8-clean-container-gate-selftest:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "bootstrap.sh", "ops/release.sh"]
     - changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "bootstrap.sh", "ops/release.sh"]
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
@@ -1148,6 +1209,10 @@ m7-crown-jewels-selftest:
   image: rust:1-bookworm
   stage: lint
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-sage/**/*", "crates/jack-hooks/**/*"]
     - changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-sage/**/*", "crates/jack-hooks/**/*"]
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
@@ -1761,6 +1826,10 @@ feature-live-transport:
   extends: .cargo-job
   stage: test
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", Cargo.toml, Cargo.lock]
     - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
@@ -1864,6 +1933,10 @@ feature-mcp-remote:
   extends: .cargo-job
   stage: test
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-mcp/**/*", Cargo.toml, Cargo.lock]
     - changes: ["crates/jack-mcp/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
@@ -1887,6 +1960,10 @@ feature-linux-sandbox:
     # #428: `Bash` is the sandbox's first consumer, so a change to the tool crate can break the
     # confinement path (or the reverse) without touching `crates/jack-sandbox/**` at all. Both are
     # listed, so neither side can drift while this job stays silently unrun.
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
     - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
@@ -1921,6 +1998,10 @@ feature-webfetch:
   extends: .cargo-job
   stage: test
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
     - changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
@@ -1935,6 +2016,10 @@ feature-grep-tool:
   extends: .cargo-job
   stage: test
   rules:
+    # #309: explicit MR arm — same changes set as the branch arm, so this job
+    # runs on a merge-request pipeline whenever its input paths change.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
     - changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
