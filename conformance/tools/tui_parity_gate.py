@@ -1315,6 +1315,24 @@ _HEADER_PREFIX = "jack \u00b7 "
 # count would red on a correct render; the first run is the one the message produced.
 _ANSWER_GUTTER = "\u2502 "
 _SPEAKER_JACK = "[jack]"
+# #295/U7: the task-list PANEL. The renderer draws it as
+# `Block::default().borders(Borders::ALL).title(format!("task list · {n}{close}", …))`
+# (crates/jack-tui/src/tui.rs:4383-4402), so the top border is a SQUARE corner `┌` with the title
+# flush against it, and the body rows are `│` + `{mark} {content}` with the marks the renderer's own
+# mapping produces: `completed` → `✔` (U+2714), `in_progress` → `◼` (U+25FC), anything else →
+# `◻` (U+25FB). Those three glyphs are the renderer's, not invented here.
+_TASK_TITLE = re.compile(r"^\u250c\s*task list \u00b7\s*(\d+)\b")
+_TASK_TITLE_TEXT = "task list \u00b7 "
+_TASK_MARKS = {"completed": "\u2714", "in_progress": "\u25fc"}
+_TASK_MARK_OTHER = "\u25fb"
+# The OVERLAY corner set. The panel is a full-frame view that returns before any chat row is
+# painted (tui.rs:4409), so a rounded box is some other widget, not the task list.
+_TASK_ROUND_CORNERS = ("\u256d", "\u256e", "\u2570", "\u256f")
+
+
+def _task_mark(status):
+    """The glyph the renderer draws for `status` — the same fallback, not a copy of the tuple."""
+    return _TASK_MARKS.get(status, _TASK_MARK_OTHER)
 
 
 def _is_rule_row(row):
@@ -1494,6 +1512,69 @@ def check_answer_newline_indent(raw_rows, sentinels):
     if flush:
         return False, ("a reply row starts at column 0 instead of under the answer gutter "
                        f"{_ANSWER_GUTTER!r}: {[r[:48] for r in flush]!r}")
+    return True, ""
+
+
+def check_task_list(raw_rows, items=MOCK_TASK_ITEMS):
+    """Judge the RAW grid of an opened task panel for U7's claim. Returns `(ok, reason)`.
+
+    U7's done-when is "task list shown when the model uses tasks". This reads the frame the
+    `ctrl-t` step produced and requires the PANEL, not merely the words: the square-cornered box,
+    the title carrying the item COUNT, and one body row per item prefixed with that item's own
+    status mark. `items` is read from `MOCK_TASK_ITEMS` by the caller rather than copied, so this
+    rule cannot drift from the checklist the mock actually served.
+
+    Judged as independent properties so each failure names its own cause:
+      * a composer prompt `❯` on screen means the panel does not own the frame — it returns before
+        any chat row is painted (`tui.rs:4409`), so a prompt is the CONVERSATION and the keypress
+        was ignored, which is the pre-U7 mutant;
+      * rounded corners are some other overlay, not this panel;
+      * a title whose count disagrees with the items served is a STALE list;
+      * an item whose row is missing its mark, or whose marks have all collapsed to one glyph, is
+        the status-mapping defect — the three marks are the whole answer to "what is still open?";
+      * no title at all means this capture cannot witness the claim (a capture defect, not a
+        renderer regression), and it is refused rather than passed.
+
+    Deliberate non-coverage: the close hint after the count is NOT asserted. It is derived from the
+    live keymap table (T-50), so a rebound `toggle-task-list` changes it, and no capture exercises a
+    rebound — the same stance U1 takes for the reasoning span. Colour is not asserted either: a pty
+    grid is monochrome.
+    """
+    if not items:
+        return False, "the caller served no task items: an empty checklist cannot witness U7"
+    prompt = [r for r in raw_rows if "\u276f" in r]
+    if prompt:
+        return False, (f"the composer prompt \u276f is on screen while the panel was expected: the "
+                       f"panel owns the frame, so this is the conversation and the keypress was "
+                       f"ignored — {[r[:48] for r in prompt][:2]!r}")
+    rounded = [c for c in _TASK_ROUND_CORNERS if any(c in r for r in raw_rows)]
+    if rounded:
+        return False, (f"rounded corner(s) {rounded!r} in the grid: that is the overlay shape, and "
+                       "the task list is drawn as a full-frame view with square corners \u250c\u2514")
+    titled = [r for r in raw_rows if _TASK_TITLE.match(r)]
+    if not titled:
+        seen = [r for r in raw_rows if _TASK_TITLE_TEXT in r]
+        if seen:
+            return False, ("the `task list` title is drawn but not flush against the square top "
+                           f"border \u250c: {[r[:48] for r in seen][:2]!r}")
+        return False, ("no `task list \u00b7 N` title row in the raw grid: the frame is not the "
+                       "task panel, so this capture cannot witness U7 at all")
+    count = int(_TASK_TITLE.match(titled[0]).group(1))
+    if count != len(items):
+        return False, (f"the panel title claims {count} item(s) but {len(items)} were served: a "
+                       "stale list, not the one the model just wrote")
+    for item in items:
+        want = _task_mark(item.get("status"))
+        content = item.get("content", "")
+        if not any(want + " " + content in r for r in raw_rows):
+            bare = [r for r in raw_rows if content and content in r]
+            if bare:
+                return False, (f"the status mapping collapsed: expected {want + ' ' + content!r}, "
+                               f"the grid carries {[r.strip()[:48] for r in bare][:2]!r}")
+            return False, (f"the open task list is missing {content!r} entirely: the panel drew "
+                           f"{count} row(s) and this item is not one of them")
+    if not any(r.strip().startswith("\u2514") for r in raw_rows):
+        return False, "the panel box is never closed: no bottom \u2514 border row in the grid"
     return True, ""
 
 
@@ -2676,6 +2757,92 @@ def self_test():
                 bad("a one-line reply must not pass a newline-indent rule")
         except NameError:
             bad("check_answer_newline_indent is not defined")
+        # The #295/U7 task-list rule. Its value is the NEGATIVE arms: the words `task list` alone
+        # are satisfied by a grid that shows a title over nothing, or the conversation frame with
+        # the keypress ignored, so the accept arm is the measured panel and each defect is rejected
+        # on its own.
+        u7_ok = (
+            ["\u250c" + "task list \u00b7 3 \u00b7 ^T to close" + "\u2500" * 40,
+             "\u2502\u2714 TASK_ALPHA_DONE",
+             "\u2502\u25fc TASK_BETA_NOW",
+             "\u2502\u25fb TASK_GAMMA_NEXT",
+             "\u2514" + "\u2500" * 40,
+             ""]
+        )
+        try:
+            rc, why = check_task_list(u7_ok)
+            if rc:
+                ok("the task-list rule ACCEPTS a square panel with one mark per item")
+            else:
+                bad(f"a correct task panel must pass the rule: {why}")
+        except NameError:
+            bad("check_task_list is not defined")
+        # The accept side must be MEASURED, not derived from the shape this test just invented: the
+        # committed capture is main's own U7 render, so a rule that drifted from the renderer reds
+        # here instead of only in the CI job that reads the same grid.
+        u7_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "tui",
+                              "capture-160x40-u7", "004-main-g30f6e27a")
+        u7_raw = os.path.join(u7_dir, "key-ctrl-t.raw.txt")
+        if not os.path.exists(u7_raw):
+            bad(f"#295/U7: no committed panel grid at {u7_raw!r} — the accept arm has no operand")
+        else:
+            try:
+                rows = open(u7_raw, encoding="utf-8").read().splitlines()
+                rc, why = check_task_list(rows)
+                if rc:
+                    ok("the task-list rule accepts the COMMITTED 160x40 panel capture")
+                else:
+                    bad(f"the committed U7 capture must pass its own rule: {why}")
+            except NameError:
+                bad("check_task_list is not defined")
+        for name, rows in (
+            ("no panel at all", [
+                "jack \u00b7 model \u00b7 /tmp", "", "you \u25b8 hi", "[jack] 00:00:00Z",
+                "\u276f "]),
+            ("the composer prompt left on screen", u7_ok + ["\u276f "]),
+            ("a stale title count", [
+                u7_ok[0].replace("task list \u00b7 3", "task list \u00b7 2")] + u7_ok[1:]),
+            ("the three marks collapsed to one", [
+                u7_ok[0], "\u2502\u25fb TASK_ALPHA_DONE", "\u2502\u25fb TASK_BETA_NOW",
+                "\u2502\u25fb TASK_GAMMA_NEXT", u7_ok[4], ""]),
+            ("an item missing from the panel", [
+                u7_ok[0], u7_ok[1], u7_ok[3], u7_ok[4], ""]),
+            ("a title not on the square border", [
+                "\u2500" * 40 + " task list \u00b7 3"] + u7_ok[1:]),
+            ("an overlay's rounded corners", [
+                "\u256d" + u7_ok[0][1:]] + u7_ok[1:]),
+            ("an unclosed panel box", u7_ok[:4] + [""]),
+        ):
+            try:
+                if not check_task_list(rows)[0]:
+                    ok(f"the task-list rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_task_list is not defined")
+        # "no panel" and "stale count" send a reader to different places (the keypress was ignored
+        # vs. the list the model last wrote is not the one on screen), so the reasons must differ.
+        try:
+            _, absent_why = check_task_list(
+                ["jack \u00b7 model \u00b7 /tmp", "", "you \u25b8 hi", ""])
+            _, stale_why = check_task_list(
+                [u7_ok[0].replace("task list \u00b7 3", "task list \u00b7 2")] + u7_ok[1:])
+            if "cannot witness U7" in absent_why and "stale list" in stale_why \
+                    and absent_why != stale_why:
+                ok("the task-list rule tells an absent panel from a stale one")
+            else:
+                bad(f"absent-panel and stale-count reasons must differ: {absent_why!r} vs "
+                    f"{stale_why!r}")
+        except NameError:
+            bad("check_task_list is not defined")
+        try:
+            rc, why = check_task_list(u7_ok, [])
+            if not rc:
+                ok("the task-list rule refuses an empty checklist (it cannot witness U7)")
+            else:
+                bad("an empty checklist must not pass a task-list rule")
+        except NameError:
+            bad("check_task_list is not defined")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
