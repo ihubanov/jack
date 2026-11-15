@@ -2114,12 +2114,14 @@ tui-parity:
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/tui_parity_tool_result_script.txt"
+        - "conformance/tools/tui_parity_tool_fold_script.txt"
         - "conformance/tools/tui_parity_long_reply_script.txt"
         - "conformance/tools/tui_parity_newline_reply_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u6-fold/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
@@ -2329,6 +2331,80 @@ tui-parity:
       print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows))
       print("\n".join(rows[call[0]:(lead[0]+6) if lead else (call[0]+6)]))' "$CI_PIPELINE_ID"
+    # --- #295/U6, the EXPANDED block: the capture that actually shows the fold. The chain above
+    # records the tool turn in its COLLAPSED shape — `» read … ✔ ok 0.0s · 2 lines` with the body
+    # folded into the tail — which is the #319 layer, not the fold this slice is about. The fold
+    # lives in the INLINE expansion that `toggle_run` splices in, so a capture has to press the two
+    # keys that open it: TAB focuses the tool block, Enter on an EMPTY composer toggles it
+    # (`BlockKey::Toggle`). That is the `fold` step kind — NOT `key ctrl-o`, which paints the
+    # full-screen transcript view whose `run_full` is deliberately uncapped and therefore the one
+    # view guaranteed to stay unfolded.
+    #
+    # Its own chain directory, for the same measured reason the U6 chain has its own: the slice
+    # diff in `capture-160x40/` selects `[0-9]*/ | sort | tail -1`, so a folded grid landing there
+    # (or in `capture-160x40-u6/`) would become "the latest fixture" and be diffed against the
+    # wrong scenario — exit 2 with nothing wrong with the product.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_fold_script.txt
+      --mock-tool Read --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold"
+    # Same determinism precondition as every chain above: a folded grid is evidence only once the
+    # same binary reproduces it byte-for-byte, including the step the toggle lands on.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_fold_script.txt --mock-tool Read
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6-fold (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u6-fold/capture-b" | tee /tmp/capture-repro-u6-fold.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u6-fold.txt;
+      grep -q "all 5 step(s) match at 160x40" /tmp/capture-repro-u6-fold.txt'
+    # The fold witness. It judges the RAW sidecar at the `fold` step (`fold.raw.txt`), never the
+    # normalised `fold.txt`: `normalise()` drops the `⎿` lead-in and indented continuation rows, so
+    # the normalised file is structurally incapable of showing the very shape this asserts.
+    #
+    # It IMPORTS the rule rather than re-inlining it, so the shape judged here is the one
+    # `--self-test` exercises (`check_folded_block`): a copy would let the self-tested rule and the
+    # CI rule drift apart silently.
+    #
+    # `check_folded_block` exists as a SEPARATE rule because `check_tool_block` cannot witness this
+    # slice: on the `»` shape it takes the layer branch and returns without ever reading a body
+    # row, so it would go green asserting nothing about the fold.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the same measured reason as the U6 and U8 blocks above: a
+    # `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the payload
+    # becomes a comment that swallows every statement after it — a green job that asserted nothing.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
+      d="artifacts/tui-capture-u6-fold/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==5, m["script"]
+      assert m.get("mock_tool")=="Read", m.get("mock_tool")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/fold.raw.txt"
+      assert os.path.exists(raw), "no fold.raw.txt sidecar: the RAW pty grid at the `fold` step was not written, so the expanded block cannot be judged at all (a capture with no fold step would otherwise pass on the collapsed grid)"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "fold.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "fold.raw.txt is empty"
+      rc,why=gate.check_folded_block(rows)
+      assert rc, "the expanded tool block fails the U6 fold rule: " + why
+      assert len(body.encode("utf-8"))>want, "fold.raw.txt bytes do not exceed its characters: the grid was expected to carry box and status glyphs, so this is not the tool block"
+      print("U6-FOLD CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
+      print("U6-FOLD RAW GRID at the fold step, %d row(s):" % len(rows))
+      print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
     # --- #295/U8: the LONG-ANSWER capture. The two scripts above both answer with MOCK_REPLY
     # ("PARITYOK", 8 characters), which cannot exceed the 96-column ROW_WRAP budget at any window,
     # so neither the 120x40 oracle nor the 160x40 greeting chain can witness the answer fold:
@@ -2597,6 +2673,7 @@ tui-parity:
     paths:
       - artifacts/tui-capture-160x40/
       - artifacts/tui-capture-u6/
+      - artifacts/tui-capture-u6-fold/
       - artifacts/tui-capture-u8/
       - artifacts/tui-capture-u8-lines/
       - artifacts/tui-capture-u7/
