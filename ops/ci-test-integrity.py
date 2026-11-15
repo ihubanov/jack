@@ -30,6 +30,7 @@ Neither check reads a timestamp: mtimes are the very thing the cache extractor r
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import subprocess
 import sys
@@ -333,17 +334,34 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
 
     for entry in skipped:
         print(
-            f"integrity: not gated — '{entry}' lives behind a #[cfg] module this job's feature set "
-            "does not compile (the trace never mentions it); it is unproven here, not wrong",
+            f"integrity: not gated — '{entry}' lives behind a #[cfg] module or file gate this "
+            "job's feature set does not compile (its binary ran no tests); it is unproven here, "
+            "not wrong",
             file=sys.stderr,
         )
     return problems
 
 
-def self_test() -> int:
-    """Prove both arms over a real throwaway repo: the #578 shape REJECTED, a good run ACCEPTED."""
+def self_test(quiet: bool = False) -> int:
+    """Prove both arms over a real throwaway repo: the #578 shape REJECTED, a good run ACCEPTED.
+
+    `quiet` silences the fixtures' `not gated` lines. Those lines go to stderr from `check()`,
+    which the fixtures call on purpose — but in CI this self-test runs INSIDE the `test` job, so
+    without `quiet` they land in the job log and read as real verdicts about real files. They did
+    exactly that: job 240988's log carries
+    `not gated — 'added_behind_the_feature (jack-cli/behind_a_feature.rs)'`, echoing a fixture
+    path that does not exist in the tree, and it was mistaken for a verdict when that job was
+    triaged. A guard's self-test must not be able to produce output its reader cannot tell from
+    the guard's findings.
+    """
     tmp = Path(tempfile.mkdtemp())
     cwd = Path.cwd()
+    real_stderr = sys.stderr
+    if quiet:
+        # The fixtures call `check()` on purpose, and its `not gated` lines go to stderr. In CI
+        # this self-test runs inside the `test` job, so those lines would read as verdicts about
+        # real files; one did (job 240988, a fixture path absent from the tree).
+        sys.stderr = io.StringIO()
     try:
         import os
 
@@ -527,6 +545,7 @@ def self_test() -> int:
         import os
         import shutil
 
+        sys.stderr = real_stderr
         os.chdir(cwd)
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -539,10 +558,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--test-cmd", default="")
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument(
+        "--verbose-self-test",
+        action="store_true",
+        help="let the fixtures' `not gated` lines reach stderr (useful when developing the fixtures)",
+    )
     args = ap.parse_args(argv)
 
     if args.self_test:
-        return self_test()
+        # Quiet by default: this path is what CI runs inside the `test` job, and a fixture's
+        # `not gated` line must never be mistakable for a verdict about a real file.
+        return self_test(quiet=not args.verbose_self_test)
 
     base = resolve_base(args.base)
 
