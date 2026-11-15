@@ -393,7 +393,7 @@ fn parse_row(line: &str, row_start: u64, stats: &mut CorpusStats) -> Option<Chun
                     }
                 }
                 _ => {
-                    stats.add_doc(&text);
+                    stats.add_doc(text);
                     ChunkText::Resident(text.to_string())
                 }
             }
