@@ -1183,7 +1183,31 @@ system-prompt:
   - ".gitlab-ci.yml"
 
 # MSRV is a property of the MANIFEST + dependency TREE, not of fixtures or docs: a narrower set.
+#
+# #309-B: TWO anchors, deliberately. The job used to share ONE set that included `crates/**/*`,
+# which fired on every MR touching any `.rs` file — and on an MR pipeline `msrv-floor` is the long
+# pole, so the fleet paid a full 1.86 rebuild for changes that cannot move the floor.
+#
+# Why narrowing is sound: a SOURCE edit cannot move the FLOOR. The floor is a property of the root
+# manifest, the lockfile, a member crate's OWN declared deps/features, and the toolchain image.
+# `crates/**/*` (all of a crate's source) is not that; `crates/*/Cargo.toml` (the crate's declaration)
+# is. So `.msrv-inputs` — the MR/other arm — names the declaration files only.
+#
+# Why the MAIN arm keeps the WIDE set: it is the safety net that pays for narrowing the MR arm. A
+# source-only change that breaks the floor (a std API newer than 1.86) is not caught pre-merge any
+# more, but it IS caught on the merged tree by the default-branch arm, at exactly the width it has
+# today. Keeping main's set IDENTICAL to today's also means this change adds no runner cost on main:
+# a docs-only push still skips the job, which is the saving #309 already bought.
 .msrv-inputs: &msrv-inputs
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "crates/*/Cargo.toml"
+  - "xtask/**/*"
+  - ".gitlab-ci.yml"
+
+# The default-branch arm's set: today's wider definition, unchanged, so main still re-proves the
+# floor whenever a crate's SOURCE moves.
+.msrv-main-inputs: &msrv-main-inputs
   - "Cargo.toml"
   - "Cargo.lock"
   - "crates/**/*"
@@ -1544,13 +1568,25 @@ msrv-floor:
     paths: [.cargo/registry/]
     policy: $CACHE_POLICY
   # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
-  # of the MANIFEST + dependency TREE, so it only needs re-proving when those move. It is NOT gated
-  # away on crate changes: this is a correctness gate and must run whenever its inputs can have
-  # changed. #309: the default-branch arm carries the same `changes:` set — main is verified on
-  # every release-input push, and a docs-only push no longer rebuilds seven feature sets.
+  # of the MANIFEST + dependency TREE, so it only needs re-proving when those move.
+  #
+  # #309-B: THREE arms, and the split between them is the whole of this change (see the two anchor
+  # definitions above for why the sets differ).
+  #   * `$CI_COMMIT_TAG` — a release, and THE MSRV guarantee: every tag pipeline builds and tests
+  #     all seven sets at 1.86 before `publish` ships it. Made an EXPLICIT rule here. It was
+  #     previously reached through the bare `changes:` arm, which GitLab happens to evaluate as
+  #     TRUE on a tag pipeline because a tag has no comparison base — verified on p8949/job183095,
+  #     msrv-floor ran and passed on tag v0.2.0. Relying on that accident means a GitLab behaviour
+  #     change could silently stop a release proving its own floor, so it is now stated outright.
+  #   * the DEFAULT BRANCH — keeps the WIDE `crates/**/*` set, i.e. exactly today's behaviour. This
+  #     is what makes narrowing the MR arm safe: a source-only floor break is still paid for on the
+  #     merged tree, at no additional cost relative to today (a docs-only main push still skips it).
+  #   * everything else (MR pipelines, `api`) — the NARROW declaration-only set. A crate's SOURCE
+  #     cannot move the floor; its Cargo.toml, the lockfile and the image can.
   rules:
+    - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      changes: *msrv-inputs
+      changes: *msrv-main-inputs
     - changes: *msrv-inputs
   script:
     # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
@@ -1604,11 +1640,16 @@ msrv-tightness:
     policy: $CACHE_POLICY
   # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
   # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
-  # gating. Still a correctness gate: it runs on the default branch and on any manifest/crate change.
-  # #309: both arms share `.msrv-inputs`, so a docs-only push no longer runs it on main either.
+  # gating, and it must move in step with `msrv-floor` or the pair reports on different trees.
+  # #309: a docs-only push no longer runs it on main.
+  # #309-B: mirrors `msrv-floor` exactly — TAG unconditional (a release proves its own floor AND
+  # that it is tight), default branch on the wide set, everything else on the narrow set. The two
+  # jobs are a conjunction: `msrv-floor` says 1.86 BUILDS, `msrv-tightness` says 1.85 REFUSES. If
+  # one ran and the other did not, the surviving half would not be interpretable.
   rules:
+    - if: '$CI_COMMIT_TAG'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      changes: *msrv-inputs
+      changes: *msrv-main-inputs
     - changes: *msrv-inputs
   script:
     - rustc --version
