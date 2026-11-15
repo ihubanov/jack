@@ -2785,6 +2785,50 @@ def self_test():
     else:
         ok("--no-mock advances by one, so it never swallows the flag that follows it")
 
+    # #295/U3: the FAULT axis excludes the other content axes. A refused call streams no reply,
+    # no reasoning and no tool call, so each of these pairs describes a scenario that cannot
+    # happen — and `record_baseline` writes EVERY axis into the manifest, so allowing the pair
+    # would record a capture claiming content the grid cannot show, which `--diff` would then
+    # refuse to pair for a reason the operator never chose. Asserted on the MESSAGE, not the exit
+    # code, for the reason spelled out above the `--no-mock` arm: `sys.exit(<str>)` puts the text
+    # in `.code`, so a code-only check cannot tell which refusal fired.
+    for extra, expect in (
+        (["--mock-reply", MOCK_REPLY_LONG_NAME], "combine with --mock-reply"),
+        (["--mock-thinking"], "combine with --mock-thinking"),
+        (["--mock-tool", MOCK_TOOL_NAME], "combine with --mock-tool"),
+    ):
+        code = None
+        try:
+            main(["--record", os.path.join(tempfile.gettempdir(), "fault-combo"),
+                  "--jack", "x", "--script", "y", "--mock-fault"] + extra)
+        except SystemExit as e:
+            code = e.code
+        got = "" if code is None else str(code)
+        if expect not in got:
+            bad(f"--mock-fault must refuse {extra[0]} explicitly, got: {got.strip()!r}")
+            break
+    else:
+        ok("--mock-fault names the content axis it refuses (reply, reasoning, tool)")
+    # The negative half: a LONE fault axis must not be refused as a combination, or the three arms
+    # above would pass on a guard that refuses every invocation. `--no-mock` supplies the witness,
+    # and it must be the FIRST thing to refuse: the gateway check runs before the pair checks, so
+    # seeing the gateway conflict proves no pair guard fired. Stated this way the arm never reaches
+    # the pyte re-exec — a call without `--no-mock` would fall through the guards, pass
+    # `parse_script`, and re-exec the interpreter mid-self-test, which is what this replaced.
+    code = None
+    try:
+        main(["--record", os.path.join(tempfile.gettempdir(), "fault-alone"),
+              "--jack", "x", "--script", "y", "--mock-fault", "--no-mock"])
+    except SystemExit as e:
+        code = e.code
+    got = "" if code is None else str(code)
+    if "combine with" in got:
+        bad(f"--mock-fault alone was refused as a combination: {got.strip()!r}")
+    elif "conflicts with --no-mock" in got:
+        ok("--mock-fault alone reaches the gateway check, so the pair guards are specific")
+    else:
+        bad(f"--mock-fault alone must reach the gateway check, got: {got.strip()!r}")
+
     # The `key` step: the #295/U7 task list (`ctrl-t`) is reachable ONLY by a keypress and recorded
     # `capture: DEFERRED` because this vocabulary had no such step. (`ctrl-o` is exercised here as a
     # BYTE only — it opens the full-screen transcript view, which is deliberately uncapped, so it is
@@ -3311,6 +3355,18 @@ def main(argv):
             # row the grid cannot show.
             sys.exit("tui_parity_gate: --mock-fault refuses every model call, so it cannot "
                      "combine with --mock-tool: no tool turn can happen")
+        if mock_reply is not None:
+            # Same argument one axis over: the fault IS the whole answer, so no reply text is ever
+            # streamed. `record_baseline` writes BOTH names into the manifest, so allowing the pair
+            # would record a capture claiming a reply shape the grid cannot show — and `--diff`
+            # would then refuse to pair it with any real fault capture, for a reason the operator
+            # never chose.
+            sys.exit("tui_parity_gate: --mock-fault refuses every model call, so it cannot "
+                     "combine with --mock-reply: no reply is ever streamed")
+        if mock_thinking is not None:
+            # And again for reasoning: a refused call never streams a reasoning delta either.
+            sys.exit("tui_parity_gate: --mock-fault refuses every model call, so it cannot "
+                     "combine with --mock-thinking: no reasoning is ever streamed")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
