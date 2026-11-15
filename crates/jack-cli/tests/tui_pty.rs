@@ -14107,7 +14107,10 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
     // The list is CLOSED until asked for: a panel that drew itself would bury the answer. Matched
     // squashed, since the pty places the title's glyphs with cursor escapes.
     let squashed_grid = |s: &Session| -> String {
-        s.grid_text().chars().filter(|c| !c.is_whitespace()).collect()
+        s.grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
     };
     assert!(
         !squashed_grid(&sess).contains("backgroundtasks"),
@@ -14118,7 +14121,11 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
     // Ctrl+B — the literal control byte, through the pty.
     sess.send(&[0x02]);
     let opened = sess.wait_until(|s| {
-        let squashed: String = s.grid_text().chars().filter(|c| !c.is_whitespace()).collect();
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         squashed.contains("backgroundtasks")
     });
     assert!(
