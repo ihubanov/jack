@@ -46,3 +46,9 @@ icu_normalizer = { workspace = true, optional = true }
 icu_properties = { workspace = true, optional = true }
 icu_properties_data = { workspace = true, optional = true }
 icu_provider = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The dead-child regression test bounds its request with `tokio::time::timeout`, so it fails in
+# milliseconds rather than hanging for the 300s `FIRST_CALL_TIMEOUT` the bug would burn. Feature
+# unification confines `time` to the test build; the shipped dependency set above is unchanged.
+tokio = { version = "1", features = ["time"] }

@@ -74,13 +74,29 @@ enum Job {
     },
 }
 
+/// The correlator's whole state: the in-flight requests, and whether the child still answers.
+///
+/// `closed` is what makes a dead child fail **fast**, and it is the reason this is one lock rather
+/// than a bare map. Clearing the map on end-of-stream is not enough on its own: the reader can
+/// reach EOF before a caller has inserted its sender at all, and a sender inserted after that
+/// clear would wait out the caller's entire timeout for a reply nothing can ever send. Both
+/// transitions happen under this one lock, so a caller either registers before the close — and is
+/// failed by the clear — or observes `closed` and fails immediately. There is no third window.
+#[derive(Default)]
+struct Pending {
+    /// In-flight requests, keyed by JSON-RPC id, completed by the reader when their response lands.
+    waiting: HashMap<u64, oneshot::Sender<Value>>,
+    /// Set once the child's stdout has ended; no request registered after this can be answered.
+    closed: bool,
+}
+
 /// An [`McpTransport`] over a spawned server's stdio (§2, §3, §6).
 pub struct StdioTransport {
     /// Work queue for [`serve`], which owns the child and its pipes on its own runtime.
     jobs: mpsc::UnboundedSender<Job>,
     /// Requests awaiting a response, keyed by JSON-RPC id. Shared with the reader, which lives
     /// on the transport's runtime but resolves the caller's `oneshot` directly.
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<Mutex<Pending>>,
     next_id: AtomicU64,
     /// The thread running the child; kept so the lifetime is explicit rather than detached.
     _thread: std::thread::JoinHandle<()>,
@@ -136,7 +152,7 @@ impl StdioTransport {
             }
         };
 
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> = Arc::default();
+        let pending: Arc<Mutex<Pending>> = Arc::default();
         let (jobs, incoming) = mpsc::unbounded_channel();
         let routed = pending.clone();
         // The reader needs its own sender: a sampling answer is produced by the reader's own task
@@ -267,7 +283,7 @@ struct Wire {
     /// The child's stdout, read by the reader task.
     stdout: ChildStdout,
     /// In-flight requests, keyed by id, completed by the reader when their response arrives.
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<Mutex<Pending>>,
     /// A sender for the same queue `inbox` drains, held by the reader so a sampling answer is
     /// written through the one writer instead of racing a second one onto the pipe.
     writer: mpsc::UnboundedSender<Job>,
@@ -335,7 +351,7 @@ fn serve(
                     // A response to one of our requests.
                     (None, Some(id)) => {
                         let Some(id) = id.as_u64() else { continue };
-                        if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                        if let Some(tx) = pending.lock().unwrap().waiting.remove(&id) {
                             let _ = tx.send(frame);
                         }
                     }
@@ -343,6 +359,20 @@ fn serve(
                     (None, None) => {}
                 }
             }
+
+            // The child's stdout closed: it exited, or the pipe broke. No response can arrive
+            // any more, so fail every in-flight waiter NOW instead of letting it sit out the
+            // caller's whole `FIRST_CALL_TIMEOUT`. A launch whose child died in milliseconds
+            // must read as "it exited", not as "a cold `npx` install is still running" — that
+            // misdiagnosis sent the reader after the network for a process that was already
+            // gone (#309). Dropping the senders is what turns `rx.await` in `request` into an
+            // immediate `RecvError`, which surfaces as "server closed before responding".
+            //
+            // `closed` is set under the same lock, so a caller that registers a moment later
+            // cannot slip past this clear and wait out the timeout for a reply nobody can send.
+            let mut held = pending.lock().unwrap();
+            held.closed = true;
+            held.waiting.clear();
         });
 
         let stdin = AsyncMutex::new(stdin);
@@ -433,7 +463,17 @@ impl McpTransport for StdioTransport {
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut held = self.pending.lock().unwrap();
+            // The child is already gone, so this frame can be neither delivered nor answered.
+            // Returning now is the difference between a named failure and a full-timeout wait.
+            if held.closed {
+                return Err(McpError::Transport(
+                    "server closed before responding".into(),
+                ));
+            }
+            held.waiting.insert(id, tx);
+        }
         self.write_frame(
             &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         )
@@ -450,5 +490,41 @@ impl McpTransport for StdioTransport {
     async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
         self.write_frame(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
             .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A child that exits at once must fail the request **immediately**, not hold it for the
+    /// caller's whole `FIRST_CALL_TIMEOUT` (#309).
+    ///
+    /// The regression this pins: a launch whose process dies in milliseconds used to hang until
+    /// the 300 s timeout expired and then report a cold `npx` install, sending the reader after
+    /// the network for a process that was already gone.
+    ///
+    /// `sh -c exit 0` closes stdout without ever answering, which is the exact shape of the real
+    /// failure (`@latest` exits 1). The 30 s budget is far above the work involved — a passing run
+    /// fails in milliseconds — and far below the 300 s the bug would burn, so this is a genuine
+    /// assertion rather than a race against a slow machine.
+    #[tokio::test]
+    async fn a_child_that_exits_at_once_fails_the_request_instead_of_hanging() {
+        let transport = StdioTransport::spawn("sh", &["-c".to_string(), "exit 0".to_string()])
+            .expect("spawn sh");
+        let answered = tokio::time::timeout(
+            Duration::from_secs(30),
+            transport.request("initialize", json!({})),
+        )
+        .await;
+        let result = answered.expect(
+            "the request outlived the child: a dead server must fail fast, not sit out \
+             FIRST_CALL_TIMEOUT",
+        );
+        assert!(
+            result.is_err(),
+            "a child that exited without answering must report an error, got {result:?}"
+        );
     }
 }
