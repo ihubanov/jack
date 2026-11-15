@@ -4787,12 +4787,16 @@ impl Agent {
             return (messages.to_vec(), false);
         };
         let tokens = history_tokens(messages);
-        // #385: the in-turn limits scale with the model's context window (tail at a quarter, fold
-        // at half), so a wide-window model does not fold away the reads its current turn needs.
-        let limits = jack_dynmem::FoldLimits::for_window(
+        // #573: the engagement point comes from the §5.1 threshold ruler in `jack-context` rather
+        // than a bare fraction of the window, so a long session shapes itself before it hits the
+        // window. The verbatim tail keeps its **measured** `window / 4` (#385); only the trigger
+        // moves, and it falls back to the window-derived budget where a threshold below the tail
+        // cap could not free anything anyway.
+        let limits = crate::dynmem::fold_limits_with_threshold(
             self.config
                 .context_window
                 .unwrap_or(jack_dynmem::DEFAULT_CONTEXT_WINDOW),
+            self.config.max_tokens,
         );
         if !jack_dynmem::should_virtualize(tokens, limits.budget) || cue.is_empty() {
             self.set_prefix_ids(thread, Vec::new());
