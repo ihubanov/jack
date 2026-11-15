@@ -1421,12 +1421,6 @@ test:
     # working directory, so a repo-relative path would land in `crates/jack-core/artifacts/...` and
     # the `artifacts/` upload below would find nothing.
     JACK_CHILD_SEAM_CAPTURE: "$CI_PROJECT_DIR/artifacts/child-seam"
-    # #578: the integrity gate diffs against the MR's branch point, and the default depth-20 clone
-    # does not carry it — the gate would then have to refuse for lack of a base, reddening every
-    # MR. Same remedy and wording as `ci-freshness` (:465): the branch-point commit must be
-    # present, not just the tip. The pack is ~30 MiB over the whole history, so a full clone is
-    # cheap next to the `target/` restore this job already does.
-    GIT_DEPTH: "0"
   # THE ONE CACHE WRITER (see `variables:` at the top of this file). This is the only job that
   # uploads the cargo archive, and only from a default-branch push: it compiles exactly the
   # dev/test profile every MR job pulls, so main keeps the cache warm and MR pipelines only read.
