@@ -515,6 +515,30 @@ MOCK_TOOL_CONTENT = json.dumps(
     separators=(",", ":"),
 ) + "\n"
 
+# --- the #295/U7 task-list scenario -----------------------------------------------------------
+# The task panel is fed by a `TodoWrite` call's ARGUMENTS, not by a reply, so no text-only or
+# tool-result capture can render it: `Read` yields a payload the renderer folds, while `TodoWrite`
+# yields a CHECKLIST the renderer keeps as state. `--mock-tool TodoWrite` therefore answers the
+# first model call with a `TodoWrite` carrying exactly the three statuses the panel must
+# distinguish (`✔ completed`, `◼ in_progress`, `◻` anything else), and the next call with the
+# end-turn text. No fixture file is written for this scenario — the capture lives in the ARGUMENT,
+# which is the only place the renderer ever sees it (`capture_tasks`, `crates/jack-tui/src/tui.rs`).
+#
+# The three `content` strings are the witness's anchors, so they are fixed here and read back from
+# this constant by the CI assertion rather than copied into the YAML — a copy would drift.
+MOCK_TASK_TOOL_NAME = "TodoWrite"
+MOCK_TASK_ITEMS = [
+    {"content": "TASK_ALPHA_DONE", "status": "completed", "activeForm": "Finishing alpha"},
+    {"content": "TASK_BETA_NOW", "status": "in_progress", "activeForm": "Doing beta"},
+    {"content": "TASK_GAMMA_NEXT", "status": "pending", "activeForm": "Starting gamma"},
+]
+MOCK_TASK_INPUT = json.dumps({"todos": MOCK_TASK_ITEMS})
+
+# The accepted `--mock-tool` scenarios, in ONE tuple: the CLI check and the gateway both read it,
+# so a name cannot be accepted by the parser and then fail to reach the SSE body — which would
+# record a capture whose manifest claims a scenario it never ran.
+MOCK_TOOL_NAMES = (MOCK_TOOL_NAME, MOCK_TASK_TOOL_NAME)
+
 
 def _sse_tool_body(tool_id: str, name: str, tool_input: str, first_text: str = "") -> bytes:
     """One Messages SSE turn whose LAST block is a `tool_use` — the shape the TUI executes."""
@@ -1918,6 +1942,51 @@ def self_test():
             else:
                 bad(f"a mock-tool mismatch must exit 2 for the CI wrapper, got {e.code}")
 
+    # The #295/U7 axis: a `TodoWrite` turn is a DIFFERENT scenario from the `Read` one, and the
+    # capture comparison must refuse to pair them for the same reason it refuses tool-vs-text.
+    # Both checks are on structure, never on a rendered grid, so neither needs a drive.
+    if b"tool_use" in _sse_tool_body("t2", MOCK_TASK_TOOL_NAME, MOCK_TASK_INPUT):
+        ok(f"the task-list turn emits a tool_use block for {MOCK_TASK_TOOL_NAME}")
+    else:
+        bad(f"the {MOCK_TASK_TOOL_NAME} turn must emit a tool_use block")
+    # Every accepted `--mock-tool` name must be DIFFERENT from every other, or two scenarios would
+    # share one manifest value and `--diff` could not tell their captures apart.
+    if len(set(MOCK_TOOL_NAMES)) == len(MOCK_TOOL_NAMES):
+        ok("every accepted --mock-tool name is distinct")
+    else:
+        bad(f"the accepted --mock-tool names collide: {MOCK_TOOL_NAMES!r}")
+    # The checklist must carry all THREE statuses the panel distinguishes. Two would let a capture
+    # pass while the third mark (the pending `◻`, the one the default arm draws) was never drawn.
+    marks = {item["status"] for item in MOCK_TASK_ITEMS}
+    if marks == {"completed", "in_progress", "pending"}:
+        ok("the task-list turn carries all three statuses the panel draws differently")
+    else:
+        bad(f"the task-list turn must carry completed/in_progress/pending, got {sorted(marks)!r}")
+    # Every item needs a non-empty activeForm: the tool's schema REQUIRES it, so a mock call
+    # missing one would be rejected by the product's own validation and the panel would stay empty
+    # while the capture still recorded a "tool turn" — a green that witnessed nothing.
+    if all(item.get("activeForm") for item in MOCK_TASK_ITEMS):
+        ok("every mocked todo carries the activeForm the tool schema requires")
+    else:
+        bad(f"a mocked todo is missing activeForm: {MOCK_TASK_ITEMS!r}")
+    with tempfile.TemporaryDirectory() as td:
+        task_dir = os.path.join(td, "task")
+        read_dir = os.path.join(td, "read")
+        st = [("paint", ""), ("key ctrl-t", "")]
+        grids = [("paint", "❯"), ("key ctrl-t", "task list · 3")]
+        record_baseline(task_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_tool=MOCK_TASK_TOOL_NAME)
+        record_baseline(read_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_tool=MOCK_TOOL_NAME)
+        try:
+            compare_captures(task_dir, read_dir)
+            bad("a TodoWrite-vs-Read capture pair must not compare")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a task-list capture never pairs with a tool-result capture (exit 2)")
+            else:
+                bad(f"a task-vs-read mismatch must exit 2, got {e.code}")
+
     # A BOOLEAN flag must advance by ONE, not by the loop's usual two. `--no-mock` used to swallow
     # the flag after it — `--no-mock --mock-tool Read` ate "Read" and then rejected a token that was
     # never on the command line (`unknown option 'Read'`), a usage error naming the wrong argument
@@ -2311,9 +2380,9 @@ def main(argv):
         if not use_mock:
             sys.exit("tui_parity_gate: --mock-tool needs the mock gateway; it conflicts "
                      "with --no-mock")
-        if mock_tool != MOCK_TOOL_NAME:
+        if mock_tool not in MOCK_TOOL_NAMES:
             sys.exit(f"tui_parity_gate: unsupported --mock-tool {mock_tool!r}; the gate knows "
-                     f"{MOCK_TOOL_NAME!r}")
+                     f"{sorted(MOCK_TOOL_NAMES)!r}")
     if mock_reply is not None:
         # Same contract one axis over (#295/U8): the long reply is a CAPTURE input, because only
         # Jack runs under the mock (the reference ignores it), so a parity run against a baseline
@@ -2343,11 +2412,16 @@ def main(argv):
     # refused by design), so it is written into the clean fixture repo just before the drive. With
     # no --mock-tool the gate never touches this path.
     tool_turn = None
-    if mock_tool is not None:
+    if mock_tool == MOCK_TOOL_NAME:
         tool_path = os.path.join(cwd, MOCK_TOOL_FILE)
         with open(tool_path, "w", encoding="utf-8") as f:
             f.write(MOCK_TOOL_CONTENT)
         tool_turn = (MOCK_TOOL_NAME, json.dumps({"file_path": tool_path}))
+    elif mock_tool == MOCK_TASK_TOOL_NAME:
+        # No fixture file: the checklist travels in the call's ARGUMENTS, and nothing is read
+        # from the workspace. `capture_tasks` reads only `todos`, so this is the only place the
+        # panel's content can come from.
+        tool_turn = (MOCK_TASK_TOOL_NAME, MOCK_TASK_INPUT)
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
     mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None)
