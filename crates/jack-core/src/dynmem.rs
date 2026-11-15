@@ -106,6 +106,59 @@ pub fn context_window_from_env() -> Option<usize> {
     context_window_from_config(jack_config::env_first_set(&["JACK_CONTEXT_WINDOW"]).as_deref())
 }
 
+/// The §5.1 threshold as a **percentage of the effective window** (#573).
+///
+/// The absolute form (`effective − 13_000`) is unusable for this call site: at the Jetson's pinned
+/// 60k window it yields 7k, and at 32k it goes **negative**, which would fold a fresh session on
+/// its first turn and destroy the "byte-identical below the budget" invariant. The percentage form
+/// is a sanctioned §5.1 tuning knob and scales sanely at every window size.
+///
+/// 50% of the effective window lands at 90k on the shipped 200k window — **10% earlier** than the
+/// `window / 2 = 100k` it replaces, which is the direction #573 asks for.
+const FOLD_THRESHOLD_PERCENT: u32 = 50;
+
+/// The dynmem fold's limits for a model, with the **engagement point** taken from the §5.1
+/// threshold ruler in `jack-context` (#573) instead of a bare fraction of the window.
+///
+/// Only the *trigger* moves. The verbatim tail keeps `window / 4` from
+/// [`jack_dynmem::FoldLimits::for_window`], because that number is **measured** — #385's ~20k
+/// working set, pinned by `a_twenty_k_working_set_survives_the_window_scaled_cap` — while §5.1 has
+/// no verbatim-tail concept at all. Inventing one from `BLOCKING_BUFFER` would cut 50k to 3k.
+///
+/// **The trigger is adopted only when it can actually free something.** A fold engages above the
+/// trigger and keeps the tail verbatim, so a trigger *below* the tail cap can never shrink the
+/// request it fires on: the fold would re-fire every request and release nothing. That is not
+/// hypothetical — at a 32k window the percentage form yields 6k against an 8k tail. In that case
+/// the window-derived budget stands, and the caller keeps today's behaviour rather than a spinner.
+#[must_use]
+pub fn fold_limits_with_threshold(window: usize, model_max_output: u32) -> jack_dynmem::FoldLimits {
+    let base = jack_dynmem::FoldLimits::for_window(window);
+    // `for_window` already resolves 0 to the shipped assumption; use the same resolved number so
+    // the two derivations cannot disagree about which window they are talking about.
+    let window = if window == 0 {
+        jack_dynmem::DEFAULT_CONTEXT_WINDOW
+    } else {
+        window
+    };
+    let Ok(window_i) = i64::try_from(window) else {
+        return base;
+    };
+    let thresholds = jack_context::Thresholds::with_overrides(
+        window_i,
+        i64::from(model_max_output),
+        jack_context::Overrides {
+            threshold_percent: Some(FOLD_THRESHOLD_PERCENT),
+            ..Default::default()
+        },
+    );
+    // `auto_compact_threshold` is the trigger; `warning_at`/`error_at` are deliberately unused
+    // here — they carry §5.1's refusal bands, and #573 adds no refusal behaviour.
+    usize::try_from(thresholds.auto_compact_threshold)
+        .ok()
+        .filter(|trigger| *trigger > base.tail_token_cap && *trigger < window)
+        .map_or(base, |budget| jack_dynmem::FoldLimits { budget, ..base })
+}
+
 /// The candidate filter for one recall: a session id (plus always-recallable live ids), or the
 /// whole store.
 #[derive(Debug, Clone, Default)]
@@ -1366,6 +1419,212 @@ mod tests {
                 .join("\n"),
             "R".repeat(64 * 1024),
             "the redeemed body is the original bytes, behind only the one-line locator"
+        );
+    }
+
+    /// #573: the trigger comes from the §5.1 ruler, and the **tail does not move** with it.
+    ///
+    /// At the shipped 200k window with `max_tokens = 32_000`: reserve `min(32_000, 20_000) = 20_000`
+    /// leaves an effective `180_000`, and 50% of that is `90_000` — 10k **earlier** than the
+    /// `window / 2` this replaces, which is the direction the issue asks for. The tail stays
+    /// `50_000` because §5.1 has no verbatim-tail concept and #385's measured working set must
+    /// survive.
+    #[test]
+    fn threshold_sets_the_trigger_and_leaves_the_measured_tail_alone() {
+        let limits = fold_limits_with_threshold(200_000, 32_000);
+        assert_eq!(limits.budget, 90_000, "50% of the effective 180k window");
+        assert_eq!(
+            limits.tail_token_cap, 50_000,
+            "the tail is still window / 4"
+        );
+        assert_eq!(
+            limits.tail_count,
+            jack_dynmem::FoldLimits::for_window(200_000).tail_count,
+            "the message floor is unchanged"
+        );
+        assert!(
+            limits.budget < jack_dynmem::FoldLimits::for_window(200_000).budget,
+            "the threshold engages EARLIER than the window/2 it replaces"
+        );
+    }
+
+    /// The Jetson's pinned window: 60k gives a 20k trigger, still above the 15k tail, so it is
+    /// adopted rather than falling back.
+    #[test]
+    fn the_jetson_window_adopts_a_trigger_it_can_actually_satisfy() {
+        let limits = fold_limits_with_threshold(60_000, 32_000);
+        assert_eq!(limits.budget, 20_000, "50% of the effective 40k window");
+        assert_eq!(limits.tail_token_cap, 15_000);
+        assert!(
+            limits.budget > limits.tail_token_cap,
+            "a trigger below the tail can never free anything: {limits:?}"
+        );
+    }
+
+    /// **The regression this guard exists for.** At a 32k window the percentage form yields
+    /// `6_000` against an `8_000` tail — a trigger below the tail cap. Adopting it would engage
+    /// the fold on every request while keeping the whole tail verbatim: the request never shrinks,
+    /// so the fold re-fires forever and releases nothing. The window-derived budget stands instead.
+    #[test]
+    fn a_trigger_below_the_tail_falls_back_instead_of_spinning() {
+        let base = jack_dynmem::FoldLimits::for_window(32_000);
+        let limits = fold_limits_with_threshold(32_000, 32_000);
+        assert_eq!(
+            limits, base,
+            "a threshold the tail cannot fit under is refused, not adopted"
+        );
+        assert_eq!(limits.budget, 16_000, "today's window/2 policy is kept");
+        assert!(
+            limits.budget > limits.tail_token_cap,
+            "and the budget it keeps is satisfiable"
+        );
+    }
+
+    /// An unknown window resolves to the shipped assumption in **both** derivations, so the two
+    /// cannot disagree about which window they are talking about.
+    #[test]
+    fn an_unknown_window_uses_the_shipped_assumption_on_both_sides() {
+        let limits = fold_limits_with_threshold(0, 32_000);
+        assert_eq!(limits.budget, 90_000, "the 200k assumption, thresholded");
+        assert_eq!(
+            limits.tail_token_cap,
+            jack_dynmem::FoldLimits::for_window(0).tail_token_cap,
+            "the tail resolves the same way `for_window` does"
+        );
+    }
+
+    /// Every adopted trigger is a real bound: above the tail it must free, and below the window it
+    /// must still leave room to regrow. Anything else is neither.
+    #[test]
+    fn every_adopted_trigger_is_between_the_tail_and_the_window() {
+        for window in [40_000usize, 60_000, 128_000, 200_000, 400_000, 1_000_000] {
+            let limits = fold_limits_with_threshold(window, 32_000);
+            assert!(
+                limits.budget > limits.tail_token_cap,
+                "window {window}: trigger {} must exceed tail {}",
+                limits.budget,
+                limits.tail_token_cap
+            );
+            assert!(
+                limits.budget < window,
+                "window {window}: trigger {} must stay below the window",
+                limits.budget
+            );
+        }
+    }
+
+    /// #573: **the property this issue exists to protect** — a pinned objective and a tier-B
+    /// decision survive a fold.
+    ///
+    /// `inject_pins_first` already puts standing slots and pins ahead of every recall tier, and
+    /// `RecallSource::Decision` orders decisions ahead of transcript, so the attachment the fold
+    /// installs as its stable prefix carries both. Nine tests cover that ordering
+    /// (`crates/jack-dynmem/src/thread.rs`); **none** asserted it *across a fold*, which is the
+    /// moment the transcript those items came from is released. That gap is what this pins.
+    ///
+    /// **What makes this red:** drop the pin from the composed attachment → the pin assertion
+    /// fails; drop the decision → the decision assertion fails; fold the prefix away instead of
+    /// keeping it → both fail on the folded request.
+    #[test]
+    fn a_fold_keeps_the_pinned_objective_and_the_decisions_it_recalled() {
+        use jack_dynmem::{
+            FoldCache, FoldLimits, FoldOutcome, Pin, PinKind, RecallProvenance, RecallSource,
+            RecalledItem, ThreadKey,
+        };
+        use jack_provider::{ContentBlock, Role};
+
+        const PIN: &str = "PIN-BUILD-THE-WIDGET-573";
+        const DECISION: &str = "DECISION-THE-DEPLOY-PORT-IS-9090-573";
+
+        let thread = ThreadKey::main("sess-573");
+        // Past any budget set below, with plenty of releasable history: a 40-round tool loop, the
+        // shape a long session actually has.
+        let text = |role: Role, body: String| Message {
+            role,
+            content: vec![ContentBlock::Text { text: body }],
+            is_meta: false,
+        };
+        let mut history = vec![text(Role::User, "start the widget work".into())];
+        for round in 0..40 {
+            history.push(text(Role::Assistant, format!("round {round}")));
+            history.push(text(Role::User, format!("result {round}")));
+        }
+        let estimate = |_: &Message| 1usize;
+        let tokens: usize = history.iter().map(&estimate).sum();
+
+        // Compose the attachment exactly as the live path does: pins first, then decisions.
+        let pin = Pin {
+            id: "t1".into(),
+            text: PIN.into(),
+            topic: "widget".into(),
+            kind: PinKind::Objective,
+            turn: 1,
+            touched: 1,
+        };
+        let recalled = vec![RecalledItem {
+            id: "d1".into(),
+            text: DECISION.into(),
+            source: RecallSource::Decision,
+            is_prompt: false,
+            provenance: RecallProvenance::default(),
+            links: Vec::new(),
+        }];
+        let merged = jack_dynmem::inject_pins_first(
+            "widget",
+            &[],
+            std::slice::from_ref(&pin),
+            &[],
+            &recalled,
+            8,
+        );
+        assert_eq!(
+            merged[0].source,
+            RecallSource::Pin,
+            "the pin leads the attachment: {merged:?}"
+        );
+        let attachment = crate::agent::attachment_with_header(&merged, "recalled-memory");
+
+        let limits = FoldLimits {
+            budget: tokens / 2,
+            tail_count: 4,
+            tail_token_cap: tokens / 4,
+        };
+        let mut cache: FoldCache<Message> = FoldCache::new();
+        let out = jack_dynmem::fold_history(
+            &thread,
+            &history,
+            tokens,
+            limits,
+            estimate,
+            Some(attachment),
+            &mut cache,
+        );
+
+        let (prefix, tail) = match out {
+            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            other => panic!("the fold must engage above the budget: {other:?}"),
+        };
+        let rendered: String = prefix
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered.contains(PIN),
+            "the pinned objective survives the fold: {rendered}"
+        );
+        assert!(
+            rendered.contains(DECISION),
+            "the tier-B decision survives the fold: {rendered}"
+        );
+        assert!(
+            !tail.is_empty() && tail.len() < history.len(),
+            "the tail is bounded and non-empty: {} of {}",
+            tail.len(),
+            history.len()
         );
     }
 }
