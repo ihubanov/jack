@@ -419,6 +419,10 @@ impl ToolSet {
 
 mod ask_user_question;
 mod bash;
+// #577: a worker's result as a typed value. Registered on the CHILD path only (see
+// `jack_cli::subagents::ChildFactory`), never in `default_set` — the advertised name set is pinned
+// against a capture that has no `Brief`.
+mod brief;
 // #555: the browser's private display. WebSearch must never put a window on the operator's screen
 // and must never run headless, so the display decision (a private Xvfb on Linux, an off-screen
 // headed window elsewhere) lives here, away from the search logic.
@@ -476,6 +480,7 @@ pub use bash::kill_foreground_children;
 pub use bash::kill_live_children;
 pub use bash::stop_shell_group;
 pub use bash::Bash;
+pub use brief::{Brief, BRIEF_TOOL_NAME, STATUS_DONE, STATUS_UNABLE};
 pub use deferred::{
     capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,
     Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,

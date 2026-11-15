@@ -2050,6 +2050,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     },
                 );
                 let text = final_report(&result);
+                // #577: read the typed result BEFORE `child` is moved into `spawned.record`
+                // below. A foreground child reports through this tool result, which has no typed
+                // field of its own, so its `status` is rendered from the VALUE ahead of the prose —
+                // the background path carries the whole value in
+                // `CompletionNotification::brief` and folds it there.
+                let brief = child.brief();
                 // #441: the append is applied AFTER `ReportFold`, so a long partial report can be
                 // cut without ever cutting the one line that makes it readable as PARTIAL.
                 let content = if cancelled && text.trim().is_empty() {
@@ -2063,6 +2069,14 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                         &result,
                         &crate::ChildPartial::ThisResult,
                     );
+                    // #577: rendered from the field, never scraped out of the prose. It is placed
+                    // before the body so the first line a lead reads is the status it branches on.
+                    let report = match &brief {
+                        Some(value) => {
+                            format!("{}\n\n{report}", crate::render_brief_header(value))
+                        }
+                        None => report,
+                    };
                     // #420: a named spawn is visible as a NEW child. The same name is the one
                     // thing a lead is tempted to read as "the earlier worker carried on"; saying so
                     // at the point the report arrives is what stops a fresh child's "done" from
@@ -4259,6 +4273,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
 
         // The lead's NEXT turn folds the report in with NO user prompt naming the teammate.
@@ -4343,6 +4358,7 @@ mod tests {
                         bound_note: None,
                         is_error,
                         terminal: true,
+                        brief: None,
                     });
                     let _ = done.send(report);
                 })
@@ -4382,6 +4398,7 @@ mod tests {
                         bound_note: None,
                         is_error,
                         terminal: true,
+                        brief: None,
                     });
                     let _ = done.send(report);
                 })

@@ -161,6 +161,9 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, None) => child.run(messages).await,
             };
+            // #577: read the child's typed result HERE, while the run's own `Agent` is still in
+            // scope — `Completion` takes the job apart, and `RunResult` carries only messages.
+            let brief = child.brief();
             Completion {
                 handle: job.handle,
                 channel: job.channel,
@@ -168,6 +171,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 agent_type: job.agent_type,
                 tasks: job.tasks,
                 tree,
+                brief,
             }
             .report(outcome);
         });
@@ -197,17 +201,18 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let _exit = job.tasks.as_ref().map(|tasks| {
                 jack_core::tasks::TaskExitGuard::arm(Arc::clone(tasks), job.handle.id.clone())
             });
-            let completion = Completion {
+            // #577: the child's typed result, read while its own `Agent` is still in scope.
+            let (child, outcome) = job.run.await;
+            Completion {
                 handle: job.handle,
                 channel: job.channel,
                 hooks: job.hooks,
                 agent_type: job.agent_type,
                 tasks: job.tasks,
                 tree: job.tree,
-            };
-            // Resumes at the await the run reached — never a fresh start.
-            let (_child, outcome) = job.run.await;
-            completion.report(outcome);
+                brief: child.brief(),
+            }
+            .report(outcome);
         });
         Ok(())
     }
@@ -228,6 +233,8 @@ struct Completion {
     agent_type: String,
     tasks: Option<Arc<jack_core::tasks::TaskRegistry>>,
     tree: Option<Arc<dyn jack_core::TurnObserver>>,
+    /// #577: the child's typed result, read from its own run at the join.
+    brief: Option<serde_json::Value>,
 }
 
 impl Completion {
@@ -321,6 +328,9 @@ impl Completion {
             bound_note,
             is_error,
             terminal: true,
+            // #577: the typed result goes to the lead alongside the prose. `None` for a child
+            // that never called `Brief`, so every pre-#577 producer's report is unchanged.
+            brief: self.brief.clone(),
         });
         // #319: the tree row closes at the same join that fires `SubagentStop`.
         if let Some(tree) = self.tree {
@@ -444,6 +454,11 @@ impl ChildAgentFactory for ChildFactory {
         if let Some(sink) = &self.monitor_sink {
             set.register(Arc::new(jack_tools::MonitorTool::new(Arc::clone(sink))));
         }
+        // #577: the worker's report contract. Registered BEFORE the allowlist removal below, so a
+        // type whose allowlist excludes it loses it exactly like any other tool, and a child that
+        // cannot use it cannot call it. It is registered on the CHILD path only: the lead's
+        // advertised set is pinned against the reference capture, which has no `Brief`.
+        set.register(Arc::new(jack_tools::Brief::new()));
         let mut allowlist =
             jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);
         // #406: a plugin type's frontmatter `tools:` list (`ToolAllowlist::Only`) is resolved
@@ -923,10 +938,9 @@ fn arm_child_selector(
     defs: &[ToolDefinition],
     judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 ) -> Arc<crate::deferred::DeferredSelector> {
-    match judge {
-        Some(judge) => crate::deferred::arm_shared(set, defs, judge),
-        None => crate::deferred::arm(set, defs),
-    }
+    // #577: arming through `arm_child` keeps `Brief` EAGER on the child's surface, so the report
+    // contract is callable on the child's first request instead of arriving as a poolable stub.
+    crate::deferred::arm_child(set, defs, judge)
 }
 
 /// Build the `Agent`-tool runner for a session: a [`SubagentRunner`] over [`ChildFactory`] with the

@@ -92,6 +92,7 @@ impl BackgroundShells for ShellJobs {
             bound_note: None,
             is_error: completion.is_error(),
             terminal: true,
+            brief: None,
         });
         let status = if completion.is_error() {
             TaskStatus::Failed

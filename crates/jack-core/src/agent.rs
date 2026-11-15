@@ -634,6 +634,15 @@ pub struct CompletionNotification {
     /// `None` for every producer that did not reach the bound (and for a shell job or a monitor
     /// window, neither of which is a child-agent run).
     pub bound_note: Option<String>,
+    /// #577: the worker's **typed result** — the value its successful `Brief` call reported.
+    ///
+    /// This is the field that replaces prose-parsing on the handoff: `status` (`done` / `unable`)
+    /// and an `unable` worker's reason arrive as data the lead branches on, which is what makes
+    /// the motivating failure (§1.3: a `Plan` worker that could not edit, and said so only in a
+    /// paragraph) visible without reading the report. `None` for every producer that never called
+    /// `Brief` — a shell job, a monitor window, and every pre-#577 child — so the folded report is
+    /// unchanged for all of them.
+    pub brief: Option<Value>,
     /// Whether the child ended in failure.
     pub is_error: bool,
     /// Whether this report **closes** the spawn (#463).
@@ -707,8 +716,16 @@ impl CompletionNotification {
             Some(note) => format!("{body}\n\n{note}"),
             None => body,
         };
+        // #577: the worker's typed result, rendered from the FIELD — never scraped out of the
+        // prose. It goes before the body so a lead reads `status=unable` and its reason before
+        // anything the child wrote, and it is a separate line so the fold's head-trim can never
+        // cut it (it is not part of `body`).
+        let header = match &self.brief {
+            Some(brief) => format!("{}\n", render_brief_header(brief)),
+            None => String::new(),
+        };
         format!(
-            "{} {} (\"{}\") {status}]\n{body}",
+            "{} {} (\"{}\") {status}]\n{header}{body}",
             marker, self.handle.id, self.handle.description,
         )
     }
@@ -869,6 +886,9 @@ impl ReportLog {
             // defect one restart later. Omitted when absent, so an ordinary record is unchanged.
             "bound_note": notification.bound_note,
             "is_error": notification.is_error,
+            // #577: the worker's typed result travels with the persisted record, so a resumed
+            // session still has the `status`/`unable_reason` field instead of only the prose.
+            "brief": notification.brief,
             // #463: every persisted record is terminal (non-terminal windows are skipped above),
             // so a record written before this field existed also decodes as terminal.
             "terminal": notification.terminal,
@@ -920,6 +940,10 @@ fn decode_report(line: &str) -> Option<CompletionNotification> {
             .get("terminal")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
+        // #577: absent in every record written before the tool existed, and for every producer
+        // that never called `Brief` — both decode as "no typed result", so an old record is a
+        // prose-only report exactly as it was.
+        brief: value.get("brief").cloned(),
     })
 }
 
@@ -1472,6 +1496,44 @@ struct StopDecision {
     decision: &'static str,
 }
 
+/// #577: the name of the tool whose successful call is a worker's **typed result**.
+///
+/// Defined here rather than imported: `jack-core` does not depend on `jack-tools` (its deps are
+/// `jack-config`, `jack-context`, `jack-dynmem`, `jack-hooks`), and the loop only needs the name
+/// to recognise the call. `jack_tools::BRIEF_TOOL_NAME` holds the same string for the tool itself.
+pub const BRIEF_TOOL_NAME: &str = "Brief";
+
+/// #577: the one-line header a lead reads instead of parsing a report for these facts.
+///
+/// `status` and `unable_reason` are the fields the lead branches on, so they are rendered where
+/// the report is folded rather than left for the model to find in prose. `None` `status` is
+/// reported as `?` — a `Brief` that reached an `Ok` always carries one (`jack_tools::Brief`
+/// validates it), so the fallback only masks a hand-written value.
+#[must_use]
+pub fn render_brief_header(brief: &Value) -> String {
+    let field = |key: &str| {
+        brief
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let status = match field("status").as_str() {
+        "" => "?".to_string(),
+        other => other.to_string(),
+    };
+    let mut header = format!("[brief] status={status}");
+    let reason = field("unable_reason");
+    if !reason.trim().is_empty() {
+        header.push_str(&format!(" — {reason}"));
+    }
+    let summary = field("summary");
+    if !summary.trim().is_empty() {
+        header.push_str(&format!(" — {summary}"));
+    }
+    header
+}
+
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
@@ -1633,6 +1695,14 @@ pub struct Agent {
     /// cannot change its length — which is what makes a position watermark sound: an index that
     /// has been recorded once never refers to a different message later.
     recorded_upto: AtomicUsize,
+    /// #577: the worker's typed result, set by a **successful** `Brief` call in this run.
+    ///
+    /// Captured at the dispatch seam, because `Outcome::Ok { data }` never reaches the transcript
+    /// for a generic object (`route_read_payload` keeps only image/pdf shapes), so a lead could
+    /// not recover the value by scanning `RunResult::messages`. `None` for a run that never called
+    /// `Brief` — every pre-#577 child, whose prose report is unchanged. Interior-mutable because
+    /// the loop borrows the agent.
+    brief: Mutex<Option<Value>>,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -1703,6 +1773,7 @@ impl Agent {
             first_run: AtomicBool::new(true),
             folded_older: AtomicUsize::new(0),
             recorded_upto: AtomicUsize::new(0),
+            brief: Mutex::new(None),
         }
     }
 
@@ -2204,6 +2275,15 @@ impl Agent {
     /// The active configuration.
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// #577: the worker's typed result — the value its last successful `Brief` call reported.
+    ///
+    /// Read by the spawn join, which attaches it to the report the lead receives. `None` means the
+    /// run never called `Brief` (every pre-#577 child), so the report stays prose and unchanged.
+    #[must_use]
+    pub fn brief(&self) -> Option<Value> {
+        self.brief.lock_ok().clone()
     }
 
     /// #507: switch the model every **subsequent** turn asks for.
@@ -3260,6 +3340,17 @@ impl Agent {
                         out.is_error,
                         &out.content,
                     ));
+                    // #577: a successful `Brief` is this worker's typed result. Captured HERE
+                    // because the value never reaches the transcript: `tool_output` keeps
+                    // `Outcome::Ok { data }` only as `ToolOutput::outcome`, and
+                    // `route_read_payload` drops a generic object from the wire content entirely.
+                    // A failed call records nothing, so a corrected retry is the value the lead
+                    // receives.
+                    if !out.is_error && name == BRIEF_TOOL_NAME {
+                        if let Some(data) = out.outcome.clone() {
+                            *self.brief.lock_ok() = Some(data);
+                        }
+                    }
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
@@ -12361,6 +12452,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
 
         // The lead opens a fresh turn — NO user prompt about the teammate.
@@ -12451,6 +12543,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
         assert_eq!(
             wakes.load(Ordering::SeqCst),
@@ -12865,6 +12958,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                brief: None,
             });
         let channel = NotificationChannel::new().with_log(&path);
 
@@ -12938,6 +13032,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                brief: None,
             });
         // The restart's fresh queue; the log still holds spawn-7's record.
         let channel = NotificationChannel::new().with_log(&path);
@@ -12978,6 +13073,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                brief: None,
             });
         }
         channel.notify(CompletionNotification {
@@ -12986,6 +13082,7 @@ mod tests {
             bound_note: None,
             is_error: true,
             terminal: true,
+            brief: None,
         });
 
         let records = ReportLog::open(&path).records();
@@ -13008,6 +13105,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                brief: None,
             });
 
         let log = ReportLog::open(&path);
@@ -13157,6 +13255,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
 
         let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
@@ -13227,6 +13326,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: false,
+                brief: None,
             });
         }
         let log = channel.evidence.lock_ok();
@@ -13264,6 +13364,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
         let kept = channel.retained("big").expect("the oversized report stays");
         assert_eq!(kept.report.len(), EVIDENCE_MAX_BYTES * 2);
@@ -13473,6 +13574,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            brief: None,
         });
         channel
     }
@@ -19292,6 +19394,7 @@ mod tests {
             bound_note: Some(note.clone()),
             is_error: false,
             terminal: true,
+            brief: None,
         };
         let shown = notification.folded(ReportFold::default());
         assert!(
@@ -19305,6 +19408,119 @@ mod tests {
         assert!(
             shown.contains(FOLD_MARKER),
             "the body is still folded — the note rides outside the fold, it does not defeat it"
+        );
+    }
+
+    // #577: spec §6.1 and §6.3 — a worker's result reaches the lead as a TYPED FIELD. Both tests
+    // read the field, so neither can pass on prose that happens to contain the right words.
+
+    fn brief_tool_definition() -> ToolDefinition {
+        ToolDefinition {
+            name: crate::BRIEF_TOOL_NAME.into(),
+            description: "Report your result as structured data".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    /// §6.1: the value a worker's `Brief` call returned is captured on the run, not left to be
+    /// scraped out of its final message.
+    #[tokio::test]
+    async fn a_brief_call_is_captured_as_the_runs_typed_result() {
+        let reported = serde_json::json!({
+            "status": "unable",
+            "summary": "could not edit the file",
+            "unable_reason": "no Edit tool available"
+        });
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "brief-1".into(),
+                        name: Some(crate::BRIEF_TOOL_NAME.into()),
+                        arguments_json: reported.to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // The second request follows the tool result: the run ends on plain text.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "Filed my report.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![brief_tool_definition()],
+            Box::new(StubToolRunner::returning_outcome(
+                "Brief recorded: status=unable",
+                reported.clone(),
+            )),
+        );
+        agent.run(Vec::new()).await.expect("stub turn runs");
+        assert_eq!(
+            agent.brief(),
+            Some(reported),
+            "the tool's value must reach the loop's typed path, not only its text"
+        );
+    }
+
+    /// §6.1's negative half: a run that never calls `Brief` records nothing, so every pre-#577
+    /// child keeps its prose-only report.
+    #[tokio::test]
+    async fn a_run_that_never_briefs_records_no_typed_result() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "all done here".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        agent.run(Vec::new()).await.expect("stub turn runs");
+        assert_eq!(agent.brief(), None, "no `Brief`, no typed result");
+    }
+
+    /// §6.3: the motivating regression — a worker that could not do the work says so as a field,
+    /// and the lead reads it from the field. The prose here deliberately does NOT contain the
+    /// word `unable`, so only the rendered field can satisfy the assertion.
+    #[test]
+    fn the_leads_folded_report_carries_the_status_as_a_field() {
+        let notification = CompletionNotification {
+            handle: SpawnHandle::new("spawn-577", "review the diff"),
+            report: "I did what I could with the files I was given.".into(),
+            bound_note: None,
+            is_error: false,
+            terminal: true,
+            brief: Some(serde_json::json!({
+                "status": "unable",
+                "summary": "could not edit the file",
+                "unable_reason": "no Edit tool available"
+            })),
+        };
+        let shown = notification.folded(ReportFold::default());
+        assert!(
+            shown.contains("[brief] status=unable"),
+            "the status must arrive as a field: {shown}"
+        );
+        assert!(
+            shown.contains("no Edit tool available"),
+            "the reason must arrive with it: {shown}"
+        );
+
+        // A producer that never called `Brief` renders exactly as it did before #577.
+        let prose_only = CompletionNotification {
+            brief: None,
+            ..notification.clone()
+        };
+        let shown = prose_only.folded(ReportFold::default());
+        assert!(
+            !shown.contains("[brief]"),
+            "a prose-only report must be unchanged: {shown}"
         );
     }
 }
