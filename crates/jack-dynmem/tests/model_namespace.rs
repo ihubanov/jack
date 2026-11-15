@@ -56,25 +56,11 @@ fn tmpdir(name: &str) -> PathBuf {
 }
 
 fn vector_chunk(id: &str, text: &str, model: &str, vec: Vec<f32>) -> Chunk {
-    Chunk {
-        id: id.into(),
-        text: text.into(),
-        vec,
-        model: Some(model.into()),
-        producer: None,
-        meta: None,
-    }
+    Chunk::new(id, text, vec, Some(model.into()), None, None)
 }
 
 fn text_chunk(id: &str, text: &str) -> Chunk {
-    Chunk {
-        id: id.into(),
-        text: text.into(),
-        vec: Vec::new(),
-        model: None,
-        producer: None,
-        meta: None,
-    }
+    Chunk::new(id, text, Vec::new(), None, None, None)
 }
 
 /// The acceptance assertion: a query in model X never returns a vector produced by model Y —
@@ -118,7 +104,7 @@ fn a_query_never_hits_another_models_vector() {
         "shared passage",
         5,
     );
-    let ids_a: Vec<&str> = hits_a.iter().map(|c| c.id.as_str()).collect();
+    let ids_a: Vec<&str> = hits_a.iter().map(|c| c.id()).collect();
     assert_eq!(
         ids_a,
         vec!["doc-a"],
@@ -126,7 +112,9 @@ fn a_query_never_hits_another_models_vector() {
          namespace): {ids_a:?}"
     );
     assert!(
-        hits_a.iter().all(|c| c.model.as_deref() == Some(MODEL_A)),
+        hits_a
+            .iter()
+            .all(|c| c.chunk.model.as_deref() == Some(MODEL_A)),
         "every returned chunk must belong to the queried namespace"
     );
 
@@ -140,7 +128,7 @@ fn a_query_never_hits_another_models_vector() {
         "shared passage",
         5,
     );
-    let ids_b: Vec<&str> = hits_b.iter().map(|c| c.id.as_str()).collect();
+    let ids_b: Vec<&str> = hits_b.iter().map(|c| c.id()).collect();
     assert_eq!(
         ids_b,
         vec!["doc-b"],
@@ -199,7 +187,7 @@ fn an_explicit_foreign_namespace_row_misses_a_scoped_query() {
         "shared passage",
         5,
     );
-    let ids: Vec<&str> = hit.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = hit.iter().map(|c| c.id()).collect();
     assert_eq!(
         ids,
         vec!["other"],
@@ -240,7 +228,7 @@ fn both_chunks_of_one_namespace_rank_together() {
         "shared passage",
         5,
     );
-    let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
     assert_eq!(
         ids.len(),
         2,
@@ -291,7 +279,7 @@ fn the_namespace_is_persisted_with_the_vector() {
         "shared passage",
         5,
     );
-    let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
     assert_eq!(
         ids,
         vec!["doc-a"],
@@ -380,7 +368,7 @@ fn a_text_only_chunk_is_visible_in_every_namespace() {
             "shared passage",
             5,
         );
-        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
         assert!(
             ids.contains(&"note"),
             "a NULL-namespace row is a wildcard, so it must stay eligible in {model}: {ids:?}"
@@ -421,7 +409,7 @@ fn a_legacy_null_namespace_store_still_answers_a_scoped_query() {
             "shared passage",
             5,
         );
-        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
         assert_eq!(
             ids.len(),
             2,
@@ -464,7 +452,7 @@ fn a_legacy_rows_vector_is_never_dense_scored() {
         "shared passage",
         2,
     );
-    let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = hits.iter().map(|c| c.id()).collect();
     // If the legacy row's vector were scored it would take the dense rank 0, tie the text-strong
     // row on RRF, and (being first) sort ahead of it — so this order fails on that bug.
     assert_eq!(

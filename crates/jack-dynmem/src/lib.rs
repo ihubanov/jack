@@ -182,8 +182,8 @@ pub use thread_judge::{
     SUFFICIENCY_BAR, SUFFICIENCY_TIMEOUT_MS,
 };
 pub use vector::{
-    add_chunk, open_vector_store, search, search_scoped, size, unnamespaced_rows, Chunk,
-    QueryVector, VectorStore,
+    add_chunk, open_vector_store, search, search_scoped, size, unnamespaced_rows, Chunk, ChunkText,
+    QueryVector, SearchHit, VectorStore,
 };
 pub use virtualize::{
     annotate_and_rank, chunk_candidate, combine_recall, fold_history, kept_tail_tokens,
