@@ -468,7 +468,9 @@ impl McpTransport for StdioTransport {
             // The child is already gone, so this frame can be neither delivered nor answered.
             // Returning now is the difference between a named failure and a full-timeout wait.
             if held.closed {
-                return Err(McpError::Transport("server closed before responding".into()));
+                return Err(McpError::Transport(
+                    "server closed before responding".into(),
+                ));
             }
             held.waiting.insert(id, tx);
         }
