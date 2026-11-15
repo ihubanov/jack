@@ -2040,6 +2040,7 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -2330,6 +2331,100 @@ tui-parity:
       print("U8 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
       print("U8 RAW SUBMIT GRID (folded answer), %d gutter row(s) of %d row(s):" % (len(gutter), len(rows)))
       print("\n".join(gutter))' "$CI_PIPELINE_ID"
+    # --- #295/U8 LINES: the NEWLINE-ANSWER capture. `--mock-reply long` above serves one
+    # 211-character paragraph with NO interior newline, so every row after its first is a BUDGET
+    # FOLD continuation and the grid is silent about the message's own line breaks
+    # (`docs/provenance/tui/295-u8-answer.md`). `--mock-reply lines` serves MOCK_REPLY_LINES
+    # instead: three short lines separated by real newlines, each inside MOCK_REPLY_LINE_MAX (24)
+    # and therefore inside ROW_WRAP (96), so no line can fold and every row after the first is
+    # attributable to a newline and to nothing else.
+    #
+    # These grids must live in `conformance/fixtures/tui/capture-160x40-u8-lines/`, never in
+    # `capture-160x40/` (whose slice diff selects `[0-9]*/ | sort | tail -1`) and never in
+    # `capture-160x40-u8/`: one chain carries one scenario, and `--diff` refuses a `mock_reply`
+    # mismatch with status 2, so a second scenario in a chain turns any newest-entry selection into
+    # a red for the scenario rather than for the render.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_newline_reply_script.txt
+      --mock-reply lines --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-lines"
+    # Same determinism precondition as all three chains above: the same binary captured into a
+    # different directory must be byte-identical, or a before/after row diff is measuring capture
+    # noise. `--diff` refuses a `mock_reply` mismatch on its own, so this pair cannot silently
+    # compare a newline answer against a folded or an eight-character one.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_newline_reply_script.txt --mock-reply lines
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-lines (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u8-lines/capture-b" | tee /tmp/capture-repro-u8-lines.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-lines.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-lines.txt'
+    # The U8-lines witness, asserted on the RAW RECORDED GRID (`submit.raw.txt`). The reason is
+    # geometry, not the gutter: `normalise()` DROPS every blank row, so the display geometry
+    # `cols*rows+(rows-1)` and the row adjacency around blanks exist only in the raw sidecar, and
+    # it masks banner/hint/art rows to markers, so `submit.txt` is a comparison projection rather
+    # than the recorded screen. (`normalise()`'s `_REPLY` arm matches only the `● ` reply prefix,
+    # so a `│ ` gutter row does survive normalisation — measured on the committed
+    # `capture-160x40-u8/003-main-gca393239/submit.txt`, which carries its folded rows verbatim.)
+    #
+    # WHAT IS ASSERTED: one answer row per line of the message, each under the `│ ` gutter, and
+    # no row carrying a sentinel at column 0. The sentinels are read out of the gate module rather
+    # than copied here, so this assertion cannot drift from the constant the mock serves.
+    #
+    # EVERY COMMITTED 160x40 CAPTURE DRAWS THE ANSWER BLOCK TWICE: two `[jack]` speaker rows and
+    # two identical answer blocks (capture-160x40/002, -u6/002 and -u8/003 all show this). So this
+    # reads the FIRST CONTIGUOUS GUTTER RUN after the first `[jack]` row and requires exactly one
+    # row per message line there. A count of N over the whole file would red on a correct render.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the same measured reason as the U6 and U8 blocks above:
+    # a `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the payload
+    # would swallow every statement after it and leave a green job that asserted nothing. This
+    # payload therefore carries no `#` at all; the commentary lives in the YAML above it.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
+      d="artifacts/tui-capture-u8-lines/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="lines", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      sentinels=[ln.strip().rstrip(".").strip() for ln in gate.MOCK_REPLY_LINES.split("\n")]
+      sentinels=[s for s in sentinels if s]
+      assert len(sentinels)>1, "the mock serves %d line(s): a one-line reply cannot witness a newline indent" % len(sentinels)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the newline shape cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      speaker=[i for i,r in enumerate(rows) if r.startswith("[jack]")]
+      assert speaker, "no [jack] speaker row in the RAW submit grid"
+      block=[]
+      for r in rows[speaker[0]+1:]:
+          if not r.startswith("\u2502 "): break
+          block.append(r)
+      assert len(block)==len(sentinels), "the answer after the first [jack] row occupies %d gutter row(s), expected exactly %d (one per line of the message): %r" % (len(block), len(sentinels), [r[:40] for r in block])
+      for n,(row,tok) in enumerate(zip(block,sentinels)):
+          assert tok in row, "gutter row %d does not carry its own sentinel %r: %r" % (n, tok, row[:48])
+      flush=[r for r in rows if r.strip() and not r.startswith("\u2502 ") and any(t in r for t in sentinels)]
+      assert not flush, "a reply row starts at column 0 instead of under the answer gutter: " + repr([r[:48] for r in flush])
+      assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry the gutter glyph, so this is not the reply block"
+      print("U8-LINES CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
+      print("U8-LINES RAW SUBMIT GRID (%d gutter row(s), one per message line):" % len(block))
+      print("\n".join(block))' "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
@@ -2338,6 +2433,7 @@ tui-parity:
       - artifacts/tui-capture-160x40/
       - artifacts/tui-capture-u6/
       - artifacts/tui-capture-u8/
+      - artifacts/tui-capture-u8-lines/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
