@@ -2208,6 +2208,7 @@ tui-parity:
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/tui_parity_tool_result_script.txt"
         - "conformance/tools/tui_parity_tool_fold_script.txt"
+        - "conformance/tools/tui_parity_reasoning_script.txt"
         - "conformance/tools/tui_parity_long_reply_script.txt"
         - "conformance/tools/tui_parity_newline_reply_script.txt"
         - "conformance/tools/capture_tui.py"
@@ -2215,6 +2216,7 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6-fold/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u1/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
@@ -2498,6 +2500,74 @@ tui-parity:
       print("U6-FOLD CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U6-FOLD RAW GRID at the fold step, %d row(s):" % len(rows))
       print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
+    # --- #295/U1: the REASONING capture. Every scenario above serves a body whose only content
+    # delta is `text_delta`, and Jack's reasoning block is fed EXCLUSIVELY by `thinking_delta`
+    # (crates/jack-provider/src/wire.rs) — so no existing chain can put a reasoning row on screen
+    # however the renderer behaves. `--mock-thinking` serves `MOCK_THINKING` in front of the
+    # ordinary `PARITYOK` answer, so the ONLY new shape in this grid is the collapsed pill.
+    #
+    # U1 grids must live in `conformance/fixtures/tui/capture-160x40-u1/`, never in
+    # `capture-160x40/`: that chain's slice diff selects `[0-9]*/ | sort | tail -1`, so a reasoning
+    # grid (manifest mock_thinking="streamed") would become "the latest fixture" and be diffed
+    # against a text-only capture — exit 2 with nothing wrong with the product. Same measured
+    # reason the U6 and U8 chains have directories of their own.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_reasoning_script.txt
+      --mock-thinking --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u1"
+    # Same determinism precondition as every chain above: a reasoning grid is evidence only once
+    # the same binary reproduces it byte-for-byte, the pill's span included.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_reasoning_script.txt --mock-thinking
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u1 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u1/capture-b" | tee /tmp/capture-repro-u1.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u1.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u1.txt'
+    # The U1 witness. It judges the RAW sidecar at the `submit` step (`submit.raw.txt`), never the
+    # normalised `submit.txt`: `normalise()` rewrites the `● …` reply row to `● <REPLY>` and DROPS
+    # indented continuation rows, so the normalised file cannot carry the shape this asserts.
+    #
+    # It IMPORTS the rule rather than re-inlining it, so the shape judged here is the one
+    # `--self-test` exercises (`check_reasoning_collapsed`): a copy would let the self-tested rule
+    # and the CI rule drift apart silently.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the same measured reason as the U6, U6-fold and U8 blocks
+    # above: a `>-` folded scalar joins every line into one `python -c` line, so a `#` inside the
+    # payload becomes a comment that swallows every statement after it — a green job asserting
+    # nothing. A literal block keeps real newlines.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
+      d="artifacts/tui-capture-u1/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_thinking")=="streamed", m.get("mock_thinking")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid at the `submit` step was not written, so the reasoning pill cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_reasoning_collapsed(rows)
+      assert rc, "the reasoning block fails the U1 collapse rule: " + why
+      print("U1 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_thinking"], m["capture_label"])
+      print("U1 RAW submit GRID (collapsed pill), %d row(s):" % len(rows))
+      print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
     # --- #295/U8: the LONG-ANSWER capture. The two scripts above both answer with MOCK_REPLY
     # ("PARITYOK", 8 characters), which cannot exceed the 96-column ROW_WRAP budget at any window,
     # so neither the 120x40 oracle nor the 160x40 greeting chain can witness the answer fold:
@@ -2770,6 +2840,7 @@ tui-parity:
       - artifacts/tui-capture-u8/
       - artifacts/tui-capture-u8-lines/
       - artifacts/tui-capture-u7/
+      - artifacts/tui-capture-u1/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

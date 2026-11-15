@@ -1,0 +1,34 @@
+# TUI #295/U1 keystroke script — a turn that STREAMS REASONING, so the collapsed pill is on screen.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A FIFTH SCRIPT: `tui_parity_script.txt` (greeting), `tui_parity_tool_result_script.txt`
+# (U6 tool row), `tui_parity_tool_fold_script.txt` (U6 expanded), `tui_parity_long_reply_script.txt`
+# and `tui_parity_newline_reply_script.txt` (U8) all serve a body whose only content delta is
+# `text_delta`. Jack's reasoning block is fed EXCLUSIVELY by `thinking_delta`
+# (crates/jack-provider/src/wire.rs), so none of those scenarios can put a reasoning row on screen
+# however the renderer behaves — the axis did not exist until `--mock-thinking` landed.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-thinking
+# --script conformance/tools/tui_parity_reasoning_script.txt`. `--mock-thinking` is a BOOLEAN flag
+# and takes NO value: `--mock-thinking streamed` is refused with `unknown option 'streamed'`,
+# because the parser advances by one and the word is read as the next flag. The manifest value is
+# the name `MOCK_THINKING_NAME` ("streamed"), not a second command-line word.
+# The mock answers the model call with
+# a `thinking_delta` block (`MOCK_THINKING`, longer than ROW_WRAP on purpose) in front of the
+# ordinary `PARITYOK` answer, so the ONLY new shape in the grid is the reasoning pill. The capture's
+# manifest then says `mock_thinking: "streamed"`, and `--diff` refuses to pair it with a capture
+# that streamed none, so a reasoning grid can never be compared against a silent one.
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): ONE collapsed pill row,
+# `  ▸ thought <span>` — the format string is the renderer's own
+# (`format!("  {THINK_GLYPH} thought {span}")`, crates/jack-tui/src/tui.rs), with `▸` from
+# `THINK_GLYPH`. The reasoning TEXT itself must appear NOWHERE: not inline under the pill, and not
+# under the expanded `  ⋯ ` prefix (`THINKING_PREFIX`). A grid with no pill means the block never
+# rendered; two or more pills, or the text on screen, is the pre-#358 per-line flood U1 folded away.
+# That is exactly what `check_reasoning_collapsed` asserts, and it is what the CI witness imports.
+#
+# Steps: paint -> type a prompt -> submit (the turn streams reasoning) -> ctrl-c.
+paint
+type think about it first
+submit
+ctrl-c

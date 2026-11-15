@@ -447,6 +447,19 @@ def normalise(text: str) -> list[str]:
             in_reply = False
             out.append("<SPINNER>")
             continue
+        # #295/U1: the collapsed reasoning pill, `  ▸ thought <span>`. Masked to a fixed marker for
+        # the same reason the spinner above is: the span is derived from `thinking_started.elapsed()`
+        # (`crates/jack-tui/src/tui.rs:2786`, an `Instant::now()` at commit) and NO environment pin
+        # reaches it — `JACK_TUI_ELAPSED_MS` pins the live status row's origin, not this. Measured:
+        # `normalise` keeps `▸ thought 0s` and `▸ thought 12s` distinct, so leaving the span in
+        # makes the byte-identical re-record arm compare two wall-clock samples and flake. Inert on
+        # every existing capture: no committed fixture carries a pill row, so this cannot move a
+        # baseline. The U1 shape RULE reads the RAW sidecar, never this, so the pill itself is still
+        # judged — this only declares its duration non-comparison, exactly like `<SPINNER>`.
+        if _THOUGHT_PILL.match(line):
+            in_reply = False
+            out.append("<THOUGHT>")
+            continue
         reply = _REPLY.match(line)
         if reply:
             in_reply = True
