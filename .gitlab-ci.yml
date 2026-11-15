@@ -2565,6 +2565,16 @@ tui-parity:
       assert rows, "submit.raw.txt is empty"
       rc,why=gate.check_reasoning_collapsed(rows)
       assert rc, "the reasoning block fails the U1 collapse rule: " + why
+      # #295/U4 rides on the same RAW sidecar, and that is deliberate rather than convenient. U4's
+      # two claims are about the SETTLED bottom chrome (`default permissions` on the composer row,
+      # `shift+\u21e5 mode` in the idle hint), which the U1 script reaches because it ends on
+      # `ctrl-c` after the turn settles. The greeting chain cannot carry this witness: it is the
+      # chain whose committed latest grid records the verification-gate retry, so it is not a
+      # trustworthy settled frame. A second script would add a whole capture chain to assert two
+      # rows that this one already draws, so the rule is applied here instead.
+      rc,why=gate.check_footer_names_mode(rows)
+      assert rc, "the bottom chrome fails the U4 footer rule: " + why
+      print("U4 BOTTOM CHROME OK: worded chip + live mode-cycle hint")
       print("U1 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_thinking"], m["capture_label"])
       print("U1 RAW submit GRID (collapsed pill), %d row(s):" % len(rows))
       print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
