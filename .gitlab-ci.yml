@@ -2418,13 +2418,15 @@ tui-parity:
     # byte-vs-character pin and all three prints never ran, while the logs still looked green.
     # A literal block keeps real newlines, so comments stay comments and the tail stays live.
     - |
-      /tmp/ptyenv/bin/python -c 'import json,sys,os
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
       d="artifacts/tui-capture-u6/capture"
       m=json.load(open(d+"/manifest.json"))
       assert m["window"]==[160,40], m["window"]
       assert len(m["script"])==4, m["script"]
       assert m.get("mock_tool")=="Read", m.get("mock_tool")
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
       raw=d+"/submit.raw.txt"
       assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the tool block cannot be judged at all"
       body=open(raw,encoding="utf-8").read()
@@ -2432,24 +2434,15 @@ tui-parity:
       assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
       rows=body.splitlines()
       assert rows, "submit.raw.txt is empty"
-      call=[i for i,r in enumerate(rows) if ("\u25cf" in r and "Read" in r) or (r.lstrip().startswith("\u00bb") and "read" in r.lower())]
-      assert call, "no tool-call row (\u25cf Read or \u00bb read) in the RAW submit grid"
-      row=rows[call[0]]
-      lead=None
-      if row.lstrip().startswith("\u00bb"):
-          assert ("\u2714" in row or "\u2718" in row) and "\u00b7" in row and " line" in row, "the \u00bb call row carries no collapsed tail (\u2714/\u2718 ... \u00b7 N lines): " + repr(row[:64])
-          under=[r for r in rows[call[0]+1:] if r.strip()]
-          if under:
-              assert not under[0].lstrip().startswith(("{", chr(34))), "a payload row starts flush-left beneath the collapsed call: " + repr(under[0][:24])
-          assert any(r.startswith("\u2502") for r in rows[call[0]+1:]), "no \u2502 row beneath the \u00bb call: the #319 frame must still paint a reply layer under a speaker gutter (measured col 0 on 99759; a collapsed call with no following reply has none and reds here by design)"
-      else:
-          lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r]
-          assert lead, "no result lead-in (\u23bf) row beneath the tool call"
-          assert rows[lead[0]].startswith("  \u23bf"), "the \u23bf lead-in does not start at the two-space indent: " + repr(rows[lead[0]][:16])
+      rc,why=gate.check_tool_block(rows)
+      assert rc, "the tool block fails the U6 rule: " + why
+      call=[i for i,r in enumerate(rows) if "\u00bb" in r and "read" in r.lower()]
+      assert call, "no collapsed \u00bb read call row in the RAW submit grid: this chain records the COLLAPSED shape by construction (the expanded one is u6-fold), so its absence means the render changed shape and the reply-layer claim below cannot be located"
+      assert any(r.startswith("\u2502") for r in rows[call[0]+1:]), "no \u2502 row beneath the \u00bb call: the #319 frame must still paint a reply layer under a speaker gutter (measured col 0 on 99759; a collapsed call with no following reply has none and reds here by design)"
       assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry multi-byte glyphs, so this file is not the tool block"
       print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows))
-      print("\n".join(rows[call[0]:(lead[0]+6) if lead else (call[0]+6)]))' "$CI_PIPELINE_ID"
+      print("\n".join(rows[call[0]:(call[0]+6)]))' "$CI_PIPELINE_ID"
     # --- #295/U6, the EXPANDED block: the capture that actually shows the fold. The chain above
     # records the tool turn in its COLLAPSED shape — `» read … ✔ ok 0.0s · 2 lines` with the body
     # folded into the tail — which is the #319 layer, not the fold this slice is about. The fold
