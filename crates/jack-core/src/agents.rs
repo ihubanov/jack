@@ -4680,6 +4680,94 @@ mod tests {
         }
     }
 
+    /// #576 — end to end: a **promoted** child's report reaches the lead live.
+    ///
+    /// Two tests stop either side of this gap. The promotion test asserts only that the lead's turn
+    /// ended *without* the child; the background-fold test uses an explicit `run_in_background`
+    /// spawn. So "its report will arrive as a teammate notification" was argued from a shared
+    /// `Completion`, never observed on the promotion path — the same untested-structural-argument
+    /// shape as the bound note. This drives the whole join: a foreground spawn is promoted, its run
+    /// finishes on the dispatcher, and the lead's **next** turn folds that report in, attributed to
+    /// the spawn, in one model call.
+    #[tokio::test]
+    async fn a_promoted_childs_report_reaches_the_lead_on_its_next_turn() {
+        let gate = Gate::closed();
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone())
+            .with_auto_background(true)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_millis(120),
+                hint: None,
+            });
+
+        // A FOREGROUND spawn (`spawn_turn` carries no `run_in_background`), so this is promotion,
+        // not dispatch.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?"))
+                .with_script(text_turn("the child found it")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(tasks.running(), 1, "the spawn was promoted, not awaited");
+        let spawn_id = tasks.snapshot()[0].id.clone();
+
+        // Release the child: it finishes on the dispatcher's thread and reports on the channel.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+        assert_eq!(tasks.running(), 0, "the entry closed at the join");
+
+        // The lead's NEXT turn folds the promoted report in, attributed to the spawn.
+        let mut next = first.messages.clone();
+        next.push(user("what did the child find?"));
+        let second = agent.run(next).await.unwrap();
+        assert_eq!(
+            second.turns, 1,
+            "the report is context for one model call, not another round"
+        );
+        let requests = lead.requests();
+        let folded = requests.last().unwrap().messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(&spawn_id) && text.contains("child report: found it"))
+            })
+        });
+        assert!(
+            folded,
+            "a promoted child's report reaches the lead like any background report"
+        );
+    }
+
     /// The child's provider blocks inside `stream` until the test releases it, so the registry is
     /// provably `Running` while the lead takes its second turn.
     struct BlockingProvider {
