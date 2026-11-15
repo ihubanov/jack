@@ -10144,6 +10144,30 @@ fn accept_371_ctrl_k_stops_a_running_background_agents_shell() {
         sess.grid_text()
     );
 
+    // #295 U4, the item the provenance recorded as still open: the footer must also name the KEY
+    // that opens the detached-child list, not only the count. The count is appended to EITHER
+    // status row, but the `^B bg` chip lives in the IDLE arm only (`tui.rs:4965`) and is suppressed
+    // at zero, so the one frame that can carry it is a turn that has ENDED with a child still
+    // running — which is this frame: the lead answered, and the child's `sleep 300` outlives it.
+    // A bounded wait, because the turn settles asynchronously; the chip's arrival is the signal.
+    let hinted = sess.wait_until(|s| {
+        let squashed: String = s
+            .grid_text()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("^Bbg")
+    });
+    assert!(
+        hinted,
+        "the idle footer never named the background-task key (#295 U4) — with one child still \
+         detached the row must offer `^B bg`, derived from the live keymap table the way the task \
+         list derives `^T tasks`. Advertising nothing here leaves the list reachable only by an \
+         undocumented chord. status row = {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+
     // The literal control byte, through the pty: `Ctrl-K`.
     sess.send(&[0x0b]);
 
