@@ -43,7 +43,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use jack_dynmem::{open_vector_store, search, Chunk, VectorStore};
+use jack_dynmem::{open_vector_store, search, ChunkText, VectorStore};
 
 /// The stderr line prefix the harness anchors on. Everything else this target prints is ignored.
 const PREFIX: &str = "STORE-STATUS";
@@ -117,7 +117,13 @@ fn tally(store: &VectorStore) -> (usize, usize, usize) {
     let mut vec_bytes = 0_usize;
     let mut vec_rows = 0_usize;
     for chunk in &store.chunks {
-        text_bytes += chunk.text.len();
+        // #574: only text actually held in memory counts as resident. `OnDisk` is an (offset, len)
+        // locator for the same bytes — counting its length here would reproduce the pre-fix number
+        // and "prove" the fix changed nothing, which is the trap this line exists to avoid.
+        text_bytes += match &chunk.text {
+            ChunkText::Resident(s) | ChunkText::Pending(s) => s.len(),
+            ChunkText::OnDisk { .. } => 0,
+        };
         if !chunk.vec.is_empty() {
             vec_rows += 1;
             vec_bytes += chunk.vec.len() * std::mem::size_of::<f32>();
@@ -135,10 +141,10 @@ fn run_queries(store: &VectorStore, queries: &[String], k: usize) -> (usize, Opt
     for query in queries {
         // `None` for the dense term is the production shape: rows carry no vector, so recall
         // degrades to the sparse signal alone (`Chunk::vec` is empty on every production row).
-        let found: Vec<&Chunk> = search(store, None, query, k);
+        let found = search(store, None, query, k);
         hits += found.len();
         if first.is_none() {
-            first = found.first().map(|c| c.id.clone());
+            first = found.first().map(|h| h.id().to_string());
         }
     }
     (hits, first)
