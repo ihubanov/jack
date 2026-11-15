@@ -1222,6 +1222,16 @@ _THOUGHT_PILL = re.compile(r"^\s{2}\u25b8 thought \S+\s*$")
 # reasoning block drawn per line, which is the pre-#358 shape and the exact opposite of U1.
 _THOUGHT_EXPANDED = "  \u22ef "
 
+# #295/U4: the bottom chrome's two worded claims. `PermMode::Default.label()`
+# (crates/jack-tui/src/keymap.rs:602) is the CHIP text, drawn right-aligned on the composer row;
+# the bare wire token `default` is what U4 replaced. The footer's mode-cycle hint is drawn as
+# `shift+⇥ mode` — the KEYMAP name for that action is "shift+tab" (the renderer's own witness at
+# tui.rs:10284 prints it that way), so anchoring on the drawn form here is deliberate: a grid
+# carries glyphs, not key names.
+_MODE_CHIP_LABEL = "default permissions"
+_MODE_CHIP_BARE = "default"
+_FOOTER_MODE_KEY = "shift+\u21e5 mode"
+
 
 def check_reasoning_collapsed(raw_rows, reasoning=MOCK_THINKING):
     """Judge the RAW grid of a turn that streamed REASONING. Returns `(ok, reason)`.
@@ -1258,6 +1268,37 @@ def check_reasoning_collapsed(raw_rows, reasoning=MOCK_THINKING):
     if leaked:
         return False, (f"rows {leaked!r} carry the reasoning text itself ({probe!r}): the block was "
                        "printed inline instead of collapsed to its pill")
+    return True, ""
+
+
+def check_footer_names_mode(raw_rows):
+    """Judge the RAW grid of a SETTLED turn for U4's bottom-chrome claim. Returns `(ok, reason)`.
+
+    U4 replaced an unreadable bare token (`default`) with two worded facts: the mode chip names the
+    permission mode in words, and the idle hint names the key that cycles it. Both are visible in a
+    pty grid, so they are judgeable here — unlike the busy row's `esc to interrupt`, which a
+    settled capture cannot carry (see the non-coverage in the provenance row).
+
+    Judged as independent properties so each failure names its own cause:
+      * the CHIP carries the worded label, not the bare token;
+      * the FOOTER carries the drawn mode-cycle hint;
+      * a chip reading exactly the BARE token is reported as the DEFECT U4 fixed, not as an
+        absent composer — the two send a reader to different places.
+    """
+    chip = [r for r in raw_rows if r.rstrip().endswith(_MODE_CHIP_LABEL)]
+    if not chip:
+        bare = [i for i, r in enumerate(raw_rows)
+                if re.search(r"\s" + _MODE_CHIP_BARE + r"\s*$", r)]
+        if bare:
+            return False, (f"rows {bare!r} end with the bare mode token {_MODE_CHIP_BARE!r}: the "
+                           f"chip must name the mode in words ({_MODE_CHIP_LABEL!r}), which is the "
+                           "defect U4 fixed")
+        return False, (f"no row ends with the worded mode chip {_MODE_CHIP_LABEL!r}: the composer "
+                       "row was never drawn, so this capture cannot witness U4")
+    footer = [i for i, r in enumerate(raw_rows) if _FOOTER_MODE_KEY in r]
+    if not footer:
+        return False, (f"no row carries the mode-cycle hint {_FOOTER_MODE_KEY!r}: the idle footer "
+                       "must advertise the live key that makes the chip actionable")
     return True, ""
 
 
@@ -2225,6 +2266,58 @@ def self_test():
             ok("the reasoning rule fires on a grid that is nothing but the served reasoning")
         else:
             bad("a grid consisting only of the reasoning text must be rejected")
+        # ── #295/U4: the bottom chrome names the mode in words and advertises its key ────────
+        # The POSITIVE grid is the shape a settled capture actually draws: a right-aligned worded
+        # chip on the composer row and the hint row below it. `footer_chrome` is built rather than
+        # pasted so the width-dependent right alignment is not a magic number here.
+        footer_chrome = [
+            "operator@jack \u276f hello world",
+            "[jack] 00:00:00Z",
+            "\u2502 PARITYOK",
+            "",
+            " " * 140 + _MODE_CHIP_LABEL,
+            "\u2500" * 150,
+            "\u2191\u2193 scroll \u00b7 / cmds \u00b7 \u21e5 complete \u00b7 ^O expand \u00b7 "
+            + _FOOTER_MODE_KEY + " \u00b7 ^C cancel \u00b7 ^D exit",
+        ]
+        try:
+            rc, why = check_footer_names_mode(footer_chrome)
+            if rc:
+                ok("the footer rule ACCEPTS a worded chip plus the mode-cycle hint")
+            else:
+                bad(f"a settled grid with a worded chip must pass the rule: {why}")
+        except NameError:
+            bad("check_footer_names_mode is not defined")
+        # Each negative arm isolates ONE defect, so a rule that only checked the chip, or only the
+        # footer, is caught by the arm it ignores.
+        for name, rows in (
+            ("the bare wire token as the chip", [
+                r.replace(_MODE_CHIP_LABEL, _MODE_CHIP_BARE) for r in footer_chrome]),
+            ("no mode-cycle hint in the footer", [
+                r.replace(_FOOTER_MODE_KEY, "") for r in footer_chrome]),
+            ("no composer row at all", footer_chrome[1:4]),
+        ):
+            try:
+                if not check_footer_names_mode(rows)[0]:
+                    ok(f"the footer rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_footer_names_mode is not defined")
+        # The chip arm must fire on the BARE token specifically, not merely report "no chip": the
+        # two messages route a reader to different places (renderer regression vs a capture that
+        # never drew a composer), and an earlier draft could not tell them apart.
+        try:
+            _, bare_why = check_footer_names_mode([
+                r.replace(_MODE_CHIP_LABEL, _MODE_CHIP_BARE) for r in footer_chrome])
+            _, absent_why = check_footer_names_mode(footer_chrome[1:4])
+            if "bare mode token" in bare_why and "bare mode token" not in absent_why:
+                ok("the footer rule distinguishes a bare token from an absent composer")
+            else:
+                bad(f"bare-token and absent-composer reasons must differ: {bare_why!r} vs "
+                    f"{absent_why!r}")
+        except NameError:
+            bad("check_footer_names_mode is not defined")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
