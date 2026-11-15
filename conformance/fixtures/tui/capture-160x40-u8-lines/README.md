@@ -78,7 +78,19 @@ there; a count of three across the whole file would red on a correct render.
 
 | directory | what it is |
 |---|---|
-| — | No entry is committed yet. This branch delivers the chain, its README and the `tui-parity` wiring (record, byte-identical re-record, repro-diff, raw-grid witness). The numbered entry lands when a `tui-parity` artifact for this scenario is committed here, file-for-file from the job's `artifacts/tui-capture-u8-lines/capture`. |
+| `006-main-g135ccc6c/` | main's own newline-answer render at CI job **236967** (pipeline **10095**, sha **135ccc6c**), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u8-lines/capture`: all nine sidecars, the two recordings differing only in the `manifest.json` label (`… u8-lines` vs `… u8-lines (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40`. |
+
+The `006-` prefix follows the `005-main-g135ccc6c` entry this same capture round adds to the
+sibling `../capture-160x40-u6-fold/` chain, in the shared numbering. **That entry lands in !1432
+(relates to #295), so the ordering is only true once !1432 merges;** if it does not, this grid
+should be renumbered to `005-` rather than left pointing at a gap. No greeting, U6, or `long`
+capture exists for `135ccc6c`, so reusing an earlier number would name a grid that is not on the
+tree.
+
+The committed grid is what this README predicted: `submit.raw.txt` carries **six** gutter rows in
+two runs of three — the answer block drawn twice — and each run opens `│ PARITYOK.` / `│ SECONDROW.`
+/ `│ THIRDROW.` under its own `[jack]` row. Three distinct sentinels in three rows, none of them
+flush-left, is the newline indent witnessed rather than inferred.
 
 ## Preconditions (inherited unchanged from the 120×40 gate)
 
