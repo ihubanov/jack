@@ -54,6 +54,7 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,8 +118,20 @@ pub struct Chunk {
     /// caller supplied, before it is canonicalised. `None` on rows written before this field and on
     /// sparse-only rows.
     pub producer: Option<String>,
-    /// Optional caller metadata.
-    pub meta: Option<Value>,
+    /// Optional caller metadata, shared rather than owned per row.
+    ///
+    /// #574 residual: this is the last resident term of the store. On a 1.2M-row production store it
+    /// costs ~909 MiB (measured: 1198.3 MiB with `meta`, 289.7 MiB without, identical row count),
+    /// because every row parsed its own `serde_json` tree — a `BTreeMap` node per key plus a separate
+    /// `String` per value, ~770 B/row.
+    ///
+    /// It cannot be pushed to disk the way `text` was: `jack_core::dynmem::Scope::permits` reads
+    /// `sessionId` from it for **every candidate on every query**, so an on-disk range would put a
+    /// whole-corpus read on the query path. But it does not need to be *per row* either. Real stores
+    /// are near-constant here — 2 distinct `sessionId` across 16,352 sampled rows — so the load path
+    /// [interns](MetaInterner) equal metadata and identical rows share one tree. The `Arc` is what
+    /// makes that sharing possible, and it also removes the deep clone from [`Chunk::clone`].
+    pub meta: Option<Arc<Value>>,
 }
 
 impl Chunk {
@@ -139,7 +152,7 @@ impl Chunk {
             vec,
             model,
             producer,
-            meta,
+            meta: meta.map(Arc::new),
         }
     }
 
@@ -152,6 +165,62 @@ impl Chunk {
             ChunkText::Pending(text) | ChunkText::Resident(text) => Some(text),
             ChunkText::OnDisk { .. } => None,
         }
+    }
+}
+
+/// Shares equal [`Chunk::meta`] values between rows, so a store whose rows repeat the same metadata
+/// pays for **one** `serde_json` tree instead of one per row (#574 residual).
+///
+/// Real stores are near-constant here — 2 distinct `sessionId` across 16,352 sampled rows, 4 roles —
+/// so the ~770 B/row those trees cost collapses to a handful of allocations. Measured cost of the
+/// duplication on a 1.2M-row store: 909 MiB (1198.3 MiB with `meta`, 289.7 MiB without).
+///
+/// Two deliberate design choices:
+///
+/// * **Hashed, not keyed.** A `HashMap<String, Arc<Value>>` would store a serialized key per entry,
+///   and a store whose metas are all distinct (each classified chunk carries its own `edges`) would
+///   then hold a key per row — *worse* than the duplication it removes. This keeps only the hash, and
+///   confirms a hit with a real [`Value`] comparison, so a hash collision can never alias two
+///   different metas: the comparison is the source of truth, the hash is only a bucket selector.
+/// * **Capped.** Once the table is full it stops interning and every further row gets its own `Arc`.
+///   A pathological store is then exactly as it is today — no regression — while a realistic one gets
+///   the whole saving.
+#[derive(Debug)]
+struct MetaInterner {
+    /// `(hash, value)` pairs. A `Vec`, not a map: the table is tiny by design (the cap is far below
+    /// the number of rows), and a linear scan of a handful of `u64`s beats hashing a second time.
+    table: Vec<(u64, Arc<Value>)>,
+}
+
+/// How many distinct metas are shared before interning gives up. The point is to cover the real case
+/// (a couple of session ids and roles) with room to spare, not to index a per-row-unique store.
+const META_INTERN_CAP: usize = 256;
+
+impl MetaInterner {
+    fn new() -> Self {
+        Self { table: Vec::new() }
+    }
+
+    /// The shared handle for `value`, reusing an equal one already held when possible.
+    fn intern(&mut self, value: Value) -> Arc<Value> {
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            // `Value` is not `Hash`, so the canonical byte encoding stands in for it. The string is
+            // transient — it is dropped here, before the row is retained — so it costs no residency.
+            serde_json::to_string(&value).unwrap_or_default().hash(&mut h);
+            h.finish()
+        };
+        if let Some((_, held)) = self.table.iter().find(|(h, held)| {
+            *h == hash && **held == value
+        }) {
+            return Arc::clone(held);
+        }
+        let shared = Arc::new(value);
+        if self.table.len() < META_INTERN_CAP {
+            self.table.push((hash, Arc::clone(&shared)));
+        }
+        shared
     }
 }
 
@@ -324,6 +393,9 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
     if let Ok(f) = std::fs::File::open(&store.file) {
         let mut reader = std::io::BufReader::new(f);
         let mut line = String::new();
+        // #574 residual: one interner for the whole load, so rows that repeat the same metadata share
+        // one tree instead of parsing ~770 B of it each.
+        let mut metas = MetaInterner::new();
         // The byte offset of the line about to be read. A line's contents begin at `line_start`
         // plus however much leading whitespace `trim` removes, which is what makes the recorded
         // range address the text field and not the indentation before it.
@@ -341,7 +413,9 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
             if !trimmed.is_empty() {
                 let indent = line.len() - line.trim_start().len();
                 let row_start = line_start + indent as u64;
-                if let Some(chunk) = parse_row(trimmed, row_start, &mut store.stats) {
+                if let Some(chunk) =
+                    parse_row(trimmed, row_start, &mut store.stats, &mut metas)
+                {
                     store.chunks.push(chunk);
                 }
                 // else: skip a corrupt line — never let the store fail to open.
@@ -369,7 +443,12 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
 ///
 /// `stats` is fed here, from the **borrowed** text, before it is dropped: the store-wide BM25
 /// statistics are the only thing the open retains about a document's wording (#574).
-fn parse_row(line: &str, row_start: u64, stats: &mut CorpusStats) -> Option<Chunk> {
+fn parse_row(
+    line: &str,
+    row_start: u64,
+    stats: &mut CorpusStats,
+    metas: &mut MetaInterner,
+) -> Option<Chunk> {
     let row: Row<'_> = serde_json::from_str(line).ok()?;
     let text = match row.text {
         // No unescaping happened: the decoded text IS the bytes at this position in the line, so
@@ -412,7 +491,7 @@ fn parse_row(line: &str, row_start: u64, stats: &mut CorpusStats) -> Option<Chun
         vec: row.vec,
         model: row.model.map(str::to_string),
         producer: row.producer.map(str::to_string),
-        meta: row.meta,
+        meta: row.meta.map(|m| metas.intern(m)),
     })
 }
 
@@ -474,7 +553,7 @@ pub fn add_chunk(store: &mut VectorStore, mut chunk: Chunk) -> std::io::Result<(
         vec: &chunk.vec,
         model: chunk.model.as_deref(),
         producer: chunk.producer.as_deref(),
-        meta: chunk.meta.as_ref(),
+        meta: chunk.meta.as_deref(),
     })
     .unwrap_or_default();
     let mut f = OpenOptions::new()
@@ -871,15 +950,48 @@ mod tests {
         assert!(search(&s, None, "x", 5).is_empty());
     }
 
+    /// #574 residual: equal metadata is stored **once**, not once per row. This is the whole point of
+    /// the interner — a production store repeats two session ids across 1.2M rows, and before this
+    /// each row paid ~770 B for its own `serde_json` tree (measured 909 MiB of retained heap).
+    #[test]
+    fn equal_meta_is_shared_between_rows() {
+        let d = tmpdir("meta-shared");
+        let mut s = open_vector_store(&d);
+        let mut a = mk("a", "first", vec![1.0]);
+        let mut b = mk("b", "second", vec![2.0]);
+        a.meta = Some(Arc::new(json!({ "sessionId": "one", "role": "user" })));
+        b.meta = Some(Arc::new(json!({ "sessionId": "one", "role": "user" })));
+        add_chunk(&mut s, a).unwrap();
+        add_chunk(&mut s, b).unwrap();
+        // Reopen: the load path is where the interning happens, not the write path.
+        let s2 = open_vector_store(&d);
+        assert_eq!(s2.chunks.len(), 2);
+        let a = s2.chunks[0].meta.as_ref().expect("a keeps its meta");
+        let b = s2.chunks[1].meta.as_ref().expect("b keeps its meta");
+        assert!(
+            Arc::ptr_eq(a, b),
+            "rows with equal meta must share one tree, not parse one each"
+        );
+        // The sharing must not lose or merge a value: distinct meta stays distinct.
+        let mut c = mk("c", "third", vec![3.0]);
+        c.meta = Some(Arc::new(json!({ "sessionId": "two" })));
+        let mut s3 = open_vector_store(&d);
+        add_chunk(&mut s3, c).unwrap();
+        let s4 = open_vector_store(&d);
+        let c = s4.chunks[2].meta.as_ref().expect("c keeps its meta");
+        assert!(!Arc::ptr_eq(a, c), "distinct meta must not be aliased");
+        assert_eq!(c.get("sessionId").and_then(|v| v.as_str()), Some("two"));
+    }
+
     #[test]
     fn meta_round_trips() {
         let d = tmpdir("meta");
         let mut s = open_vector_store(&d);
         let mut c = mk("m", "x", vec![1.0]);
-        c.meta = Some(json!({ "turn": 3 }));
+        c.meta = Some(Arc::new(json!({ "turn": 3 })));
         add_chunk(&mut s, c).unwrap();
         let s2 = open_vector_store(&d);
-        assert_eq!(s2.chunks[0].meta, Some(json!({ "turn": 3 })));
+        assert_eq!(s2.chunks[0].meta, Some(Arc::new(json!({ "turn": 3 }))));
     }
 
     fn mk_session(id: &str, text: &str, session: &str) -> Chunk {
