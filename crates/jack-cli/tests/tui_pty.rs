@@ -5122,6 +5122,19 @@ fn witness_u3(line: &str) {
     }
 }
 
+/// #295 U4: the same direct-fd-2 discipline as [`witness`] (libtest hides a PASSING test's
+/// captured output), with the footer slice's tag so the CI trace carries the rendered row.
+fn witness_u4(line: &str) {
+    let line = format!("\nWITNESS #295-U4: {line}\n");
+    unsafe {
+        libc::write(
+            libc::STDERR_FILENO,
+            line.as_ptr() as *const c_void,
+            line.len(),
+        );
+    }
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -14128,6 +14141,33 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
         sess.status_row(),
         sess.grid_text()
     );
+
+    // #295 U4: the HINT half of this footer row, and the one item `docs/provenance/tui/
+    // 295-u4-footer.md` still listed as unwitnessed — "the `ctrl+b bg` hint, which still needs a
+    // detached child to survive a settled frame". The renderer draws that chip ONLY inside the
+    // IDLE arm (`crates/jack-tui/src/tui.rs:4945-4969`), gated on `background_task_count() > 0`,
+    // so one needle proves BOTH halves of the frame at once: a child is still detached AND the
+    // turn has settled, because the busy row takes the other arm and draws no chip at all. The
+    // lifetime of that wait is therefore a wait for ARRIVAL, not for speed (#209). Squashed for
+    // the same reason as the count above: the pty places the chip's glyphs with cursor escapes.
+    let hinted = sess.wait_until(|s| {
+        let squashed: String = s
+            .status_row()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        squashed.contains("^Bbg")
+    });
+    assert!(
+        hinted,
+        "the idle footer never advertised `^B bg` while a detached child was live (#295 U4): \
+         `background_task_count() > 0` must add the chip, derived from the live keymap so a rebind \
+         is named under its new key and an unbind drops the hint entirely (T-50).\nstatus row = \
+         {:?}\ngrid:\n{}",
+        sess.status_row(),
+        sess.grid_text()
+    );
+    witness_u4(&format!("settled_idle_row={:?}", sess.status_row()));
     // The list is CLOSED until asked for: a panel that drew itself would bury the answer. Matched
     // squashed, since the pty places the title's glyphs with cursor escapes.
     let squashed_grid = |s: &Session| -> String {
