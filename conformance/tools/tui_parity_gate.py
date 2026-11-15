@@ -1198,6 +1198,56 @@ def check_folded_block(raw_rows, tool="Read"):
     return True, ""
 
 
+# #295/U1: the collapsed reasoning PILL. Mirrors the renderer's own format string,
+# `format!("  {THINK_GLYPH} thought {span}")` (crates/jack-tui/src/tui.rs:6259) with
+# `THINK_GLYPH = '\u{25b8}'` (`▸`) at tui.rs:641. Two leading spaces, the glyph, the word, a span.
+# The span is matched as `\S+` and never asserted: it comes from `thinking_started.elapsed()`
+# (tui.rs:2785-2790, an `Instant::now()` at commit), which no environment pin reaches, so pinning
+# it here would assert a race. The load-bearing half of this rule is the NEGATIVE arm below.
+_THOUGHT_PILL = re.compile(r"^\s{2}\u25b8 thought \S+\s*$")
+# The EXPANDED reasoning prefix, `THINKING_PREFIX` (tui.rs:87): `  ⋯ `. A grid carrying it is a
+# reasoning block drawn per line, which is the pre-#358 shape and the exact opposite of U1.
+_THOUGHT_EXPANDED = "  \u22ef "
+
+
+def check_reasoning_collapsed(raw_rows, reasoning=MOCK_THINKING):
+    """Judge the RAW grid of a turn that streamed REASONING. Returns `(ok, reason)`.
+
+    U1's claim is that reasoning is drawn as ONE collapsed pill rather than printed inline at full
+    length. That is two properties, and the grid can be judged for both without a row count:
+
+      * exactly ONE row matches the pill shape (zero = the block never rendered; two or more = a
+        row per reasoning line, the pre-#358 flood);
+      * NO row carries the reasoning text itself (the block was printed inline rather than folded
+        away — the defect U1 is about), and no row opens with the expanded `⋯` prefix.
+
+    The reasoning TEXT is the discriminator rather than a row count because the text is the thing
+    the operator should not have to read: it is served by the mock, so a capture either contains it
+    or does not, and that fact does not move with the fixture the way a row count does.
+    """
+    pills = [i for i, r in enumerate(raw_rows) if _THOUGHT_PILL.match(r)]
+    if not pills:
+        return False, ("no collapsed pill row (" + repr("\u25b8 thought ") + ") in the RAW grid: "
+                       "the reasoning block never rendered, so this capture cannot witness U1")
+    if len(pills) > 1:
+        return False, (f"{len(pills)} pill rows at {pills!r}: one reasoning block must draw ONE "
+                       "collapsed row, so this is the per-line flood U1 folded away")
+    expanded = [i for i, r in enumerate(raw_rows) if r.startswith(_THOUGHT_EXPANDED)]
+    if expanded:
+        return False, (f"rows {expanded!r} open with the expanded prefix "
+                       f"{_THOUGHT_EXPANDED!r}: the block is EXPANDED, not collapsed")
+    # A distinctive leading slice of the served reasoning. Anchoring on the first ~20 characters
+    # rather than the whole string keeps the rule working if the constant is ever lengthened (the
+    # leading words are what make it identifiable), and a grid that folded the text into several
+    # rows still matches on whichever row carries the opening words.
+    probe = reasoning.strip()[:20]
+    leaked = [i for i, r in enumerate(raw_rows) if probe and probe in r]
+    if leaked:
+        return False, (f"rows {leaked!r} carry the reasoning text itself ({probe!r}): the block was "
+                       "printed inline instead of collapsed to its pill")
+    return True, ""
+
+
 def refuse(message):
     """Stop with status 2 — the INCOMPARABLE / vacuous-comparison exit.
 
@@ -2116,6 +2166,52 @@ def self_test():
                     bad(f"{name} must be rejected on its own")
             except NameError:
                 bad("check_folded_block is not defined")
+        # The #295/U1 reasoning rule. Its whole value is the NEGATIVE arm: a pill row alone is
+        # satisfied by a renderer that draws the pill AND floods the text beneath it, which is the
+        # defect U1 exists to rule out. So accept the collapsed shape, then reject each defect on
+        # its own — no pill, two pills, the expanded prefix, and the reasoning text itself.
+        collapsed_thought = [
+            "operator@jack ❯ think about it first",
+            "  \u25b8 thought 0s",
+            "[jack] 00:00:00Z",
+            "│ PARITYOK",
+            "",
+        ]
+        try:
+            rc, why = check_reasoning_collapsed(collapsed_thought)
+            if rc:
+                ok("the reasoning rule ACCEPTS a single collapsed pill row")
+            else:
+                bad(f"a collapsed reasoning grid must pass the rule: {why}")
+        except NameError:
+            bad("check_reasoning_collapsed is not defined")
+        leaked_row = "  \u22ef " + MOCK_THINKING[:40]
+        for name, rows in (
+            ("no pill row at all", [
+                collapsed_thought[0], "[jack] 00:00:00Z", "│ PARITYOK", ""]),
+            ("two pill rows (per-line flood)", [
+                collapsed_thought[0], "  \u25b8 thought 0s", "  \u25b8 thought 0s",
+                "[jack] 00:00:00Z", ""]),
+            ("the expanded thought prefix", [
+                collapsed_thought[0], "  \u25b8 thought 0s", leaked_row, ""]),
+            ("the reasoning text printed inline", [
+                collapsed_thought[0], "  \u25b8 thought 0s",
+                "  the reasoning was " + MOCK_THINKING[:40], ""]),
+        ):
+            try:
+                if not check_reasoning_collapsed(rows)[0]:
+                    ok(f"the reasoning rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_reasoning_collapsed is not defined")
+        # The rule keys on the reasoning TEXT, so it must be sensitive to the constant the mock
+        # actually serves: the probe is a slice of `MOCK_THINKING`, and a rule that no longer sees a
+        # served body would pass a grid that flooded it.
+        if check_reasoning_collapsed([MOCK_THINKING[:60]])[0] is False:
+            ok("the reasoning rule fires on a grid that is nothing but the served reasoning")
+        else:
+            bad("a grid consisting only of the reasoning text must be rejected")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
