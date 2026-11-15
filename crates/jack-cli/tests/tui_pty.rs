@@ -10829,6 +10829,25 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
         "watch that script for me and tell me when it is ready",
     );
 
+    // #295/U4: the footer's BACKGROUND WORK COUNT, on a live grid. The U4 provenance recorded the
+    // ` · N monitor(s)` count as renderer-seam only — "they need REGISTERED WORK, which no pty test
+    // sets up" — and this session IS that work: a real Monitor watch is running. The relay pushes
+    // the live count through `notify_change` (`monitor_relay.rs:257-260`) into `MonitorsChanged`
+    // (`interactive.rs:1011`), and `status::push_monitors` (`status.rs:604-615`) renders it as
+    // ` · {n} {monitor|monitors}`, appended to BOTH the idle and the working row (`:502`, `:588`).
+    //
+    // Asserted while the script is still alive (`sleep 8`, above), so the count is a fact about a
+    // watch IN FLIGHT rather than one that already ended — which is the whole difference between
+    // this and a settled capture. The positive half is asserted here; the `0`-draws-nothing half is
+    // left to the renderer unit `the_live_row_names_live_background_tasks`, because clearing is a
+    // terminal-event race this gate cannot pin without a fixed tick (#209).
+    await_or_block!(
+        sess.wait_until(|s| s.status_row().contains("1 monitor")),
+        "the footer never counted the live Monitor watch (U4): with a watched script still running \
+         the status row must carry ` · 1 monitor`, and it read {:?}.",
+        sess.status_row()
+    );
+
     // Nothing else is typed after this point — that is the row's whole point.
     let relayed = sess.wait_until(|s| s.grid_text().contains("MONITORED-431"));
     let leads = log.lock().unwrap().lead_count();
