@@ -100,9 +100,31 @@ Four things are required, and each reds a different defect:
 
 ## The entries
 
-None yet. This directory holds its README and the chain wiring; the first entry lands file-for-file
-from a green `tui-parity` job's `artifacts/tui-capture-u7/capture`, the way
-`../capture-160x40-u6/002-main-g3caea861/` did for U6.
+| directory | what it is |
+|---|---|
+| `004-main-g30f6e27a/` | main's own U7 render at CI job **236085** (pipeline **10080**, merged sha **30f6e27a**, the `jack-tools/295-u7-capture` merge), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u7/capture`: all eleven sidecars, the two recordings differing only in the `manifest.json` label (`… u7` vs `… u7 (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 5 step(s) match at 160x40`. |
+
+The `004-` prefix follows `../capture-160x40-u8/003-main-gca393239/` in the shared numbering: this
+build's own recording is the fourth in the sequence, and no greeting or U6 capture exists for
+`30f6e27a`, so reusing `003` would name a capture that is not on the tree.
+
+## What the committed grid actually shows
+
+The `key-ctrl-t` raw sidecar — the step that presses `ctrl+t` — is the panel, not the conversation
+(the normalised `<step>.txt` cannot carry it: `normalise()` drops blank rows, so the box border and
+the per-item marks are not recoverable):
+
+```
+┌task list · 3 · ^T to close──────────────────────────────────────────────
+│✔ TASK_ALPHA_DONE
+│◼ TASK_BETA_NOW
+│◻ TASK_GAMMA_NEXT
+└────────────────────────────────────────────────────────────────────────
+```
+
+Three anchors, three **distinct** status marks (`✔` completed, `◼` in progress, `◻` pending), the
+item count in the title, and **no composer prompt** — the panel owns the whole frame, so a `❯` here
+would mean the keypress had been ignored and this was an ordinary chat frame.
 
 ## Preconditions (inherited unchanged from the 120×40 gate)
 
