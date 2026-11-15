@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""#578 — a green `test` job must mean THIS tree's tests ran.
+
+On 2026-11-13 the jack-runner's /cache moved from a per-slot anonymous volume to a shared host
+directory (/opt/data2/jack-ci-cache), so one branch's cargo `target/` is visible to a concurrent
+job on another branch. Combined with a cache key that names only `Cargo.lock`, a commit that adds
+tests without moving a dependency restores an archive built from a DIFFERENT tree. Cargo's
+freshness check is mtime-based and the cache is extracted AFTER the checkout (measured on
+pipeline 10156: checkout 12:21:17, "Successfully extracted cache" 12:22:58), so the restored
+artifacts look newer than the just-checked-out sources: cargo does no work (`0` `Compiling`
+lines, `Finished in 0.49s`) and runs a binary it never built.
+
+Measured consequence, job 239340 (pipeline 10156, commit 6ab98ccf, MR !1453): `agents.rs` in that
+tree defines 60 `agents::*` test fns; the job ran 58 — the count of `8d22f4d1`, main *before* the
+MR. The two absent names were the two the MR added, so they merged green having never executed.
+
+Two facts make a run trustworthy, both from evidence the job already has:
+
+  1. CONSISTENCY — every crate whose sources changed must have been recompiled. A changed
+     `crates/<c>/src/*.rs` with no `Compiling <c>` line is a stale-cache run by definition.
+     (Recompiling changed sources is not optional, so this cannot false-red.)
+  2. EXECUTION — every test fn this change ADDS must report a result line. A name the source
+     defines and the binary never mentions is exactly the #578 shape. Found by set difference:
+     test names at HEAD minus test names at the diff base, so cfg-gated arms that exist on both
+     sides cancel out and cannot false-red.
+
+Neither check reads a timestamp: mtimes are the very thing the cache extractor rewrites.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# `#[test]`, `#[tokio::test]`, and the 14 in-tree arms that take arguments —
+# `#[tokio::test(flavor = "multi_thread")]`. Requiring a bare `]` would have missed those, so a
+# new test written that way would never be demanded to run.
+TEST_ATTR = re.compile(r"^\s*#\[(?:tokio::)?test\b[^\]]*\]")
+FN_DECL = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
+COMPILING = re.compile(r"\sCompiling\s+([A-Za-z0-9_-]+)\s+v\d")
+RESULT = re.compile(r"\stest\s+(.+?)\s+\.\.\.\s+(?:ok|ignored|FAILED)")
+ALL_ZERO = re.compile(r"^0+$")
+
+
+def git(*args: str) -> str:
+    proc = subprocess.run(["git", *args], capture_output=True, text=True)
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def test_names_in_source(text: str) -> set[str]:
+    """Test fn names declared in one file's text: a fn whose nearest preceding attribute is a
+    test attribute (within a short window, so a doc comment cannot leak across).
+
+    A test carrying `#[cfg(...)]` is EXCLUDED: whether it compiles depends on the feature set the
+    job was given, so demanding it ran would false-red a correct run. Only unconditionally
+    compiled tests are gated.
+    """
+    names: set[str] = set()
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        decl = FN_DECL.match(line)
+        if not decl:
+            continue
+        window = [w.strip() for w in lines[max(0, i - 5) : i]]
+        if not any(TEST_ATTR.match(w) for w in window):
+            continue
+        if any(w.startswith("#[cfg!") or w.startswith("#[cfg(") for w in window):
+            continue
+        names.add(decl.group(1))
+    return names
+
+
+def test_names_at(rev: str, path: str) -> set[str]:
+    """Test names in `path` as of `rev`. A path absent at that rev contributes nothing."""
+    return test_names_in_source(git("show", f"{rev}:{path}"))
+
+
+def changed_files(base: str, root: str) -> list[str]:
+    out = git("diff", "--name-only", f"{base}", "HEAD", "--", root)
+    return [p for p in out.splitlines() if p.endswith(".rs")]
+
+
+def changed_crates(base: str, root: str) -> list[str]:
+    crates = set()
+    for path in changed_files(base, root):
+        parts = Path(path).parts
+        if len(parts) >= 2 and parts[0] == Path(root).parts[0]:
+            crates.add(parts[1])
+    return sorted(crates)
+
+
+def added_tests(base: str, root: str) -> set[str]:
+    """Test fns this change introduces: names at HEAD that the base tree did not have."""
+    added: set[str] = set()
+    for path in changed_files(base, root):
+        here = test_names_in_source(Path(path).read_text(errors="replace")) if Path(path).is_file() else set()
+        added |= here - test_names_at(base, path)
+    return added
+
+
+def compiled_crates(trace: str) -> set[str]:
+    return set(COMPILING.findall(ANSI.sub("", trace)))
+
+
+def ran_tests(trace: str) -> set[str]:
+    """Leaf test names that reported a result line (module path stripped)."""
+    return {m.rsplit("::", 1)[-1] for m in RESULT.findall(ANSI.sub("", trace))}
+
+
+def resolve_base(base: str) -> str:
+    """A usable diff base, or "" when none can be obtained."""
+    if base and ALL_ZERO.match(base):
+        # `CI_COMMIT_BEFORE_SHA` is all-zeroes on a branch's first push.
+        base = ""
+    if not base:
+        # First push of a branch: the parent is the only meaningful comparison.
+        base = git("rev-parse", "HEAD~1").strip()
+    if not base:
+        return ""
+    if not _missing(base):
+        return base
+    # Shallow CI clones (git depth 20) may not carry the diff base; ask for it explicitly.
+    git("fetch", "--depth=1", "origin", base)
+    return "" if _missing(base) else base
+
+
+def _missing(rev: str) -> bool:
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", f"{rev}^{{commit}}"], capture_output=True, text=True
+    )
+    return proc.returncode != 0
+
+
+def check(base: str, trace_path: str, root: str) -> list[str]:
+    """Findings that make this run untrustworthy; empty means it may be believed."""
+    problems: list[str] = []
+    trace_file = Path(trace_path)
+    if not trace_file.is_file():
+        return [f"integrity: no trace at {trace_path}"]
+
+    trace = trace_file.read_text(errors="replace")
+
+    if not base:
+        return [
+            "integrity: no usable diff base — this gate cannot tell what changed, so it cannot "
+            "vouch for the run (refusing to pass silently)"
+        ]
+
+    compiled = compiled_crates(trace)
+    for crate in changed_crates(base, root):
+        if crate not in compiled:
+            problems.append(
+                f"integrity: STALE — '{root}/{crate}' has changed sources but the trace has no "
+                f"'Compiling {crate}' line (the job ran a binary it did not build)"
+            )
+
+    ran = ran_tests(trace)
+    for name in sorted(added_tests(base, root)):
+        if name not in ran:
+            problems.append(
+                f"integrity: NOT RUN — '{name}' is defined by this change but reported no result line"
+            )
+    return problems
+
+
+def self_test() -> int:
+    """Prove both arms over a real throwaway repo: the #578 shape REJECTED, a good run ACCEPTED."""
+    tmp = Path(tempfile.mkdtemp())
+    cwd = Path.cwd()
+    try:
+        import os
+
+        os.chdir(tmp)
+        git("init", "-q", ".")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        (tmp / "crates/jack-core/src").mkdir(parents=True)
+        (tmp / "crates/jack-core/src/lib.rs").write_text("fn a() {}\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+
+        new_test = "a_promoted_childs_report_reaches_the_lead_on_its_next_turn"
+        with (tmp / "crates/jack-core/src/lib.rs").open("a") as fh:
+            fh.write(f"#[tokio::test]\nasync fn {new_test}() {{}}\n")
+        git("add", "-A")
+        git("commit", "-qm", "add a test")
+        base = git("rev-parse", "HEAD~1").strip()
+
+        # Fixture A: the #578 shape — crate never recompiled, new test absent from the trace.
+        stale = (
+            "2026-11-15T12:25:15Z 01O     Finished `test` profile in 0.49s\n"
+            "2026-11-15T12:28:57Z 01O test agents::tests::some_old_test ... ok\n"
+        )
+        (tmp / "a.log").write_text(stale)
+        problems = check(base, "a.log", "crates")
+        if not problems:
+            print("SELFTEST FAILED: accepted a stale run with an unexecuted new test")
+            return 1
+        if not any("STALE" in p and "jack-core" in p for p in problems):
+            print("SELFTEST FAILED: did not name the uncompiled changed crate")
+            return 1
+        if not any(new_test in p for p in problems):
+            print("SELFTEST FAILED: did not name the test that never ran")
+            return 1
+        print("self-test ok: rejects the #578 shape (stale crate + unexecuted new test)")
+
+        # Fixture B: same change, compiled and run -> accepted (no false red).
+        good = (
+            "2026-11-15T12:25:15Z 01E    Compiling jack-core v0.2.0 (/builds/x/crates/jack-core)\n"
+            f"2026-11-15T12:28:57Z 01O test agents::tests::{new_test} ... ok\n"
+        )
+        (tmp / "b.log").write_text(good)
+        if check(base, "b.log", "crates"):
+            print("SELFTEST FAILED: rejected a correct run (false red):")
+            for p in check(base, "b.log", "crates"):
+                print("   ", p)
+            return 1
+        print("self-test ok: accepts a compiled run that executed the new test")
+
+        # Fixture C: no diff base -> refused rather than silently green.
+        if not check("", "b.log", "crates"):
+            print("SELFTEST FAILED: accepted a run with no diff base")
+            return 1
+        print("self-test ok: refuses a run it cannot compare against a base")
+
+        # Fixture D: a cfg-gated arm must not be demanded (no false red) — whether it exists on
+        # both sides (committed into the base) or is newly added by this change.
+        (tmp / "crates/jack-core/src/gated.rs").write_text(
+            "#[cfg(feature = \"tui\")]\n#[test]\nfn only_behind_a_feature() {}\n"
+            "#[cfg(unix)]\n#[test]\nfn second_gated() {}\n"
+        )
+        git("add", "-A")
+        git("commit", "-qm", "add gated tests")
+        gated_base = git("rev-parse", "HEAD").strip()
+        with (tmp / "crates/jack-core/src/lib.rs").open("a") as fh:
+            fh.write("#[test]\nfn unrelated_addition() {}\n")
+        git("add", "-A")
+        git("commit", "-qm", "unrelated")
+        (tmp / "d.log").write_text(good + "2026-11-15T12:29:00Z 01O test unrelated_addition ... ok\n"
+                                   "2026-11-15T12:29:00Z 01E    Compiling jack-core v0.2.0 (/x)\n")
+        problems = check(gated_base, "d.log", "crates")
+        if any("only_behind_a_feature" in p or "second_gated" in p for p in problems):
+            print("SELFTEST FAILED: demanded a cfg-gated arm that exists on both sides")
+            return 1
+        print("self-test ok: does not demand arms that exist on both sides of the diff")
+        return 0
+    finally:
+        import os
+        import shutil
+
+        os.chdir(cwd)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--trace", default="target/test-trace.log")
+    ap.add_argument("--base", default="")
+    ap.add_argument("--sources", default="crates")
+    ap.add_argument("--test-cmd", default="")
+    ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    base = resolve_base(args.base)
+
+    if args.test_cmd:
+        Path(args.trace).parent.mkdir(parents=True, exist_ok=True)
+        # `pipefail` semantics: a red suite must not be laundered green by the tee.
+        with open(args.trace, "wb") as fh:
+            proc = subprocess.run(
+                ["bash", "-o", "pipefail", "-c", args.test_cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            )
+            fh.write(proc.stdout)
+            sys.stdout.buffer.write(proc.stdout)
+        if proc.returncode != 0:
+            return proc.returncode
+        problems = check(base, args.trace, args.sources)
+        if problems:
+            # Repair rather than merely report: drop the crates that should have recompiled.
+            for crate in changed_crates(base, args.sources):
+                print(f"integrity: repairing — cargo clean -p {crate}", flush=True)
+                subprocess.run(["cargo", "clean", "-p", crate], check=False)
+            with open(args.trace, "wb") as fh:
+                proc = subprocess.run(
+                    ["bash", "-o", "pipefail", "-c", args.test_cmd],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                fh.write(proc.stdout)
+                sys.stdout.buffer.write(proc.stdout)
+            if proc.returncode != 0:
+                return proc.returncode
+            problems = check(base, args.trace, args.sources)
+
+        if problems:
+            for p in problems:
+                print(p, file=sys.stderr)
+            print(
+                "integrity: refusing to call this run green (#578) — a green here would vouch for "
+                "tests that never executed",
+                file=sys.stderr,
+            )
+            return 1
+        print("integrity: every changed crate was recompiled and every added test reported a result")
+        return 0
+
+    problems = check(base, args.trace, args.sources)
+    for p in problems:
+        print(p, file=sys.stderr)
+    if problems and not args.report_only:
+        return 1
+    if not problems:
+        print("integrity: every changed crate was recompiled and every added test reported a result")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

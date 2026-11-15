@@ -1450,12 +1450,36 @@ test:
     # block rather than assumed: without it the pipeline's status is `tee`'s, and a red suite would
     # be laundered into a green job — the exact vacuous-pass shape this guard exists to stop.
     - |
-      set -o pipefail
-      # `target/` comes from a best-effort cache restore, so it may not exist yet on a cold runner;
-      # `tee` would then fail to open the file and pipefail would red the job on a missing directory,
-      # not on a test result.
-      mkdir -p target
-      cargo test --workspace --features jack-tui/tui 2>&1 | tee target/test-trace.log
+      # #578: the suite is run THROUGH the integrity gate, not before it. The gate runs the command,
+      # reads the trace, and refuses to call the run green unless (a) every crate whose sources
+      # changed was actually recompiled and (b) every test this change adds reported a result.
+      #
+      # Why this and not only a cache-key change: since 2026-11-13 the runner's /cache is a shared
+      # host directory, so a `target/` built from another branch's tree is restorable here. Cargo's
+      # freshness check is mtime-based and the cache is extracted AFTER the checkout (measured:
+      # checkout 12:21:17, "Successfully extracted cache" 12:22:58), so restored artifacts look
+      # newer than the sources and cargo does no work. Job 239340 ran 58 `agents::*` tests against
+      # a tree that defines 60 — another commit's binary — and merged green.
+      #
+      # A per-branch `target/` key would also close it, but it costs every new MR branch a COLD
+      # workspace build, which #309/#570 are actively cutting. The gate keeps the warm cache and
+      # repairs only the crates that should have recompiled (see `--test-cmd` in the script), so a
+      # stale restore costs one extra run instead of a full rebuild — and never a false green.
+      #
+      # The diff base: MR pipelines carry the branch point; a branch push carries the pre-push
+      # commit. `resolve_base()` in the gate falls back to fetching the base when a depth-20 clone
+      # does not carry it, so no GIT_DEPTH override is needed here.
+      #
+      # PROVE IT FIRES FIRST (§6.4.1): the self-test builds a throwaway repo, replays the #578 shape
+      # (changed crate never recompiled, new test absent from the trace) and REQUIRES the gate to
+      # reject it, then requires a compiled+executed run to be accepted. No compile, ~50 ms, and a
+      # guard that can only ever pass is a claim rather than a gate.
+      python3 ops/ci-test-integrity.py --self-test
+      python3 ops/ci-test-integrity.py \
+        --trace target/test-trace.log \
+        --sources crates \
+        --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}" \
+        --test-cmd "cargo test --workspace --features jack-tui/tui"
     # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
     # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
     # count below the floor — and PROVE the refusal fires, because a guard only ever seen to pass
