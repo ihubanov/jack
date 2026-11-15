@@ -2122,6 +2122,7 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-lines/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u7/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -2506,6 +2507,89 @@ tui-parity:
       print("U8-LINES CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
       print("U8-LINES RAW SUBMIT GRID (%d gutter row(s), one per message line):" % len(block))
       print("\n".join(block))' "$CI_PIPELINE_ID"
+    # --- #295/U7: the TASK-LIST capture. No existing chain can witness it: the greeting chain
+    # and the U6 chain make no `TodoWrite` call, and the U8 chains answer with reply TEXT. The
+    # task panel is fed from a call's ARGUMENTS (`capture_tasks`, crates/jack-tui/src/tui.rs) and
+    # drawn only while `task_list_open` is true, so witnessing it needs BOTH halves at once: the
+    # `--mock-tool TodoWrite` axis (a checklist carrying one item of each status) and the `key
+    # ctrl-t` step (the #295 keypress instrument). That pair is exactly what made this row
+    # `capture: DEFERRED`, and it is why this is a fourth chain rather than a fifth step folded
+    # into an existing one — a TodoWrite capture and a Read capture share no scenario, and
+    # `--diff` refuses to pair them.
+    #
+    # U7 grids must live in `conformance/fixtures/tui/capture-160x40-u7/`, never beside the U6 or
+    # U8 chains: each chain's slice diff selects its newest entry by name, so a task-list capture
+    # in another chain's directory would be picked as "the latest" and diffed against the wrong
+    # scenario — exit 2 with nothing wrong with the product.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_task_list_script.txt
+      --mock-tool TodoWrite --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7"'
+    # Same determinism precondition as every chain above: a U7 grid is evidence only once the same
+    # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so this
+    # pair can never silently compare against a `Read` capture.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_task_list_script.txt --mock-tool TodoWrite
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b" | tee /tmp/capture-repro-u7.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u7.txt;
+      grep -q "all 5 step(s) match at 160x40" /tmp/capture-repro-u7.txt'
+    # The capture witness, asserted on the RAW RECORDED GRID of the `key ctrl-t` STEP — not on the
+    # normalised file and not on the diff. Both exclusions are load-bearing for this row:
+    # `normalise()` drops blank rows and collapses a reply block, so the panel's box border and
+    # its per-item marks are not recoverable from it; and the diff only proves the two runs agree,
+    # which a binary that never drew the panel would satisfy perfectly.
+    #
+    # THE PANEL, NOT THE CONVERSATION, is what this step must show. The mutant that has to red is
+    # the pre-#295 defect: `key ctrl-t` doing nothing and the step capturing an ordinary chat
+    # frame. That is why the title/count, the three item anchors and the three DISTINCT status
+    # marks are all required, and why the composer prompt `❯` is required to be ABSENT — the panel
+    # owns the whole frame (`tui.rs:4409` returns before any chat row is painted), so `❯` on this
+    # grid means the keypress was ignored.
+    #
+    # THE `- |` BELOW IS LOAD-BEARING, for the same measured reason as the U6 block above: a `>-`
+    # folds every line into one python -c line, which turns a `#` inside the payload into a
+    # comment that swallows every statement after it.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,sys,os
+      d="artifacts/tui-capture-u7/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==5, m["script"]
+      assert m.get("mock_tool")=="TodoWrite", m.get("mock_tool")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      raw=d+"/key-ctrl-t.raw.txt"
+      assert os.path.exists(raw), "no key-ctrl-t.raw.txt sidecar: the panel frame was not written, so the task list cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "key-ctrl-t.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "key-ctrl-t.raw.txt is empty"
+      title=[r for r in rows if "task list" in r]
+      assert title, "no `task list` title row: the frame at the ctrl-t step is not the panel (the keypress did nothing)"
+      assert "task list \u00b7 3" in title[0], "the panel title does not carry the item count: " + repr(title[0][:64])
+      assert "\u276f" not in body, "the composer prompt is on screen while the panel is open: the panel owns the frame, so this frame is the conversation, not the list"
+      for anchor in ("TASK_ALPHA_DONE","TASK_BETA_NOW","TASK_GAMMA_NEXT"):
+          assert anchor in body, "the open task list is missing " + anchor
+      marks=[g for g in ("\u2714","\u25fc","\u25fb") if g in body]
+      assert len(marks)==3, "the panel shows %d of the 3 distinct status marks (\u2714 completed, \u25fc in_progress, \u25fb pending): %r" % (len(marks), marks)
+      assert len(body.encode("utf-8"))>want, "key-ctrl-t.raw.txt bytes do not exceed its characters: the grid was expected to carry box and status glyphs, so this is not the panel"
+      print("U7 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
+      print("U7 RAW ctrl-t GRID (task panel), %d row(s):" % len(rows))
+      print("\n".join(rows[:12]))' "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
@@ -2515,6 +2599,7 @@ tui-parity:
       - artifacts/tui-capture-u6/
       - artifacts/tui-capture-u8/
       - artifacts/tui-capture-u8-lines/
+      - artifacts/tui-capture-u7/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

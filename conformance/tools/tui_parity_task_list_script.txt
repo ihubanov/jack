@@ -1,0 +1,34 @@
+# TUI #295/U7 keystroke script — the model's TASK LIST, opened with `ctrl+t`.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A FOURTH SCRIPT: `tui_parity_script.txt` (greeting), `tui_parity_tool_result_script.txt`
+# (U6 tool row), `tui_parity_long_reply_script.txt` and `tui_parity_newline_reply_script.txt`
+# (U8) all end before any keypress beyond Ctrl-C, and none of them makes the model call
+# `TodoWrite`. The task panel is not a reply and not a tool RESULT: it is STATE captured from a
+# `TodoWrite` call's ARGUMENTS (`capture_tasks`, crates/jack-tui/src/tui.rs), drawn as a
+# full-frame view only while `task_list_open` is true, and reachable only by `ctrl+t`. Both halves
+# are needed together — `--mock-tool TodoWrite` supplies the list, `key ctrl-t` opens the panel —
+# which is exactly the pair that made this row `capture: DEFERRED` until now: the gate had no
+# `TodoWrite` axis, and (until #295's `key` step landed) no way to press the key at all.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-tool TodoWrite
+# --script conformance/tools/tui_parity_task_list_script.txt`. The mock answers the first model
+# call with a `TodoWrite` carrying three items — one `completed`, one `in_progress`, one `pending`
+# (`MOCK_TASK_ITEMS`) — and the next with the end-turn text. The capture's manifest then says
+# `mock_tool: "TodoWrite"`, and `--diff` refuses to pair it with a `Read` capture or a text-only
+# one, so a task-list grid can never be compared against a capture that had no list.
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `key ctrl-t` step the
+# frame is the PANEL, not the conversation — its title reads `task list · 3 · <key> to close`, and
+# the body carries all three items with three DISTINCT status marks (`✔` completed, `◼`
+# in_progress, `◻` pending). A conversation frame at this step means the key did nothing (the
+# pre-U7 defect); a title with the wrong count, a missing item, or three identical marks is also a
+# red. The composer is gone while the panel owns the frame, so `❯` must NOT appear at this step.
+#
+# Steps: paint -> type a prompt -> submit (the turn calls TodoWrite) -> ctrl-t (open the panel)
+#        -> ctrl-c (exit; the panel does not swallow it).
+paint
+type show me the task list
+submit
+key ctrl-t
+ctrl-c
