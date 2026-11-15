@@ -1099,7 +1099,7 @@ mod tests {
             1,
             "only the A chunk may be a candidate: {hits:?}"
         );
-        assert_eq!(hits[0].id, "a1");
+        assert_eq!(hits[0].id(), "a1");
     }
 
     /// #220 slice 4: BM25 statistics stay STORE-WIDE. Two eligible (session A) chunks have their
@@ -1123,7 +1123,7 @@ mod tests {
         let scoped = search_scoped(&s, None, "apple", 2, |c| session_of(c) == Some("A"));
         assert_eq!(scoped.len(), 2);
         assert_eq!(
-            scoped[0].id, "A2",
+            scoped[0].id(), "A2",
             "with store-wide stats A2 (long, high tf) outranks A1: {scoped:?}"
         );
 
@@ -1134,7 +1134,7 @@ mod tests {
         add_chunk(&mut only, mk_session("A2", &long_a2, "A")).unwrap();
         let local = search_scoped(&only, None, "apple", 2, |_| true);
         assert_eq!(
-            local[0].id, "A1",
+            local[0].id(), "A1",
             "the subset-local ranking would put A1 first: {local:?}"
         );
     }
