@@ -1238,6 +1238,14 @@ _FOOTER_MODE_KEY = "shift+\u21e5 mode"
 _RULE_CHAR = "\u2500"
 _RULE_MIN = 8                      # a rule, not a stray glyph in prose
 _HEADER_PREFIX = "jack \u00b7 "
+# #295/U8: the ANSWER GUTTER. An answer row opens with `│ ` (U+2502 then a space); a continuation
+# that restarts at column 0 is the defect the indent removes. The speaker row that opens an answer
+# block is `[jack]` — the engine, not the operator's `you ▸` prompt row — so the block is located
+# by that prefix and read forward as the FIRST CONTIGUOUS gutter run. Every committed 160x40
+# capture draws the answer block TWICE (two `[jack]` rows, two identical blocks), so a whole-file
+# count would red on a correct render; the first run is the one the message produced.
+_ANSWER_GUTTER = "\u2502 "
+_SPEAKER_JACK = "[jack]"
 
 
 def _is_rule_row(row):
@@ -1360,6 +1368,63 @@ def check_footer_names_mode(raw_rows):
     if not footer:
         return False, (f"no row carries the mode-cycle hint {_FOOTER_MODE_KEY!r}: the idle footer "
                        "must advertise the live key that makes the chip actionable")
+    return True, ""
+
+
+def check_answer_newline_indent(raw_rows, sentinels):
+    """Judge the RAW grid of a NEWLINE answer for U8's indent claim. Returns `(ok, reason)`.
+
+    U8's done-when splits the answer from tool activity and indents its wrap. The FOLD half is
+    judged on `MOCK_REPLY_LONG` (one paragraph, no interior newline); this is the other half — a
+    message with real newlines must render one answer row per logical line, each opening with the
+    answer gutter, rather than one row carrying everything or continuations flushing to column 0.
+
+    `sentinels` is the ordered per-line token list the mock actually served, read from
+    `MOCK_REPLY_LINES` by the caller rather than copied, so this rule cannot drift from the text.
+
+    Judged as independent properties so each failure names its own cause:
+      * a SINGLE gutter row carrying every sentinel is the renderer that DROPPED the message's
+        newlines — a distinct defect from an unindented continuation, and worth its own message;
+      * one row per logical line, each carrying its OWN sentinel in order;
+      * no row carrying a sentinel at column 0 — the flush-left shape the indent removes;
+      * an absent gutter run means the answer block was never drawn, so this capture cannot
+        witness the claim at all (a capture defect, not a renderer regression).
+    """
+    if not sentinels or len(sentinels) < 2:
+        return False, (f"the reply served {len(sentinels)} line(s): a one-line answer cannot witness "
+                       "an indent produced by a message newline")
+    speaker = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_JACK)]
+    if not speaker:
+        return False, (f"no {_SPEAKER_JACK!r} speaker row in the raw grid: the answer block was "
+                       "never drawn, so this capture cannot witness the newline indent")
+    block = []
+    for r in raw_rows[speaker[0] + 1:]:
+        if not r.startswith(_ANSWER_GUTTER):
+            break
+        block.append(r)
+    if not block:
+        return False, (f"no row after the first {_SPEAKER_JACK!r} row opens with the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: the answer was not drawn, so this capture cannot "
+                       "witness U8's indent")
+    carried = [tok for tok in sentinels if any(tok in row for row in block)]
+    if len(block) == 1 and len(carried) > 1:
+        return False, (f"ONE gutter row carries {len(carried)} sentinels ({', '.join(carried)}): "
+                       "the renderer dropped the message's interior newlines and drew the whole "
+                       "answer on one row, which is the defect U8's indent is about")
+    if len(block) != len(sentinels):
+        return False, (f"the answer occupies {len(block)} gutter row(s), expected exactly "
+                       f"{len(sentinels)} (one per logical line of the message): "
+                       f"{[r[:40] for r in block]!r}")
+    for n, (row, tok) in enumerate(zip(block, sentinels)):
+        if tok not in row:
+            return False, (f"gutter row {n} does not carry its own sentinel {tok!r}: "
+                           f"{row[:48]!r}")
+    flush = [r for r in raw_rows
+             if r.strip() and not r.startswith(_ANSWER_GUTTER)
+             and any(t in r for t in sentinels)]
+    if flush:
+        return False, ("a reply row starts at column 0 instead of under the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: {[r[:48] for r in flush]!r}")
     return True, ""
 
 
@@ -2433,6 +2498,75 @@ def self_test():
                 bad("a lone U+2500 in prose must not read as a fused rule")
         except NameError:
             bad("check_header_not_fused is not defined")
+        # ── #295/U8: one answer row per logical line, each under the gutter ───────────────────
+        # The POSITIVE shape is the committed grid's: a `[jack]` speaker row, then one gutter row
+        # per sentinel. `MOCK_REPLY_LINES` is read for the sentinels rather than pasted, exactly as
+        # the CI witness does, so the arm cannot drift from the text the mock serves.
+        nl_sentinels = [ln.strip().rstrip(".").strip()
+                        for ln in MOCK_REPLY_LINES.split("\n") if ln.strip()]
+        u8_ok = (
+            ["", _SPEAKER_JACK + " 00:00:00Z"]
+            + [_ANSWER_GUTTER + tok + "." for tok in nl_sentinels]
+            + ["", "\u276f "]
+        )
+        try:
+            rc, why = check_answer_newline_indent(u8_ok, nl_sentinels)
+            if rc:
+                ok("the newline rule ACCEPTS one gutter row per logical line")
+            else:
+                bad(f"a correctly indented newline answer must pass the rule: {why}")
+        except NameError:
+            bad("check_answer_newline_indent is not defined")
+        # Each negative arm isolates ONE shape, so a rule that only counted rows, or only looked
+        # for the gutter, is caught by the arm it ignores. The merged-row arm is the one that
+        # matters most: dropping the message's newlines is a DIFFERENT defect from an unindented
+        # continuation, and it must report itself as such rather than as a row count mismatch.
+        for name, rows in (
+            ("every line merged onto one gutter row",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + " ".join(t + "." for t in nl_sentinels), "", "\u276f "]),
+            ("a continuation flushed to column 0",
+             ["", _SPEAKER_JACK + " 00:00:00Z",
+              _ANSWER_GUTTER + nl_sentinels[0] + ".",
+              nl_sentinels[1] + ".", "", "\u276f "]),
+            ("no answer block at all",
+             ["", _SPEAKER_JACK + " 00:00:00Z", "", "\u276f "]),
+        ):
+            try:
+                if not check_answer_newline_indent(rows, nl_sentinels)[0]:
+                    ok(f"the newline rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_answer_newline_indent is not defined")
+        # The merged-row arm must be DISTINGUISHABLE from a row-count mismatch: the two send a
+        # reader to different places (renderer dropped newlines vs. a row per line went missing).
+        try:
+            _, merged_why = check_answer_newline_indent(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + " ".join(t + "." for t in nl_sentinels), "", "\u276f "],
+                nl_sentinels)
+            _, flush_why = check_answer_newline_indent(
+                ["", _SPEAKER_JACK + " 00:00:00Z",
+                 _ANSWER_GUTTER + nl_sentinels[0] + ".",
+                 nl_sentinels[1] + ".", "", "\u276f "],
+                nl_sentinels)
+            if "dropped the message's interior newlines" in merged_why \
+                    and "dropped the message's interior newlines" not in flush_why:
+                ok("the newline rule tells a dropped newline from a flush-left continuation")
+            else:
+                bad(f"merged-row and flush-left reasons must differ: {merged_why!r} vs "
+                    f"{flush_why!r}")
+        except NameError:
+            bad("check_answer_newline_indent is not defined")
+        try:
+            rc, why = check_answer_newline_indent(u8_ok, ["ONLYLINE"])
+            if not rc:
+                ok("the newline rule refuses a one-line reply (it cannot witness an indent)")
+            else:
+                bad("a one-line reply must not pass a newline-indent rule")
+        except NameError:
+            bad("check_answer_newline_indent is not defined")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
