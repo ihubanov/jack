@@ -1639,9 +1639,49 @@ msrv-floor:
     - cargo build -p jack-tools   --features webfetch
     - cargo build -p jack-tools   --features grep-tool
     - cargo build -p jack-mcp     --features remote-transport          # the `mcp-remote` set
-    # ... and ALL SEVEN sets TESTED plainly at the floor (README: "each set is also cargo tested at
-    # the floor"), so a floor-incompatible TEST-ONLY dep cannot slip through — including for the
-    # DEFAULT build and the `live-transport` set that caused #111 (#125):
+    # ... and ALL SEVEN sets' TEST TARGETS COMPILED at the floor. On an MR pipeline that compile is
+    # the whole proof this job owes; the EXECUTION runs on every non-MR pipeline (default branch,
+    # tags, schedules). See the `MSRV_TEST_MODE` note below for the measurement behind that split.
+    #
+    # `--no-run` and not a bare `cargo build`: the floor hazard #125 is a TEST-ONLY dependency whose
+    # own `rust-version` exceeds 1.86. That dep is a `[dev-dependencies]` edge, so it is resolved and
+    # linked only when the test target is built — `cargo build` would not see it at all and the guard
+    # would silently decay. Compiling the test target keeps the guard; executing it does not add to it.
+    - cargo test --no-run -p jack-cli                                  # default
+    - cargo test --no-run -p jack-cli     --features live-transport
+    - cargo test --no-run -p jack-cli     --features tui
+    - cargo test --no-run -p jack-sandbox --features linux-sandbox
+    - cargo test --no-run -p jack-tools   --features webfetch
+    - cargo test --no-run -p jack-tools   --features grep-tool
+    - cargo test --no-run -p jack-mcp     --features remote-transport
+    # MSRV_TEST_MODE (#309): EXECUTE the seven suites on every pipeline EXCEPT a merge request.
+    #
+    # Measured on job 234711 / pipeline 10053 (33.11 min, green). The seven `cargo build`s took
+    # 1.41 min total; the seven `cargo test`s took 21.58 min, of which the compile was ~26s and the
+    # rest was EXECUTION. The cause is that `cargo test -p jack-cli` runs all 39 test binaries in
+    # full on each of its three feature invocations — 444, then 616, then 793 tests (1,853 test runs,
+    # 219.7 / 254.6 / 758.0 s), overwhelmingly the same binaries re-run for the same source. The
+    # suite's verdict is a property of the TREE, so an MR that re-executes it at 1.86 is re-answering
+    # a question the merged tree answers again on main moments later — while every MR author waits.
+    #
+    # What is NOT dropped: the floor itself. All seven sets build at 1.85-refusing 1.86 on every
+    # pipeline, and their test targets compile at 1.86 on every pipeline. What MR pipelines stop
+    # paying for is re-RUNNING a suite already run at the floor on the merged tree.
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        echo "MSRV_TEST_MODE=compile — merge-request pipeline."
+        echo "PROVED here: all seven sets build at rustc 1.86, and their test targets COMPILE at 1.86"
+        echo "            (so a floor-incompatible TEST-ONLY dep still fails this job)."
+        echo "NOT PROVED here: that the seven suites PASS at 1.86. That is proved on the merged tree by"
+        echo "            the default-branch and tag arms of this same job, which do execute them."
+      else
+        echo "MSRV_TEST_MODE=execute — non-MR pipeline ($CI_PIPELINE_SOURCE)."
+        echo "PROVED here: all seven sets build AND their suites execute at rustc 1.86."
+      fi
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        exit 0
+      fi
     - cargo test  -p jack-cli                                          # default
     - cargo test  -p jack-cli     --features live-transport
     - cargo test  -p jack-cli     --features tui
