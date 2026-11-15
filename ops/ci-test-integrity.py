@@ -107,13 +107,43 @@ def changed_crates(files: list[str], root: str) -> list[str]:
     return sorted(crates)
 
 
-def added_tests(base: str, files: list[str]) -> set[str]:
-    """Test fns this change introduces: names at HEAD that the base tree did not have."""
-    added: set[str] = set()
+MOD_DECL = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
+
+
+def added_tests(base: str, files: list[str]) -> dict[str, str]:
+    """Test fns this change introduces, as `name -> file`: names at HEAD the base did not have."""
+    added: dict[str, str] = {}
     for path in files:
         here = test_names_in_source(Path(path).read_text(errors="replace")) if Path(path).is_file() else set()
-        added |= here - test_names_at(base, path)
+        for name in here - test_names_at(base, path):
+            added[name] = path
     return added
+
+
+def gated_modules(crate_root: Path) -> set[str]:
+    """Module names a crate declares behind `#[cfg(...)]` — e.g. `#[cfg(feature = "tui")]
+    mod worktree_tools;` in main.rs.
+
+    Such a module's file is compiled ONLY when the feature set includes it. The `test` job runs
+    `--features jack-tui/tui`, which does not turn on `jack-cli/live-transport` (jack-cli's default
+    features are empty), so `src/subagents.rs` never compiles there — measured on job 239340:
+    zero `subagents` lines in the whole trace. Demanding its tests run would red every MR that
+    touches `crates/`, which is the false red this function exists to prevent (#578).
+    """
+    gated: set[str] = set()
+    for root in ("lib.rs", "main.rs"):
+        f = crate_root / "src" / root
+        if not f.is_file():
+            continue
+        lines = f.read_text(errors="replace").splitlines()
+        for i, line in enumerate(lines):
+            decl = MOD_DECL.match(line)
+            if not decl:
+                continue
+            window = [w.strip() for w in lines[max(0, i - 3) : i]]
+            if any(w.startswith("#[cfg(") or w.startswith("#[cfg!") for w in window):
+                gated.add(decl.group(1))
+    return gated
 
 
 def compiled_crates(trace: str) -> set[str]:
@@ -180,11 +210,30 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
             )
 
     ran = ran_tests(trace)
-    for name in sorted(added_tests(base, files)):
-        if name not in ran:
-            problems.append(
-                f"integrity: NOT RUN — '{name}' is defined by this change but reported no result line"
-            )
+    skipped: list[str] = []
+    for name, path in sorted(added_tests(base, files).items()):
+        if name in ran:
+            continue
+        # A test in a `#[cfg(...)]` module this job did not compile CANNOT ran here. Demanding it
+        # would red every MR (see `gated_modules`); say so instead of either passing silently or
+        # failing. `subagents` is the live case: `--features jack-tui/tui` does not enable
+        # `jack-cli/live-transport`, so `src/subagents.rs` is absent from job 239340's trace.
+        parts = Path(path).parts
+        crate = parts[1] if len(parts) > 1 else ""
+        module = Path(path).stem
+        if module in gated_modules(Path(root) / crate):
+            skipped.append(f"{name} ({crate}/{path.split('src/', 1)[-1]})")
+            continue
+        problems.append(
+            f"integrity: NOT RUN — '{name}' is defined by this change but reported no result line"
+        )
+
+    for entry in skipped:
+        print(
+            f"integrity: not gated — '{entry}' lives behind a #[cfg] module this job's feature set "
+            "does not compile; it is unproven here, not wrong",
+            file=sys.stderr,
+        )
     return problems
 
 
@@ -268,6 +317,34 @@ def self_test() -> int:
             print("SELFTEST FAILED: demanded a cfg-gated arm that exists on both sides")
             return 1
         print("self-test ok: does not demand arms that exist on both sides of the diff")
+
+        # Fixture F: a test in a `#[cfg(feature = ...)]` MODULE this job does not compile must be
+        # reported as unproven, not failed. This is the live case — `mod subagents` in
+        # jack-cli/main.rs is behind `live-transport`, the test job enables only `jack-tui/tui`,
+        # and job 239340's trace has no `subagents` line at all. Demanding it would red every MR.
+        (tmp / "crates/jack-cli/src").mkdir(parents=True)
+        (tmp / "crates/jack-cli/src/main.rs").write_text(
+            "#[cfg(feature = \"live-transport\")]\nmod behind_a_feature;\nmod plain;\n"
+        )
+        (tmp / "crates/jack-cli/src/behind_a_feature.rs").write_text(
+            "#[test]\nfn only_in_the_gated_module() {}\n"
+        )
+        git("add", "-A")
+        git("commit", "-qm", "base for the gated-module case")
+        feature_base = git("rev-parse", "HEAD").strip()
+        with (tmp / "crates/jack-cli/src/behind_a_feature.rs").open("a") as fh:
+            fh.write("#[test]\nfn added_behind_the_feature() {}\n")
+        git("add", "-A")
+        git("commit", "-qm", "add a gated test")
+        (tmp / "f.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O test plain::tests::something ... ok\n"
+        )
+        problems = check(feature_base, "f.log", "crates")
+        if any("added_behind_the_feature" in p for p in problems):
+            print("SELFTEST FAILED: demanded a test from a module the job never compiled")
+            return 1
+        print("self-test ok: reports a test behind an uncompiled #[cfg] module as unproven")
 
         # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
         # are violations of a change set, so an empty-or-unavailable change set passes them
