@@ -112,7 +112,9 @@ fn a_query_never_hits_another_models_vector() {
          namespace): {ids_a:?}"
     );
     assert!(
-        hits_a.iter().all(|c| c.chunk.model.as_deref() == Some(MODEL_A)),
+        hits_a
+            .iter()
+            .all(|c| c.chunk.model.as_deref() == Some(MODEL_A)),
         "every returned chunk must belong to the queried namespace"
     );
 
