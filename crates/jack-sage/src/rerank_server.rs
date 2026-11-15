@@ -113,6 +113,23 @@ pub const READY_GRACE: Duration = Duration::from_secs(3);
 /// Poll interval while waiting for readiness.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How many times a spawn is retried on a fresh port when the child dies before answering.
+///
+/// `free_port` releases the port it probed before the child can bind it, so a concurrent process
+/// can take it inside that window (#575). Retrying on a new port is the only fix that does not
+/// require holding the port across the child's `bind`.
+const PORT_COLLISION_RETRIES: u32 = 3;
+
+/// Whether a readiness failure is the loopback-port collision of #575 rather than a real fatal.
+///
+/// The signature is a child that exited BEFORE answering anything at all: its `bind` failed because
+/// another process held the port `free_port` had just released. A genuine failure — wrong dialect,
+/// missing binary, an engine that answered and then exceeded the budget — never looks like this, so
+/// this predicate cannot absorb a real rejection.
+fn is_port_collision(reason: &str) -> bool {
+    reason.starts_with("the reranker server exited before answering the probe")
+}
+
 /// Layers offloaded for the GPU tier (all of them), mirroring the embedder's profile and the
 /// operator's measured MX130 run.
 pub const GPU_LAYERS: &str = "99";
@@ -880,9 +897,32 @@ impl WarmingRerank {
                 "the reranker child was already taken".to_string(),
             ));
         };
-        if let Err(reason) = wait_ready(&mut child, &self.url, probe, timeout) {
-            kill_and_reap(&mut child);
-            return Err(FinishError::Fatal(reason));
+        // #575: `free_port` hands the port back before the child binds it, so a concurrent test or
+        // process can take it in that window and the child exits having answered nothing. That is
+        // not a verdict on the engine, so retry on a fresh port. The predicate only matches a child
+        // that died before answering, so a genuine rejection — a wrong dialect, a missing binary,
+        // an engine that answered and then missed the budget — is never retried.
+        let mut collisions = 0_u32;
+        loop {
+            match wait_ready(&mut child, &self.url, probe, timeout) {
+                Ok(()) => break,
+                Err(reason) => {
+                    let recoverable =
+                        is_port_collision(&reason) && collisions < PORT_COLLISION_RETRIES;
+                    kill_and_reap(&mut child);
+                    if !recoverable {
+                        return Err(FinishError::Fatal(reason));
+                    }
+                    collisions += 1;
+                    self.spawn_current().map_err(FinishError::Fatal)?;
+                    let Some(next) = self.child.take() else {
+                        return Err(FinishError::Fatal(
+                            "the reranker child was already taken".to_string(),
+                        ));
+                    };
+                    child = next;
+                }
+            }
         }
         let startup = self.started.elapsed();
         let warm_started = Instant::now();
@@ -932,6 +972,10 @@ impl WarmingRerank {
     ) -> TryFinish {
         let deadline = Instant::now() + grace;
         let mut rejected: Vec<String> = Vec::new();
+        // #575: same port-collision retry as the blocking path. A child that died before answering
+        // anything lost the `free_port` race, not the placement, so respawn on a fresh port instead
+        // of reporting a fatal the caller would surface as a real rejection.
+        let mut collisions = 0_u32;
         loop {
             let Some(mut child) = self.child.take() else {
                 return TryFinish::Ready(Err("the reranker child was already taken".to_string()));
@@ -939,8 +983,17 @@ impl WarmingRerank {
             match wait_ready_until(&mut child, &self.url, probe, deadline) {
                 Readiness::Ready => {}
                 Readiness::Fatal(reason) => {
+                    let recoverable =
+                        is_port_collision(&reason) && collisions < PORT_COLLISION_RETRIES;
                     kill_and_reap(&mut child);
-                    return TryFinish::Ready(Err(reason));
+                    if !recoverable {
+                        return TryFinish::Ready(Err(reason));
+                    }
+                    collisions += 1;
+                    if let Err(reason) = self.spawn_current() {
+                        return TryFinish::Ready(Err(reason));
+                    }
+                    continue;
                 }
                 Readiness::TimedOut(_) => {
                     self.child = Some(child);
@@ -2146,6 +2199,163 @@ while True:
             started.elapsed() < Duration::from_secs(5),
             "an exited child must not burn the readiness window"
         );
+    }
+
+    /// #575: `free_port` releases the port before the child can bind it, so a concurrent process
+    /// can take it and the child dies having answered nothing. That is a lost race, not a verdict
+    /// on the engine, and it must be retried on a fresh port.
+    ///
+    /// The fake engine fails exactly the way a lost port race does — it exits 1 on its FIRST launch
+    /// and binds normally afterwards — so the retry is exercised deterministically instead of
+    /// depending on winning a real race against another process.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_dies_before_answering_is_retried_on_a_fresh_port() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_scratch("port-collision");
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = dir.join("llama-server");
+        let marker = dir.join("first-launch-done");
+        let marker_lit = format!("\"{}\"", marker.display());
+        let body = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+if not os.path.exists(MARKER):
+    open(MARKER, "w").close()
+    sys.exit(1)
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+while True:
+    c, _ = s.accept()
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = c.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            length = int(v.strip() or 0)
+    body = rest
+    while len(body) < length:
+        chunk = c.recv(length - len(body))
+        if not chunk:
+            break
+        body += chunk
+    try:
+        count = len(json.loads(body.decode()).get("documents", []))
+    except Exception:
+        count = 2
+    scores = [{"index": i, "relevance_score": (-0.083 if i == 0 else -10.64)}
+              for i in range(count)]
+    payload = json.dumps({"results": scores}).encode()
+    c.sendall(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+               "Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload)).encode() + payload)
+    c.close()
+"#
+        .replace("MARKER", &marker_lit);
+        std::fs::write(&engine, body).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gguf = dir.join("bge.gguf");
+        std::fs::write(&gguf, b"g").unwrap();
+        let loc = RerankLocation {
+            bin: engine.clone(),
+            cuda_bin: None,
+            gpu_bin: None,
+            cpu_bin: Some(engine),
+            gguf,
+            ollama_dir: None,
+        };
+        let log = dir.join("jack-rerankd.log");
+        let warming = WarmingRerank::spawn_first(&loc, EmbedTier::Cpu, None, None, &log)
+            .expect("the engine spawns");
+        let server = warming
+            .finish_best(
+                &HttpRerankProbe,
+                Duration::from_secs(20),
+                Duration::from_secs(10),
+                |_| {},
+            )
+            .expect("a child that lost the port race must be retried, not reported as a failure");
+        assert!(
+            marker.exists(),
+            "the first launch must be the one that died before answering"
+        );
+        let _ = server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #575, the proof the issue asks for: the over-budget placement decides the SAME way for many
+    /// CONCURRENT placements, so a false red under CI load cannot come from this path.
+    ///
+    /// Concurrency is the point, not a flourish. The flake was a lost `free_port` race, so a
+    /// sequential loop would never exercise the failure mode: it would pass on the broken code too.
+    /// These threads place engines at the same time, which is exactly the contention that made the
+    /// real suite flake, and every one of them must still reject the over-budget engine and accept
+    /// the fast one.
+    ///
+    /// The slow engine is 1000 ms against a 500 ms budget and the fast one is 0 ms. That 2x gap is
+    /// deliberate: a tighter budget would let load jitter decide a verdict here, reintroducing the
+    /// very flake this test exists to disprove.
+    #[cfg(unix)]
+    #[test]
+    fn the_budget_placement_is_stable_under_concurrent_runs() {
+        let dir = unique_scratch("budget-stress");
+        let slow = fake_rerank_engine(&dir.join("cuda"), 1_000);
+        let fast = fake_rerank_engine(&dir.join("vulkan"), 0);
+        let gguf = dir.join("bge.gguf");
+        std::fs::write(&gguf, b"g").unwrap();
+        let log = dir.join("jack-rerankd.log");
+        let loc = RerankLocation {
+            bin: slow.clone(),
+            cuda_bin: Some(slow),
+            gpu_bin: Some(fast),
+            cpu_bin: None,
+            gguf,
+            ollama_dir: None,
+        };
+        const THREADS: usize = 4;
+        const RUNS: usize = 3;
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let loc = &loc;
+                let log = &log;
+                scope.spawn(move || {
+                    for run in 0..RUNS {
+                        place_one(loc, log)
+                            .unwrap_or_else(|err| panic!("thread {thread} run {run}: {err}"));
+                    }
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One placement that must reject the over-budget CUDA engine and serve from the fast one.
+    ///
+    /// `Err` carries the reason, so the caller can name the thread and run it happened in.
+    #[cfg(unix)]
+    fn place_one(loc: &RerankLocation, log: &Path) -> Result<(), String> {
+        let warming = WarmingRerank::spawn_first(loc, EmbedTier::Gpu, Some("cuda_v12"), None, log)
+            .map_err(|e| format!("the slow engine must spawn: {e}"))?;
+        let server = warming.finish_best(
+            &HttpRerankProbe,
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            |_| {},
+        )?;
+        let engine = server.engine().to_string();
+        let _ = server.stop();
+        if engine != "vulkan" {
+            return Err(format!("expected vulkan to win, got {engine}"));
+        }
+        Ok(())
     }
 
     /// The manual save is the only supported way to write `reranker_managed=0`; it lives behind the
