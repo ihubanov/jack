@@ -2758,21 +2758,12 @@ tui-parity:
       assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
       rows=body.splitlines()
       assert rows, "submit.raw.txt is empty"
-      speaker=[i for i,r in enumerate(rows) if r.startswith("[jack]")]
-      assert speaker, "no [jack] speaker row in the RAW submit grid"
-      block=[]
-      for r in rows[speaker[0]+1:]:
-          if not r.startswith("\u2502 "): break
-          block.append(r)
-      assert len(block)==len(sentinels), "the answer after the first [jack] row occupies %d gutter row(s), expected exactly %d (one per line of the message): %r" % (len(block), len(sentinels), [r[:40] for r in block])
-      for n,(row,tok) in enumerate(zip(block,sentinels)):
-          assert tok in row, "gutter row %d does not carry its own sentinel %r: %r" % (n, tok, row[:48])
-      flush=[r for r in rows if r.strip() and not r.startswith("\u2502 ") and any(t in r for t in sentinels)]
-      assert not flush, "a reply row starts at column 0 instead of under the answer gutter: " + repr([r[:48] for r in flush])
+      rc,why=gate.check_answer_newline_indent(rows, sentinels)
+      assert rc, "the newline answer fails the U8 indent rule: " + why
       assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry the gutter glyph, so this is not the reply block"
+      print("U8 NEWLINE INDENT OK: one row per logical line, each under the gutter")
       print("U8-LINES CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])
-      print("U8-LINES RAW SUBMIT GRID (%d gutter row(s), one per message line):" % len(block))
-      print("\n".join(block))' "$CI_PIPELINE_ID"
+      print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
     # --- #295/U7: the TASK-LIST capture. No existing chain can witness it: the greeting chain
     # and the U6 chain make no `TodoWrite` call, and the U8 chains answer with reply TEXT. The
     # task panel is fed from a call's ARGUMENTS (`capture_tasks`, crates/jack-tui/src/tui.rs) and
