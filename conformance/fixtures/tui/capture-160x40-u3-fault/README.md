@@ -70,14 +70,20 @@ successful one as a before/after.
 
 The measuring instrument, the judge (`check_fail_reason`, self-tested by
 `tui_parity_gate.py --self-test`) and the CI record/re-record/diff/witness steps all land with this
-chain. **No numeric entry is committed here yet**: a capture must carry real CI provenance (pipeline,
-job, sha) to be evidence, so the `tui-parity` job records it and the entry is committed from that
-job's artifact — the same path the `u8-lines` entry took.
+chain. **The first numeric entry is committed here**: `008-main-g6789801c/`, recorded by the
+`tui-parity` job of pipeline 10230 (job 242955, sha `6789801ca91c22cb3e3c520d45617d4469c8e1d0`) and
+committed from that job's artifact rather than hand-written — the same path the `u8-lines` entry
+took. Its manifest carries that pipeline/job/sha in `capture_label`, and its grid is a real 160×40
+pty frame (6439 characters: 160×40 rows joined, no trailing terminator).
 
-Until the first CI record this chain holds only this README, and the `tui-parity` witness **fails
-closed** (no `submit.raw.txt`). That red is intended and is stated here so it cannot be mistaken for
-a pass: no grid was hand-written, because only the job's own artifact can carry the provenance an
-entry needs.
+The entry is named after the commit the recording binary was built from, so a reader can trace the
+grid back to the tree that produced it. Pipeline 10230 ran on that MR's head
+(`refs/merge-requests/1479/head`), which is the provenance every landed entry in the sibling chains
+carries — `u8-lines` came from pipeline 10095, `u1` from 10124, `u7` from 10080, all MR-head
+pipelines.
+
+`check_fail_reason` accepts this grid (`(True, '')`), so the chain's claim is now witnessed by a
+committed artifact rather than by its absence.
 
 ## What the judge can and cannot see
 
