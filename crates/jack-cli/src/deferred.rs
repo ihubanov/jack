@@ -60,13 +60,17 @@ impl DeferredSelector {
     /// Stage 1 starts as token overlap until [`DeferredSelector::with_embedder`] supplies the
     /// semantic ranker — an unconfigured endpoint keeps the coarser instrument, never nothing.
     #[must_use]
-    pub fn from_definitions(defs: &[ToolDefinition]) -> Self {
+    pub fn with_eager(defs: &[ToolDefinition], extra_eager: &[&str]) -> Self {
         let pool: Vec<DeferredTool> = defs
             .iter()
             .map(|def| DeferredTool::from_parts(&def.name, &def.description, &def.input_schema))
             .collect();
+        let mut policy = DeferredPolicy::default();
+        for name in extra_eager {
+            policy.eager.insert((*name).to_string());
+        }
         Self {
-            state: DeferredState::new(DeferredPolicy::default(), Arc::new(TokenOverlap), pool),
+            state: DeferredState::new(policy, Arc::new(TokenOverlap), pool),
             gate: None,
             embedder: None,
             live_rosters: std::sync::Mutex::new(Vec::new()),
@@ -203,7 +207,7 @@ fn preload_line(out: &ToolSelection, stub_count: usize) -> String {
 /// all advertise the loader from the same construction (the #216 rule).
 #[must_use]
 pub fn arm(set: &mut ToolSet, defs: &[ToolDefinition]) -> Arc<DeferredSelector> {
-    arm_with_embedder(set, defs, judge_gate_from_env(), embedder_from_env())
+    arm_with_embedder(set, defs, judge_gate_from_env(), embedder_from_env(), &[])
 }
 
 /// #443: the same wiring over the **session's shared judge**, so the deferred stage-2 gate holds the
@@ -223,7 +227,42 @@ pub fn arm_shared(
         defs,
         Some(Arc::new(JudgeGate { transport: judge })),
         embedder_from_env(),
+        &[],
     )
+}
+
+/// #577: arm a **spawned child's** selector, forcing the report contract (`Brief`) to be eager on
+/// that child's surface.
+///
+/// A child's report is part of the handoff, so the tool that produces it must be callable on the
+/// child's FIRST request. `DeferredState::new` pools every name the policy does not mark eager and
+/// then filters the request by `loaded`, so a pooled `Brief` would be advertised as a stub and the
+/// child's first call would be refused with a "load it and retry" hint. It is NOT added to the
+/// global `EAGER_CORE`: that set is the lead's surface and is pinned against the recorded capture.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn arm_child(
+    set: &mut ToolSet,
+    defs: &[ToolDefinition],
+    judge: Option<Arc<dyn JudgeTransport>>,
+) -> Arc<DeferredSelector> {
+    let extra = [jack_tools::BRIEF_TOOL_NAME];
+    match judge {
+        Some(judge) => arm_with_embedder(
+            set,
+            defs,
+            Some(Arc::new(JudgeGate { transport: judge })),
+            embedder_from_env(),
+            &extra,
+        ),
+        None => arm_with_embedder(
+            set,
+            defs,
+            judge_gate_from_env(),
+            embedder_from_env(),
+            &extra,
+        ),
+    }
 }
 
 /// The same wiring with an injected gate — the seam the unit tests drive without a judge.
@@ -244,7 +283,7 @@ fn arm_with(
     defs: &[ToolDefinition],
     gate: Option<Arc<dyn Gate>>,
 ) -> Arc<DeferredSelector> {
-    arm_with_embedder(set, defs, gate, None)
+    arm_with_embedder(set, defs, gate, None, &[])
 }
 
 /// The same wiring with the stage-1 ranker injected too — the seam the tests drive to prove the
@@ -256,9 +295,10 @@ fn arm_with_embedder(
     defs: &[ToolDefinition],
     gate: Option<Arc<dyn Gate>>,
     embedder: Option<Arc<dyn Embedder>>,
+    extra_eager: &[&str],
 ) -> Arc<DeferredSelector> {
     let selector = Arc::new(
-        DeferredSelector::from_definitions(defs)
+        DeferredSelector::with_eager(defs, extra_eager)
             .with_gate(gate.clone())
             .with_embedder(embedder.clone()),
     );
@@ -1389,7 +1429,7 @@ mod tests {
     async fn the_turn_start_preload_ranks_by_the_embedder_not_only_by_tokens() {
         let mut semantic = tool_set();
         let embedder: Arc<dyn Embedder> = Arc::new(DirectionEmbedder);
-        let ranked = arm_with_embedder(&mut semantic, &defs(), None, Some(embedder));
+        let ranked = arm_with_embedder(&mut semantic, &defs(), None, Some(embedder), &[]);
         let semantic_turn = ranked.begin_turn(1, "zzz qqq").await;
         assert!(
             semantic_turn.is_loaded("pdf_merge"),
@@ -1435,7 +1475,7 @@ mod live_roster_tests {
             def("Read"),
             def("mcp__squire__select_platform"),
         ];
-        let selector = DeferredSelector::from_definitions(&base);
+        let selector = DeferredSelector::with_eager(&base, &[]);
         let before = selector.state().loaded();
 
         let added = selector.widen_with(&[
@@ -1479,7 +1519,7 @@ mod live_roster_tests {
             }
         }
 
-        let selector = DeferredSelector::from_definitions(&[def("Bash"), def("Read")]);
+        let selector = DeferredSelector::with_eager(&[def("Bash"), def("Read")], &[]);
         selector.with_live_roster(Arc::new(NotYet));
         let before = selector.state().loaded();
         let _ = selector.begin_turn(1, "anything").await;

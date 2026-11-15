@@ -332,6 +332,7 @@ impl MonitorSink for MonitorRelay {
             // closes the watch. Folding a window as `completed` told the lead the job was over
             // while the script was still printing.
             terminal: event.exit.is_some(),
+            brief: None,
         });
         // #552: `deposit=` — the stretch between "the report is queued" and "the driver is told"
         // was the one silent part of this path, so a lane that sat until it was nudged left no

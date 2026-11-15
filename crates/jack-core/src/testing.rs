@@ -151,6 +151,23 @@ impl StubToolRunner {
             },
         }
     }
+
+    /// A runner that reports a successful result carrying a **structured outcome** (#577).
+    ///
+    /// This is the shape `turn::tool_output` produces for `Outcome::Ok { data }`: the tool's own
+    /// object rides in `ToolOutput::outcome`, beside a human-readable `content`. It exists so a
+    /// test can prove a value reaches the loop's typed path rather than only its prose.
+    pub fn returning_outcome(content: impl Into<String>, outcome: serde_json::Value) -> Self {
+        Self {
+            output: ToolOutput {
+                content: content.into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: Some(outcome),
+            },
+        }
+    }
 }
 
 #[async_trait]

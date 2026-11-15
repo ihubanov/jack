@@ -794,6 +794,7 @@ impl ToolRunner for ChildMessageRunner {
             bound_note: None,
             is_error: false,
             terminal: false,
+            brief: None,
         });
         ToolOutput {
             content: format!("message delivered to {name}"),
