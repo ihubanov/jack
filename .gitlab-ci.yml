@@ -27,8 +27,9 @@ variables:
 
 # #206 stage 1 — the OpenAI-compatible wire capture harness. `local:` include (job-only file) keeps
 # this single-writer file's diff to one line and lets the job inherit `default:` rather than
-# re-declaring it. The job fires only on a change to the capture INPUTS (its rules anchor), never on
-# a fixture commit.
+# re-declaring it. The job is DELIBERATELY RARE — a capture runs on a schedule, on an input change,
+# or on demand, never on every MR; `ci/openai-obs.yml` carries the measured reasoning and the four
+# rules. The `INCLUDING` file stays a one-liner: those rules live there, not here.
 include:
   - local: ci/openai-obs.yml
 
