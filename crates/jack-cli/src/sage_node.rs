@@ -2181,9 +2181,10 @@ pub(crate) fn ensure() -> Result<String, String> {
             None
         };
         let rerank_target = jack_rerank.as_ref().map(PlannedRerank::target);
-        // #451: the rerank pool cap follows the device tier this run measured (GPU → full ask,
+        // #451: the rerank pool cap follows the RERANKER's placement tier (GPU → full ask,
         // otherwise the CPU bound). SAGE reads it once at boot, so it is fixed when we spawn.
-        let rerank_max_candidates = rerank_max_candidates_for(embed_record.as_ref());
+        let rerank_max_candidates =
+            rerank_max_candidates_for(placement_plan.target(ModelKind::Rerank));
         let judge_library = placement_plan.judge_library();
         judge_library_effective = judge_library.map(str::to_string);
         // #505 judge half: what the fit wants the node to build. The first boot below deliberately
@@ -6476,18 +6477,16 @@ fn apply_judge_env(
         .env_remove("SAGE_HUNCH_INCLUDE_DOMAINS");
 }
 
-/// The rerank pool cap for the device tier this run measured (#451).
+/// The rerank pool cap for the RERANKER's own placement tier (#451).
 ///
-/// A `gpu` embed tier may score the full ask (40 candidates); every other answer — `cpu`,
-/// `remote`, `none`, or no record at all — takes the conservative CPU bound (10), the only value
-/// measured to fit SAGE's 2000 ms default on this fleet's CPU tier.
-fn rerank_max_candidates_for(embed_record: Option<&serde_json::Value>) -> u32 {
-    match embed_record
-        .and_then(|record| record.get("tier"))
-        .and_then(serde_json::Value::as_str)
-    {
-        Some("gpu") => RERANK_MAX_CANDIDATES_GPU,
-        _ => RERANK_MAX_CANDIDATES_CPU,
+/// A GPU-placed reranker may score the full ask (40 candidates); a CPU-placed or unverified one
+/// takes the conservative CPU bound (10), the only value measured to fit SAGE's 2000 ms default on
+/// this fleet's CPU tier. The EMBEDDER's tier is deliberately NOT consulted: it is a different
+/// model, and a box can place the embedder on the GPU while the reranker stays on the CPU.
+fn rerank_max_candidates_for(rerank_target: Target) -> u32 {
+    match rerank_target {
+        Target::Gpu => RERANK_MAX_CANDIDATES_GPU,
+        Target::Cpu | Target::Unverified => RERANK_MAX_CANDIDATES_CPU,
     }
 }
 
@@ -7576,26 +7575,47 @@ mod tests {
     /// (20 top_k × SAGE's oversample 2). The env is present in the spawned node exactly once.
     #[test]
     fn the_rerank_pool_cap_follows_the_device_tier() {
-        let cpu = serde_json::json!({ "tier": "cpu" });
-        let gpu = serde_json::json!({ "tier": "gpu" });
-        let none = serde_json::json!({ "tier": "none" });
+        use jack_sage::placement::{Backend, GpuDevice};
+
         assert_eq!(
-            rerank_max_candidates_for(Some(&cpu)),
-            RERANK_MAX_CANDIDATES_CPU
-        );
-        assert_eq!(
-            rerank_max_candidates_for(Some(&gpu)),
+            rerank_max_candidates_for(Target::Gpu),
             RERANK_MAX_CANDIDATES_GPU
         );
         assert_eq!(
-            rerank_max_candidates_for(Some(&none)),
-            RERANK_MAX_CANDIDATES_CPU,
-            "a device with no local tier takes the conservative CPU bound"
+            rerank_max_candidates_for(Target::Cpu),
+            RERANK_MAX_CANDIDATES_CPU
         );
         assert_eq!(
-            rerank_max_candidates_for(None),
+            rerank_max_candidates_for(Target::Unverified),
             RERANK_MAX_CANDIDATES_CPU,
-            "no record is unknown, never a licence for the larger pool"
+            "an unverified tier is unknown, never a licence for the larger pool"
+        );
+
+        // THE DEFECT: the Jetson places the EMBEDDER on the GPU and the RERANKER on the CPU.
+        // Keyed off the embed record this yielded 40 for a CPU-only reranker; keyed off the rerank
+        // target it must be the CPU bound.
+        let mixed = placement::plan(
+            &[ModelKind::Embed.request(), ModelKind::Rerank.request()],
+            &[GpuDevice {
+                index: 0,
+                name: "test-gpu".to_string(),
+                backend: Backend::Cuda,
+                total_mib: 8192,
+                free_mib: 8192,
+                compute: Some((8, 7)),
+            }],
+            Inventory::Probed,
+            &Overrides::none().set(ModelKind::Rerank, Target::Cpu),
+        );
+        assert_eq!(
+            mixed.target(ModelKind::Embed),
+            Target::Gpu,
+            "the fixture must really put the embedder on the GPU, or it does not reproduce the bug"
+        );
+        assert_eq!(
+            rerank_max_candidates_for(mixed.target(ModelKind::Rerank)),
+            RERANK_MAX_CANDIDATES_CPU,
+            "a GPU embedder with a CPU reranker must not be handed the GPU pool"
         );
 
         let cmd = spawn_command(
