@@ -4919,9 +4919,19 @@ def main(argv):
         # #482: the UUT's judge is the closed port above, so its turn settles StopGatePrevented
         # every run. Wait for that outcome row before the submit snapshot. The reference has no
         # such gate and keeps the plain idle-composer settle.
+        #
+        # #295/U3: NOT on the fault axis. `_STOP_GATE_PREVENTED` is the sentence a turn carries when
+        # the VERIFICATION GATE ends it, and under `--mock-fault` the turn ends one layer earlier —
+        # the model call is refused, so it settles in the provider arm and that sentence is never
+        # painted. Keeping the wait would burn the whole `turn_wait` on every fault capture for a
+        # label that cannot arrive, which is the same defect as waiting on `PARITYOK` there. The
+        # fault axis instead settles on the failure itself (see the `submit` step), so it passes
+        # None and takes the idle-composer settle the normal-end turn takes.
         jack_snaps, jack_exited, jack_raw, jack_painted = drive(
             jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
-            cols, rows, settled_outcome_label=_STOP_GATE_PREVENTED, fault=bool(mock_fault))
+            cols, rows,
+            settled_outcome_label=None if mock_fault else _STOP_GATE_PREVENTED,
+            fault=bool(mock_fault))
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
