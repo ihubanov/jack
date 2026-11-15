@@ -234,6 +234,14 @@
           "path": "crates/jack-core/src/child_bound.rs"
         },
         {
+          "name": "JACK_CHILD_PROMOTE_HINT_SECS",
+          "path": "crates/jack-core/src/promotion.rs"
+        },
+        {
+          "name": "JACK_CHILD_PROMOTE_SECS",
+          "path": "crates/jack-core/src/promotion.rs"
+        },
+        {
           "name": "JACK_CHROME",
           "path": "crates/jack-tools/src/websearch.rs"
         },
