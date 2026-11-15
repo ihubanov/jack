@@ -67,11 +67,24 @@ thing distinguishing them.
 
 The measuring instrument, the judge (`check_paragraph_break`, self-tested by
 `tui_parity_gate.py --self-test`), the launcher script and the CI record/diff/witness steps all land
-with this chain. **No numeric entry is committed here yet**: the capture must carry real CI
-provenance (pipeline, job, sha), so it is recorded by the `tui-parity` job and committed from that
-job's artifact — the same path the `u8-lines` entry took. Until then this chain is
-evidence-of-method only, and `docs/provenance/tui/295-u8-para-capture.md` records the shape as
-judged-at-the-seam, not as a committed grid.
+with this chain. **The first numeric entry is committed here**: `012-main-g23503d3e/`, recorded by
+the `tui-parity` job of pipeline 10233 (job 243102) and committed from that job's artifact rather
+than hand-written — the same path the `u8-lines` entry took. Its manifest carries that
+pipeline/job/sha in `capture_label`, it declares `mock_reply: "para"`, and its grid is a real 160×40
+pty frame (6439 characters: 160×40 rows joined, no trailing terminator).
+`check_paragraph_break` accepts it (`(True, '')`).
 
 Chain entry numbering is shared across chains (`u8/003`, `u7/004`, `u6-fold/005`, `u8-lines/006`,
-`u1/007`), so the first committed entry here is `008-`.
+`u1/007`), so a first committed entry here was previously reserved as `008-`. That reservation was
+**overtaken before it was filled**: `u3-fault/008` landed first, so this chain takes the next free
+ordinal rather than the one it had reserved. The reservation is corrected here rather than left
+standing, because a README that promises an ordinal another chain already holds sends the next
+reader to the wrong entry.
+
+Unlike its siblings `-u8-marked`, `-u8-fence` and `-u8-quote`, this chain was **never** a victim of
+the job's artifact leak: `u8-para` was in the upload list, and the pre-fix artifact of job 242894
+(pipeline 10229) carries it — verified by listing that archive, not by reading the YAML. `u8-para`
+was recorded and published all along and the entry was simply never committed from it, which is a
+different miss with a different fix. The three sibling chains could not have been committed from any
+artifact before pipeline 10233, because the job discarded their grids; this one could have been
+committed at any point since it landed.
