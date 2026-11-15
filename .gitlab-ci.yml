@@ -3166,6 +3166,9 @@ tui-parity:
       - artifacts/tui-capture-u8-para/
       - artifacts/tui-capture-u7/
       - artifacts/tui-capture-u1/
+      - artifacts/tui-capture-u8-fence/
+      - artifacts/tui-capture-u8-marked/
+      - artifacts/tui-capture-u8-quote/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
