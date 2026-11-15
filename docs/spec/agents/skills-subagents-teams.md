@@ -183,6 +183,62 @@ foreground child — a background child runs in this process with no inbound mai
 not claimed. Both live launch paths advertise `SendMessage` (§3.2) and share one spawn registry,
 so the continue path exists on `-p` and on an interactive session alike (#341).
 
+#### 2.2.1 A foreground spawn that outlives its budget promotes itself (#576)
+
+**Jack's own design — no reference behaviour was observed for the mechanics below.** What is
+observed is only that the `Agent` tool carries a `run_in_background` boolean (§2.2) and that a call
+without it returns the child's answer inline. Promotion is the seam between those two: a
+**foreground** spawn that has not answered within the budget is neither abandoned nor restarted —
+it is handed to the background dispatcher **where it stands**, the lead's turn ends without it, and
+the report arrives later through the ordinary background-child channel, i.e. exactly the join a
+`run_in_background` spawn uses. The run is never re-dispatched from its prompt: a fresh dispatch
+would redo every tool call already made and discard the transcript accumulated so far, so the run
+future itself is handed over and resumes at the await it had reached.
+
+The lead is told two things at two different times, and both matter:
+
+| When | What the lead receives |
+|---|---|
+| shortly after the spawn starts, child still running | a **"still running"** notice on its live observer |
+| when the budget is crossed | a tool result carrying the **promoted marker** `[subagent moved to background]` |
+
+The marker exists so the lead can tell "this child moved to the background" from "this child
+answered" — the two call for opposite behaviour (wait for a report rather than read an answer, and
+never redo the work). The promoted spawn stays visible as a running entry in the lead's spawn
+registry for exactly as long as it runs, and the entry closes at the **join**, not when the lead's
+turn returned. A promoted child that was later stopped by the child progress bound
+(`child-progress-bound.md`) still delivers its PARTIAL findings: the boundary note is carried
+**outside** the report in its own field and rendered **after** the lead-side fold, so a write-up
+long enough to be cut cannot have the one line that marks it PARTIAL folded away.
+
+**Operator overrides, in the same shape as the sibling `JACK_CHILD_MAX_WALL_SECS` /
+`JACK_CHILD_MAX_TOOL_CALLS`** documented in `child-progress-bound.md` (and `JACK_READ_BUDGET`
+before them), and declared on the feature's own page the same way: set either to a **positive
+integer number of seconds** to change that threshold for the session.
+
+| Variable | Default | What it bounds |
+|---|---|---|
+| `JACK_CHILD_PROMOTE_SECS` | `120` | how long a foreground spawn may stay in the foreground before it promotes |
+| `JACK_CHILD_PROMOTE_HINT_SECS` | `2` | how long it may run before the lead is told it is still going |
+
+The rules that matter to an operator, and they are deliberately asymmetric:
+
+- **A malformed or zero override keeps the shipped default, so it can never disable the feature.**
+  Unset, unparseable and `0` all fall back to the default rather than to "off" or to nothing.
+  `0` is refused on purpose: a zero *promote* threshold would move **every** foreground call to the
+  background on its first poll, which is a worse failure than a long wait. A typo must never be
+  able to disarm or invert the behaviour.
+- **A hint at or after the promote threshold is disabled, not fired.** A hint that would arrive at
+  or after promotion *is* the promotion, so it is dropped rather than sent — the lead would
+  otherwise be told two contradictory things about one run. This is deliberately the one case that
+  does **not** fall back to the default: a hint larger than the promote budget asks for a heads-up
+  that cannot arrive in time, so the hint is switched off while the promote value is still honoured.
+  An unset or unparseable hint is a different case and keeps the shipped 2 s default (see above) —
+  the rule there is "a value I could not read is not a setting", never "a typo disables the feature".
+- **The two axes are independent**, so a bad hint leaves a good promote intact and vice versa.
+- Values are read **per spawn**, so a change between runs takes effect on the next spawn rather than
+  requiring a restart.
+
 ### 2.3 Subagent transcript records
 
 Subagent turns are written to the session transcript as **sidechain** records, marked
