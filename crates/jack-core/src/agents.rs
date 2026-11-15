@@ -4609,10 +4609,7 @@ mod tests {
         // ZERO `promote` suspends the gated child on its first poll. So the hint-then-promotion
         // order comes from `race_with_hint`'s structure, not from 20 ms and 120 ms of wall clock
         // that a throttled runner could stretch or reorder.
-        for (expected, hint) in [
-            (true, Some(std::time::Duration::ZERO)),
-            (false, None),
-        ] {
+        for (expected, hint) in [(true, Some(std::time::Duration::ZERO)), (false, None)] {
             let gate = Gate::closed();
             let channel = NotificationChannel::new();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
