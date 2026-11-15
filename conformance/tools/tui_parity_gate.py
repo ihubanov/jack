@@ -1231,6 +1231,67 @@ _THOUGHT_EXPANDED = "  \u22ef "
 _MODE_CHIP_LABEL = "default permissions"
 _MODE_CHIP_BARE = "default"
 _FOOTER_MODE_KEY = "shift+\u21e5 mode"
+# #295/U5: the defect is a title fused into a RULE, which drew as `jack──────…` — the transcript's
+# top border carrying the session header. A rule row is a run of U+2500; the identity header is the
+# `jack · …` line. They must never meet: not on the same row, and not on adjacent rows, because the
+# fused shape ate the blank gap that separates the header from the transcript.
+_RULE_CHAR = "\u2500"
+_RULE_MIN = 8                      # a rule, not a stray glyph in prose
+_HEADER_PREFIX = "jack \u00b7 "
+
+
+def _is_rule_row(row):
+    """True when `row` is a RULE: a run of U+2500 long enough to be a border, nothing else."""
+    body = row.strip()
+    return len(body) >= _RULE_MIN and set(body) == {_RULE_CHAR}
+
+
+def _opens_with_rule(row):
+    """True when `row` BEGINS with a rule run — the shape that wraps a title between two rules.
+
+    Distinct from `_is_rule_row` on purpose: a row cannot be all-rule glyphs and also carry the
+    header, so judging "the rule wraps the title" needs this weaker test. A stray U+2500 in prose
+    does not qualify, because the run must reach `_RULE_MIN` characters.
+    """
+    body = row.strip()
+    n = len(body) - len(body.lstrip(_RULE_CHAR))
+    return n >= _RULE_MIN
+
+
+def check_header_not_fused(raw_rows):
+    """Judge a RAW grid for U5's claim: no header text fuses into a rule. Returns `(ok, reason)`.
+
+    The pre-fix shape was `jack──────…`: the transcript's top border carried the session title, so
+    the title and a rule occupied ONE row. Judged as three independent properties, each with its own
+    message, so a failure names the shape that actually appeared:
+
+      * a header row carrying rule glyphs (the fused row itself);
+      * a rule row carrying header text (the same defect seen from the other side);
+      * a rule row DIRECTLY beneath the header (the border replaced the blank gap, which is the
+        fusion one row early even when the glyphs have not yet met on one line).
+
+    A grid with no header at all is refused rather than passed: a capture that never drew the
+    header cannot witness U5, and silently returning True would make the witness vacuous.
+    """
+    headers = [i for i, r in enumerate(raw_rows) if r.startswith(_HEADER_PREFIX)]
+    if not headers:
+        return False, (f"no row starts with the identity header {_HEADER_PREFIX!r}: the header was "
+                       "never drawn, so this capture cannot witness U5")
+    fused = [i for i in headers if _RULE_CHAR in raw_rows[i]]
+    if fused:
+        return False, (f"header row(s) {fused!r} carry rule glyphs ({_RULE_CHAR!r}): the title is "
+                       "fused into a rule, which is the U5 defect")
+    buried = [i for i, r in enumerate(raw_rows)
+              if _HEADER_PREFIX in r and _opens_with_rule(r)]
+    if buried:
+        return False, (f"rule row(s) {buried!r} wrap header text: the rule is drawn around the "
+                       "title instead of standing alone")
+    adjacent = [i for i in headers if i + 1 < len(raw_rows) and _is_rule_row(raw_rows[i + 1])]
+    if adjacent:
+        return False, (f"row(s) {[i + 1 for i in adjacent]!r} are a bare rule directly beneath the "
+                       f"header row(s) {adjacent!r}: the gap between the header and the transcript "
+                       "closed up, which is the fusion U5 removed")
+    return True, ""
 
 
 def check_reasoning_collapsed(raw_rows, reasoning=MOCK_THINKING):
@@ -2318,6 +2379,60 @@ def self_test():
                     f"{absent_why!r}")
         except NameError:
             bad("check_footer_names_mode is not defined")
+        # ── #295/U5: no header text fused into a rule ─────────────────────────────────────────
+        # The POSITIVE shape is the one the committed grid draws: the header, a BLANK gap, then the
+        # composer rule. `_RULE_CHAR` is repeated rather than pasted so the arm reads as a shape.
+        rule = _RULE_CHAR * 40
+        u5_ok = [
+            "jack \u00b7 m \u00b7 /x \u00b7 main",
+            "",
+            "  you \u25b8 hello world",
+            "",
+            rule,
+            "\u276f ",
+            rule,
+        ]
+        try:
+            rc, why = check_header_not_fused(u5_ok)
+            if rc:
+                ok("the header rule ACCEPTS a header separated from the rules by a blank gap")
+            else:
+                bad(f"a header above a blank gap must pass the rule: {why}")
+        except NameError:
+            bad("check_header_not_fused is not defined")
+        # Each negative arm isolates ONE of the three shapes U5 is about, so a rule that checked only
+        # the fused row would be caught by the adjacent-rule arm, and vice versa.
+        for name, rows in (
+            # The shipped defect, verbatim: the transcript's top border carried the title.
+            ("a title fused into the rule", [
+                "jack\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500", "", "\u276f ", rule]),
+            # The same defect seen from the rule's side: the rule spans around the title.
+            ("a rule carrying the header text", [
+                "jack \u00b7 m \u00b7 /x",
+                _RULE_CHAR * 10 + " " + "jack \u00b7 m \u00b7 /x" + " " + _RULE_CHAR * 10,
+                "\u276f "]),
+            # The gap closed: the border sits directly beneath the header, no blank row between.
+            ("a rule directly beneath the header", [
+                "jack \u00b7 m \u00b7 /x", rule, "\u276f "]),
+            ("no header at all", [rule, "\u276f ", rule]),
+        ):
+            try:
+                if not check_header_not_fused(rows)[0]:
+                    ok(f"the header rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_header_not_fused is not defined")
+        # A single U+2500 inside ordinary prose is NOT a rule; the arm exists because a rule that
+        # keyed on the glyph alone would reject the composer row and any prose containing a dash.
+        prose = ["jack \u00b7 m \u00b7 /x", "  a reason \u2500 not a border", "\u276f "]
+        try:
+            if check_header_not_fused(prose)[0]:
+                ok("the header rule ignores a stray rule glyph in prose")
+            else:
+                bad("a lone U+2500 in prose must not read as a fused rule")
+        except NameError:
+            bad("check_header_not_fused is not defined")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
