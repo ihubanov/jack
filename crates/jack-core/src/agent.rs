@@ -19630,7 +19630,9 @@ mod tests {
     #[async_trait]
     impl ToolRunner for BriefScript {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
-            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let reject = self.rejections.is_none_or(|k| n < k);
             if reject {
                 let rejection = "Brief: `status` must be \"done\" or \"unable\", got \"maybe\"";
