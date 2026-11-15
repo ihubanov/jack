@@ -208,12 +208,16 @@ impl MetaInterner {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             // `Value` is not `Hash`, so the canonical byte encoding stands in for it. The string is
             // transient — it is dropped here, before the row is retained — so it costs no residency.
-            serde_json::to_string(&value).unwrap_or_default().hash(&mut h);
+            serde_json::to_string(&value)
+                .unwrap_or_default()
+                .hash(&mut h);
             h.finish()
         };
-        if let Some((_, held)) = self.table.iter().find(|(h, held)| {
-            *h == hash && **held == value
-        }) {
+        if let Some((_, held)) = self
+            .table
+            .iter()
+            .find(|(h, held)| *h == hash && **held == value)
+        {
             return Arc::clone(held);
         }
         let shared = Arc::new(value);
@@ -413,9 +417,7 @@ pub fn open_vector_store(dir: impl AsRef<Path>) -> VectorStore {
             if !trimmed.is_empty() {
                 let indent = line.len() - line.trim_start().len();
                 let row_start = line_start + indent as u64;
-                if let Some(chunk) =
-                    parse_row(trimmed, row_start, &mut store.stats, &mut metas)
-                {
+                if let Some(chunk) = parse_row(trimmed, row_start, &mut store.stats, &mut metas) {
                     store.chunks.push(chunk);
                 }
                 // else: skip a corrupt line — never let the store fail to open.
