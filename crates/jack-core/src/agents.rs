@@ -4553,30 +4553,45 @@ mod tests {
     }
 
     /// Records the harness notices a lead would receive, so a `notice` can be graded (#576).
+    ///
+    /// Entries are tagged: `'n'` for a `notice`, `'t'` for a tool result. Both live in one Vec so a
+    /// test can assert that the hint is witnessed **before** the hand-off, rather than merely that
+    /// each happened.
     #[derive(Default)]
-    struct NoticeLog(std::sync::Mutex<Vec<String>>);
+    struct NoticeLog(std::sync::Mutex<Vec<(char, String)>>);
 
     impl NoticeLog {
         fn notices(&self) -> Vec<String> {
+            self.0
+                .lock_ok()
+                .iter()
+                .filter(|(kind, _)| *kind == 'n')
+                .map(|(_, text)| text.clone())
+                .collect()
+        }
+
+        /// The whole event sequence, in arrival order, tagged by kind — the ordering witness.
+        fn sequence(&self) -> Vec<(char, String)> {
             self.0.lock_ok().clone()
         }
     }
 
     impl TurnObserver for NoticeLog {
-        // The four required methods; this observer exists only to watch `notice`.
+        // The four required methods; this observer exists to watch `notice` and `tool_result`.
         fn text_delta(&self, _text: &str) {}
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
         fn tool_result(
             &self,
             _call_id: &str,
-            _content: &Value,
+            content: &Value,
             _outcome: Option<&Value>,
             _is_error: bool,
         ) {
+            self.0.lock_ok().push(('t', content.to_string()));
         }
         fn notice(&self, text: &str) {
-            self.0.lock_ok().push(text.to_owned());
+            self.0.lock_ok().push(('n', text.to_owned()));
         }
     }
 
@@ -4589,8 +4604,13 @@ mod tests {
     /// without the control, a notice arriving from any other observer call would look like a pass.
     #[tokio::test]
     async fn the_still_running_hint_reaches_the_leads_observer() {
+        // Deterministic budgets: a ZERO `hint` fires at the hand-off seam without a timer at all
+        // (`promotion::after` returns immediately for a zero delay and spawns no thread), and a
+        // ZERO `promote` suspends the gated child on its first poll. So the hint-then-promotion
+        // order comes from `race_with_hint`'s structure, not from 20 ms and 120 ms of wall clock
+        // that a throttled runner could stretch or reorder.
         for (expected, hint) in [
-            (true, Some(std::time::Duration::from_millis(20))),
+            (true, Some(std::time::Duration::ZERO)),
             (false, None),
         ] {
             let gate = Gate::closed();
@@ -4618,7 +4638,11 @@ mod tests {
                 )
                 .with_auto_background(true)
                 .with_promote_thresholds(crate::promotion::Thresholds {
-                    promote: std::time::Duration::from_millis(120),
+                    // ZERO, deliberately: `race_boxed` polls the run before the timer, and the
+                    // gated child is suspended, so both budgets expire on the first poll. The
+                    // hint-then-promotion ORDER then comes from `race_with_hint`'s structure
+                    // rather than from a runner fast enough to serve 20 ms and 120 ms.
+                    promote: std::time::Duration::ZERO,
                     hint,
                 })
                 // The wiring the old test omitted — without it the hint closure is a no-op.
@@ -4636,9 +4660,17 @@ mod tests {
                 )
                 .with_background_reports(channel.clone());
 
-            let first = agent.run(vec![user("delegate this")]).await.unwrap();
+            // `run_with` hands the SAME observer the lead sees, so the hint (a `notice`) and the
+            // hand-off (a tool result) land in one arrival-ordered log. That is what lets the
+            // assertion below grade their ORDER rather than just their presence.
+            let observer: &dyn TurnObserver = &*log;
+            let first = agent
+                .run_with(vec![user("delegate this")], Some(observer))
+                .await
+                .unwrap();
             assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
 
+            let sequence = log.sequence();
             let notices = log.notices();
             let hints: Vec<&String> = notices
                 .iter()
@@ -4658,6 +4690,24 @@ mod tests {
                 assert!(
                     hint.contains("do a thing"),
                     "the hint names the run it describes: {hint}"
+                );
+                // THE ORDERING ASSERTION: the heads-up precedes the hand-off. `race_with_hint`
+                // calls `on_hint` before it races the remainder of the budget, so the hint must be
+                // witnessed before the promoted tool result — with no dependence on how fast the
+                // runner serves a 20 ms or 120 ms timer.
+                let hint_at = sequence
+                    .iter()
+                    .position(|(kind, text)| *kind == 'n' && text.contains("still running"))
+                    .expect("the hint is in the sequence");
+                let handoff_at = sequence
+                    .iter()
+                    .position(|(kind, text)| {
+                        *kind == 't' && text.contains(crate::promotion::PROMOTED_MARKER)
+                    })
+                    .expect("the promotion's tool result is in the sequence");
+                assert!(
+                    hint_at < handoff_at,
+                    "the lead is told the run is still going BEFORE the hand-off: {sequence:?}"
                 );
                 assert!(
                     !hint.contains(crate::promotion::PROMOTED_MARKER),
