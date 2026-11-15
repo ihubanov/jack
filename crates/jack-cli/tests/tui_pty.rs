@@ -13952,6 +13952,21 @@ fn gate101_a_header_never_fuses_into_a_rule_on_a_six_row_frame() {
         sess.boot_probe()
     );
 
+    // The header is painted by the RUNNER, not by `TuiUi::new`: `interactive.rs:1287` calls
+    // `set_header` after the renderer exists, so a fresh frame draws the header's `Length(1)` chunk
+    // BLANK and fills it a moment later. Judging the header before it was ever set would refuse a
+    // correct build — job 240994 did exactly that, catching a mid-boot frame whose six rows were
+    // two blank lines, the rule, the composer, the rule and the status. So treat "the header has
+    // been drawn" as a PRECONDITION, like the composer wait above: it is also what makes the
+    // six-row arithmetic in this gate's doc comment describe the frame actually being judged.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_rows().iter().any(|r| r.starts_with(header_prefix))),
+        "the identity header never appeared on a {} row frame, so this capture cannot witness \
+         U5; {}",
+        SHORT_ROWS,
+        sess.boot_probe()
+    );
+
     let rows = sess.grid_rows();
     // The harness grid is sized from the SAME `rows` value it handed to `forkpty`, so a mismatch
     // here would mean the emulated screen and the child disagreed — every assertion below would
