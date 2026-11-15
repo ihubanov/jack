@@ -53,6 +53,14 @@ it is structurally silent about how the renderer treats the message's own line b
 names are separate scenarios on the same axis, and `--diff` refuses to pair them with each other or
 with the default turn.
 
+A capture that must SHOW STREAMED REASONING (#295/U1) adds `--mock-thinking`: the mock streams a
+`thinking_delta` block (`MOCK_THINKING`) in front of the ordinary answer. Every other scenario here
+answers with a bare `text_delta`, and Jack's reasoning block is fed ONLY by `thinking_delta`
+(`crates/jack-provider/src/wire.rs:450-452`), so no capture recorded with them can witness U1 at
+all, however the renderer behaves — the axis did not exist until this flag did. It is a boolean,
+default-OFF, valid only with `--record`, and recorded in the manifest (`mock_thinking`), so `--diff`
+refuses to pair a reasoning capture with a text-only one.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -185,6 +193,31 @@ MOCK_REPLY_BY_NAME = {
     MOCK_REPLY_LONG_NAME: MOCK_REPLY_LONG,
     MOCK_REPLY_LINES_NAME: MOCK_REPLY_LINES,
 }
+
+# The #295/U1 STREAMED-REASONING text: what the mock thinks before it answers when
+# `--mock-thinking` is set. Every other scenario in this file answers with a bare `text_delta`, so
+# no capture recorded with any of them can witness U1 (reasoning collapsed by default) no matter
+# what the renderer does — the reasoning block is fed only by `thinking_delta` frames
+# (`crates/jack-provider/src/wire.rs:450-452`), and none of them carries one. This constant is the
+# frame that makes U1 captureable at all.
+#
+# Constraints, and why each is load-bearing:
+#   * PLAIN TEXT and NO markdown lead, for the same `has_markdown_syntax` reason the replies above
+#     give: the reasoning renderer must take its ordinary path, not a block path.
+#   * MORE THAN ONE LINE'S WORTH (> `ROW_WRAP`): U1's claim is that reasoning is COLLAPSED rather
+#     than printed inline at full length, so the text must be long enough that printing it inline
+#     would visibly push the work off screen. A two-word thought could not distinguish the two.
+#   * the answer that follows is the ordinary `MOCK_REPLY`, so a capture's answer row is the one
+#     every other chain already pins and the only NEW shape in the grid is the reasoning row.
+MOCK_THINKING = (
+    "CHECKING the request against the fixture, weighing which row the operator asked about, and "
+    "deciding that the answer is the short token the harness waits for rather than anything the "
+    "surrounding transcript would have to be rewritten to hold."
+)
+# The value recorded in the manifest for `--mock-thinking`. A NAME rather than `True` so the axis
+# prints like its neighbours in a `--diff` refusal (`mock-thinking mismatch None vs 'streamed'`)
+# and so a future second reasoning shape can be a second name, exactly as `--mock-reply` works.
+MOCK_THINKING_NAME = "streamed"
 
 # #321: the ONE set of render pins a capture applies so a frame depends on WHAT was drawn, not WHEN
 # it was captured. `JACK_TUI_CLOCK` pins the `[jack] HH:MM:SSZ` header string; `JACK_TUI_ELAPSED_MS`
@@ -524,6 +557,38 @@ def _sse_body(reply: str) -> bytes:
     return "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events).encode()
 
 
+def _sse_thinking_body(reply: str, thinking: str) -> bytes:
+    """One Messages SSE turn that STREAMS REASONING first (#295/U1), then the answer.
+
+    The renderer's reasoning block is fed only by `thinking_delta` frames (`wire.rs` maps
+    `content_block_delta`/`thinking_delta` to `Event::ThinkingDelta`), so a turn built from
+    `_sse_body` above is structurally unable to witness U1 at all: it carries one `text_delta`
+    and no thinking frame, whatever the renderer does. This body serves the SAME answer text with
+    the reasoning block streamed in front of it, so the only delta a capture can show is the block
+    U1 is about.
+    """
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": "parity-thinking",
+            "type": "message", "role": "assistant", "content": [], "model": "parity",
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": thinking}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("content_block_start", {"type": "content_block_start", "index": 1,
+            "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 1,
+            "delta": {"type": "text_delta", "text": reply}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events).encode()
+
+
 # --- the #295/U6 tool-result scenario ---------------------------------------------------------
 # A text-only turn can never render a tool row, so a capture built on it cannot witness U6 (a long
 # tool result folding and truncating under its call). `--mock-tool Read` makes the FIRST model call
@@ -598,13 +663,19 @@ class _MockGateway:
     `reply` is the end-turn text for the U8 scenario (#295): pass `MOCK_REPLY_LONG` to serve a reply
     wide enough that the renderer must fold it. Omitting it keeps `MOCK_REPLY`, so the 120x40 oracle
     and every existing capture are untouched byte for byte.
+
+    `thinking` is the streamed REASONING for the U1 scenario (#295): pass `MOCK_THINKING` to serve a
+    `thinking_delta` block in front of the answer. Omitting it keeps the text-only body, which
+    carries no thinking frame at all — so every existing capture stays byte-identical.
     """
-    def __init__(self, tool_use=None, reply=None):
+    def __init__(self, tool_use=None, reply=None, thinking=None):
         import http.server
         import threading
         self._lock = threading.Lock()
         self._hits = 0
-        self._text = _sse_body(MOCK_REPLY if reply is None else reply)
+        text = MOCK_REPLY if reply is None else reply
+        self._text = (_sse_body(text) if thinking is None
+                      else _sse_thinking_body(text, thinking))
         self._tool = (_sse_tool_body("parity-tool-1", tool_use[0], tool_use[1])
                       if tool_use else None)
 
@@ -1158,7 +1229,7 @@ def load_baseline(dir_path, steps):
 
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
-                    mock_tool=None, mock_reply=None):
+                    mock_tool=None, mock_reply=None, mock_thinking=None):
     """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -1213,6 +1284,12 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         # never be diffed against one whose reply could not. `0`/absent means the default text turn,
         # so every capture recorded before this key existed keeps its meaning.
         manifest["mock_reply"] = mock_reply
+    if mock_thinking:
+        # And again for the REASONING axis (#295/U1): a capture whose turn streamed thinking must
+        # never be diffed against one that streamed none, because the reasoning block is the whole
+        # subject of the comparison. Absent means the text-only turn, so every earlier capture keeps
+        # its meaning.
+        manifest["mock_thinking"] = mock_thinking
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
@@ -1278,6 +1355,12 @@ def compare_captures(before_dir, after_dir):
     if bm.get("mock_reply") != am.get("mock_reply"):
         refuse(f"tui_parity_gate: mock-reply mismatch {bm.get('mock_reply')!r} vs "
                f"{am.get('mock_reply')!r}: a before/after pair must run the SAME mock scenario")
+    # And the REASONING axis (#295/U1): with and without `--mock-thinking` the same script renders
+    # one grid carrying a reasoning block and one that never received a `thinking_delta` at all, so a
+    # pair spanning the two would report the scenario as if it were the renderer's behaviour.
+    if bm.get("mock_thinking") != am.get("mock_thinking"):
+        refuse(f"tui_parity_gate: mock-thinking mismatch {bm.get('mock_thinking')!r} vs "
+               f"{am.get('mock_thinking')!r}: a before/after pair must run the SAME mock scenario")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -2274,6 +2357,56 @@ def self_test():
         ok("every accepted --mock-reply name maps to a body the gateway can serve")
     else:
         bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
+
+    # The #295/U1 STREAMED-REASONING scenario. The failure mode is the one every axis here guards:
+    # a flag accepted, recorded in a manifest, and never actually served — a capture that claims to
+    # witness reasoning while its wire carried none. Each assertion is a property the scenario is
+    # worthless without.
+    thinking_body = _sse_thinking_body(MOCK_REPLY, MOCK_THINKING)
+    if b"thinking_delta" in thinking_body and b'"thinking"' in thinking_body:
+        ok("the reasoning turn streams a thinking_delta block (the frame U1 is about)")
+    else:
+        bad("the reasoning turn must carry a thinking_delta frame, or no grid can witness U1")
+    if b"thinking_delta" not in _sse_body(MOCK_REPLY) and \
+            b"thinking_delta" not in _sse_tool_body("t1", "Read", "{}"):
+        ok("no other scenario streams thinking, so a text-only grid stays structurally silent on U1")
+    else:
+        bad("the text and tool turns must never stream thinking: that would be an unrecorded axis")
+    if b'"text_delta"' in thinking_body and MOCK_REPLY.encode() in thinking_body:
+        ok("the reasoning turn still serves the ordinary answer, so the answer row is unchanged")
+    else:
+        bad("the reasoning turn must keep the ordinary reply as its answer text")
+    if len(MOCK_THINKING) > ROW_WRAP:
+        ok("the reasoning text exceeds the row budget, so collapsing it is observable")
+    else:
+        bad(f"the reasoning text must exceed ROW_WRAP ({ROW_WRAP}) to distinguish collapse from "
+            f"inline printing: {len(MOCK_THINKING)} chars")
+    if b"thinking_delta" not in _sse_body(MOCK_THINKING):
+        ok("the reasoning text is never served as the ANSWER body (the axis cannot leak)")
+    else:
+        bad("the reasoning text must not be reachable as a reply body")
+
+    with tempfile.TemporaryDirectory() as td:
+        think_dir = os.path.join(td, "think")
+        plain_dir = os.path.join(td, "plain")
+        record_baseline(think_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_thinking=MOCK_THINKING_NAME)
+        record_baseline(plain_dir, st, grids, "jack", True, cols=160, rows=40)
+        try:
+            compare_captures(think_dir, plain_dir)
+            bad("a reasoning capture compared against a text-only one must not PASS")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a thinking-vs-text-only mismatch is exit 2, never a PASS")
+            else:
+                bad(f"a thinking-vs-text-only mismatch must exit 2 for the CI wrapper, got {e.code}")
+        # And the positive control: the SAME scenario on both sides must still compare, or the
+        # refusal above could be hiding a guard that fires on everything.
+        try:
+            compare_captures(think_dir, think_dir)
+            ok("two reasoning captures of one scenario are still comparable")
+        except SystemExit as e:
+            bad(f"a reasoning capture must diff against itself, got exit {e.code}")
     with tempfile.TemporaryDirectory() as td:
         lines_dir = os.path.join(td, "lines")
         long_dir = os.path.join(td, "long")
@@ -2467,6 +2600,7 @@ def main(argv):
 
     ref = jack = script = outdir = baseline = record = diff = label = mock_tool = None
     mock_reply = None
+    mock_thinking = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -2513,6 +2647,14 @@ def main(argv):
             mock_tool = v
         elif k == "--mock-reply":
             mock_reply = v
+        elif k == "--mock-thinking":
+            # A BOOLEAN flag, so it takes no value and advances by ONE — the same misparse that
+            # bit `--no-mock` (see below) would otherwise swallow the flag after it. It records a
+            # NAME (not `True`), because the manifest key is read back by `--diff` and a bare
+            # boolean would print as `True` in a refusal where every other axis prints a scenario.
+            mock_thinking = MOCK_THINKING_NAME
+            i += 1
+            continue
         elif k == "--no-mock":
             # A BOOLEAN flag takes no value, so it must advance by ONE, not by the loop's usual
             # two. Advancing by two swallowed the flag after it: `--no-mock --mock-tool Read`
@@ -2568,6 +2710,18 @@ def main(argv):
         if mock_reply not in MOCK_REPLY_BY_NAME:
             sys.exit(f"tui_parity_gate: unsupported --mock-reply {mock_reply!r}; the gate knows "
                      f"{sorted(MOCK_REPLY_BY_NAME)!r}")
+    if mock_thinking is not None:
+        # And again for the REASONING axis (#295/U1). The flag itself takes no value, so the value
+        # here can only be the name the parser recorded; anything else is a bug in the parser, not
+        # a caller mistake, so this arm is a guard rather than a usage error.
+        if mock_thinking != MOCK_THINKING_NAME:
+            sys.exit(f"tui_parity_gate: --mock-thinking recorded {mock_thinking!r}; the gate "
+                     f"knows only {MOCK_THINKING_NAME!r}")
+        if not record:
+            sys.exit("tui_parity_gate: --mock-thinking is a capture input; it requires --record")
+        if not use_mock:
+            sys.exit("tui_parity_gate: --mock-thinking needs the mock gateway; it conflicts "
+                     "with --no-mock")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -2597,7 +2751,8 @@ def main(argv):
         tool_turn = (MOCK_TASK_TOOL_NAME, MOCK_TASK_INPUT)
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
-    mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None)
+    mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None,
+                         MOCK_THINKING if mock_thinking else None)
             if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
@@ -2673,7 +2828,8 @@ def main(argv):
 
     if record:
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
-                        cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply)
+                        cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply,
+                        mock_thinking=mock_thinking)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0
