@@ -457,7 +457,7 @@ impl ChildAgentFactory for ChildFactory {
         // #577: the worker's report contract. Registered BEFORE the allowlist removal below, so a
         // type whose allowlist excludes it loses it exactly like any other tool, and a child that
         // cannot use it cannot call it. It is registered on the CHILD path only: the lead's
-        // advertised set is pinned against the reference capture, which has no `Brief`.
+        // advertised set is pinned against the recorded capture, which has no `Brief`.
         set.register(Arc::new(jack_tools::Brief::new()));
         let mut allowlist =
             jack_core::tool_allowlist_resolved(spec.subagent_type.as_deref(), &self.plugin_agents);

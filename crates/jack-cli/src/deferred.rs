@@ -238,7 +238,7 @@ pub fn arm_shared(
 /// child's FIRST request. `DeferredState::new` pools every name the policy does not mark eager and
 /// then filters the request by `loaded`, so a pooled `Brief` would be advertised as a stub and the
 /// child's first call would be refused with a "load it and retry" hint. It is NOT added to the
-/// global `EAGER_CORE`: that set is the lead's surface and is pinned against the reference capture.
+/// global `EAGER_CORE`: that set is the lead's surface and is pinned against the recorded capture.
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn arm_child(
@@ -255,7 +255,13 @@ pub fn arm_child(
             embedder_from_env(),
             &extra,
         ),
-        None => arm_with_embedder(set, defs, judge_gate_from_env(), embedder_from_env(), &extra),
+        None => arm_with_embedder(
+            set,
+            defs,
+            judge_gate_from_env(),
+            embedder_from_env(),
+            &extra,
+        ),
     }
 }
 

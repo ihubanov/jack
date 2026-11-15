@@ -26,7 +26,7 @@
 //!
 //! ## Why it is not in `default_set`
 //!
-//! The registered name set is pinned against the reference capture, which has no `Brief`
+//! The registered name set is pinned against the recorded capture, which has no `Brief`
 //! (`description::tests::every_advertised_tool_description_matches_the_capture`). Registering it in
 //! `default_set` would fail that pin for a tool the capture never had, so it is registered on the
 //! **child** path only — the one surface that needs it.
@@ -263,13 +263,19 @@ mod tests {
             .await;
         let msg = message(&out);
         assert!(msg.contains("maybe"), "{msg}");
-        assert!(msg.contains(STATUS_DONE) && msg.contains(STATUS_UNABLE), "{msg}");
+        assert!(
+            msg.contains(STATUS_DONE) && msg.contains(STATUS_UNABLE),
+            "{msg}"
+        );
     }
 
     #[tokio::test]
     async fn unable_without_a_reason_is_refused() {
         let out = Brief::new()
-            .call(json!({ "status": "unable", "summary": "no edit tools" }), &ctx())
+            .call(
+                json!({ "status": "unable", "summary": "no edit tools" }),
+                &ctx(),
+            )
             .await;
         assert!(message(&out).contains("unable_reason"), "{out:?}");
     }
