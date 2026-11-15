@@ -108,6 +108,7 @@ def changed_crates(files: list[str], root: str) -> list[str]:
 
 
 MOD_DECL = re.compile(r"^\s*(?:pub\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
+MOD_RESULT = re.compile(r"\stest\s+([A-Za-z0-9_]+)::")
 
 
 def added_tests(base: str, files: list[str]) -> dict[str, str]:
@@ -124,11 +125,10 @@ def gated_modules(crate_root: Path) -> set[str]:
     """Module names a crate declares behind `#[cfg(...)]` — e.g. `#[cfg(feature = "tui")]
     mod worktree_tools;` in main.rs.
 
-    Such a module's file is compiled ONLY when the feature set includes it. The `test` job runs
-    `--features jack-tui/tui`, which does not turn on `jack-cli/live-transport` (jack-cli's default
-    features are empty), so `src/subagents.rs` never compiles there — measured on job 239340:
-    zero `subagents` lines in the whole trace. Demanding its tests run would red every MR that
-    touches `crates/`, which is the false red this function exists to prevent (#578).
+    Such a module is compiled ONLY when the feature set includes it, so a test inside one may be
+    unreachable in a given job. Whether it actually was is decided by the TRACE, not here: `tui`
+    is cfg-gated yet the test job enables `--features jack-tui/tui`, and job 239340's trace shows
+    146 `tui::` tests. Excusing every gated module would excuse a test that did run.
     """
     gated: set[str] = set()
     for root in ("lib.rs", "main.rs"):
@@ -153,6 +153,11 @@ def compiled_crates(trace: str) -> set[str]:
 def ran_tests(trace: str) -> set[str]:
     """Leaf test names that reported a result line (module path stripped)."""
     return {m.rsplit("::", 1)[-1] for m in RESULT.findall(ANSI.sub("", trace))}
+
+
+def ran_modules(trace: str) -> set[str]:
+    """Module names that reported at least one test — PROOF the module was compiled and ran."""
+    return set(MOD_RESULT.findall(ANSI.sub("", trace)))
 
 
 def resolve_base(base: str) -> str:
@@ -210,18 +215,23 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
             )
 
     ran = ran_tests(trace)
+    seen = ran_modules(trace)
     skipped: list[str] = []
     for name, path in sorted(added_tests(base, files).items()):
         if name in ran:
             continue
-        # A test in a `#[cfg(...)]` module this job did not compile CANNOT ran here. Demanding it
-        # would red every MR (see `gated_modules`); say so instead of either passing silently or
-        # failing. `subagents` is the live case: `--features jack-tui/tui` does not enable
-        # `jack-cli/live-transport`, so `src/subagents.rs` is absent from job 239340's trace.
+        # A test in a `#[cfg(...)]` module that this job provably did NOT compile cannot run, so
+        # demanding it would red every MR — the false red this gate must never produce.
+        #
+        # The proof is the TRACE, not the declaration: `tui` is also cfg-gated, yet the job enables
+        # `--features jack-tui/tui` and job 239340 shows 146 `tui::` tests. Excusing on the
+        # declaration alone would excuse a test that actually ran. `subagents` is the live case for
+        # absence: no feature enables `jack-cli/live-transport`, and that trace has zero
+        # `subagents::` lines. Reported as unproven — named on stderr, neither passed nor failed.
         parts = Path(path).parts
         crate = parts[1] if len(parts) > 1 else ""
         module = Path(path).stem
-        if module in gated_modules(Path(root) / crate):
+        if module in gated_modules(Path(root) / crate) and module not in seen:
             skipped.append(f"{name} ({crate}/{path.split('src/', 1)[-1]})")
             continue
         problems.append(
@@ -231,7 +241,7 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
     for entry in skipped:
         print(
             f"integrity: not gated — '{entry}' lives behind a #[cfg] module this job's feature set "
-            "does not compile; it is unproven here, not wrong",
+            "does not compile (the trace never mentions it); it is unproven here, not wrong",
             file=sys.stderr,
         )
     return problems
@@ -345,6 +355,19 @@ def self_test() -> int:
             print("SELFTEST FAILED: demanded a test from a module the job never compiled")
             return 1
         print("self-test ok: reports a test behind an uncompiled #[cfg] module as unproven")
+
+        # Fixture G: the SAME gated declaration, but the trace PROVES the module ran (as `tui`
+        # does — 146 `tui::` tests in job 239340). Excusing on the declaration alone would turn
+        # this false-red fix into a false green, so a missing test here must still fail.
+        (tmp / "g.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O test behind_a_feature::tests::something_else ... ok\n"
+        )
+        problems = check(feature_base, "g.log", "crates")
+        if not any("added_behind_the_feature" in p for p in problems):
+            print("SELFTEST FAILED: excused a test from a gated module the trace proves RAN")
+            return 1
+        print("self-test ok: still demands the test when the trace proves the module ran")
 
         # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
         # are violations of a change set, so an empty-or-unavailable change set passes them
