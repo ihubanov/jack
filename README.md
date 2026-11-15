@@ -63,9 +63,14 @@ declared `rust-version`, and `live-transport` additionally hits the `icu_*` tree
 Bounded transitive pins hold each heavy tree on its last rustc-1.86-compatible line: the `reqwest`
 `icu_*` tree in root `[workspace.dependencies]`, and the `tui` / `grep-tool` trees — `instability`,
 `encoding_rs`, `globset`, `ignore` — inline in the manifests of `crates/jack-tui` and
-`crates/jack-tools`; see the comments there. `msrv-floor` **builds and tests all seven sets** at
-the floor, so the seven-set coverage is **re-proven in CI** on every change to the manifests or to
-those pins — not a one-time hand measurement.
+`crates/jack-tools`; see the comments there. `msrv-floor` **builds all seven sets at the floor and
+compiles their test targets at the floor** on every change to the manifests or to those pins, so the
+seven-set coverage is **re-proven in CI** — not a one-time hand measurement. On pipelines other than
+a merge request (the default branch, tags, schedules) it also **executes** all seven suites at the
+floor; on a merge-request pipeline it stops at compiling them, because execution there re-answers a
+question the merged tree answers again moments later on `main`, and every MR waited ~21 minutes for
+it. What a release proves is unchanged: a tag pipeline builds *and* tests all seven sets at 1.86
+before `publish` ships it. (#309)
 
 Recorded **code-level** finding (NOT the declaration): walked with `--ignore-rust-version`, the
 code builds at **1.85** for both feature sets and fails at **1.84** (`clap_lex 1.1.1` requires
