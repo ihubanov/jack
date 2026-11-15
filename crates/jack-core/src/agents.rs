@@ -4651,8 +4651,12 @@ mod tests {
                     "the lead is told once that the run is still going: {notices:?}"
                 );
                 let hint = hints[0];
+                // The hint names the run by its DESCRIPTION, which is what `spawn_turn` sends
+                // ("do a thing") — not its prompt ("find the bug", the `spawn_turn` argument and
+                // the child's instructions). `hint_text` is fed `spec.description` at the
+                // hand-off seam, and its own unit test passes the description positionally.
                 assert!(
-                    hint.contains("find the bug"),
+                    hint.contains("do a thing"),
                     "the hint names the run it describes: {hint}"
                 );
                 assert!(
