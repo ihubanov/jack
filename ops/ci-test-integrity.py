@@ -80,24 +80,37 @@ def test_names_at(rev: str, path: str) -> set[str]:
     return test_names_in_source(git("show", f"{rev}:{path}"))
 
 
-def changed_files(base: str, root: str) -> list[str]:
-    out = git("diff", "--name-only", f"{base}", "HEAD", "--", root)
-    return [p for p in out.splitlines() if p.endswith(".rs")]
+def changed_files(base: str, root: str) -> list[str] | None:
+    """`.rs` files this change touches under `root`, or None when the diff itself failed.
+
+    None and [] are NOT the same finding, which is why this does not reuse `git()`: a failed
+    `git diff` ALSO produces no output, so returning [] would make both checks below pass
+    VACUOUSLY — an empty change set has nothing to violate. That is the same false green this
+    gate exists to stop, reached by a different road (#578).
+    """
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", f"{base}", "HEAD", "--", root],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return [p for p in proc.stdout.splitlines() if p.endswith(".rs")]
 
 
-def changed_crates(base: str, root: str) -> list[str]:
+def changed_crates(files: list[str], root: str) -> list[str]:
     crates = set()
-    for path in changed_files(base, root):
+    for path in files:
         parts = Path(path).parts
         if len(parts) >= 2 and parts[0] == Path(root).parts[0]:
             crates.add(parts[1])
     return sorted(crates)
 
 
-def added_tests(base: str, root: str) -> set[str]:
+def added_tests(base: str, files: list[str]) -> set[str]:
     """Test fns this change introduces: names at HEAD that the base tree did not have."""
     added: set[str] = set()
-    for path in changed_files(base, root):
+    for path in files:
         here = test_names_in_source(Path(path).read_text(errors="replace")) if Path(path).is_file() else set()
         added |= here - test_names_at(base, path)
     return added
@@ -151,8 +164,15 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
             "vouch for the run (refusing to pass silently)"
         ]
 
+    files = changed_files(base, root)
+    if files is None:
+        return [
+            f"integrity: `git diff {base} HEAD` failed, so this gate cannot tell what changed — "
+            "refusing to pass silently (an empty change set is not evidence of a clean run)"
+        ]
+
     compiled = compiled_crates(trace)
-    for crate in changed_crates(base, root):
+    for crate in changed_crates(files, root):
         if crate not in compiled:
             problems.append(
                 f"integrity: STALE — '{root}/{crate}' has changed sources but the trace has no "
@@ -160,7 +180,7 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
             )
 
     ran = ran_tests(trace)
-    for name in sorted(added_tests(base, root)):
+    for name in sorted(added_tests(base, files)):
         if name not in ran:
             problems.append(
                 f"integrity: NOT RUN — '{name}' is defined by this change but reported no result line"
@@ -248,6 +268,14 @@ def self_test() -> int:
             print("SELFTEST FAILED: demanded a cfg-gated arm that exists on both sides")
             return 1
         print("self-test ok: does not demand arms that exist on both sides of the diff")
+
+        # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
+        # are violations of a change set, so an empty-or-unavailable change set passes them
+        # vacuously — the same false green by another road (#578).
+        if not check("0" * 40 + "does-not-exist", "b.log", "crates"):
+            print("SELFTEST FAILED: treated a failed git diff as a clean run")
+            return 1
+        print("self-test ok: refuses a run whose diff could not be computed")
         return 0
     finally:
         import os
@@ -286,7 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         problems = check(base, args.trace, args.sources)
         if problems:
             # Repair rather than merely report: drop the crates that should have recompiled.
-            for crate in changed_crates(base, args.sources):
+            files = changed_files(base, args.sources) or []
+            for crate in changed_crates(files, args.sources):
                 print(f"integrity: repairing — cargo clean -p {crate}", flush=True)
                 subprocess.run(["cargo", "clean", "-p", crate], check=False)
             with open(args.trace, "wb") as fh:
