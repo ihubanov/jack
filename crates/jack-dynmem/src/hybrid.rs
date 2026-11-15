@@ -419,7 +419,7 @@ mod tests {
     }
 
     /// #574: an empty corpus and a query with no in-corpus term both score zero rather than
-    /// dividing by `avgdl == 0`. Degenerate-input arms are where a streaming rewrite of this shape
+    /// dividing by `avgdl == 0`. Degenerate-input arms are where a streaming scorer of this shape
     /// goes to die (`NaN` sorts as neither above nor below and silently scrambles `order_desc`).
     #[test]
     fn an_empty_corpus_or_absent_query_term_scores_zero() {

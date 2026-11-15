@@ -59,9 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::embed::cosine;
-use crate::hybrid::{
-    order_desc, rrf_fuse_scores, Bm25Query, CorpusStats, BM25_B, BM25_K1, RRF_K0,
-};
+use crate::hybrid::{order_desc, rrf_fuse_scores, Bm25Query, CorpusStats, BM25_B, BM25_K1, RRF_K0};
 
 /// Where a chunk's text lives — the #574 split between the resident index and the on-disk text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1123,7 +1121,8 @@ mod tests {
         let scoped = search_scoped(&s, None, "apple", 2, |c| session_of(c) == Some("A"));
         assert_eq!(scoped.len(), 2);
         assert_eq!(
-            scoped[0].id(), "A2",
+            scoped[0].id(),
+            "A2",
             "with store-wide stats A2 (long, high tf) outranks A1: {scoped:?}"
         );
 
@@ -1134,7 +1133,8 @@ mod tests {
         add_chunk(&mut only, mk_session("A2", &long_a2, "A")).unwrap();
         let local = search_scoped(&only, None, "apple", 2, |_| true);
         assert_eq!(
-            local[0].id(), "A1",
+            local[0].id(),
+            "A1",
             "the subset-local ranking would put A1 first: {local:?}"
         );
     }

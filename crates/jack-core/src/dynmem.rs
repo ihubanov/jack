@@ -471,9 +471,7 @@ impl DynmemStore {
             // does not retain it, so the pairs are borrowed from the hits held only for this scope.
             classify_edges(
                 text,
-                candidates
-                    .iter()
-                    .map(|hit| (hit.id(), hit.text.as_ref())),
+                candidates.iter().map(|hit| (hit.id(), hit.text.as_ref())),
             )
         };
         let mut meta = serde_json::json!({ "sessionId": session });
