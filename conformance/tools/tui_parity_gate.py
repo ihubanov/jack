@@ -64,8 +64,11 @@ is COMPLEMENTARY and does not duplicate those: it asserts Jack's rendered grid E
 REFERENCE binary's grid for the same script — a cross-implementation parity claim the in-tree
 test cannot make.
 
-What is compared: for each step of the script (paint, type, submit, Ctrl-C) the pyte screen
-grid is snapshotted, NORMALISED, and compared line-for-line. Timing, cursor parking, the
+What is compared: for each step of the script (paint, type, submit, key, Ctrl-C) the pyte screen
+grid is snapshotted, NORMALISED, and compared line-for-line. `key ctrl-<letter>` presses ONE key
+and snapshots the frame it paints — the step the #295 U6 fold (`ctrl-o`) and U7 task list
+(`ctrl-t`) need, since neither is reachable by typing. `ctrl-c` stays its own step because it
+waits for the process to EXIT, which is a different contract. Timing, cursor parking, the
 version string, session ids and JS stack noise differ legitimately and are masked; **what
 the screen contains after each keystroke must not**. A step whose grid is empty on one side
 is a divergence, never a skip (the empty-vs-broken trap). The gate also starts a deterministic
@@ -427,6 +430,26 @@ def normalise(text: str) -> list[str]:
     return out
 
 
+# The `key` step's keystroke. `ctrl-<letter>` (also written `c-<letter>`) is the matching control
+# byte, `ctrl-o` -> 0x0f and `ctrl-t` -> 0x14. This is the ONE step that presses a key rather than
+# typing a string, and it exists because two #295 rows are reachable ONLY by a keypress: the U6
+# fold (`ctrl-o`) and the U7 task list (`ctrl-t`). Both recorded `capture: DEFERRED` precisely
+# because this vocabulary had no such step, so no scripted capture could press the key that opens
+# the view — a keystroke-shaped gap, not a renderer one.
+#
+# A name outside that form is REJECTED at parse time rather than guessed at: a silently wrong byte
+# would record a capture whose manifest claims a keystroke the side never received, which is the
+# same class of lie the `raw_steps` flag is written only where the files are.
+_KEY_RE = re.compile(r"(?:ctrl|c)-([a-z])")
+
+
+def _key_bytes(name: str) -> bytes:
+    m = _KEY_RE.fullmatch(name.strip().lower())
+    if not m:
+        sys.exit(f"tui_parity_gate: unknown key {name!r} — the `key` step takes `ctrl-<letter>`")
+    return bytes([ord(m.group(1)) - ord("a") + 1])
+
+
 def parse_script(path: str) -> list[tuple[str, str]]:
     steps = []
     for raw in open(path):
@@ -435,8 +458,10 @@ def parse_script(path: str) -> list[tuple[str, str]]:
             continue
         cmd, _, arg = line.partition(" ")
         cmd = cmd.lower()
-        if cmd not in ("paint", "type", "submit", "ctrl-c", "wait"):
+        if cmd not in ("paint", "type", "submit", "key", "ctrl-c", "wait"):
             sys.exit(f"tui_parity_gate: unknown step {cmd!r} in {path}")
+        if cmd == "key":
+            _key_bytes(arg)          # validate here, so a bad name fails before anything is driven
         steps.append((cmd, arg))
     if not steps:
         sys.exit(f"tui_parity_gate: empty script {path}")
@@ -736,6 +761,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             quiet(settle)
         elif cmd_name == "wait":
             pump(float(arg))
+        elif cmd_name == "key":
+            # Press ONE key, then settle exactly as `type` does: the view the key opens is painted
+            # asynchronously, so a fixed sleep would snapshot mid-redraw (the same race the `type`
+            # echo wait exists for). No echo to wait for — a view toggle echoes nothing into the
+            # composer — so the settle is the quiet window, and the snapshot is the grid it left.
+            os.write(fd, _key_bytes(arg))
+            quiet(settle)
         elif cmd_name == "ctrl-c":
             os.write(fd, b"\x03")
             end = time.time() + exit_wait
@@ -1897,6 +1929,26 @@ def self_test():
             break
     else:
         ok("--no-mock advances by one, so it never swallows the flag that follows it")
+
+    # The `key` step: two #295 rows (U6 fold via `ctrl-o`, U7 task list via `ctrl-t`) are reachable
+    # ONLY by a keypress, and both recorded `capture: DEFERRED` because this vocabulary had no such
+    # step. Assert the BYTES, not the acceptance: a step that parsed but sent the wrong byte would
+    # record a capture whose manifest claims a keystroke the side never received. `ctrl-a` is 0x01
+    # and `ctrl-t` 0x14, so an off-by-one or an `ord()` slip cannot pass.
+    for name, want in (("ctrl-o", 0x0f), ("c-t", 0x14), ("CTRL-A", 0x01)):
+        got = _key_bytes(name)
+        if got == bytes([want]):
+            ok(f"the `key` step sends {name!r} as the control byte 0x{want:02x}")
+        else:
+            bad(f"`key {name}` must send 0x{want:02x}, got {got!r}")
+    # A name outside `ctrl-<letter>` is REJECTED, so a typo cannot silently press something else.
+    for name in ("ctrl-", "ctrl-1", "esc", "ctrl-oo", ""):
+        try:
+            _key_bytes(name)
+        except SystemExit:
+            ok(f"`key` rejects {name!r} instead of guessing a byte")
+        else:
+            bad(f"`key {name!r}` must be rejected, not mapped to some byte")
 
     # The #295/U8 long-reply scenario: a DIFFERENT text turn (the same SSE shape, a wider body) and
     # a comparison that refuses to pair it with a short-reply capture even when the script labels
