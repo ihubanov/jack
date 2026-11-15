@@ -2049,8 +2049,12 @@ feature-tui:
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
-        echo "tui feature present — building + testing it"
-        cargo test -p jack-tui --features tui
+        echo "tui feature present — running the real-pty gates"
+        # jack-tui's own `tui::tests` are NOT re-run here: `test` runs them under the identical
+        # `--features jack-tui/tui` (line 1458) behind its own 85-arm floor, and `test`'s
+        # `.rust-inputs` globs are a strict SUPERSET of this job's `changes:` list, so there is no
+        # MR on which this job runs while `test` does not. Re-running them here cost ~11 min of
+        # duplicate compile+run on every TUI-touching MR (#309).
         # #233: the real-pty gates. `--features tui` is REQUIRED — `tests/tui_pty.rs` opens with
         # `#![cfg(feature = "tui")]`, so without the feature the target compiles to ZERO tests and
         # passes vacuously (the "check exists by name, not by function" class this repo keeps
