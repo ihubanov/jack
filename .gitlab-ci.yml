@@ -351,6 +351,32 @@ lint-gates:
     - echo "=== parity-selftest ==="
     - bash ops/parity/run.sh --self-test
     - bash ops/parity/staleness.sh --self-test
+    #
+    # #295 — A JOB THAT RECORDS AN `artifacts/` DIR BUT DOES NOT UPLOAD IT. `tui-parity` on main
+    # `099e3f42` recorded eleven capture dirs and uploaded eight: the `artifacts: paths` list never
+    # named `tui-capture-u8-{fence,marked,quote}`, so a GREEN job produced three 160x40 scenario
+    # grids and threw them away (job artifact 242726, pipeline 10226, carries 7 — none of the three).
+    # Those grids are the ONLY evidence their slices have, and each chain README says the capture
+    # "must carry real CI provenance ... committed from that job's artifact", so the intended path
+    # was broken and the chain stayed README-only. The failure is silent BY CONSTRUCTION — nothing
+    # in the job's output mentions the upload list — which is why a human re-reading the YAML missed
+    # it three times running and why this is a gate and not a note.
+    #
+    # `--self-test` proves RED is reachable, then judges the live file. Its last arm is the witness
+    # that matters: it takes THIS `.gitlab-ci.yml`, deletes the three lines the fix adds, and
+    # asserts the gate reds naming exactly those three — so the guard is seen to catch THE OBSERVED
+    # DEFECT, on the real file, rather than only on a synthetic fixture a future edit could drift
+    # from. The gate ALSO refuses to pass if its two readers disagree (it cross-checks a stdlib
+    # parser against `yaml.safe_load` whenever PyYAML is importable), so a reader bug is a RED.
+    #
+    # Unconditional and stdlib-only, for the reasons this job's other rows give: it reads two keys
+    # of one file, needs no cargo/rustup/network, and a gate wired only to its own paths is one
+    # narrowed `changes:` rule away from going silent. python3 is ASSERTED by the step below, never
+    # installed — this job is `before_script: []`, where an `apt-get update` dies on DNS and exits 0
+    # (see `.artifact-gate`), so an installed dependency would be a green that proves nothing.
+    - echo "=== ci-artifact-paths (#295) ==="
+    - python3 --version
+    - python3 conformance/gates/ci-artifact-paths/check.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -3258,6 +3284,9 @@ tui-parity:
       - artifacts/tui-capture-u3-fault/
       - artifacts/tui-capture-u7/
       - artifacts/tui-capture-u1/
+      - artifacts/tui-capture-u8-fence/
+      - artifacts/tui-capture-u8-marked/
+      - artifacts/tui-capture-u8-quote/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
