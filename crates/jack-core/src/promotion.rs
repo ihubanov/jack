@@ -198,6 +198,63 @@ pub async fn race<F: Future>(work: F, budget: Duration) -> Race<F> {
     }
 }
 
+/// A boxed, sendable run — the shape a run must take to be handed to another executor.
+pub type RunFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// [`race`] for an already-boxed run, giving the **same box** back when the budget expires.
+///
+/// `race` boxes on the caller's behalf and returns `Pin<Box<F>>` on elapse, so racing a `RunFut`
+/// through it would nest one box inside another at every stage a run is raced against. A promoted
+/// run can cross two thresholds, so it keeps one box for its whole life instead.
+pub async fn race_boxed<T>(mut work: RunFut<T>, budget: Duration) -> Result<T, RunFut<T>> {
+    let mut timer = Box::pin(after(budget));
+    let ready = futures_util::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        // Work before timer, for the same reason `race` documents: a run that finishes at the
+        // instant the budget expires is finished, not promoted.
+        if let std::task::Poll::Ready(value) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(value));
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    match ready {
+        Some(value) => Ok(value),
+        None => Err(work),
+    }
+}
+
+/// Race `work` against **both** of §11.3's budgets, calling `on_hint` if the run outlives the hint.
+///
+/// The hint fires only when the run is still going after it, and the promote budget that follows is
+/// the **remainder** of the run's time, not a fresh one. A second full budget would leave a run in
+/// the foreground for `hint + promote`, which is not what "auto-promotes to background after 120 s"
+/// says to anyone reading it.
+pub async fn race_with_hint<F>(
+    work: F,
+    thresholds: Thresholds,
+    on_hint: impl FnOnce(),
+) -> Result<F::Output, RunFut<F::Output>>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let boxed: RunFut<F::Output> = Box::pin(work);
+    let Some(hint) = thresholds.hint else {
+        return race_boxed(boxed, thresholds.promote).await;
+    };
+    match race_boxed(boxed, hint).await {
+        // Finished inside the hint: the run never had to be told it was slow.
+        Ok(value) => Ok(value),
+        Err(suspended) => {
+            on_hint();
+            race_boxed(suspended, thresholds.promote.saturating_sub(hint)).await
+        }
+    }
+}
+
 /// Resolve once `delay` has elapsed.
 ///
 /// Runtime-agnostic by construction: jack-core carries no executor (`jack-core/Cargo.toml` has tokio
