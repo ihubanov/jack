@@ -777,11 +777,19 @@ struct Grid {
 
 impl Grid {
     fn new() -> Self {
+        Self::new_sized(COLS, ROWS)
+    }
+
+    /// #295/U5: a grid sized to a NON-default viewport, so a gate can observe the layout at a
+    /// height other than `ROWS`. The buffer must match the `winsize` handed to `forkpty`, or the
+    /// emulated screen and the child would disagree about how many rows exist — which is why the
+    /// forked session builds this from the SAME `rows` value it puts in `winsize`.
+    fn new_sized(cols: u16, rows: u16) -> Self {
         Self {
-            w: COLS as usize,
-            h: ROWS as usize,
-            cells: vec![' '; COLS as usize * ROWS as usize],
-            attrs: vec![0; COLS as usize * ROWS as usize],
+            w: cols as usize,
+            h: rows as usize,
+            cells: vec![' '; cols as usize * rows as usize],
+            attrs: vec![0; cols as usize * rows as usize],
             rev: false,
             row: 0,
             col: 0,
@@ -1045,6 +1053,10 @@ impl Session {
     /// The full constructor: `extra` args, whether to pass `--no-guardrails`, extra child env, and
     /// whether to pre-record workspace trust (#188 / #202 / #247). `dir` is the child's working
     /// directory; `None` keeps the test runner's (#431).
+    ///
+    /// #295/U5: the viewport is the default `ROWS`. A gate that must observe a SHORTER frame calls
+    /// [`Session::start_sized`] instead — every existing gate keeps its exact geometry.
+    #[allow(clippy::too_many_arguments)]
     fn start_full(
         base_url: &str,
         home: &std::path::Path,
@@ -1053,6 +1065,35 @@ impl Session {
         child_env: &[(&str, &str)],
         record_trust: bool,
         dir: Option<&std::path::Path>,
+    ) -> Self {
+        Self::start_sized(
+            base_url,
+            home,
+            extra,
+            guardrails,
+            child_env,
+            record_trust,
+            dir,
+            ROWS,
+        )
+    }
+
+    /// As [`Session::start_full`], but with an explicit viewport HEIGHT.
+    ///
+    /// #295/U5: the header/rule fusion the fix removed depended on LAYOUT, so the window most
+    /// likely to bring it back is a very short frame — and every other gate is 40 rows. `rows` is
+    /// used for BOTH the `forkpty` winsize and the emulated [`Grid`], so the child and this
+    /// harness cannot disagree about how many rows exist.
+    #[allow(clippy::too_many_arguments)]
+    fn start_sized(
+        base_url: &str,
+        home: &std::path::Path,
+        extra: &[&str],
+        guardrails: bool,
+        child_env: &[(&str, &str)],
+        record_trust: bool,
+        dir: Option<&std::path::Path>,
+        rows: u16,
     ) -> Self {
         if record_trust {
             // #188: the TUI is a live session; a fresh config home holds no trust record, and the
@@ -1145,7 +1186,7 @@ impl Session {
 
         let mut master: c_int = 0;
         let mut ws = libc::winsize {
-            ws_row: ROWS,
+            ws_row: rows,
             ws_col: COLS,
             ws_xpixel: 0,
             ws_ypixel: 0,
@@ -1173,7 +1214,7 @@ impl Session {
         }
 
         let raw = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let grid = Arc::new(Mutex::new(Grid::new()));
+        let grid = Arc::new(Mutex::new(Grid::new_sized(COLS, rows)));
         {
             let raw = Arc::clone(&raw);
             let grid = Arc::clone(&grid);
@@ -13855,5 +13896,127 @@ fn gate100_ctrl_t_draws_the_models_task_list() {
         !closed.contains("U7_TASK_DONE"),
         "the closed task list is still on screen (U7):\n{closed}"
     );
+    sess.quit();
+}
+
+/// GATE 101 — the U5 header never fuses into a rule, judged on the SHORTEST frame that can carry it.
+///
+/// #295/U5 removed a header whose title was fused into a horizontal rule (`jack──────…`). That fix
+/// is graded by `conformance/tools/tui_parity_gate.py::check_header_not_fused`, but the fusion
+/// depended on LAYOUT and every capture in this suite is 40 rows — so the frame where a header and
+/// a rule are most likely to be pushed together was never exercised. The U5 provenance
+/// (`docs/provenance/tui/295-u5-header-rule.md`) records exactly that as non-coverage.
+///
+/// WHY SIX ROWS IS THE FLOOR. At idle the layout (`crates/jack-tui/src/tui.rs:4486-4496`) budgets
+/// header `Length(1)`, transcript `Min(1)`, rule `Length(1)`, composer `Length(1)`, rule
+/// `Length(1)`, status `Length(1)` — five FIXED rows plus the transcript's minimum. The banner is
+/// suppressed below 24 rows (`banner_lines`, `tui.rs:5768`), so six is the first height at which
+/// the transcript still gets its one row. At five or fewer the constraints over-subscribe, ratatui
+/// takes the deficit out of the `Min`, the transcript collapses to ZERO and the composer's top
+/// rule lands DIRECTLY beneath the header — which trips the judge's adjacency arm on CORRECT code.
+/// A three-row gate would therefore red for a squeeze rather than for the fusion, so six is the
+/// smallest window that can distinguish the two, and the shorter case stays declared non-covered.
+///
+/// The three properties mirror `check_header_not_fused` one-for-one, because a Rust gate cannot
+/// call the Python judge: `_HEADER_PREFIX` (`:1309`), `_RULE_CHAR` (`:1307`), `_RULE_MIN` (`:1308`).
+#[test]
+fn gate101_a_header_never_fuses_into_a_rule_on_a_six_row_frame() {
+    let _serial = pty_lock();
+    const SHORT_ROWS: u16 = 6;
+    let header_prefix = "jack \u{b7} ";
+    let rule = '\u{2500}';
+    // `_is_rule_row` (:1337) — a run of U+2500 long enough to be a border, and nothing else.
+    let is_rule_row = |r: &str| {
+        let body = r.trim();
+        body.chars().count() >= 8 && body.chars().all(|c| c == rule)
+    };
+    // `_opens_with_rule` (:1349) — the row BEGINS with a rule run, the title-wrapped-in-rules shape.
+    // Deliberately weaker than `is_rule_row`: a row cannot be all rule glyphs AND carry the header.
+    let opens_with_rule =
+        |r: &str| r.trim().chars().take_while(|c| *c == rule).count() >= 8;
+
+    let base_url = serve_sse("ok");
+    let sess = Session::start_sized(
+        &base_url,
+        &temp_home(),
+        &[],
+        true,
+        &[],
+        true,
+        None,
+        SHORT_ROWS,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared on a {} row frame; {}",
+        SHORT_ROWS,
+        sess.boot_probe()
+    );
+
+    let rows = sess.grid_rows();
+    // The harness grid is sized from the SAME `rows` value it handed to `forkpty`, so a mismatch
+    // here would mean the emulated screen and the child disagreed — every assertion below would
+    // then judge a frame the child never drew.
+    assert_eq!(
+        rows.len(),
+        SHORT_ROWS as usize,
+        "the grid has {} rows but the frame was {SHORT_ROWS}: the screen and the child disagree, \
+         so this capture cannot witness U5.\ngrid:\n{}",
+        rows.len(),
+        rows.join("\n")
+    );
+    // The composer must have PAINTED. Checked FIRST so a squeeze reports as a blocked precondition
+    // naming the grid, rather than as a bogus fusion finding against code that is correct.
+    assert!(
+        sess.composer_row_index().is_some(),
+        "no composer row on a {SHORT_ROWS} row frame: the layout did not fit, so this capture \
+         cannot witness U5 (a squeeze, not a fusion).\ngrid:\n{}",
+        rows.join("\n")
+    );
+
+    // (a) The header was DRAWN. A capture that never drew it cannot witness the claim, so this
+    //     refuses rather than passing — the judge's own stance (`check_header_not_fused:1368-1374`).
+    let header = rows.iter().position(|r| r.starts_with(header_prefix));
+    assert!(
+        header.is_some(),
+        "no row starts with the identity header {header_prefix:?}: the header was never drawn, \
+         so this capture cannot witness U5.\ngrid:\n{}",
+        rows.join("\n")
+    );
+    let h = header.unwrap();
+
+    // (b) The header row carries NO rule glyph — the fusion seen from the title's side.
+    assert!(
+        !rows[h].contains(rule),
+        "header row {h} carries a rule glyph ({rule:?}): the title is fused into a rule, which is \
+         the U5 defect.\nrow: {:?}\ngrid:\n{}",
+        rows[h],
+        rows.join("\n")
+    );
+    // (c) No rule row WRAPS header text — the same defect seen from the rule's side.
+    let buried: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.contains(header_prefix) && opens_with_rule(r))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        buried.is_empty(),
+        "rule row(s) {buried:?} wrap header text: the rule is drawn around the title instead of \
+         standing alone.\ngrid:\n{}",
+        rows.join("\n")
+    );
+    // (d) No bare rule DIRECTLY beneath the header — the border replacing the blank gap, which is
+    //     the fusion one row early even with the glyphs not yet meeting on one line.
+    if h + 1 < rows.len() {
+        assert!(
+            !is_rule_row(&rows[h + 1]),
+            "row {} is a bare rule directly beneath the header: the border replaced the blank gap \
+             between the identity line and the transcript.\ngrid:\n{}",
+            h + 1,
+            rows.join("\n")
+        );
+    }
+
     sess.quit();
 }
