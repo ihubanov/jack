@@ -343,6 +343,15 @@ fn serve(
                     (None, None) => {}
                 }
             }
+
+            // The child's stdout closed: it exited, or the pipe broke. No response can arrive
+            // any more, so fail every in-flight waiter NOW instead of letting it sit out the
+            // caller's whole `FIRST_CALL_TIMEOUT`. A launch whose child died in milliseconds
+            // must read as "it exited", not as "a cold `npx` install is still running" — that
+            // misdiagnosis sent the reader after the network for a process that was already
+            // gone (#309). Dropping the senders is what turns `rx.await` in `request` into an
+            // immediate `RecvError`, which surfaces as "server closed before responding".
+            pending.lock().unwrap().clear();
         });
 
         let stdin = AsyncMutex::new(stdin);
