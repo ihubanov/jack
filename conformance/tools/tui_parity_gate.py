@@ -433,9 +433,21 @@ def normalise(text: str) -> list[str]:
 # The `key` step's keystroke. `ctrl-<letter>` (also written `c-<letter>`) is the matching control
 # byte, `ctrl-o` -> 0x0f and `ctrl-t` -> 0x14. This is the ONE step that presses a key rather than
 # typing a string, and it exists because two #295 rows are reachable ONLY by a keypress: the U6
-# fold (`ctrl-o`) and the U7 task list (`ctrl-t`). Both recorded `capture: DEFERRED` precisely
-# because this vocabulary had no such step, so no scripted capture could press the key that opens
-# the view — a keystroke-shaped gap, not a renderer one.
+# fold and the U7 task list (`ctrl-t`). Both recorded `capture: DEFERRED` precisely because this
+# vocabulary had no such step, so no scripted capture could press the key that opens the view — a
+# keystroke-shaped gap, not a renderer one.
+#
+# `ctrl-o` IS NOT THE U6 FOLD. This comment claimed it was until a capture measured otherwise: a
+# recorded `key ctrl-o` step paints the full-screen transcript view — frame `┌transcript · ctrl+o
+# to close`, every row under a `│` gutter — and that view is deliberately UNCAPPED, because it
+# exists to show everything (`run_full`'s counter-promise, `crates/jack-tui/src/tui.rs:6230`). The
+# fold lives in the INLINE expansion instead: `run_inline` (`:6210`) applies the hanging indent and
+# the `… +N chars` cap, and the toggle that splices it is reached by a CLICK on a collapsible row
+# (`:1726`) or by `Enter` on a focused block (`BlockKey::Toggle`, `:3069`). Neither is expressible
+# here — the command set below has no `click`, and `_KEY_RE` accepts only a control LETTER, so
+# `key enter` and `key tab` are refused at parse time. A U6 fold witness therefore needs a new
+# step kind, not a new byte: writing one out of `key ctrl-o` would assert the one view that is
+# guaranteed to stay unfolded.
 #
 # A name outside that form is REJECTED at parse time rather than guessed at: a silently wrong byte
 # would record a capture whose manifest claims a keystroke the side never received, which is the
@@ -1930,11 +1942,13 @@ def self_test():
     else:
         ok("--no-mock advances by one, so it never swallows the flag that follows it")
 
-    # The `key` step: two #295 rows (U6 fold via `ctrl-o`, U7 task list via `ctrl-t`) are reachable
-    # ONLY by a keypress, and both recorded `capture: DEFERRED` because this vocabulary had no such
-    # step. Assert the BYTES, not the acceptance: a step that parsed but sent the wrong byte would
-    # record a capture whose manifest claims a keystroke the side never received. `ctrl-a` is 0x01
-    # and `ctrl-t` 0x14, so an off-by-one or an `ord()` slip cannot pass.
+    # The `key` step: the #295/U7 task list (`ctrl-t`) is reachable ONLY by a keypress and recorded
+    # `capture: DEFERRED` because this vocabulary had no such step. (`ctrl-o` is exercised here as a
+    # BYTE only — it opens the full-screen transcript view, which is deliberately uncapped, so it is
+    # NOT the U6 fold witness; see the block comment on `_KEY_RE`.) Assert the BYTES, not the
+    # acceptance: a step that parsed but sent the wrong byte would record a capture whose manifest
+    # claims a keystroke the side never received. `ctrl-a` is 0x01 and `ctrl-t` 0x14, so an off-by-one
+    # or an `ord()` slip cannot pass.
     for name, want in (("ctrl-o", 0x0f), ("c-t", 0x14), ("CTRL-A", 0x01)):
         got = _key_bytes(name)
         if got == bytes([want]):
@@ -1942,7 +1956,10 @@ def self_test():
         else:
             bad(f"`key {name}` must send 0x{want:02x}, got {got!r}")
     # A name outside `ctrl-<letter>` is REJECTED, so a typo cannot silently press something else.
-    for name in ("ctrl-", "ctrl-1", "esc", "ctrl-oo", ""):
+    # `enter` and `tab` are the two the U6 fold would NEED — it is reached by `Enter` on a focused
+    # block, not by a control byte — so they are listed here to pin that this step cannot press them:
+    # a later reader must add a step kind rather than assume `key enter` quietly works.
+    for name in ("ctrl-", "ctrl-1", "esc", "ctrl-oo", "", "enter", "tab", "shift-tab"):
         try:
             _key_bytes(name)
         except SystemExit:
