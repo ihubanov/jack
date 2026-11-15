@@ -46,7 +46,15 @@ distinguishing them.
 
 The measuring instrument, the judge (`check_markdown_answer`, self-tested by
 `tui_parity_gate.py --self-test`) and the CI record/diff/witness steps all landed with this chain.
-**No numeric entry is committed here yet**: the capture must carry real CI provenance, so it is
-recorded by the `tui-parity` job and committed from that job's artifact — the same path the
-`u8-lines` entry took. Until then this chain is evidence-of-method only, and `docs/provenance/tui/`
-records the shape as judged-at-the-seam plus a locally probed render, not as a committed grid.
+**The first numeric entry is committed here**: `009-main-g23503d3e/`, recorded by the `tui-parity`
+job of pipeline 10233 (job 243102) and committed from that job's artifact rather than hand-written —
+the same path the `u8-lines` entry took. Its manifest carries that pipeline/job/sha in
+`capture_label`, and its grid is a real 160×40 pty frame (6439 characters: 160×40 rows joined, no
+trailing terminator). `check_markdown_answer` accepts it (`(True, '')`).
+
+This chain and its siblings `-u8-fence` and `-u8-quote` were recorded by that job all along; what
+they lacked was the artifact. The job's `artifacts: paths` list named only eight of the eleven
+`tui-capture-*` directories it records, so these three grids were produced and then discarded, and
+each chain's README could honestly say it held no entry "yet" indefinitely. Pipeline 10233 is the
+first whose artifact carries all eleven, which is why this entry could finally be committed from
+evidence rather than from a promise.
