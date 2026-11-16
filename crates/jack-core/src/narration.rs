@@ -101,9 +101,9 @@ pub enum Decision {
 /// a future action. The slice borrows from `text`.
 fn last_sentence(text: &str) -> &str {
     let mut last = "";
-    // A plain forward pass with no `DoubleEndedIterator` bound: the split pattern is a closure, and
-    // the only thing needed here is the last non-empty fragment.
-    for fragment in text.split(|c: char| matches!(c, '.' | '!' | '?' | '\n')) {
+    // A plain forward pass with no `DoubleEndedIterator` bound: the char-array pattern is a
+    // `Pattern` impl, and the only thing needed here is the last non-empty fragment.
+    for fragment in text.split(['.', '!', '?', '\n']) {
         let trimmed = fragment.trim();
         if !trimmed.is_empty() {
             last = trimmed;
