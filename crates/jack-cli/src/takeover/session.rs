@@ -181,12 +181,7 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
         // operator's tree showed `agentName` riding on an `assistant` record, not on a record typed
         // `agent-name`, so matching on `type` would silently miss the most common title in the tree.
         // A later record of the same kind wins, so a session renamed twice shows the last name.
-        let text_of = |key: &str| {
-            value
-                .get(key)
-                .and_then(|v| v.as_str())
-                .and_then(trim_name)
-        };
+        let text_of = |key: &str| value.get(key).and_then(|v| v.as_str()).and_then(trim_name);
         if let Some(found) = text_of("customTitle") {
             custom_title = Some(found);
         }
@@ -335,7 +330,11 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let month: u32 = if mp < 10 { (mp + 3) as u32 } else { (mp - 9) as u32 };
+    let month: u32 = if mp < 10 {
+        (mp + 3) as u32
+    } else {
+        (mp - 9) as u32
+    };
     (if month <= 2 { y + 1 } else { y }, month, day)
 }
 

@@ -892,7 +892,11 @@ fn the_session_list_never_hides_a_row_behind_a_cap() {
 
     // `detect` renders the same rows, so it must not truncate either.
     let detected = jack(&home, None, &["detect", "--root", root]);
-    assert!(detected.status.success(), "detect: {}", stderr_of(&detected));
+    assert!(
+        detected.status.success(),
+        "detect: {}",
+        stderr_of(&detected)
+    );
     let text = stdout_of(&detected);
     for id in &ids {
         assert!(
@@ -912,7 +916,11 @@ fn the_session_list_never_hides_a_row_behind_a_cap() {
         None,
         &["session", "list", "--limit", "5", "--root", root],
     );
-    assert!(capped.status.success(), "list --limit: {}", stderr_of(&capped));
+    assert!(
+        capped.status.success(),
+        "list --limit: {}",
+        stderr_of(&capped)
+    );
     let text = stdout_of(&capped);
     assert!(
         text.contains("--limit"),
