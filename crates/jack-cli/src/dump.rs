@@ -780,8 +780,9 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
     // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
-    // `jack_tools::default_set` (pinned name-for-name to the captured reference surface). Placed
-    // before the removal below, so `--disallowed-tools Config` can still drop it.
+    // `jack_tools::default_set`, whose names are pinned to the tool capture
+    // (`conformance/fixtures/tools/tools.json`). Placed before the removal below, so
+    // `--disallowed-tools Config` can still drop it.
     set.register(std::sync::Arc::new(jack_tools::ConfigTool::new()));
     // ONE removal set for the whole surface (#348): the `ToolSet` drop, the two cli-level
     // launchers, and the deferred pool the loader re-registers from.

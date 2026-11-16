@@ -426,8 +426,8 @@ mod brief;
 // #579 (§572 §1): `Config` — read one settings layer as raw JSON. Read-only by design: the
 // permission engine matches by tool NAME, so a `set` sharing this name would be allowed by any
 // rule that allowed a read. Registered at the CLI layer (`turn`, `interactive`, `dump_tools`,
-// `selfmap`), never in `default_set` — that set is pinned name-for-name to the captured reference
-// surface, which has no `Config`, the same reason `brief` above registers on its own path.
+// `selfmap`), never in `default_set` — those names are pinned to the tool capture, which has no
+// `Config`, the same reason `brief` above registers on its own path.
 mod config_tool;
 // #555: the browser's private display. WebSearch must never put a window on the operator's screen
 // and must never run headless, so the display decision (a private Xvfb on Linux, an off-screen
@@ -589,9 +589,9 @@ pub fn default_set_with_history_in(
     // before any permission verdict.
     set.register(Arc::new(EnterPlanMode::new()));
     // #579: `Config` is deliberately NOT registered here. `default_set` is pinned name-for-name
-    // against the captured reference surface (`description::tests::every_advertised_tool_
-    // description_matches_the_capture`), and that capture has no `Config` — the reference CLI has
-    // no such tool. A capture-less Jack tool registers at the CLI layer instead, the same route
+    // against the tool capture (`description::tests::every_advertised_tool_
+    // description_matches_the_capture`), and that capture has no `Config` — Jack has no such
+    // counterpart. A capture-less Jack tool registers at the CLI layer instead, the same route
     // `Brief` takes: `turn::prepare`, `interactive`, `dump_tools` and `selfmap::tools_section`
     // each `set.register(Arc::new(ConfigTool::new()))` beside their `sage::register` call.
     set

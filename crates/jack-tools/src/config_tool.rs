@@ -90,18 +90,17 @@ impl ConfigTool {
         // `JACK_CONFIG_DIR` is not "set", so it must not stand in for one.
         let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS)
             .filter(|dir| !dir.trim().is_empty());
-        let home = match std::env::var_os("HOME").map(PathBuf::from) {
-            Some(home) => home,
-            // The dir wins and `home` is never read, so an unused empty path is not a lie.
-            None if config_dir.is_some() => PathBuf::new(),
-            None => {
-                return Err(
+        let home =
+            match std::env::var_os("HOME").map(PathBuf::from) {
+                Some(home) => home,
+                // The dir wins and `home` is never read, so an unused empty path is not a lie.
+                None if config_dir.is_some() => PathBuf::new(),
+                None => return Err(
                     "cannot resolve the config home: neither `JACK_CONFIG_DIR` nor `HOME` is set, \
                      so no settings layer has a path"
                         .to_string(),
-                )
-            }
-        };
+                ),
+            };
         Ok(jack_config::SettingsLayers::resolve(
             cwd,
             &jack_config::resolve_config_home(config_dir.as_deref(), &home),
@@ -210,12 +209,10 @@ impl Tool for ConfigTool {
             Ok(Some(value)) => value,
             // An absent file is NOT an empty layer: reporting `{}` would tell the model the layer
             // exists and holds nothing, which is the failure mode that makes a config tool lie.
-            Ok(None) => {
-                return Outcome::error(format!(
-                    "layer '{layer}' has no settings file at {} — an absent layer is not an empty one",
-                    path.display()
-                ))
-            }
+            Ok(None) => return Outcome::error(format!(
+                "layer '{layer}' has no settings file at {} — an absent layer is not an empty one",
+                path.display()
+            )),
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                 return Outcome::error(format!(
                     "layer '{layer}' at {} is not valid JSON: {err}",
@@ -261,10 +258,8 @@ mod tests {
     /// would let two `cargo test` processes collide.
     fn scratch(tag: &str) -> PathBuf {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "jack-config-579-{}-{tag}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("jack-config-579-{}-{tag}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
@@ -370,7 +365,11 @@ mod tests {
         let raw = json!({"model": "m", "api_key": secret, "nested": nested}).to_string();
         let (tool, _dir) = tool_with("secret", Some(&raw));
         let out = tool.call(json!({"layer": "user"}), &ctx()).await;
-        let Outcome::Ok { content, data: Some(data) } = &out else {
+        let Outcome::Ok {
+            content,
+            data: Some(data),
+        } = &out
+        else {
             panic!("expected Ok, got {out:?}");
         };
         assert!(
