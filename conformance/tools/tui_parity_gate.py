@@ -2273,10 +2273,13 @@ def check_speaker_identity(raw_rows, reply=MOCK_REPLY):
     bound to the Jack chain for that reason, the same way U4's footer rule is.
 
     Deliberate non-coverage, stated rather than implied: COLOUR is not asserted. Every committed
-    grid is the pyte display, and pyte consumes SGR — the `.raw.txt` sidecars carry zero ESC bytes
-    — so no capture in this repo can witness the palette, the `UserBand` background, or the
-    dark/light pair. The hue half of #319 remains unwitnessed by any fixture; see the spec page's
-    §8 non-coverage. This rule grades the shape half, which is the half a pty can actually see.
+    grid is `screen.display`, the recorder writes text only, and the `.raw.txt` sidecars carry zero
+    ESC bytes — so NO FIXTURE IN THIS REPO TODAY carries the palette, the `UserBand` background, or
+    the dark/light pair, and the hue half of #319 is unwitnessed here. The limit is the RECORDER,
+    not the harness: measured on a real `pyte.Screen`, feeding it `48;5;236` / `38;2;255;0;0` leaves
+    `screen.display` plain (SGR dropped) while `screen.buffer` keeps `bg='303030'` and
+    `fg='ff0000'`. Persisting those attributes beside the text would make colour judgeable; that
+    change is not made here, and no capture claims it. This rule grades the shape half.
     """
     user = [i for i, r in enumerate(raw_rows) if _SPEAKER_USER.match(r)]
     arrow = [i for i, r in enumerate(raw_rows) if _SPEAKER_ARROW_LABEL.match(r)]
