@@ -1,0 +1,111 @@
+# Spec: the answer block — a `[jack]` header and a gutter the tool rows never share (#295/U8)
+
+**Area:** `area::tui` · **Issue:** #295 (row U8) · **Status:** Jack design, witnessed by renderer
+tests and two committed 160×40 captures (no reference observation for this row)
+**Observed build:** — none. The reference's shape (`jack ▸` for the final answer) is the issue's own
+report (#295 U8); the reference CLI was not launched to pin this row, so every string below is
+Jack's own.
+**Anchor:** every `path:line` is declared at **`363db364`** (`origin/main` when this page was written).
+**Companion pages:** `transcript-repaint.md` (row hygiene shared with every transcript row),
+`tool-result-truncation.md` (the tool fold, whose `ROW_WRAP` the answer borrows),
+`task-list.md` (the other full-frame view).
+
+> Clean-room reference material. No reference source was read and no reference binary was run; every
+> claim below is an observation of Jack's own renderer, its own tests, or a recorded pty grid.
+
+---
+
+## 1. The defect this row removes
+
+At `fe5e84aa`, `render_assistant` prefixed only the **first** line of the reply and left every
+continuation at column 0. A multi-line answer therefore shared its left edge with tool activity, so
+the thing the operator came for carried no more weight than the machinery around it. The fix is not
+a bolder glyph; it is a **different left edge**.
+
+## 2. The two shapes, and the separation between them
+
+An answer is drawn as a block with two marks:
+
+| | shape | left edge |
+|---|---|---|
+| the answer | `[jack] HH:MM:SSZ` header, then every body row behind `│ ` | the gutter |
+| a tool call | `$ <command>` / `» read …` / `⌕ grep …` | column 0 |
+
+`JACK_LABEL` is `"[jack]"` (`crates/jack-tui/src/tui.rs:65`) and `JACK_GUTTER` is `"│ "` — U+2502 and
+a space, two cells (`:78`). The header carries the clock (`[jack] 00:00:00Z`), read **once** per block
+so a streaming reply does not tick its header on every delta (`:2700`, `header_clock` at `:5864`).
+
+**Every** body row carries the gutter, not just the first (`:2726-2733`): a continuation hangs under
+the same lead-in instead of restarting at column 0, which is the whole property this row exists to
+establish. The tool badge stays flush at column 0 (`crates/jack-tui/src/tool_render.rs:840`), so the
+two shapes cannot be confused at a glance.
+
+**Two renderers apply it, not one.** `TuiUi::render_assistant` (`tui.rs:2666`) and the agent view's
+`render_assistant` (`:387`) both emit the label + gutter shape, so a sub-agent's reply is drawn like
+the main transcript's rather than in a second, quieter style.
+
+### 2.1 A blank line keeps its bar
+
+A paragraph break is a **bar with no text after it**, not a hole in the mark (`:2721-2725`). The row
+carries the gutter span and no whitespace-only *text* span, so a drag-select copies a bar rather than
+a run of trailing spaces — the #173 rule, which this one mark deliberately supersedes for itself
+(the gutter *is* copied; it is the only mark that is).
+
+### 2.2 Folding hangs under the same bar
+
+A reply row past the row budget is folded, and each fold is prefixed with the same gutter
+(`:2727-2733`), using `fold_answer_spans` (`:6449`) against `tool_render::ROW_WRAP` = **96**
+(`crates/jack-tui/src/tool_render.rs:45`). Two details are deliberate:
+
+- a folded continuation **does not** open on the space the fold landed on
+  (`rest.trim_start_matches(' ')`, `:6461`), while the first row keeps its own indent;
+- the renderer records which rows are fold continuations in lockstep with the grid
+  (`fold_rows`, `:2718-2731` and resized to the transcript's length at `:2745`), written in the same
+  place and to the same length as the transcript, so the two tables cannot drift.
+
+That bookkeeping is what lets the answer be re-rendered in place while streaming without mistaking a
+wrapped continuation for a new logical line.
+
+## 3. What is graded, and where
+
+- `crates/jack-tui/src/tui.rs::tests::the_answer_hangs_off_its_gutter_while_tool_rows_start_at_column_zero`
+  (`:10817`) — drives a reply with **interior newlines** and a `Bash` call, then asserts: the first
+  answer row starts with `JACK_GUTTER`, the **second** does too, a `[jack]` header exists, the tool
+  row starts with `$ `, and — the negative arms, which are the point — the tool row does **not**
+  start with the gutter and the answer row does **not** start with `$ `. A renderer that indented
+  both would satisfy the presence asserts while destroying the separation, so both directions are
+  red-tested.
+- The same test asserts no transcript row has a whitespace-only span, pinning §2.1.
+
+Two 160×40 captures speak for this row at real width:
+
+- `conformance/fixtures/tui/capture-160x40-u8/003-main-gca393239/` — `--mock-reply long`
+  (pipeline 9999, job 232048, main `ca393239`): a **211-character** reply against a 96-cell budget, so
+  it occupies three `│ ` rows and each continuation hangs under the bar.
+- `conformance/fixtures/tui/capture-160x40-u8-lines/006-main-g135ccc6c/` — `--mock-reply lines`
+  (pipeline 10095, job 236967, `135ccc6c`): `MOCK_REPLY_LINES = "PARITYOK.\nSECONDROW.\nTHIRDROW."`,
+  whose `submit` grid reads
+
+```
+[jack] 00:00:00Z
+│ PARITYOK.
+│ SECONDROW.
+│ THIRDROW.
+```
+
+  — one gutter row per line of the message, no sentinel at column 0, and each line strictly under the
+  budget so it cannot fold. That grid is the one that witnesses the **newline** indent specifically,
+  which the fold capture cannot: `MOCK_REPLY_LONG` has no interior newline by construction, so its
+  rows come from the budget fold.
+
+## 4. Non-coverage
+
+1. **Colour is not carried by the captures.** A pty grid is monochrome, so the label's bold and the
+   gutter's `SpeakerJackDim` tone are graded at the renderer seam, not by a grid.
+2. **Markdown-styled answers are not covered.** The mocked replies are deliberately plain so
+   `has_markdown_syntax` takes the fast path; heading/list/code styling inside an answer is not
+   witnessed here.
+3. **The gutter is not measured against a narrow pane.** Both captures are 160 columns; how the bar
+   interacts with a pane narrow enough to wrap most rows is not captured.
+4. **No compile or test run was performed on this host (#412).** The CI status of the two capture
+   chains is the evidence, not a local `cargo test`.
