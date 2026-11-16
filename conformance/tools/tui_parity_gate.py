@@ -715,6 +715,7 @@ def normalise(text: str) -> list[str]:
         if in_reply and line[:1].isspace() and not _STATUSISH.search(line):
             continue                       # wrapped continuation of the reply block
         in_reply = False
+        line = _CARD_SPAN.sub(r"\1<SPAN>", line)
         line = _MCPFAIL.sub("", line)
         line = _VERSION.sub("<V>", line)
         line = _UUID.sub("<SID>", line)
@@ -1557,6 +1558,23 @@ _THOUGHT_PILL = re.compile(r"^\s{2}\u25b8 thought \S+\s*$")
 # The EXPANDED reasoning prefix, `THINKING_PREFIX` (tui.rs:87): `  ⋯ `. A grid carrying it is a
 # reasoning block drawn per line, which is the pre-#358 shape and the exact opposite of U1.
 _THOUGHT_EXPANDED = "  \u22ef "
+
+# The finished tool card's wall-clock SPAN: `» read <path>  ✔ ok 0.0s · 2 lines`
+# (`tool_render::card_header`) and the run summary's `▸ 3 calls  ✔ ok 0.0s` / `✘ 0.1s`
+# (`tool_render::run_summary`). Both format it through `status::fmt_span` off a per-call `Instant`,
+# and NO environment pin reaches it — `PINNED_RENDER_ENV`'s `JACK_TUI_ELAPSED_MS` pins the live
+# STATUS ROW's origin, not a finished call's duration. Masked to a fixed marker for exactly the
+# reason `<THOUGHT>` and `<SPINNER>` are: it is not layout.
+#
+# This mask became load-bearing at #319. While the card's head was `● `, `_REPLY` rewrote the whole
+# row to `● <REPLY>` and hid the span BY ACCIDENT. Measured in this file: with the old head,
+# `✔ ok 0.0s · 2 lines` and `✔ ok 0.1s · 2 lines` normalise identically; with the new `» ` head they
+# do not, so the byte-identical re-record arm — two captures of the SAME binary — began failing on a
+# tenth of a second (CI pipeline 10409, job 248814). Only the SPAN is masked: the verdict glyph, the
+# `exit N`, the result phrase and the `· N lines` volume all still compare, so a card that lost its
+# tail or changed its line count still diverges. The U6 shape witnesses read the RAW sidecar, which
+# still carries the span verbatim, so nothing they judge is hidden by this.
+_CARD_SPAN = re.compile(r"([\u2714\u2718] (?:ok )?)(\d+m\d+s|\d+(?:\.\d+)?s)\b")
 
 # #295/U4: the bottom chrome's two worded claims. `PermMode::Default.label()`
 # (crates/jack-tui/src/keymap.rs:602) is the CHIP text, drawn right-aligned on the composer row;
