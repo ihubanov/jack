@@ -490,7 +490,7 @@ impl AgentTranscript {
     }
 }
 
-/// Render a child tool call's result as `⎿` rows, dimmed on success and red on failure. Bounded by
+/// Render a child tool call's result as `↳` rows, dimmed on success and red on failure. Bounded by
 /// [`AGENT_OUTPUT_CAP`]; the final row says how many lines it did not draw.
 fn agent_output_lines(content: &Value, is_error: bool, theme: &Theme) -> Vec<Line<'static>> {
     let text = match content {
@@ -546,7 +546,7 @@ struct TaskItem {
 struct ToolMember {
     /// The call's own header row (`$ cargo test  ✔ ok 0.4s · 3 lines`).
     header: Line<'static>,
-    /// The result rows, each behind the `⎿` lead-in — the call's expanded detail.
+    /// The result rows, each behind the `↳` lead-in — the call's expanded detail.
     body: Vec<Line<'static>>,
     /// The first error lines that stay visible while the run is collapsed (#336).
     error_preview: Vec<Line<'static>>,
@@ -6249,10 +6249,10 @@ fn clip_streaming_tail(text: &str) -> &str {
 /// (`»`, `▸`, `⋯`), so this never changes a row's width or wrapped height.
 fn mark_focus_row(mut line: Line<'static>) -> Line<'static> {
     // The marker replaces the row's OWN lead glyph, whatever form the block took: a run summary or
-    // a reasoning line (`▸`), an expanded reasoning line (`⋯`), a shaped call (`»`), a generic call
-    // (`●`), a shell-style call (`$`), or an already-focused row (`▶`). Matching only the first
+    // a reasoning line (`▸`), an expanded reasoning line (`⋯`), a shaped call (`»`), a shell-style
+    // call (`$`), the speaker's `●`, or an already-focused row (`▶`). Matching only the first
     // non-space character is what keeps a `$` inside a Bash command from being mistaken for the
-    // bullet — the bug that made a focused single-call row look unfocused.
+    // lead — the bug that made a focused single-call row look unfocused.
     let mut lead = None;
     'search: for (index, span) in line.spans.iter().enumerate() {
         for (i, c) in span.content.char_indices() {
@@ -6377,7 +6377,7 @@ fn run_inline(members: &[ToolMember], theme: &Theme) -> Vec<Line<'static>> {
         // only view that draws a successful body. A single-line JSON blob used to reach the pane as
         // one row and wrap at column 0 under `Wrap { trim: false }`, reading as another answer line
         // (the U6 defect); a very long one swallowed the pane. [`tool_render::visual_rows`] keeps
-        // the dispatcher prefix on the first row, indents every fold under the `⎿` detail, and past
+        // the dispatcher prefix on the first row, indents every fold under the `↳` detail, and past
         // the show budget truncates with a `… +N chars` tail. A row inside the budget comes back
         // byte-identical, so short shapes are unchanged.
         //
@@ -7654,10 +7654,10 @@ mod tests {
         );
         assert_eq!(
             rendered(Line::from(format!(
-                "{}sage_task(do the thing)",
-                tool_render::TOOL_BULLET
+                "{}sage_task do the thing",
+                tool_render::TOOL_CALL
             ))),
-            format!("{FOCUS_GLYPH} sage_task(do the thing)")
+            format!("{FOCUS_GLYPH} sage_task do the thing")
         );
         assert_eq!(
             rendered(Line::from("$ echo $HOME")),

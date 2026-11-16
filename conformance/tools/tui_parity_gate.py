@@ -1401,7 +1401,22 @@ def _attr_step_file(dir_path, label):
 # long-result variant of the layer has NOT been observed, so this arm does not assert one.
 # It runs on the RAW sidecar: `normalise()` drops the lead-in and the continuation, so a
 # normalised file cannot witness either layout.
-_RAW_LEAD = "  ⎿"
+# #319 replaced the borrowed `⎿` result lead with Jack's own `↳`. BOTH are accepted here, and that
+# is deliberate rather than lax: the accept arm in `--self-test` below is a MEASURED artifact grid
+# carrying `⎿`, so overwriting the glyph would leave that arm asserting a shape no rule reads any
+# more — the printed-shape-with-a-green-job failure this file keeps having to guard against. Both
+# leads are three characters wide, so the payload column (5) is identical either way.
+_RAW_LEADS = ("  ⎿", "  ↳")
+
+
+def _lead_of(row):
+    """The result lead-in `row` starts with, or `None`. See [`_RAW_LEADS`] for why both pass."""
+    for lead in _RAW_LEADS:
+        if row.startswith(lead):
+            return lead
+    return None
+
+
 _LAYER_CALL = re.compile(r"^\s*»\s+")
 _LAYER_TAIL = re.compile(r"[✔✘]\s*\w+.*·\s*\d+\s+lines?\b")
 _TRUNC_RE = re.compile(r"… \+\d+ chars?\s*$")
@@ -1440,15 +1455,16 @@ def check_tool_block(raw_rows, tool="Read", require_truncation=True):
                 return False, "a layer call paints its result flush-left beneath the call: " \
                     + repr(r[:24])
         return True, ""
-    leads = [i for i, r in enumerate(raw_rows) if i > call and "⎿" in r]
+    leads = [i for i, r in enumerate(raw_rows) if i > call and _lead_of(r)]
     if not leads:
-        return False, "no result lead-in (⎿) row beneath the tool call"
+        return False, "no result lead-in (⎿ or ↳) row beneath the tool call"
     i = leads[0]
     row = raw_rows[i]
-    if not row.startswith(_RAW_LEAD):
-        return False, "the ⎿ lead-in does not start at the two-space indent: " + repr(row[:16])
-    if not row[len(_RAW_LEAD):].strip():
-        return False, "the ⎿ lead-in row carries no payload (the result must start on it)"
+    lead = _lead_of(row)
+    if lead is None:
+        return False, "the result lead-in does not start at the two-space indent: " + repr(row[:16])
+    if not row[len(lead):].strip():
+        return False, "the result lead-in row carries no payload (the result must start on it)"
     block = []
     for r in raw_rows[i:]:
         if not r.strip():
@@ -1505,13 +1521,14 @@ def check_folded_block(raw_rows, tool="Read"):
     if not _LAYER_TAIL.search(raw_rows[call]):
         return False, "the call row carries no result tail (✔/✘ … · N lines): " \
             + repr(raw_rows[call][:64])
-    leads = [i for i, r in enumerate(raw_rows) if i > call and r.startswith(_RAW_LEAD)]
+    leads = [i for i, r in enumerate(raw_rows) if i > call and _lead_of(r)]
     if not leads:
-        return False, ("no result lead-in row starting " + repr(_RAW_LEAD)
+        return False, ("no result lead-in row starting " + repr(_RAW_LEADS)
                        + ": the block is still COLLAPSED, so the `fold` step never expanded it")
     i = leads[0]
-    if not raw_rows[i][len(_RAW_LEAD):].strip():
-        return False, "the ⎿ lead-in row carries no payload (the result must start on it)"
+    lead = _lead_of(raw_rows[i])
+    if not raw_rows[i][len(lead):].strip():
+        return False, "the result lead-in row carries no payload (the result must start on it)"
     # The body runs lead-in plus every row that hangs at column 5. NOT "until the first blank row":
     # the measured grid puts the reply layer directly under the call with no blank between
     # (`… ✔ ok 0.0s · 2 lines`, then `[jack] …`, then `│ PARITYOK` — rows 29-31 of the committed

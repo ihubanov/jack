@@ -80,8 +80,9 @@ const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
 /// accent gutter — neither shape can be produced by the model quoting the prompt back.
 const USER_LABEL: &str = "operator@jack \u{276f} ";
 const ASSISTANT_LABEL: &str = "\u{2502} ";
-/// The `● Name(args)` tool header, distinct from Jack's `│ ` body gutter and drawn at column 0.
-const TOOL_BULLET: &str = "\u{25cf} ";
+/// Jack's console-log tool-call head (`» Name args`), distinct from the `│ ` body gutter and drawn
+/// at column 0 (#319 — it replaces the other CLI's `● Name(args)` bullet).
+const TOOL_CALL: &str = "\u{00bb} ";
 /// Jack's answer HEADER (#319): `[jack] <clock>`, alone on its row at column 0. The shape this
 /// replaces is the retired arrow label (`jack ▸ …` / `you ▸ …`), which is why the gate below reads
 /// it as a literal — the wrong shape *is* the defect.
@@ -6188,7 +6189,7 @@ fn gate52_tool_results_render_per_kind() {
         "the plan's checklist reached the chat text — #319 keeps it in the card body (T-23):\n{grid}"
     );
     assert!(
-        !grid.contains("\u{23bf}  PERKIND_BASH_ZZZ"),
+        !grid.contains("\u{21b3}  PERKIND_BASH_ZZZ"),
         "the Bash output mixed into the chat text instead of its card (T-23):\n{grid}"
     );
     assert!(
@@ -6207,7 +6208,7 @@ fn gate52_tool_results_render_per_kind() {
     );
     let full = sess.grid_text();
     assert!(
-        full.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
+        full.contains(&format!("{TOOL_CALL}TodoWrite 3 tasks")),
         "the TodoWrite badge did not carry its kind's argument shape (T-23):\n{full}"
     );
     assert!(
@@ -6223,7 +6224,7 @@ fn gate52_tool_results_render_per_kind() {
         .expect("the Bash badge row");
     let plan_row = rows
         .iter()
-        .position(|l| l.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")))
+        .position(|l| l.contains(&format!("{TOOL_CALL}TodoWrite 3 tasks")))
         .expect("the plan badge row");
     assert!(
         bash_row < plan_row,
@@ -9288,7 +9289,7 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     assert!(
         !clicked
             .lines()
-            .any(|line| line.contains('\u{23bf}') && line.contains("G70_SOLO")),
+            .any(|line| line.contains('\u{21b3}') && line.contains("G70_SOLO")),
         "the click expanded the solo run it did not name (#358):\n{clicked}"
     );
 
@@ -11784,7 +11785,7 @@ fn gate81_entering_plan_mode_mid_session_makes_the_session_read_only() {
     // The entry ask has its OWN dialog: it asks about planning read-only, not about approving a
     // plan (there is no plan yet) and not the generic escaped-args dump.
     //
-    // Wait on the dialog's QUESTION, never on the tool name. `● EnterPlanMode(read-only)` is the
+    // Wait on the dialog's QUESTION, never on the tool name. `» EnterPlanMode read-only` is the
     // live tool CARD in the pinned activity pane (#319), and `card_start` paints it from
     // `UiEvent::ToolCallRequested` — which the observer emits BEFORE the policy's ask reaches the
     // driver and `render_permission` parks the modal. A predicate that `EnterPlanMode`/`read-only`

@@ -23,12 +23,24 @@ use crate::ToolOutcome;
 use serde_json::Value;
 use std::time::Duration;
 
-/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from
-/// the transcript's prompt and answer gutters (#319).
-pub const TOOL_BULLET: &str = "\u{25cf} ";
-/// The tool-result detail lead-in (`⎿`) — result rows hang beneath the call header.
-pub const TOOL_RESULT: &str = "  \u{23bf}  ";
-/// Continuation indent for a multi-line result — sits under the `⎿` detail, not the header bullet.
+/// The tool-call lead (`»`) — a console-log line at column 0, distinct from the transcript's
+/// prompt and answer gutters (#319).
+///
+/// **#319 replaced the borrowed `●` bullet here.** `● Name(args)` with its parenthesised argument
+/// envelope is the other CLI's tool-card head; Jack's calls read as console-log lines in the same
+/// voice as [`card_summary`]'s shaped heads (`$ <cmd>`, `» read <path>`). `●` is still Jack's
+/// *speaker* marker on a reply row, which is why only the tool-call lead moved.
+pub const TOOL_CALL: &str = "\u{00bb} ";
+/// The tool-result lead-in (`↳`) — result rows hang beneath their call, in the call's own voice.
+///
+/// **#319 replaced the borrowed `⎿` lead-in here.** The width is deliberately unchanged (two-space
+/// indent, glyph, two spaces) so the payload still starts at column 5 — the column
+/// [`TOOL_RESULT_CONT`] indents to and [`visual_rows`] folds at. [`strip_row_prefix`] strips
+/// either prefix back off. `↳` is deliberately NOT a box-drawing glyph: `└`/`╰` are what
+/// `Block::bordered` paints, and a content lead that shares a glyph with dialog chrome reads as a
+/// border in the squint test #319 judges by.
+pub const TOOL_RESULT: &str = "  \u{21b3}  ";
+/// Continuation indent for a multi-line result — sits under the `↳` lead, flush at column 5.
 pub const TOOL_RESULT_CONT: &str = "     ";
 
 /// Maximum result lines drawn before a `… +N lines` remainder names the rest (#199). The same cap
@@ -142,11 +154,11 @@ pub enum Tone {
     Accent,
 }
 
-/// One transcript row produced by the dispatcher: already fully prefixed (with `⎿`/continuation
+/// One transcript row produced by the dispatcher: already fully prefixed (with lead-in/continuation
 /// indentation) so both renderers draw the same shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRow {
-    /// The row's text, including its `⎿` lead-in or continuation indent.
+    /// The row's text, including its `↳` lead-in or continuation indent.
     pub text: String,
     /// The weight the renderer should draw it with.
     pub tone: Tone,
@@ -175,7 +187,7 @@ impl ToolRow {
 
 /// Shape one dispatcher row into the physical rows the transcript draws (#295/U6).
 ///
-/// The first row keeps the dispatcher's own prefix (`⎿` detail or continuation indent), and every
+/// The first row keeps the dispatcher's own prefix (`↳` detail or continuation indent), and every
 /// fold is indented by [`TOOL_RESULT_CONT`] so a wrapped result reads as *under the call*, never
 /// flush at column 0 where it reads as another answer line. A row longer than the show budget is
 /// truncated with a `… +N chars` tail rather than wrapping into a stripe.
@@ -189,7 +201,7 @@ pub fn visual_rows(text: &str) -> Vec<String> {
 /// Two things deliberately differ from [`visual_rows`]. It never truncates: an expanded thought
 /// block exists to show the reasoning whole, so a long line folds rather than being cut with a
 /// `… +N chars` tail. And the caller supplies the continuation indent (`cont`), because reasoning
-/// hangs under its own `⋯` lead-in, not under a tool result's `⎿` — the row must read as the same
+/// hangs under its own `⋯` lead-in, not under a tool result's `↳` — the row must read as the same
 /// block, which is the whole defect: under `Wrap { trim: false }` an unfolded row restarts at
 /// column 0 and reads as another answer line.
 #[must_use]
@@ -236,14 +248,20 @@ fn fold_rows(text: &str, cont: &str, show: Option<usize>) -> Vec<String> {
     rows
 }
 
-/// The `● Name(args)` header for a tool call.
+/// The console-log head for a tool call (`» Name args`).
 ///
 /// The salient argument (and, for `TodoWrite`, the list length) comes from [`call_args`]; a
 /// multi-line argument is folded onto one line because the header is a single transcript row.
 #[must_use]
 pub fn call_header(name: &str, input: &Value) -> String {
     let args = call_args(name, input);
-    format!("{TOOL_BULLET}{name}({args})")
+    // #319: a console-log line, not the other CLI's `Name(args)` envelope. The name still leads so
+    // an unclassified tool is never mislabelled as one of the shaped kinds (the T-23 rule).
+    if args.is_empty() {
+        format!("{TOOL_CALL}{name}")
+    } else {
+        format!("{TOOL_CALL}{name} {args}")
+    }
 }
 
 /// The parenthesised argument shown in a call header, shaped per tool kind.
@@ -779,7 +797,7 @@ fn collapse(s: String) -> String {
 
 /// How much of an unclassified tool's argument a header shows before it is elided (#358).
 ///
-/// Narrower than [`ROW_SHOW`] on purpose: a `● Name(args)` header is ONE transcript row and is not
+/// Narrower than [`ROW_SHOW`] on purpose: a `» Name args` head is ONE transcript row and is not
 /// folded through [`visual_rows`], so an unbounded argument is what used to wrap the row over
 /// three lines of terminal — the operator's complaint about `sage_task`.
 const GENERIC_ARGS_SHOW: usize = 64;
@@ -828,8 +846,9 @@ fn elide(s: &str, max: usize) -> String {
 
 /// The live tool card's one-line call header (#319).
 ///
-/// The card is the tool's own visual layer, so its header reads as a command line rather than a
-/// `● Name(args)` transcript row: `$ cargo test`, `» read src/lib.rs:120-180`, `⌕ grep fn run`.
+/// The card is the tool's own visual layer, so its header reads as a console-log line rather than
+/// the other CLI's `● Name(args)` envelope: `$ cargo test`, `» read src/lib.rs:120-180`,
+/// `» edit <path>`.
 /// Kinds without a shell-like spelling keep the generic header, so an unclassified tool is never
 /// mislabelled as one of the shaped ones (the T-23 rule).
 #[must_use]
@@ -856,6 +875,10 @@ pub fn card_summary(name: &str, input: &Value) -> String {
         ToolKind::Glob => {
             let pat = input.get("pattern").and_then(Value::as_str).unwrap_or("");
             format!("\u{00bb} glob {pat}")
+        }
+        ToolKind::Edit => {
+            let path = input.get("file_path").and_then(Value::as_str).unwrap_or("");
+            format!("{TOOL_CALL}edit {path}")
         }
         _ => call_header(name, input),
     }
@@ -1435,15 +1458,15 @@ mod tests {
     fn call_headers_are_shaped_per_kind() {
         assert_eq!(
             call_header("Grep", &json!({"pattern": "TODO", "path": "crates"})),
-            format!("{TOOL_BULLET}Grep(TODO in crates)")
+            format!("{TOOL_CALL}Grep TODO in crates")
         );
         assert_eq!(
             call_header("TodoWrite", &json!({"todos": [{}, {}, {}]})),
-            format!("{TOOL_BULLET}TodoWrite(3 tasks)")
+            format!("{TOOL_CALL}TodoWrite 3 tasks")
         );
         assert_eq!(
             call_header("Bash", &json!({"command": "echo a\necho b"})),
-            format!("{TOOL_BULLET}Bash(echo a echo b)")
+            format!("{TOOL_CALL}Bash echo a echo b")
         );
     }
 
@@ -1485,7 +1508,7 @@ mod tests {
         // multi-line value could break the one-row promise.
         assert_eq!(
             call_header("describe", &json!({"text": "line one\nline two"})),
-            format!("{TOOL_BULLET}describe(line one line two)")
+            format!("{TOOL_CALL}describe line one line two")
         );
         // Nothing string-valued: compact JSON, still elided and still one row.
         let plain = call_args("custom", &json!({"count": 3, "nested": {"a": 1}}));
