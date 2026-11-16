@@ -73,6 +73,9 @@ pub mod prompt;
 // #381: the enforcement half of the "Stop, or keep watching" discipline — a deterministic
 // detector for a turn that ends by promising a resume nothing will wake it for.
 pub mod promised_resume;
+// #596: a headless run has no reader to answer "go on", so a turn that announces work and makes no
+// call would end the run having done none of it — detected here, bounded, headless only.
+pub mod narration;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.

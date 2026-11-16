@@ -1482,6 +1482,20 @@ fn has_answer_text(blocks: &[ContentBlock]) -> bool {
     })
 }
 
+/// #596: the plain text of a turn, joined in emission order. Used only to read what a tool-free
+/// turn actually said — the narration detector asks one question of it and stores nothing.
+#[must_use]
+fn turn_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One §10.2 block the loop must enforce: a confirmed content failure (`axis` A/B/C) or an
 /// unavailable judge (`axis` U). Both take the same path — one correction turn, then
 /// [`TurnOutcome::StopGatePrevented`].
@@ -2747,6 +2761,10 @@ impl Agent {
         // `jack-core` has no `jack-tools` dependency to call the tool with.
         let mut brief_rejected: Option<String> = None;
         let mut brief_failed: Option<String> = None;
+        // #596: how many narrated turns this headless run has already been continued for. Bounded
+        // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
+        // the run instead of spinning; a turn that calls a tool resets it.
+        let mut narration_continues: u32 = 0;
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -3305,6 +3323,9 @@ impl Agent {
                 continue;
             }
             if !calls.is_empty() {
+                // #596: a turn that called a tool did work, so a later narrated turn starts its own
+                // budget. Without this, two narrations anywhere in a long run would end it.
+                narration_continues = 0;
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
                     // #306 S2: a cancel requested between calls stops the rest of this round. The
@@ -3654,6 +3675,40 @@ impl Agent {
                     last_turn,
                     nudge_error: None,
                 });
+            }
+            // #596: a headless `--print` run has no reader to answer "go on", so a turn that only
+            // ANNOUNCES the work ends the task having done none of it. Observed on TB2
+            // `circuit-fibsqrt`: the final result was "I'll start by reading the simulator and the
+            // example gates file." and the run stopped after four turns while Terminus 2 kept
+            // working. Reached only for a turn that would otherwise END (`EndTurn`), so the
+            // declared-quirk stop gate above still wins; interactive runs are untouched, and the
+            // continuation is bounded so a model that only ever narrates still ends.
+            if self.config.dispatch.headless
+                && narration_continues < crate::narration::MAX_CONTINUATIONS
+                && crate::narration::decide(&turn_text(&turn.blocks))
+                    == crate::narration::Decision::Continue
+            {
+                narration_continues += 1;
+                jack_provider::debug::log(&format!(
+                    "narrated-tool-free-turn round={turns} continues={narration_continues} \
+                     action=continue"
+                ));
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the reply announced work but made no tool call — continuing the run \
+                         ({narration_continues}/{})",
+                        crate::narration::MAX_CONTINUATIONS
+                    ));
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: crate::narration::NARRATION_CONTINUE.to_string(),
+                    }],
+                    // Harness feedback, not the user's words: never a cue or a pin (#228).
+                    is_meta: true,
+                });
+                continue;
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
             // A confirmed failure forces exactly ONE more turn (forced non-streaming); a second
@@ -11145,6 +11200,115 @@ mod tests {
             vec!["call_a", "call_b"],
             "the runner must see the provider's own ids, in order"
         );
+    }
+
+    /// #596: a headless `--print` run must not end on a turn that only ANNOUNCES the work. The
+    /// model narrates (the exact TB2 `circuit-fibsqrt` shape), the loop continues the run, and the
+    /// task is finished by the call the narration promised. Every other test in this module leaves
+    /// `headless` false, so they are the interactive-invariance half of this pair: if the
+    /// continuation were not gated on the flag, they would end a turn early.
+    #[tokio::test]
+    async fn a_headless_run_continues_past_a_narration_only_turn() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::MessageStart {
+                        id: "m1".into(),
+                        role: Role::Assistant,
+                        model: None,
+                    },
+                    // Turn 1: an announcement, and the turn ends with no tool call.
+                    Event::TextDelta {
+                        text: "I'll start by reading the simulator and the example gates file."
+                            .into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                // Turn 2: the work the narration promised.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"a.rs\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // Turn 3: a completion statement, which must end the run.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "The task is complete: a.rs has one line.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "solve circuit-fibsqrt".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "the run must finish on the completion turn, not the narration"
+        );
+        assert_eq!(
+            result.turns, 3,
+            "narration, the call it promised, then completion"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            3,
+            "the narrated turn must not be the last request the model sees"
+        );
+        // The continuation is harness feedback — a meta user turn carrying the nudge, right after
+        // the narrated assistant turn.
+        let nudged = result.messages.iter().any(|message| {
+            message.is_meta
+                && matches!(
+                    message.content.first(),
+                    Some(ContentBlock::Text { text })
+                        if text.as_str() == crate::narration::NARRATION_CONTINUE
+                )
+        });
+        assert!(nudged, "the narration nudge must be in the transcript");
+        // And what the operator sees is the completion text, never the announcement.
+        let last = result
+            .messages
+            .last()
+            .and_then(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            });
+        assert_eq!(last, Some("The task is complete: a.rs has one line."));
     }
 
     #[tokio::test]
