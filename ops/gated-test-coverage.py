@@ -195,6 +195,12 @@ def strip_yaml_comment(line: str) -> str:
 # A command that RUNS tests. A `cargo build --features X` job compiles X but executes nothing, so
 # it is not coverage: the module's tests still never run. Only these lines may contribute.
 TEST_RUN = re.compile(r"\bcargo\s+(?:test|nextest)\b")
+# `--no-run` builds the test BINARIES and executes none of their tests, so it is the same false
+# green as `cargo build`: the module compiles and every one of its tests stays unexecuted. It
+# matches TEST_RUN, so excluding it has to be explicit — `export-test-compile` consists solely of
+# `cargo test --no-run --workspace --features jack-tui/tui` and was credited for the 147
+# `jack-tui/tui` tests it never ran.
+NO_RUN = re.compile(r"--no-run\b")
 # `jack-dynmem = { path = "...", features = ["provider-msg"] }` — a DEPENDENCY declaration. Its
 # features are enabled for every build of the depending crate, with no CLI flag involved, which is
 # why reading `--features` alone under-reports coverage (it false-redded `resident` on the trace:
@@ -243,7 +249,11 @@ CHANGES_INLINE = re.compile(r"^\s*(?:-\s*)?changes:\s*\[(.*)\]\s*$")
 CHANGES_BLOCK = re.compile(r"^\s*(?:-\s*)?changes:\s*$")
 LIST_ITEM = re.compile(r"^\s*-\s*(.+?)\s*$")
 QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
-WORKSPACE_ARG = re.compile(r"--workspace\b|\s-p\s+(?:jack-|--package)")
+# Only a LITERAL `--workspace` builds every member, which is the premise of the dependency-declared
+# credit below. `-p jack-cli` builds ONE crate and runs only its test targets, so it cannot turn a
+# dependency declaration into coverage; matching `-p` here credited `jack-dynmem/resident` to
+# single-package runs that never compiled the module under the only feature its tests need.
+WORKSPACE_ARG = re.compile(r"--workspace\b")
 
 
 def glob_to_regex(glob: str) -> re.Pattern:
@@ -365,7 +375,7 @@ def parse_ci_jobs(ci_text: str) -> dict[str, dict]:
                     rec["changes"].append(q.group(1) or q.group(2))
                 continue
             mode = "job"
-        if TEST_RUN.search(line):
+        if TEST_RUN.search(line) and not NO_RUN.search(line):
             # `--workspace` (or `-p` naming several packages) is what makes a DEPENDENCY-declared
             # feature reach this module: the run builds every member. A `-p <one crate>` run does
             # not, so it cannot be credited by the implicit rule in `check()`.
@@ -602,6 +612,84 @@ def self_test(quiet: bool = False) -> int:  # noqa: ARG001 - kept for CLI symmet
                 print("   ", p)
             return 1
         print("self-test ok: GREEN once the module path is in the job's changes:")
+
+        # 7. `--no-run` must NOT count as running tests. It matches TEST_RUN, so a job made only of
+        #    `cargo test --no-run --workspace --features X` compiled X and executed none of its
+        #    tests — `export-test-compile` was credited for all 147 `jack-tui/tui` tests that way.
+        gaps.write_text("")
+        ci.write_text(
+            "test:\n  script:\n"
+            "    - cargo test --workspace --features jack-tui/tui\n"
+            "export-test-compile:\n  script:\n"
+            "    - cargo test --no-run --workspace --features jack-tools/grep-tool\n"
+        )
+        problems = check(crates, ci, gaps)
+        if not any("grep-tool" in p and "UNCOVERED" in p for p in problems):
+            print("SELFTEST FAILED: credited a --no-run (compile-only) job as coverage")
+            for p in problems:
+                print("   ", p)
+            return 1
+        print("self-test ok: a --no-run (compile-only) job is not coverage")
+
+        # 7b. dropping `--no-run` from the same job -> GREEN, so case 7 fails for the compile-only
+        #     reason and not because the job stopped enabling the feature.
+        ci.write_text(
+            "test:\n  script:\n"
+            "    - cargo test --workspace --features jack-tui/tui\n"
+            "export-test-compile:\n  script:\n"
+            "    - cargo test --workspace --features jack-tools/grep-tool\n"
+        )
+        if check(crates, ci, gaps):
+            print("SELFTEST FAILED: red on the same job once --no-run is gone")
+            for p in check(crates, ci, gaps):
+                print("   ", p)
+            return 1
+        print("self-test ok: GREEN once the same job drops --no-run")
+
+        # 8. A dependency-declared feature is credited only for a LITERAL `--workspace` run.
+        #    `-p jack-cli` builds one crate and runs only its test targets, so it cannot turn a
+        #    dependency declaration into coverage. WORKSPACE_ARG used to match `-p jack-`, which
+        #    credited `jack-dynmem/resident` to single-package runs that never compiled it with the
+        #    `provider-msg` feature its 13 tests need.
+        gaps.write_text("")
+        (crates / "jack-tools/src/grep.rs").unlink(missing_ok=True)
+        (crates / "jack-tools/src/lib.rs").write_text("")
+        (crates / "jack-dynmem/src").mkdir(parents=True, exist_ok=True)
+        (crates / "jack-dynmem/src/lib.rs").write_text(
+            '#[cfg(feature = "provider-msg")]\nmod resident;\n'
+        )
+        (crates / "jack-dynmem/src/resident.rs").write_text("#[test]\nfn thirteen() {}\n")
+        (crates / "jack-cli").mkdir(parents=True, exist_ok=True)
+        (crates / "jack-cli/Cargo.toml").write_text(
+            '[dependencies]\njack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }\n'
+        )
+        ci.write_text(
+            "feature-tui:\n  script:\n"
+            "    - cargo test -p jack-tui --features tui\n"
+            "single-package:\n  script:\n"
+            "    - cargo test -p jack-cli\n"
+        )
+        problems = check(crates, ci, gaps)
+        if not any("provider-msg" in p and "UNCOVERED" in p for p in problems):
+            print("SELFTEST FAILED: credited a dependency-declared feature on a single-package run")
+            for p in problems:
+                print("   ", p)
+            return 1
+        print("self-test ok: a single-package run does not credit a dependency-declared feature")
+
+        # 8b. the same run made `--workspace` -> GREEN, which is the premise the credit rests on.
+        ci.write_text(
+            "feature-tui:\n  script:\n"
+            "    - cargo test -p jack-tui --features tui\n"
+            "single-package:\n  script:\n"
+            "    - cargo test --workspace -p jack-cli\n"
+        )
+        if check(crates, ci, gaps):
+            print("SELFTEST FAILED: red on a real --workspace run of a dependency-declared feature")
+            for p in check(crates, ci, gaps):
+                print("   ", p)
+            return 1
+        print("self-test ok: GREEN on a literal --workspace run of a dependency-declared feature")
         return 0
     finally:
         import shutil
