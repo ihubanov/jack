@@ -1824,55 +1824,9 @@ msrv-floor:
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
         exit 0
       fi
-    # #570: a feature-INDEPENDENT test target runs ONCE, not three times.
-    #
-    # Traced on job 247045 / pipeline 10363 (main, green): this job is 20.74 min, of which
-    # **15.44 min is test EXECUTION** and only 2.13 min is compiling all seven feature sets —
-    # the cost is not the build and not the executor. The three `cargo test -p jack-cli` passes
-    # re-run many targets whose test-NAME set is identical in all three, for the same tree.
-    #
-    # Measured by name, not by count (a count comparison is the vacuous-pass shape #578 exists to
-    # stop): default 458 ⊂ live-transport 632 ⊂ tui 812 (target,test) result-lines, and 22 targets
-    # report an IDENTICAL name set in all three passes. Skipping those in the `live-transport`
-    # pass alone saves 426.5 s / 7.11 min of the job with 0 names lost.
-    #
-    # Why this is safe and stays safe:
-    #   * `default` and `tui` run IN FULL. `default` is the only pass that compiles the
-    #     `#[cfg(not(feature = ...))]` arms in src/main.rs, and `tui` is a strict superset.
-    #   * Which targets the `live-transport` pass keeps is derived from SOURCE
-    #     (`--emit-cargo-args`), not from a hardcoded list: a file whose `cfg(...)` names a
-    #     feature is dependent; one that does not is skipped there because `default` already ran
-    #     it. A new test file is therefore NOT silently dropped — if it mentions a feature it is
-    #     dependent and runs, and if it does not, the trace check below still demands its names.
-    #   * `--verify` reads every pass's trace and REFUSES unless each skipped target reported its
-    #     names in a pass that ran, AND every name recorded in the committed baseline is still
-    #     reported. Deleting a test therefore requires updating the baseline in the same commit:
-    #     removal stays a decision, never a side effect of this optimisation.
-    #
-    # PROVE THE GUARD FIRES FIRST (§6.4.1): the self-test seeds a skipped target that reported no
-    # name and REQUIRES a refusal, then requires a correct run to be accepted. A guard only ever
-    # seen to pass is a claim, not a gate.
-    - python3 ops/msrv-floor-test-scope.py --self-test
-    - |
-      set -o pipefail
-      # `default` — FULL. Nothing may be skipped here.
-      cargo test -p jack-cli 2>&1 | tee target/msrv-default.trace
-    - |
-      set -o pipefail
-      # `live-transport` — only the targets whose test set can actually differ under this feature.
-      cargo test -p jack-cli --features live-transport \
-        $(python3 ops/msrv-floor-test-scope.py --emit-cargo-args) \
-        2>&1 | tee target/msrv-lt.trace
-    - |
-      set -o pipefail
-      # `tui` — FULL. Implies live-transport; its set is the superset the two above are checked in.
-      cargo test -p jack-cli --features tui 2>&1 | tee target/msrv-tui.trace
-    - |
-      python3 ops/msrv-floor-test-scope.py --verify \
-        --trace target/msrv-default.trace \
-        --trace target/msrv-lt.trace \
-        --trace target/msrv-tui.trace \
-        --baseline conformance/fixtures/ci/msrv-floor-test-names.json
+    - cargo test  -p jack-cli                                          # default
+    - cargo test  -p jack-cli     --features live-transport
+    - cargo test  -p jack-cli     --features tui
     - cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
     - cargo test  -p jack-tools   --features webfetch
     - cargo test  -p jack-tools   --features grep-tool
