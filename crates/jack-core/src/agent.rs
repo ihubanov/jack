@@ -5667,13 +5667,36 @@ impl Agent {
     /// #549: the **synchronous** sufficiency verdict — the gate's input, as opposed to
     /// [`Self::judge_sufficiency`]'s fire-and-forget instrumentation line.
     ///
-    /// It forks for the same reason `judge_sufficiency` does: the live judge `block_on`s its own
-    /// runtime, which panics inside this session's async runtime. The difference is that this one
-    /// **joins**, because the caller cannot decide whether to fold without the answer.
+    /// The judge is called **inline**. It used to run on a forked thread that this method `join`ed
+    /// with no deadline — while the caller ([`Self::shape_request`]) holds the fold-cache mutex for
+    /// its whole body. A judge that accepted the request and then stopped answering therefore
+    /// wedged the turn *and* left the fold cache locked behind it (#593).
     ///
-    /// Fail-open in the only direction the page permits: a spawn failure, a panicked worker, or a
-    /// judge that could not answer all yield [`jack_dynmem::SufficiencyVerdictKind::Unmeasured`],
-    /// which keeps the full context. An unavailable judge must never read as consent.
+    /// The fork's stated reason — that the live judge `block_on`s its own runtime and would panic
+    /// inside this session's async runtime — does not hold for this caller. On the HTTP arm the
+    /// `block_on` runs on the transport's own `jack-judge-call` thread and the caller only waits on
+    /// an OS channel; on the library arm there is no `block_on` at all.
+    ///
+    /// **The deadline is the transport's, and both arms already have one.** This call passes
+    /// `SUFFICIENCY_TIMEOUT_MS` (30 s): the HTTP arm waits `timeout_ms + CALLER_GRACE_MS` on a plain
+    /// OS `recv_timeout` (a tokio timer cannot fire on a runtime nobody is polling — #566), and the
+    /// library arm bounds admission with `gate.acquire(timeout_ms)` and the exchange with
+    /// `budget_ms`. No extra timer is imposed here: an inline blocking call cannot be interrupted
+    /// from its own thread, so any deadline at this call site would have to bring the fork back.
+    ///
+    /// So the worst case is unchanged — the transport's budget was the binding constraint either
+    /// way, and a transport that ignored its own bound would wedge this call exactly as it wedged
+    /// the old `join`. What inlining actually removes is the forked worker: an abandoned worker held
+    /// a second handle to the shared judge alive behind a `join` that never returned, and on the
+    /// library arm that worker kept the one shared child's mutex for as long as it lived, starving
+    /// every other judge site (#514, #562). With the call inline there is no worker to abandon.
+    ///
+    /// Fail-open in the only direction the page permits: a missing judge, a judge that cannot
+    /// answer, and a panicking transport all yield
+    /// [`jack_dynmem::SufficiencyVerdictKind::Unmeasured`], which keeps the full context. An
+    /// unavailable judge must never read as consent. `catch_unwind` replaces what `join` used to
+    /// absorb — a panic in the old worker surfaced as `Err` and became `Unmeasured`, and it must not
+    /// now unwind through `shape_request` while the fold-cache guard is held.
     fn sufficiency_now(
         &self,
         thread: &jack_dynmem::ThreadKey,
@@ -5683,27 +5706,23 @@ impl Agent {
         let Some(judge) = self.dynmem_judge.clone() else {
             return jack_dynmem::SufficiencyVerdictKind::Unmeasured;
         };
-        let sink = self.dynmem_debug.clone();
         let sid = thread.session_id().to_string();
-        let cue = cue.to_string();
         let text = message_text(attachment);
         let recalled = recalled_items(attachment);
-        let handle = std::thread::Builder::new()
-            .name("jack-dynmem-sufficiency-gate".to_string())
-            .spawn(move || {
-                let p = jack_dynmem::did_recall_suffice(judge.as_ref(), &cue, &text);
-                if let Some(path) = sink.as_deref() {
-                    jack_dynmem::emit(
-                        Some(path),
-                        &jack_dynmem::sufficiency_line(&sid, "main", p, recalled),
-                    );
-                }
-                jack_dynmem::sufficiency_verdict(p, jack_dynmem::SUFFICIENCY_BAR)
-            });
-        handle
-            .ok()
-            .and_then(|h| h.join().ok())
-            .unwrap_or(jack_dynmem::SufficiencyVerdictKind::Unmeasured)
+        // `AssertUnwindSafe` is sound: a panic yields `Unmeasured` and the judge is never touched
+        // again, so no broken invariant crosses the boundary. The default hook still prints the
+        // panic message, exactly as the abandoned worker thread did.
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jack_dynmem::did_recall_suffice(judge.as_ref(), cue, &text)
+        }))
+        .unwrap_or_default();
+        if let Some(path) = self.dynmem_debug.as_deref() {
+            jack_dynmem::emit(
+                Some(path),
+                &jack_dynmem::sufficiency_line(&sid, "main", p, recalled),
+            );
+        }
+        jack_dynmem::sufficiency_verdict(p, jack_dynmem::SUFFICIENCY_BAR)
     }
 
     /// #303 S4 / #201: clear the material-change key and memo at the turn boundary, so the next
@@ -13615,6 +13634,81 @@ mod tests {
         }
     }
 
+    /// A transcript well past the 16k fold budget, so the gate has a real fold to refuse.
+    fn over_budget_history() -> Vec<Message> {
+        let read = "filler line that stands in for a large file read\n".repeat(120);
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "ANCIENT-ASK: the oldest turn in this session".into(),
+            }],
+            is_meta: false,
+        }];
+        for i in 0..12 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "now summarise the twelve reports".into(),
+            }],
+            is_meta: false,
+        });
+        history
+    }
+
+    /// The gate armed with a scripted judge. `context_window` is pinned (#385) so this fixture
+    /// keeps the 16k budget the history above is sized against.
+    fn armed_agent(judge: Arc<dyn jack_dynmem::JudgeTransport>) -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-549-gate".into()),
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Box::new(OneHitRecall));
+        agent.sufficiency_gate = true;
+        agent.dynmem_judge = Some(judge);
+        agent
+    }
+
+    fn has_recalled_block(out: &[Message]) -> bool {
+        out.iter().any(|m| {
+            m.content.iter().any(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+            )
+        })
+    }
+    fn carries_ancient(out: &[Message]) -> bool {
+        out.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("ANCIENT-ASK")))
+        })
+    }
+
     /// #549 spec §3.1 — the gate driven through **all three** verdicts with the doubles already in
     /// this module, asserting on the assembled request. No network, no model call.
     ///
@@ -13629,106 +13723,6 @@ mod tests {
     /// arm folds; drop the gate and the insufficient arm folds.
     #[test]
     fn the_sufficiency_gate_keeps_the_full_history_unless_the_judge_says_sufficient() {
-        struct OneHitRecall;
-        impl jack_dynmem::RecallDeps for OneHitRecall {
-            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
-                None
-            }
-            fn search_transcript(
-                &self,
-                _query_vec: Option<&[f32]>,
-                _query_text: &str,
-                _k: usize,
-            ) -> Vec<jack_dynmem::RecalledItem> {
-                vec![jack_dynmem::RecalledItem {
-                    id: "recall:1".into(),
-                    text: "an older recalled note".into(),
-                    source: jack_dynmem::RecallSource::Transcript,
-                    is_prompt: false,
-                    provenance: jack_dynmem::RecallProvenance::default(),
-                    links: Vec::new(),
-                }]
-            }
-            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
-                Vec::new()
-            }
-        }
-
-        /// A transcript well past the 16k fold budget, so the gate has a real fold to refuse.
-        fn over_budget_history() -> Vec<Message> {
-            let read = "filler line that stands in for a large file read\n".repeat(120);
-            let mut history = vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "ANCIENT-ASK: the oldest turn in this session".into(),
-                }],
-                is_meta: false,
-            }];
-            for i in 0..12 {
-                let id = format!("read-{i}");
-                history.push(Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: "Read".into(),
-                        input: serde_json::json!({ "file_path": "report.md" }),
-                    }],
-                    is_meta: false,
-                });
-                history.push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::ToolResult {
-                        tool_use_id: id,
-                        content: Value::String(read.clone()),
-                        tool_use_result: None,
-                        is_error: false,
-                    }],
-                    is_meta: false,
-                });
-            }
-            history.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: "now summarise the twelve reports".into(),
-                }],
-                is_meta: false,
-            });
-            history
-        }
-
-        /// The gate armed with a scripted judge. `context_window` is pinned (#385) so this fixture
-        /// keeps the 16k budget the history above is sized against.
-        fn armed_agent(judge: Arc<dyn jack_dynmem::JudgeTransport>) -> Agent {
-            let mut agent = Agent::new(
-                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    session_id: Some("sess-549-gate".into()),
-                    context_window: Some(32_000),
-                    ..Default::default()
-                },
-            );
-            agent.recall = Some(Box::new(OneHitRecall));
-            agent.sufficiency_gate = true;
-            agent.dynmem_judge = Some(judge);
-            agent
-        }
-
-        fn has_recalled_block(out: &[Message]) -> bool {
-            out.iter().any(|m| {
-                m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
-                })
-            })
-        }
-        fn carries_ancient(out: &[Message]) -> bool {
-            out.iter().any(|m| {
-                m.content.iter().any(
-                    |b| matches!(b, ContentBlock::Text { text } if text.contains("ANCIENT-ASK")),
-                )
-            })
-        }
-
         // (1) SUFFICIENT — the recalled block is present and the fold released the oldest turn.
         let sufficient =
             armed_agent(Arc::new(FixedJudge(0.9))).request_messages(&over_budget_history());
@@ -13765,6 +13759,86 @@ mod tests {
         assert!(
             carries_ancient(&unmeasured),
             "an unmeasured verdict keeps the full context"
+        );
+    }
+
+    /// A judge transport that accepts the request and then stops answering for a while — the shape
+    /// of a reachable judge that has wedged (#593). Distinct from [`UnreachableJudge`], which
+    /// refuses **immediately** and so never exercises the waiting path at all.
+    struct StallingJudge(std::time::Duration);
+
+    impl jack_dynmem::JudgeTransport for StallingJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            std::thread::sleep(self.0);
+            None
+        }
+    }
+
+    /// A judge transport that panics mid-call. The gate must survive it: the panic cannot unwind
+    /// through `shape_request` while that function holds the fold-cache mutex, so
+    /// `sufficiency_now`'s `catch_unwind` must absorb it into `Unmeasured`.
+    struct PanickingJudge;
+
+    impl jack_dynmem::JudgeTransport for PanickingJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            panic!("the judge panicked mid-call");
+        }
+    }
+
+    /// #593 — the gate must fail **open** against a judge that accepts and then hangs, and must
+    /// absorb a panicking judge instead of unwinding through the caller.
+    ///
+    /// Both halves are load-bearing, and neither is covered by the all-three-verdicts test above:
+    /// that one uses `UnreachableJudge`, which returns `None` without ever waiting, so a regression
+    /// that re-introduced an unbounded wait would still pass it.
+    ///
+    /// * The stalling half pins that a judge which waits still yields `Unmeasured` (no fold) inside
+    ///   a bounded time. If someone restores a `join` with no deadline, this case stops returning.
+    /// * The panicking half pins `catch_unwind`. Without it the panic unwinds out of
+    ///   `request_messages` and this test fails — with the fold-cache guard held, which is exactly
+    ///   the poisoning the inline call must not expose.
+    #[test]
+    fn the_549_gate_fails_open_on_a_stalling_and_a_panicking_judge() {
+        let started = std::time::Instant::now();
+        let stalling = armed_agent(Arc::new(StallingJudge(std::time::Duration::from_millis(
+            150,
+        ))))
+        .request_messages(&over_budget_history());
+        assert!(
+            !has_recalled_block(&stalling),
+            "a judge that accepted the call and never answered must fail open, not consent"
+        );
+        assert!(
+            carries_ancient(&stalling),
+            "an unmeasured verdict keeps the full context, including the oldest turn"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the stalling judge took {:?} — a bounded wait, not an unbounded one",
+            started.elapsed()
+        );
+
+        let panicking =
+            armed_agent(Arc::new(PanickingJudge)).request_messages(&over_budget_history());
+        assert!(
+            !has_recalled_block(&panicking),
+            "a panicked judge must fail open — a consumer that caught nothing must never consent"
+        );
+        assert!(
+            carries_ancient(&panicking),
+            "a panicked judge keeps the full context"
         );
     }
 

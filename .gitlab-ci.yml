@@ -1911,6 +1911,13 @@ feature-live-transport:
         # #566 regression: a judge whose request capture blocks must not wedge the caller. The
         # case sets the process-global `JACK_JUDGE_CAPTURE` to a FIFO, so it runs serially.
         cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
+        # #593: the sufficiency gate's judge call must return inside its own budget against a judge
+        # that ACCEPTS the connection and then never answers — the shape actually observed (1612 s
+        # of silence with nothing in flight), not the refused-port shape `judge_loopback` already
+        # covers. Its stall case asserts the socket was really accepted, so it cannot report green
+        # having measured a refusal, and it asserts elapsed against the call's own budget rather
+        # than against the watchdog.
+        cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
       else
         echo "live-transport feature not declared yet — skipping"
       fi
