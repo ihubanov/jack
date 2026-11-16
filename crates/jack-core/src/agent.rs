@@ -13830,9 +13830,10 @@ mod tests {
             vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: "Set up the git web server and make sure http://localhost:8080/hello.html \
+                    text:
+                        "Set up the git web server and make sure http://localhost:8080/hello.html \
                            is served."
-                        .into(),
+                            .into(),
                 }],
                 is_meta: false,
             }]
@@ -13879,7 +13880,10 @@ mod tests {
         // Every axis passes: only the deterministic end-state check can block.
         .with_verify_judge(Some(Arc::new(FixedJudge(1.0))));
 
-        let run = agent.run_with(task(), None).await.expect("the run completes");
+        let run = agent
+            .run_with(task(), None)
+            .await
+            .expect("the run completes");
 
         // The core assertion of #600: the run MUST NOT be reported as a success.
         assert_eq!(

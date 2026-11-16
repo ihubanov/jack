@@ -346,8 +346,7 @@ fn targets(criterion: &Criterion, call: &ToolCall) -> bool {
                     }
                 }
                 let call_host: String = chars[start..].iter().collect();
-                let same = call_host == host
-                    || (is_loopback(&call_host) && is_loopback(&host));
+                let same = call_host == host || (is_loopback(&call_host) && is_loopback(&host));
                 if whole && same {
                     return true;
                 }
@@ -469,11 +468,7 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
         // is kept exactly as written (no prefix stripping, which would corrupt `localhostfoo`).
         let host = lower[start..idx].to_string();
         // The span is `host` + the colon at `idx` + the digits, so the end is `idx + 1 + len`.
-        push(
-            host,
-            port,
-            lower[start..idx + 1 + digits.len()].to_string(),
-        );
+        push(host, port, lower[start..idx + 1 + digits.len()].to_string());
     }
     // "port 8080" / "port 8080." — a bare port name, host assumed local.
     for (idx, _) in lower.match_indices("port ") {
@@ -495,8 +490,8 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
 fn extract_artifacts(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
-        let word =
-            word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+        let word = word
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
         if word.is_empty() || word.contains('/') || word.starts_with('.') {
             continue;
         }
@@ -1254,15 +1249,19 @@ mod tests {
         let untouched =
             vec![ToolCall::new("Read", false, "x").with_input(r#"{"file_path":"a.rs"}"#)];
         assert!(unexercised_end_state(&task, &untouched).is_some());
-        let touched = vec![ToolCall::new("Write", false, "ok")
-            .with_input(r#"{"file_path":"/tmp/results.csv"}"#)];
+        let touched =
+            vec![ToolCall::new("Write", false, "ok")
+                .with_input(r#"{"file_path":"/tmp/results.csv"}"#)];
         assert!(unexercised_end_state(&task, &touched).is_none());
     }
 
     #[test]
     fn the_input_is_capped_and_defaults_empty() {
         let plain = ToolCall::new("Read", false, "ok");
-        assert_eq!(plain.input, "", "a call recorded without input carries none");
+        assert_eq!(
+            plain.input, "",
+            "a call recorded without input carries none"
+        );
         let long = "y".repeat(10_000);
         let capped = ToolCall::new("Bash", false, "ok").with_input(&long);
         assert_eq!(capped.input.chars().count(), TOOL_INPUT_CHARS);
