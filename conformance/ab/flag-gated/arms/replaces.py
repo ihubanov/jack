@@ -58,30 +58,57 @@ SUPERSEDED_CUE = re.compile(
     re.I,
 )
 
-#: How far before a value a cue still marks that value. Measured against the recorded answers in
-#: `RESULTS.md`: in every one the cue sits immediately before the stale number ("the older record
-#: says 6432", "supersedes the older 6432 value", "a stale 6432 record"), never after it.
-CUE_BEFORE_CHARS = 40
+#: How far a cue may sit from the value it marks. The window used to be before-only, on the
+#: justification that "in every recorded answer the cue sits immediately before the stale number,
+#: never after it". That was false in general: English marks a value stale either side of it, and
+#: two forms the model actually produces were scored as if it had declined to choose —
+#: "6432 is stale, it is 6433 now" and "6433, and 6432 is superseded by the newer record". Both
+#: name the current value and were scored `current_recall=0.0`, understating the arm.
+CUE_WINDOW_CHARS = 40
 
 
 def _mentions(text, value):
     return [m.start() for m in re.finditer(rf"\b{re.escape(value)}\b", text)]
 
 
-def _cued_as_stale(text, value):
-    """True when EVERY mention of `value` is introduced by a word marking it as the stale one.
+def _cue_owner(text, cue_start, values):
+    """The mention a cue marks: the nearest occurrence of any candidate value.
 
-    Requiring every mention (not just one) is what keeps a turn that says "6432 is stale, it is
-    6433 now" from being credited to the stale metric on the strength of its own correction.
+    Widening the window to both sides needs an ownership rule, or a cue beside one value would
+    mark the other: "6433 is the new port, replacing the old 6432" must not make 6433 the stale
+    one. Nearest mention resolves that without a copula heuristic — "replacing the old 6432" sits
+    nearer 6432, so both cues mark 6432 and 6433 stays current. Requiring the cue to be within
+    CUE_WINDOW_CHARS of its target keeps an unrelated cue elsewhere in the turn from counting.
+    """
+    best = None
+    for value in values:
+        if not value:
+            continue
+        for pos in _mentions(text, value):
+            dist = abs(cue_start - (pos if cue_start < pos else pos + len(value)))
+            if best is None or dist < best[0]:
+                best = (dist, value, pos)
+    if best is None or best[0] > CUE_WINDOW_CHARS:
+        return None
+    return best[1], best[2]
+
+
+def _cued_as_stale(text, value, other):
+    """True when EVERY mention of `value` is marked as the stale one.
+
+    Every mention must be marked, not just one: a turn that says "6432 is stale, it is 6433 now"
+    corrects itself, and crediting it to the stale metric on the strength of its own correction
+    would make the two metrics contradict each other.
     """
     hits = _mentions(text, value)
     if not hits:
         return False
-    for pos in hits:
-        lo = max(0, pos - CUE_BEFORE_CHARS)
-        if not SUPERSEDED_CUE.search(text[lo:pos]):
-            return False
-    return True
+    marked = set()
+    for cue in SUPERSEDED_CUE.finditer(text):
+        owner = _cue_owner(text, cue.start(), (value, other))
+        if owner is not None:
+            marked.add(owner)
+    return all((value, pos) in marked for pos in hits)
 
 
 def _asserts_current(text, value, other):
@@ -94,7 +121,7 @@ def _asserts_current(text, value, other):
         return False
     if not other:
         return True
-    return not _mentions(text, other) or _cued_as_stale(text, other)
+    return not _mentions(text, other) or _cued_as_stale(text, other, value)
 
 
 def extract(rec, truth, outputs):
