@@ -844,6 +844,91 @@ fn a_malformed_session_verb_is_refused_without_writing() {
     assert!(!home.exists(), "a usage error imports nothing");
 }
 
+/// #589 point 2: a list must never hide sessions behind a cap.
+///
+/// The operator hit exactly this: 139 sessions printed as 20 rows and `… 119 more`, which is a
+/// dead end — the rows existed and no command surfaced them. The default is now EVERY row, and
+/// truncation happens only when the caller asks for it with `--limit`, which says how to undo it.
+#[test]
+fn the_session_list_never_hides_a_row_behind_a_cap() {
+    let scratch = Scratch::new("no-truncation");
+    let src = scratch.path.join("src");
+    let home = scratch.path.join("home");
+    fs::create_dir_all(&src).expect("src");
+    source_tree(&src);
+    let root = src.to_str().unwrap();
+
+    // More sessions than the old hardcoded cap of 20, so the old code would have truncated here.
+    let proj = src.join("projects").join("-work-demo");
+    let mut ids = Vec::new();
+    for n in 0..25 {
+        let id = format!("cccc-{n:04}");
+        let line = serde_json::json!({
+            "type": "user",
+            "cwd": "/work/demo",
+            "timestamp": format!("2026-03-01T00:00:{n:02}Z"),
+            "message": { "role": "user", "content": format!("turn {n}") },
+        });
+        fs::write(proj.join(format!("{id}.jsonl")), format!("{line}\n")).expect("transcript");
+        ids.push(id);
+    }
+
+    // Non-interactive (piped) output: every session is listed, and nothing says "more".
+    let out = jack(&home, None, &["session", "list", "--root", root]);
+    assert!(out.status.success(), "list exits 0: {}", stderr_of(&out));
+    let text = stdout_of(&out);
+    for id in &ids {
+        assert!(
+            text.contains(id.as_str()),
+            "{id} must be listed — no silent truncation:\n{text}"
+        );
+    }
+    // Asserted on the truncation line's own wording, not the bare word "more": a session NAME may
+    // contain "more", and a bare substring check would then fail for the wrong reason.
+    assert!(
+        !text.contains("omit --limit"),
+        "an untruncated list says nothing about more rows:\n{text}"
+    );
+
+    // `detect` renders the same rows, so it must not truncate either.
+    let detected = jack(&home, None, &["detect", "--root", root]);
+    assert!(detected.status.success(), "detect: {}", stderr_of(&detected));
+    let text = stdout_of(&detected);
+    for id in &ids {
+        assert!(
+            text.contains(id.as_str()),
+            "detect must list {id} too:\n{text}"
+        );
+    }
+
+    // An explicit `--limit` truncates, and the remainder is REACHABLE: the line names the flag that
+    // lifts it and the exact number of rows held back, so the cap is a choice rather than a dead end.
+    //
+    // The remainder count is asserted rather than "which 5 rows showed": the order is newest-first by
+    // mtime, and two files written in the same filesystem tick would make a positional assertion flaky.
+    // 27 sessions exist (2 from the fixture + 25 here), so `--limit 5` holds back exactly 22.
+    let capped = jack(
+        &home,
+        None,
+        &["session", "list", "--limit", "5", "--root", root],
+    );
+    assert!(capped.status.success(), "list --limit: {}", stderr_of(&capped));
+    let text = stdout_of(&capped);
+    assert!(
+        text.contains("--limit"),
+        "a truncated list must say how to see the rest:\n{text}"
+    );
+    assert!(
+        text.contains("22 more"),
+        "`--limit 5` of 27 sessions must report exactly 22 held back:\n{text}"
+    );
+    let listed = ids.iter().filter(|id| text.contains(id.as_str())).count();
+    assert!(
+        listed < ids.len(),
+        "`--limit 5` must actually truncate:\n{text}"
+    );
+}
+
 /// #587: the operator's real source is the RENAMED layout, not only the official name. `detect`
 /// must find it under `$HOME` and SAY which layout it used, so the operator can tell which install
 /// is being read.

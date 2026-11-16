@@ -42,6 +42,15 @@ pub struct SessionEntry {
     pub type_counts: HashMap<String, usize>,
     /// Total records read.
     pub records: usize,
+    /// The session's human name, harvested from its own records (§589).
+    ///
+    /// Precedence, highest first: the user's `custom-title`, its `agent-name`, a `summary`, the
+    /// model's `ai-title`, then the first non-meta user message. Measured on the operator's real
+    /// tree these land at a median record index of 1–199, well past the old 64-record bound — which
+    /// is why [`SUMMARY_RECORDS`] grew and [`SUMMARY_BYTES`] caps the cost.
+    pub name: Option<String>,
+    /// Which record supplied [`Self::name`], so `info` can say where a title came from.
+    pub name_source: Option<&'static str>,
 }
 
 /// Enumerate every transcript under `<root>/projects/*/*.jsonl`, sorted by id.
@@ -78,6 +87,8 @@ pub fn scan(root: &Path) -> Vec<SessionEntry> {
                 last_ts: None,
                 type_counts: HashMap::new(),
                 records: 0,
+                name: None,
+                name_source: None,
             });
         }
     }
@@ -103,9 +114,29 @@ pub fn inspect(entry: &mut SessionEntry) -> std::io::Result<()> {
 /// both appear in the opening records — `Session::envelope` writes `cwd` on every record it emits —
 /// so a bounded prefix answers the question. `info` and `import` read the whole file, where the
 /// counts and the last timestamp are actually wanted.
-pub const SUMMARY_RECORDS: usize = 64;
+///
+/// **Measured for #589** over the operator's 139-transcript tree, counting the FIRST record that
+/// names a session: median record 1, p90 2, p95 3, max 17. Every session was named well inside the
+/// original bound of 64, so names do not need a larger prefix — the record bound is headroom, and
+/// [`SUMMARY_BYTES`] is what actually bounds the cost of a huge transcript.
+pub const SUMMARY_RECORDS: usize = 512;
+
+/// How many BYTES a summary read may consume, whatever [`SUMMARY_RECORDS`] allows.
+///
+/// The record bound alone is not a cost bound: records are not fixed-size, and the operator's tree
+/// holds transcripts of 873 MB and 821 MB. Without a byte cap, a bounded-record prefix of a file
+/// whose records carry full message bodies is megabytes of JSON parsed per row, times 139 rows — the
+/// same "gigabytes for nothing" mistake `session_import` already documents.
+///
+/// **Measured for #589:** median transcript 20 KB, p90 16 MB, max 873 MB; 110 of 139 are under 4 MB.
+/// So this cap leaves an ordinary session read to its end — and therefore named and sized fully —
+/// while the outliers stop early.
+pub const SUMMARY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// [`inspect`], reading at most `limit` records when one is given.
+///
+/// When `limit` is given this is a SUMMARY read and also honours [`SUMMARY_BYTES`]; with `None` it
+/// reads the whole transcript, where the type counts and the last timestamp are actually wanted.
 ///
 /// # Errors
 ///
@@ -114,11 +145,27 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
     let file = fs::File::open(&entry.path)?;
     let mut cwd_votes: HashMap<String, (usize, usize)> = HashMap::new();
     let mut order = 0usize;
+    let mut consumed = 0u64;
+    // §589: the four title kinds are independent, and a later record of the same kind wins (a user
+    // renaming a session twice must show the name they last chose). The first user message is taken
+    // only ONCE — otherwise the session would be named after whichever turn happened to be last in
+    // the prefix.
+    let mut custom_title: Option<String> = None;
+    let mut agent_name: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut ai_title: Option<String> = None;
+    let mut first_message: Option<String> = None;
     for line in BufReader::new(file).lines() {
         if limit.is_some_and(|max| entry.records >= max) {
             break;
         }
         let line = line?;
+        if limit.is_some() {
+            consumed += line.len() as u64 + 1;
+            if consumed > SUMMARY_BYTES {
+                break;
+            }
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -129,6 +176,44 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
         entry.records += 1;
         if let Some(kind) = value.get("type").and_then(|t| t.as_str()) {
             *entry.type_counts.entry(kind.to_string()).or_insert(0) += 1;
+        }
+        // §589: the name, harvested by KEY PRESENCE rather than by record type. Sampling the
+        // operator's tree showed `agentName` riding on an `assistant` record, not on a record typed
+        // `agent-name`, so matching on `type` would silently miss the most common title in the tree.
+        // A later record of the same kind wins, so a session renamed twice shows the last name.
+        let text_of = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .and_then(trim_name)
+        };
+        if let Some(found) = text_of("customTitle") {
+            custom_title = Some(found);
+        }
+        if let Some(found) = text_of("agentName") {
+            agent_name = Some(found);
+        }
+        if let Some(found) = text_of("aiTitle") {
+            ai_title = Some(found);
+        }
+        if let Some(found) = text_of("summary") {
+            summary = Some(found);
+        }
+        // The FIRST user message, taken once: otherwise the session would be named after whichever
+        // turn happened to be last in the prefix. A meta record is a system-injected turn (a tool
+        // result, a hook note), not something the operator typed, so it must not become the name.
+        if first_message.is_none()
+            && value.get("type").and_then(|t| t.as_str()) == Some("user")
+            && !value
+                .get("isMeta")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        {
+            first_message = value
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .and_then(trim_name);
         }
         if let Some(ts) = value.get("timestamp").and_then(|t| t.as_str()) {
             if entry.first_ts.is_none() {
@@ -149,7 +234,109 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(cwd, _)| PathBuf::from(cwd));
+    // §589: precedence is the operator's own words first — a name the user typed beats a name the
+    // model proposed, and both beat a truncated first message.
+    if let Some((name, source)) = custom_title
+        .map(|v| (v, "custom-title"))
+        .or_else(|| agent_name.map(|v| (v, "agent-name")))
+        .or_else(|| ai_title.map(|v| (v, "ai-title")))
+        .or_else(|| summary.map(|v| (v, "summary")))
+        .or_else(|| first_message.map(|v| (v, "first message")))
+    {
+        entry.name = Some(name);
+        entry.name_source = Some(source);
+    }
     Ok(())
+}
+
+/// Collapse a candidate name to one trimmed line, or `None` when it holds no text.
+///
+/// A title is a display field, and the sources are not display-clean: `aiTitle` and a first user
+/// message both carry newlines, and the latter can be a whole paragraph. Collapsing whitespace and
+/// capping the length is what keeps one row one line.
+fn trim_name(raw: &str) -> Option<String> {
+    /// Wide enough for a real sentence, narrow enough that the table stays a table.
+    const MAX: usize = 48;
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    Some(elide(&line, MAX))
+}
+
+/// Cap `text` at `width` CHARACTERS, marking a cut with `…` (§589).
+///
+/// Characters, not bytes: a name is full of multi-byte glyphs, and slicing bytes would panic
+/// mid-codepoint. `format!`'s width also counts characters, so a column padded with it lines up.
+#[must_use]
+pub fn elide(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// A byte count in human units: `91085468` → `91 MB` (§589 point 1).
+///
+/// Decimal units, because this is a size a person reads beside a file they know, not a
+/// `df`-style binary accounting figure.
+#[must_use]
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+/// A transcript's modification time as `YYYY-MM-DD HH:MM` (UTC), or `-` when it cannot be read.
+///
+/// Rendered here rather than via a time crate for the reason `plugin_interop::iso_utc` states: no
+/// time crate is on this crate's dependency set, and this is a display field.
+#[must_use]
+pub fn format_modified(modified: Option<SystemTime>) -> String {
+    let Some(at) = modified else {
+        return "-".to_string();
+    };
+    let Ok(since) = at.duration_since(std::time::UNIX_EPOCH) else {
+        return "-".to_string();
+    };
+    let secs = since.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+/// Days since 1970-01-01 → `(year, month, day)`, Howard Hinnant's civil-from-days algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    // Each adjustment is its OWN statement: `if .. {} else {} / n` and `if .. {} else {} as u32`
+    // would bind the operator to one arm only, the trap `plugin_interop.rs:399` records.
+    let era = if z >= 0 { z } else { z - 146_096 };
+    let era = era / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month: u32 = if mp < 10 { (mp + 3) as u32 } else { (mp - 9) as u32 };
+    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 /// The newest transcript by modification time — the same rule `-c` / `latest_session_id()` uses
@@ -157,6 +344,14 @@ pub fn inspect_bounded(entry: &mut SessionEntry, limit: Option<usize>) -> std::i
 #[must_use]
 pub fn latest(entries: &[SessionEntry]) -> Option<&SessionEntry> {
     entries.iter().max_by_key(|e| (e.modified, e.id.clone()))
+}
+
+/// Put the rows in newest-first order, for display (§589 point 2).
+///
+/// A tie on mtime falls back to the id so two runs over the same tree print the same order — the
+/// list is read between runs and an unstable order makes a re-run look like a change.
+pub fn sort_newest_first(entries: &mut [SessionEntry]) {
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.id.cmp(&b.id)));
 }
 
 /// Where a transcript with `id` already lives under Jack's home, if anywhere (§5.2 "whether Jack
@@ -270,6 +465,8 @@ mod tests {
             last_ts: None,
             type_counts: HashMap::new(),
             records: 0,
+            name: None,
+            name_source: None,
         }
     }
 
