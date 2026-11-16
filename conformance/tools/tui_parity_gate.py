@@ -1065,7 +1065,34 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 return pred(grid())
         return pred(grid())
 
+    def attrs():
+        """The PALETTE beside the text: each row, the `(fg, bg)` of every cell that is not default.
+
+        `screen.display` drops SGR — measured on this host, feeding `48;5;236`/`38;2;255;0;0` through
+        pyte leaves `display` plain while `buffer` keeps `bg='303030'`/`fg='ff0000'`. So the hue half
+        of #319 can only be witnessed from here, and the recorder has to keep it or no fixture in
+        this repo can ever carry a colour claim.
+
+        SPARSE on purpose: a 160x40 frame is 6400 cells and a healthy render paints a few hundred,
+        so this stays small, a diff of two sidecars reads as "the cells that changed", and an
+        unpainted cell costs nothing. Rows are pyte dicts keyed by column (indexing a row as a LIST
+        raises `AttributeError`), and an unwritten cell answers a default `Cell` rather than raising,
+        so the sweep is safe at any window size.
+        """
+        out = {}
+        for y in range(rows):
+            row = screen.buffer[y]
+            cells = {}
+            for x in range(cols):
+                c = row[x]
+                if c.fg != "default" or c.bg != "default":
+                    cells[str(x)] = [c.fg, c.bg]
+            if cells:
+                out[str(y)] = cells
+        return out
+
     snaps = []
+    attr_snaps = []
     exited = False
     painted = False
     for cmd_name, arg in steps:
@@ -1158,6 +1185,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 # already broken and there is nothing left to settle.)
                 quiet(settle)
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
+        attr_snaps.append((f"{cmd_name} {arg}".strip(), attrs()))
 
     if not exited:
         try:
@@ -1169,7 +1197,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
         os.close(fd)
     except Exception:
         pass
-    return snaps, exited, bytes(raw), painted
+    return snaps, exited, bytes(raw), painted, attr_snaps
 
 
 def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows,
@@ -1179,10 +1207,10 @@ def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, c
     oracle deterministic without masking a side that renders the WRONG thing."""
     last = None
     for attempt in range(attempts):
-        snaps, exited, raw, painted = _drive_once(
+        snaps, exited, raw, painted, attr_snaps = _drive_once(
             cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
             settled_outcome_label=settled_outcome_label, fault=fault)
-        last = (snaps, exited, raw, painted)
+        last = (snaps, exited, raw, painted, attr_snaps)
         if painted or attempt == attempts - 1:
             return last
     return last
@@ -1285,6 +1313,19 @@ _RAW_SUFFIX = ".raw.txt"
 
 def _raw_step_file(dir_path, label):
     return os.path.join(dir_path, _step_stem(label) + _RAW_SUFFIX)
+
+
+# The PALETTE sidecar beside a capture step: `{"<row>": {"<col>": ["<fg>", "<bg>"], ...}, ...}`,
+# holding only cells whose colour is not the terminal default. The raw sidecar keeps the TEXT and
+# therefore cannot witness a hue — pyte drops SGR from `screen.display` while keeping it in
+# `screen.buffer`, so colour needs its own file. Written in the CAPTURE path only, like
+# `_RAW_SUFFIX`; a capture recorded before this existed simply has no attribute file, and
+# `--diff` ignores both kinds in either direction.
+_ATTR_SUFFIX = ".attrs.json"
+
+
+def _attr_step_file(dir_path, label):
+    return os.path.join(dir_path, _step_stem(label) + _ATTR_SUFFIX)
 
 
 # --- the U6 tool-block layout rule (#295; TWO measured shapes after #319) ----------------------
@@ -2272,14 +2313,18 @@ def check_speaker_identity(raw_rows, reply=MOCK_REPLY):
     reference grid would report the pre-#319 defect for a correct reference render — the check is
     bound to the Jack chain for that reason, the same way U4's footer rule is.
 
-    Deliberate non-coverage, stated rather than implied: COLOUR is not asserted. Every committed
-    grid is `screen.display`, the recorder writes text only, and the `.raw.txt` sidecars carry zero
-    ESC bytes — so NO FIXTURE IN THIS REPO TODAY carries the palette, the `UserBand` background, or
-    the dark/light pair, and the hue half of #319 is unwitnessed here. The limit is the RECORDER,
-    not the harness: measured on a real `pyte.Screen`, feeding it `48;5;236` / `38;2;255;0;0` leaves
-    `screen.display` plain (SGR dropped) while `screen.buffer` keeps `bg='303030'` and
-    `fg='ff0000'`. Persisting those attributes beside the text would make colour judgeable; that
-    change is not made here, and no capture claims it. This rule grades the shape half.
+    Deliberate scope, stated rather than implied: COLOUR is not asserted HERE. This rule reads the
+    RAW grid text, and every committed grid is `screen.display` — the recorder's text, which carries
+    no SGR, and whose `.raw.txt` sidecars carry zero ESC bytes. So the palette, the `UserBand`
+    background and the dark/light pair are invisible to THIS function, and it grades the shape half.
+
+    The hue half is graded by `check_speaker_colour` below, which reads the separate
+    `<step>.attrs.json` sidecar the capture path now writes beside each grid. That sidecar exists
+    because the limit was the RECORDER, not the harness: measured on a real `pyte.Screen`, feeding
+    `48;5;236` / `38;2;255;0;0` leaves `screen.display` plain (SGR dropped) while `screen.buffer`
+    keeps `bg='303030'` and `fg='ff0000'`. Any capture recorded BEFORE that sidecar existed still
+    carries no palette, and the colour rule reports such a frame as UNWITNESSED rather than
+    passing it. Two rules, two sidecars, neither standing in for the other.
     """
     user = [i for i, r in enumerate(raw_rows) if _SPEAKER_USER.match(r)]
     arrow = [i for i, r in enumerate(raw_rows) if _SPEAKER_ARROW_LABEL.match(r)]
@@ -2330,6 +2375,90 @@ def check_speaker_identity(raw_rows, reply=MOCK_REPLY):
     return True, ""
 
 
+# --- #319 slice 3: the HUE half, judged from the attribute sidecar ----------------------------
+# `check_speaker_identity` above grades the SHAPES. #319's done-when is that it is obvious WHICH
+# TURN IS WHOSE, and the design answers that with a shape per speaker and the hue only as a SECOND
+# signal (`docs/spec/tui/speaker-identity.md` §1) — so colour is graded as an independent property,
+# never as a substitute for the shapes. Both rules bind to the Jack chain for the same reason: the
+# reference draws its typist as `you ▸ <text>` and has no user band at all.
+#
+# These are not invented. They are what `crates/jack-tui/src/theme.rs` resolves for the speaker
+# tokens in the DARK table (`theme.rs:315-318`), and they were CONFIRMED against a real 120x40
+# recording of `jack-trial-a828/bin/jack` — a CI-built binary of main `a8287884` (2026-11-16), which
+# contains both #319 colour commits (`411cf022`, `2d8338c7`). A settled submit frame carried
+# `fg=7fd7ff bg=12241a` (27 cells, the operator's turn on its band), `fg=39ff88` (6 cells, Jack's
+# reply) and `fg=1f8a4c` (2 cells, the gutter bar), plus a full-width `bg=12241a` wash of 93 cells.
+# PROVENANCE RULE for any future edit here: capture evidence must come from a CI-built binary of
+# CURRENT main or the MR's own artifact — never a `target/debug` binary, which is a stale snapshot
+# of whatever tree last built it and can predate the very change being judged. `theme.rs` is
+# byte-identical between `a8287884` and this branch, so these constants hold on both.
+#     Token::SpeakerUser     #7FD7FF  the operator's voice
+#     Token::SpeakerJack     #39FF88  Jack's one signature accent
+#     Token::SpeakerJackDim  #1F8A4C  the same accent, receded for the gutter bar
+#     Token::UserBand        #12241A  a faint tint, BACKGROUND only
+# pyte reports lowercase hex without `#`, so these are compared as lowercase strings.
+_SPEAKER_USER_FG = "7fd7ff"
+_SPEAKER_JACK_FGS = ("39ff88", "1f8a4c")
+_SPEAKER_USER_BG = "12241a"
+
+
+def check_speaker_colour(attr_rows):
+    """Judge the PALETTE of a settled frame for #319's hue half. Returns `(ok, reason)`.
+
+    `attr_rows` is the `<step>.attrs.json` map: `{row: {col: [fg, bg]}}`, already sparse — only
+    cells whose colour is not the terminal default are present (see the `attrs()` closure inside
+    `_drive_once`, which is what writes this sidecar).
+
+    Judged as independent properties, so each failure names its own cause:
+      * the operator's turn sits ON ITS BAND — a `UserBand` background exists AND their glyphs are
+        drawn in `SpeakerUser` over it;
+      * Jack's block wears HIS accent (`SpeakerJack` or its receded `SpeakerJackDim`), and never
+        sits on the user's band, so the two turns do not share a colour;
+      * the user's accent never appears on a NON-band background — that is the band being dropped
+        while the text keeps its hue, which is exactly what a regression to a bare-echo composer
+        would paint.
+
+    REFUSES TO PASS VACUOUSLY. A frame with no coloured cell at all cannot witness the hue: that
+    is a mono render (`Theme::mono()` resolves every token to `DEFAULT_FG`, and `tui.rs:5738`
+    returns the line untouched under `is_mono()`, dropping the band by design) or a capture
+    recorded before the attribute sidecar existed. Reporting that as a PASS would be the
+    empty-vs-broken trap this gate refuses elsewhere, so it is reported as UNWITNESSED — a colour
+    claim is simply not graded on a frame that carries no colour.
+
+    NOT asserted here, deliberately: the light table (`theme.rs:341-344`) has different values, and
+    no committed capture records a light-theme frame, so this rule binds to the dark palette only.
+    """
+    if not attr_rows:
+        return False, ("no coloured cell in this frame: it cannot witness the hue half of #319 "
+                       "(a mono render resolves every token to the default foreground, and a "
+                       "capture recorded before the attribute sidecar carries no palette at all)")
+    band = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
+            if bg == _SPEAKER_USER_BG]
+    user_on_band = [(y, x) for y, x in band if attr_rows[y][x][0] == _SPEAKER_USER_FG]
+    user_off_band = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
+                     if fg == _SPEAKER_USER_FG and bg != _SPEAKER_USER_BG]
+    jack = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
+            if fg in _SPEAKER_JACK_FGS]
+    jack_on_band = [(y, x) for y, x in jack if attr_rows[y][x][1] == _SPEAKER_USER_BG]
+    if not band:
+        return False, (f"no cell carries the operator's band background {_SPEAKER_USER_BG!r}: the "
+                       "user's turn is not washed, so the two turns differ by hue alone")
+    if not user_on_band:
+        return False, (f"the band is drawn but no cell in it uses the user accent "
+                       f"{_SPEAKER_USER_FG!r}: the operator's glyphs are not on their own hue")
+    if not jack:
+        return False, (f"neither Jack accent {_SPEAKER_JACK_FGS!r} appears in the frame: his block "
+                       "carries no signature colour, so the hue claim is not witnessed")
+    if jack_on_band:
+        return False, (f"Jack's accent is drawn on the user's band at {jack_on_band[:3]!r}: the "
+                       "reply is inside the operator's turn, so the two turns share a colour")
+    if user_off_band:
+        return False, (f"the user accent appears on a non-band background at "
+                       f"{user_off_band[:3]!r}: the band was dropped while the hue survived, which "
+                       "is the bare-echo composer #319 replaced")
+    return True, ""
+
+
 def refuse(message):
     """Stop with status 2 — the INCOMPARABLE / vacuous-comparison exit.
 
@@ -2361,7 +2490,8 @@ def load_baseline(dir_path, steps):
 
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
-                    mock_tool=None, mock_reply=None, mock_thinking=None, mock_fault=None):
+                    mock_tool=None, mock_reply=None, mock_thinking=None, mock_fault=None,
+                    attr_snaps=None):
     """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -2376,6 +2506,9 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
     files are actually written, so the manifest can never claim a sidecar that is not on disk.
     """
     os.makedirs(dir_path, exist_ok=True)
+    # Attributes are keyed by label, and only a CAPTURE passes them (`--record`): the parity
+    # baseline's writer call sites pass none, so its manifest and its files stay byte-unchanged.
+    attr_by_label = dict(attr_snaps or ())
     for label, grid in snaps:
         norm = "\n".join(normalise(grid)) + "\n"
         # `grid` is the rendered TEXT ("\n".join(screen.display)), one line per row — joining it
@@ -2385,6 +2518,10 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
             f.write(norm)
         with open(_raw_step_file(dir_path, label), "w") as f:
             f.write(raw)
+        if label in attr_by_label:
+            with open(_attr_step_file(dir_path, label), "w") as f:
+                json.dump(attr_by_label[label], f, indent=1, sort_keys=True)
+                f.write("\n")
         # Visible per step, so a missing sidecar is a line in the trace rather than an absent file
         # someone has to go looking for. Both operands are `str`, so both counts are CHARACTERS,
         # not bytes — the files are written text-mode and a U6 grid carries `●`/`⎿` at 3 bytes
@@ -4203,6 +4340,90 @@ def self_test():
                     f"{old_why!r}")
         except NameError:
             bad("check_speaker_identity is not defined")
+        # --- #319 slice 3: the HUE half. Fixtures here are the MEASURED palette from a real
+        # 120x40 recording of this tree's `jack` (see `check_speaker_colour`), not invented hex.
+        s319_col = {
+            "1": {"3": [_SPEAKER_USER_FG, _SPEAKER_USER_BG],
+                  "4": [_SPEAKER_USER_FG, _SPEAKER_USER_BG]},
+            "2": {"3": [_SPEAKER_JACK_FGS[0], "default"]},
+            "3": {"0": [_SPEAKER_JACK_FGS[1], "default"]},
+        }
+        try:
+            rc, why = check_speaker_colour(s319_col)
+            if rc:
+                ok("#319: the colour rule ACCEPTS the measured dark palette (band + both accents)")
+            else:
+                bad(f"the measured palette must pass the colour rule: {why}")
+        except NameError:
+            bad("check_speaker_colour is not defined")
+        # Each rejection names ONE cause, so a regression points at the layer that broke.
+        for name, rows, want in (
+            ("a frame with no colour at all (mono, or a pre-sidecar capture)", {}, "no coloured cell"),
+            ("the user band dropped", {"1": {"3": [_SPEAKER_USER_FG, "default"]},
+                                       "2": {"3": [_SPEAKER_JACK_FGS[0], "default"]}},
+             "band background"),
+            ("the band drawn without the user accent",
+             {"1": {"3": ["b0b0b0", _SPEAKER_USER_BG]},
+              "2": {"3": [_SPEAKER_JACK_FGS[0], "default"]}}, "no cell in it uses the user accent"),
+            ("no Jack accent",
+             {"1": {"3": [_SPEAKER_USER_FG, _SPEAKER_USER_BG]},
+              "2": {"3": ["b0b0b0", "default"]}}, "neither Jack accent"),
+            ("Jack drawn INSIDE the user's band",
+             {"1": {"3": [_SPEAKER_USER_FG, _SPEAKER_USER_BG]},
+              "2": {"3": [_SPEAKER_JACK_FGS[0], _SPEAKER_USER_BG]}}, "on the user's band"),
+            ("the user accent surviving off the band (the bare-echo composer)",
+             {"1": {"3": [_SPEAKER_USER_FG, _SPEAKER_USER_BG]},
+              "2": {"3": [_SPEAKER_USER_FG, "default"]},
+              "4": {"3": [_SPEAKER_JACK_FGS[0], "default"]}}, "non-band background"),
+        ):
+            try:
+                rc, why = check_speaker_colour(rows)
+                if rc:
+                    bad(f"the colour rule must reject {name}")
+                elif want not in why:
+                    bad(f"{name} must be reported as {want!r}, got {why!r}")
+                else:
+                    ok(f"the colour rule rejects {name} on its own")
+            except NameError:
+                bad("check_speaker_colour is not defined")
+        # VACUITY: the rule must never PASS on a frame that carries no palette. This is the
+        # empty-vs-broken trap — a mono render drops the band BY DESIGN (`tui.rs:5738`), so a PASS
+        # there would report the hue as witnessed when nothing was ever painted.
+        try:
+            rc, why = check_speaker_colour({})
+            if not rc and "cannot witness the hue" in why:
+                ok("#319: an empty palette is UNWITNESSED, never a vacuous colour PASS")
+            else:
+                bad(f"an empty attribute map must refuse to pass, got {rc} / {why!r}")
+        except NameError:
+            bad("check_speaker_colour is not defined")
+        # The sidecar round-trips: what the recorder writes is what the rule reads. Recorded
+        # through the real writer, so a change to either side of that seam fails here.
+        col_dir = os.path.join(td, "colour")
+        record_baseline(col_dir, [("submit", "")], [("submit", "gr\u00edd")], "jack", True,
+                        cols=160, rows=40, attr_snaps=[("submit", s319_col)])
+        col_file = _attr_step_file(col_dir, "submit")
+        if not os.path.exists(col_file):
+            bad(f"a capture with attributes must write {os.path.basename(col_file)!r}")
+        else:
+            back = json.load(open(col_file, encoding="utf-8"))
+            if back == s319_col:
+                ok("#319: the attribute sidecar round-trips through record_baseline unchanged")
+            else:
+                bad(f"the attribute sidecar must round-trip: {back!r} != {s319_col!r}")
+            # And the rule judges what came back off disk, not just the dict in memory.
+            if check_speaker_colour(back)[0]:
+                ok("#319: the colour rule accepts the palette re-read from the sidecar")
+            else:
+                bad("the palette re-read from disk must pass the colour rule")
+        # A parity baseline (no `attr_snaps`) must NOT grow an attribute file: that writer path is
+        # shared, and a new file there would change the committed baseline's shape silently.
+        plain_dir = os.path.join(td, "colour-plain")
+        record_baseline(plain_dir, [("submit", "")], [("submit", "gr\u00edd")], "jack", True)
+        if os.path.exists(_attr_step_file(plain_dir, "submit")):
+            bad("a baseline recorded WITHOUT attributes must not grow an attribute sidecar")
+        else:
+            ok("#319: a baseline with no attributes writes no attribute sidecar (the shared writer)")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
@@ -5081,7 +5302,7 @@ def main(argv):
         elif record:
             ref_snaps = ref_exited = ref_raw = None   # the UUT IS the oracle being recorded
         else:
-            ref_snaps, ref_exited, ref_raw, ref_painted = drive(
+            ref_snaps, ref_exited, ref_raw, ref_painted, ref_attrs = drive(
                 ref.split(), steps, ref_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
                 cols, rows)
             # The reference is the ORACLE: if it never rendered (after retries) the run is not
@@ -5102,7 +5323,7 @@ def main(argv):
         # label that cannot arrive, which is the same defect as waiting on `PARITYOK` there. The
         # fault axis instead settles on the failure itself (see the `submit` step), so it passes
         # None and takes the idle-composer settle the normal-end turn takes.
-        jack_snaps, jack_exited, jack_raw, jack_painted = drive(
+        jack_snaps, jack_exited, jack_raw, jack_painted, jack_attrs = drive(
             jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
             cols, rows,
             settled_outcome_label=None if mock_fault else _STOP_GATE_PREVENTED,
@@ -5118,7 +5339,8 @@ def main(argv):
     if record:
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
                         cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply,
-                        mock_thinking=mock_thinking, mock_fault=mock_fault)
+                        mock_thinking=mock_thinking, mock_fault=mock_fault,
+                        attr_snaps=jack_attrs)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0

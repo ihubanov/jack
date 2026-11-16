@@ -2405,6 +2405,25 @@ tui-parity:
       bad=[(p,len(s)) for p,s in texts if len(s)!=want];
       assert not bad, "sidecar character length is not %d (%dx%d grid, rows joined, no terminator): %r" % (want, cols, rows, bad);
       print("SIDECAR OK:", [(p.rsplit("/",1)[-1], len(s), len(s.encode("utf-8"))) for p,s in texts])'
+    # --- #319 slice 3: the HUE half, graded on THIS job's CI-built binary ----------------------
+    # The shape rule reads the raw grid text and cannot see colour, so the palette now lands in a
+    # `<step>.attrs.json` sidecar beside each grid. Asserting the rule only in `--self-test` would
+    # prove it on invented fixtures and never on the product — the "gate nobody runs" trap (#194).
+    # This runs the real `check_speaker_colour` over the SETTLED `submit` frame, the one step whose
+    # turn is actually drawn, and requires both speakers' hues present and disjoint. The `paint`
+    # and `type` steps are deliberately NOT graded: before a turn is submitted there is no operator
+    # band to find, so the rule refuses them by design rather than by a special case here.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import glob,json,sys;
+      sys.path.insert(0,"conformance/tools"); import tui_parity_gate as g;
+      d="artifacts/tui-capture-160x40/capture";
+      files=sorted(glob.glob(d+"/*.attrs.json"));
+      assert len(files)==4, "expected one attribute sidecar per script step, got %d: %r" % (len(files), files);
+      a=json.load(open(d+"/submit.attrs.json"));
+      assert a, "the submit frame carries no colours at all — the hue half is unwitnessed";
+      rc,why=g.check_speaker_colour(a);
+      assert rc, "SPEAKER COLOUR: " + why;
+      print("SPEAKER COLOUR OK: user band + both accents present, speakers disjoint across", len(a), "painted row(s)")'
     # The slice before/after. Exit 0 (identical) and 1 (the slice changed the render) are BOTH
     # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
     # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
