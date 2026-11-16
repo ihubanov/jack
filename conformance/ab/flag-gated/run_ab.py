@@ -64,6 +64,27 @@ FALSY_UNSET = ("", "0", "false", "no", "off")
 #: is the store-location knob: an inherited value means both arms read one store.
 CONFIG_DIR_ENV = "JACK_CONFIG_DIR"
 
+#: The context window the dynamic-memory fixture is built for. `gen_fixtures.py:36` sizes the
+#: filler so the fold engages at this window, and jack's `DEFAULT_BUDGET` is **half** the window,
+#: so 24000 engages at ~12k tokens. Left unset, jack falls back to
+#: `DEFAULT_CONTEXT_WINDOW = 200_000` (budget 100_000 tokens), which a ~57k-**character** fixture
+#: never reaches: nothing folds, so `plan.engage` stays false, the sufficiency gate at
+#: `crates/jack-core/src/agent.rs:5151` is never reached, and its witness can never appear in
+#: EITHER arm. That is exactly how run ab549c burned 52 sessions to measure nothing. Pinned
+#: identically in BOTH arms, so it is shared context rather than a treatment difference.
+CONTEXT_WINDOW_ENV = "JACK_CONTEXT_WINDOW"
+CONTEXT_WINDOW_PIN = "24000"
+
+#: The line jack emits once per *committed* fold. The sufficiency gate runs only on a NEW fold, so
+#: no fold means no gate and no witness — which makes "zero folds" a fixture/harness fault worth
+#: catching after the first session, never a measured zero worth scoring.
+FOLD_MARKER = "jack-fold: folded"
+
+#: Flags whose effect is only reachable through a fold, so a run with zero folds measures nothing.
+#: JACK_DYN_MEM_SUFFICIENCY_GATE is gated on `plan.engage` (agent.rs:5151); JACK_SAGE_REPLACES is
+#: not fold-dependent, so the preflight stays out of its way rather than failing a valid run.
+FOLD_DEPENDENT_FLAGS = ("JACK_DYN_MEM_SUFFICIENCY_GATE",)
+
 
 # --------------------------------------------------------------------------- io helpers
 def now() -> str:
@@ -468,6 +489,10 @@ def cmd_run(args):
     # Scrub any inherited value of the flag so the control is genuinely absent.
     for name in (args.flag,) + tuple(KNOWN_FLAGS):
         base_env.pop(name, None)
+    # Pin the context window the dynmem fixture is sized for, IDENTICALLY in both arms, so the
+    # fold that the gate under test hangs off is actually reachable. Shared context, not a
+    # treatment difference: the arm invariant still asserts the flag is the only differing key.
+    base_env[CONTEXT_WINDOW_ENV] = CONTEXT_WINDOW_PIN
     # Scrub the inherited config dir too. JACK_CONFIG_DIR decides where the SAGE store lives, so
     # inheriting one hands every arm and every session the SAME store — and a store that persists
     # across runs is a store that already holds the answers. Observed: a run read back a port that
@@ -567,6 +592,7 @@ def cmd_run(args):
         arm_mod=arm_mod,
         say=say,
         jack_args=args.jack_arg,
+        flag=args.flag,
     )
     manifest["finished"] = now()
     dump_json(os.path.join(run_dir, "manifest.json"), manifest)
@@ -746,12 +772,28 @@ def trust_workspace(jack, env, cwd):
         pass
 
 
-def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
+def count_folds(debug_path):
+    """How many times this session committed a fold, read from its own debug log.
+
+    The witness the arm modules look for can only be emitted by a fold, so this is the cheapest
+    independent way to tell "the flag did nothing" apart from "the fixture never reached the fold
+    bar" — the second of which is a harness fault, not a measurement.
+    """
+    try:
+        with open(debug_path, "r", encoding="utf-8", errors="replace") as fh:
+            return sum(1 for line in fh if FOLD_MARKER in line)
+    except OSError:
+        return 0
+
+
+def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None, flag=None):
     results_path = os.path.join(run_dir, "results.jsonl")
     turns_path = os.path.join(run_dir, "turns.jsonl")
     open(results_path, "w").close()
     open(turns_path, "w").close()
 
+    fold_preflight_done = flag not in FOLD_DEPENDENT_FLAGS
+    folds_seen = 0
     rc = 0
     all_events = []
     for rec in order:
@@ -899,6 +941,30 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None):
             )
         say(f"{session}: {len(rec['turns'])} turn(s) driven")
 
+        # --- fold preflight: is the flag under test even reachable in this fixture?
+        #
+        # The sufficiency gate is entered only on a NEW fold, so if nothing ever folds then the
+        # gate never runs, its witness can never be emitted, and the run measures nothing in
+        # EITHER arm. That failure is silent — 26 sessions of real model turns, two clean exits,
+        # and no number at the end (run ab549c). Catch it after the first session and say why.
+        if not fold_preflight_done:
+            folds_seen += count_folds(debug_path)
+            fold_preflight_done = True
+            if folds_seen == 0:
+                say(
+                    f"PREFLIGHT FAILED: session {session} committed ZERO folds "
+                    f"({FOLD_MARKER!r} absent from its debug log)."
+                )
+                say(
+                    f"  {flag} only takes effect on a NEW fold, so this fixture never reaches "
+                    f"the code under test: the run would measure nothing. {CONTEXT_WINDOW_ENV} "
+                    f"is pinned to {CONTEXT_WINDOW_PIN!r}; the fixture must be sized to fold at "
+                    "that window. Aborting now rather than spending the remaining "
+                    f"{len(order) - 1} session(s) to reach the same empty result."
+                )
+                rc = 1
+                break
+
     # --- the activation witness, from the arm's own observable evidence
     if arm_mod is not None:
         try:
@@ -1017,6 +1083,20 @@ def cmd_score(args):
             f"({ma.get('jack_sha256')[:16]}… vs {mb.get('jack_sha256')[:16]}…). "
             "'The same binary twice' is part of the invariant."
         )
+
+    # The fixture the runs were driven by must be the fixture being scored. A digest drift means
+    # the numbers on screen are computed against turns that were never executed — run ab549c
+    # recorded 39d855b7… but the file on disk hashed 7acd07f6…, so its results could not be
+    # reproduced from the manifest at all. Compare before scoring, never after.
+    current_digest = fixture_digest(resolve_fixture(args, fixture_stem))
+    for label, man in (("A", ma), ("B", mb)):
+        recorded = man.get("fixture_digest")
+        if recorded != current_digest:
+            raise SystemExit(
+                f"score: arm {label} ran fixture digest {recorded}, but the fixture on disk "
+                f"hashes {current_digest}. The run cannot be scored against a fixture it was "
+                "not driven by; restore the recorded fixture or rerun."
+            )
 
     # Rule 3: an arm that did not demonstrably activate is not a measured zero.
     witness = mb.get("activation_witness")
@@ -1400,6 +1480,38 @@ def cmd_self_test(args):
         t.ok("rejected: treatment value is not the literal '1'", True)
     else:
         t.ok("rejected: treatment value is not the literal '1'", False, "the checker did not fire")
+
+    # --- #549: the fold-reachability preconditions
+    #
+    # The dynmem fixture only folds at the pinned window, and the gate under test is reached only
+    # through a fold. Both are asserted here so a future edit cannot silently un-pin the window or
+    # lose the fold preflight, which is exactly how run ab549c measured nothing in 52 sessions.
+    print("-- #549 fold reachability")
+    t.eq("context window is pinned, not inherited", CONTEXT_WINDOW_PIN, "24000")
+    t.eq(
+        "the dynmem gate is treated as fold-dependent",
+        "JACK_DYN_MEM_SUFFICIENCY_GATE" in FOLD_DEPENDENT_FLAGS,
+        True,
+    )
+    t.eq(
+        "the non-fold flag is NOT gated on a fold",
+        "JACK_SAGE_REPLACES" in FOLD_DEPENDENT_FLAGS,
+        False,
+    )
+
+    # count_folds reads the real marker out of a debug log, and must not be fooled by a log that
+    # merely mentions the phrase (the transcript-jsonl false positive that made me misdiagnose).
+    with tempfile.TemporaryDirectory() as td:
+        folded = os.path.join(td, "folded.debug")
+        with open(folded, "w", encoding="utf-8") as fh:
+            fh.write("noise\n[1] jack-fold: folded older=4 tail=16\n[2] jack-fold: folded older=2 tail=17\n")
+        t.eq("count_folds counts committed folds", count_folds(folded), 2)
+
+        empty = os.path.join(td, "empty.debug")
+        with open(empty, "w", encoding="utf-8") as fh:
+            fh.write("[1] jack-fold: ask-kept sid=x\n")
+        t.eq("count_folds is 0 when nothing folded", count_folds(empty), 0)
+        t.eq("count_folds of a missing log is 0, not an exception", count_folds(os.path.join(td, "nope")), 0)
 
     # --- statistics against hand-computed values
     print("-- statistics (hand-computed pins)")
