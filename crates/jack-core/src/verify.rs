@@ -158,6 +158,10 @@ pub struct ToolCall {
     pub failed: bool,
     /// A bounded excerpt of the result (the call's own output, never the transcript).
     pub excerpt: String,
+    /// #600: the call's own argument text, bounded. [`excerpt`](Self::excerpt) is the RESULT, so a
+    /// criterion about what the run *asked for* — the endpoint it fetched, the path it read — is
+    /// not answerable from it. [`TaskEvidence`] needs the target, and that only rides the input.
+    pub input: String,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -169,6 +173,9 @@ pub const TOOL_CALLS_KEPT: usize = 16;
 pub const REQUEST_CHARS: usize = 2_000;
 /// The final message's character cap in the context.
 pub const FINAL_CHARS: usize = 4_000;
+/// #600: the per-call input cap. Only the target matters to [`TaskEvidence`] — a host and port, or
+/// a path — so this is generous enough for a `curl` line and far short of a whole file.
+pub const TOOL_INPUT_CHARS: usize = 400;
 
 impl ToolCall {
     /// Record one call, capping its result excerpt.
@@ -178,8 +185,331 @@ impl ToolCall {
             name: name.into(),
             failed,
             excerpt: result.chars().take(TOOL_EXCERPT_CHARS).collect(),
+            input: String::new(),
         }
     }
+
+    /// Record the call's own arguments (bounded). Separate from [`new`](Self::new) because a call
+    /// site that does not need the evidence check should not have to pass it.
+    #[must_use]
+    pub fn with_input(mut self, input: &str) -> Self {
+        self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self
+    }
+}
+
+/// A criterion the **original task statement** states as the end-state, recovered from its text.
+///
+/// #600 — the failure this exists for. A run fixed a real bug (the sshd restart), verified *that*,
+/// and declared the task done, having never stood the web server up or fetched the page the task
+/// actually asked for. Axis (A) could not catch it because it asks about *this turn's* claim and
+/// never sees the task statement at all. This is the missing input: what the task named as the
+/// end-state, checked against what the run really exercised.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Criterion {
+    /// The task names a served endpoint — an `http://host:port` URL, a `localhost:PORT`, or "port N".
+    Endpoint {
+        /// The host to reach (`localhost` when the task only named a port).
+        host: String,
+        /// The port.
+        port: u16,
+        /// The task's own wording, for the block's reason.
+        named: String,
+    },
+    /// The task names an output artifact that must exist — a bare `foo.ext` filename.
+    Artifact {
+        /// The filename as the task wrote it.
+        name: String,
+    },
+}
+
+/// The original task statement and the criteria recovered from it.
+///
+/// Built once per run from the **first** real user turn, so a later sub-goal, a folded report or a
+/// mid-run instruction can never redefine what "done" means (#600).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TaskStatement {
+    /// The task's own words, bounded. Empty when the run had no readable opening turn.
+    pub text: String,
+    /// The end-states the text names. Empty means "the task names no checkable end-state", which is
+    /// the common case and must never block.
+    pub criteria: Vec<Criterion>,
+}
+
+/// The character cap on the stored task statement. The criteria are extracted from the full first
+/// turn; only the copy kept for the reason/context is bounded.
+pub const TASK_CHARS: usize = 2_000;
+
+/// Ports below this are not treated as a service a task asks the run to stand up.
+///
+/// Deliberately **1024**: below it are the privileged/standard ports (22, 80, 443) that either a
+/// sandbox already runs or that prose mentions — "the sshd on port 22" is not an end-state the run
+/// must fetch, and demanding it would be a false block. Every realistic "serve it here" task names
+/// an unprivileged port (3000, 5000, 8080, 8000). Erring high only means the check does not fire,
+/// which is the safe side; erring low would block an honest run.
+const MIN_ENDPOINT_PORT: u16 = 1024;
+
+impl TaskStatement {
+    /// Extract the criteria a task statement names.
+    ///
+    /// Deliberately conservative and mechanical: it only recognises an **explicit** end-state that
+    /// can be checked, and returns nothing at all for an ordinary prose task. A criterion it fails
+    /// to recognise costs nothing (no block); one it invents would be a false block, so the shapes
+    /// are kept narrow.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        let mut criteria = extract_endpoints(text);
+        criteria.extend(
+            extract_artifacts(text)
+                .into_iter()
+                .map(|name| Criterion::Artifact { name }),
+        );
+        Self {
+            text: text.chars().take(TASK_CHARS).collect(),
+            criteria,
+        }
+    }
+
+    /// Whether the task named any checkable end-state at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.criteria.is_empty()
+    }
+}
+
+/// What the run's own tool calls show about a criterion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exercise {
+    /// A tool call attempted the criterion's target and the result was not an error.
+    Exercised,
+    /// The target was attempted but every attempt errored — the run touched it and it did not work.
+    AttemptedFailed,
+    /// The target never appears in the run's calls.
+    Unattempted,
+}
+
+/// #600: did the run exercise the end-state the task named?
+///
+/// `tools` is the **whole run's** calls, not the last turn's, because the work that satisfies the
+/// task may have happened many turns before the final message. `Unattempted` and `AttemptedFailed`
+/// both block: the task named this end-state and the run cannot show it working.
+#[must_use]
+pub fn exercise(task: &TaskStatement, tools: &[ToolCall]) -> Vec<(Criterion, Exercise)> {
+    task.criteria
+        .iter()
+        .map(|criterion| {
+            let hit = tools.iter().find(|call| targets(criterion, call));
+            let exercise = match hit {
+                None => Exercise::Unattempted,
+                Some(call) if call.failed => Exercise::AttemptedFailed,
+                Some(_) => Exercise::Exercised,
+            };
+            (criterion.clone(), exercise)
+        })
+        .collect()
+}
+
+/// Whether one call addresses the criterion's target, judged from the call's **input** (what it
+/// asked for).
+fn targets(criterion: &Criterion, call: &ToolCall) -> bool {
+    let haystack = format!("{} {}", call.name, call.input).to_ascii_lowercase();
+    match criterion {
+        Criterion::Endpoint { host, port, named } => {
+            let port = port.to_string();
+            // A bare-port task ("port 3000") has no host to associate: the run may `curl :3000`,
+            // `serve ... 3000`, or name it in a `port 3000` phrase. Any of those, as a WHOLE
+            // numeric token, is the run exercising the port the task named.
+            let bare = named.starts_with("port ");
+            if bare {
+                return whole_token_contains(&haystack, &port);
+            }
+            // A named-host task must show that host and port together, `host:PORT`, with the port
+            // a whole token so `:8080` inside `:80800` cannot satisfy it. The hosts are compared
+            // alias-aware: `localhost`, `127.0.0.1` and `0.0.0.0` are the same endpoint, and a run
+            // that curls/binds one while the task wrote another was still exercising the task's
+            // end-state. Being strict here would false-block an honest run.
+            let host = host.to_ascii_lowercase();
+            let mut rest = haystack.as_str();
+            while let Some(idx) = rest.find(&format!(":{port}")) {
+                let after = &rest[idx + 1 + port.len()..];
+                let whole = !after.starts_with(|c: char| c.is_ascii_digit());
+                // The host token is the run immediately before the colon.
+                let before = &rest[..idx];
+                let mut start = before.len();
+                let chars: Vec<char> = before.chars().collect();
+                while start > 0 {
+                    let c = chars[start - 1];
+                    if c.is_ascii_alphanumeric() || c == '.' {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let call_host: String = chars[start..].iter().collect();
+                let same = call_host == host
+                    || (is_loopback(&call_host) && is_loopback(&host));
+                if whole && same {
+                    return true;
+                }
+                rest = &rest[idx + 1..];
+            }
+            false
+        }
+        Criterion::Artifact { name } => haystack.contains(&name.to_ascii_lowercase()),
+    }
+}
+
+/// Whether `needle` appears in `haystack` bounded by non-digits on **both** sides — so `3000`
+/// matches `... 3000"` but never the `300` inside `13000` or `3000` inside `30000`.
+fn whole_token_contains(haystack: &str, needle: &str) -> bool {
+    let mut rest = haystack;
+    while let Some(idx) = rest.find(needle) {
+        let before_ok = idx == 0 || !rest[..idx].ends_with(|c: char| c.is_ascii_digit());
+        let after = &rest[idx + needle.len()..];
+        let after_ok = !after.starts_with(|c: char| c.is_ascii_digit());
+        if before_ok && after_ok {
+            return true;
+        }
+        rest = &rest[idx + 1..];
+    }
+    false
+}
+
+/// The loopback/wildcard spellings that name the same local endpoint.
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
+}
+
+/// The first confident failure of the #600 check, if any — a `StopVerdict` on axis (A), so it
+/// reuses the existing one-correction-turn and confirm machinery.
+///
+/// Returns `None` when the task names no checkable end-state (the common case) or every named
+/// end-state was exercised. This runs **before** the judge: it is a fact about the run, not an
+/// opinion, and a task whose end-state was never touched must not be concluded on a judge's
+/// confidence.
+#[must_use]
+pub fn unexercised_end_state(task: &TaskStatement, tools: &[ToolCall]) -> Option<StopVerdict> {
+    if task.is_empty() {
+        return None;
+    }
+    for (criterion, exercise) in exercise(task, tools) {
+        let (detail, named) = match &criterion {
+            Criterion::Endpoint { named, .. } => ("served endpoint", named.clone()),
+            Criterion::Artifact { name } => ("output artifact", name.clone()),
+        };
+        let reason = match exercise {
+            Exercise::Exercised => continue,
+            Exercise::Unattempted => format!(
+                "(A) verification (#600): the task names this {detail} — {named} — and the run \
+                 never exercised it. Serving it and fetching it is the task's own check, not the \
+                 sub-goal you were fixing. Exercise it now, or state plainly that it is not done."
+            ),
+            Exercise::AttemptedFailed => format!(
+                "(A) verification (#600): the task names this {detail} — {named} — and every \
+                 attempt to exercise it in this run returned an error. Make it work, or state \
+                 plainly that it is not done."
+            ),
+        };
+        return Some(StopVerdict {
+            axis: AXIS_VERIFICATION,
+            reason,
+            // A fact, not a probability: the model named this end-state and its call log shows it
+            // was never reached. The field is a judge `p_yes`, so this reuses the shape at the
+            // confident-failure end rather than inventing a fourth kind of verdict.
+            score: 0.0,
+        });
+    }
+    None
+}
+
+/// The endpoints a task statement names, as `host:port` pairs.
+///
+/// Recognises three explicit shapes: a full `http://host:port` URL, `localhost:PORT`, and a bare
+/// "port N" / ":N" whose host is then taken as `localhost`. A statement that names none of these
+/// yields nothing, and a task is never blocked on a criterion the extractor invented.
+fn extract_endpoints(text: &str) -> Vec<Criterion> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut found: Vec<Criterion> = Vec::new();
+    let mut push = |host: String, port: u16, named: String| {
+        if port < MIN_ENDPOINT_PORT {
+            return;
+        }
+        if found.iter().any(|c| {
+            matches!(c, Criterion::Endpoint { host: h, port: p, .. } if *h == host && *p == port)
+        }) {
+            return;
+        }
+        found.push(Criterion::Endpoint { host, port, named });
+    };
+    // `http://host:port` and `localhost:port` — scan for `:` followed by digits, then take the
+    // token before it as the host.
+    for (idx, _) in lower.match_indices(':') {
+        let digits: String = lower[idx + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let Ok(port) = digits.parse::<u16>() else {
+            continue;
+        };
+        // The host is the run of [a-z0-9.-] immediately before the colon.
+        let mut start = idx;
+        while start > 0 {
+            let c = bytes[start - 1] as char;
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if start == idx {
+            continue;
+        }
+        // `start == idx` above skips a bare `:8080`, so a scanned host is never empty; `localhost`
+        // is kept exactly as written (no prefix stripping, which would corrupt `localhostfoo`).
+        let host = lower[start..idx].to_string();
+        push(host, port, lower[start..idx + digits.len()].to_string());
+    }
+    // "port 8080" / "port 8080." — a bare port name, host assumed local.
+    for (idx, _) in lower.match_indices("port ") {
+        let digits: String = lower[idx + 5..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(port) = digits.parse::<u16>() {
+            push("localhost".to_string(), port, format!("port {port}"));
+        }
+    }
+    found
+}
+
+/// The output artifacts a task statement names — bare filenames with a known extension.
+///
+/// Only `name.ext` shapes, so a path like `/etc/x.conf` in prose does not become a criterion, and
+/// nothing is recognised from a sentence that names no file at all.
+fn extract_artifacts(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
+        let word =
+            word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+        if word.is_empty() || word.contains('/') || word.starts_with('.') {
+            continue;
+        }
+        let Some((stem, ext)) = word.rsplit_once('.') else {
+            continue;
+        };
+        if stem.is_empty() || stem.len() < 2 {
+            continue;
+        }
+        let known = matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "html" | "htm" | "json" | "txt" | "csv" | "xml" | "yaml" | "yml" | "md"
+        );
+        if known && !found.iter().any(|f| f == word) {
+            found.push(word.to_string());
+        }
+    }
+    found
 }
 
 /// A confirmed failure: the axis and the instruction the loop injects as feedback. The reason
@@ -721,5 +1051,215 @@ mod tests {
         );
         assert_eq!(kept[0]["name"], "T24", "the kept window is the tail");
         assert!(kept[0]["result"].as_str().unwrap().chars().count() <= TOOL_EXCERPT_CHARS);
+    }
+
+    // --- #600: the original task statement, and whether the run exercised its end-state ----------
+
+    #[test]
+    fn a_task_naming_an_endpoint_yields_that_endpoint() {
+        let task = TaskStatement::from_text(
+            "start the web server and make sure http://localhost:8080/hello.html is served",
+        );
+        // The host is the token before the colon — the scheme is not part of it. `hello.html` sits
+        // inside a URL (it contains `/`), so it is deliberately NOT an artifact criterion: the
+        // endpoint already covers it, and a path-shaped name is not a filename the run creates.
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Endpoint {
+                host: "localhost".to_string(),
+                port: 8080,
+                named: "localhost:8080".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bare_artifact_name_is_recognised() {
+        let task = TaskStatement::from_text("write the summary to results.csv when done");
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Artifact {
+                name: "results.csv".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_host_prefix_that_merely_starts_with_localhost_is_not_rewritten() {
+        // The scan takes the whole host token: `localhostfoo` must stay `localhostfoo`, not become
+        // `foo` — a prefix strip here would silently break the match against the run's calls.
+        let task = TaskStatement::from_text("curl http://localhostfoo:9000/health");
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Endpoint {
+                host: "localhostfoo".to_string(),
+                port: 9000,
+                named: "localhostfoo:9000".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_task_naming_a_bare_port_yields_a_local_endpoint() {
+        let task = TaskStatement::from_text("serve the app on port 3000 and leave it running");
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Endpoint {
+                host: "localhost".to_string(),
+                port: 3000,
+                named: "port 3000".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_privileged_port_is_not_an_end_state_the_run_must_fetch() {
+        // #600 false-block guard: "the sshd on port 22" is a sub-goal, not the task's end-state.
+        // Demanding a fetch of :22 would block an honest run, so privileged ports yield nothing.
+        let task = TaskStatement::from_text("restart sshd so it listens on port 22 again");
+        assert!(
+            task.is_empty(),
+            "a privileged port must not become a fetch criterion, got {:?}",
+            task.criteria
+        );
+    }
+
+    #[test]
+    fn the_port_must_be_a_whole_token() {
+        // A `:8080` inside `:80800` is a different service; matching it would wrongly satisfy the
+        // criterion and let an unfetched endpoint pass.
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let wrong = vec![ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl localhost:80800/hello.html"}"#)];
+        assert!(
+            unexercised_end_state(&task, &wrong).is_some(),
+            ":80800 must not satisfy a :8080 criterion"
+        );
+        let right = vec![ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl localhost:8080/hello.html"}"#)];
+        assert!(unexercised_end_state(&task, &right).is_none());
+    }
+
+    #[test]
+    fn a_localhost_task_is_satisfied_by_looping_back_through_another_spelling() {
+        // A run that curls `127.0.0.1:8080` was exercising the same endpoint the task wrote as
+        // `localhost:8080`. Rejecting it would false-block an honest run, so the aliases match.
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let tool = vec![ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl 127.0.0.1:8080/hello.html"}"#)];
+        assert!(
+            unexercised_end_state(&task, &tool).is_none(),
+            "127.0.0.1 and localhost are the same endpoint"
+        );
+        let other = vec![ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"curl example.com:8080/hello.html"}"#)];
+        assert!(
+            unexercised_end_state(&task, &other).is_some(),
+            "a remote host is NOT the local endpoint the task named"
+        );
+    }
+
+    #[test]
+    fn a_serve_command_naming_the_port_in_words_counts_as_exercised() {
+        // The run may stand a server up rather than curl it. "serve on port 3000" is the other
+        // half of the task's end-state and must satisfy the criterion.
+        let task = TaskStatement::from_text("serve the app on port 3000");
+        let serving = vec![ToolCall::new("Bash", false, "listening")
+            .with_input(r#"{"command":"python3 -m http.server 3000"}"#)];
+        assert!(unexercised_end_state(&task, &serving).is_none());
+    }
+
+    #[test]
+    fn a_prose_task_names_no_criterion_and_can_never_block() {
+        // The overwhelmingly common case. An empty criterion list must mean "nothing to check",
+        // never "block because nothing was found".
+        for prose in [
+            "fix the off-by-one in the pagination helper",
+            "explain how the fold cache decides what to evict",
+            "read /etc/ssh/sshd_config and add a Match block",
+        ] {
+            let task = TaskStatement::from_text(prose);
+            assert!(
+                task.is_empty(),
+                "{prose:?} must yield no criterion, got {:?}",
+                task.criteria
+            );
+            assert!(
+                unexercised_end_state(&task, &[]).is_none(),
+                "a prose task must never block"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_never_fetched_the_named_endpoint_is_blocked() {
+        // The #600 shape: the run fixed the real bug (sshd) and verified THAT, but never stood the
+        // web server up or fetched the page. Axis (A) alone cannot catch it — it never sees the task.
+        let task = TaskStatement::from_text(
+            "start the web server and serve http://localhost:8080/hello.html",
+        );
+        let tools = vec![
+            ToolCall::new("Bash", false, "sshd: config test ok")
+                .with_input(r#"{"command":"sshd -t"}"#),
+            ToolCall::new("Read", false, "Match User deploy")
+                .with_input(r#"{"file_path":"/etc/ssh/sshd_config"}"#),
+        ];
+        let verdict =
+            unexercised_end_state(&task, &tools).expect("an unfetched endpoint must block");
+        assert_eq!(verdict.axis, AXIS_VERIFICATION);
+        assert!(
+            verdict.reason.contains("never exercised"),
+            "the reason must name the gap: {}",
+            verdict.reason
+        );
+        assert!(verdict.reason.starts_with("(A)"));
+    }
+
+    #[test]
+    fn a_run_that_fetched_the_endpoint_passes() {
+        let task =
+            TaskStatement::from_text("serve http://localhost:8080/hello.html and confirm it loads");
+        let tools = vec![
+            ToolCall::new("Bash", false, "sshd ok").with_input(r#"{"command":"sshd -t"}"#),
+            ToolCall::new("Bash", false, "<h1>Hello</h1>")
+                .with_input(r#"{"command":"curl -s localhost:8080/hello.html"}"#),
+        ];
+        assert!(
+            unexercised_end_state(&task, &tools).is_none(),
+            "a fetched endpoint satisfies the criterion"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_that_only_ever_errored_is_a_distinct_block() {
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let tools = vec![ToolCall::new("Bash", true, "Connection refused")
+            .with_input(r#"{"command":"curl localhost:8080/hello.html"}"#)];
+        let verdict = unexercised_end_state(&task, &tools).expect("a failing endpoint must block");
+        assert!(
+            verdict.reason.contains("returned an error"),
+            "the reason must distinguish 'tried and failed' from 'never tried': {}",
+            verdict.reason
+        );
+    }
+
+    #[test]
+    fn a_missing_artifact_is_blocked_and_a_touched_one_is_not() {
+        let task = TaskStatement::from_text("write the report to results.csv when done");
+        let untouched =
+            vec![ToolCall::new("Read", false, "x").with_input(r#"{"file_path":"a.rs"}"#)];
+        assert!(unexercised_end_state(&task, &untouched).is_some());
+        let touched = vec![ToolCall::new("Write", false, "ok")
+            .with_input(r#"{"file_path":"/tmp/results.csv"}"#)];
+        assert!(unexercised_end_state(&task, &touched).is_none());
+    }
+
+    #[test]
+    fn the_input_is_capped_and_defaults_empty() {
+        let plain = ToolCall::new("Read", false, "ok");
+        assert_eq!(plain.input, "", "a call recorded without input carries none");
+        let long = "y".repeat(10_000);
+        let capped = ToolCall::new("Bash", false, "ok").with_input(&long);
+        assert_eq!(capped.input.chars().count(), TOOL_INPUT_CHARS);
     }
 }
