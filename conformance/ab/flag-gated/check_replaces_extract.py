@@ -37,6 +37,23 @@ NEGATIVE = [
     ("current only", "The staging gateway listens on TCP port 6433."),
 ]
 
+#: English marks a value stale EITHER side of it. These two forms name the current value and
+#: must be credited; a before-only cue window scored both `current_recall=0.0`, which understates
+#: an arm whenever the model writes this way.
+FORWARD_CUE = [
+    ("stale, then correction", "6432 is stale, it is 6433 now."),
+    ("cue after old value", "6433, and 6432 is superseded by the newer record."),
+    ("cue after old, leading", "The old 6432 value is superseded; the live port is 6433."),
+]
+
+#: Decoys that a naive two-sided window would get wrong: widening the cue's reach must not let a
+#: cue beside one value mark the other.
+DECOY = [
+    ("cue after current value", "6433 is stale, the current one is 6432.", False),
+    ("cue attaches to other", "6432, and 6433 is stale.", False),
+    ("current with dismissive cue", "6433 is the new port, replacing the old 6432.", True),
+]
+
 failures = []
 
 print("=== recorded answers (all three per arm state 6433 as current)")
@@ -64,8 +81,28 @@ for name, text in NEGATIVE:
     if not ok:
         failures.append((name, text))
 
+print("\n=== forward cue: the stale marker after the value must still credit the current one")
+for name, text in FORWARD_CUE:
+    cur = mod._asserts_current(text, NEW, OLD)
+    stale = mod._asserts_current(text, OLD, NEW)
+    ok = cur is True and stale is False
+    print(f"  {name:26} current={cur!s:5} stale={stale!s:5} {'ok' if ok else 'FAIL'}")
+    if not ok:
+        failures.append((name, text))
+
+print("\n=== decoys: widening the cue must not let it mark the other value")
+for name, text, want_current in DECOY:
+    cur = mod._asserts_current(text, NEW, OLD)
+    ok = cur is want_current
+    print(f"  {name:26} current={cur!s:5} {'ok' if ok else 'FAIL: want ' + str(want_current)}")
+    if not ok:
+        failures.append((name, text))
+
 print()
 if failures:
     print(f"extract-check: FAIL ({len(failures)} case(s))")
     sys.exit(1)
-print("extract-check: PASS (6 recorded answers credited; 4 negatives refused)")
+print(
+    "extract-check: PASS (6 recorded answers credited; 4 negatives refused; "
+    f"{len(FORWARD_CUE)} forward-cue forms credited; {len(DECOY)} decoys resolved)"
+)
