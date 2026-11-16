@@ -38,6 +38,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::placement::{classify_residency, LoadCheck, Residency, Target};
+
 /// The OpenAI-compatible chat route on SAGE's managed Ollama (the route `hunch.LocalClient` asks).
 pub const JUDGE_CHAT_PATH: &str = "/v1/chat/completions";
 
@@ -139,6 +141,20 @@ pub const JUDGE_GPU_NUM_CTX: u32 = 4096;
 
 /// Ollama's local-model listing route (`GET`); used to check the derived tag without loading it.
 pub const OLLAMA_TAGS_PATH: &str = "/api/tags";
+
+/// Ollama's **running-model** route (`GET`): what is loaded right now, and where it lives.
+///
+/// This is the judge's own statement of its residency, and the only evidence #581 can act on for
+/// this engine. Jack does not spawn it — SAGE's node spawns or adopts `ollama serve` — so there is
+/// no child stderr to read the way [`crate::rerank_server`] reads its own engine's. `/api/ps` is
+/// the equivalent witness, and the tree already treats it as authoritative: [`OLLAMA_CPU_LIBRARY`]
+/// records the measured CPU-only signature as "`/api/ps size_vram: 0`".
+pub const OLLAMA_PS_PATH: &str = "/api/ps";
+
+/// How long the `/api/ps` read may take. It is a loopback listing of models that are ALREADY
+/// loaded — it triggers no load — so it must never extend a session's start by more than a
+/// round-trip. The chat probe may legitimately pay a cold model load; this must not.
+pub const JUDGE_PS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Ollama's model-creation route (`POST`).
 pub const OLLAMA_CREATE_PATH: &str = "/api/create";
@@ -423,6 +439,162 @@ pub fn probe_judge(base_url: &str, model: &str, timeout: Duration) -> JudgeHealt
             snippet(&response.body_text())
         )),
         Err(err) => JudgeHealth::Unavailable(err),
+    }
+}
+
+/// Where the managed Ollama says the judge's model actually lives, read from its `/api/ps` body.
+///
+/// Ollama lists one entry per loaded model with two size fields: `size` (the model's whole
+/// footprint) and `size_vram` (the part of it in device memory). The measured CPU-only signature
+/// in this tree is `size_vram: 0` with a non-zero `size` ([`OLLAMA_CPU_LIBRARY`]), and the measured
+/// GPU-resident signature is a `size_vram` of `987,548,875 B` against a whole-model `size` of the
+/// same order ([`crate::placement`]). So the ratio, not the absolute number, is what says where the
+/// work is.
+///
+/// The important arm is the one that is NOT a verdict. An absent entry means the model is not
+/// loaded — which is an absence of a load, not evidence of where a load would land — and an
+/// unreadable or missing `size_vram` means the body proved nothing. Both are
+/// [`Residency::Unknown`], never [`Residency::Cpu`]: see that type's doc comment, which exists
+/// precisely so a parse quirk cannot demote a healthy GPU engine.
+#[must_use]
+pub fn ps_residency(body: &Value, model: &str) -> Residency {
+    let Some(entry) = body
+        .get("models")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models.iter().find(|entry| {
+                ["name", "model"].iter().any(|key| {
+                    entry
+                        .get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| tag_matches(name, model))
+                })
+            })
+        })
+    else {
+        // Not loaded (or not listed): nothing is claimed about residency.
+        return Residency::Unknown;
+    };
+    let (Some(size), Some(vram)) = (
+        entry.get("size").and_then(Value::as_u64),
+        entry.get("size_vram").and_then(Value::as_u64),
+    ) else {
+        // The field this reader exists for is missing: no evidence either way.
+        return Residency::Unknown;
+    };
+    // `size == 0` is not a model, so a zero total cannot make `0 >= 0` read as GPU-resident.
+    if size == 0 {
+        return Residency::Unknown;
+    }
+    if vram == 0 {
+        // Measured CPU-only shape: loaded, non-zero footprint, nothing in device memory.
+        return Residency::Cpu {
+            offloaded: 0,
+            layers: 0,
+        };
+    }
+    if vram >= size {
+        // The whole model is in device memory.
+        return Residency::Gpu {
+            offloaded: 0,
+            layers: 0,
+        };
+    }
+    // Loaded, but with part of the model on the host: not fully GPU-resident, which is the state
+    // `parse_load_residency` also refuses to call GPU.
+    Residency::Cpu {
+        offloaded: 0,
+        layers: 0,
+    }
+}
+
+/// Whether an Ollama-reported tag names `wanted`, tolerating the implicit `:latest`.
+///
+/// Ollama writes a bare name for the default tag in some listings and `name:latest` in others;
+/// `/api/tags` matching in this module is exact, but a **residency** read must not report
+/// "not loaded" for the same model spelled two ways — that would turn a real GPU observation into
+/// [`Residency::Unknown`] and lose the evidence this check exists to gather.
+fn tag_matches(reported: &str, wanted: &str) -> bool {
+    let strip = |tag: &str| tag.strip_suffix(":latest").unwrap_or(tag).trim().to_string();
+    strip(reported) == strip(wanted)
+}
+
+/// What the managed judge's own report says about fulfilling the placement plan (#581).
+///
+/// `health` is the existing liveness answer and is unchanged by this type: a CPU-resident judge
+/// still answers, it is only slower. `load` is the separate question of whether the plan's GPU
+/// claim survived a real load, which is what #581 filed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeProbe {
+    /// Whether the judge can answer at all (unchanged `#448` meaning).
+    pub health: JudgeHealth,
+    /// Whether the engine's own residency agrees with the plan.
+    pub load: LoadCheck,
+}
+
+impl JudgeProbe {
+    /// A probe that made no residency claim — every arm that did not reach a running engine.
+    ///
+    /// `LoadCheck::NotRun` rather than a mismatch, because nothing was measured; the plan is not
+    /// contradicted by an engine this arm never asked.
+    #[must_use]
+    pub fn not_run(health: JudgeHealth) -> Self {
+        Self {
+            health,
+            load: LoadCheck::NotRun,
+        }
+    }
+}
+
+/// Probe the managed judge for liveness **and** its own residency answer (#581).
+///
+/// The order matters twice. The chat probe runs first and unchanged, because it is what makes the
+/// model LOAD — asking `/api/ps` before the engine has loaded the judge would only ever report "not
+/// listed", which is [`Residency::Unknown`] and proves nothing. Only a `Ready` judge is then asked
+/// where it lives, so the residency read sees a loaded model.
+///
+/// A `/api/ps` that cannot be read, answers non-2xx, or carries no usable `size_vram` yields
+/// [`Residency::Unknown`] — **never** [`Residency::Cpu`]. The caller reports a mismatch to the
+/// operator but acts on [`LoadCheck::is_demoted_to_cpu`], which only a measured CPU residency
+/// satisfies.
+#[must_use]
+pub fn probe_judge_placement(
+    base_url: &str,
+    model: &str,
+    planned: Target,
+    health_timeout: Duration,
+    ps_timeout: Duration,
+) -> JudgeProbe {
+    let health = probe_judge(base_url, model, health_timeout);
+    let ready = matches!(health, JudgeHealth::Ready);
+    if !ready {
+        // An unanswerable judge is `#448`'s business, not a residency claim.
+        return JudgeProbe::not_run(health);
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    let observed = if base.is_empty() {
+        Residency::Unknown
+    } else {
+        match crate::http::request_timeout(
+            &format!("{base}{OLLAMA_PS_PATH}"),
+            "GET",
+            &[],
+            b"",
+            ps_timeout,
+        ) {
+            Ok(response) if (200..300).contains(&response.status) => {
+                match serde_json::from_slice::<Value>(&response.body) {
+                    Ok(body) => ps_residency(&body, model),
+                    // Unreadable JSON is an absence of evidence, not a CPU verdict.
+                    Err(_) => Residency::Unknown,
+                }
+            }
+            _ => Residency::Unknown,
+        }
+    };
+    JudgeProbe {
+        health,
+        load: classify_residency(planned, observed),
     }
 }
 
@@ -3118,5 +3290,91 @@ mod tests {
         assert!(!engine_runtime_complete(&managed_engine_root(
             &install_home
         )));
+    }
+
+    /// #581: `/api/ps` is the judge's own statement of where the model lives. The measured CPU
+    /// signature is `size_vram: 0` with a non-zero `size`; the measured GPU signature has
+    /// `size_vram` of the same order as `size`. Anything else must NOT be called CPU.
+    #[test]
+    fn ps_residency_reads_the_measured_gpu_and_cpu_signatures_and_refuses_to_guess() {
+        let cpu = json!({"models": [{
+            "name": "jack-judge-v17b:latest",
+            "size": 987_548_875_u64,
+            "size_vram": 0_u64,
+        }]});
+        assert_eq!(
+            ps_residency(&cpu, "jack-judge-v17b"),
+            Residency::Cpu {
+                offloaded: 0,
+                layers: 0
+            }
+        );
+
+        let gpu = json!({"models": [{
+            "name": "jack-judge-v17b",
+            "size": 987_548_875_u64,
+            "size_vram": 933_400_000_u64,
+        }]});
+        // `vram < size` is a PARTIAL offload — the host still holds layers, which
+        // `parse_load_residency` also refuses to call GPU-resident.
+        assert!(!ps_residency(&gpu, "jack-judge-v17b").is_gpu());
+
+        let fully = json!({"models": [{
+            "name": "jack-judge-v17b",
+            "size": 933_400_000_u64,
+            "size_vram": 933_400_000_u64,
+        }]});
+        assert!(ps_residency(&fully, "jack-judge-v17b").is_gpu());
+
+        // Not loaded at all is an ABSENCE of a load, not evidence of a CPU one.
+        assert_eq!(
+            ps_residency(&json!({"models": []}), "jack-judge-v17b"),
+            Residency::Unknown
+        );
+        // A missing `size_vram` proves nothing, and must not demote a healthy engine.
+        assert_eq!(
+            ps_residency(&json!({"models": [{"name": "jack-judge-v17b", "size": 42}]}), "j"),
+            Residency::Unknown
+        );
+        // A zero total cannot make `0 >= 0` read as GPU-resident.
+        assert_eq!(
+            ps_residency(
+                &json!({"models": [{"name": "jack-judge-v17b", "size": 0, "size_vram": 0}]}),
+                "jack-judge-v17b"
+            ),
+            Residency::Unknown
+        );
+        // A body with no `models` array at all is unreadable, not a verdict.
+        assert_eq!(
+            ps_residency(&json!({"error": "loading"}), "jack-judge-v17b"),
+            Residency::Unknown
+        );
+    }
+
+    /// #581: a matched tag must not be lost to the implicit `:latest` spelling, or a real GPU
+    /// observation would degrade to `Unknown` and the check would gather nothing.
+    #[test]
+    fn an_implicit_latest_tag_still_matches_the_loaded_model() {
+        let listed = json!({"models": [{
+            "name": "jack-judge-v17b:latest",
+            "size": 900_u64,
+            "size_vram": 900_u64,
+        }]});
+        assert!(ps_residency(&listed, "jack-judge-v17b").is_gpu());
+        let wanted_latest = json!({"models": [{
+            "name": "jack-judge-v17b",
+            "size": 900_u64,
+            "size_vram": 900_u64,
+        }]});
+        assert!(ps_residency(&wanted_latest, "jack-judge-v17b:latest").is_gpu());
+    }
+
+    /// #581: a judge that never answered makes no residency claim.
+    #[test]
+    fn a_judge_that_never_answered_claims_nothing_about_residency() {
+        let probe = JudgeProbe::not_run(JudgeHealth::Unavailable("nothing listens".to_string()));
+        assert_eq!(probe.load, LoadCheck::NotRun);
+        assert!(!probe.load.is_demoted_to_cpu());
+        assert!(!probe.load.is_verified());
     }
 }

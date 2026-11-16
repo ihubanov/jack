@@ -1128,6 +1128,32 @@ impl LoadCheck {
         matches!(self, Self::Verified(_))
     }
 
+    /// Whether a [`Target::Gpu`](Target::Gpu) plan was observed running on the host.
+    ///
+    /// This is the **action** predicate, and it is deliberately not the negation of
+    /// [`Self::is_verified`]. A [`Self::ResidencyMismatch`] covers two very different situations:
+    ///
+    /// * the engine said it is on the CPU — measured, actionable, and the #581 defect;
+    /// * the engine said nothing readable ([`Residency::Unknown`]) — a truncated log, a rotated
+    ///   file, a non-2xx `/api/ps`, a build that logs neither line. That is an absence of evidence,
+    ///   and treating it as proof of a demotion would fail a healthy GPU engine in the opposite
+    ///   direction from the bug this issue filed.
+    ///
+    /// So a caller that reshapes its behaviour on this check — killing a candidate engine, walking
+    /// to the next backend, refusing a claim — asks THIS. A caller that only reports asks
+    /// [`Self::summary`], which spells `Unknown` as a mismatch so an unproven placement is never
+    /// printed as a pass.
+    #[must_use]
+    pub fn is_demoted_to_cpu(&self) -> bool {
+        matches!(
+            self,
+            Self::ResidencyMismatch {
+                planned: Target::Gpu,
+                observed: Residency::Cpu { .. }
+            }
+        )
+    }
+
     /// One `--debug` line. `NotRun` says so plainly rather than reading as a pass.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -1228,14 +1254,36 @@ pub fn classify_load(planned: Target, report: &str, exit_ok: bool) -> LoadCheck 
             detail: "the engine exited before reporting a loaded model".to_string(),
         };
     }
-    let observed = parse_load_residency(report);
+    classify_residency(planned, parse_load_residency(report))
+}
+
+/// Decide a planned placement against an observed [`Residency`] — the rule itself, without the
+/// report text that happened to produce it.
+///
+/// [`classify_load`] is this function plus a parser, and every engine-specific reader (llama.cpp's
+/// stderr for the reranker, Ollama's `/api/ps` for the judge) routes through here so the two
+/// engines cannot disagree about what a mismatch is. Splitting it out is what lets a caller that
+/// reads JSON use the same rule without inventing a fake llama.cpp report string to pass to
+/// [`classify_load`].
+///
+/// The arms are the same five [`classify_load`] documents:
+///
+/// * a GPU plan is verified only by a GPU observation;
+/// * a GPU plan observed on the host is a [`LoadCheck::ResidencyMismatch`] — the #581 false
+///   positive, reported even though the load "succeeded";
+/// * a GPU plan with no evidence is ALSO a mismatch at this layer, because a `--debug`/sentinel
+///   line must never spell "unknown" as a pass. A caller that must decide whether to *act* — kill
+///   a candidate engine, refuse a claim — should read the `observed` field and treat
+///   [`Residency::Unknown`] as unverified rather than as proof of a demotion; see
+///   [`LoadCheck::is_demoted_to_cpu`]. Absence of evidence is not evidence of CPU residence.
+/// * `Unverified` is the deliberate "let the engine autodetect" target (#580), so whatever it
+///   chose is consistent with the plan;
+/// * a CPU plan is verified by anything but a GPU observation.
+#[must_use]
+pub fn classify_residency(planned: Target, observed: Residency) -> LoadCheck {
     match (planned, observed) {
         (Target::Gpu, Residency::Gpu { .. }) => LoadCheck::Verified(observed),
-        // A GPU plan that the engine satisfied from the host. This is the mismatch, and it is
-        // reported even though the load "succeeded".
         (Target::Gpu, Residency::Cpu { .. }) => LoadCheck::ResidencyMismatch { planned, observed },
-        // `Unverified` is the deliberate "let the engine autodetect" target, so whatever it chose
-        // is consistent with the plan. `Cpu` likewise.
         (Target::Unverified, observed) => LoadCheck::Verified(observed),
         (Target::Cpu, Residency::Gpu { .. }) => LoadCheck::ResidencyMismatch { planned, observed },
         (Target::Cpu, _) => LoadCheck::Verified(observed),
@@ -2059,5 +2107,42 @@ llm_load_tensors:  CPU_Mapped model buffer size =  1075.40 MiB
         let check = LoadCheck::NotRun;
         assert!(!check.is_verified());
         assert_eq!(check.summary(), "load check: not run (nothing is claimed)");
+    }
+
+    /// #581: the action predicate and the reporting label are deliberately different questions.
+    /// Only a MEASURED CPU residency under a GPU plan may make a caller kill an engine; an
+    /// `Unknown` observation is an absence of evidence and must not demote a healthy GPU engine.
+    #[test]
+    fn only_a_measured_cpu_residency_is_actionable_as_a_demotion() {
+        let cpu = Residency::Cpu {
+            offloaded: 0,
+            layers: 29,
+        };
+        let gpu = Residency::Gpu {
+            offloaded: 29,
+            layers: 29,
+        };
+        // The #581 defect: planned GPU, measured on the host.
+        let demoted = classify_residency(Target::Gpu, cpu);
+        assert!(demoted.is_demoted_to_cpu());
+        assert!(!demoted.is_verified());
+        // Reported as a mismatch so it is never printed as a pass.
+        assert!(demoted.summary().contains("MISMATCH"), "{}", demoted.summary());
+
+        // Planned GPU, engine said nothing readable: a mismatch for REPORTING, but not actionable
+        // as a demotion — this is the arm that would otherwise fail a healthy GPU engine.
+        let unknown = classify_residency(Target::Gpu, Residency::Unknown);
+        assert!(!unknown.is_demoted_to_cpu());
+        assert!(!unknown.is_verified());
+
+        // A CPU plan is honoured by a CPU residency, and an honest CPU load is not a defect.
+        let intended = classify_residency(Target::Cpu, cpu);
+        assert!(intended.is_verified());
+        assert!(!intended.is_demoted_to_cpu());
+
+        // A GPU observation under a CPU plan is still a mismatch worth seeing.
+        let over = classify_residency(Target::Cpu, gpu);
+        assert!(!over.is_verified());
+        assert!(!over.is_demoted_to_cpu());
     }
 }
