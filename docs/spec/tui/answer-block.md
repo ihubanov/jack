@@ -1,7 +1,7 @@
 # Spec: the answer block — a `[jack]` header and a gutter the tool rows never share (#295/U8)
 
 **Area:** `area::tui` · **Issue:** #295 (row U8) · **Status:** Jack design, witnessed by renderer
-tests and two committed 160×40 captures (no reference observation for this row)
+tests and four committed 160×40 captures (no reference observation for this row)
 **Observed build:** — none. The reference's shape (`jack ▸` for the final answer) is the issue's own
 report (#295 U8); the reference CLI was not launched to pin this row, so every string below is
 Jack's own.
@@ -111,5 +111,5 @@ Two 160×40 captures speak for this row at real width:
    weight is tone, neither of which survives a pty capture (§4.1).
 3. **The gutter is not measured against a narrow pane.** Every capture is 160 columns; how the bar
    interacts with a pane narrow enough to wrap most rows is not captured.
-4. **No compile or test run was performed on this host (#412).** The CI status of the two capture
-   chains is the evidence, not a local `cargo test`.
+4. **No compile or test run was performed on this host (#412).** The CI status of the four capture
+   chains (`u8`, `u8-lines`, `u8-marked`, `u8-fence`) is the evidence, not a local `cargo test`.
