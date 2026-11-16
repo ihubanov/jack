@@ -3473,6 +3473,11 @@ impl Agent {
                         }
                     }
                 }
+                // #574: the round is in the transcript and the next thing that runs is the
+                // post-tool window (cue, fold, recall, memory blocks). Taken HERE, on the far side
+                // of the push, so the growth this defect shows can be split into "the transcript
+                // grew" and "the window after it allocated".
+                log_rss_step("tool-round:complete", messages.len());
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
                 self.record_cue(&messages);
@@ -4403,16 +4408,25 @@ impl Agent {
         let Some(thread) = self.thread_key() else {
             return self.append_read_budget(messages, messages.to_vec());
         };
+        // #574: per-step RSS through the post-tool path. The measured defect allocated ~4 GB
+        // between a child's tool completion and the next request — after a 7 ms Grep the log showed
+        // NEITHER `ask-reseat-skipped` NOR `request final_user`, so no request was ever assembled
+        // and the growth happened somewhere in the steps below. This names each one's resident size
+        // so the growth is attributable to a single step instead of to "the fold" as a whole.
+        // Diagnostic only: reads /proc/self/status, and pays nothing when --debug is off.
+        log_rss_step("request-messages:enter", messages.len());
         // #201: the cue is resolved on every request — below the fold budget too — because the
         // tier's standing/pins/done block is ranked against the live ask.
         let cue = {
             let mut cache = self.fold_cache.lock_ok();
             jack_dynmem::resolve_cue(messages, &thread, &mut cache)
         };
+        log_rss_step("resolve-cue", messages.len());
         // Shape first: a fold may build or reuse the cached prefix, and the memory block is a delta
         // against exactly what that prefix carries. Then refresh the associative memo on a material
         // cue change, and only then append — the prefix bytes set here are never touched again.
         let (mut out, folded) = self.shape_request(messages, &thread, &cue);
+        log_rss_step("shape-request(fold)", messages.len());
         // #434 cause 2: every message pushed from here on is synthesized, and
         // [`Self::lift_synthetic_blocks`] moves that whole run above the live ask. The boundary is
         // taken before the first push, never inferred from `is_meta` at the end — the transcript
@@ -4424,6 +4438,7 @@ impl Agent {
             self.mid_turn_recall(messages, &cue);
             self.append_memory_blocks(&thread, &cue, &mut out);
         }
+        log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
         // so the records of what the turn already read and already ran are rebuilt from the LIVE
         // transcript and appended here — after the fold — so the fold can never elide them. A
@@ -7376,6 +7391,26 @@ fn reseat_already_delivered_frame() -> Message {
         }],
         is_meta: true,
     }
+}
+
+/// #574: one `--debug` line naming the resident size at one step of the post-tool path.
+///
+/// The measured defect allocated ~4 GB **between** a child's tool completion (a 7 ms `Grep`) and
+/// the next request, and neither `ask-reseat-skipped` nor `request final_user` appeared — so no
+/// request was ever assembled and the growth happened inside the steps of that window: the transcript
+/// push, the fold, the recall refresh, or the memory blocks. A single RSS figure per step makes the
+/// growth attributable to ONE of them instead of leaving "the fold" to absorb every hypothesis.
+///
+/// Diagnostic only, and free when `--debug` is off: `rss_kb` reads `/proc/self/status`, which is
+/// skipped entirely unless a sink is installed.
+fn log_rss_step(step: &str, messages: usize) {
+    if !jack_provider::debug::enabled() {
+        return;
+    }
+    jack_provider::debug::log(&format!(
+        "jack-rss: step={step} rss_kb={} messages={messages}",
+        crate::dynmem::rss_kb().map_or_else(|| "na".to_string(), |k| k.to_string())
+    ));
 }
 
 /// #416: the `--debug` witness for the request's final user block.
