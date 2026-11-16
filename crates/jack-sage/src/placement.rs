@@ -1035,6 +1035,215 @@ fn parse_capability(text: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
+// ---------------------------------------------------------------------------
+// Load verification (#581)
+// ---------------------------------------------------------------------------
+
+/// Where a model actually ran, as the engine's own load report states it.
+///
+/// This is the answer to the one question a placement cannot answer by arithmetic or device
+/// enumeration: **is the model's work reaching the GPU?** #581 measured the gap on a JetPack 6
+/// Orin, where the fit reported `effective=gpu` while every local model aborted at startup.
+///
+/// The distinction this type exists to preserve is that a *successful* load is not evidence of GPU
+/// residence. Also measured on that box: `cuda_v13` loads and serves without error while running
+/// entirely on the CPU, so a check that only asks "did the load succeed" returns a false positive
+/// on exactly the backend the defect was found against. [`Residency`] is read from the engine's
+/// report, never inferred from an exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Residency {
+    /// Every layer was offloaded: the model's work is reaching the device.
+    Gpu {
+        /// Layers the engine placed on the device.
+        offloaded: u32,
+        /// Layers the model has in total.
+        layers: u32,
+    },
+    /// The model loaded but at least one layer stayed on the host, so it is not GPU-resident.
+    Cpu {
+        /// Layers the engine placed on the device.
+        offloaded: u32,
+        /// Layers the model has in total.
+        layers: u32,
+    },
+    /// The report carried no offload line, so it proves nothing either way.
+    ///
+    /// This is deliberately not a synonym for [`Residency::Cpu`]: a silent report is an *absence of
+    /// evidence*, and treating it as a CPU verdict would let a parser quirk demote a healthy GPU
+    /// placement. A caller that needs certainty must treat it as unverified, not as a failure.
+    Unknown,
+}
+
+impl Residency {
+    /// Whether every layer reached the device.
+    #[must_use]
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Self::Gpu { .. })
+    }
+
+    /// The `--debug`/gate spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu { .. } => "gpu-resident",
+            Self::Cpu { .. } => "cpu-resident",
+            Self::Unknown => "residency-unknown",
+        }
+    }
+}
+
+/// The outcome of checking one planned placement against a real load.
+///
+/// # Why the mismatch arm is separate from the failure arm
+///
+/// A [`LoadCheck::Failed`] is the engine refusing to start: the backend is wrong or broken, and the
+/// model never ran. A [`LoadCheck::ResidencyMismatch`] is worse in a specific way — the engine
+/// started, served, and reported success, while placing the work somewhere the plan did not
+/// intend. Collapsing the two would lose the distinction #581 was filed to record: the second kind
+/// is invisible to every check that only watches for errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadCheck {
+    /// The engine loaded and its report agrees with the plan.
+    Verified(Residency),
+    /// The engine loaded, but not where the plan said it would.
+    ResidencyMismatch {
+        /// What the plan claimed.
+        planned: Target,
+        /// What the engine reported.
+        observed: Residency,
+    },
+    /// The engine did not load. The detail names why, as the engine or runner reported it.
+    Failed {
+        /// A short, operator-facing reason.
+        detail: String,
+    },
+    /// No load was attempted, so no claim is made either way.
+    NotRun,
+}
+
+impl LoadCheck {
+    /// Whether the plan's claim survived a real load.
+    #[must_use]
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified(_))
+    }
+
+    /// One `--debug` line. `NotRun` says so plainly rather than reading as a pass.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Verified(residency) => {
+                format!("load check: verified ({})", residency.as_str())
+            }
+            Self::ResidencyMismatch { planned, observed } => format!(
+                "load check: MISMATCH — planned {} but the engine reports {}",
+                planned.as_str(),
+                observed.as_str()
+            ),
+            Self::Failed { detail } => format!("load check: FAILED — {detail}"),
+            Self::NotRun => "load check: not run (nothing is claimed)".to_string(),
+        }
+    }
+}
+
+/// Read the engine's load report and say where the model actually ran.
+///
+/// Two llama.cpp shapes are read, and they say different things:
+///
+/// ```text
+/// load_tensors: offloaded 25/25 layers to GPU
+/// llm_load_tensors:      CUDA0 model buffer size =   308.30 MiB
+/// llm_load_tensors:  CPU_Mapped model buffer size =  1234.00 MiB
+/// ```
+///
+/// The `offloaded N/M` line is authoritative on *how many* layers moved. A buffer-size line alone
+/// is only corroboration: `CUDA0 model buffer size` proves some device memory was allocated, which
+/// a **partially** offloaded model also does. So a model with `CUDA0` buffers but `offloaded 13/25`
+/// is [`Residency::Cpu`] here — it has layers on the host and its work is not fully on the device,
+/// which is the state #581 exists to make visible.
+///
+/// Anything else — a report truncated before the offload line, a CPU-only build that logs neither,
+/// an empty string — is [`Residency::Unknown`].
+#[must_use]
+pub fn parse_load_residency(report: &str) -> Residency {
+    let mut offloaded: Option<(u32, u32)> = None;
+    let mut gpu_buffer = false;
+    let mut cpu_buffer = false;
+    for line in report.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.split("offloaded ").nth(1) {
+            // `25/25 layers to GPU` — the pair is what matters, the trailing words are not.
+            if let Some((have, want)) = rest.split_whitespace().next().and_then(|pair| {
+                let (left, right) = pair.split_once('/')?;
+                Some((left.parse::<u32>().ok()?, right.parse::<u32>().ok()?))
+            }) {
+                offloaded = Some((have, want));
+                continue;
+            }
+        }
+        if line.contains("model buffer size") {
+            if line.to_ascii_uppercase().contains("CUDA") {
+                gpu_buffer = true;
+            } else if line.to_ascii_uppercase().contains("CPU") {
+                cpu_buffer = true;
+            }
+        }
+    }
+    match offloaded {
+        // A total of zero is not a model, so do not read it as a GPU verdict.
+        Some((have, want)) if want > 0 && have >= want => Residency::Gpu {
+            offloaded: have,
+            layers: want,
+        },
+        Some((have, want)) if want > 0 => Residency::Cpu {
+            offloaded: have,
+            layers: want,
+        },
+        Some(_) => Residency::Unknown,
+        // No offload line: fall back to the weaker buffer evidence, and only when it is
+        // unambiguous. Both buffers present is a partially offloaded model, which is `Cpu`.
+        None if gpu_buffer && !cpu_buffer => Residency::Unknown,
+        None if cpu_buffer && !gpu_buffer => Residency::Cpu {
+            offloaded: 0,
+            layers: 0,
+        },
+        None => Residency::Unknown,
+    }
+}
+
+/// Decide a planned placement against what a real load reported.
+///
+/// `exit_ok` is the runner's verdict that the engine reached its ready state rather than aborting.
+/// An abort is [`LoadCheck::Failed`] whatever the report text contains, because a report written
+/// before the crash cannot describe where the model ran.
+///
+/// The rule the caller should act on: a plan that claimed [`Target::Gpu`] is only
+/// [`LoadCheck::Verified`] when the engine's report says every layer reached the device. A CPU
+/// observation against a GPU plan is a [`LoadCheck::ResidencyMismatch`], never a pass — that is the
+/// #581 false positive, and catching it is the whole point of this function.
+#[must_use]
+pub fn classify_load(planned: Target, report: &str, exit_ok: bool) -> LoadCheck {
+    if !exit_ok {
+        return LoadCheck::Failed {
+            detail: "the engine exited before reporting a loaded model".to_string(),
+        };
+    }
+    let observed = parse_load_residency(report);
+    match (planned, observed) {
+        (Target::Gpu, Residency::Gpu { .. }) => LoadCheck::Verified(observed),
+        // A GPU plan that the engine satisfied from the host. This is the mismatch, and it is
+        // reported even though the load "succeeded".
+        (Target::Gpu, Residency::Cpu { .. }) => LoadCheck::ResidencyMismatch { planned, observed },
+        // `Unverified` is the deliberate "let the engine autodetect" target, so whatever it chose
+        // is consistent with the plan. `Cpu` likewise.
+        (Target::Unverified, observed) => LoadCheck::Verified(observed),
+        (Target::Cpu, Residency::Gpu { .. }) => LoadCheck::ResidencyMismatch { planned, observed },
+        (Target::Cpu, _) => LoadCheck::Verified(observed),
+        // The plan claimed the GPU and the report proves nothing either way.
+        (Target::Gpu, Residency::Unknown) => LoadCheck::ResidencyMismatch { planned, observed },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1711,5 +1920,144 @@ esac
             None,
             "the judge has exactly one runner and no recovery, so it must not guess"
         );
+    }
+
+    // --- #581: a placement is only real once a load says where the work landed ---
+
+    /// The report a healthy GPU load prints, as measured on the Jetson (#581).
+    const GPU_LOAD: &str = "\
+llama_model_load: offloaded 29/29 layers to GPU
+llm_load_tensors:      CUDA0 model buffer size =  1564.18 MiB
+llama_model_load: model size =  1975.4 MiB
+";
+
+    /// A CPU-only load: the model is entirely on the host.
+    const CPU_LOAD: &str = "\
+llama_model_load: offloaded 0/29 layers to GPU
+llm_load_tensors:  CPU_Mapped model buffer size =  1975.40 MiB
+";
+
+    #[test]
+    fn a_fully_offloaded_report_reads_as_gpu_resident() {
+        assert_eq!(
+            parse_load_residency(GPU_LOAD),
+            Residency::Gpu {
+                offloaded: 29,
+                layers: 29
+            }
+        );
+    }
+
+    #[test]
+    fn a_partially_offloaded_model_is_not_gpu_resident() {
+        // The state a `CUDA0 model buffer size` line alone hides: some layers are on the device, so
+        // some of the work is not. #581's whole point is that this must not read as resident.
+        let report = "\
+llama_model_load: offloaded 13/29 layers to GPU
+llm_load_tensors:      CUDA0 model buffer size =   900.00 MiB
+llm_load_tensors:  CPU_Mapped model buffer size =  1075.40 MiB
+";
+        assert_eq!(
+            parse_load_residency(report),
+            Residency::Cpu {
+                offloaded: 13,
+                layers: 29
+            }
+        );
+    }
+
+    #[test]
+    fn a_silent_report_proves_nothing_rather_than_reading_as_cpu() {
+        // Deliberately NOT `Cpu`: a truncated report is an absence of evidence, and demoting a
+        // healthy placement on a parsing quirk would be the same defect in the other direction.
+        assert_eq!(parse_load_residency(""), Residency::Unknown);
+        assert_eq!(
+            parse_load_residency("llama_model_load: model size = 1975.4 MiB"),
+            Residency::Unknown
+        );
+        // A CUDA buffer with no offload line is real device memory but not proof of residence.
+        assert_eq!(
+            parse_load_residency("llm_load_tensors: CUDA0 model buffer size = 1564.18 MiB"),
+            Residency::Unknown
+        );
+    }
+
+    #[test]
+    fn a_cpu_only_report_reads_as_cpu_resident() {
+        assert_eq!(
+            parse_load_residency(CPU_LOAD),
+            Residency::Cpu {
+                offloaded: 0,
+                layers: 29
+            }
+        );
+    }
+
+    #[test]
+    fn a_gpu_plan_the_engine_satisfies_from_the_host_is_a_mismatch() {
+        // The #581 false positive: the load succeeded, so a check that only watches for errors
+        // would call this a pass, while the work is on the CPU.
+        assert_eq!(
+            classify_load(Target::Gpu, CPU_LOAD, true),
+            LoadCheck::ResidencyMismatch {
+                planned: Target::Gpu,
+                observed: Residency::Cpu {
+                    offloaded: 0,
+                    layers: 29
+                },
+            }
+        );
+        // And an unreadable report against a GPU claim is also not a pass.
+        assert_eq!(
+            classify_load(Target::Gpu, "", true),
+            LoadCheck::ResidencyMismatch {
+                planned: Target::Gpu,
+                observed: Residency::Unknown,
+            }
+        );
+    }
+
+    #[test]
+    fn an_abort_is_a_failure_whatever_the_report_says() {
+        // `cuda_v12` on this Orin printed a device line and then aborted rc=134; a report written
+        // before the crash cannot describe where the model ran, so the exit status wins.
+        let check = classify_load(Target::Gpu, GPU_LOAD, false);
+        assert!(
+            matches!(check, LoadCheck::Failed { .. }),
+            "an abort must never read as verified, got {check:?}"
+        );
+        assert!(check.summary().starts_with("load check: FAILED"));
+    }
+
+    #[test]
+    fn a_gpu_plan_the_engine_honours_is_verified() {
+        let check = classify_load(Target::Gpu, GPU_LOAD, true);
+        assert!(check.is_verified());
+        assert_eq!(
+            check.summary(),
+            "load check: verified (gpu-resident)",
+            "the pass line names residence, not just success"
+        );
+    }
+
+    #[test]
+    fn an_autodetect_plan_accepts_whatever_the_engine_chose() {
+        // `Unverified` is the deliberate "let the engine decide" target (#580 relies on it), so the
+        // engine's own choice is consistent with the plan rather than a mismatch.
+        assert!(classify_load(Target::Unverified, GPU_LOAD, true).is_verified());
+        assert!(classify_load(Target::Unverified, CPU_LOAD, true).is_verified());
+        // A CPU plan that the engine put on the device is still a mismatch in the other direction.
+        assert!(matches!(
+            classify_load(Target::Cpu, GPU_LOAD, true),
+            LoadCheck::ResidencyMismatch { .. }
+        ));
+        assert!(classify_load(Target::Cpu, CPU_LOAD, true).is_verified());
+    }
+
+    #[test]
+    fn a_check_that_did_not_run_does_not_read_as_a_pass() {
+        let check = LoadCheck::NotRun;
+        assert!(!check.is_verified());
+        assert_eq!(check.summary(), "load check: not run (nothing is claimed)");
     }
 }
