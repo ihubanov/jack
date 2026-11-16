@@ -101,10 +101,10 @@ beside the config dir, not inside it — and §10 excludes it from the copy anyw
 ### 3.1 Shape
 
 ```
-jack takeover detect    [--root DIR]
+jack takeover detect    [--limit N] [--root DIR]
 jack takeover config    [--dry-run] [--force] [--project-only | --global-only] [--root DIR]
 jack takeover session <uuid|latest>  [--dry-run] [--force] [--root DIR]
-jack takeover session list           [--root DIR]
+jack takeover session list           [--limit N] [--root DIR]
 jack takeover session info <uuid>    [--root DIR]
 ```
 
@@ -112,13 +112,17 @@ jack takeover session info <uuid>    [--root DIR]
 does nothing. They are meaningful only for `config`: `--project-only` narrows to the repository's own
 config, `--global-only` to the config home's.
 
+`--limit N` applies to the two verbs that LIST (`detect`, `session list`) and is a usage error
+anywhere else, so it cannot silently no-op. Omitting it lists **every** session (§3.2).
+
 ### 3.2 `detect` — recon, and it is always the first command
 
 `detect` answers, without writing anything:
 
 - whether the source root exists and is readable;
 - which importable config categories are present, **counted** (`agents`, `skills`, `commands`, `hooks`);
-- the session list — id, when it started, its recorded cwd, and its transcript size.
+- the session list — for each session, its id, human name, last-modified time, transcript size in
+  human units, and recorded cwd, **newest first** (§3.6).
 
 `detect` performs **no writes anywhere** and is not affected by `--dry-run` (it is always a dry run).
 Its output must be sufficient for an agent to choose its next command without a second call: the
@@ -155,6 +159,22 @@ overwritten is replaced, not merged, and the report says which of the two happen
 Without `--force`, an import that would overwrite an existing Jack file is **refused** (`1`) with the
 path on stderr. Silently preferring either side — source-wins or destination-wins — is a data-loss
 bug in one direction or the other, so the choice is made by the caller.
+
+### 3.6 The session list never dead-ends
+
+The list is the operator's map of what is importable, so it must not hide rows it knows about.
+
+- **Every session is listed by default.** There is no built-in cap and no `… N more` line standing in
+  for rows. A cap that replaces reachable data with a count is a dead end (#589).
+- **`--limit N` is the only truncation**, and when it applies the remainder is reported with the exact
+  number held back and the flag that lifts it — the rest stays reachable.
+- **Newest first**, by transcript modification time, the same rule `-c` / `latest_session_id()` uses
+  (§5.3). A tie on mtime breaks on id, so two runs over one tree print the same order.
+- **A name is shown when the source recorded one.** Precedence: the user's `custom-title`, an
+  `agentName`, an `aiTitle`, a `summary`, then the first non-meta user message. `info` says which of
+  these supplied the name, because a title the user typed and a first message are not the same
+  confidence. `-` means the session recorded none.
+- **Sizes are human units** (`91 MB`, not `91085468`); `info` shows both.
 
 ---
 
@@ -203,9 +223,12 @@ other sidecars are skipped and listed as skipped.
 
 ### 5.2 `session list` / `session info <uuid>`
 
-`list` enumerates importable transcripts: id, start time, recorded cwd, size, and whether Jack already
-holds that id. `info` is the deep dive on one: the same fields plus the record-type counts and the
-first and last timestamps, so a caller can judge whether the transcript is complete.
+`list` enumerates importable transcripts: id, human name, last-modified time, size in human units, and
+recorded cwd — the same columns `detect` prints (§3.6), plus whether Jack already holds that id. Rows
+are newest-first and **every** session is listed unless `--limit N` asks otherwise. `info` is the deep
+dive on one: the same fields plus the name's provenance, the byte count alongside the human size, the
+record-type counts and the first and last timestamps, so a caller can judge whether the transcript is
+complete.
 
 Both are read-only, both exit `0` on an empty source (an empty list is a finding).
 

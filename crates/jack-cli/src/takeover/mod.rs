@@ -82,6 +82,9 @@ pub struct DetectArgs {
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
+    /// Show at most N sessions (default: every session — a list never hides rows behind a cap).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
 }
 
 /// `takeover config` (spec §5.1).
@@ -125,6 +128,9 @@ pub struct SessionArgs {
     /// Replace an existing Jack transcript instead of refusing.
     #[arg(long)]
     pub force: bool,
+    /// Show at most N sessions (default: every session — a list never hides rows behind a cap).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
     /// The source install's config root.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
@@ -307,28 +313,67 @@ fn run_detect(args: &DetectArgs, streams: &mut Streams) -> Outcome {
     }
     let entries = session::scan(&root.path);
     streams.out(&format!("sessions: {}", entries.len()));
-    for entry in entries.iter().take(20) {
+    emit_session_rows(&entries, &home, args.limit, "  ", streams);
+    Outcome::Ok
+}
+
+/// The session rows both `detect` and `session list` show (§589).
+///
+/// One function, not two. The two verbs used to render different tables from the same data — `detect`
+/// printed `id size new|held cwd` and capped at 20 behind `… N more`, `list` printed
+/// `id started bytes cwd` — so an operator comparing them had to work out which column meant what,
+/// and the cap made the 21st session unreachable from the only command that lists it.
+///
+/// Every row carries the session's human name, the last-modified time and a human size. Rows are
+/// newest-first, and `limit` truncates ONLY when the caller asked for it: with no `--limit` every
+/// session is printed, because a list that silently hides rows is the bug this fixes.
+fn emit_session_rows(
+    entries: &[session::SessionEntry],
+    home: &Path,
+    limit: Option<usize>,
+    indent: &str,
+    streams: &mut Streams,
+) {
+    let mut sorted = entries.to_vec();
+    session::sort_newest_first(&mut sorted);
+    streams.out(&format!(
+        "{indent}{:<38} {:<26} {:<16} {:>9}  cwd",
+        "id", "name", "modified", "size"
+    ));
+    let shown = limit.map_or(sorted.len(), |n| n.min(sorted.len()));
+    for entry in sorted.iter().take(shown) {
         let mut probe = entry.clone();
         // A summary read, not a full scan: a real tree holds thousands of transcripts (§3.2).
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+        let name = probe
+            .name
+            .as_deref()
+            .map_or_else(|| "-".to_string(), |n| session::elide(n, 26));
         let cwd = probe
             .recorded_cwd
             .as_ref()
             .map_or_else(|| "(no cwd)".to_string(), |c| c.display().to_string());
-        let held = if session::held_under(&home, &probe.id).is_some() {
-            "held"
+        let held = if session::held_under(home, &probe.id).is_some() {
+            " [held]"
         } else {
-            "new"
+            ""
         };
         streams.out(&format!(
-            "  {}  {:>10}  {held}  {cwd}",
-            probe.id, probe.size
+            "{indent}{:<38} {:<26} {:<16} {:>9}  {cwd}{held}",
+            probe.id,
+            name,
+            session::format_modified(probe.modified),
+            session::human_bytes(probe.size)
         ));
     }
-    if entries.len() > 20 {
-        streams.out(&format!("  … {} more", entries.len() - 20));
+    if shown < sorted.len() {
+        // Reachable, not a dead end: the default is every row, so this only appears when the caller
+        // asked for a limit and says how to lift it.
+        streams.out(&format!(
+            "{indent}… {} more (omit --limit to list every session)",
+            sorted.len() - shown
+        ));
     }
-    Outcome::Ok
 }
 
 /// `config` (§5.1).
@@ -376,8 +421,13 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
 
 /// `session <uuid|latest|list|info>` (§5.2, §5.3).
 fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
+    // `--limit` truncates a LISTING. Accepting it on `info` or an import would silently do nothing,
+    // which reads as "the flag worked and there was one row" — so it is refused instead (§589).
+    if args.limit.is_some() && args.verb != "list" {
+        return fail("--limit applies to `session list` only", streams);
+    }
     match (args.verb.as_str(), args.uuid.as_deref()) {
-        ("list", None) => session_list(args.root.as_deref(), streams),
+        ("list", None) => session_list(args.root.as_deref(), args.limit, streams),
         ("info", Some(uuid)) => session_info(args.root.as_deref(), uuid, streams),
         // A verb with a missing argument, or a verb with a stray positional.
         ("list", Some(_)) => fail("usage: takeover session list", streams),
@@ -395,7 +445,7 @@ fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
     }
 }
 
-fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
+fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Streams) -> Outcome {
     let root = match source::resolve(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
@@ -419,31 +469,9 @@ fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
         streams.out(&format!("no sessions found under {}", root.path.display()));
         return Outcome::Ok;
     }
-    streams.out(&format!(
-        "{:<38} {:<12} {:>10}  cwd",
-        "id", "started", "bytes"
-    ));
-    for entry in &entries {
-        let mut probe = entry.clone();
-        let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
-        let started = probe
-            .first_ts
-            .as_deref()
-            .map_or_else(|| "-".to_string(), |t| t.to_string());
-        let cwd = probe
-            .recorded_cwd
-            .as_ref()
-            .map_or_else(|| "(no cwd)".to_string(), |c| c.display().to_string());
-        let held = if session::held_under(&home, &probe.id).is_some() {
-            " [held]"
-        } else {
-            ""
-        };
-        streams.out(&format!(
-            "{:<38} {:<12} {:>10}  {cwd}{held}",
-            probe.id, started, probe.size
-        ));
-    }
+    // §589 point 2: the same columns as `detect`, newest first, and every row unless `--limit` says
+    // otherwise. One renderer serves both verbs so the two can no longer disagree.
+    emit_session_rows(&entries, &home, limit, "", streams);
     Outcome::Ok
 }
 
@@ -472,9 +500,28 @@ fn session_info(root_arg: Option<&Path>, uuid: &str, streams: &mut Streams) -> O
         return fail(&format!("read {}: {e}", entry.path.display()), streams);
     }
     streams.out(&format!("id:       {}", entry.id));
+    // §589: the name is the field a person actually picks a session by, so it leads the detail view
+    // and says where it came from — a title the user typed and a first message are not the same
+    // confidence, and `info` is where that distinction is worth stating.
+    streams.out(&format!(
+        "name:     {}",
+        entry
+            .name
+            .as_deref()
+            .map_or_else(|| "(none recorded)".to_string(), |n| n.to_string())
+    ));
+    streams.out(&format!("named by: {}", entry.name_source.unwrap_or("-")));
     streams.out(&format!("source:   {}", entry.path.display()));
     streams.out(&format!("slug:     {}", entry.source_slug));
-    streams.out(&format!("bytes:    {}", entry.size));
+    streams.out(&format!(
+        "bytes:    {} ({})",
+        entry.size,
+        session::human_bytes(entry.size)
+    ));
+    streams.out(&format!(
+        "modified: {}",
+        session::format_modified(entry.modified)
+    ));
     streams.out(&format!(
         "cwd:      {}",
         entry.recorded_cwd.as_ref().map_or_else(
@@ -656,7 +703,10 @@ mod tests {
 
     fn detect(root: PathBuf) -> TakeoverArgs {
         TakeoverArgs {
-            command: TakeoverCommand::Detect(DetectArgs { root: Some(root) }),
+            command: TakeoverCommand::Detect(DetectArgs {
+                root: Some(root),
+                limit: None,
+            }),
         }
     }
 
