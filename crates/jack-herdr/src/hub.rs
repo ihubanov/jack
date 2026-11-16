@@ -17,8 +17,12 @@ use std::collections::VecDeque;
 
 /// The sequence number a frame carries — **only** the seq'd variants (spec §5/§7).
 ///
-/// `ready`, `participants`, `error`, and `bye` are **not seq'd** and therefore never buffered or
-/// replayed.
+/// `ready`, `participants`, `pong`, `error`, and `bye` are **not seq'd** and therefore never
+/// buffered or replayed.
+///
+/// `pong` belongs in that non-seq'd arm and **only** there: a pong is per-connection, so making it
+/// seq'd would both assign it a number and push it into the replay window, where another
+/// subscriber's catch-up would receive an acknowledgement it never asked for (#178).
 #[must_use]
 pub fn frame_seq(frame: &AgentFrame) -> Option<u64> {
     match frame {
@@ -29,6 +33,7 @@ pub fn frame_seq(frame: &AgentFrame) -> Option<u64> {
         | AgentFrame::QuestionResolved { seq, .. } => Some(*seq),
         AgentFrame::Ready { .. }
         | AgentFrame::Participants { .. }
+        | AgentFrame::Pong
         | AgentFrame::Error { .. }
         | AgentFrame::Bye { .. } => None,
     }
@@ -122,6 +127,17 @@ mod tests {
             message: "busy".into(),
         });
         assert!(hub.is_empty(), "ready/bye/error are never replayable");
+    }
+
+    /// A `pong` is per-connection, so it must never enter the replay buffer: a seq'd pong would
+    /// be handed to another subscriber's catch-up as an acknowledgement it never asked for (#178).
+    #[test]
+    fn pong_is_never_buffered_or_seqd() {
+        assert_eq!(frame_seq(&AgentFrame::Pong), None, "pong is not seq'd");
+        let mut hub = Hub::new(8);
+        hub.record(AgentFrame::Pong);
+        assert!(hub.is_empty(), "a pong is never replayable");
+        assert_eq!(hub.high_water(), 0, "a pong never advances the high-water mark");
     }
 
     #[test]
