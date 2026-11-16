@@ -1260,8 +1260,8 @@ pub struct LastTurnFacts {
     /// config value read at startup.
     pub model: Option<String>,
     /// #599: how many of this turn's completion tokens the provider said were spent on hidden
-    /// reasoning. `0` when the wire does not break the count down (the Anthropic `/v1/messages`
-    /// shape does not), which is "not stated", not "none happened".
+    /// reasoning. `0` when the wire does not break the count down — the Messages-API wire does
+    /// not — which is "not stated", not "none happened".
     pub reasoning_tokens: u32,
     /// #599: characters of **answer text** the final turn actually produced (whitespace excluded).
     ///

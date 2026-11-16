@@ -459,8 +459,8 @@ impl<R: BufRead> SseDecoder<R> {
                     self.pending.push_back(Ok(Event::Usage {
                         input_tokens: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
                         output_tokens: usage["output_tokens"].as_u64().unwrap_or(0) as u32,
-                        // #599: the Anthropic `/v1/messages` shape carries NO reasoning
-                        // breakdown. Thinking is billed inside `output_tokens` and the wire does
+                        // #599: the Messages-API wire carries NO reasoning breakdown.
+                        // Thinking is billed inside `output_tokens` and the wire does
                         // not split it out (`sse-frame-catalog.json` records only
                         // `cache_creation`/`cache_read`). Reporting `0` here means "not stated",
                         // not "none happened" — the streamed `thinking_chars` on the turn is the
