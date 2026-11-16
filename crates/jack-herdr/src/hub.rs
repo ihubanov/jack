@@ -137,7 +137,11 @@ mod tests {
         let mut hub = Hub::new(8);
         hub.record(AgentFrame::Pong);
         assert!(hub.is_empty(), "a pong is never replayable");
-        assert_eq!(hub.high_water(), 0, "a pong never advances the high-water mark");
+        assert_eq!(
+            hub.high_water(),
+            0,
+            "a pong never advances the high-water mark"
+        );
     }
 
     #[test]

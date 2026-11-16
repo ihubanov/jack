@@ -357,11 +357,7 @@ fn serve_inbound(writer: &Mutex<UnixStream>, reader: &mut BufReader<UnixStream>)
         if kind.is_empty() {
             write_shared(
                 writer,
-                &error_frame(
-                    "bad_frame",
-                    id,
-                    "client frame has no `type` field".into(),
-                ),
+                &error_frame("bad_frame", id, "client frame has no `type` field".into()),
             );
             continue;
         }
@@ -681,8 +677,15 @@ mod tests {
                 reference,
                 message,
             } => {
-                assert_eq!(code, "not_routed", "a code of its own, not the busy fallback");
-                assert_eq!(reference.as_deref(), Some("c7"), "the id is echoed as `ref`");
+                assert_eq!(
+                    code, "not_routed",
+                    "a code of its own, not the busy fallback"
+                );
+                assert_eq!(
+                    reference.as_deref(),
+                    Some("c7"),
+                    "the id is echoed as `ref`"
+                );
                 assert!(!message.is_empty(), "an error always carries a message");
             }
             other => panic!("expected error, got {other:?}"),
