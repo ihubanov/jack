@@ -276,6 +276,22 @@ lint-gates:
     # of EVERY gated test file and REDs on one no job enables. `--self-test` proves the RED fires.
     - bash conformance/gates/gate-wiring/gated-test-files.sh --self-test
     - bash conformance/gates/gate-wiring/gated-test-files.sh
+    # #578 — the same false green as #330, for gated modules INSIDE a crate (`src/lib.rs`'s
+    # `#[cfg(feature = "x")] mod y;`) rather than whole test FILES. Two arms, BOTH derived from the
+    # tree instead of a hand list:
+    #   1. some required job enables the feature on a line that actually runs tests; AND
+    #   2. that job TRIGGERS on the module's own path. Enabling a feature is worth nothing if the
+    #      job's `rules: changes:` excludes the file: the edit lands, the job never runs, and the
+    #      tests never execute — the same zero tests reached through `rules:` instead of the feature
+    #      table. Globs are derived from THIS file, including the `*rust-inputs` anchor, and
+    #      translated with git-glob semantics (`*` does not cross `/`), so no list here can go stale.
+    # `--self-test` proves both REDs are reachable (a module no job enables; an enabling job that
+    # never triggers), plus the allow_failure escape hatch and the stale-declaration case. The
+    # committed `ops/gated-coverage-known-gaps.txt` names the one real gap (`jack-tui/herdr`, 1 test,
+    # no job enables it — #178's surface) and REDs the moment an entry stops being true.
+    - echo "=== gated-coverage (#578) ==="
+    - python3 ops/gated-test-coverage.py --self-test
+    - python3 ops/gated-test-coverage.py
     #
     # #533 — the dev-lane launcher gained a SECOND launch arm (Jack), selected per lane, with
     # claude-local still the default. The whole risk of that change sits in one property: a lane
