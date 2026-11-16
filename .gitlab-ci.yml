@@ -2307,6 +2307,7 @@ tui-parity:
         - "conformance/tools/tui_parity_markdown_reply_script.txt"
         - "conformance/tools/tui_parity_fence_reply_script.txt"
         - "conformance/tools/tui_parity_para_reply_script.txt"
+        - "conformance/tools/tui_parity_words_reply_script.txt"
         - "conformance/tools/tui_parity_fault_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
@@ -2320,6 +2321,8 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u8-fence/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-quote/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-para/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8-words/**/*"
+        - "conformance/fixtures/tui/capture-80x40-u8-words/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
@@ -3165,6 +3168,122 @@ tui-parity:
       assert rc, "the paragraph-break answer fails the U8 bare-bar rule: " + why
       print("U8 PARAGRAPH BREAK OK: interior blank line drawn as a gutter bar carrying no text")
       print("U8-PARA CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
+    # --- #584: the WORD-BOUNDARY capture, at 160 columns. The defect was an answer fold that cut
+    # at whatever character the column budget reached (`infere/nce`, `returne/d`, `fro/m`), so the
+    # operator read the tail of a word with its beginning on the row above. No earlier chain can
+    # witness the break POINT: `long` stays under `ROW_WRAP` (it exercises the fold's existence, not
+    # where it breaks), `lines`/`para` break where the MESSAGE says, and the marker scenarios are
+    # short and take the general path, whose rules rewrite rows.
+    #
+    # THE BUDGET IS A PROPERTY OF THE PANE, not a constant, which is why this chain has a twin at 80
+    # columns. `answer_fold_budget` (`crates/jack-tui/src/tui.rs:4167-4177`) returns
+    # `pane_width - JACK_GUTTER_WIDTH` clamped to `ROW_WRAP` (`tool_render.rs:45`): 96 at 160
+    # columns, 78 at 80. The defect had two shapes -- a fixed 96-cell cut splitting words at a wide
+    # window, and at 80 columns a 96-cell row that never fit, so the paragraph soft-wrapped and broke
+    # mid-word at 80 anyway. One capture at 160 witnesses only the first.
+    #
+    # Recorded by CI, never committed from a developer machine: the grids below are the artifact.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_words_reply_script.txt
+      --mock-reply words --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words"'
+    # The determinism precondition every chain here shares: the same binary, recorded twice.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u8-words/capture-b" | tee /tmp/capture-repro-u8-words.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-words.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u8-words.txt'
+    # The #584 witness at the WIDE budget, delegated to the gate's own self-tested rule
+    # `check_word_wrap` and judged on the RAW grid. The raw sidecar rather than the normalised one
+    # because `normalise()` right-strips trailing padding, which is exactly where a fold's break
+    # point sits.
+    #
+    # THE `- |` IS LOAD-BEARING (the measured trap the U6/U7/U8 blocks record): a `>-` folded scalar
+    # joins every line into one `python -c` line, so a `#` inside the payload would swallow every
+    # statement after it and leave a green job that asserted nothing.
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
+      d="artifacts/tui-capture-u8-words/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[160,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="words", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the fold cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_word_wrap(rows,gate.MOCK_REPLY_WORDS,gate.MOCK_WORD_BUDGET_WIDE,gate.MOCK_WORD_LEAD)
+      assert rc, "the folded answer fails the #584 word-boundary rule at 160 columns: " + why
+      print("U8 WORDS OK (160 columns, budget %d): every fold join landed on a word boundary" % gate.MOCK_WORD_BUDGET_WIDE)
+      print("U8-WORDS CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
+    # --- #584 at 80 COLUMNS: the narrow budget, and the half a single 160-column capture misses.
+    # At 80 columns `answer_fold_budget` returns 78, not 96, so the break points are different and a
+    # rule that only understood `ROW_WRAP` would be silent here. The judge passes the narrow budget
+    # explicitly so a row wider than 78 reds rather than passing on the wide constant.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_words_reply_script.txt
+      --mock-reply words --cols 80 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words-80"'
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_words_reply_script.txt --mock-reply words
+      --cols 80 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u8-words-80 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-80x40-u8-words/capture-b" | tee /tmp/capture-repro-u8-words-80.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u8-words-80.txt;
+      grep -q "all 4 step(s) match at 80x40" /tmp/capture-repro-u8-words-80.txt'
+    - |
+      /tmp/ptyenv/bin/python -c 'import importlib.util,json,os,sys
+      d="artifacts/tui-capture-80x40-u8-words/capture"
+      m=json.load(open(d+"/manifest.json"))
+      assert m["window"]==[80,40], m["window"]
+      assert len(m["script"])==4, m["script"]
+      assert m.get("mock_reply")=="words", m.get("mock_reply")
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
+      spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
+      gate=importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+      raw=d+"/submit.raw.txt"
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the fold cannot be judged at all"
+      body=open(raw,encoding="utf-8").read()
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1)
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1])
+      rows=body.splitlines()
+      assert rows, "submit.raw.txt is empty"
+      rc,why=gate.check_word_wrap(rows,gate.MOCK_REPLY_WORDS,gate.MOCK_WORD_BUDGET_NARROW,gate.MOCK_WORD_LEAD)
+      assert rc, "the folded answer fails the #584 word-boundary rule at 80 columns: " + why
+      print("U8 WORDS OK (80 columns, budget %d): every fold join landed on a word boundary" % gate.MOCK_WORD_BUDGET_NARROW)
+      print("U8-WORDS-80 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
     # --- #295/U3: the FAILED-TURN capture. Every chain above drives a turn that ENDS NORMALLY, so
     # every grid the harness had ever recorded drew a FINISHED turn and was structurally silent about
     # the failure path: the status-row sentence was evidenced only by the renderer seam
@@ -3349,6 +3468,8 @@ tui-parity:
       - artifacts/tui-capture-u8-fence/
       - artifacts/tui-capture-u8-marked/
       - artifacts/tui-capture-u8-quote/
+      - artifacts/tui-capture-u8-words/
+      - artifacts/tui-capture-80x40-u8-words/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

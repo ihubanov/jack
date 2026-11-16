@@ -1,0 +1,56 @@
+# TUI #584 keystroke script: an answer long enough to FOLD, so the wrap's break boundary is drawn
+# and can be witnessed. Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks
+# are ignored.
+#
+# WHY A SEPARATE SCRIPT: every answer script before this one is structurally silent about WHERE a
+# fold breaks. `long` serves one paragraph under `ROW_WRAP` (so it exercises the fold's EXISTENCE,
+# never its break point), `lines` and `para` break where the MESSAGE says (newlines, not the budget),
+# and `marked`/`fence`/`quote` are short AND take the general path, whose indent and bullet rules
+# rewrite rows. None of them can tell a fold that breaks at a word from one that cuts at whatever
+# character the column budget reached -- the reported defect `infere/nce`, `returne/d`, `fro/m`.
+#
+# THE OBSERVABLE IS THE RECONSTRUCTION, NOT THE ROW WIDTHS. A mid-word cut never exceeds the budget
+# either -- it stops exactly ON it -- so "every row fits" passes the defect and proves nothing. What
+# separates the two is the JOIN: a fold that breaks at a space leaves each row the message's own text
+# at its offset, so concatenating the rows with one space reproduces the served message. A cut inside
+# a token destroys that identity at the first split token. `check_word_wrap` is the rule that walks
+# the rows against the message, and it is self-tested in CI.
+#
+# TWO NEIGHBOURING CHAINS, ONE PER BUDGET, and this is the whole reason the scenario is worth
+# capturing twice. `answer_fold_budget` (`crates/jack-tui/src/tui.rs:4167-4177`) returns
+# `pane_width - JACK_GUTTER_WIDTH` clamped to `ROW_WRAP` (`tool_render.rs:45`), so the budget is a
+# property of the PANE, not a constant: at 160 columns it is 96, at 80 columns it is 78. The defect
+# had TWO shapes -- a fixed 96-cell cut that split words at a wide window, and at an 80-column window
+# a 96-cell row that never fit at all, so the paragraph soft-wrapped and broke mid-word again at
+# column 80. A single 160-column capture witnesses only the first. Hence `capture-160x40-u8-words/`
+# AND `capture-80x40-u8-words/`, differing in nothing but `--cols`.
+#
+# THE MOCK TEXT IS ALREADY HARDENED AGAINST A DEGENERATE GREEN. `MOCK_REPLY_WORDS` is chosen so a
+# fixed cut lands INSIDE a token at both budgets (offsets 192/288 at 96; 78/312 at 78), which
+# `--self-test` asserts from `_words_midword_cuts` rather than trusting it. Were every cut to land on
+# a space, the OLD code would have produced a grid this rule accepts and the capture would green with
+# nothing behind it.
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-reply words
+# --script conformance/tools/tui_parity_words_reply_script.txt`, and the same with `--cols 80` into
+# the second chain. The manifest then says `mock_reply: "words"`, which `--diff` refuses to pair with
+# a `"long"`, `"lines"`, `"marked"`, `"fence"`, `"quote"`, `"para"` or default (absent) capture --
+# seven distinct scenarios on one axis, exit 2 on a mismatch. Each capture belongs in its own chain
+# directory for the reason the `lines` README gives: one chain carries one scenario, and the slice
+# diff selects the newest `[0-9]*/` entry.
+#
+# JUDGE THE RAW SIDECAR (`submit.raw.txt`), NOT THE NORMALISED GRID: `normalise()` right-strips
+# trailing padding, which is where a fold's break point lives -- the reconstruct is only faithful on
+# the grid as recorded.
+#
+# WHAT A GREEN MUST SHOW: in the `submit` step the first contiguous `│ ` gutter run after the first
+# `[jack]` row occupies MORE THAN ONE row (a single row means the answer never folded, so the capture
+# witnesses nothing), no row is wider than the budget for that chain's window, and walking the rows
+# against `MOCK_REPLY_WORDS` reproduces it with a SPACE at every join. A grid whose join lands inside
+# a token is the mid-word defect and is red, not a pass.
+#
+# Steps: paint -> type a prompt -> submit (the turn answers with the foldable reply) -> ctrl-c.
+paint
+type show me the wrapped answer
+submit
+ctrl-c

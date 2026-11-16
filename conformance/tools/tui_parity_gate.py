@@ -316,6 +316,56 @@ MOCK_REPLY_PARA_NAME = "para"
 # expectation from the constant keeps it tied to what is actually served.
 MOCK_PARA_LEAD = "PARITYOK."
 MOCK_PARA_AFTER = "PARABREAK."
+# The eighth accepted value: the WORD-BOUNDARY scenario (#584). Every reply above is silent about
+# WHERE a fold breaks, because each stays inside one budget's worth of text or carries its own
+# newlines: `long` is one paragraph under `ROW_WRAP`, `lines` breaks where the MESSAGE says, and the
+# marker scenarios all stay short. So no committed grid can witness the difference between a fold
+# that breaks at a word and one that cuts at whatever character the column budget reached — the
+# reported defect (`infere/nce`, `returne/d`, `fro/m`).
+#
+# THE OBSERVABLE IS THE RECONSTRUCTION, not the row widths: concatenating the answer rows with one
+# space at each join must reproduce the served message. That holds for a word fold by construction,
+# and fails the moment any join lands inside a token. A rule that only measured "no row exceeds the
+# budget" would pass the mid-word cut, which is the whole defect — the cut never exceeds the budget
+# either. `check_word_wrap` below is the rule; its self-test arms prove it rejects a mid-word join.
+#
+# Constraints, and why each is load-bearing:
+#   * `PARITYOK` LEADS: the `submit` settle detector waits for that token, so every reply this gate
+#     serves must open with it or no capture ever settles.
+#   * MARKER-FREE, so `has_markdown_syntax` answers "no" and the fast path draws the text verbatim.
+#     A `#` or `- ` here would put the scenario on the general path, whose own indent/bullet rules
+#     rewrite rows — and a rewritten row is not a fold, so the reconstruction would judge styling
+#     instead of wrapping.
+#   * LONGER THAN BOTH BUDGETS (`ROW_WRAP` = 96, and the 80-column budget = 78), so the message
+#     folds at BOTH captured widths. A text that fit 96 would never wrap at 160 columns and the
+#     160-chain would be a vacuous green.
+#   * NO LINE REACHES A BUDGET AS A `rfind(" ")` MISS, EXCEPT WHERE FORCED: the text contains no
+#     single token wider than 78, so every break is a word break and the hard-break path (a token
+#     longer than the budget) is deliberately NOT exercised here — it is a separate claim, and
+#     mixing the two would let a wrong hard-break pass as a word fold.
+#   * THE FIXED CUT MUST LAND MID-WORD AT BOTH BUDGETS: this is the property that makes the
+#     scenario discriminating rather than decorative. At budget 96 the cut offsets are 96/192/288
+#     and at budget 78 they are 78/156/234/312; every one of those off-by-`budget` positions falls
+#     inside a word (verified by `_words_midword_cut` in `--self-test`, which refuses to let this
+#     text degenerate into a case where the old code would have LOOKED right).
+MOCK_REPLY_WORDS = (
+    "PARITYOK. A reading pane that cuts wherever the column runs out leaves the operator holding "
+    "the tail of a word with no beginning in sight, so every row here must end on a whole word and "
+    "the next must start where that word began, never in the middle of one, and the only break "
+    "this rule tolerates is the one a single token wider than the pane itself forces."
+)
+# The eighth accepted `--mock-reply` value, alongside "long", "lines", "marked", "fence", "quote"
+# and "para".
+MOCK_REPLY_WORDS_NAME = "words"
+# The token the word-wrap rule requires on the FIRST answer row: the same `PARITYOK` the settle
+# detector waits for, so the rule cannot pass on a grid whose turn never actually answered.
+MOCK_WORD_LEAD = "PARITYOK"
+# The two fold budgets the captures are recorded at, mirrored from the product: `ROW_WRAP`
+# (`crates/jack-tui/src/tool_render.rs:45`) for a 160-column pane, and `cols - JACK_GUTTER_WIDTH`
+# (`crates/jack-tui/src/tui.rs:82`) for an 80-column one. Kept here so the CI steps and the
+# self-test name the same numbers the renderer uses.
+MOCK_WORD_BUDGET_WIDE = 96
+MOCK_WORD_BUDGET_NARROW = 78
 # Name -> the exact text served. Kept as one table so a name cannot be accepted by the CLI and then
 # fail to reach the gateway, which would record a capture whose manifest claims a scenario it did
 # not run.
@@ -326,6 +376,7 @@ MOCK_REPLY_BY_NAME = {
     MOCK_REPLY_FENCE_NAME: MOCK_REPLY_FENCE,
     MOCK_REPLY_QUOTE_NAME: MOCK_REPLY_QUOTE,
     MOCK_REPLY_PARA_NAME: MOCK_REPLY_PARA,
+    MOCK_REPLY_WORDS_NAME: MOCK_REPLY_WORDS,
 }
 
 # The #295/U1 STREAMED-REASONING text: what the mock thinks before it answers when
@@ -1844,6 +1895,103 @@ def check_answer_newline_indent(raw_rows, sentinels):
         return False, ("a reply row starts at column 0 instead of under the answer gutter "
                        f"{_ANSWER_GUTTER!r}: {[r[:48] for r in flush]!r}")
     return True, ""
+
+
+def check_word_wrap(raw_rows, text=None, budget=MOCK_WORD_BUDGET_WIDE, lead=MOCK_WORD_LEAD):
+    """Judge the RAW grid of a folded answer for #584's WORD-BOUNDARY claim. `(ok, reason)`.
+
+    The defect this names: the answer fold cut at whatever character the column budget reached, so
+    a long answer broke mid-token (`infere/nce`, `returne/d`, `fro/m`) and the operator read the
+    tail of a word with its beginning on the row above.
+
+    WHY THE RECONSTRUCTION IS THE TEST, and not the row widths: a mid-word cut NEVER exceeds the
+    budget either — it stops exactly ON it — so "every row fits" passes the defect and is worth
+    nothing. What separates the two is what happens at the JOIN: a fold that breaks at a space, and
+    strips nothing but that space, leaves each row the exact text at its own offset, so joining the
+    rows with one space reproduces the served message. A cut inside a token destroys that identity
+    at the very first split token. So the rule walks the rows against the message: each row must be
+    the message's text at the running offset, and the character after it must be a space.
+
+    Checked as independent properties so each failure names its own cause:
+      * no answer block drawn — a capture defect, not a renderer regression;
+      * ONE row — text longer than the budget cannot have folded, so this capture cannot witness a
+        wrap at all (the vacuous-green shape: a capture that looks like evidence and is not);
+      * a row wider than the budget — the fold stopped short, or the pane was narrower than assumed;
+      * a join that lands inside a token — the defect, reported with the split in view.
+
+    `text` defaults to the served `MOCK_REPLY_WORDS`; the caller passes it explicitly when judging a
+    capture recorded at the narrow budget so the failure messages carry the same text the mock used.
+    """
+    if text is None:
+        text = MOCK_REPLY_WORDS
+    if not text:
+        return False, "the rule was given no message text to reconstruct"
+    want = " ".join(text.split())
+    if not lead or not want.startswith(lead):
+        return False, (f"the message does not open with the settle token {lead!r}: this rule reads a "
+                       "row the submit detector waited for, and this one is not it")
+    speaker = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_JACK)]
+    if not speaker:
+        return False, (f"no {_SPEAKER_JACK!r} speaker row in the raw grid: the answer block was "
+                       "never drawn, so this capture cannot witness the fold")
+    block = []
+    for r in raw_rows[speaker[0] + 1:]:
+        if not r.startswith(_ANSWER_GUTTER):
+            break
+        block.append(r)
+    if not block:
+        return False, (f"no row after the first {_SPEAKER_JACK!r} row opens with the answer gutter "
+                       f"{_ANSWER_GUTTER!r}: the answer was not drawn, so this capture cannot "
+                       "witness the fold")
+    # Trailing padding and a trailing blank row are the grid's, not the fold's: strip the gutter,
+    # then right-strip each row so a fold that broke at a space is judged on its text. A fold that
+    # broke INSIDE a token survives this unchanged — that is the point.
+    rows = [r[len(_ANSWER_GUTTER):].rstrip() for r in block]
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if not rows:
+        return False, ("every answer row is blank: the block was drawn empty, so this capture "
+                       "cannot witness the fold")
+    if len(rows) < 2:
+        return False, (f"the answer occupies ONE row of {len(want)} character(s) at a budget of "
+                       f"{budget}: it cannot have folded, so this capture cannot witness a wrap")
+    over = [(n, len(p)) for n, p in enumerate(rows) if len(p) > budget]
+    if over:
+        return False, (f"row(s) wider than the {budget}-character budget: {over[:4]} — the fold "
+                       "stopped short of the budget, or the pane is not the width this capture "
+                       "claims")
+    cur = 0
+    for n, row in enumerate(rows):
+        piece = row.strip()
+        if want[cur:cur + len(piece)] != piece:
+            return False, (f"row {n} does not continue the message at offset {cur}: it reads "
+                           f"{piece[:32]!r} where the message has {want[cur:cur + 32]!r} — the "
+                           "rows are not a partition of the served text")
+        cur += len(piece)
+        if cur >= len(want):
+            break
+        if want[cur:cur + 1] != " ":
+            return False, (f"row {n} ends MID-WORD at offset {cur}: "
+                           f"...{want[max(0, cur - 14):cur]}|{want[cur:cur + 14]}... — a "
+                           f"word-boundary fold would have broken at the space before that token; "
+                           "this is the defect #584 is about")
+        cur += 1
+    return True, ""
+
+
+def _words_midword_cuts(text, budget):
+    """Offsets a fixed `budget`-character cut lands on, while text remains past the budget.
+
+    The needle for the self-test's degeneracy arm: a mid-word fold cuts at EVERY one of these, so
+    the scenario discriminates at `budget` only if at least one of them falls inside a token. If
+    every cut happened to land on a space, the old defect would have LOOKED correct on this text
+    and the capture would be a green with nothing behind it.
+    """
+    out, i = [], 0
+    while len(text) - i > budget:
+        i += budget
+        out.append(i)
+    return [o for o in out if text[o - 1] != " " and text[o] != " "]
 
 
 def _has_markdown_marker(text):
@@ -4180,6 +4328,140 @@ def self_test():
                 bad(f"the sentinels must sit in the FIRST and LAST paragraph: {MOCK_REPLY_PARA!r}")
         except NameError:
             bad("_has_markdown_marker or MOCK_REPLY_LINE_MAX is not defined")
+        # ── #584: a folded answer broke at a WORD, not at the column budget ────────────────────
+        # The accept arm is a frame folded the way the word-boundary fold produces it: each row the
+        # message's own text at its offset, trimmed. Every negative arm is a shape the OLD code
+        # produced or a way this capture could look like evidence while being none.
+        def _fold_words(text, budget):
+            """The word fold, mirrored here so the accept arm is independent of the product."""
+            rows, rest = [], " ".join(text.split())
+            while len(rest) > budget:
+                cut = rest.rfind(" ", 0, budget)
+                if cut <= 0:
+                    cut = budget
+                rows.append(rest[:cut].rstrip())
+                rest = rest[cut:].lstrip()
+            rows.append(rest)
+            return rows
+
+        def _fold_midword(text, budget):
+            """The defect: cut at exactly `budget`, wherever that lands."""
+            flat = " ".join(text.split())
+            return [flat[i:i + budget] for i in range(0, len(flat), budget)]
+
+        def _words_frame(rows):
+            return (["", _SPEAKER_JACK + " 00:00:00Z"]
+                    + [_ANSWER_GUTTER + r for r in rows]
+                    + ["", "\u276f "])
+
+        try:
+            word_rows = _fold_words(MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE)
+            rc, why = check_word_wrap(_words_frame(word_rows))
+            if rc:
+                ok("the word-wrap rule ACCEPTS a fold that breaks at word boundaries")
+            else:
+                bad(f"a word-boundary fold must pass the rule: {why}")
+            # BOTH budgets: the same message at the narrow budget is the 80-column capture, and a
+            # rule that only understood `ROW_WRAP` would be silent at 78.
+            narrow_rows = _fold_words(MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_NARROW)
+            rc, why = check_word_wrap(_words_frame(narrow_rows),
+                                      text=MOCK_REPLY_WORDS,
+                                      budget=MOCK_WORD_BUDGET_NARROW)
+            if rc:
+                ok(f"the word-wrap rule ACCEPTS the same fold at the {MOCK_WORD_BUDGET_NARROW}-char budget")
+            else:
+                bad(f"a word-boundary fold must pass at the narrow budget too: {why}")
+        except NameError:
+            bad("check_word_wrap or MOCK_REPLY_WORDS is not defined")
+        # The defect arms: a mid-word cut at EACH budget. This is the reported bug, and it is
+        # rejected on its own so a rule that accepted "some rows" cannot pass it.
+        for name, budget in (("at the wide budget", MOCK_WORD_BUDGET_WIDE),
+                             ("at the narrow budget", MOCK_WORD_BUDGET_NARROW)):
+            try:
+                mid_rows = _fold_midword(MOCK_REPLY_WORDS, budget)
+                rc, why = check_word_wrap(_words_frame(mid_rows), text=MOCK_REPLY_WORDS,
+                                          budget=budget)
+                if not rc:
+                    ok(f"the word-wrap rule rejects a MID-WORD fold {name} on its own")
+                else:
+                    bad(f"a mid-word fold {name} must be rejected, not passed")
+            except NameError:
+                bad("check_word_wrap or MOCK_REPLY_WORDS is not defined")
+        # And it must say WHICH row split, or the report sends a reader to the wrong place.
+        try:
+            _, mid_why = check_word_wrap(
+                _words_frame(_fold_midword(MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE)))
+            _, one_why = check_word_wrap(_words_frame([MOCK_REPLY_WORDS]))
+            if "MID-WORD" in mid_why and "cannot have folded" in one_why:
+                ok("the word-wrap rule tells a MID-WORD join apart from an UNFOLDED answer")
+            else:
+                bad(f"mid-word and unfolded reasons must differ: {mid_why!r} vs {one_why!r}")
+        except NameError:
+            bad("check_word_wrap is not defined")
+        # Captures that look like evidence and are not: an unfolded answer, no block, and a row
+        # past the budget. The unfolded arm is the vacuous green this scenario most needs to refuse.
+        for name, rows, text, budget in (
+            ("an answer that never folded",
+             [MOCK_REPLY_WORDS], MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE),
+            ("no answer block at all", [], MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE),
+            ("a row past the budget",
+             ["PARITYOK. " + "X" * 120, "tail"], MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE),
+            ("a message not opening with the settle token",
+             _fold_words("NOPE " + MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE),
+             "NOPE " + MOCK_REPLY_WORDS, MOCK_WORD_BUDGET_WIDE),
+        ):
+            try:
+                frame = _words_frame(rows) if rows else ["", _SPEAKER_JACK + " 00:00:00Z", "", "\u276f "]
+                if not check_word_wrap(frame, text=text, budget=budget)[0]:
+                    ok(f"the word-wrap rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_word_wrap is not defined")
+        # DEGENERACY GUARD. The scenario is worth nothing unless a fixed cut would have LANDED
+        # INSIDE A TOKEN at each budget: if every cut happened to fall on a space, the old defect
+        # would have produced a grid this rule accepts, and the capture would green with nothing
+        # behind it. Asserted here, not measured from the product, so it fails loudly if the mock
+        # text is ever edited.
+        try:
+            for budget in (MOCK_WORD_BUDGET_WIDE, MOCK_WORD_BUDGET_NARROW):
+                hits = _words_midword_cuts(MOCK_REPLY_WORDS, budget)
+                if hits:
+                    ok(f"#584 scenario discriminates at {budget}: a fixed cut lands mid-word at "
+                       f"offset(s) {hits[:4]}")
+                else:
+                    bad(f"#584 scenario is DEGENERATE at budget {budget}: a fixed cut would land on "
+                        f"a space every time, so the old defect would pass this rule")
+        except NameError:
+            bad("_words_midword_cuts is not defined")
+        # Scenario preconditions for `--mock-reply words`, the same shape the paragraph scenario
+        # asserts: each is a property the capture is worthless without.
+        try:
+            if len(MOCK_REPLY_WORDS) > MOCK_WORD_BUDGET_WIDE:
+                ok("the words reply runs past the wide budget, so the 160-column chain folds")
+            else:
+                bad(f"the words reply must exceed {MOCK_WORD_BUDGET_WIDE} chars: "
+                    f"{len(MOCK_REPLY_WORDS)}")
+            if not _has_markdown_marker(MOCK_REPLY_WORDS):
+                ok("the words reply stays marker-free, so the fast path draws it verbatim")
+            else:
+                bad(f"the words reply must be marker-free: {MOCK_REPLY_WORDS!r}")
+            if MOCK_REPLY_WORDS.startswith(MOCK_WORD_LEAD):
+                ok("the words reply leads with the submit settle token, so the capture settles")
+            else:
+                bad(f"the words reply does not lead with {MOCK_WORD_LEAD!r}")
+            if "\n" not in MOCK_REPLY_WORDS:
+                ok("the words reply carries no interior newline, so every row comes from the FOLD")
+            else:
+                bad(f"the words reply must be one paragraph: {MOCK_REPLY_WORDS!r}")
+            wide = [w for w in MOCK_REPLY_WORDS.split() if len(w) > MOCK_WORD_BUDGET_NARROW]
+            if not wide:
+                ok("no token exceeds the narrow budget, so no row comes from a hard break")
+            else:
+                bad(f"the words reply must carry no token wider than {MOCK_WORD_BUDGET_NARROW}: "
+                    f"{wide!r}")
+        except NameError:
+            bad("MOCK_REPLY_WORDS or MOCK_WORD_BUDGET_* is not defined")
         # The #295/U7 task-list rule. Its value is the NEGATIVE arms: the words `task list` alone
         # are satisfied by a grid that shows a title over nothing, or the conversation frame with
         # the keypress ignored, so the accept arm is the measured panel and each defect is rejected
@@ -4707,7 +4989,8 @@ def self_test():
         bad("the newline reply must serve a body neither the short nor the long turn serves")
     if sorted(MOCK_REPLY_BY_NAME) == sorted([MOCK_REPLY_LONG_NAME, MOCK_REPLY_LINES_NAME,
                                              MOCK_REPLY_MARKED_NAME, MOCK_REPLY_FENCE_NAME,
-                                             MOCK_REPLY_QUOTE_NAME, MOCK_REPLY_PARA_NAME]):
+                                             MOCK_REPLY_QUOTE_NAME, MOCK_REPLY_PARA_NAME,
+                                             MOCK_REPLY_WORDS_NAME]):
         ok("every accepted --mock-reply name maps to a body the gateway can serve")
     else:
         bad(f"the accepted names and the served bodies have drifted: {sorted(MOCK_REPLY_BY_NAME)!r}")
