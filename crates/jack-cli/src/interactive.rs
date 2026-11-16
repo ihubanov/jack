@@ -1928,6 +1928,35 @@ pub async fn run_interactive(
                 }
                 return ModalRoute::Consumed;
             }
+            // #589: the `/takeover session` picker. Its keys cannot come from the dialog map —
+            // the issue asks for `j`/`k` beside the arrows, `q`, `/` to filter, `i`/`t`, and
+            // Space — and `to_keymap_key` normalises letters through the keymap, so the raw key is
+            // translated here instead. Every key while it is open belongs to it.
+            if modal_ui.modal_is_session() {
+                use crossterm::event::{KeyCode as C, KeyModifiers as M};
+                let named = match code {
+                    C::Enter => jack_tui::KeyCode::Enter,
+                    C::Esc => jack_tui::KeyCode::Esc,
+                    C::Up => jack_tui::KeyCode::Up,
+                    C::Down => jack_tui::KeyCode::Down,
+                    C::PageUp => jack_tui::KeyCode::PageUp,
+                    C::PageDown => jack_tui::KeyCode::PageDown,
+                    C::Backspace => jack_tui::KeyCode::Backspace,
+                    C::Char(c) => jack_tui::KeyCode::Char(c),
+                    // A key the picker has no meaning for is swallowed, never leaked behind it.
+                    _ => return ModalRoute::Consumed,
+                };
+                let key = jack_tui::Key {
+                    code: named,
+                    ctrl: mods.contains(M::CONTROL),
+                    alt: mods.contains(M::ALT),
+                    shift: mods.contains(M::SHIFT),
+                };
+                if let Some(choice) = modal_ui.apply_session_key(key) {
+                    return ModalRoute::Resolved(InputEvent::SessionResolved { choice });
+                }
+                return ModalRoute::Consumed;
+            }
             // #431: the `AskUserQuestion` dialog. Its own verbs, so it never borrows the permission
             // prompt's keys: ↑/↓ move, Tab/→ and shift+Tab/← page between questions, Enter selects
             // or toggles, Esc declines. `Receive` here is deliberate: unlike the permission dialog,
@@ -2022,6 +2051,11 @@ pub async fn run_interactive(
     // rendered; consumed when the key reader resolves it (`ModelResolved`) so a stale resolution
     // can never switch the model of a picker that is no longer on screen.
     let mut model_open: Option<jack_tui::ModelPicker> = None;
+    // #589: whether a `/takeover session` overlay is OPEN. Like `model_open`, consumed on
+    // resolution so a stray keystroke cannot import a session whose picker is gone. A flag rather
+    // than the picker itself because the live one lives in the renderer (`pending_session`), which
+    // owns the cursor — a second copy here would be state that could drift from the one on screen.
+    let mut session_open = false;
     // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
     // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
@@ -2394,23 +2428,59 @@ pub async fn run_interactive(
                                 let args = rest[word.len()..].trim();
                                 match crate::slash::parse_takeover(args) {
                                     Ok(parsed) => {
-                                        let captured = crate::takeover::capture(&parsed);
-                                        let text = captured.transcript();
-                                        if captured.failed {
-                                            ui.emit(UiEvent::Error {
-                                                message: if text.is_empty() {
-                                                    "/takeover failed".to_string()
-                                                } else {
-                                                    text
-                                                },
-                                            })
-                                            .await;
-                                        } else if !text.is_empty() {
-                                            ui.emit(UiEvent::Notice {
-                                                level: jack_tui::NoticeLevel::Info,
-                                                message: text,
-                                            })
-                                            .await;
+                                        // #589: a bare `session` raises the picker OVERLAY. It must
+                                        // not fall through to `capture`: that path would run
+                                        // `session_pick`, which takes the terminal — a second
+                                        // alternate screen inside the one already on display.
+                                        let bare_session =
+                                            matches!(&parsed.command,
+                                                crate::takeover::TakeoverCommand::Session(s)
+                                                    if s.verb.is_none() && s.uuid.is_none());
+                                        if bare_session {
+                                            let root = match &parsed.command {
+                                                crate::takeover::TakeoverCommand::Session(s) => {
+                                                    s.root.clone()
+                                                }
+                                                _ => None,
+                                            };
+                                            match crate::takeover::picker_rows(root.as_deref()) {
+                                                Ok(rows) if rows.is_empty() => {
+                                                    // An empty source is a finding, not a failure.
+                                                    ui.emit(UiEvent::Notice {
+                                                        level: jack_tui::NoticeLevel::Info,
+                                                        message: "no sessions found in the source \
+                                                                  install"
+                                                            .into(),
+                                                    })
+                                                    .await;
+                                                }
+                                                Ok(rows) => {
+                                                    session_open = true;
+                                                    ui.render_session(rows);
+                                                }
+                                                Err(message) => {
+                                                    ui.emit(UiEvent::Error { message }).await;
+                                                }
+                                            }
+                                        } else {
+                                            let captured = crate::takeover::capture(&parsed);
+                                            let text = captured.transcript();
+                                            if captured.failed {
+                                                ui.emit(UiEvent::Error {
+                                                    message: if text.is_empty() {
+                                                        "/takeover failed".to_string()
+                                                    } else {
+                                                        text
+                                                    },
+                                                })
+                                                .await;
+                                            } else if !text.is_empty() {
+                                                ui.emit(UiEvent::Notice {
+                                                    level: jack_tui::NoticeLevel::Info,
+                                                    message: text,
+                                                })
+                                                .await;
+                                            }
                                         }
                                     }
                                     // A usage error is the operator's to fix, so it is shown
@@ -3141,6 +3211,59 @@ pub async fn run_interactive(
                             ui.emit(UiEvent::Notice {
                                 level: jack_tui::NoticeLevel::Info,
                                 message: "/model — cancelled".into(),
+                            })
+                            .await;
+                        }
+                    }
+                }
+            }
+            // #589: the key reader resolved the OPEN `/takeover session` picker. Run the import
+            // through the SAME `capture` the `/takeover` slash arm uses, so a session copied from
+            // the picker and one copied by `jack takeover session <id>` are one code path with one
+            // set of copy semantics (#558) — the picker can never drift into its own importer.
+            InputEvent::SessionResolved { choice } => {
+                // Consume the flag: a resolution for a picker that is no longer open is stray, and
+                // must not import a session (the renderer cleared its own copy on resolution).
+                if std::mem::take(&mut session_open) {
+                    match choice {
+                        jack_tui::SessionChoice::Import { id } => {
+                            let args = crate::takeover::TakeoverArgs {
+                                command: crate::takeover::TakeoverCommand::Session(
+                                    crate::takeover::SessionArgs {
+                                        verb: Some(id.clone()),
+                                        uuid: None,
+                                        dry_run: false,
+                                        force: false,
+                                        limit: None,
+                                        root: None,
+                                    },
+                                ),
+                            };
+                            let captured = crate::takeover::capture(&args);
+                            let text = captured.transcript();
+                            if captured.failed {
+                                ui.emit(UiEvent::Error {
+                                    message: if text.is_empty() {
+                                        format!("could not import {id}")
+                                    } else {
+                                        text
+                                    },
+                                })
+                                .await;
+                            } else {
+                                ui.emit(UiEvent::Notice {
+                                    level: jack_tui::NoticeLevel::Info,
+                                    message: format!(
+                                        "{text}\nresume it with: jack --resume {id}"
+                                    ),
+                                })
+                                .await;
+                            }
+                        }
+                        jack_tui::SessionChoice::Cancel => {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: "/takeover session — cancelled".into(),
                             })
                             .await;
                         }

@@ -703,7 +703,7 @@ Example: /orchestrate find all API endpoints and document their authentication m
             TakeoverArgs {
                 command: TakeoverCommand::Session(session),
             } => {
-                assert_eq!(session.verb, "latest");
+                assert_eq!(session.verb.as_deref(), Some("latest"));
                 assert_eq!(session.uuid, None);
             }
             other => panic!("expected the session verb, got {other:?}"),

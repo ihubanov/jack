@@ -49,6 +49,7 @@ pub mod path_complete;
 pub mod permission_dialog;
 pub mod question_dialog;
 pub mod rewind;
+pub mod session_picker;
 pub mod slash_menu;
 pub mod status;
 pub mod stream_batch;
@@ -72,6 +73,7 @@ pub use question_dialog::{
     DialogChoice, DialogQuestion, QuestionDialog, QuestionKey, QuestionOutcome,
 };
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
+pub use session_picker::{SessionChoice, SessionPicker, SessionRow};
 pub use status::{effort_status_token, header_line};
 pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
@@ -553,6 +555,13 @@ pub enum InputEvent {
     ModelResolved {
         /// The pick, or `Cancel`.
         choice: ModelChoice,
+    },
+    /// The open **`/takeover session` picker** was resolved by a keystroke (#589): carries the
+    /// session id to import (or a cancel) to the driver, which runs the importer and offers
+    /// `jack --resume <id>`.
+    SessionResolved {
+        /// The session to import, or `Cancel`.
+        choice: SessionChoice,
     },
     /// The **permissive-mode opt-in dialog** was resolved by a keystroke (T-41). `accepted: true`
     /// means the human confirmed entering the most permissive mode (`bypassPermissions`); `false`

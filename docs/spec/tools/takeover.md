@@ -39,7 +39,7 @@ places, which is why it is stated once here rather than re-derived in each secti
    child, and leaves no daemon behind. A `--resume` afterwards is an ordinary Jack resume against
    ordinary Jack files.
 
-**Subcommands:** `detect` · `config` · `session <uuid|latest|list|info>`
+**Subcommands:** `detect` · `config` · `session [<uuid>|latest|list|info]`
 **Options:** `--dry-run` · `--force` · `--project-only` · `--global-only` · `--root DIR`
 
 **Severity is P1 because a shipped prompt already promises this.** `SESSION_TAKEOVER_SUBAGENT_PROMPT`
@@ -103,10 +103,15 @@ beside the config dir, not inside it — and §10 excludes it from the copy anyw
 ```
 jack takeover detect    [--limit N] [--root DIR]
 jack takeover config    [--dry-run] [--force] [--project-only | --global-only] [--root DIR]
+jack takeover session                [--root DIR]
 jack takeover session <uuid|latest>  [--dry-run] [--force] [--root DIR]
 jack takeover session list           [--limit N] [--root DIR]
 jack takeover session info <uuid>    [--root DIR]
 ```
+
+A bare `session` is the interactive picker when stdout is a TTY, and otherwise the same listing
+`session list` prints (§3.7). It is not a usage error: the operator's least-informed invocation must
+not be the one that fails.
 
 `--project-only` and `--global-only` are **mutually exclusive**; supplying both is a usage error and
 does nothing. They are meaningful only for `config`: `--project-only` narrows to the repository's own
@@ -175,6 +180,32 @@ The list is the operator's map of what is importable, so it must not hide rows i
   these supplied the name, because a title the user typed and a first message are not the same
   confidence. `-` means the session recorded none.
 - **Sizes are human units** (`91 MB`, not `91085468`); `info` shows both.
+
+### 3.7 The interactive picker
+
+On a TTY, a bare `session` opens a navigable list over the same rows `session list` prints. Off a
+TTY it degrades to exactly that listing — the same rows, never a refusal — so a pipe or a script is
+never worse off for the picker's existence.
+
+| Key | In the list | In the detail view |
+| --- | --- | --- |
+| `↑`/`k`, `↓`/`j` | move one row | — |
+| `PgUp`/`PgDn`, `Space` | move a page | — |
+| `/` | filter by name, cwd or id | — |
+| `i`, `Enter` | open the detail view | import the session |
+| `t` | import the session | import the session |
+| `Esc` | quit, importing nothing | back to the list |
+| `q` | quit, importing nothing | quit, importing nothing |
+
+Two properties are load-bearing:
+
+- **The cursor never reaches a row the operator cannot see.** With a filter on, movement clamps over
+  the *visible* rows, so `t` can only ever import a session that is on screen.
+- **A key that the picker has no meaning for is swallowed, never leaked behind it** — while the
+  picker is open it owns the keyboard.
+
+Importing from the picker runs the same `session <uuid>` path (§5.3), so it prints the same
+`jack --resume <id>` line and obeys the same read-only guarantee (§4).
 
 ---
 

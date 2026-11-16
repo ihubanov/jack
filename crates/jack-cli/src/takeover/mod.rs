@@ -116,9 +116,10 @@ pub struct ConfigArgs {
 /// in the shipped sub-agent prompt (spec §1) parseable.
 #[derive(Debug, Args)]
 pub struct SessionArgs {
-    /// The verb (`list`, `info`) or a session id, or `latest`.
+    /// The verb (`list`, `info`) or a session id, or `latest`. **Absent** for a bare
+    /// `takeover session`, which is the interactive picker on a TTY (#589).
     #[arg(value_name = "uuid|latest|list|info")]
-    pub verb: String,
+    pub verb: Option<String>,
     /// The session id, for `info`.
     #[arg(value_name = "uuid")]
     pub uuid: Option<String>,
@@ -423,17 +424,20 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
 fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
     // `--limit` truncates a LISTING. Accepting it on `info` or an import would silently do nothing,
     // which reads as "the flag worked and there was one row" — so it is refused instead (§589).
-    if args.limit.is_some() && args.verb != "list" {
+    if args.limit.is_some() && args.verb.as_deref() != Some("list") {
         return fail("--limit applies to `session list` only", streams);
     }
-    match (args.verb.as_str(), args.uuid.as_deref()) {
-        ("list", None) => session_list(args.root.as_deref(), args.limit, streams),
-        ("info", Some(uuid)) => session_info(args.root.as_deref(), uuid, streams),
+    match (args.verb.as_deref(), args.uuid.as_deref()) {
+        (Some("list"), None) => session_list(args.root.as_deref(), args.limit, streams),
+        (Some("info"), Some(uuid)) => session_info(args.root.as_deref(), uuid, streams),
         // A verb with a missing argument, or a verb with a stray positional.
-        ("list", Some(_)) => fail("usage: takeover session list", streams),
-        ("info", None) => fail("usage: takeover session info <uuid>", streams),
+        (Some("list"), Some(_)) => fail("usage: takeover session list", streams),
+        (Some("info"), None) => fail("usage: takeover session info <uuid>", streams),
+        // #589: a bare `session` is the interactive picker when stdout is a TTY, and the plain
+        // list otherwise — the same rows either way, never a dead end.
+        (None, None) => session_pick(args.root.as_deref(), streams),
         // `latest` and a bare id both import; neither takes a second positional.
-        (target, None) => session_import(
+        (Some(target), None) => session_import(
             args.root.as_deref(),
             target,
             args.dry_run,
@@ -443,6 +447,80 @@ fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
         // A session id followed by another token: a usage error that writes nothing.
         _ => fail("usage: takeover session <uuid|latest|list|info>", streams),
     }
+}
+
+/// #589: a bare `takeover session` — the interactive picker on a TTY, the plain list otherwise.
+///
+/// The degrade is the SAME [`session_list`] the explicit verb runs, so a non-TTY caller (a pipe, a
+/// script, `--json`'s future) sees every row and there is exactly one listing format to trust.
+fn session_pick(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
+    #[cfg(feature = "tui")]
+    {
+        use std::io::IsTerminal as _;
+        if std::io::stdout().is_terminal() {
+            let rows = match picker_rows(root_arg) {
+                Ok(rows) => rows,
+                Err(e) => return fail(&e, streams),
+            };
+            if rows.is_empty() {
+                // An empty source is a finding, not a failure (§3.3).
+                streams.out("no sessions found in the source install");
+                return Outcome::Ok;
+            }
+            return match jack_tui::session_picker::run(rows) {
+                jack_tui::SessionChoice::Import { id } => {
+                    session_import(root_arg, &id, false, false, streams)
+                }
+                jack_tui::SessionChoice::Cancel => Outcome::Ok,
+            };
+        }
+    }
+    // Not a TTY, or a build without the terminal stack: the plain list, every row, no cap.
+    session_list(root_arg, None, streams)
+}
+
+/// Build the interactive picker's rows (#589), newest first, from the same bounded summary read
+/// the listing does — so a row in the picker and the same row in `session list` carry identical
+/// name, size, time and `[held]` state.
+///
+/// Gated on `tui`: the rows are a `jack_tui` type and the only caller is the picker path, so a
+/// default build would otherwise carry a dead public function (`-D warnings` refuses it).
+#[cfg(feature = "tui")]
+pub fn picker_rows(root_arg: Option<&Path>) -> Result<Vec<jack_tui::SessionRow>, String> {
+    let root = source::resolve(root_arg)?;
+    if !source::is_readable_dir(&root.path) {
+        return Err(format!(
+            "source root {} is missing or unreadable",
+            root.path.display()
+        ));
+    }
+    let home = source::destination_home()?;
+    let mut entries = session::scan(&root.path);
+    session::sort_newest_first(&mut entries);
+    let mut rows = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let mut probe = entry.clone();
+        // A summary read, never a full scan: a real tree holds thousands of transcripts (§3.2).
+        let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
+        rows.push(jack_tui::SessionRow {
+            id: probe.id.clone(),
+            name: probe
+                .name
+                .as_deref()
+                .map_or_else(|| "-".to_string(), |n| session::elide(n, 26)),
+            cwd: probe
+                .recorded_cwd
+                .as_ref()
+                .map_or_else(|| "(no cwd)".to_string(), |c| c.display().to_string()),
+            size: session::human_bytes(probe.size),
+            modified: session::format_modified(probe.modified),
+            records: probe.records,
+            first_ts: probe.first_ts.clone(),
+            last_ts: probe.last_ts.clone(),
+            imported: session::held_under(&home, &probe.id).is_some(),
+        });
+    }
+    Ok(rows)
 }
 
 fn session_list(root_arg: Option<&Path>, limit: Option<usize>, streams: &mut Streams) -> Outcome {
@@ -809,5 +887,52 @@ mod tests {
         // `out`/`err` take the line WITHOUT its newline and supply it, matching `println!`.
         assert_eq!(stdout, "a value\n");
         assert_eq!(stderr, "a diagnostic\n");
+    }
+
+    /// #589 guard: a listing with no `--limit` prints EVERY session and never the truncation line.
+    ///
+    /// This is the property the issue asks for by name — `… 119 more` must not be the only answer.
+    /// It drives [`session_list`] rather than [`session_pick`]: the picker is a TTY decision, and a
+    /// test that read one would take the terminal out from under the suite.
+    #[test]
+    fn every_session_is_listed_without_a_limit() {
+        let home = Home::new();
+        let root = home.source_root();
+        let slug = root.join("projects").join("-home-x-proj");
+        std::fs::create_dir_all(&slug).expect("create the slug directory");
+        // More rows than any plausible built-in cap, so a hidden cap would show up as missing ids.
+        let ids: Vec<String> = (0..30).map(|n| format!("session-{n:02}")).collect();
+        for id in &ids {
+            std::fs::write(
+                slug.join(format!("{id}.jsonl")),
+                format!("{{\"type\":\"user\",\"cwd\":\"/home/x/proj\",\"message\":{{}}}}"),
+            )
+            .expect("write a transcript");
+        }
+
+        let capture = capture(&TakeoverArgs {
+            command: TakeoverCommand::Session(SessionArgs {
+                verb: Some("list".to_string()),
+                uuid: None,
+                dry_run: false,
+                force: false,
+                limit: None,
+                root: Some(root),
+            }),
+        });
+
+        assert!(!capture.failed, "a listing succeeds: {capture:?}");
+        for id in &ids {
+            assert!(
+                capture.stdout.contains(id.as_str()),
+                "row {id} must be listed — a cap here is the dead end #589 forbids: {}",
+                capture.stdout.len()
+            );
+        }
+        assert!(
+            !capture.stdout.contains("more (omit --limit"),
+            "with no --limit there is nothing to hold back: {}",
+            capture.stdout.len()
+        );
     }
 }

@@ -25,6 +25,7 @@ use crate::highlight::Kind;
 use crate::permission_dialog::PermissionDialog;
 use crate::question_dialog::{QuestionDialog, QuestionKey, QuestionOutcome};
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
+use crate::session_picker::{SessionChoice, SessionPicker, SessionRow};
 use crate::status::{Row, TurnMetrics, WaitingOn};
 use crate::theme::{Theme, Token};
 use crate::tool_render::{self, Tone};
@@ -982,6 +983,12 @@ pub struct TuiUi<B: Backend> {
     pending_model: Mutex<Option<ModelPicker>>,
     /// The `❯` cursor position on the open model picker (1-based).
     model_selected: Mutex<usize>,
+    /// The `/takeover session` picker awaiting an answer, if any (#589) — its own slot, per the
+    /// #247 slot discipline: a session choice can never be mistaken for a model choice, a
+    /// permission prompt, a rewind picker, a question, or the mode opt-in.
+    pending_session: Mutex<Option<SessionPicker>>,
+    /// The `❯` cursor position on the open session picker, 1-based over the **visible** rows.
+    session_selected: Mutex<usize>,
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
@@ -1243,6 +1250,8 @@ impl<B: Backend> TuiUi<B> {
             mode_confirm_selected: Mutex::new(1),
             pending_model: Mutex::new(None),
             model_selected: Mutex::new(1),
+            pending_session: Mutex::new(None),
+            session_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             input_live: Mutex::new(input_live),
             header: Mutex::new(String::new()),
@@ -2573,6 +2582,73 @@ impl<B: Backend> TuiUi<B> {
         drop(pending);
         self.draw();
         Some(choice)
+    }
+
+    /// Whether the **`/takeover session` picker** is the pending overlay right now (#589).
+    #[must_use]
+    pub fn modal_is_session(&self) -> bool {
+        self.pending_session.lock().unwrap().is_some()
+    }
+
+    /// Build the `/takeover session` picker over `rows` and draw it as the pending overlay
+    /// (#589), leaving it open — the key reader answers it ([`TuiUi::apply_session_key`]).
+    ///
+    /// The rows are already formatted by the caller, which is the only code that reads the
+    /// filesystem: this side owns presentation and the cursor, never a scan.
+    pub fn render_session(&self, rows: Vec<SessionRow>) {
+        *self.pending_session.lock().unwrap() = Some(SessionPicker::new(rows));
+        *self.session_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Move the open session picker's cursor by `delta` rows, clamped to its **visible** count.
+    ///
+    /// The clamp is over the filtered list rather than the row vector: with a filter on, a cursor
+    /// able to walk past the visible rows would resolve to a session the user cannot see.
+    pub fn session_move(&self, delta: i32) {
+        let n = self
+            .pending_session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(SessionPicker::visible_len)
+            .unwrap_or(1)
+            .max(1);
+        let mut selected = self.session_selected.lock().unwrap();
+        *selected = (*selected as i32 + delta).clamp(1, n as i32) as usize;
+        drop(selected);
+        self.draw();
+    }
+
+    /// Close the open session picker and redraw.
+    pub fn clear_session(&self) {
+        *self.pending_session.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open `/takeover session` picker (#589).
+    ///
+    /// Unlike the `/model` picker this one is not limited to the dialog map: the issue asks for
+    /// `j`/`k` beside the arrows, `q` to quit, `/` to filter, `i`/`t` for detail and import, and
+    /// Space/PgDn to page. So the raw [`crate::Key`] is read here and only Enter/Esc share the
+    /// dialog map's meanings.
+    ///
+    /// Returns the [`SessionChoice`] when the key resolves the picker (import/cancel), `None`
+    /// while it moved the cursor, changed the view, or typed into the filter.
+    pub fn apply_session_key(&self, key: crate::Key) -> Option<SessionChoice> {
+        let mut pending = self.pending_session.lock().unwrap();
+        let picker = pending.as_mut()?;
+        // The whole grammar lives on the picker so it is unit-tested without a terminal; this
+        // method is the UI half — it owns the cursor's storage and the redraw.
+        let mut cursor = *self.session_selected.lock().unwrap();
+        let choice = picker.handle_key(key, &mut cursor);
+        *self.session_selected.lock().unwrap() = cursor;
+        if choice.is_some() {
+            *pending = None;
+        }
+        drop(pending);
+        self.draw();
+        choice
     }
 
     /// #507: rewrite the information header's **model** segment after a mid-session switch.
@@ -4286,6 +4362,8 @@ impl<B: Backend> TuiUi<B> {
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let model_picker = self.pending_model.lock().unwrap().clone();
         let model_selected = *self.model_selected.lock().unwrap();
+        let session_picker = self.pending_session.lock().unwrap().clone();
+        let session_selected = *self.session_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         // #513: until the key reader is live the composer is inert — neither the prompt nor the
         // idle key hints may claim the screen is ready to type into.
@@ -4387,6 +4465,9 @@ impl<B: Backend> TuiUi<B> {
                 }
                 if let Some(picker) = &model_picker {
                     render_model_overlay(f, picker, model_selected);
+                }
+                if let Some(picker) = &session_picker {
+                    render_session_overlay(f, picker, session_selected);
                 }
                 // #387: this view has no activity pane, so the previous frame's agent-row click
                 // targets are not on screen — a stale row must not steal the press.
@@ -5100,6 +5181,9 @@ impl<B: Backend> TuiUi<B> {
             if let Some(picker) = &model_picker {
                 render_model_overlay(f, picker, model_selected);
             }
+            if let Some(picker) = &session_picker {
+                render_session_overlay(f, picker, session_selected);
+            }
             if let Some(question) = &question {
                 render_question_overlay(f, question);
             }
@@ -5288,6 +5372,15 @@ fn render_rewind_overlay(f: &mut ratatui::Frame, dialog: &RewindDialog, selected
 /// selectable rows with the `❯` cursor, and the key footer.
 fn render_model_overlay(f: &mut ratatui::Frame, picker: &ModelPicker, selected: usize) {
     render_centered_overlay(f, "model", picker.lines_with_cursor(selected));
+}
+
+/// Draw the `/takeover session` picker as a centered overlay (#589).
+///
+/// The title stays `sessions` in both views: the row below it already says whether this is the
+/// list or one session's detail, and a title that changed height would resize the box under the
+/// cursor while the operator is reading it.
+fn render_session_overlay(f: &mut ratatui::Frame, picker: &SessionPicker, selected: usize) {
+    render_centered_overlay(f, "sessions", picker.lines_with_cursor(selected));
 }
 
 /// Draw the `AskUserQuestion` dialog as a centered overlay (#431). The observed frame carried no
