@@ -109,7 +109,40 @@ Two 160×40 captures speak for this row at real width:
    `CODE_INDENT` — both job 243102, pipeline 10233, sha `23503d3e`. What a grid still cannot carry is
    the **styling** those markers select: a language-named fence is syntax-highlighted and a heading's
    weight is tone, neither of which survives a pty capture (§4.1).
+
+   Two further chains from that same job witness the other two markdown constructs the gutter must
+   survive, and neither is reachable through the four above:
+
+   - `--mock-reply quote` (`capture-160x40-u8-quote/011-main-g23503d3e/`) —
+     `MOCK_REPLY_QUOTE = "PARITYOK.\n> QUOTEBODY"`, whose `submit` grid reads
+
+```
+[jack] 00:00:00Z
+│ PARITYOK.
+│ │ QUOTEBODY
+```
+
+     — the blockquote's own `>` becomes a **second** gutter column inside the answer's gutter, so the
+     quote nests as `│ │ ` rather than being stripped or left at column 0. This is the only capture
+     that grades nested gutter depth.
+   - `--mock-reply para` (`capture-160x40-u8-para/012-main-g23503d3e/`) —
+     `MOCK_REPLY_PARA = "PARITYOK.\n\nPARABREAK."`, whose `submit` grid reads
+
+```
+[jack] 00:00:00Z
+│ PARITYOK.
+│
+│ PARABREAK.
+```
+
+     — the **blank** line between paragraphs still draws the bar (`│`, with no trailing space), so a
+     paragraph break is a gutter row rather than a gap in the gutter. A renderer that emitted a truly
+     empty row there would satisfy every presence assert above while breaking the visual column.
+
+   Both are 160×40, four-step, job 243102 / pipeline 10233 / sha `23503d3e` — the same job as the
+   `marked` and `fence` chains.
 3. **The gutter is not measured against a narrow pane.** Every capture is 160 columns; how the bar
    interacts with a pane narrow enough to wrap most rows is not captured.
-4. **No compile or test run was performed on this host (#412).** The CI status of the four capture
-   chains (`u8`, `u8-lines`, `u8-marked`, `u8-fence`) is the evidence, not a local `cargo test`.
+4. **No compile or test run was performed on this host (#412).** The CI status of the six capture
+   chains (`u8`, `u8-lines`, `u8-marked`, `u8-fence`, `u8-quote`, `u8-para`) is the evidence, not a
+   local `cargo test`.
