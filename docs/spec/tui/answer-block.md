@@ -163,8 +163,19 @@ Two 160×40 captures speak for this row at real width:
 
    Both are 160×40, four-step, job 243102 / pipeline 10233 / sha `23503d3e` — the same job as the
    `marked` and `fence` chains.
-3. **The gutter is not measured against a narrow pane.** Every capture is 160 columns; how the bar
-   interacts with a pane narrow enough to wrap most rows is not captured.
-4. **No compile or test run was performed on this host (#412).** The CI status of the six capture
-   chains (`u8`, `u8-lines`, `u8-marked`, `u8-fence`, `u8-quote`, `u8-para`) is the evidence, not a
-   local `cargo test`.
+3. **The gutter IS now measured against a narrow pane, but only for prose.** `#584` added
+   `capture-80x40-u8-words/014-main-geb38a632/`, the first non-160-column answer chain, which shows
+   the same reply folded at budget **78** in an 80×40 window. What it does not reach is the
+   interaction the old note asked about — a narrow pane where *most* rows wrap, or a narrow pane
+   holding a marker row (fence body, nested quote, paragraph break). Those remain 160-column only.
+4. **List continuation lines do not carry the item's own indent (#584 non-coverage).** The issue
+   asks the fold to "keep the indent for list continuation lines", and it does not: `list_item`
+   prepends `• ` at render time (`:6105-6107`) and `fold_answer_spans` has no list awareness, so a
+   wrapped item's continuation resumes at the **gutter**, not under the text past the bullet. Every
+   row still hangs under the bar (nothing at column 0), so the wide defect is fixed; the narrower
+   typographic rule is not. No committed chain witnesses this, because `MOCK_REPLY_WORDS` is a
+   single paragraph with no list marker — the guard the issue asks for is "a paragraph with long
+   words **and a bullet list**", and only the first half is captured.
+5. **No compile or test run was performed on this host (#412).** The CI status of the eight capture
+   chains (`u8`, `u8-lines`, `u8-marked`, `u8-fence`, `u8-quote`, `u8-para`, `u8-words`,
+   `u8-words` at 80 columns) is the evidence, not a local `cargo test`.
