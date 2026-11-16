@@ -284,7 +284,10 @@ fn run_detect(args: &DetectArgs, streams: &mut Streams) -> Outcome {
     };
     if !source::is_readable_dir(&root.path) {
         return fail(
-            &format!("source root {} is missing or unreadable", root.path.display()),
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
             streams,
         );
     }
@@ -343,7 +346,10 @@ fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
     };
     if !source::is_readable_dir(&root.path) {
         return fail(
-            &format!("source root {} is missing or unreadable", root.path.display()),
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
             streams,
         );
     }
@@ -396,7 +402,10 @@ fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
     };
     if !source::is_readable_dir(&root.path) {
         return fail(
-            &format!("source root {} is missing or unreadable", root.path.display()),
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
             streams,
         );
     }
@@ -410,7 +419,10 @@ fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
         streams.out(&format!("no sessions found under {}", root.path.display()));
         return Outcome::Ok;
     }
-    streams.out(&format!("{:<38} {:<12} {:>10}  cwd", "id", "started", "bytes"));
+    streams.out(&format!(
+        "{:<38} {:<12} {:>10}  cwd",
+        "id", "started", "bytes"
+    ));
     for entry in &entries {
         let mut probe = entry.clone();
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
@@ -435,18 +447,17 @@ fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
     Outcome::Ok
 }
 
-fn session_info(
-    root_arg: Option<&Path>,
-    uuid: &str,
-    streams: &mut Streams,
-) -> Outcome {
+fn session_info(root_arg: Option<&Path>, uuid: &str, streams: &mut Streams) -> Outcome {
     let root = match source::resolve(root_arg) {
         Ok(root) => root,
         Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
         return fail(
-            &format!("source root {} is missing or unreadable", root.path.display()),
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
             streams,
         );
     }
@@ -502,7 +513,10 @@ fn session_import(
     };
     if !source::is_readable_dir(&root.path) {
         return fail(
-            &format!("source root {} is missing or unreadable", root.path.display()),
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
             streams,
         );
     }
@@ -672,7 +686,10 @@ mod tests {
         let home = Home::new();
         let captured = capture(&detect(home.source_root()));
 
-        assert!(!captured.failed, "detect on a readable layout succeeds: {captured:?}");
+        assert!(
+            !captured.failed,
+            "detect on a readable layout succeeds: {captured:?}"
+        );
         assert!(
             !captured.stdout.is_empty(),
             "the rows are the point — an empty capture would make this test vacuous: {captured:?}"
@@ -686,7 +703,9 @@ mod tests {
             "the rows must not cross onto the diagnostics stream: {captured:?}"
         );
         assert!(
-            captured.stdout.contains(&home.source_root().display().to_string()),
+            captured
+                .stdout
+                .contains(&home.source_root().display().to_string()),
             "the report must name the root it was given, not one it resolved itself: {captured:?}"
         );
 
@@ -705,7 +724,10 @@ mod tests {
         let missing = home.dir.join("does-not-exist");
         let captured = capture(&detect(missing));
 
-        assert!(captured.failed, "an unreadable root is a failure: {captured:?}");
+        assert!(
+            captured.failed,
+            "an unreadable root is a failure: {captured:?}"
+        );
         assert!(
             captured.stdout.is_empty(),
             "a failure leaves stdout empty (§3.3): {captured:?}"

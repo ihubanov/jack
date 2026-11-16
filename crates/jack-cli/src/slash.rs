@@ -160,7 +160,11 @@ pub(crate) fn parse_takeover(args: &str) -> Result<crate::takeover::TakeoverArgs
     // A bare `/takeover` means `detect`, not a usage error: spec §3.2 makes recon the always-first
     // command, so the operator's least-informed invocation is also the safe, read-only one. The
     // CLI keeps requiring an explicit verb — this is a convenience of the in-session spelling.
-    let args = if args.trim().is_empty() { "detect" } else { args };
+    let args = if args.trim().is_empty() {
+        "detect"
+    } else {
+        args
+    };
     // `[program, verb, …]` — see `PROGRAM_NAME`: `TakeoverInvocation` already IS the `takeover`
     // level, so the operator's first word must land in the subcommand slot, not be prefixed.
     let mut argv: Vec<String> = vec![PROGRAM_NAME.to_string()];
@@ -686,7 +690,10 @@ Example: /orchestrate find all API endpoints and document their authentication m
         match parsed {
             TakeoverArgs {
                 command: TakeoverCommand::Detect(detect),
-            } => assert_eq!(detect.root.as_deref(), Some(std::path::Path::new("/tmp/copy"))),
+            } => assert_eq!(
+                detect.root.as_deref(),
+                Some(std::path::Path::new("/tmp/copy"))
+            ),
             other => panic!("expected the detect verb, got {other:?}"),
         }
 

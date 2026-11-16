@@ -117,7 +117,10 @@ pub fn default_under(home: &Path) -> (PathBuf, DefaultLayout) {
         }
     }
     // Neither exists: report the FIRST name so the failure names the layout that was expected.
-    (home.join(ident::SOURCE_CONFIG_DIR_NAMES[0]), DefaultLayout::Official)
+    (
+        home.join(ident::SOURCE_CONFIG_DIR_NAMES[0]),
+        DefaultLayout::Official,
+    )
 }
 
 /// Jack's own config home: `JACK_CONFIG_DIR` else `$HOME/.jack` (§2 destination).
@@ -227,8 +230,14 @@ mod tests {
     /// The label names WHICH layout, not a bare "default" that hides the choice (#587).
     #[test]
     fn the_default_label_names_the_layout() {
-        assert_eq!(RootOrigin::Default(DefaultLayout::Official).label(), "the official layout");
-        assert_eq!(RootOrigin::Default(DefaultLayout::Renamed).label(), "the renamed layout");
+        assert_eq!(
+            RootOrigin::Default(DefaultLayout::Official).label(),
+            "the official layout"
+        );
+        assert_eq!(
+            RootOrigin::Default(DefaultLayout::Renamed).label(),
+            "the renamed layout"
+        );
         assert_eq!(RootOrigin::Env.label(), "env");
     }
 }
