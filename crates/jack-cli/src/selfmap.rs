@@ -774,16 +774,19 @@ fn hooks_section() -> Value {
             hooks::SESSION_END,
             hooks::NOTIFICATION,
             hooks::SUBAGENT_STOP,
-            hooks::PRE_COMPACT,
             hooks::SUBAGENT_START,
         ],
+        // Accepted as a config key, never fired: summary compaction is WONT (H-04). Listed apart
+        // from `events` so the inventory cannot be read as promising a hook that cannot run
+        // (#572 §3).
+        "unsupported_events": [hooks::PRE_COMPACT],
         "firing_order": hooks::FIRING_ORDER,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_module_start;
+    use super::{hooks_section, test_module_start};
 
     /// The cut lands on the test MODULE, not on an earlier `#[cfg(test)]` item. Revert arm:
     /// change `test_module_start` to `text.find(MARKER)` and this reds on the first assert —
@@ -834,5 +837,36 @@ mod tests {}
     fn a_file_without_a_test_module_keeps_everything() {
         let text = "fn real() { std::env::var(\"JACK_ONLY\").ok(); }";
         assert_eq!(test_module_start(text), None);
+    }
+
+    /// `PreCompact` is accepted as a config key but can never fire (H-04 is WONT), so the inventory
+    /// must list it under `unsupported_events` and **never** under `events` — otherwise a reader
+    /// wires a hook that silently never runs (#572 §3). Revert arm: put `hooks::PRE_COMPACT` back
+    /// in the `events` array and both asserts red.
+    #[test]
+    fn pre_compact_is_advertised_as_unsupported_not_as_an_event() {
+        use jack_hooks as hooks;
+        let section = hooks_section();
+        let events: Vec<&str> = section["events"]
+            .as_array()
+            .expect("events is an array")
+            .iter()
+            .map(|v| v.as_str().expect("event name is a string"))
+            .collect();
+        let unsupported: Vec<&str> = section["unsupported_events"]
+            .as_array()
+            .expect("unsupported_events is an array")
+            .iter()
+            .map(|v| v.as_str().expect("event name is a string"))
+            .collect();
+        assert!(
+            !events.contains(&hooks::PRE_COMPACT),
+            "PreCompact must not be advertised as a fireable event: {events:?}"
+        );
+        assert_eq!(
+            unsupported,
+            vec![hooks::PRE_COMPACT],
+            "PreCompact must be listed as unsupported so the omission is stated, not silent"
+        );
     }
 }

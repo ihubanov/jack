@@ -73,7 +73,7 @@ hand-maintained list.
 | `config` | Home dir name, the four layer paths via `SettingsLayers::resolve` with placeholder (`<cwd>`, `<config-home>`) inputs, `TRUST_RECORD_NAME`, and every `JACK_*` name used in the production region of `crates/**/*.rs`: one row per distinct `(name, path)` pair, sorted by name then `path`. | names/paths static; resolved values live |
 | `skills` | `bundled_names()` (`crates/jack-skills/src/lib.rs:268`), `SKILL_FILE` (`:40`), and the layer labels from `SkillSource::as_str` (`:65`). | bundled names static; loaded set live |
 | `commands` | The interactive built-ins, derived from the one command registry `jack_tui::slash_menu::COMMANDS` (`crates/jack-cli/src/slash.rs::interactive_builtins`), the bundled `/orchestrate` (`:51`), and the non-interactive rule (skills only). | built-ins static; loaded plugin commands live |
-| `hooks` | The event constants and `FIRING_ORDER` (`crates/jack-hooks/src/lib.rs:50-72`). | static |
+| `hooks` | The event constants and `FIRING_ORDER` (`crates/jack-hooks/src/lib.rs:50-72`), plus `unsupported_events`: names the reference accepts as `hooks` keys that Jack **can never fire**. Currently `PreCompact` alone — summary compaction is `WONT` (H-04), so there is no trigger to fire it from and none is planned. The list exists so the omission is stated, not silent: a name dropped from `events` with no record would leave a config that still parses and a hook that never runs (#572 §3). | static |
 
 **The tautology rule.** The `tools` section reads the registry at regen time — `EAGER_CORE`,
 `default_set_with_history_in`, the SAGE registration, and the advertised surface — never a list
