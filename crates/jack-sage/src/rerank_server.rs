@@ -34,6 +34,7 @@
 use crate::embed_server::{free_port, is_gpu_backend, resolve, InstallRecord};
 use crate::embed_tier::EmbedTier;
 use crate::http;
+use crate::placement::{classify_load, LoadCheck, Target};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -712,6 +713,10 @@ pub struct LocalRerankServer {
     /// Engines rejected BEFORE this one because their warm ten-document probe exceeded the budget.
     /// The evidence line names them so an accepted server does not hide a failed candidate.
     rejected: Vec<String>,
+    /// #581: whether the plan's claim survived a real load — read from this engine's own startup
+    /// report. Carried rather than recomputed so every later reader (the report line, the sentinel)
+    /// sees the same verdict, and so an accepted server cannot quietly re-derive a friendlier one.
+    load: LoadCheck,
 }
 
 /// A Jack-owned reranker engine that has been **spawned but has not answered yet**.
@@ -736,13 +741,29 @@ pub struct WarmingRerank {
     model: String,
     log: PathBuf,
     started: Instant,
+    /// #581: the placement the fit asked for. The tier is *what was launched*; this is *what was
+    /// claimed*, and the check exists because the two can disagree — the engine may satisfy a GPU
+    /// launch entirely from the host. Derived from the tier at spawn time, so an operator override
+    /// that pins a GPU tier to the CPU library still plans `Gpu` and is caught by the check.
+    planned: Target,
+    /// #581: the shared log's length immediately before THIS engine was spawned. The file is
+    /// opened append-only and persists across runs, so a naive read would parse an earlier engine's
+    /// (or an earlier run's) offload line and "verify" a placement this child never reported.
+    log_offset: u64,
 }
 
 /// Why one engine did not become the server.
 enum FinishError {
-    /// It answered, but its warm ten-document probe exceeded `SAGE_RERANK_TIMEOUT_MS`; another
-    /// engine may still meet the budget.
-    Budget(String),
+    /// The engine was rejected and another candidate may still serve. `placement` separates the two
+    /// kinds of rejection so the exhausted message does not blur them (#581): `false` means it
+    /// answered but its warm ten-document probe exceeded `SAGE_RERANK_TIMEOUT_MS`; `true` means it
+    /// loaded somewhere the plan did not claim. Both walk to the next engine.
+    Rejected {
+        /// Whether this was the #581 placement check rather than the budget check.
+        placement: bool,
+        /// The measured line naming the number or the wrong location.
+        line: String,
+    },
     /// It could not serve this rerank at all (spawn/readiness/dialect failure). Another engine
     /// would not fix that, so the caller falls back loudly.
     Fatal(String),
@@ -807,6 +828,8 @@ impl WarmingRerank {
             model: JACK_MODEL.to_string(),
             log: log.to_path_buf(),
             started: Instant::now(),
+            planned: planned_for(tier),
+            log_offset: 0,
         };
         warming.spawn_current()?;
         Ok(warming)
@@ -818,9 +841,28 @@ impl WarmingRerank {
         self.url = format!("http://127.0.0.1:{port}");
         self.port = port;
         self.tier = self.engine.tier();
+        // #581: the claim travels with the tier, so a walk that demotes to the CPU engine plans
+        // `Cpu` from here on and an honest CPU residency verifies instead of mismatching.
+        self.planned = planned_for(self.tier);
         self.started = Instant::now();
+        // #581: the log is append-only and shared across engines and runs, so remember where it
+        // ended BEFORE this child exists. Anything after this offset belongs to this engine.
+        self.log_offset = log_len(&self.log);
         self.child = Some(spawn(&self.engine, &self.gguf, port, &self.log)?);
         Ok(())
+    }
+
+    /// #581: decide the current engine's placement against its OWN startup report.
+    ///
+    /// `exit_ok` is `true` because a child that died before answering is already caught as
+    /// `Readiness::Fatal` by the readiness poll — this path never reaches here with a dead
+    /// engine, so [`LoadCheck::Failed`] is not reachable and is not pretended to be.
+    fn check_placement(&self) -> LoadCheck {
+        classify_load(
+            self.planned,
+            &load_report_delta(&self.log, self.log_offset),
+            true,
+        )
     }
 
     /// The base URL to hand SAGE **now** (`SAGE_RERANK_URL`); it is valid as soon as the process
@@ -885,7 +927,7 @@ impl WarmingRerank {
     /// The readiness pair is the discarded warm-up (it loads the model and makes the engine answer
     /// once); the ten-document call is the steady shape a real SAGE recall sends and the ONLY
     /// number compared with the budget. An over-budget engine is killed and reported as
-    /// [`FinishError::Budget`]; a server that cannot answer at all is [`FinishError::Fatal`].
+    /// [`FinishError::Rejected`]; a server that cannot answer at all is [`FinishError::Fatal`].
     fn attempt<P: RerankProbe>(
         &mut self,
         probe: &P,
@@ -935,10 +977,21 @@ impl WarmingRerank {
         let warm = warm_started.elapsed();
         if warm > budget {
             kill_and_reap(&mut child);
-            return Err(FinishError::Budget(warm_budget_line(
-                warm.as_millis(),
-                budget.as_millis(),
-            )));
+            return Err(FinishError::Rejected {
+                placement: false,
+                line: warm_budget_line(warm.as_millis(), budget.as_millis()),
+            });
+        }
+        // #581: the engine answered, and it answered THIS fast — but only the engine's own report
+        // says where the work happened. Checked after the budget pass so an engine that is both
+        // slow and demoted is reported as the budget failure it already is.
+        let load = self.check_placement();
+        if load.is_demoted_to_cpu() {
+            kill_and_reap(&mut child);
+            return Err(FinishError::Rejected {
+                placement: true,
+                line: load.summary(),
+            });
         }
         Ok(LocalRerankServer {
             child: Some(child),
@@ -951,6 +1004,7 @@ impl WarmingRerank {
             startup,
             warm,
             rejected: Vec::new(),
+            load,
         })
     }
 
@@ -1009,18 +1063,48 @@ impl WarmingRerank {
             }
             let warm = warm_started.elapsed();
             if warm <= budget {
-                return TryFinish::Ready(Ok(LocalRerankServer {
-                    child: Some(child),
-                    tier: self.tier,
-                    engine: self.engine.label(),
-                    url: self.url.clone(),
-                    port: self.port,
-                    model: self.model.clone(),
-                    log: self.log.clone(),
-                    startup: self.started.elapsed(),
-                    warm,
-                    rejected,
-                }));
+                // #581: same check as the blocking path, before the server is handed to the caller.
+                let load = self.check_placement();
+                if !load.is_demoted_to_cpu() {
+                    return TryFinish::Ready(Ok(LocalRerankServer {
+                        child: Some(child),
+                        tier: self.tier,
+                        engine: self.engine.label(),
+                        url: self.url.clone(),
+                        port: self.port,
+                        model: self.model.clone(),
+                        log: self.log.clone(),
+                        startup: self.started.elapsed(),
+                        warm,
+                        rejected,
+                        load,
+                    }));
+                }
+                // A demoted engine joins the same walk a slow one does: another candidate might
+                // honour the GPU plan, and if none does the caller falls back loudly (#536) rather
+                // than serving a CPU reranker the fit never promised.
+                kill_and_reap(&mut child);
+                let engine = self.engine.label();
+                let line = load.summary();
+                note(&format!(
+                    "engine {engine} rejected: {line} — trying the next engine"
+                ));
+                rejected.push(format!("{engine}: {line}"));
+                if self.remaining.is_empty() {
+                    return TryFinish::Ready(Err(format!(
+                        "every reranker engine failed the load check ({})",
+                        rejected.join("; ")
+                    )));
+                }
+                self.engine = self.remaining.remove(0);
+                if let Err(reason) = self.spawn_current() {
+                    rejected.push(reason.clone());
+                    return TryFinish::Ready(Err(format!(
+                        "every reranker engine failed ({})",
+                        rejected.join("; ")
+                    )));
+                }
+                continue;
             }
             kill_and_reap(&mut child);
             let engine = self.engine.label();
@@ -1071,7 +1155,10 @@ impl WarmingRerank {
                     server.rejected = rejected;
                     return Ok(server);
                 }
-                Err(FinishError::Budget(line)) => {
+                Err(FinishError::Rejected { placement, line }) => {
+                    // A slow engine and an engine that ran somewhere else both walk to the next
+                    // candidate, but they are different failures and the exhausted message keeps
+                    // them apart (#581) instead of blurring both into one string.
                     note(&format!(
                         "engine {engine} rejected: {line} — trying the next engine"
                     ));
@@ -1079,10 +1166,17 @@ impl WarmingRerank {
                     match self.spawn_next() {
                         Ok(true) => {}
                         Ok(false) => {
-                            return Err(format!(
-                                "every reranker engine exceeded the budget ({})",
-                                rejected.join("; ")
-                            ))
+                            return Err(if placement {
+                                format!(
+                                    "no reranker engine honoured the placement plan ({})",
+                                    rejected.join("; ")
+                                )
+                            } else {
+                                format!(
+                                    "every reranker engine exceeded the budget ({})",
+                                    rejected.join("; ")
+                                )
+                            })
                         }
                         Err(reason) => {
                             rejected.push(reason.clone());
@@ -1194,11 +1288,18 @@ impl LocalRerankServer {
     #[must_use]
     pub fn report(&self) -> String {
         format!(
-            "{}: cold readiness {} ms (model load included), warm 10-doc probe {} ms",
+            "{}: cold readiness {} ms (model load included), warm 10-doc probe {} ms — {}",
             self.tier.as_str(),
             self.startup.as_millis(),
-            self.warm.as_millis()
+            self.warm.as_millis(),
+            self.load.summary()
         )
+    }
+
+    /// #581: whether the plan's claim survived a real load, as this server measured it.
+    #[must_use]
+    pub fn load(&self) -> &LoadCheck {
+        &self.load
     }
 
     /// Hand the child to a caller that owns its own reaper (the node's pid+starttime teardown).
@@ -1277,6 +1378,53 @@ pub fn pick_rerank_port() -> Result<u16, String> {
 #[must_use]
 pub fn is_acceptable_rerank_port(port: u16) -> bool {
     port != MANAGED_PORT
+}
+
+/// #581: the placement claim a given launch tier makes.
+///
+/// A GPU tier's `-ngl` asks the engine for the device, so the claim is [`Target::Gpu`] and a
+/// host-side load contradicts it. The CPU tier asks for the host, and a `Remote` tier starts no
+/// local engine of its own to contradict anything. [`Target::Unverified`] would be the tempting
+/// spelling for `Remote`, but `Cpu` is the honest one: this module only ever launches a local
+/// engine, and a CPU launch that somehow reached the device is a mismatch worth seeing.
+fn planned_for(tier: EmbedTier) -> Target {
+    match tier {
+        EmbedTier::Gpu => Target::Gpu,
+        EmbedTier::Cpu | EmbedTier::Remote => Target::Cpu,
+    }
+}
+
+/// #581: the log's current length, or 0 when it does not exist yet (`spawn` creates it).
+fn log_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// #581: the log bytes written since `offset` — i.e. what THIS engine reported while loading.
+///
+/// The shared log is append-only and survives runs, so reading it whole would let an earlier
+/// engine's `offloaded 25/25 layers to GPU` verify a child that never printed one. Only the delta
+/// after the pre-spawn offset is this engine's testimony.
+///
+/// A file SHORTER than the offset was truncated or rotated under us. That yields an empty report,
+/// which [`crate::placement::parse_load_residency`] reads as `Residency::Unknown` — an absence of
+/// evidence, which the caller reports without demoting (see
+/// [`LoadCheck::is_demoted_to_cpu`](crate::placement::LoadCheck::is_demoted_to_cpu)). This crate
+/// emits no lines of its own (the caller owns `--debug`), so the fact surfaces through the
+/// `Unknown` verdict rather than a print from here.
+fn load_report_delta(path: &Path, offset: u64) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= offset || file.seek(SeekFrom::Start(offset)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Spawn `llama-server` on one loopback port, with its stderr appended to `log` so the recall
@@ -2508,10 +2656,16 @@ while True:
             startup: Duration::from_millis(5463),
             warm: Duration::from_millis(750),
             rejected: Vec::new(),
+            load: crate::placement::LoadCheck::Verified(crate::placement::Residency::Gpu {
+                offloaded: 29,
+                layers: 29,
+            }),
         };
         let report = server.report();
         assert!(report.contains("cold readiness 5463 ms"), "{report}");
         assert!(report.contains("warm 10-doc probe 750 ms"), "{report}");
+        // #581: the verdict is carried on the same line, so an accepted engine states where it ran.
+        assert!(report.contains("load check: verified (gpu"), "{report}");
     }
 
     /// Serve exactly one request, answer 200, and hand the raw request text to the caller.

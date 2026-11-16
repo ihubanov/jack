@@ -2392,6 +2392,7 @@ pub(crate) fn ensure() -> Result<String, String> {
             judge_prep,
             judge_library_effective.as_deref(),
             &judge_choice,
+            placement_plan.target(ModelKind::Judge),
         );
     }
     register_attacher(&home)?;
@@ -3901,6 +3902,7 @@ fn reconcile_judge(
     prep: Result<(), String>,
     judge_library: Option<&str>,
     judge_choice: &judge_server::JudgeModelChoice,
+    planned_target: Target,
 ) {
     let judge_model = judge_choice.model;
     let asked = judge_server::gate_enabled();
@@ -3927,11 +3929,16 @@ fn reconcile_judge(
     // Only a running gate is worth probing. `Ready` is the unused placeholder for the other arms.
     // #505: probe the SAME tag the node was booted with; asking for the stock tag while it serves
     // the derivative would load a second ~1 GB model and report the wrong engine.
-    let health = match report {
-        Some(judge_server::GateReport::On) => managed_judge_health(home, judge_model, ownership),
-        _ => judge_server::JudgeHealth::Ready,
+    // #581: the probe also asks the engine WHERE the model actually loaded (`/api/ps`), because a
+    // GPU plan is otherwise only arithmetic. `NotRun` on the non-probing arms: nothing was measured,
+    // so nothing is claimed.
+    let probe = match report {
+        Some(judge_server::GateReport::On) => {
+            managed_judge_health(home, judge_model, ownership, planned_target)
+        }
+        _ => judge_server::JudgeProbe::not_run(judge_server::JudgeHealth::Ready),
     };
-    let outcome = judge_server::judge_outcome(report, asked, prep.clone(), health);
+    let outcome = judge_server::judge_outcome(report, asked, prep.clone(), probe.health);
     if let Err(reason) = &prep {
         // Loud: this is a SETUP failure, and it is why the judge may not run.
         judge_line(format!(
@@ -3954,6 +3961,22 @@ fn reconcile_judge(
         // for the fallback arms — WHY the derived tag was not used. This is a `judge_line`, so the
         // reason is visible without `--debug`.
         judge_line(judge_placement_line(judge_library, judge_choice));
+        // #581: the placement line above states what the FIT chose; this states whether a real
+        // load agreed. They are different claims and the old code only ever made the first. A
+        // mismatch is loud (a `judge_line`, visible without `--debug`) because it invalidates the
+        // GPU claim the operator was just shown; `Unknown` is a `judge_debug`, because an engine
+        // that did not report is an absence of evidence, not proof of a demotion — `is_demoted_to_cpu`
+        // is the distinction, and only a measured CPU residency trips it.
+        if probe.load.is_demoted_to_cpu() {
+            judge_line(format!(
+                "jack: the memory judge is placed {} by the fit, but the engine reports it loaded \
+                 on the CPU — {}",
+                planned_target.as_str(),
+                probe.load.summary()
+            ));
+        } else {
+            judge_debug(&probe.load.summary());
+        }
     } else if let Some(reason) = &outcome.unavailable {
         judge_debug(&format!(
             "the SAGE node reports its memory gate configured, but its judge is UNAVAILABLE \
@@ -3997,12 +4020,13 @@ fn managed_judge_health(
     home: &Path,
     judge_model: judge_server::JudgeModel,
     ownership: ServiceOwnership,
-) -> judge_server::JudgeHealth {
+    planned: placement::Target,
+) -> judge_server::JudgeProbe {
     match ownership {
         ServiceOwnership::Foreign => {
             let reason = foreign_managed_ollama_reason(home);
             judge_debug(&reason);
-            judge_server::JudgeHealth::Unavailable(reason)
+            judge_server::JudgeProbe::not_run(judge_server::JudgeHealth::Unavailable(reason))
         }
         ServiceOwnership::Start => {
             // Nothing answers and no record proves ownership. The owner already asked the node to
@@ -4013,12 +4037,14 @@ fn managed_judge_health(
                 managed_judge_url(home)
             );
             judge_debug(&reason);
-            judge_server::JudgeHealth::Unavailable(reason)
+            judge_server::JudgeProbe::not_run(judge_server::JudgeHealth::Unavailable(reason))
         }
-        ServiceOwnership::Ours => judge_server::probe_judge(
+        ServiceOwnership::Ours => judge_server::probe_judge_placement(
             &managed_judge_url(home),
             judge_model.name(),
+            planned,
             JUDGE_HEALTH_TIMEOUT,
+            judge_server::JUDGE_PS_TIMEOUT,
         ),
     }
 }
