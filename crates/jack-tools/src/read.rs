@@ -14,7 +14,7 @@
 //! elided (`…`) in the spec itself, so it is **not reproduced** below (documented, not faked).
 //! Read of a directory/binary/symlink and the >size truncation threshold remain open (§3).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -196,6 +196,49 @@ impl Tool for Read {
             }
             return outcome;
         }
+        // #574: a file larger than the inline cap is never loaded whole. `read_to_string` put the
+        // entire file in memory before any windowing, so reading one 2 GB build artefact was a
+        // 2 GB process. The streamed path keeps only the requested window plus line COUNTS.
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if file_len > crate::scan::READ_MAX_INLINE_BYTES && !notebook::is_notebook_path(&path) {
+            // A binary this large is not text: report it as such instead of decoding garbage.
+            if let Some(notice) = binary_notice(&path, &display) {
+                ledger::record(&self.ledger, &path);
+                return Outcome::Ok {
+                    content: notice,
+                    data: Some(json!({
+                        "type": "text",
+                        "file": { "filePath": display, "content": "", "numLines": 0,
+                                  "startLine": 1, "totalLines": 0 }
+                    })),
+                };
+            }
+            ledger::record(&self.ledger, &path);
+            let (mut numbered, raw_slice, num_lines, start, total_lines, complete) =
+                window_streamed(&path, &input);
+            // The line total is a lower bound once the scan stops early, and a lower bound must
+            // never print as an exact count — so the marker says which one it is.
+            if !complete {
+                numbered.push_str(&format!(
+                    "\n\n[Read scan capped: this file is larger than {} MiB, so the line count \
+                     stops at that scan. The total shown is a LOWER BOUND.]",
+                    crate::scan::READ_SCAN_BYTES / (1024 * 1024)
+                ));
+            }
+            return Outcome::Ok {
+                content: crate::spill::bound("Read", &ctx.call_id, numbered),
+                data: Some(json!({
+                    "type": "text",
+                    "file": {
+                        "filePath": display,
+                        "content": raw_slice,
+                        "numLines": num_lines,
+                        "startLine": start,
+                        "totalLines": total_lines,
+                    }
+                })),
+            };
+        }
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -280,6 +323,160 @@ impl Tool for Read {
             })),
         }
     }
+}
+
+/// A notice when an over-cap file is binary, or `None` when it is text.
+///
+/// Only the leading block is read — the same probe `grep` and `git` use. Doing it here keeps the
+/// streamed path from decoding gigabytes of build artefact as Latin-1 and handing the model
+/// nonsense in place of a clear answer.
+fn binary_notice(path: &Path, display: &str) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut probe = vec![0u8; crate::scan::BINARY_PROBE_BYTES];
+    let read = file.read(&mut probe).ok()?;
+    probe.truncate(read);
+    crate::scan::is_binary_prefix(&probe).then(|| {
+        format!(
+            "binary file read: {display} ({} bytes; not decoded as text, so no window is shown)",
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        )
+    })
+}
+
+/// The `offset`/`limit` window over a file too large to load whole, read in one streaming pass.
+///
+/// Returns the same tuple as [`window`] plus whether the whole file was seen. Only the requested
+/// window is retained; every other line is counted and dropped, so memory is bounded by the window
+/// rather than by the file.
+///
+/// The SEGMENT model is [`window`]'s, because these two paths must be indistinguishable to a
+/// caller: content is `split('\n')`, so N newlines yield N+1 segments and an empty file is one
+/// segment. `read_until` yields only N records for such a file — the segment after the last newline
+/// is empty and produces no record at all — so that final segment is emitted here. Skipping it
+/// would leave every newline-terminated file one line short, which makes `shown_end < total_lines`
+/// hold for a file that was read COMPLETELY and prints a false "truncated" marker.
+fn window_streamed(path: &Path, input: &Value) -> (String, String, usize, usize, usize, bool) {
+    use std::io::BufRead as _;
+
+    // The window rule is [`window`]'s, deliberately including its two quirks: `limit: 0` selects
+    // NOTHING (0 is not "unlimited" on this path), and `raw_slice` is the whole file only when
+    // neither `offset` nor `limit` was given. Copying the expressions rather than tidying them is
+    // what keeps a streamed read byte-identical to an inline one. Note `limit` is NOT reduced by
+    // `first`: `window` does `skip(first).take(limit)`, so the window is `[first, first + limit)`.
+    let first = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(1) as usize
+        - 1;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l as usize)
+        .unwrap_or(DEFAULT_LIMIT);
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut seen_bytes: u64 = 0;
+    // The index of the segment currently being built (0-based).
+    let mut line_index = 0usize;
+    // The number of `\n` bytes seen; the TOTAL is this plus the trailing segment, below.
+    let mut newlines = 0usize;
+    let mut complete = true;
+
+    // A segment belongs in the window when its index falls in `[first, first + limit)`.
+    let in_window = |index: usize| index >= first && index < first.saturating_add(limit);
+
+    let Ok(file) = std::fs::File::open(path) else {
+        // NOT `complete: false`: that flag means "the scan hit the size cap", and the caller turns
+        // it into a "larger than N MiB" marker. An unreadable file is a different failure and must
+        // not be reported as a large one, so the message is the content and the scan is complete.
+        return (
+            format!("[Read failed: cannot open {} for reading.]", path.display()),
+            String::new(),
+            0,
+            first + 1,
+            1,
+            true,
+        );
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line: Vec<u8> = Vec::new();
+    // Set when the file's last record did not end in `\n`. That record IS the final segment, so it
+    // is held here rather than emitted, and no empty segment follows it.
+    let mut unterminated: Option<String> = None;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break, // EOF — the trailing segment is handled after the loop
+            Ok(n) => {
+                seen_bytes = seen_bytes.saturating_add(n as u64);
+                if seen_bytes > crate::scan::READ_SCAN_BYTES {
+                    // Stop counting: past this the total is "at least", and the caller says so.
+                    complete = false;
+                    break;
+                }
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
+        newlines += line.iter().filter(|b| **b == b'\n').count();
+        // Strip exactly the trailing newline, which is what `split('\n')` removes and nothing
+        // else. A `\r` is NOT stripped: `window` keeps it, so trimming it here would make a CRLF
+        // file read differently on this path than on the inline one. A record holds at most one
+        // `\n` — `read_until` stops at the first — so `trim_end_matches` removes that one.
+        let text = String::from_utf8_lossy(&line)
+            .trim_end_matches('\n')
+            .to_string();
+        if line.last() == Some(&b'\n') {
+            if in_window(line_index) {
+                selected.push(text);
+            }
+            line_index += 1;
+        } else {
+            // `read_until` only returns without a newline at EOF, so this is the last record and
+            // there is nothing further to scan.
+            unterminated = Some(text);
+            break;
+        }
+    }
+    if complete {
+        // The trailing segment: the final unterminated line when there was one, otherwise the
+        // empty segment after the last newline (and the empty file's single segment).
+        let last = unterminated.unwrap_or_default();
+        if in_window(line_index) {
+            selected.push(last);
+        }
+    }
+    let total_lines = newlines + 1;
+    let start = first + 1;
+
+    let num_lines = selected.len();
+    let numbered = selected
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}\t{line}", first + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let shown_end = first + num_lines;
+    let numbered = if shown_end < total_lines {
+        format!(
+            "{numbered}\n\n[Read truncated: showing lines {start}-{shown_end} of \
+             {total_lines}. Pass `offset`/`limit` to read another window.]"
+        )
+    } else {
+        numbered
+    };
+    // `window` returns the file verbatim when neither `offset` nor `limit` was given, and its
+    // segments re-joined by '\n' otherwise. Those differ only for a file whose final record has no
+    // newline or whose line endings are not plain LF. Re-joining is what this path can do without
+    // holding the whole file, and the `\n`-trimmed segments make it EXACT for LF files; a CRLF file
+    // keeps its `\r` in every segment, so only the join differs, and `complete` still reports
+    // whether the whole file was seen.
+    let raw_slice = selected.join("\n");
+    (numbered, raw_slice, num_lines, start, total_lines, complete)
 }
 
 /// The `offset`/`limit` window over `text`, numbered `cat -n` from `offset`.
@@ -713,5 +910,68 @@ mod tests {
                 PDF_MAX_PAGES
             )
         );
+    }
+
+    /// #574: the streamed path and the in-memory path must be INDISTINGUISHABLE for the same
+    /// bytes — same numbered text, same raw slice, same counts.
+    ///
+    /// This is the invariant the 16 MiB split depends on: a file one byte over the inline cap must
+    /// read exactly like the same file one byte under it. Two traps it pins:
+    ///
+    /// - `window` counts `split('\n')` SEGMENTS, so N newlines are N+1 lines and an empty file is
+    ///   one line. `read_until` yields only N records for a newline-terminated file, so the final
+    ///   empty segment has to be emitted by hand; missing it makes every such file one short and
+    ///   prints a false "truncated" marker on a complete read.
+    /// - Only the trailing `\n` may be stripped. `window` keeps a `\r`, so trimming `\r` here made
+    ///   a CRLF file read differently on this path than on the inline one.
+    #[test]
+    fn the_streamed_path_is_indistinguishable_from_the_in_memory_path() {
+        let dir = std::env::temp_dir().join(format!("jack-read-parity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            ("trailing_newline", "a\nb\n"),
+            ("no_trailing_newline", "a\nb"),
+            ("single_line", "only"),
+            ("single_line_newline", "only\n"),
+            ("blank_line_between", "a\n\nb\n"),
+            ("empty", ""),
+            ("just_newline", "\n"),
+            ("two_newlines", "\n\n"),
+            ("crlf", "a\r\nb\r\n"),
+            ("crlf_no_trailing", "a\r\nb"),
+        ];
+        let inputs = [
+            json!({}),
+            json!({ "offset": 1 }),
+            json!({ "offset": 2 }),
+            json!({ "offset": 3 }),
+            json!({ "offset": 2, "limit": 2 }),
+            json!({ "limit": 3 }),
+            json!({ "limit": 0 }),
+            json!({ "offset": 99 }),
+        ];
+        for (name, text) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            for input in &inputs {
+                let (mem_numbered, mem_raw, mem_num, mem_start, mem_total) = window(text, input);
+                let (str_numbered, str_raw, str_num, str_start, str_total, complete) =
+                    window_streamed(&path, input);
+
+                assert!(complete, "{name}: a tiny file is fully scanned");
+                assert_eq!(
+                    (str_total, str_num, str_start),
+                    (mem_total, mem_num, mem_start),
+                    "{name} / {input}: counts must match for {text:?}"
+                );
+                assert_eq!(str_raw, mem_raw, "{name} / {input}: raw slice for {text:?}");
+                assert_eq!(
+                    str_numbered, mem_numbered,
+                    "{name} / {input}: numbered window for {text:?}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

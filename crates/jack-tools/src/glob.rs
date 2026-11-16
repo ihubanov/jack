@@ -11,7 +11,7 @@
 //! The exact tie-break for equal mtimes and the no-match rendering await the behavior spec;
 //! `durationMs` is wall-clock and non-deterministic (tests must not assert it).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -50,6 +50,101 @@ fn render(filenames: Vec<String>, max: usize) -> (Vec<String>, String) {
         ));
     }
     (shown, content)
+}
+
+/// Whether a pattern is anchored outside `base` and so cannot be walked relative to it.
+///
+/// `glob::glob` accepted anything: an absolute pattern, or one climbing out of `base` with `..`.
+/// Those are matched by the old whole-pattern path below, because they name a place the caller
+/// chose and a `base`-relative walk cannot express it. Everything else — the ordinary
+/// `**/*.rs` case — gets the pruned walk.
+fn is_anchored_outside(pattern: &str) -> bool {
+    Path::new(pattern).is_absolute() || pattern.split('/').any(|c| c == "..")
+}
+
+/// Collect `base`-relative matches by walking `base`, pruning build/VCS dirs and capping the work.
+///
+/// Returns the matches and whether the cap was reached (so the caller can say the result is
+/// incomplete rather than presenting a stopped search as a complete one).
+fn collect_matches(base: &Path, pattern: &str) -> (Vec<(PathBuf, SystemTime)>, bool) {
+    // A pattern that points outside `base` is not expressible as a relative walk — fall back to
+    // the previous behavior for it. The prune cannot apply there, which is a known and accepted
+    // gap: the SCOPE gate above has already confined the base to the workspace.
+    if is_anchored_outside(pattern) {
+        let full = base.join(pattern);
+        let matched = glob::glob(&full.to_string_lossy())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|p| {
+                let modified = p
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                (p, modified)
+            })
+            .collect();
+        return (matched, false);
+    }
+
+    // `Pattern::matches_path_with` is used directly rather than `glob::glob`, but the options must
+    // reproduce what `glob()` does, because the conformance fixtures were captured against it:
+    // `case_sensitive: true` (`MatchOptions::new()`, NOT `default()`) and
+    // `require_literal_separator: true`. The latter is not optional here — `glob_with` FORCES it to
+    // true regardless of what the caller passes (glob-0.3.4/src/lib.rs:171-175), because a `*`
+    // that crossed `/` would make `*.txt` match `sub/a.txt`, which the observed tool never did.
+    let Ok(compiled) = glob::Pattern::new(pattern) else {
+        return (Vec::new(), false);
+    };
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+
+    let mut matched = Vec::new();
+    let mut scanned = 0usize;
+    // An explicit stack instead of recursion: a deep tree must not risk the thread's stack, and a
+    // bounded walk is easier to read as a loop with one exit for the cap.
+    let mut queue: Vec<PathBuf> = vec![base.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue; // unreadable directory — skip, don't fail the whole glob
+        };
+        for entry in entries.flatten() {
+            if scanned >= crate::scan::GLOB_MAX_SCANNED {
+                return (matched, true);
+            }
+            scanned += 1;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // #574: the build-cache and VCS prune, by NAME — so a hidden directory that is not a
+            // cache (e.g. `.github`) is still walked. A pruned directory is neither descended into
+            // nor reported: it is the work this fix removes, not a match the caller lost.
+            if file_type.is_dir() && crate::scan::prune_entry(&path, Some(file_type)) {
+                continue;
+            }
+            // `glob::glob` applied no file-type filter, so a pattern with no extension (e.g. `**`)
+            // reported matching DIRECTORIES as well as files. That is preserved deliberately: this
+            // issue is about bounding the walk, not about changing what an existing pattern
+            // returns. (`ffi`'s captured `*.txt` case has no directory matches either way.)
+            if let Ok(relative) = path.strip_prefix(base) {
+                if compiled.matches_path_with(relative, options) {
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    matched.push((path.clone(), modified));
+                }
+            }
+            if file_type.is_dir() {
+                queue.push(path);
+            }
+        }
+    }
+    (matched, false)
 }
 
 /// The `Glob` tool.
@@ -109,19 +204,13 @@ impl Tool for Glob {
         }
 
         let started = Instant::now();
-        let full = base.join(pattern);
-        let mut matched: Vec<(PathBuf, SystemTime)> = Vec::new();
-        for entry in glob::glob(&full.to_string_lossy())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let modified = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            matched.push((entry, modified));
-        }
+        // #574: a glob walked the WHOLE tree, including `.cargo-target/` caches, and collected
+        // every match plus its metadata before sorting — unbounded in both bytes and memory.
+        // This walks `base` itself, pruning the shared build/VCS names and stopping at a hard
+        // entry cap. `glob::glob` had no way to skip a directory, which is why it is not used
+        // for the common (pattern-relative-to-base) case.
+        let (mut matched, capped) = collect_matches(&base, pattern);
+
         // Sorted by modification time, newest first (the observed capture listed the
         // later-written file first).
         matched.sort_by_key(|entry| std::cmp::Reverse(entry.1));
@@ -141,9 +230,19 @@ impl Tool for Glob {
         // capped, the model is told how many matched, and `truncated` is true when entries were
         // withheld. An honest cap is better than a false "complete".
         let total = filenames.len();
-        let (shown, content) = render(filenames, MAX_RESULTS);
+        let (shown, mut content) = render(filenames, MAX_RESULTS);
         let truncated = shown.len() < total;
         let num_files = shown.len();
+        // #574: a walk that hit the entry cap did not finish, so the match set is incomplete.
+        // Said in the CONTENT, not the structured `data` — the golden fixtures compare that object
+        // exactly and the observed shape has no key for it.
+        if capped {
+            content.push_str(&format!(
+                "\n\n[Glob search capped: stopped after scanning {} entries. The result is \
+                 INCOMPLETE — narrow the pattern or the path to see the rest.]",
+                crate::scan::GLOB_MAX_SCANNED
+            ));
+        }
         // #544: the structured shape stays exactly as observed (§2.1/2.2:
         // `filenames`, `durationMs`, `numFiles`, `truncated`). The true total is carried in the
         // content marker instead — a golden fixture compares this object exactly, and inventing a
@@ -251,5 +350,77 @@ mod tests {
         assert!(Glob::new()
             .description()
             .starts_with("- Fast file pattern matching tool"));
+    }
+
+    /// #574: the walk must not descend into a build cache, and `*.txt` must stay SCOPED to one
+    /// path component.
+    ///
+    /// The second half is not incidental. Matching with `require_literal_separator: false` would
+    /// let `*` cross `/`, so `*.txt` would return `sub/s.txt` — which the captured fixture
+    /// `read-glob.json` proves the real tool never did (it lists exactly `g.txt` and `f.txt` for a
+    /// tree that also holds `sub/s.txt`). Both rules are asserted here because a pruning fix that
+    /// silently widened the match set would trade one false result for another.
+    #[tokio::test]
+    async fn a_build_cache_is_pruned_and_a_star_does_not_cross_a_separator() {
+        let dir = std::env::temp_dir().join(format!("jack-glob-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::create_dir_all(dir.join(".cargo-target/debug")).unwrap();
+        std::fs::write(dir.join("f.txt"), "f").unwrap();
+        std::fs::write(dir.join("g.txt"), "g").unwrap();
+        std::fs::write(dir.join("sub/s.txt"), "s").unwrap();
+        std::fs::write(dir.join("target/debug/cache.txt"), "c").unwrap();
+        std::fs::write(dir.join(".cargo-target/debug/cache.txt"), "c").unwrap();
+
+        // `*.txt` must match the two top-level files and NEITHER the nested `sub/s.txt` NOR any
+        // cache entry.
+        let out = Glob
+            .call(
+                json!({ "pattern": "*.txt", "path": dir.to_str().unwrap() }),
+                &ctx(&dir),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                let mut names: Vec<&str> = content.lines().collect();
+                names.sort_unstable();
+                assert_eq!(
+                    names,
+                    ["f.txt", "g.txt"],
+                    "`*` must not cross `/` and no cache file may appear: {content:?}"
+                );
+                assert_eq!(data.unwrap()["numFiles"], 2);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // A recursive pattern reaches the nested source file but STILL not the caches — this is
+        // the half that the bug report is about: `**` would otherwise walk every build artefact.
+        let out = Glob
+            .call(
+                json!({ "pattern": "**/*.txt", "path": dir.to_str().unwrap() }),
+                &ctx(&dir),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    content.contains("sub/s.txt"),
+                    "a recursive pattern still finds real nested source: {content:?}"
+                );
+                assert!(
+                    !content.contains("target/"),
+                    "no build-cache entry may be reported: {content:?}"
+                );
+                assert_eq!(
+                    content.matches("cache.txt").count(),
+                    0,
+                    "the cache files must not appear at all: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

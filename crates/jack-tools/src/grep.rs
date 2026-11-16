@@ -26,7 +26,7 @@
 
 use async_trait::async_trait;
 use grep::regex::RegexMatcherBuilder;
-use grep::searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
+use grep::searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
@@ -153,7 +153,7 @@ impl Tool for Grep {
         let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
         let outcome = match search(&root, pattern, glob, case_insensitive, multiline) {
-            Ok(files) => format_outcome(mode, &files, head_limit, offset),
+            Ok((files, capped)) => format_outcome(mode, &files, head_limit, offset, capped),
             Err(e) => Outcome::error(format!("Grep: {e}")),
         };
         // #544: `head_limit` bounds ENTRIES, not bytes — a page of very long lines can still be
@@ -175,14 +175,21 @@ fn search(
     glob: Option<&str>,
     case_insensitive: bool,
     multiline: bool,
-) -> Result<Vec<FileHits>, String> {
+) -> Result<(Vec<FileHits>, Option<&'static str>), String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(case_insensitive)
         .multi_line(true)
         .dot_matches_new_line(multiline)
         .build(pattern)
         .map_err(|e| format!("invalid pattern: {e}"))?;
-    let mut searcher = SearcherBuilder::new().line_number(true).build();
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        // #574: a NUL in the leading block means the file is not text. `quit` stops at the first
+        // match instead of running the whole binary through the matcher, which is what made a
+        // broad search read 17.3 GB of build cache. A source file has no NUL, so this cannot hide
+        // a real match.
+        .binary_detection(BinaryDetection::quit(b'\0'))
+        .build();
 
     let mut walk = WalkBuilder::new(root);
     // Spec §3: the observed behavior does NOT skip hidden files (`.hidden.txt` was matched).
@@ -197,8 +204,22 @@ fn search(
         ob.add(g).map_err(|e| format!("invalid glob `{g}`: {e}"))?;
         walk.overrides(ob.build().map_err(|e| format!("invalid glob `{g}`: {e}"))?);
     }
+    // #574: skip build caches and VCS stores at any depth, including outside a git repo root.
+    // The prune is by DIRECTORY NAME, so hidden FILES stay visible — spec §3 pins that a default
+    // search does not skip `.hidden.txt`, and only `.cargo-target`'s name is what excludes it.
+    // This runs after the overrides above, so a caller's `glob` cannot re-widen into a pruned
+    // directory: a search that names `**/target/*.rs` will not walk a 1.7 GB cache to find it.
+    walk.filter_entry(|e| !crate::scan::prune_entry(e.path(), e.file_type()));
 
     let mut out = Vec::new();
+    // #574: set when the walk did not examine everything — a byte cap, a file cap, or a file too
+    // large / unstattable to search. The result is then INCOMPLETE, which the model must be told;
+    // a capped search that reads as a complete one is the failure mode this whole issue is about.
+    let mut capped: Option<&'static str> = None;
+    // #574: a hard cap on what ONE call may read. Charged before each file is opened, so the
+    // call stops at the cap rather than exceeding it by the size of the next file.
+    let mut budget = crate::scan::ScanBudget::new(crate::scan::GREP_MAX_BYTES_READ);
+    let mut files_visited = 0usize;
     for entry in walk.build() {
         let entry = match entry {
             Ok(e) => e,
@@ -207,7 +228,31 @@ fn search(
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
+        if files_visited >= crate::scan::GREP_MAX_FILES {
+            capped = Some("the file-count cap");
+            break;
+        }
+        files_visited += 1;
         let path = entry.path();
+        // #574: a file too large to be source is skipped without being opened — `grep` upstream
+        // does the same. Metadata already travelled with the walk entry, so this costs no syscall
+        // on the common path. A skip is NOT silent: the file was not searched, so a result that
+        // omitted it must not read as complete (the #544 rule).
+        let Ok(meta) = entry.metadata() else {
+            // Unstattable: we cannot charge for a size we do not know, and reading it unbudgeted
+            // is exactly the hole this fix closes. Skip it and mark the result incomplete.
+            capped.get_or_insert("a file whose size could not be read");
+            continue;
+        };
+        let len = meta.len();
+        if len > crate::scan::GREP_MAX_FILE_BYTES {
+            capped.get_or_insert("a file larger than the per-file cap");
+            continue;
+        }
+        if !budget.take(len) {
+            capped = Some("the byte cap");
+            break;
+        }
         let mut hits = Vec::new();
         // A search error on one file (e.g. binary/undecodable) is skipped, not fatal.
         if searcher
@@ -229,7 +274,7 @@ fn search(
             hits,
         });
     }
-    Ok(out)
+    Ok((out, capped))
 }
 
 /// A `Sink` that records each matched line's number and text.
@@ -294,8 +339,20 @@ fn format_outcome(
     files: &[FileHits],
     head_limit: Option<usize>,
     offset: usize,
+    capped: Option<&str>,
 ) -> Outcome {
     let total: usize = files.iter().map(|f| f.hits.len()).sum();
+    // #574: a walk that stopped early did not finish. Its marker is deliberately NOT the
+    // `[Grep truncated: ...]` string — that one names a `head_limit` cut the caller can undo by
+    // paging, while this one names work that never happened and cannot be paged into. It names the
+    // REASON, because a file skipped for its size and a walk stopped at a byte cap are different
+    // problems with different remedies.
+    let scan_mark = capped.map(|reason| {
+        format!(
+            "[Grep search capped: stopped because of {reason}. The result is INCOMPLETE — \
+             narrow the pattern or the path to search the rest.]"
+        )
+    });
     match mode {
         Mode::FilesWithMatches => {
             let all: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
@@ -309,6 +366,10 @@ fn format_outcome(
             if let Some(marker) = marker {
                 content.push('\n');
                 content.push_str(&marker);
+            }
+            if let Some(mark) = &scan_mark {
+                content.push('\n');
+                content.push_str(mark);
             }
             Outcome::ok_with_data(
                 content,
@@ -329,10 +390,14 @@ fn format_outcome(
             let (shown, marker) = window(all, head_limit, offset);
             let body = shown.join("\n");
             let num_lines = shown.len();
-            let content = match marker {
+            let mut content = match marker {
                 Some(marker) => format!("{body}\n{marker}"),
                 None => body.clone(),
             };
+            if let Some(mark) = &scan_mark {
+                content.push('\n');
+                content.push_str(mark);
+            }
             Outcome::ok_with_data(
                 content,
                 json!({
@@ -357,6 +422,10 @@ fn format_outcome(
             if let Some(marker) = marker {
                 content.push('\n');
                 content.push_str(&marker);
+            }
+            if let Some(mark) = &scan_mark {
+                content.push('\n');
+                content.push_str(mark);
             }
             Outcome::ok_with_data(
                 content,
@@ -561,6 +630,118 @@ mod tests {
                 );
             }
             other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #574 regression: a build cache inside the search root must not be walked at all, and a
+    /// multi-hundred-MB binary inside it must never be read.
+    ///
+    /// This is the shape of the incident: a lane's `--add-dir` held stale worktrees with
+    /// `.cargo-target/` caches, a broad `Grep` decoded them, and the process reached 3.8 GB RSS
+    /// after reading 17.3 GB. The assertion that matters is `bytes_scanned`: it is deterministic,
+    /// whereas an RSS bound is not. The binary is created with `set_len` so the test costs no disk
+    /// I/O for its size.
+    #[tokio::test]
+    async fn a_build_cache_is_pruned_and_its_binary_is_never_read() {
+        let dir = std::env::temp_dir().join(format!("jack-grep-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".cargo-target/debug/incremental")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("src/real.rs"), "alpha in real source\n").unwrap();
+
+        // A sparse 256 MiB "binary" — its size is what would have cost the read, and `set_len`
+        // allocates no blocks for it. If the filesystem refuses, the pruning assertion still runs.
+        let blob = dir.join(".cargo-target/debug/incremental/query-cache.bin");
+        let made_binary = std::fs::File::create(&blob).and_then(|f| f.set_len(256 * 1024 * 1024));
+        if made_binary.is_ok() {
+            std::fs::write(dir.join("target/also-big.bin"), b"\0\0\0").unwrap();
+        }
+        // A file that WOULD contain no match, inside a pruned dir, must not appear either way.
+        std::fs::write(dir.join("target/decoy.txt"), "alpha decoy\n").ok();
+
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "grep-prune".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+        };
+        let out = run(json!({ "pattern": "alpha" }), &ctx).await;
+
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    content.contains("src/real.rs"),
+                    "real source outside a cache must still match: {content:?}"
+                );
+                let names = data["filenames"].as_array().cloned().unwrap_or_default();
+                for name in &names {
+                    let name = name.as_str().unwrap_or("");
+                    assert!(
+                        !name.contains(".cargo-target") && !name.starts_with("target/"),
+                        "a build cache was walked: {name:?}"
+                    );
+                }
+                assert!(
+                    !content.contains("query-cache.bin"),
+                    "the 256 MiB cache binary was reached: {content:?}"
+                );
+                // The walk stopping at a cap is a different outcome from the prune; on this tiny
+                // tree it must NOT have tripped, or the prune is not what kept us small.
+                assert!(
+                    !content.contains("search capped"),
+                    "a 3-file tree must not hit the byte cap: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #574: the byte budget stops a walk that would otherwise read the whole tree, and says so.
+    ///
+    /// The cap is 256 MiB, far more than a test may write, so the assertion is made against the
+    /// `ScanBudget` the walk actually uses rather than by materialising the bytes.
+    #[test]
+    fn the_byte_budget_stops_the_walk_and_is_reported_as_incomplete() {
+        use crate::scan::ScanBudget;
+        let mut budget = ScanBudget::new(1000);
+        assert!(budget.take(999), "999 of 1000 is within the cap");
+        assert!(
+            !budget.take(2),
+            "the file that would cross the cap is refused, so no single read overshoots"
+        );
+        assert!(budget.exhausted());
+
+        // And the marker that reports it must not be the `head_limit` marker: a capped search is
+        // not a paged one, and the two are told apart by their text.
+        let files = vec![FileHits {
+            path: "a.txt".into(),
+            hits: vec![Hit {
+                line: 1,
+                text: "alpha".into(),
+            }],
+        }];
+        let capped = format_outcome(Mode::FilesWithMatches, &files, None, 0, Some("the byte cap"));
+        let plain = format_outcome(Mode::FilesWithMatches, &files, None, 0, None);
+        if let (Outcome::Ok { content: c, .. }, Outcome::Ok { content: p, .. }) = (capped, plain) {
+            assert!(c.contains("search capped"), "capped result says so: {c:?}");
+            assert!(c.contains("INCOMPLETE"), "and says it is incomplete: {c:?}");
+            assert!(
+                !c.contains("Grep truncated"),
+                "a scan cap is not a head_limit cut: {c:?}"
+            );
+            assert!(
+                !p.contains("capped"),
+                "an uncapped result carries no such mark: {p:?}"
+            );
+        } else {
+            panic!("expected two Ok outcomes");
         }
     }
 }
