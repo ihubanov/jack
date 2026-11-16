@@ -209,10 +209,13 @@ impl Tool for ConfigTool {
             Ok(Some(value)) => value,
             // An absent file is NOT an empty layer: reporting `{}` would tell the model the layer
             // exists and holds nothing, which is the failure mode that makes a config tool lie.
-            Ok(None) => return Outcome::error(format!(
-                "layer '{layer}' has no settings file at {} — an absent layer is not an empty one",
-                path.display()
-            )),
+            Ok(None) => {
+                let msg = format!(
+                    "layer '{layer}' has no settings file at {} — absent is not empty",
+                    path.display()
+                );
+                return Outcome::error(msg);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
                 return Outcome::error(format!(
                     "layer '{layer}' at {} is not valid JSON: {err}",
