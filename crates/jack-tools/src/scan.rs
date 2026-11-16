@@ -166,7 +166,14 @@ mod tests {
 
     #[test]
     fn the_build_and_vcs_dirs_are_named_and_source_like_names_are_not() {
-        for name in ["target", ".cargo-target", "node_modules", ".git", ".hg", ".svn"] {
+        for name in [
+            "target",
+            ".cargo-target",
+            "node_modules",
+            ".git",
+            ".hg",
+            ".svn",
+        ] {
             assert!(
                 PRUNED_DIR_NAMES.contains(&name),
                 "`{name}` is a cache or VCS store and must be pruned"
@@ -238,7 +245,10 @@ mod tests {
     #[test]
     fn a_file_lands_exactly_on_the_cap_without_being_refused() {
         let mut budget = ScanBudget::new(100);
-        assert!(!budget.take(100), "exactly the cap is exhausted but was allowed");
+        assert!(
+            !budget.take(100),
+            "exactly the cap is exhausted but was allowed"
+        );
         assert!(budget.exhausted());
     }
 

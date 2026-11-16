@@ -727,7 +727,13 @@ mod tests {
                 text: "alpha".into(),
             }],
         }];
-        let capped = format_outcome(Mode::FilesWithMatches, &files, None, 0, Some("the byte cap"));
+        let capped = format_outcome(
+            Mode::FilesWithMatches,
+            &files,
+            None,
+            0,
+            Some("the byte cap"),
+        );
         let plain = format_outcome(Mode::FilesWithMatches, &files, None, 0, None);
         if let (Outcome::Ok { content: c, .. }, Outcome::Ok { content: p, .. }) = (capped, plain) {
             assert!(c.contains("search capped"), "capped result says so: {c:?}");
