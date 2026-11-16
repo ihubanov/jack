@@ -377,6 +377,17 @@ lint-gates:
     - echo "=== ci-artifact-paths (#295) ==="
     - python3 --version
     - python3 conformance/gates/ci-artifact-paths/check.py --self-test
+    #
+    # #281 — the PREMISE of the `GIT_STRATEGY: clone` change on `conformance`, `tui-parity` and
+    # `openai-observe`: a merged-and-deleted branch ref makes a ref-fetch fail, while the same
+    # commit still fetches by sha. Config that names no branch ref is only safe if that pair holds,
+    # and nothing else in this pipeline can observe it — a job that never reaches `script:` cannot
+    # report why. Offline by construction (a temp bare repo, no network, no compile), and its
+    # load-bearing half is the NEGATIVE control: the deleted ref must FAIL, else the positive is
+    # vacuous. Runs here, not via `changes:`, for this job's standing reason — a premise wired only
+    # to its own paths is one narrowed rule away from going silent.
+    - echo "=== ci-sha-vs-ref-witness (#281) ==="
+    - bash ops/ci-sha-vs-ref-witness.sh --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
@@ -2174,6 +2185,31 @@ feature-tui:
 conformance:
   image: rust:1-bookworm
   stage: conformance
+  # #281 — fetch by CLONE, not the default ref-fetch. The runner's default `get_sources` names the
+  # branch in its refspec (`git fetch origin +refs/heads/<branch>:…`, depth 20 — job 243994's
+  # trace: "Fetching changes with git depth set to 20..." then "Checking out <sha> as detached
+  # HEAD (ref is refs/merge-requests/1498/head)"). When an MR merges with
+  # `force_remove_source_branch`, that ref dies at merge, and a push-pipeline job still sitting in
+  # `created` starts and fails IN THAT PHASE with
+  #
+  #     fatal: couldn't find remote ref refs/heads/<branch>
+  #
+  # before one line of any suite runs. Measured on !632 / p5932 @ f560a8a4: exactly this, on
+  # `openai-observe`, `conformance` and `tui-parity` — 3 rows with allow_failure FALSE, so a
+  # pipeline whose suite never executed reported as a red build.
+  #
+  # `clone` fetches ALL heads and names no single branch, then checks out `$CI_COMMIT_SHA` by
+  # VALUE. A commit sha is not deleted with its branch: once merged it is reachable from the
+  # default branch, so there is no ref left to be missing. `clone` rather than `empty` because
+  # `restore_cache` runs AFTER `get_sources` (job 243994's section order) and the cache key is
+  # `files: [Cargo.lock]` — under `empty` that file would not exist to hash, so every job would
+  # silently start cold.
+  #
+  # Cost, measured against this remote: `--depth 20` across all heads is 10.8 s and 31 MB, and
+  # contains both the merge (`4e8652a5`) and the deleted branch tip (`f560a8a4`). The premise is
+  # re-checked offline on every push by `ops/ci-sha-vs-ref-witness.sh --self-test` (`lint-gates`).
+  variables:
+    GIT_STRATEGY: clone
   # #570: start at t=0 instead of behind the `test` stage barrier. Measured on 9946: this job sat
   # `created` until +48.9 min — the entire test stage, whose long pole was `msrv-floor` — then ran
   # 6.5 min. It consumes nothing from `test`: it runs `cargo build --workspace --all-features`
@@ -2244,6 +2280,13 @@ conformance:
 tui-parity:
   extends: .cargo-job
   stage: conformance
+  # #281 — same fetch hazard as `conformance` above: this job was one of the three af=false reds on
+  # p5932 that died in `get_sources` with "couldn't find remote ref" after the MR's branch was
+  # deleted at merge, having run zero suite lines. `clone` fetches all heads and checks out
+  # `$CI_COMMIT_SHA` by value, so no branch ref is named and none can be missing. It reads no git
+  # history: `tui_parity_gate.py` only `git init`s throwaway repos of its own.
+  variables:
+    GIT_STRATEGY: clone
   # #570: same unconsumed barrier as `conformance` above — measured `created` until +49.0 min, ran
   # 8.7 min, and finished LAST in the pipeline at +57.7 min purely because it waited for `test`.
   # It builds its own `cargo build -p jack-cli --features tui` and needs no upstream artifact.

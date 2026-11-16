@@ -120,7 +120,14 @@ openai-observe:
   interruptible: true
   timeout: 30m
   rules: *openai-obs-rules
+  # #281 — this job reaches `created` behind an input-path `changes:` rule, so on a force-rm merge
+  # it is exactly the row that starts AFTER the branch ref is deleted and dies in `get_sources`
+  # with "fatal: couldn't find remote ref refs/heads/<branch>" (p5932 @ f560a8a4, af=false, zero
+  # suite lines). `clone` fetches every head and checks out `$CI_COMMIT_SHA` by value, so no branch
+  # ref is named and none can be missing. The capture itself reads only the tree and the pinned
+  # model/llama artefacts — no git history.
   variables:
+    GIT_STRATEGY: clone
     # Pinned vintage: server release + model repo/revision. Bump = a NEW capture, never silent drift.
     LLAMA_TAG: "b11617"
     LLAMA_ASSET: "llama-b11617-bin-ubuntu-x64.tar.gz"
