@@ -19,12 +19,17 @@
 //! | stream frames | `content_block_delta` / `message_stop` | `choices[].delta` / `finish_reason` |
 //! | tool results | a `tool_result` block in a user message | a separate `{"role":"tool"}` message |
 //!
-//! ## Refuse loudly, never silently drop
+//! ## Degrade loudly, never silently drop
 //!
-//! A neutral field with no OpenAI counterpart is **refused by name** ([`ProviderError::Unsupported`]),
-//! never dropped: a non-text `tool_result` block (an image/document; vision is out of scope for this
-//! adapter) refuses naming the block type; a `tool_use` block in a user message refuses. A silently
-//! dropped tool call is the worst outcome, so the encoder would rather fail the turn than lose it.
+//! A neutral field with no OpenAI counterpart is never **silently** dropped, but it does not
+//! always fail the turn either — a provider capability gap must not end the session (#595):
+//!
+//! - a non-text `tool_result` block (an image or a document from a Read) becomes a **text
+//!   stand-in** naming what was omitted, so the model can take another route (an OCR tool, a text
+//!   extraction) and the run continues;
+//! - a `tool_use` block in a user message is still **refused by name**
+//!   ([`ProviderError::Unsupported`]): the transcript itself is malformed there, and guessing
+//!   which turn owns the call would be worse than failing.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
@@ -57,6 +62,38 @@ fn refuse(field: &str, why: &str) -> ProviderError {
     ProviderError::Unsupported(format!("openai-compat: cannot map `{field}`: {why}"))
 }
 
+/// A **text stand-in** for a content block this adapter cannot carry (#595).
+///
+/// A block the wire has no slot for must never end the run: the model gets a short, honest
+/// description of what it did not receive and can take another route (an OCR tool, a text
+/// extraction). Only fields actually present in the block are reported — nothing is guessed,
+/// because a fabricated dimension or path would be a worse lie than the omission itself.
+fn omitted_block_standin(kind: &str, item: &Value) -> String {
+    // Both observed spellings of the payload: an image's lives in `source`, a Read document's
+    // in `file` (`{"file": {"filePath": …, "base64": …}}`).
+    let source = item.get("source").or_else(|| item.get("file"));
+    let field = |key: &str| source.and_then(|s| s.get(key)).and_then(Value::as_str);
+
+    let mut details = Vec::new();
+    if let Some(media_type) = field("media_type") {
+        details.push(format!("media_type={media_type}"));
+    }
+    if let Some(payload) = field("data").or_else(|| field("base64")) {
+        // The base64 length is the only size the block carries; say exactly that rather than
+        // imply pixel dimensions this wire has no field for.
+        details.push(format!("{} bytes base64", payload.len()));
+    }
+    if let Some(path) = field("filePath").or_else(|| field("path")) {
+        details.push(format!("path={path}"));
+    }
+    let details = if details.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", details.join(", "))
+    };
+    format!("[{kind} omitted: this model endpoint cannot receive {kind}s{details}]")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Encoding: Request -> POST /v1/chat/completions
 // ---------------------------------------------------------------------------------------------
@@ -65,8 +102,9 @@ fn refuse(field: &str, why: &str) -> ProviderError {
 ///
 /// # Errors
 ///
-/// [`ProviderError::Unsupported`] naming the field when a neutral value has no OpenAI counterpart
-/// (a non-text `tool_result` block, or a `tool_use` block in a user message).
+/// [`ProviderError::Unsupported`] naming the field when the **transcript itself** is malformed for
+/// this wire (a `tool_use` block in a user message). A capability gap is not an error: a non-text
+/// `tool_result` block is carried as a text stand-in so the run can continue (#595).
 pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, ProviderError> {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -244,24 +282,18 @@ fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
             Value::String(s) => json!(s),
             Value::Array(items) => {
                 // An array of content blocks (#94): text blocks join into a string; a non-text block
-                // (an image/document from a Read) has no OpenAI `role:tool` counterpart and REFUSES by
-                // name — vision is out of scope for this adapter, and silently dropping it would lose
-                // the tool result the model needs.
+                // (an image/document from a Read) has no OpenAI `role:tool` counterpart, so it is
+                // replaced by a text STAND-IN (#595). Refusing here used to abort the whole run on
+                // a task the model could still solve by another route (OCR via a tool), which is a
+                // much worse outcome than the model reading why it got no image.
                 let mut joined = String::new();
                 for item in items {
                     match item.get("type").and_then(Value::as_str) {
                         Some("text") => joined.push_str(item["text"].as_str().unwrap_or_default()),
-                        Some(other) => {
-                            return Err(refuse(
-                                &format!("messages[].content[].tool_result.content[].{other}"),
-                                "a non-text tool_result block has no OpenAI `role:tool` \
-                             counterpart (vision/embeddings are out of scope for openai-compat)",
-                            ))
-                        }
-                        None => return Err(refuse(
-                            "messages[].content[].tool_result.content[]",
-                            "a tool_result block with no `type` cannot be mapped to a tool message",
-                        )),
+                        Some(other) => joined.push_str(&omitted_block_standin(other, item)),
+                        // A block with no `type` is still not fatal: say it was omitted and let the
+                        // model decide. Guessing would be worse than the omission itself.
+                        None => joined.push_str(&omitted_block_standin("content block", item)),
                     }
                 }
                 json!(joined)
@@ -1137,10 +1169,14 @@ mod tests {
     }
 
     #[test]
-    fn a_non_text_tool_result_refuses_by_name() {
-        // An image tool_result (#94) has no OpenAI `role:tool` counterpart: refuse, naming the field,
-        // rather than silently dropping the tool result the model needs.
-        let image = json!({ "type": "image", "source": { "type": "base64", "data": "AAAA" } });
+    fn a_non_text_tool_result_becomes_a_text_standin() {
+        // #595: an image tool_result (a Read of an image file) used to REFUSE, which aborted the
+        // whole run — on a TB2 task the model could still have solved via OCR. The block becomes a
+        // text stand-in instead, so the encoder succeeds and the model learns what it did not get.
+        let image = json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" },
+        });
         let request = Request {
             model: "m".into(),
             system: None,
@@ -1161,10 +1197,113 @@ mod tests {
             logprobs: false,
             top_logprobs: None,
         };
-        let err = encode_request("http://localhost", &request).unwrap_err();
-        let msg = err.to_string();
-        assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
-        assert!(msg.contains("image"), "must name the field, got: {msg}");
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let content = body["messages"][0]["content"]
+            .as_str()
+            .expect("the tool message carries a text string, not the block");
+        assert!(
+            content.contains("image omitted"),
+            "must say an image was omitted, got: {content}"
+        );
+        assert!(
+            content.contains("cannot receive images"),
+            "must tell the model this endpoint cannot take images so it can reroute, got: {content}"
+        );
+        assert!(
+            content.contains("image/png"),
+            "must name the observed media type, got: {content}"
+        );
+        assert!(
+            content.contains("4 bytes base64"),
+            "must report the payload size it actually has, got: {content}"
+        );
+        assert!(
+            !content.contains("AAAA"),
+            "the payload itself must not be carried into the text channel, got: {content}"
+        );
+    }
+
+    #[test]
+    fn a_mixed_tool_result_keeps_its_text_beside_the_standin() {
+        // The omission must not swallow the sibling text blocks: the tool result the model needs is
+        // still there, with the stand-in appended (#595).
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: json!([
+                        { "type": "text", "text": "read 2 files" },
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "AAAA",
+                            },
+                        },
+                        { "type": "text", "text": "done" },
+                    ]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert!(content.contains("read 2 files"), "text before must survive: {content}");
+        assert!(content.contains("done"), "text after must survive: {content}");
+        assert!(content.contains("image omitted"), "the stand-in must be present: {content}");
+    }
+
+    #[test]
+    fn a_document_tool_result_names_its_path() {
+        // A Read document block spells its payload differently (`file.filePath`/`file.base64`), and
+        // the stand-in must report whichever fields are actually there (#595).
+        let doc = json!({
+            "type": "document",
+            "file": { "filePath": "/w/d.pdf", "base64": "JVBER" },
+        });
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: json!([doc]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert!(content.contains("document omitted"), "got: {content}");
+        assert!(content.contains("path=/w/d.pdf"), "must name the path, got: {content}");
+        assert!(content.contains("5 bytes base64"), "must report the size, got: {content}");
     }
 
     #[test]
