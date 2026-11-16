@@ -21,6 +21,7 @@ Design notes that matter for the measurement:
 
 import json
 import os
+import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
@@ -122,28 +123,42 @@ FILLER = [
 ]
 
 
-def long_filler(i, chars):
+def long_filler(i, chars, salt=0):
     """One filler turn carrying roughly `chars` characters, built deterministically.
 
     The step through the pool is coprime with its length, so regenerating produces byte-identical
     files and the committed digest stays stable. Only the FIRST part is prefixed with the entry
     number, which keeps repeated filler turns from being trivially identical without making the
     text depend on the iteration order of anything unordered.
+
+    `salt` lets a SESSION vary its filler without disturbing `i`, which the harness requires to be
+    sequential. Measured 2026-11-14: `replaces.jsonl` held three sessions with ONE distinct body
+    (`text_sha 5c7dd27fa47b6804` x3), so every session was the same bytes.
+
+    WHAT THIS BUYS, MEASURED. A fixed stride through the 6-paragraph pool has only 6 distinct
+    orders, so an earlier salt produced **6 distinct bodies for 26 sessions** (measured
+    2026-11-14). Counting those as 26 independent trials would be pseudo-replication. The order is
+    now a SEEDED PERMUTATION per (session, turn): 6! x turn offsets, so 26 sessions give 26
+    distinct bodies, and regenerating is still byte-identical because the seed is derived from
+    `(salt, i)` and `random.Random(str)` seeding is stable across runs and Python versions.
     """
     per = max(len(p) + 1 for p in FILLER)
     reps = max(1, -(-chars // per))
-    # Offset the walk per turn so consecutive filler turns draw a different slice of the pool.
-    start = (i * 3) % len(FILLER)
-    parts = [FILLER[(start + k) % len(FILLER)] for k in range(reps)]
+    # Distinct per (session, turn), deterministic from the integer seed.
+    rng = random.Random(f"{salt}:{i}")
+    order = list(range(len(FILLER)))
+    rng.shuffle(order)
+    parts = [FILLER[order[k % len(FILLER)]] for k in range(reps)]
     parts[0] = f"Entry {i}: " + parts[0]
     return " ".join(parts)
 
 
-def filler_block(count, first_index, total_chars):
+def filler_block(count, first_index, total_chars, salt=0):
     """`count` filler turns whose text totals about `total_chars` characters."""
     each = total_chars // max(1, count)
     return [
-        {"i": first_index + n, "role": "user", "kind": "filler", "text": long_filler(first_index + n, each)}
+        {"i": first_index + n, "role": "user", "kind": "filler",
+         "text": long_filler(first_index + n, each, salt)}
         for n in range(count)
     ]
 
@@ -223,7 +238,7 @@ def gate_session(idx):
     # probe could answer without recall (`inject=0`) and the control sat at 1.000. Spreading the
     # same ~56k characters over more turns pushes the fold's cut well past the needle and its echo
     # while keeping total prefill cost where it was.
-    turns.extend(filler_block(6, 2, TARGET_FILLER_CHARS))
+    turns.extend(filler_block(6, 2, TARGET_FILLER_CHARS, idx))
     turns.append({"i": 8, "role": "user", "kind": "probe",
                   "text": "How many bricks does the kiln hold? Answer with the count only if this "
                           "session states it; if it does not, say you do not have that detail."})
@@ -324,7 +339,10 @@ def replaces_session(idx):
     # Same two-turn structure as `gate_session`: turn count dominates cost, and the write turns
     # must fall outside the verbatim tail for recall to be exercised at all.
     # SIX filler turns, not two: message COUNT is the lever, and the dry run above shows why.
-    turns.extend(filler_block(6, 3, TARGET_FILLER_CHARS))
+    # `idx` salts the filler so each session is a DISTINCT trial. Without it every session in the
+    # corpus is the same bytes (three sessions, one body, measured 2026-11-14), and a paired test
+    # over pseudo-replicates has effective n=1 however many rows it reports.
+    turns.extend(filler_block(6, 3, TARGET_FILLER_CHARS, idx))
     probe_turn = len(turns)
     turns.append({"i": probe_turn, "role": "user", "kind": "probe",
                   "text": "Which TCP port does the staging gateway listen on? State one port and "
@@ -361,20 +379,32 @@ def replaces_session(idx):
     return record
 
 
-def write(name, records):
-    path = os.path.join(FIXTURES, name)
-    os.makedirs(FIXTURES, exist_ok=True)
+def write(name, records, out_dir=None):
+    out_dir = out_dir or FIXTURES
+    path = os.path.join(out_dir, name)
+    os.makedirs(out_dir, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
     print(f"wrote {path} ({len(records)} record(s))")
 
 
-def main():
-    # Three sessions per arm-set: enough for a paired comparison to have a chance of separating
-    # arms without making a 60s-per-turn model the bottleneck.
-    write("sufficiency-gate.jsonl", [gate_session(i) for i in (1, 2, 3)])
-    write("replaces.jsonl", [replaces_session(i) for i in (1, 2, 3)])
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # The COMMITTED corpora stay at 3 sessions: they are reviewable, and they are what the
+    # dry-run proof uses. A full A/B needs the n the power analysis justifies (#456: n=26 for
+    # 90% power), and generating that into the repo would commit ~1.5 MB of filler. So the
+    # session count is a flag: default 3, override for a run.
+    ap.add_argument("--sessions", type=int, default=3,
+                    help="sessions per corpus (default 3; the committed count)")
+    ap.add_argument("--out-dir", default=FIXTURES, help="where to write (default fixtures/)")
+    args = ap.parse_args(argv)
+    if args.sessions < 1:
+        ap.error("--sessions must be >= 1")
+    idx = range(1, args.sessions + 1)
+    write("sufficiency-gate.jsonl", [gate_session(i) for i in idx], args.out_dir)
+    write("replaces.jsonl", [replaces_session(i) for i in idx], args.out_dir)
     # The single-session DRY fixtures are generated here too, and that is a correctness point, not
     # tidiness. They were originally written by a one-off script, so this generator did not own
     # them: after the #549 fixture was redesigned the dry file kept the OLD six-turn shape and the
