@@ -8475,7 +8475,11 @@ mod tests {
             .expect("the retry answers");
 
         let requests = provider.requests();
-        assert_eq!(requests.len(), 2, "exactly the first call and its one retry");
+        assert_eq!(
+            requests.len(),
+            2,
+            "exactly the first call and its one retry"
+        );
         assert_eq!(
             requests[0].max_tokens,
             AgentConfig::DEFAULT_MAX_TOKENS,
