@@ -1,7 +1,7 @@
 # Spec: the live status row — the verb always, numbers only after 30 s (#295/U2)
 
 **Area:** `area::tui` · **Issue:** #295 (row U2) · **Status:** Jack design, witnessed by renderer
-tests (no reference observation, no capture chain, for this row)
+tests and one real-pty gate (no reference observation, no capture chain, for this row)
 **Observed build:** — none. The thresholds are **relayed** from the predecessor's status row as
 reported on #295 (note 14874, 2026-10-23); the reference CLI was not launched to re-measure them.
 **Anchor:** every `path:line` is declared at **`9852bbce`** (`origin/main` when this page was written).
@@ -68,7 +68,8 @@ never held together (`:6749-6751`).
 
 ## 5. What is graded, and where
 
-All at the renderer seam, in `crates/jack-tui/src/status.rs`:
+**Two seams.** The rules themselves are graded at the renderer seam, in
+`crates/jack-tui/src/status.rs`:
 
 - `working_row_is_the_verb_alone_before_thirty_seconds` (`:880`)
 - `working_row_adds_elapsed_and_tokens_after_thirty_seconds` (`:904`)
@@ -77,6 +78,20 @@ All at the renderer seam, in `crates/jack-tui/src/status.rs`:
 - `working_row_draws_no_token_count_before_usage` (`:1060`) — the omission rule of §2
 - `working_row_names_the_subagent_and_its_tool_count` (`:1030`)
 - `working_row_paints_the_context_percentage_only_when_known` (`:1126`)
+
+And **one half of the reveal rule drawn by the shipped binary**, at the real-pty seam:
+`gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input`
+(`crates/jack-cli/tests/tui_pty.rs:3802`) carries a `#295/U2` witness at `:3907`. The turn it drives
+provably never answers, so the grid is a LIVE running frame (the settled row a capture chain can
+reach is exactly what it avoids), and it grades the **negative** half — while the turn is young the
+row carries the verb and no `<elapsed>` / `<tokens>` suffix. The `assert!`s are at `:3896-3905`.
+
+Two limits on that gate, so it is not read as more than it is. It is **time-safe by measurement, not
+assertion**: if more than `ELAPSED_REVEAL_MS` passed before the row was read, the suffix would be
+*correctly* present, so the test records an explicit `295-U2: PARTIAL` witness and asserts only the
+always-true half rather than letting an expired measurement read as a passed rule (`:3912-3919`).
+And it cannot grade the **positive** half — the row actually gaining the numbers after 30 s — because
+that would need a turn held open past the reveal.
 
 ## 6. Non-coverage
 
