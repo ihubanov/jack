@@ -277,30 +277,29 @@ fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
         unreachable!("tool_result_message called with a non-tool-result block")
     };
 
-    let content =
-        match content {
-            Value::String(s) => json!(s),
-            Value::Array(items) => {
-                // An array of content blocks (#94): text blocks join into a string; a non-text block
-                // (an image/document from a Read) has no OpenAI `role:tool` counterpart, so it is
-                // replaced by a text STAND-IN (#595). Refusing here used to abort the whole run on
-                // a task the model could still solve by another route (OCR via a tool), which is a
-                // much worse outcome than the model reading why it got no image.
-                let mut joined = String::new();
-                for item in items {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("text") => joined.push_str(item["text"].as_str().unwrap_or_default()),
-                        Some(other) => joined.push_str(&omitted_block_standin(other, item)),
-                        // A block with no `type` is still not fatal: say it was omitted and let the
-                        // model decide. Guessing would be worse than the omission itself.
-                        None => joined.push_str(&omitted_block_standin("content block", item)),
-                    }
+    let content = match content {
+        Value::String(s) => json!(s),
+        Value::Array(items) => {
+            // An array of content blocks (#94): text blocks join into a string; a non-text block
+            // (an image/document from a Read) has no OpenAI `role:tool` counterpart, so it is
+            // replaced by a text STAND-IN (#595). Refusing here used to abort the whole run on
+            // a task the model could still solve by another route (OCR via a tool), which is a
+            // much worse outcome than the model reading why it got no image.
+            let mut joined = String::new();
+            for item in items {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => joined.push_str(item["text"].as_str().unwrap_or_default()),
+                    Some(other) => joined.push_str(&omitted_block_standin(other, item)),
+                    // A block with no `type` is still not fatal: say it was omitted and let the
+                    // model decide. Guessing would be worse than the omission itself.
+                    None => joined.push_str(&omitted_block_standin("content block", item)),
                 }
-                json!(joined)
             }
-            // A bare non-string, non-array scalar: stringify it (never drop).
-            other => json!(other.to_string()),
-        };
+            json!(joined)
+        }
+        // A bare non-string, non-array scalar: stringify it (never drop).
+        other => json!(other.to_string()),
+    };
 
     Ok(json!({
         "role": "tool",
@@ -1264,9 +1263,18 @@ mod tests {
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
                 .unwrap();
         let content = body["messages"][0]["content"].as_str().unwrap_or_default();
-        assert!(content.contains("read 2 files"), "text before must survive: {content}");
-        assert!(content.contains("done"), "text after must survive: {content}");
-        assert!(content.contains("image omitted"), "the stand-in must be present: {content}");
+        assert!(
+            content.contains("read 2 files"),
+            "text before must survive: {content}"
+        );
+        assert!(
+            content.contains("done"),
+            "text after must survive: {content}"
+        );
+        assert!(
+            content.contains("image omitted"),
+            "the stand-in must be present: {content}"
+        );
     }
 
     #[test]
@@ -1302,8 +1310,14 @@ mod tests {
                 .unwrap();
         let content = body["messages"][0]["content"].as_str().unwrap_or_default();
         assert!(content.contains("document omitted"), "got: {content}");
-        assert!(content.contains("path=/w/d.pdf"), "must name the path, got: {content}");
-        assert!(content.contains("5 bytes base64"), "must report the size, got: {content}");
+        assert!(
+            content.contains("path=/w/d.pdf"),
+            "must name the path, got: {content}"
+        );
+        assert!(
+            content.contains("5 bytes base64"),
+            "must report the size, got: {content}"
+        );
     }
 
     #[test]
