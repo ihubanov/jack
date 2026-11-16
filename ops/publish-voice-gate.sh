@@ -60,6 +60,22 @@
 # conformance/** — those are excluded from the export (#242 A) and are EVIDENCE, never a place to
 # edit green.
 #
+# SCAN SCOPE IS THE PUBLISHED SET, NOT THE DIRECTORY (#588). In a GIT work tree the content and
+# path-name axes read `git ls-files` — TRACKED files only. The gate used to `grep -r .` / `find .`
+# across the whole directory, so a lane running it on its own worktree dragged the untracked
+# `target/` (1.7 GB here, and `-a` reads binaries) through grep and held the result in a bash
+# variable: the kernel logged `Killed process (bash) total-vm:6779808kB, anon-rss:5157732kB` and
+# the lane's 5 GB cap took the whole lane with it. A non-git tree (the EXPORT, which
+# ops/publish-export.sh builds from `git archive`, so it is already the published set) keeps the
+# `find` walk; that is the only path the self-test's synthetic trees ever took. Hits now stream to
+# a scratch FILE and `judge` reads it, so no hit list is ever materialised in a variable.
+# Two bounded-output guards back this up: a file above VOICE_MAX_BYTES (8 MiB; the largest real
+# source file in this repo is under 1 MiB) is scanned for its FIRST match only (`-m1 -o`), because
+# a binary blob with no newlines makes grep emit one enormous "line" and THAT was the memory
+# spike. Such a hit reports the matched token rather than the full line text, so it can be reported
+# but not pinned — deliberate: an 8 MiB file is not a hand-written source line, and a silent skip
+# would GREEN a leak to save memory, which is the trade this gate exists to refuse.
+#
 # Exit: 0 GREEN; 1 RED; 2 usage/precondition error (never a vacuous pass).
 set -euo pipefail
 
@@ -169,6 +185,9 @@ has_hits() {
 # `vendor-neutral prose` GREEN control so a later lane cannot add it silently.
 DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas|(^|[^[:alnum:]_-])port[[:space:]]+of|(^|[^[:alnum:]_-])ported[[:space:]]+from|(^|[^[:alnum:]_-])clone[[:space:]]+of|drop[ _-]in|compatible[[:space:]]+with|rewrite[[:space:]]+of|rewritten[[:space:]]+from|(observed|captured|pinned|running)[[:space:]_-]+reference|reference[[:space:]_+-]+(cli|implementation|behaviou?r|schema|mapping|contract|scaffold|definition|output|request|agent|client)'
 
+# #588 — a file above this size is scanned for its FIRST match only (see the SCOPE note above).
+VOICE_MAX_BYTES=8388608
+
 # ---------------------------------------------------------------------------------------------
 # allow_rows : print `<path><TAB><exact full line text><TAB><reason>` for every pin (#431).
 #
@@ -253,18 +272,60 @@ generated_guard() {
 # every PATH whose NAME matches the denylist. A vendor token in a FILENAME is a MENTION in the
 # public repo (it shows in the GitHub file tree) even when the contents are clean — and the content
 # grep cannot see it, because `grep -r` matches line CONTENT, not names.
-scan_tree() {
-  local tree="$1"
-  # -a (NOT -I): a BINARY blob whose NAME carries no token is a leak that a text-only scan misses
-  # (#245). The path-NAME axis below stays distinct — it is a `find`+grep on names, not content.
-  ( cd "$tree" && grep -rnaE -i -- "$DENY" . 2>/dev/null ) \
-    | sed 's|^\./||' | LC_ALL=C sort || true
+scan_tree() {  # $1 = tree ; $2 (optional) = file to receive the hits
+  local tree="$1" out="${2:-}"
+  [ -n "$out" ] || out="$(mktemp)"
+  : > "$out"
+  local list; list="$(mktemp)"
+  local sm="$list.small" bg="$list.big"
+  : > "$sm"; : > "$bg"
+
+  # THE FILE LIST (#588). A git work tree is asked for its TRACKED files only, so the untracked
+  # `target/` (1.7 GB in a real lane worktree) is never walked. `git ls-files` is cwd-relative and
+  # must run AT the tree root; `--is-inside-work-tree` — not a `.git` existence probe — is the
+  # right question, because a subdirectory of a repo has no `.git` of its own while the EXPORT tree
+  # (a bare dir `git archive` piped into tar made) is not a repo at all. The non-git fallback keeps
+  # `find`, which is correct there: the export IS the published set, and every self-test tree is
+  # synthetic and not a repo.
+  if ( cd "$tree" && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] ); then
+    ( cd "$tree" && git ls-files 2>/dev/null ) > "$list"
+  else
+    ( cd "$tree" && find . -type f -print 2>/dev/null ) | sed 's|^\./||' > "$list"
+  fi
+
+  # SIZE SPLIT. A file above VOICE_MAX_BYTES is scanned for its FIRST match only: a blob with no
+  # newlines makes grep emit one enormous "line" and that, not the walk, was the other half of the
+  # memory spike. Batched `stat` (one process per 200 files) rather than a stat per file in a loop.
+  # It runs AT THE TREE: the list holds tree-relative paths, so a stat from the caller's CWD would
+  # resolve them against the wrong root and silently empty the scan.
+  ( cd "$tree" && xargs -r -d '\n' -a "$list" -n 200 stat -c "%s"$'\t'"%n" -- 2>/dev/null ) \
+    | awk -F'\t' -v cap="$VOICE_MAX_BYTES" -v sm="$sm" -v bg="$bg" '
+        { if ($1 + 0 > cap) print $2 > bg; else print $2 > sm }' || true
+
+  # CONTENT axis. -a (NOT -I): a BINARY blob is a leak a text-only scan misses (#245), and that
+  # still holds for a TRACKED binary — which is exactly the case #245 pins. BATCHED (`-n 256`) so
+  # no single grep accumulates a whole tree's output, and file-backed so nothing lands in a bash
+  # variable. `-H` is explicit: a one-file batch would otherwise print `line:content` with no path
+  # and judge, which keys on the path, would see a hit it cannot excuse or report.
+  if [ -s "$sm" ]; then
+    ( cd "$tree" && xargs -r -d '\n' -a "$sm" -n 256 \
+        grep -naH -i -E -e "$DENY" -- 2>/dev/null ) >> "$out" || true
+  fi
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    ( cd "$tree" && grep -naH -i -E -m1 -o -e "$DENY" -- "$p" 2>/dev/null ) >> "$out" || true
+  done < "$bg"
+
   # path-name hits: never excusable by the file:line allowlist (you RENAME or EXCLUDE a path, you
   # do not allowlist it) — emitted as `<path>:0:<reason>` so `judge` reports them as survivors.
-  ( cd "$tree" && find . -type f -print 2>/dev/null ) \
-    | sed 's|^\./||' \
-    | grep -iE -- "$DENY" \
-    | sed 's|$|:0:path-name matches the vendor denylist|' || true
+  grep -iE -e "$DENY" "$list" 2>/dev/null \
+    | sed 's|$|:0:path-name matches the vendor denylist|' >> "$out" || true
+
+  rm -f "$list" "$sm" "$bg"
+  LC_ALL=C sort -o "$out" "$out" 2>/dev/null || true
+  [ -n "${2:-}" ] || cat "$out"
+  [ -n "${2:-}" ] || rm -f "$out"
 }
 
 # scan_history <repo> [rev] : "commit:path:line:content" over every commit reachable from rev, plus
@@ -830,8 +891,57 @@ do_self_test() {
   if out="$(run "$or")"; then ok "orphan control: restored tree and allowlist -> GREEN again"
   else bad "orphan control: expected GREEN after the planted pins were removed, got: $out"; fi
 
+  # --- #588: the scan reads the PUBLISHED set, not whatever sits in the directory. On a lane
+  # worktree the old `grep -r`/`find` walk read the untracked 1.7 GB `target/` into bash memory and
+  # the kernel logged `Killed process … total-vm:6779808kB, anon-rss:5157732kB`. THIS CASE IS THE
+  # WITNESS and it FAILS on the pre-#588 gate (verified against `git show HEAD:…` before the fix):
+  # an untracked blob under `target/` carrying a deny token must not be scanned. It carries its own
+  # TRACKED control directly below, so it cannot pass by the gate having stopped reading binaries
+  # altogether — a silent `-I` would satisfy the first half and fail the second. ---
+  local gh="$tmp/ghost"; mkdir -p "$gh/src" "$gh/target"; git -C "$gh" init -q
+  printf 'pub fn clean() {}\n' > "$gh/src/lib.rs"
+  git -C "$gh" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$gh" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm init
+  # a genuinely LARGE untracked binary with NO newline: the exact shape that made the old walk hold
+  # a whole-file "line" in a bash variable (measured on a 172 MB target/: 120,744 kB peak RSS
+  # pre-fix, 8,824 kB after). It carries a deny token, so a content scan WOULD find it — the point
+  # is that the file is never read at all.
+  { head -c 3000000 /dev/zero 2>/dev/null | tr '\0' 'Q'; printf '\nbeast\0blob\n'; } > "$gh/target/blob.bin"
+  # Capture to a FILE, never a variable: the hit line of a no-newline blob is megabytes long, and
+  # `printf '%s' "$out" | grep -q` SIGPIPEs on it — under `set -o pipefail` that returns 141 and a
+  # correct RED would be scored as a wrong-reason failure. (A command substitution would also drop
+  # the NUL byte and warn.) Reading from a file has neither problem.
+  local gout="$tmp/ghost.out"
+  if "$GATE" "$gh" > "$gout" 2>&1; then
+    ok "#588: an UNTRACKED blob under target/ is NOT scanned -> GREEN (tracked set only, no walk)"
+  else
+    bad "#588: the gate walked the UNTRACKED target/ blob and went RED — the directory walk is back: $(head -c 300 "$gout")"
+  fi
+  # the TRACKED control: a small binary (one NUL byte still needs -a) is committed and must RED.
+  # The fix NARROWS the walk to tracked files; it must not stop reading binaries (#245's -a).
+  rm -f "$gh/target/blob.bin"
+  printf 'beast\0blob\n' > "$gh/target/blob.bin"
+  git -C "$gh" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$gh" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two
+  if "$GATE" "$gh" > "$gout" 2>&1; then
+    bad "#588: a TRACKED binary blob carrying a deny token went GREEN — scope the walk, do not drop -a"
+  elif grep -q 'target/blob.bin:' "$gout"; then
+    ok "#588: the SAME blob once TRACKED is still RED (#245 -a survives the scope change)"
+  else bad "#588: tracked-binary RED for the WRONG reason: $(head -c 300 "$gout")"; fi
+
+  # ...and the LARGE-FILE branch: a file over VOICE_MAX_BYTES is still RED (first match only). The
+  # cap bounds a hit's OUTPUT; it must never SKIP the file, because a silent skip greens a leak.
+  local gl="$tmp/ghostlarge"; mkdir -p "$gl"
+  head -c 8500000 /dev/zero | tr '\0' 'x' > "$gl/big.bin"; printf '\nbeast\n' >> "$gl/big.bin"
+  if out="$("$GATE" "$gl" 2>&1)"; then
+    bad "#588: a file over VOICE_MAX_BYTES was SKIPPED and the gate went GREEN: $out"
+  elif printf '%s' "$out" | grep -q 'big.bin:'; then
+    ok "#588: a file above VOICE_MAX_BYTES is still scanned (first match only) -> RED, never skipped"
+  else bad "#588: large-file RED for the WRONG reason: $out"; fi
+  rm -rf "$gl"
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls)."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNPINNED path RED; at the pinned exact path+text (even with colons in the content) GREEN; the SAME pinned text MOVED to another line GREEN (#431: no line numbers); 'beast' prose/content RED; a vendor token in a FILENAME RED; a CHANGED line RED as an unlisted hit AND its old pin RED as ORPHANED; a NEW denylisted line in a pinned file RED; a DUPLICATE of the pinned text RED with one pin and GREEN with a second pin (one pin per occurrence); --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; a pinned path+text is excused in --history in EVERY commit that carries it; a CHANGED line in a later commit RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; #314: a pin resolving into /generated/ RED, a pin that only LOOKS generated but resolves out GREEN, an allowlisted file whose header says generated RED, and the restored allowlist GREEN; the copy is exercised; #276/#431: a pin whose present text carries NO denylist token REDs as ORPHANED, a pin whose text is ABSENT from the file REDs as ORPHANED, two pins for ONE occurrence RED as ORPHANED, and the restored tree is GREEN (planted controls); #588: an UNTRACKED blob under target/ is NOT scanned (GREEN, the walk is the tracked set), the SAME blob once TRACKED is still RED, and a file above the size cap is still scanned rather than skipped."
   echo "SELF-TEST PASS (+#242 bare noun): the ARTICLE-LESS reveal — 'observed reference', 'captured reference', 'pinned_reference_request', 'running-reference spawn', and 'reference <cli|implementation|behaviour|schema|mapping|contract|scaffold|definition|output|request|agent|client>' — all RED, which 'the reference' alone let through GREEN; and the false-positive classes stay GREEN: 'for reference only', 'cross-reference', 'Reference the issue', 'reference-counted', 'dereference', 'Arc<T>'/'Rc<T>'/'&T' references, the 'reference_' test-name identifiers (_bytes, _parser, _reports, _key_set, _shape, _probe), and vendor-neutral supplier prose (bare 'vendor' is deliberately NOT a term — the header records the three evidenced senses that keep it out)."
   exit 0
 }
@@ -857,23 +967,28 @@ case "${1:-}" in
 esac
 
 orphans=""
+# #588: the hit list lives in a FILE, never in a bash variable. A variable was where the 1.7 GB
+# `target/` walk ended up (`bash` at anon-rss 5.16 GB, then the lane's own cap killed it). `judge`
+# already reads stdin, so it is fed by redirection instead of `printf`.
+HITFILE="$(mktemp)"; trap 'rm -f "${HITFILE:-}"' EXIT
 if [ "$MODE" = history ]; then
-  hits="$(scan_history "$HISTORY" "$REV")"
+  scan_history "$HISTORY" "$REV" > "$HITFILE" || true
 else
   TREE="${1:-}"
   if [ -z "$TREE" ]; then
-    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"; rm -f "${HITFILE:-}"' EXIT
     "$HERE/publish-export.sh" "$tmp" >/dev/null || refuse "fresh export failed"
     TREE="$tmp"
   fi
   [ -d "$TREE" ] || refuse "not a directory: $TREE"
-  hits="$(scan_tree "$TREE")"
+  scan_tree "$TREE" "$HITFILE" || true
   # #276/#431: a pin that no longer excuses a hit is a stale standing excuse — judge it too.
+  # This list is bounded by the allowlist (tens of lines), so a variable is safe here.
   orphans="$(orphan_pins "$TREE")"
 fi
 
 if [ "$MODE" = list ]; then
-  [ -n "$hits" ] && printf '%s\n' "$hits" || echo "(no denylist hits)"
+  [ -s "$HITFILE" ] && cat "$HITFILE" || echo "(no denylist hits)"
   if has_hits "$orphans"; then
     echo "publish-voice-gate: $(printf '%s\n' "$orphans" | grep -c .) ORPHANED allowlist pin(s) — pinned exact line text absent, tokenless, or pinned more times than it occurs (excuses nothing):" >&2
     printf '  %s\n' "$orphans" >&2
@@ -881,12 +996,17 @@ if [ "$MODE" = list ]; then
   exit 0
 fi
 
-survivors="$(printf '%s\n' "$hits" | judge "$MODE")"
+SURVFILE="$(mktemp)"; trap 'rm -f "${HITFILE:-}" "${SURVFILE:-}"' EXIT
+judge "$MODE" < "$HITFILE" > "$SURVFILE" || true
 red=0
-if has_hits "$survivors"; then
-  n="$(printf '%s\n' "$survivors" | grep -c .)"
+# File-backed on purpose (#588): `has_hits "$(cat …)"` would pull the whole survivor list back into
+# a bash variable, which is the very allocation this change removes. `grep -q '[^[:space:]]'` on the
+# FILE gives the same answer has_hits gives for a string — one non-whitespace byte anywhere means
+# HITS — without materialising it. (No `printf | grep -q` here: under pipefail that SIGPIPEs.)
+if grep -q '[^[:space:]]' "$SURVFILE" 2>/dev/null; then
+  n="$(grep -c . "$SURVFILE" || true)"
   echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
-  printf '  %s\n' "$survivors" >&2
+  sed 's|^|  |' "$SURVFILE" >&2
   echo "  (allowlist: $ALLOW — exact path + exact line text only)" >&2
   red=1
 fi
