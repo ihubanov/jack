@@ -843,3 +843,46 @@ fn a_malformed_session_verb_is_refused_without_writing() {
     assert!(!out.status.success(), "`session list extra` must fail");
     assert!(!home.exists(), "a usage error imports nothing");
 }
+
+/// #587: the operator's real source is the RENAMED layout, not only the official name. `detect`
+/// must find it under `$HOME` and SAY which layout it used, so the operator can tell which install
+/// is being read.
+///
+/// Driven on a SYNTHETIC home (never a live install): the bare-named default is what #587 changed,
+/// so this is the one case that cannot use `--root` — `HOME` is pointed at the scratch root instead.
+#[test]
+fn detect_finds_the_renamed_layout_and_names_it() {
+    let scratch = Scratch::new("renamed-layout");
+    let home = scratch.path.join("home");
+    fs::create_dir_all(&home).expect("home");
+    let src = home.join(".claude-local");
+    fs::create_dir_all(&src).expect("renamed source");
+    source_tree(&src);
+
+    let before_src = fingerprint(&src);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.arg("takeover").arg("detect");
+    cmd.env("JACK_CONFIG_DIR", scratch.path.join("jackhome"));
+    cmd.env("HOME", &home);
+    // The env override would win over the probe; clear it so the default arm is what runs.
+    cmd.env_remove("CLAUDE_CONFIG_DIR");
+    cmd.current_dir(&scratch.path);
+    let out = cmd.output().expect("run jack");
+    assert!(out.status.success(), "detect exits 0: {}", stderr_of(&out));
+
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("the renamed layout"),
+        "detect must say WHICH layout it read:\n{text}"
+    );
+    assert!(
+        text.contains(src.to_str().unwrap()),
+        "detect must report the renamed source path:\n{text}"
+    );
+    // §4 still holds on the new path: discovering it must not touch it.
+    assert_eq!(
+        before_src,
+        fingerprint(&src),
+        "detect must not touch the source"
+    );
+}

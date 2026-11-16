@@ -120,7 +120,52 @@ would need a capture showing it is needed, and none is cited here. Adding one is
 > **AWAITING OPERATOR** — whether any command beyond `/help` and `/effort` belongs on the day-one
 > list. (Some are plainly Jack's own to decide, e.g. whether Jack ships an `/mcp` picker at all.)
 
-**AWAITING OPERATOR** — the day-one **set** itself, since it is the operator's product call.
+**Settled for `/takeover` (operator ruling 2026-11-16, #587).** `/takeover` joins the list. The
+ruling is explicit — the operator wants it *in-session*, not only as the `jack takeover` subcommand —
+so the reason is the operator's, not a capture. The command is Jack's own surface with no upstream
+equivalent to copy, which is why it does not need a parity capture to exist: it is a new way IN to an
+importer Jack already ships.
+
+> **AWAITING OPERATOR** — the day-one **set** itself, since it is the operator's product call. This
+> marker still stands for every command OTHER than `/help`, `/effort` and `/takeover`.
+
+### 6.1 `/takeover` — an acting command that runs the CLI's own importer
+
+`/takeover [args]` ACTS. It runs the shipped importer in-process and prints its output into the
+transcript, so the operator need not leave the session to recon or to import. It does **not** expand
+into a turn and does **not** route the work through the `session-takeover` sub-agent: an earlier
+draft of this section proposed that, and it was wrong for a reason worth recording — expansion asks
+the model to do what the binary can already do, costs a turn and a token budget to do it, and lets a
+proxy decide whether the importer's guarantees were honoured. Running the import directly makes the
+guarantees structural instead of advisory.
+
+Three consequences worth stating, because they are the design, not accidents:
+
+- **It is in the ONE registry** (`jack_tui::slash_menu::COMMANDS`), so the menu, `/help` and the
+  interception table offer it from one source (#512) — there is no second list to drift.
+- **The importer is not re-implemented.** The `takeover` verbs write through one seam
+  (`takeover::Streams`); the CLI installs the stdio arm and `/takeover` installs a capture arm, so
+  the strings on screen are produced by the same code that prints them to a terminal. There is no
+  second rendering to drift and no stdout-versus-screen problem to solve twice.
+- **The grammar is the CLI's own.** The words are parsed by clap through `slash::parse_takeover`
+  into the same `TakeoverArgs` the `jack takeover` subcommand takes, so `/takeover` accepts exactly
+  what the CLI accepts and refuses exactly what it refuses — including clap's own refusal of
+  `--project-only --global-only` together. A second hand-written parser is what would let the two
+  surfaces disagree.
+
+The verbs are the CLI's own: `detect`, `config [--project-only|--global-only]`, and
+`session <uuid|latest|list|info>`, plus `--dry-run`, `--force` and `--root DIR`. A bare `/takeover`
+means `detect` (spec §3.2 makes recon the always-first command, and it is the safe read-only one);
+the CLI still requires an explicit verb. A `session` import ends by offering to resume the imported
+session, exactly as the CLI's resume line does.
+
+**Streams keep their meaning.** Rows land as a notice; a run that would have exited non-zero lands
+as an error, so a failure is never rendered as a quiet result. A usage error is shown with clap's own
+rendering, which names the offending word.
+
+> **AWAITING OPERATOR** — #589 extends this section's listing surface: session names in the listing,
+> human sizes and dates, no dead-end `… N more`, and an interactive picker whose keys are shared by
+> `jack takeover session` and `/takeover session`. That is the next change, not this one.
 
 ---
 

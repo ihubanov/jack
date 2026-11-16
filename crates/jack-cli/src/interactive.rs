@@ -2378,6 +2378,49 @@ pub async fn run_interactive(
                                     }
                                 }
                             }
+                            // #587: the importer as a slash command. It ACTS — it runs the SAME
+                            // `takeover` code the CLI runs, with its streams captured instead of
+                            // written to the terminal — so `/takeover detect` and
+                            // `jack takeover detect` are one rendering, not two. Parsing goes
+                            // through clap (`slash::parse_takeover`), so the verbs, flags and
+                            // their conflicts are the CLI's own grammar rather than a second one
+                            // that could accept what the binary refuses.
+                            //
+                            // Unlike `/help`, this arm does its own rendering: a real run can emit
+                            // many lines and can fail, so it emits the text itself and returns
+                            // `None` rather than handing a `Some(String)` back to the reply path.
+                            "takeover" => {
+                                let rest = cmd.trim_start();
+                                let args = rest[word.len()..].trim();
+                                match crate::slash::parse_takeover(args) {
+                                    Ok(parsed) => {
+                                        let captured = crate::takeover::capture(&parsed);
+                                        let text = captured.transcript();
+                                        if captured.failed {
+                                            ui.emit(UiEvent::Error {
+                                                message: if text.is_empty() {
+                                                    "/takeover failed".to_string()
+                                                } else {
+                                                    text
+                                                },
+                                            })
+                                            .await;
+                                        } else if !text.is_empty() {
+                                            ui.emit(UiEvent::Notice {
+                                                level: jack_tui::NoticeLevel::Info,
+                                                message: text,
+                                            })
+                                            .await;
+                                        }
+                                    }
+                                    // A usage error is the operator's to fix, so it is shown
+                                    // verbatim — the clap rendering names the offending word.
+                                    Err(rendered) => {
+                                        ui.emit(UiEvent::Error { message: rendered }).await;
+                                    }
+                                }
+                                None
+                            }
                             _ => {
                                 ui.emit(UiEvent::Error {
                                     message: format!(

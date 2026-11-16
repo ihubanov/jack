@@ -49,6 +49,13 @@ pub const COMMANDS: &[Command] = &[
         name: "/rewind",
         description: "restore the files of an earlier turn",
     },
+    // #587: the importer as a slash command, so the operator need not leave the session. It ACTS
+    // — it runs the same `takeover` code the CLI runs, with its two streams captured instead of
+    // written — so the verbs and flags are the CLI's own clap grammar rather than a second one.
+    Command {
+        name: "/takeover",
+        description: "import agents, skills and sessions from an upstream install",
+    },
     Command {
         name: "/quit",
         description: "end the session",
