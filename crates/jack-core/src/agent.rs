@@ -3512,23 +3512,19 @@ impl Agent {
                         if let Some(obs) = observer {
                             obs.notice("the reply came back in another language — regenerating it");
                         }
-                        // The reply is never pushed, so `messages` still ends on a user turn;
-                        // merge the steer into it rather than emit two consecutive user messages
-                        // (the same shape the other retries use).
-                        let instruction = ContentBlock::Text {
-                            text: crate::language_guard::REDO_STEER.to_string(),
-                        };
-                        match messages.last_mut() {
-                            Some(last) if last.role == Role::User => {
-                                last.content.push(instruction);
-                            }
-                            _ => messages.push(Message {
-                                role: Role::User,
-                                content: vec![instruction],
-                                // Harness feedback, never the user's words (#228).
-                                is_meta: true,
-                            }),
-                        }
+                        // Harness feedback, never the user's own words (#228): a SEPARATE meta
+                        // message, not merged into the user's turn. Merging would be the more
+                        // obvious shape (it avoids two adjacent user messages), but `REDO_STEER`
+                        // is English: folded into a Chinese user's turn it would enter the very
+                        // baseline `user_text` uses, so the next English reply would look
+                        // same-script and be skipped — the guard defeating itself.
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: crate::language_guard::REDO_STEER.to_string(),
+                            }],
+                            is_meta: true,
+                        });
                         continue;
                     }
                     if verdict == crate::language_guard::Verdict::Mismatch {
@@ -12165,9 +12161,12 @@ mod tests {
             .await
             .unwrap();
 
+        // Only the assistant's answer, not the user's own prompt, which is also a text block in
+        // the transcript.
         let shown = result
             .messages
             .iter()
+            .filter(|m| m.role == Role::Assistant)
             .flat_map(|m| &m.content)
             .filter_map(|b| match b {
                 ContentBlock::Text { text } => Some(text.as_str()),
@@ -12216,9 +12215,11 @@ mod tests {
             .await
             .unwrap();
 
+        // Only the assistant's answer; the user's own English prompt is a text block too.
         let shown = result
             .messages
             .iter()
+            .filter(|m| m.role == Role::Assistant)
             .flat_map(|m| &m.content)
             .filter_map(|b| match b {
                 ContentBlock::Text { text } => Some(text.as_str()),

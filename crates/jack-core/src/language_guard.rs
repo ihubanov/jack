@@ -176,7 +176,15 @@ fn script_of(ch: char) -> char {
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D => 'K',
         // Hangul syllables, Jamo, and compatibility Jamo — Korean.
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 'G',
-        // Everything else, Latin and Cyrillic and Greek alike.
+        // Cyrillic — deliberately NOT folded into Latin. Both are widely used, and a Latin-script
+        // user answered in Cyrillic (or the reverse) is exactly the drift this guard exists to
+        // catch; folding them together made `same_script` answer "yes" and skip Hunch entirely,
+        // which contradicted the intent of leaving Bulgarian-vs-Russian to the judge.
+        0x0400..=0x04FF | 0x0500..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 'C',
+        // Greek — its own class for the same reason: a Greek reply to a Latin user is a drift, and
+        // it must reach the judge rather than be counted as "the same script".
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => 'D',
+        // Everything else, Latin above all.
         _ => 'L',
     }
 }
@@ -347,6 +355,8 @@ pub fn marker(script: char) -> String {
         'H' => "Chinese",
         'K' => "Japanese",
         'G' => "Korean",
+        'C' => "Cyrillic",
+        'D' => "Greek",
         _ => "a non-session language",
     };
     format!("[language guard: reply was in {name}]")
@@ -415,8 +425,8 @@ mod tests {
 
     #[test]
     fn a_bulgarian_user_writing_bulgarian_keeps_bulgarian() {
-        // The user writes Cyrillic; a Bulgarian reply uses the same script the user already used,
-        // so the cost guard skips the call and the reply stands (the judge is never asked).
+        // The user writes Cyrillic and the reply does too, so the scripts match and the cost guard
+        // skips the call: a same-script reply is never a drift, whatever the language is.
         assert_eq!(
             verdict(
                 Some(1.0),
@@ -425,11 +435,19 @@ mod tests {
             ),
             Verdict::Skipped
         );
-        // And when a judge IS asked — a Bulgarian user, an English reply — it decides, not the
-        // script count, so a no keeps the reply rather than the counter guessing.
+        // Cyrillic and Latin are DIFFERENT script classes (a Latin user answered in Cyrillic is
+        // exactly the drift), so this one does reach the judge — and the judge decides, not the
+        // counter: a "no" keeps the reply.
         assert_eq!(
-            verdict(Some(0.0), "Инсталирай поправката.", "The fix is installed."),
-            Verdict::Keep
+            verdict(Some(0.0), "Deploy the fix now.", "Поправката е инсталирана."),
+            Verdict::Keep,
+            "the script counter only short-circuits a match; the judge owns the verdict"
+        );
+        // And a Bulgarian user answered in English is the reverse drift: the judge is asked, and a
+        // "yes" discards it.
+        assert_eq!(
+            verdict(Some(1.0), "Инсталирай поправката.", "The fix is installed."),
+            Verdict::Mismatch
         );
     }
 
@@ -509,6 +527,8 @@ mod tests {
         assert_eq!(marker('H'), "[language guard: reply was in Chinese]");
         assert_eq!(marker('K'), "[language guard: reply was in Japanese]");
         assert_eq!(marker('G'), "[language guard: reply was in Korean]");
+        assert_eq!(marker('C'), "[language guard: reply was in Cyrillic]");
+        assert_eq!(marker('D'), "[language guard: reply was in Greek]");
         // Anything else is still named — the ruling forbids silence, not a generic label.
         assert_eq!(
             marker('L'),
