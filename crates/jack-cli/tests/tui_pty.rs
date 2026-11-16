@@ -82,6 +82,10 @@ const USER_LABEL: &str = "operator@jack \u{276f} ";
 const ASSISTANT_LABEL: &str = "\u{2502} ";
 /// The `● Name(args)` tool header, distinct from Jack's `│ ` body gutter and drawn at column 0.
 const TOOL_BULLET: &str = "\u{25cf} ";
+/// Jack's answer HEADER (#319): `[jack] <clock>`, alone on its row at column 0. The shape this
+/// replaces is the retired arrow label (`jack ▸ …` / `you ▸ …`), which is why the gate below reads
+/// it as a literal — the wrong shape *is* the defect.
+const JACK_LABEL: &str = "[jack]";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -14264,5 +14268,117 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
         "the panel is still painted after `esc` (#295 gap 2b):\n{}",
         sess.grid_text()
     );
+    sess.quit();
+}
+
+/// GATE 103 (#319) — Jack's answer opens with its own `[jack] <clock>` HEADER, alone on its row at
+/// column 0, and that header SURVIVES the answer body appearing beneath it.
+///
+/// Why this needs a pty gate of its own. #319's done-when asks the harness to pin "a Jack turn", and
+/// the shape it names as *the replacement* is exactly this header: `[jack]` plus a dim clock "instead
+/// of an arrow label". Before this gate the harness pinned only the BODY — `has_clean_reply` (:1441)
+/// matches `│ <reply>` — and nothing anywhere in this suite mentions `[jack]` at all. So a render
+/// that dropped the header, or let the retired `jack ▸` arrow come back, kept all 102 gates green:
+/// the one element the issue says separates the speakers was unwitnessed through the shipped binary.
+///
+/// The clock is the obstacle that made this need a pty rather than a unit test, and it is solved the
+/// way the capture harness solves it: `JACK_TUI_CLOCK` (tui.rs:69) makes `header_clock` (:6047)
+/// return its value verbatim, so the row is asserted in full rather than as a prefix. `child_env` is
+/// applied last-writer-wins, so it reaches the forked `jack`.
+///
+/// TWO assertions, and the second is the one that carries the claim:
+///  1. `[jack] <pinned clock>` is a row EXACTLY (trailing blanks trimmed) — full-row equality, so an
+///     arrow label, a fused header (`[jack]00:00:00Z` with no separating space) or a header that
+///     merely appears mid-text cannot pass;
+///  2. that row is NOT a reply row: it does not start with the `│ ` gutter. A header merged into the
+///     body would still be "the text is on the grid", and it is the shape #319 forbids.
+///
+/// Deliberately NOT asserted: that `▸` is absent anywhere. It is also `THINK_GLYPH` (tui.rs:653) and
+/// opens tool summaries, so a blanket check would be false. The two assertions above are anchored,
+/// which is what makes the arrow's return a failure rather than a coincidence.
+#[test]
+fn gate103_jacks_answer_opens_with_its_own_header_row() {
+    let _serial = pty_lock();
+    const PINNED_CLOCK: &str = "00:00:00Z";
+    let header = format!("{JACK_LABEL} {PINNED_CLOCK}");
+
+    let base_url = serve_sse(REPLY);
+    let sess = Session::start_full(
+        &base_url,
+        &temp_home(),
+        &[],
+        true,
+        &[("JACK_TUI_CLOCK", PINNED_CLOCK)],
+        true,
+        None,
+    );
+    // Precondition, as in every other gate: a frame with no composer cannot witness anything.
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared; {}",
+        sess.boot_probe()
+    );
+
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // (`has_clean_reply` idiom, :1441 — the transcript pane is top-rule only since #173, so rows are
+    // unpadded-left text plus trailing blanks: compare the trim_end'd row EXACTLY. Exactness is the
+    // point here. A `contains`/`ends_with` match would also accept `jack ▸ … 00:00:00Z`, a header
+    // fused to a body row, or an arrow-labelled row that merely quoted `[jack]` — the very shapes
+    // #319 replaced, and the reason the shape is asserted as a whole row.)
+    await_or_block!(
+        sess.wait_until(|s| s.has_row(&header)),
+        "Jack's answer never opened with its own `{header}` header row (#319: `[jack] <clock>` \
+         replaced the arrow label); grid:\n{}",
+        sess.grid_text()
+    );
+
+    // The header and the body must both be present, so the assertions below judge a SETTLED turn
+    // rather than a mid-stream frame that happened to paint the header first.
+    await_or_block!(
+        sess.wait_until(|s| s.has_clean_reply()),
+        "the reply body never rendered cleanly, so the header's survival cannot be judged; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let rows = sess.grid_rows();
+    let header_rows: Vec<&String> = rows.iter().filter(|r| r.trim_end() == header).collect();
+    assert_eq!(
+        header_rows.len(),
+        1,
+        "exactly one row must carry Jack's header, found {}; grid:\n{}",
+        header_rows.len(),
+        sess.grid_text()
+    );
+    let header_row = header_rows[0].trim_end().to_string();
+    // THE CLAIM: the header is not a reply row. A header fused into the body's gutter would still be
+    // "on the grid" while destroying the one shape #319 says names the speaker. Redundant against
+    // the exact match above *today*, kept deliberately: it is the assertion that fires if either the
+    // header's shape or the gutter changes, and it states the property rather than implying it.
+    assert!(
+        !header_row.starts_with(ASSISTANT_LABEL),
+        "Jack's header row is {header_row:?}: it hangs on the `│ ` body gutter instead of standing \
+         alone at column 0, so the speaker header is not distinguishable from its own body (#319); \
+         grid:\n{}",
+        sess.grid_text()
+    );
+    // And the header PRECEDES the body — a header drawn below its own reply attributes nothing.
+    let header_y = rows
+        .iter()
+        .position(|r| r.trim_end() == header_row)
+        .expect("the header row was just found");
+    let body_y = rows
+        .iter()
+        .position(|r| r.trim_end() == format!("{ASSISTANT_LABEL}{REPLY}"))
+        .expect("the clean reply row was just awaited, so it is on the grid");
+    assert!(
+        header_y < body_y,
+        "Jack's header sits at row {header_y} but its reply body at row {body_y}: the header must \
+         open the block it names (#319); grid:\n{}",
+        sess.grid_text()
+    );
+
     sess.quit();
 }
