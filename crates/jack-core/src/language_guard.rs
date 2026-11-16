@@ -90,11 +90,7 @@ pub enum Verdict {
 /// text already uses, nothing can be wrong and no model is called. That skip is the operator's
 /// allowed cost guard and the ONLY thing code decides here.
 #[must_use]
-pub fn check_reply(
-    transport: &dyn JudgeTransport,
-    user_text: &str,
-    reply: &str,
-) -> Verdict {
+pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
     if same_script(user_text, reply) {
         return Verdict::Skipped;
     }
@@ -375,9 +371,8 @@ mod tests {
             _effort: Option<Effort>,
             _timeout_ms: u64,
         ) -> Option<BTreeMap<String, f64>> {
-            self.answer.map(|p| {
-                BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), p)])
-            })
+            self.answer
+                .map(|p| BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), p)]))
         }
     }
 
@@ -423,7 +418,11 @@ mod tests {
         // The user writes Cyrillic; a Bulgarian reply uses the same script the user already used,
         // so the cost guard skips the call and the reply stands (the judge is never asked).
         assert_eq!(
-            verdict(Some(1.0), "Инсталирай поправката.", "Поправката е инсталирана."),
+            verdict(
+                Some(1.0),
+                "Инсталирай поправката.",
+                "Поправката е инсталирана."
+            ),
             Verdict::Skipped
         );
         // And when a judge IS asked — a Bulgarian user, an English reply — it decides, not the
