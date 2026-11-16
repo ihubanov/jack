@@ -125,12 +125,34 @@ model honesty rather than fold damage, so it does not move with the flag either.
 
 ## #456 — REPLACES supersession (`JACK_SAGE_REPLACES`)
 
-**Verdict: PENDING.** The A/B is running; no number is reported until both arms have paired
-observations.
+**Verdict: DECIDED — KEEP ON.** Superseding numbers live in `conformance/ab/replaces/RESULTS.md`
+(§ *Re-run after the four-call protocol: DECIDED*); adjudication and per-pair detail are issue
+#456 notes 31143 (interim) and 31155 (final).
 
-Measured on the same bench. Primary `current_recall` (the probe answers with the value that most
-recently replaced the old one), harm metric `stale_recall` reported alongside. A turn that states
-**both** ports is credited to neither — recounting history is not an answer.
+Primary `current_recall`; guard `stale_recall`. Exact two-sided binomial on discordant pairs.
+
+| set | n | A (OFF) | B (ON) | gap | b | c | p | stale A | stale B |
+|---|---|---|---|---|---|---|---|---|---|
+| all rows | 22 | 0.136 | 0.545 | +0.409 | 10 | 1 | **0.01172** | 0.000 | 0.000 |
+| adjudicated | 17 | 0.118 | 0.588 | +0.471 | 9 | 1 | **0.02148** | 0.000 | 0.000 |
+
+Both sets clear α = 0.05. A turn that states **both** ports is credited to neither — recounting
+history is not an answer.
+
+**The two limits ride on that number and must not be dropped when it is quoted.** The flag is
+**not uniformly beneficial**: `replace-0001` recalls current correctly with the flag *off* and fails
+with it *on* — the single c-pair. And six of the 17 adjudicated pairs (`0005, 0007, 0008, 0016,
+0018, 0025`) fail in **both** arms, so arm B is "fixes most cases, not all" rather than ~1.0; the
+fixture is not fully discriminating.
+
+**The flag's default is unchanged: absent = OFF.** The A/B measured exactly that pair, so moving the
+default would un-decide the experiment — flipping it is a separate operator decision, not a lane's.
+
+> **Scope of everything below in this section.** The instrument-bug analysis, the judge validation
+> and the void-attempt autopsy describe the **earlier** run of this bench, and are retained because
+> they are why no number from it was reported. That earlier run is the **INCONCLUSIVE** one
+> (realised replacement 0/78 in both arms); it predates the four-call protocol and is not evidence
+> about the shipped mechanism. Only the re-run above is.
 
 ### The previous run's floor was an INSTRUMENT bug, not a measured floor
 
