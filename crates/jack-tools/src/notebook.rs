@@ -5,7 +5,7 @@
 //! that: the model got nbformat scaffolding, per-cell metadata and base64 image payloads instead of
 //! cell source. This module turns the file into the form the description promises.
 //!
-//! ## Jack's own design, not a captured reference
+//! ## Jack's own design, not an observation
 //!
 //! No transcript of a notebook `Read` exists under `conformance/fixtures`, so the decoded form
 //! below is **Jack's design**, pinned by `docs/spec/tools/read-notebook.md` and the tests in this
