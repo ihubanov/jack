@@ -54,17 +54,39 @@ a run of trailing spaces — the #173 rule, which this one mark deliberately sup
 ### 2.2 Folding hangs under the same bar
 
 A reply row past the row budget is folded, and each fold is prefixed with the same gutter
-(`:2727-2733`), using `fold_answer_spans` (`:6449`) against `tool_render::ROW_WRAP` = **96**
-(`crates/jack-tui/src/tool_render.rs:45`). Two details are deliberate:
+(`:2781-2785`), using `fold_answer_spans` (`:6582`). Up to **#584** the budget was the bare
+`tool_render::ROW_WRAP` = **96** (`crates/jack-tui/src/tool_render.rs:45`) and the fold cut at
+exactly that column. Both are now different, and the two defects were independently visible:
 
-- a folded continuation **does not** open on the space the fold landed on
-  (`rest.trim_start_matches(' ')`, `:6461`), while the first row keeps its own indent;
-- the renderer records which rows are fold continuations in lockstep with the grid
-  (`fold_rows`, `:2718-2731` and resized to the transcript's length at `:2745`), written in the same
-  place and to the same length as the transcript, so the two tables cannot drift.
+- **The budget is the pane's content width, not the constant.** `TuiUi::answer_fold_budget`
+  (`:4167`) returns `min(ROW_WRAP, answer_width - JACK_GUTTER_WIDTH)` (`:82`), clamped to `ROW_WRAP`
+  — 96 at a 160-column pane, **78** at an 80-column one. `answer_width` is recorded once per frame
+  by `note_answer_width` (`:4182`, called from the draw path at `:4645`). The narrow pane is the
+  case the constant could not serve: a 96-cell fold row does not fit an 80-column window, so
+  `Paragraph` soft-wrapped it again and cut the word at column 80 regardless — the very branch the
+  fold exists to remove.
+- **The break lands on whitespace, not on the column.** The fold scans back from the budget for the
+  last whitespace run and ends the row there; the next row opens past that run, so no continuation
+  starts on the space the break consumed. Only a token wider than the whole budget has no boundary
+  to break at, and that one is hard-split at the budget — a machine token has no words to respect,
+  and the copy path must be able to reassemble it (#343). The spans are flattened to one
+  `(char, style)` stream before the scan, so a span boundary cannot decide a break and styling
+  cannot move one.
 
-That bookkeeping is what lets the answer be re-rendered in place while streaming without mistaking a
-wrapped continuation for a new logical line.
+A **#584** fold therefore also records *which kind of break* produced each row — `FoldKind::Line`,
+`Word` or `Hard` (`:709`, `:713`, `:716`, `:720`) — carried alongside the grid and read by the copy
+path at `join_rows` (`:5609`): a word break rejoins with exactly one space (`:5658`), a hard break
+with nothing (`:5657`). Getting that wrong welds `column zero.` onto `ing` on a drag-select.
+
+The renderer still records which rows are fold continuations in lockstep with the grid
+(`fold_rows`, `:762`; resized to the transcript's length at `:2798`), written in the same place and
+to the same length as the transcript, so the two tables cannot drift. That bookkeeping is what lets
+the answer be re-rendered in place while streaming without mistaking a wrapped continuation for a
+new logical line.
+
+**A continuation still hangs under the gutter.** The first row keeps its own leading indent; a
+folded continuation never does (`:6564-6566`), and the caller prefixes the gutter to every row, so
+nothing the fold produces starts at column 0.
 
 ## 3. What is graded, and where
 

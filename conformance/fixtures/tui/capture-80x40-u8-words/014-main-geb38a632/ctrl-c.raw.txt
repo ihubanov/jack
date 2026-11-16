@@ -1,0 +1,40 @@
+jack · nvidia/DeepSeek-V4.1-Flash-NVFP4 · /tmp/tui-parity-fixture · main ✱      
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+operator@jack ❯ show me the wrapped answer                                      
+[jack] 00:00:00Z                                                                
+│ PARITYOK. A reading pane that cuts wherever the column runs out leaves the    
+│ operator holding the tail of a word with no beginning in sight, so every row  
+│ here must end on a whole word and the next must start where that word began,  
+│ never in the middle of one, and the only break this rule tolerates is the one 
+│ a single token wider than the pane itself forces.                             
+                                                                                
+[note] Press Ctrl-C again to exit                                               
+────────────────────────────────────────────────────────────────────────────────
+❯                                                           default permissions 
+────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll · / cmds · ⇥ complete · ^O expand · shift+⇥ mode · ^C cancel · ^D exit

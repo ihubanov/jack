@@ -2321,6 +2321,8 @@ tui-parity:
         - "conformance/fixtures/tui/capture-160x40-u8-fence/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-quote/**/*"
         - "conformance/fixtures/tui/capture-160x40-u8-para/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u8-words/**/*"
+        - "conformance/fixtures/tui/capture-80x40-u8-words/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
         - "conformance/fixtures/tui/capture-160x40-u7/**/*"
         - "conformance/fixtures/tui/capture-160x40-u3-fault/**/*"
