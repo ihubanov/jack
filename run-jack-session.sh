@@ -142,13 +142,27 @@ if [[ "${1:-}" == "--self-test" ]]; then
   fi
   has   'the refusal names the resolved worktree'       "$missing_err" "$family/zz-missing-lane"
   has   'the refusal names the invocation root'        "$missing_err" "$main_root"
-  # (d) --add-dir names the SAME family from either root, in BOTH arms.
+  # (d) --add-dir names the lane's OWN worktree, in BOTH arms and from either root.
+  #
+  # #574: these assertions used to require `--add-dir <root> <whole-family>`. That scope is what
+  # made a broad Grep walk 22 GB of sibling checkouts and their `.cargo-target` caches, so the
+  # expected shape is now the narrow one — asserted for what it MUST carry and for the family-wide
+  # scope it must NOT. The sibling-lane directory exists in this harness, so a regression back to
+  # `$WT_FAMILY` would match the old substring and be caught here.
   jack_main_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$launcher" "$lane" || true)"
   jack_sibling_out="$(JACK_LAUNCH_DRY_RUN=1 JACK_LANE_LAUNCHER=jack JACK_BIN="$test_bin" bash "$sibling_root/run-jack-session.sh" "$lane" || true)"
-  has   'main tree --add-dir names the family (claude-local)' "$main_out" "--add-dir $main_root $family"
-  has   'sibling worktree --add-dir names the family (claude-local)' "$sibling_out" "--add-dir $sibling_root $family"
-  has   'main tree --add-dir names the family (jack)'   "$jack_main_out" "--add-dir $main_root $family"
-  has   'sibling worktree --add-dir names the family (jack)' "$jack_sibling_out" "--add-dir $sibling_root $family"
+  has   'main tree --add-dir names the lane worktree (claude-local)' "$main_out" "--add-dir $main_root $family/$lane"
+  has   'sibling worktree --add-dir names the lane worktree (claude-local)' "$sibling_out" "--add-dir $sibling_root $family/$lane"
+  has   'main tree --add-dir names the lane worktree (jack)'   "$jack_main_out" "--add-dir $main_root $family/$lane"
+  has   'sibling worktree --add-dir names the lane worktree (jack)' "$jack_sibling_out" "--add-dir $sibling_root $family/$lane"
+  # The #574 regression guard: the WHOLE family must never be the scope again. `$family` followed by
+  # a space would only appear if a bare `$WT_FAMILY` argument were passed; the lane path always
+  # continues with `/<lane>`.
+  lacks 'no arm grants the whole worktree family (claude-local)' "$main_out" "--add-dir $family "
+  lacks 'no arm grants the whole worktree family (jack)'         "$jack_main_out" "--add-dir $family "
+  # Any OTHER lane's checkout must not be readable: `$other` is a real directory in this harness.
+  lacks 'no arm grants a sibling lane (claude-local)'            "$main_out" "$family/$other"
+  lacks 'no arm grants a sibling lane (jack)'                    "$jack_main_out" "$family/$other"
 
   if [[ "$failures" -ne 0 ]]; then
     printf 'SELF-TEST FAIL - %d of %d checks failed\n' "$failures" "$checks" >&2
@@ -276,9 +290,19 @@ if [[ "${JACK_SKIP_PERMS:-1}" == "1" ]]; then
   fi
 fi
 
-# Cross-tree scope: a session in its own worktree still needs the main tree (plan, ops) and its
-# siblings (coordination). Those are outside its project root - a gate separate from the
-# permission bypass - so without --add-dir each such read stalls.
+# Cross-tree scope: a session in its own worktree still needs the main tree (plan, ops). Those are
+# outside its project root - a gate separate from the permission bypass - so without --add-dir each
+# such read stalls.
+#
+# #574: the list used to name the WHOLE worktree family (`$WT_FAMILY`), which on a working host is
+# every lane's checkout plus every stale `.cargo-target` cache - 22 GB. A broad Grep/Glob/Read then
+# walked it and one process reached 3.8 GB RSS. Scope is now the lane's OWN worktree, the
+# invocation tree, and the read-only main worktree: the three things a lane actually reads.
+# `jack-main-ro` is optional so a host without it still launches.
+ADD_DIRS=("$ROOT" "$WT")
+if [ -d "$WT_FAMILY/jack-main-ro" ]; then
+  ADD_DIRS+=("$WT_FAMILY/jack-main-ro")
+fi
 PLUGIN_DIR="$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev"
 
 ARGV=()
@@ -299,13 +323,13 @@ if [[ "$LANE_LAUNCHER" == "jack" ]]; then
   # passed anyway because the issue's Done-when names it and it is accepted; lane identity on
   # this arm today comes from JACK_SESSION/JACK_SAGE_ROLE, not from this flag.
   ARGV+=(--name "$NAME")
-  ARGV+=(--add-dir "$ROOT" "$WT_FAMILY")
+  ARGV+=(--add-dir "${ADD_DIRS[@]}")
   ARGV+=("$@")
 else
   ARGV=("$CLAUDE_LOCAL_RUN" --beast-sage)
   ARGV+=(--plugin-dir "$PLUGIN_DIR")
   ARGV+=(--name "$NAME")
-  ARGV+=(--add-dir "$ROOT" "$WT_FAMILY")
+  ARGV+=(--add-dir "${ADD_DIRS[@]}")
   ARGV+=("${PERM_ARGS[@]}")
   ARGV+=("$@")
 fi

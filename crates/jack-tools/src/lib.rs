@@ -478,6 +478,11 @@ mod monitor;
 mod notebook;
 mod read;
 mod runtime;
+// #574: the scan bounds every filesystem tool shares. A lane's wide `--add-dir` holds worktrees
+// with multi-GB `target/` and `.cargo-target/` caches; a broad Grep walked them, decoded binaries
+// and buffered every hit — 17.3 GB read, 3.8 GB RSS. `spill` bounds a RESULT already produced;
+// this bounds the SCAN that would produce it.
+mod scan;
 // #544: an oversized tool result is written to disk and the model is handed the path plus a
 // bounded preview, so a cut result can never be read as a complete one.
 mod spill;
