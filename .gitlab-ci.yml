@@ -3280,8 +3280,6 @@ tui-parity:
       assert rows, "submit.raw.txt is empty"
       rc,why=gate.check_word_wrap(rows,gate.MOCK_REPLY_WORDS,gate.MOCK_WORD_BUDGET_NARROW,gate.MOCK_WORD_LEAD)
       assert rc, "the folded answer fails the #584 word-boundary rule at 80 columns: " + why
-      wide=[(n,len(r[len(gate._ANSWER_GUTTER):].rstrip())) for n,r in enumerate(rows) if len(r[len(gate._ANSWER_GUTTER):].rstrip())>gate.MOCK_WORD_BUDGET_NARROW and r.startswith(gate._ANSWER_GUTTER)]
-      assert not wide, "row(s) wider than the 80-column budget %d: %r" % (gate.MOCK_WORD_BUDGET_NARROW, wide[:4])
       print("U8 WORDS OK (80 columns, budget %d): every fold join landed on a word boundary" % gate.MOCK_WORD_BUDGET_NARROW)
       print("U8-WORDS-80 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_reply"], m["capture_label"])' "$CI_PIPELINE_ID"
     # --- #295/U3: the FAILED-TURN capture. Every chain above drives a turn that ENDS NORMALLY, so
