@@ -3,6 +3,7 @@
 **Area:** `area::tui` · **Issue:** #202 (register row **H-08S**) · **Status:** M-observation (observed;
 implementation is jack-tui + jack-tools under #202)
 **Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run interactively)
+**Anchor:** every `path:line` is declared at **`0b0d8228`** (`origin/main` when this page was written).
 **Oracle:** the PTY harness `conformance/tools/capture_tui.py` (120×40, pyte cell-exact frames), run
 in an **untrusted** directory. Fixtures: `conformance/fixtures/tui/pty/workspace-trust.txt` (the
 dialog) and `conformance/fixtures/tui/workspace-trust-record.json` (the persisted record §4 + the `-p`
@@ -82,7 +83,7 @@ This is Jack's intent under #202; it is **not** evidence about the observed CLI:
 
 - The trust question is rendered by the TUI's **dialog component**
   (`crates/jack-tui/src/permission_dialog.rs`; its `workspace_trust_dialog_matches_the_fixture_shape`
-  test is at `:661`) rather than the bare `read_line` teletype prompt it used to use. The
+  test is at `:725–726`) rather than the bare `read_line` teletype prompt it used to use. The
   **strings** come from this fixture, the way the permission-dialog strings came from observation
   in #75.
 - **Ordering, as shipped:** trust *resolution* still runs first — `main.rs:1739`

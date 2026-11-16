@@ -8,6 +8,6 @@
 | 2026-10-19 | **Register row H-08S.** Trust is an **interactive-path artifact**: a clean `-p` run in a **fresh, un-seeded** config home and cwd wrote **no** `projects` entry (top-level keys only `firstStartTime`, `migrationVersion`, `*MigrationComplete`, `userID`). A follow-up `-p` capability probe pre-seeding `hasTrustDialogAccepted=false` vs `true` found **no** trust-gated difference in two project-scoped axes — a `PreToolUse` hook sentinel and a `{"permissions":{"deny":["Bash"]}}` rule both failed to activate for *either* trust state (in `default` and `bypassPermissions`); recorded as **inconclusive**, not "trust gates nothing". | Controlled `-p` runs of `dist/cli.mjs` through `/tmp/jack-fleet/probe-run`, empty `CLAUDE_CONFIG_DIR`, comparing tool results. | `docs/spec/tui/workspace-trust.md` §4.1–§5 | `conformance/fixtures/tui/workspace-trust-record.json` §`persistence_scope`, §`untrusted_capability_probe` |
 
 **Jack design is NOT a row here.** Jack's intent — render the trust question via the permission-dialog
-component, and the fact that Jack asks it before the TUI exists (`main.rs:447` vs `:504`) so it became a
+component, and the fact that Jack asks it before the TUI exists (`main.rs:1739` vs `:1845`) so it became a
 `read_line` — is stated in the spec page §3, separated from this observation axis. #188's behaviour
 (non-interactive FAILS, loud refusal, first run untrusted, no bypass) is unchanged.
