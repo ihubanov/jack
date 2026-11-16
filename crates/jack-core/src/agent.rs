@@ -3473,6 +3473,11 @@ impl Agent {
                         }
                     }
                 }
+                // #574: the round is in the transcript and the next thing that runs is the
+                // post-tool window (cue, fold, recall, memory blocks). Taken HERE, on the far side
+                // of the push, so the growth this defect shows can be split into "the transcript
+                // grew" and "the window after it allocated".
+                log_rss_step("tool-round:complete", messages.len());
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
                 self.record_cue(&messages);
@@ -4403,16 +4408,32 @@ impl Agent {
         let Some(thread) = self.thread_key() else {
             return self.append_read_budget(messages, messages.to_vec());
         };
+        // #574: per-step RSS through the post-tool path. The measured defect allocated ~4 GB
+        // between a child's tool completion and the next request — after a 7 ms Grep the log showed
+        // NEITHER `ask-reseat-skipped` NOR `request final_user`, so no request was ever assembled
+        // and the growth happened somewhere in the steps below. This names each one's resident size
+        // so the growth is attributable to a single step instead of to "the fold" as a whole.
+        // Diagnostic only: reads /proc/self/status, and pays nothing when --debug is off.
+        log_rss_step("request-messages:enter", messages.len());
+        // #574 (2): count the window entries. One tool round should enter here exactly once; more
+        // than that is a re-entry loop, which is the one shape that explains BOTH the 4 GB and the
+        // silence that preceded it (a turn that stops logging and keeps allocating).
+        let windows = RSS_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
+        // #574 (1): sample the resident size across the whole window, so a transient that grows and
+        // is released between two seams still shows up. `None` (no thread) unless `--debug`.
+        let probe = RssProbe::start();
         // #201: the cue is resolved on every request — below the fold budget too — because the
         // tier's standing/pins/done block is ranked against the live ask.
         let cue = {
             let mut cache = self.fold_cache.lock_ok();
             jack_dynmem::resolve_cue(messages, &thread, &mut cache)
         };
+        log_rss_step("resolve-cue", messages.len());
         // Shape first: a fold may build or reuse the cached prefix, and the memory block is a delta
         // against exactly what that prefix carries. Then refresh the associative memo on a material
         // cue change, and only then append — the prefix bytes set here are never touched again.
         let (mut out, folded) = self.shape_request(messages, &thread, &cue);
+        log_rss_step("shape-request(fold)", messages.len());
         // #434 cause 2: every message pushed from here on is synthesized, and
         // [`Self::lift_synthetic_blocks`] moves that whole run above the live ask. The boundary is
         // taken before the first push, never inferred from `is_meta` at the end — the transcript
@@ -4424,6 +4445,7 @@ impl Agent {
             self.mid_turn_recall(messages, &cue);
             self.append_memory_blocks(&thread, &cue, &mut out);
         }
+        log_rss_step("memory-blocks", messages.len());
         // #339 / #434 cause 2: a folded request no longer carries the oldest tool rounds verbatim,
         // so the records of what the turn already read and already ran are rebuilt from the LIVE
         // transcript and appended here — after the fold — so the fold can never elide them. A
@@ -4444,6 +4466,12 @@ impl Agent {
         // result — `request final_user chars=0`, no live instruction, the lane answers the previous
         // task (the 05:31Z J1 measurement).
         self.reseat_live_ask(messages, thread.session_id(), folded, &mut out);
+        // #574: close the sampler. It only emits a line when the window's PEAK rose above where the
+        // last seam left the process — i.e. when a transient lived and died between seams — so a
+        // flat window costs one line, not one per request.
+        if let Some(probe) = probe {
+            probe.finish(crate::dynmem::rss_kb(), windows);
+        }
         out
     }
 
@@ -7375,6 +7403,109 @@ fn reseat_already_delivered_frame() -> Message {
             text: RESEAT_ALREADY_DELIVERED_FRAME.to_string(),
         }],
         is_meta: true,
+    }
+}
+
+/// #574: one `--debug` line naming the resident size at one step of the post-tool path.
+///
+/// The measured defect allocated ~4 GB **between** a child's tool completion (a 7 ms `Grep`) and
+/// the next request, and neither `ask-reseat-skipped` nor `request final_user` appeared — so no
+/// request was ever assembled and the growth happened inside the steps of that window: the transcript
+/// push, the fold, the recall refresh, or the memory blocks. A single RSS figure per step makes the
+/// growth attributable to ONE of them instead of leaving "the fold" to absorb every hypothesis.
+///
+/// Diagnostic only, and free when `--debug` is off: `rss_kb` reads `/proc/self/status`, which is
+/// skipped entirely unless a sink is installed.
+fn log_rss_step(step: &str, messages: usize) {
+    if !jack_provider::debug::enabled() {
+        return;
+    }
+    jack_provider::debug::log(&format!(
+        "jack-rss: step={step} rss_kb={} messages={messages}",
+        crate::dynmem::rss_kb().map_or_else(|| "na".to_string(), |k| k.to_string())
+    ));
+}
+
+/// #574: peak-resident sampler over ONE `request_messages` window.
+///
+/// The five seams are coarse. A transient — a copy, a buffer, a fold that allocates hard and then
+/// releases — that grows and shrinks **between** two seams is invisible to them, and the live defect
+/// is precisely a transient window: the turn never got as far as logging the next seam. Sampling the
+/// resident size every [`PROBE_S`] for the duration of the window records the peak, so an
+/// allocation spike that does not survive to the next seam still shows up in `--debug`.
+///
+/// Costs nothing when `--debug` is off: [`Self::start`] installs no thread at all. It only ever runs
+/// on the calling turn, and the sampler thread touches nothing but `/proc/self/status` — it is a
+/// plain OS thread, never an async runtime, so it cannot collide with the `block_on` judgement path
+/// (#456).
+struct RssProbe {
+    stop: Arc<AtomicBool>,
+    peak: Arc<AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Sampler period. Fine enough to catch a transient inside one fold, coarse enough that the
+/// `/proc` read is a rounding error against a request.
+const PROBE_S: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// #574: process-wide count of post-tool windows entered.
+///
+/// A tool round should enter the window exactly **once**. A window entered more than once per round
+/// is a re-entry loop — the one shape consistent with the live evidence, where the turn stopped
+/// logging entirely and then allocated 4 GB. Counted process-wide rather than per-agent so the count
+/// is visible without threading a field through every constructor; the number is a diagnostic that
+/// only ever reaches `--debug`.
+static RSS_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+impl RssProbe {
+    /// Start sampling, or `None` when `--debug` is off (no thread is created).
+    fn start() -> Option<Self> {
+        if !jack_provider::debug::enabled() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(AtomicU64::new(0));
+        let (stop_h, peak_h) = (Arc::clone(&stop), Arc::clone(&peak));
+        let handle = std::thread::Builder::new()
+            .name("jack-rss-probe".to_string())
+            .spawn(move || {
+                while !stop_h.load(Ordering::Relaxed) {
+                    if let Some(kb) = crate::dynmem::rss_kb() {
+                        peak_h.fetch_max(kb, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(PROBE_S);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            peak,
+            handle: Some(handle),
+        })
+    }
+
+    /// Stop sampling and name the peak, the seams' own end figure, and how many times this thread
+    /// entered `request_messages` — the last of which is the re-entry question: a post-tool window
+    /// that runs more than once per tool round is a loop, not a slow step.
+    fn finish(mut self, step_end_kb: Option<u64>, calls: u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let peak = self.peak.load(Ordering::Relaxed);
+        // Always one line per window when debug is on. "Silent by design" and "never ran" look
+        // identical in a log, and a probe you cannot see running is not evidence — so the flat case
+        // prints too, and `transient` marks the case the seams cannot see: a spike that lived and
+        // was released between two of them. One line against the five seams above it.
+        jack_provider::debug::log(&format!(
+            "jack-rss: probe peak_kb={peak} end_kb={} calls={calls}{}",
+            step_end_kb.map_or_else(|| "na".to_string(), |k| k.to_string()),
+            if step_end_kb.is_some_and(|end| peak > end.saturating_add(4096)) {
+                " transient=true"
+            } else {
+                ""
+            }
+        ));
     }
 }
 
