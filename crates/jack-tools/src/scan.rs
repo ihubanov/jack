@@ -74,10 +74,13 @@ pub(crate) fn prune_entry(path: &Path, file_type: Option<std::fs::FileType>) -> 
 /// repo (the largest is well under 1 MiB) and far below the 0.6–1.7 GB caches that caused the
 /// incident, so it separates the two classes without touching a real search.
 ///
-/// Gated because `Grep` itself is: `mod grep` is behind `grep-tool`, so in the default build these
-/// constants would be dead weight and `-D warnings` rejects that. `Glob` and `Read` are always
+/// Gated because `Grep` itself is: `mod grep` is behind `grep-tool`, so in any other build these
+/// constants have no consumer and `-D warnings` rejects them as dead code. The gate must be the
+/// FEATURE ALONE — an added `test` arm declares them in a test build that still does not compile
+/// `grep.rs`, which reproduces the very dead-code error it was meant to avoid. This module's tests
+/// do not reference these; `Grep`'s own tests are what use them. `Glob` and `Read` are always
 /// compiled, which is why their constants below are not gated.
-#[cfg(any(feature = "grep-tool", test))]
+#[cfg(feature = "grep-tool")]
 pub(crate) const GREP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// How many file bytes ONE `Grep` call may read before it stops walking.
@@ -85,11 +88,11 @@ pub(crate) const GREP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// 256 MiB is roughly a whole source tree's worth of text. Hitting it means the search was too
 /// broad to finish, which is information the model needs (see `ScanBudget::exhausted`), not a
 /// silent truncation. The incident read 17.3 GB — 67× this cap.
-#[cfg(any(feature = "grep-tool", test))]
+#[cfg(feature = "grep-tool")]
 pub(crate) const GREP_MAX_BYTES_READ: u64 = 256 * 1024 * 1024;
 
 /// How many files ONE `Grep` call may visit, so a huge tree of tiny files cannot cost nothing.
-#[cfg(any(feature = "grep-tool", test))]
+#[cfg(feature = "grep-tool")]
 pub(crate) const GREP_MAX_FILES: usize = 200_000;
 
 /// How many directory entries ONE `Glob` call may visit while matching.
