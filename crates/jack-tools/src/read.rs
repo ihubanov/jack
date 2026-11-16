@@ -612,9 +612,18 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, data } => {
-                assert!(content.contains("# Title"), "cell source is shown: {content}");
-                assert!(content.contains("Text."), "the second source line too: {content}");
-                assert!(content.contains("stream (stdout)\n1"), "outputs are shown: {content}");
+                assert!(
+                    content.contains("# Title"),
+                    "cell source is shown: {content}"
+                );
+                assert!(
+                    content.contains("Text."),
+                    "the second source line too: {content}"
+                );
+                assert!(
+                    content.contains("stream (stdout)\n1"),
+                    "outputs are shown: {content}"
+                );
                 assert!(
                     !content.contains("\"cell_type\"") && !content.contains("\"metadata\""),
                     "nbformat scaffolding must not reach the model: {content}"
@@ -668,7 +677,10 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, .. } => {
-                assert!(content.starts_with("3\t"), "numbering starts at offset: {content}");
+                assert!(
+                    content.starts_with("3\t"),
+                    "numbering starts at offset: {content}"
+                );
                 assert!(
                     content.contains("[Read truncated: showing lines 3-6 of"),
                     "a cut window says so, and how long the whole is: {content}"

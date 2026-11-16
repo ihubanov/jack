@@ -91,10 +91,15 @@ impl Cell {
     /// Build a cell from its JSON, keeping every field it was given.
     fn from_value(raw: &serde_json::Value) -> Self {
         Self {
-            cell_type: text_field(raw, "cell_type").unwrap_or("unknown").to_string(),
+            cell_type: text_field(raw, "cell_type")
+                .unwrap_or("unknown")
+                .to_string(),
             id: text_field(raw, "id").map(str::to_string),
             cell_id: text_field(raw, "cell_id").map(str::to_string),
-            source: raw.get("source").cloned().unwrap_or(serde_json::Value::Null),
+            source: raw
+                .get("source")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
             outputs: raw
                 .get("outputs")
                 .and_then(serde_json::Value::as_array)
@@ -238,7 +243,12 @@ fn error_block(output: &serde_json::Value) -> String {
 /// `text/plain` first (what a terminal would show), then markdown and HTML, then JSON. A bundle
 /// holding only images returns `None`; [`image_payload`] is consulted before this.
 fn repr_text(data: &serde_json::Value) -> Option<String> {
-    let keys = ["text/plain", "text/markdown", "text/html", "application/json"];
+    let keys = [
+        "text/plain",
+        "text/markdown",
+        "text/html",
+        "application/json",
+    ];
     for key in keys {
         if let Some(value) = data.get(key) {
             let text = source_text(value);
@@ -514,7 +524,11 @@ mod tests {
         assert_eq!(source_text(&json!("a\nb")), "a\nb");
         assert_eq!(source_text(&json!(["a\n", "b"])), "a\nb");
         assert_eq!(source_text(&json!(null)), "");
-        assert_eq!(source_text(&json!(7)), "7", "an unexpected shape is not lost");
+        assert_eq!(
+            source_text(&json!(7)),
+            "7",
+            "an unexpected shape is not lost"
+        );
     }
 
     #[test]
