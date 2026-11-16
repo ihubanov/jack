@@ -161,6 +161,14 @@ pub enum AgentFrame {
         /// Current participants.
         list: Vec<String>,
     },
+    /// Liveness reply to a client `ping` (§4).
+    ///
+    /// Bare — no `seq`, no `ref`, no `id` — and measured exactly so:
+    /// `{"type":"pong"}` in `conformance/fixtures/herdr/agent-stream-frames.log:9`, and again at
+    /// `:19` for a `ping` that *carried* `id":"c1"`. §4:88-89 obliges `ref` only on `error`, so
+    /// the correlation id is deliberately **not** echoed here. It is not seq'd and never enters
+    /// the replay buffer: a pong is a per-connection acknowledgement, not a session event.
+    Pong,
     /// An error (not seq'd). `code` is an open string (`busy` is the v1 one).
     Error {
         /// Error code.
@@ -340,6 +348,24 @@ mod tests {
             v["ref"], "c17",
             "the correlation field is named `ref` on the wire"
         );
+    }
+
+    /// §4:83 + the captured fixture. A `pong` is measured bare — `{"type":"pong"}` — and bare
+    /// even when the `ping` that provoked it carried `id":"c1"` (`agent-stream-frames.log:18-19`).
+    /// `ref` is obliged only on `error` (§4:88-89), so the correlation id is not echoed here, and
+    /// the frame carries no `seq`: it is a per-connection ack, never a replayable session event.
+    #[test]
+    fn pong_is_bare_and_echoes_no_id() {
+        assert_eq!(
+            encode(&AgentFrame::Pong).unwrap(),
+            "{\"type\":\"pong\"}\n",
+            "the measured wire shape, byte for byte"
+        );
+        let v: Value = serde_json::from_str(&encode(&AgentFrame::Pong).unwrap()).unwrap();
+        for absent in ["seq", "ref", "id", "ts"] {
+            assert!(v.get(absent).is_none(), "pong must not carry `{absent}`");
+        }
+        assert_eq!(v["type"], "pong");
     }
 
     #[test]
