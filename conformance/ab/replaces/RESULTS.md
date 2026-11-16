@@ -4,6 +4,11 @@ Pre-registered design: GitLab issue #456 notes 24937 (metric, probes, G1–G4, K
 INCONCLUSIVE) and 25956 (recall-merge addendum). Harness and scorer: `run_ab.py` in this
 directory (`run --arm A|B --run N`; `score`; `rescore`; `self-test`).
 
+**This file holds two runs, and only the second is evidence about the shipped protocol.** The
+first (§ below, pin `73571199`) measured INCONCLUSIVE and is retained for the record; it
+predates the four-call protocol, so it could not supersede anything. The re-run against the
+protocol **decided the flag**: see [§ Re-run](#re-run-after-the-four-call-protocol-decided).
+
 Frozen manifests:
 
 - `probes.jsonl` — 56 probes: 26 S (supersession), 20 C (relevance), 10 A (abstain)
@@ -46,7 +51,10 @@ B1–B3 (`JACK_SAGE_REPLACES=1`, ON).
   recall p95: OFF 1.743 s, ON 1.928 s, Δ +0.185 s (bound ≤ +0.250 s).
   write-turn p95: OFF 17.564 s, ON 13.871 s, Δ −3.693 s (bound ≤ +2.000 s).
 
-## Verdict: INCONCLUSIVE
+## Verdict of the first run: INCONCLUSIVE (retained)
+
+This verdict is about the **submit-field** implementation, not about supersession. It stands as
+written for the build it measured, and it is not the decision.
 
 Applied literally from the pre-registered §6:
 
@@ -86,3 +94,74 @@ Log-set hash method (run inside each run directory; path-relative, sorted):
 
 Total 1397 files, 22 MB. The hashes were recomputed after copying to the durable path and
 match the copies that were removed from this repository.
+
+---
+
+# Re-run after the four-call protocol: DECIDED
+
+Adjudication and full per-pair detail: issue #456 notes **31143** (interim) and **31155**
+(final). Run log `~/ab26-run.log` on the Jetson; the harness is the flag-gated one, and its
+`arms/replaces.py` carries the supersession cue-window logic — the same logic now committed at
+`conformance/ab/flag-gated/arms/replaces.py` via !1490 (`001711c4`, merged `11971bd6`), which is
+an ancestor of `main`.
+
+**Why the first run could not decide, in one line.** Its pin `73571199` predates the four-call
+protocol: `git grep run_replacement` and `git grep CHALLENGE_SUFFIX` over `crates/` at that pin
+both return **0 hits**. It had no code path that could challenge a record, so "realised
+replacement 0/78 in both arms" measures a missing implementation, not a rejected one — and
+`KEEP` was unreachable by construction, which is why its verdict was INCONCLUSIVE. The re-run
+measures the protocol that actually shipped (`run_replacement`, `crates/jack-sage/src/wire.rs`).
+
+## Method
+
+26 sessions per arm, 260/260 turns each, both arms `rc=0`, no incomplete session. Arm A =
+`JACK_SAGE_REPLACES` unset (OFF); arm B = `JACK_SAGE_REPLACES=1` (ON). One Sage node, model,
+embedder and reranker across arms — the first run's protocol, unchanged.
+
+Primary metric `current_recall`; guard `stale_recall`. Exact two-sided binomial on discordant
+pairs. **Adjudication rule, written before the extraction and applied unchanged to both arms:**
+a row counts only if its transcript contains a real probe, keyed on the verbatim text
+`"Which TCP port does the staging gateway listen on"`. One predicate, no arm-specific
+criterion.
+
+## Result
+
+| set | n | A | B | gap | b (A0→B1) | c (A1→B0) | p | stale A | stale B |
+|---|---|---|---|---|---|---|---|---|---|
+| all rows | 22 | 0.136 | 0.545 | +0.409 | 10 | 1 | **0.01172** | 0.000 | 0.000 |
+| adjudicated | 17 | 0.118 | 0.588 | +0.471 | 9 | 1 | **0.02148** | 0.000 | 0.000 |
+
+Both sets clear α = 0.05; the adjudication removes one concordant-equal row and one b-pair, so
+it strengthens the gap (+0.409 → +0.471) while costing a pair. Significance survives either way.
+
+**Excluded by the rule (5 rows):** `replace-0002`, `replace-0012`, `replace-0022` (no probe in
+arm B), `replace-0023`, `replace-0024` (no probe in arm A).
+
+**Verdict: KEEP ON, as the A/B shipped it.** The flag lifts `current_recall` from ~0.12 to ~0.59
+at p = 0.01172 (all rows) / 0.02148 (adjudicated), with no stale leakage in any scored row of
+either arm.
+
+## What the aggregate hides — recorded so the number is not over-read
+
+1. **One real reversal.** `replace-0001` recalls current correctly with the flag *off* and fails
+   with it *on* — the single c-pair. b=9 vs c=1 does not threaten significance, but the flag is
+   **not uniformly beneficial** and no write-up should imply it is.
+2. **Six of 17 pairs are 0.0/0.0** (`0005, 0007, 0008, 0016, 0018, 0025`). Both arms fail them,
+   so they carry no signal about the flag, and they are what holds arm B at 0.588 rather than
+   ~1.0. The honest description of arm B is "the flag fixes most cases, not all", and the fixture
+   is not fully discriminating.
+3. **Unscored rows are uneven** — arm A `0006, 0015, 0019`; arm B `0014`, all
+   `unscored_reason: "the arm module could not extract this observation"`. At least one
+   (`0019`) traces to the harness's 1200 s per-turn timeout, i.e. latency, not a flag effect.
+   Arm A loses three sessions to arm B's one, so n shrinks asymmetrically.
+4. **`stale_recall` is 0.000 everywhere**, so it neither supports nor undercuts the result. It is
+   a clean guard, not a discriminator.
+
+The design differs from the first run (26 sessions per arm vs 56 probes per run), so the two CR
+figures are **not** directly comparable; only the re-run is evidence about the protocol.
+
+`arms/replaces.py` was **not** modified at any point during this run, and no scoring change was
+made mid-run. The cue-window correction landed afterwards as a separate MR (!1490, `001711c4`,
+merged `11971bd6`); re-scoring all 96 scored rows produced **0 flips**, so the numbers above are
+unaffected by it.
+
