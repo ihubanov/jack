@@ -468,7 +468,12 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
         // `start == idx` above skips a bare `:8080`, so a scanned host is never empty; `localhost`
         // is kept exactly as written (no prefix stripping, which would corrupt `localhostfoo`).
         let host = lower[start..idx].to_string();
-        push(host, port, lower[start..idx + digits.len()].to_string());
+        // The span is `host` + the colon at `idx` + the digits, so the end is `idx + 1 + len`.
+        push(
+            host,
+            port,
+            lower[start..idx + 1 + digits.len()].to_string(),
+        );
     }
     // "port 8080" / "port 8080." — a bare port name, host assumed local.
     for (idx, _) in lower.match_indices("port ") {
