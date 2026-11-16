@@ -2601,25 +2601,6 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
-    /// Move the open session picker's cursor by `delta` rows, clamped to its **visible** count.
-    ///
-    /// The clamp is over the filtered list rather than the row vector: with a filter on, a cursor
-    /// able to walk past the visible rows would resolve to a session the user cannot see.
-    pub fn session_move(&self, delta: i32) {
-        let n = self
-            .pending_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(SessionPicker::visible_len)
-            .unwrap_or(1)
-            .max(1);
-        let mut selected = self.session_selected.lock().unwrap();
-        *selected = (*selected as i32 + delta).clamp(1, n as i32) as usize;
-        drop(selected);
-        self.draw();
-    }
-
     /// Close the open session picker and redraw.
     pub fn clear_session(&self) {
         *self.pending_session.lock().unwrap() = None;

@@ -293,12 +293,8 @@ impl SessionPicker {
         let Some(row) = self.row_at(selected) else {
             return vec!["(no session selected)".to_string()];
         };
-        let detail = |value: Option<&str>| {
-            value
-                .filter(|v| !v.is_empty())
-                .unwrap_or("-")
-                .to_string()
-        };
+        let detail =
+            |value: Option<&str>| value.filter(|v| !v.is_empty()).unwrap_or("-").to_string();
         vec![
             format!("id:       {}", row.id),
             format!("name:     {}", row.name),
@@ -308,10 +304,7 @@ impl SessionPicker {
             format!("records:  {}", row.records),
             format!("first:    {}", detail(row.first_ts.as_deref())),
             format!("last:     {}", detail(row.last_ts.as_deref())),
-            format!(
-                "imported: {}",
-                if row.imported { "yes" } else { "no" }
-            ),
+            format!("imported: {}", if row.imported { "yes" } else { "no" }),
             String::new(),
             if row.imported {
                 "already imported \u{b7} t to re-import \u{b7} Esc back".to_string()
@@ -398,7 +391,9 @@ pub fn run(rows: Vec<SessionRow>) -> SessionChoice {
         };
         let key = Key {
             code,
-            ctrl: k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL),
+            ctrl: k
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL),
             alt: k.modifiers.contains(crossterm::event::KeyModifiers::ALT),
             shift: k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT),
         };
@@ -459,8 +454,8 @@ mod tests {
 
     fn picker() -> SessionPicker {
         SessionPicker::new(vec![
-            row("aaaa-1", "fix the parser", "/home/x/proj"),
-            row("bbbb-2", "add the picker", "/home/x/tools"),
+            row("aaaa-1", "fix the parser", "/home/u/proj"),
+            row("bbbb-2", "add the picker", "/home/u/tools"),
             row("cccc-3", "unrelated work", "/srv/data"),
         ])
     }
@@ -502,7 +497,11 @@ mod tests {
         p.filter_pop();
         p.filter_pop();
         p.filter_pop();
-        assert_eq!(p.visible_len(), 3, "an emptied filter shows everything again");
+        assert_eq!(
+            p.visible_len(),
+            3,
+            "an emptied filter shows everything again"
+        );
 
         for c in "srv".chars() {
             p.filter_push(c);
@@ -523,8 +522,8 @@ mod tests {
     #[test]
     fn a_cursor_in_a_filtered_list_resolves_to_the_visible_row() {
         let mut p = picker();
-        // Narrow to the last two rows (cwd `/home/x`), leaving the third out.
-        for c in "/home/x".chars() {
+        // Narrow to the last two rows (cwd `/home/u`), leaving the third out.
+        for c in "/home/u".chars() {
             p.filter_push(c);
         }
         assert_eq!(p.visible(), vec![0, 1]);
@@ -563,7 +562,7 @@ mod tests {
         for needle in [
             "bbbb-2",
             "add the picker",
-            "/home/x/tools",
+            "/home/u/tools",
             "1.2 MB",
             "7",
             "2025-01-02T03:00:00Z",
@@ -656,7 +655,10 @@ mod tests {
         p.handle_key(key(KeyCode::Char('i')), &mut sel);
         assert!(p.is_detail(), "i opens the detail view");
         assert_eq!(p.handle_key(key(KeyCode::Esc), &mut sel), None);
-        assert!(!p.is_detail(), "Esc steps back to the list, it does not quit");
+        assert!(
+            !p.is_detail(),
+            "Esc steps back to the list, it does not quit"
+        );
     }
 
     /// `t` imports the SELECTED row, and in the detail view Enter does the same — while on the list

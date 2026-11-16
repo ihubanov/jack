@@ -2432,8 +2432,7 @@ pub async fn run_interactive(
                                         // not fall through to `capture`: that path would run
                                         // `session_pick`, which takes the terminal — a second
                                         // alternate screen inside the one already on display.
-                                        let bare_session =
-                                            matches!(&parsed.command,
+                                        let bare_session = matches!(&parsed.command,
                                                 crate::takeover::TakeoverCommand::Session(s)
                                                     if s.verb.is_none() && s.uuid.is_none());
                                         if bare_session {
@@ -3253,9 +3252,7 @@ pub async fn run_interactive(
                             } else {
                                 ui.emit(UiEvent::Notice {
                                     level: jack_tui::NoticeLevel::Info,
-                                    message: format!(
-                                        "{text}\nresume it with: jack --resume {id}"
-                                    ),
+                                    message: format!("{text}\nresume it with: jack --resume {id}"),
                                 })
                                 .await;
                             }
