@@ -164,7 +164,7 @@ impl ScanBudget {
     /// The bytes charged so far — what this walk actually cost, not what it was allowed.
     ///
     /// `Grep` returns this to its regression test and deliberately keeps it OUT of the tool's
-    /// `data` payload: that shape is pinned to the captured reference
+    /// `data` payload: that shape is pinned to the captured CLI shape
     /// (`conformance/fixtures/tools/grep-tool.json`, `docs/spec/tools/grep.md`), so a new JSON
     /// field would drift from the CLI Jack reproduces. Without a reader, a cost claim is
     /// unfalsifiable, which is how a 17.3 GB read passed a green suite (#574).

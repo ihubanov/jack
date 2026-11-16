@@ -161,7 +161,7 @@ impl Tool for Grep {
             crate::scan::GREP_MAX_BYTES_READ,
         ) {
             // #574: the third element is the bytes this walk actually cost, DELIBERATELY dropped
-            // here. `data` is pinned to the captured reference
+            // here. `data` is pinned to the captured CLI shape
             // (`conformance/fixtures/tools/grep-tool.json`, `docs/spec/tools/grep.md`), so a new
             // JSON field would drift from the CLI Jack reproduces. It is returned at all so the
             // regression test can assert an exact byte count instead of an RSS bound.
@@ -662,7 +662,7 @@ mod tests {
     /// after reading 17.3 GB. The assertion that matters is the byte count the walk reports: it is
     /// deterministic, whereas an RSS bound is not. It is `search()`'s third return value, read
     /// here directly because `call()` keeps it out of the tool's `data` payload — that shape is
-    /// pinned to the captured reference (`conformance/fixtures/tools/grep-tool.json`,
+    /// pinned to the captured CLI shape (`conformance/fixtures/tools/grep-tool.json`,
     /// `docs/spec/tools/grep.md`) — and it is asserted as an exact 21 bytes. The binary is created
     /// with `set_len` so the test costs no disk I/O for its size.
     #[tokio::test]
@@ -724,9 +724,15 @@ mod tests {
 
                 // #574: and the count this test's own doc comment has named all along. Arguments
                 // mirror `call()`'s for a pattern-only search, so this is the same walk.
-                let (walk_files, walk_capped, scanned) =
-                    search(&dir, "alpha", None, false, false, crate::scan::GREP_MAX_BYTES_READ)
-                        .expect("the tree is searchable");
+                let (walk_files, walk_capped, scanned) = search(
+                    &dir,
+                    "alpha",
+                    None,
+                    false,
+                    false,
+                    crate::scan::GREP_MAX_BYTES_READ,
+                )
+                .expect("the tree is searchable");
                 assert_eq!(
                     walk_files.len(),
                     d["numFiles"].as_u64().unwrap_or(u64::MAX) as usize,
@@ -742,8 +748,7 @@ mod tests {
                 // never charged. A larger count means a pruned directory was walked or the cache
                 // binary was READ; a smaller one means the real source was never searched.
                 assert_eq!(
-                    scanned,
-                    21,
+                    scanned, 21,
                     "a correct walk charges 21 bytes (src/real.rs alone), got {scanned}"
                 );
             }
