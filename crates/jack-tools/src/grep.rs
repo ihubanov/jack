@@ -152,7 +152,14 @@ impl Tool for Grep {
             .map(|n| n as usize);
         let offset = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-        let outcome = match search(&root, pattern, glob, case_insensitive, multiline) {
+        let outcome = match search(
+            &root,
+            pattern,
+            glob,
+            case_insensitive,
+            multiline,
+            crate::scan::GREP_MAX_BYTES_READ,
+        ) {
             Ok((files, capped)) => format_outcome(mode, &files, head_limit, offset, capped),
             Err(e) => Outcome::error(format!("Grep: {e}")),
         };
@@ -169,12 +176,19 @@ struct FileHits {
     hits: Vec<Hit>,
 }
 
+/// Walk `root` and collect every match.
+///
+/// `max_bytes` is the byte budget this walk may spend. It is a parameter rather than the
+/// [`GREP_MAX_BYTES_READ`](crate::scan::GREP_MAX_BYTES_READ) constant so the cap can be exercised
+/// by a real walk in a test — a 256 MiB cap cannot be reached by any tree a test may write, and a
+/// budget proved only by `ScanBudget`'s own arithmetic is a claim about a type, not about `Grep`.
 fn search(
     root: &std::path::Path,
     pattern: &str,
     glob: Option<&str>,
     case_insensitive: bool,
     multiline: bool,
+    max_bytes: u64,
 ) -> Result<(Vec<FileHits>, Option<&'static str>), String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(case_insensitive)
@@ -218,7 +232,7 @@ fn search(
     let mut capped: Option<&'static str> = None;
     // #574: a hard cap on what ONE call may read. Charged before each file is opened, so the
     // call stops at the cap rather than exceeding it by the size of the next file.
-    let mut budget = crate::scan::ScanBudget::new(crate::scan::GREP_MAX_BYTES_READ);
+    let mut budget = crate::scan::ScanBudget::new(max_bytes);
     let mut files_visited = 0usize;
     for entry in walk.build() {
         let entry = match entry {
@@ -706,8 +720,10 @@ mod tests {
 
     /// #574: the byte budget stops a walk that would otherwise read the whole tree, and says so.
     ///
-    /// The cap is 256 MiB, far more than a test may write, so the assertion is made against the
-    /// `ScanBudget` the walk actually uses rather than by materialising the bytes.
+    /// This is the arithmetic half: `ScanBudget` refuses the read that would overshoot, and the
+    /// marker that reports a capped search is not the `head_limit` one. The walk-level half — that
+    /// `search` actually spends from such a budget — is
+    /// [`a_real_walk_stops_at_the_byte_cap_and_reports_itself_incomplete`].
     #[test]
     fn the_byte_budget_stops_the_walk_and_is_reported_as_incomplete() {
         use crate::scan::ScanBudget;
@@ -750,5 +766,62 @@ mod tests {
         } else {
             panic!("expected two Ok outcomes");
         }
+    }
+
+    /// #574: a REAL walk spends from the byte budget and stops, reporting itself incomplete.
+    ///
+    /// The test above proves the arithmetic of `ScanBudget`; this one proves `search` is wired to
+    /// it, which is the claim the `GREP_MAX_BYTES_READ` comment makes and which nothing exercised.
+    /// The production cap is 256 MiB — unreachable by any tree a test may write — so the budget is
+    /// a parameter and this test passes a small one. Every file matches `alpha`, so a result that
+    /// names fewer files than exist can only be the cap: a gitignore, prune or binary rule would
+    /// show up in the control arm.
+    #[test]
+    fn a_real_walk_stops_at_the_byte_cap_and_reports_itself_incomplete() {
+        let dir = std::env::temp_dir().join(format!("jack-grep-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        const FILES: usize = 6;
+        for i in 0..FILES {
+            std::fs::write(
+                dir.join(format!("f{i}.txt")),
+                "alpha bravo charlie delta echo foxtrot golf hotel india juliet\n",
+            )
+            .unwrap();
+        }
+        let per_file = std::fs::metadata(dir.join("f0.txt")).unwrap().len();
+        // Room for two files and not the third: the charge that would cross the cap is refused.
+        let budget = per_file * 2;
+
+        let (files, capped) =
+            search(&dir, "alpha", None, false, false, budget).expect("the pattern is valid");
+
+        assert_eq!(
+            capped,
+            Some("the byte cap"),
+            "a walk that could not read the whole tree must say which cap stopped it"
+        );
+        assert!(
+            !files.is_empty(),
+            "the files the budget paid for are still searched and reported, not discarded"
+        );
+        assert!(
+            files.len() < FILES,
+            "the walk stopped early: {} of {FILES} files searched within {budget} bytes",
+            files.len()
+        );
+
+        // Control: the same tree uncapped finds every file, so the shortfall above is the budget
+        // and not a quiet exclusion rule.
+        let (all, uncapped) =
+            search(&dir, "alpha", None, false, false, u64::MAX).expect("the pattern is valid");
+        assert_eq!(uncapped, None, "an unbounded walk is not capped");
+        assert_eq!(
+            all.len(),
+            FILES,
+            "every file matches `alpha`, so all {FILES} must be found when uncapped"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
