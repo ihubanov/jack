@@ -10129,6 +10129,19 @@ mod tests {
 
     /// #319: `NO_COLOR` keeps the shapes (prompt wordmark, rule, gutter) and drops the band — the
     /// speakers are still separated when no hue is available.
+    ///
+    /// Presence is only half of it, and the weaker half. Everything asserted below proves each mark
+    /// SURVIVES the colourless path; none of it proves the marks stay APART — a render that stamped
+    /// both on one row would pass every assertion here while destroying the one property #319 exists
+    /// to protect ("it is really hard to say which message is jack which is user"). So the
+    /// SEPARATION assertions at the end are the point of this test, not a garnish.
+    ///
+    /// This is the same disjointness `check_speaker_identity` grades on a Jack grid
+    /// (`conformance/tools/tui_parity_gate.py:2519`), restated in Rust because that gate CANNOT reach
+    /// this frame: it force-neutralises `NO_COLOR` on every capture (`:5746`) and refuses to grade a
+    /// frame carrying no colour at all (`:2615`), which is exactly what `mono()` produces. The
+    /// colourless path is therefore graded here or nowhere, which is why #319 lists it as its own
+    /// done-when item.
     #[tokio::test]
     async fn no_color_keeps_the_shapes_and_drops_the_band() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
@@ -10165,6 +10178,66 @@ mod tests {
             buf[(59, user as u16)].bg,
             Theme::mono().resolve(Token::UserBand),
             "no band is painted when colour is off: \n{screen}"
+        );
+
+        // ---- SEPARATION: the claim the shapes exist FOR, and the half this test was missing ----
+        // `rows` above are the full-width buffer lines, so `.starts_with` is an anchored column-0
+        // test: these are the marks as a reader actually sees them down the left edge.
+        let prompt_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.starts_with(USER_PROMPT))
+            .map(|(i, _)| i)
+            .collect();
+        let gutter_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.starts_with(JACK_GUTTER))
+            .map(|(i, _)| i)
+            .collect();
+
+        // One submitted turn draws ONE command row. Two means the prompt was echoed rather than
+        // drawn — the pre-#319 reading where the two turns looked alike.
+        assert_eq!(
+            prompt_rows.len(),
+            1,
+            "one submitted turn must draw exactly one prompt row, got {prompt_rows:?}: \n{screen}"
+        );
+        assert!(
+            !gutter_rows.is_empty(),
+            "Jack's block must keep its gutter with no colour: \n{screen}"
+        );
+
+        // DISJOINT MARKS — the two speakers must not share a shape. Checked from both directions,
+        // because either stamp can leak: a gutter painted into the user's row, or the user's
+        // wordmark carried by a reply row. The first is redundant against the anchored prefixes
+        // today, and is kept deliberately: it is the assertion that would FIRE if a future render
+        // put both marks on one row, which is the regression this test exists to catch.
+        for &i in &prompt_rows {
+            assert!(
+                !rows[i].starts_with(JACK_GUTTER),
+                "row {i} wears BOTH the user wordmark and the reply gutter: \n{screen}"
+            );
+            assert!(
+                !rows[i].contains(JACK_GUTTER),
+                "the user's turn at row {i} carries the reply gutter — the two speakers share a \
+                 mark, so with no hue available nothing tells them apart: \n{screen}"
+            );
+        }
+        for &i in &gutter_rows {
+            assert!(
+                !rows[i].contains(USER_PROMPT.trim_end()),
+                "the reply row {i} carries the user's wordmark: the two speakers share a mark, so \
+                 with no hue available nothing tells them apart: \n{screen}"
+            );
+        }
+
+        // And the reply keeps its own header, which is what #319 says replaces the arrow label. A
+        // gutter with no `[jack]` header would still be a straight left edge, but nothing would name
+        // the speaker — half of what the header is for.
+        assert!(
+            rows.iter().any(|r| r.contains(JACK_LABEL)),
+            "the `[jack]` header must survive NO_COLOR: \n{screen}"
         );
     }
 

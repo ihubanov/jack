@@ -131,11 +131,18 @@ a narrower one.
 
 | test | what it pins |
 |---|---|
-| `a_user_turn_is_a_command_on_a_full_width_band` (`:9739`) | the prompt wordmark on a band that reaches the pane edge |
-| `jacks_reply_opens_with_its_header_and_hangs_on_the_gutter` (`:9785`) | `[jack]` header and the gutter on every body row |
-| `no_color_keeps_the_shapes_and_drops_the_band` (`:9839`) | `mono()` keeps the glyphs and draws **no** band |
-| `user_turn_is_attributed_before_the_reply` (`:9704`) | the user's turn precedes and is distinguishable from the reply |
-| `a_multiline_user_turn_renders_both_lines` (`:11721`) | `USER_CONT` keeps a wrapped turn on one left edge |
+| `a_user_turn_is_a_command_on_a_full_width_band` (`:10033`) | the prompt wordmark on a band that reaches the pane edge |
+| `jacks_reply_opens_with_its_header_and_hangs_on_the_gutter` (`:10079`) | `[jack]` header and the gutter on every body row |
+| `no_color_keeps_the_shapes_and_drops_the_band` (`:10146`) | `mono()` keeps the glyphs, draws **no** band, and keeps the two speakers' marks **disjoint** |
+| `user_turn_is_attributed_before_the_reply` (`:9998`) | the user's turn precedes and is distinguishable from the reply |
+| `a_multiline_user_turn_renders_both_lines` (`:12088`) | `USER_CONT` keeps a wrapped turn on one left edge |
+
+The colourless row is the one that cannot be graded anywhere else. The parity gate
+force-neutralises `NO_COLOR` on every capture (`tui_parity_gate.py:5746`) and refuses to grade a
+frame that carries no colour at all (`:2615`), so a `mono()` frame is reachable only from the
+renderer seam. That test therefore pins presence *and* separation: no row may wear both marks, and
+the reply keeps its `[jack]` header. Presence alone would pass a render that stamped both speakers'
+shapes on one row — the exact ambiguity this page exists to remove.
 
 **At theme resolution** — `crates/jack-tui/src/theme.rs::tests`: `no_color_wins_over_every_other_selector`,
 `an_empty_no_color_does_not_disable_colour`, `a_light_terminal_background_selects_the_light_theme`,
