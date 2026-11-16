@@ -105,6 +105,20 @@ ALLOW_STR+=$'CLAUDE_CONFIG_DIR\tsource-root env-var override the importer READS 
 # path the user pointed it at. Depends on the `strings`-glued form (`.claude` + adjacent literals),
 # so the prefix is the occurrence that has to clear.
 ALLOW_STR+=$'.claude\tsource config-directory name under HOME that the importer OPENS and names in the path it reports — the user directory, not vendor voice (#558 class 5)\n'
+# The RENAMED sibling layout (#587), the same class-5 kind and the same defence: the operator's own
+# source tree is named `.claude-local`, so the importer must OPEN it and may name it inside the
+# `source root: <path>` it reports. It is not text Jack says about itself — it is the directory the
+# user pointed the importer at. Defined ONCE, in `crates/jack-cli/src/takeover/ident.rs`
+# (`SOURCE_CONFIG_DIR_NAMES`, pinned by exact line in `ops/publish-voice-allow.txt`).
+# NOTE ON SCOPE: the supervisor's ruling is that this literal is allowed ONLY in takeover/ident.rs.
+# This gate CANNOT express that: it masks `ALLOW_STR` as substrings over the whole `strings` dump,
+# which carries no file provenance, so there is no per-file allow mechanism to scope it with (grep
+# for one returns nothing). What holds the scope in practice is the SOURCE gate: listing
+# ident.rs:83 by exact line in `ops/publish-voice-allow.txt` means any NEW use of `.claude-local`
+# in another file re-trips that gate until it is justified line by line. Listed here so the intent
+# is greppable next to `.claude`; this entry is a superset of what the mask strictly needs, since
+# the `.claude` entry above already clears `.claude-local` as a substring.
+ALLOW_STR+=$'.claude-local\tsource config-directory name of the RENAMED layout the importer OPENS and names in the path it reports — the user directory, not vendor voice, scoped by ruling to takeover/ident.rs (#587 class 5)\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'

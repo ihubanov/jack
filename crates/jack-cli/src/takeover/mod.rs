@@ -25,11 +25,44 @@ use self::config_import::Scope;
 use self::report::{Action, Report};
 
 /// `jack takeover` — import work from an upstream CLI installation.
+///
+/// This is the `Takeover` variant's inner type in `main.rs`'s `Cli`, and it is ALSO the type the
+/// in-session `/takeover` command parses into (#587), through [`TakeoverInvocation`]: one clap
+/// grammar serves both, so `/takeover` accepts exactly the words the CLI accepts and refuses
+/// exactly the ones it refuses.
 #[derive(Debug, Args)]
 pub struct TakeoverArgs {
     /// What to do.
     #[command(subcommand)]
     pub command: TakeoverCommand,
+}
+
+/// The whole `takeover <verb> …` invocation, for a caller that parses a full argv of its own
+/// (#587 — the in-session `/takeover` command).
+///
+/// `main.rs`'s `Cli` already nests these same types under its `Takeover` variant, so this is not a
+/// second grammar: it is the smallest wrapper that puts [`TakeoverCommand`] where clap expects a
+/// subcommand, which a bare [`TakeoverArgs`] cannot do on its own (`TakeoverArgs` is the *contents*
+/// of a subcommand, not the command).
+// gate: only `slash::parse_takeover` constructs it, and that has no caller outside the TUI
+// surface and the `slash` tests — the same split as `slash::help_text`.
+#[cfg(any(test, feature = "tui"))]
+#[derive(Debug, clap::Parser)]
+pub struct TakeoverInvocation {
+    /// What to do.
+    #[command(subcommand)]
+    pub command: TakeoverCommand,
+}
+
+#[cfg(any(test, feature = "tui"))]
+impl TakeoverInvocation {
+    /// The importer's arguments.
+    #[must_use]
+    pub fn into_args(self) -> TakeoverArgs {
+        TakeoverArgs {
+            command: self.command,
+        }
+    }
 }
 
 /// The three takeover verbs (spec §3.1).
@@ -97,50 +130,183 @@ pub struct SessionArgs {
     pub root: Option<PathBuf>,
 }
 
+/// Where a verb's two streams go (§3.3).
+///
+/// The importer has exactly two outputs and they mean different things: **stdout** carries the
+/// values a caller acts on (counts, rows, the resume line) and **stderr** carries diagnostics. A
+/// caller that renders the run somewhere other than a terminal — the in-session `/takeover`
+/// command, whose transcript is not stdout — needs the same strings, not a re-implementation of
+/// them. So the verbs write through this seam rather than through `println!`/`eprintln!` directly,
+/// and both surfaces run the SAME rendering code (#587).
+///
+/// An enum rather than a pair of boxed closures: the captured arm owns two `String`s, so there is
+/// no aliasing question to reason about and no allocation per line. The CLI arm writes through
+/// unchanged, so the importer's terminal output is byte-for-byte what it was before #587.
+enum Streams {
+    /// The CLI path — write straight through, exactly as the importer always did.
+    Stdio,
+    /// The in-session path — accumulate both streams, tagged by which one each line came from.
+    ///
+    /// Gated with [`capture`]: a default-feature build has no in-session surface, so this variant
+    /// would be "never constructed" and `-D warnings` refuses that.
+    #[cfg(any(test, feature = "tui"))]
+    Buffered { stdout: String, stderr: String },
+}
+
+impl Streams {
+    /// A value a caller acts on (§3.3) — one line, no trailing newline in the argument.
+    fn out(&mut self, line: &str) {
+        match self {
+            Self::Stdio => println!("{line}"),
+            #[cfg(any(test, feature = "tui"))]
+            Self::Buffered { stdout, .. } => {
+                stdout.push_str(line);
+                stdout.push('\n');
+            }
+        }
+    }
+
+    /// A diagnostic (§3.3).
+    fn err(&mut self, line: &str) {
+        match self {
+            Self::Stdio => eprintln!("{line}"),
+            #[cfg(any(test, feature = "tui"))]
+            Self::Buffered { stderr, .. } => {
+                stderr.push_str(line);
+                stderr.push('\n');
+            }
+        }
+    }
+}
+
+/// Whether a verb succeeded — the shape [`run`] maps to a process exit code (§3.3).
+///
+/// An internal enum rather than `std::process::ExitCode` because `ExitCode` implements neither
+/// `PartialEq` nor `Debug`, so a capture cannot report "this run would have failed" from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Exit 0 — including the findings that are not failures (an empty source, nothing to import).
+    Ok,
+    /// Exit 1 — the action failed or a write was refused, with stdout left empty.
+    Failed,
+}
+
+impl Outcome {
+    fn code(self) -> std::process::ExitCode {
+        match self {
+            Self::Ok => std::process::ExitCode::SUCCESS,
+            Self::Failed => std::process::ExitCode::from(1),
+        }
+    }
+}
+
 /// Run `takeover` and map the outcome to an exit code (§3.3).
 #[must_use]
 pub fn run(args: &TakeoverArgs) -> std::process::ExitCode {
-    match &args.command {
-        TakeoverCommand::Detect(a) => run_detect(a),
-        TakeoverCommand::Config(a) => run_config(a),
-        TakeoverCommand::Session(a) => run_session(a),
+    let mut streams = Streams::Stdio;
+    dispatch(args, &mut streams).code()
+}
+
+/// Run `takeover` with both streams captured, returning what was written (#587).
+///
+/// This is the in-session entry point. It shares [`dispatch`] with [`run`]; the ONLY difference
+/// between the two surfaces is which [`Streams`] arm is installed, so a `/takeover detect` renders
+/// through the same `streams.out`/`streams.err` calls `jack takeover detect` does. The CLI arm is
+/// `println!`/`eprintln!` on that same `&str`, which is why the seam is the whole mechanism.
+// gated: the in-session surface is the only caller, and a default-feature build has none —
+// `-D warnings` refuses a dead function. `test` keeps the stream-placement checks below.
+#[cfg(any(test, feature = "tui"))]
+#[must_use]
+pub fn capture(args: &TakeoverArgs) -> Capture {
+    let mut streams = Streams::Buffered {
+        stdout: String::new(),
+        stderr: String::new(),
+    };
+    let outcome = dispatch(args, &mut streams);
+    let Streams::Buffered { stdout, stderr } = streams else {
+        // `capture` constructed the buffered arm two lines up and nothing can change it.
+        unreachable!("capture always installs the buffered sink")
+    };
+    Capture {
+        stdout,
+        stderr,
+        failed: outcome == Outcome::Failed,
     }
 }
 
-fn fail(message: &str) -> std::process::ExitCode {
+/// A captured `takeover` run (#587).
+#[cfg(any(test, feature = "tui"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// The values a caller acts on — what the CLI would have put on stdout.
+    pub stdout: String,
+    /// The diagnostics — what the CLI would have put on stderr.
+    pub stderr: String,
+    /// Whether the run would have exited non-zero.
+    pub failed: bool,
+}
+
+#[cfg(any(test, feature = "tui"))]
+impl Capture {
+    /// The transcript text for the in-session surface: the rows, then the diagnostics.
+    ///
+    /// Diagnostics follow the rows because that is the order the CLI's own streams settle in, and
+    /// they are kept rather than dropped: "nothing to import", "dry run", and the refusal reasons
+    /// are the lines that tell the operator what happened when nothing was printed.
+    #[must_use]
+    pub fn transcript(&self) -> String {
+        let mut text = self.stdout.clone();
+        text.push_str(&self.stderr);
+        text
+    }
+}
+
+/// The shared verb dispatch both surfaces run (#587).
+fn dispatch(args: &TakeoverArgs, streams: &mut Streams) -> Outcome {
+    match &args.command {
+        TakeoverCommand::Detect(a) => run_detect(a, streams),
+        TakeoverCommand::Config(a) => run_config(a, streams),
+        TakeoverCommand::Session(a) => run_session(a, streams),
+    }
+}
+
+fn fail(message: &str, streams: &mut Streams) -> Outcome {
     // Diagnostics to stderr only; stdout stays empty (§3.3).
-    eprintln!("takeover: {message}");
-    std::process::ExitCode::from(1)
+    streams.err(&format!("takeover: {message}"));
+    Outcome::Failed
 }
 
 /// `detect` — everything a caller needs to choose its next command (§3.2).
-fn run_detect(args: &DetectArgs) -> std::process::ExitCode {
+fn run_detect(args: &DetectArgs, streams: &mut Streams) -> Outcome {
     let root = match source::resolve(args.root.as_deref()) {
         Ok(root) => root,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
-        return fail(&format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
+        return fail(
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
+            streams,
+        );
     }
     let home = match source::destination_home() {
         Ok(home) => home,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
-    println!(
+    streams.out(&format!(
         "source root: {} (from {})",
         root.path.display(),
         root.origin.label()
-    );
-    println!("jack home:   {}", home.display());
-    println!("categories:");
+    ));
+    streams.out(&format!("jack home:   {}", home.display()));
+    streams.out("categories:");
     for (label, count) in config_import::counts(&root.path) {
-        println!("  {label:<9} {count}");
+        streams.out(&format!("  {label:<9} {count}"));
     }
     let entries = session::scan(&root.path);
-    println!("sessions: {}", entries.len());
+    streams.out(&format!("sessions: {}", entries.len()));
     for entry in entries.iter().take(20) {
         let mut probe = entry.clone();
         // A summary read, not a full scan: a real tree holds thousands of transcripts (§3.2).
@@ -154,16 +320,19 @@ fn run_detect(args: &DetectArgs) -> std::process::ExitCode {
         } else {
             "new"
         };
-        println!("  {}  {:>10}  {held}  {cwd}", probe.id, probe.size);
+        streams.out(&format!(
+            "  {}  {:>10}  {held}  {cwd}",
+            probe.id, probe.size
+        ));
     }
     if entries.len() > 20 {
-        println!("  … {} more", entries.len() - 20);
+        streams.out(&format!("  … {} more", entries.len() - 20));
     }
-    std::process::ExitCode::SUCCESS
+    Outcome::Ok
 }
 
 /// `config` (§5.1).
-fn run_config(args: &ConfigArgs) -> std::process::ExitCode {
+fn run_config(args: &ConfigArgs, streams: &mut Streams) -> Outcome {
     let scope = if args.project_only {
         Scope::ProjectOnly
     } else if args.global_only {
@@ -173,67 +342,87 @@ fn run_config(args: &ConfigArgs) -> std::process::ExitCode {
     };
     let root = match source::resolve(args.root.as_deref()) {
         Ok(root) => root,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
-        return fail(&format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
+        return fail(
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
+            streams,
+        );
     }
     let home = match source::destination_home() {
         Ok(home) => home,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => return fail(&format!("cannot determine the current directory: {e}")),
+        Err(e) => {
+            return fail(
+                &format!("cannot determine the current directory: {e}"),
+                streams,
+            )
+        }
     };
     let report = match config_import::run(&root.path, &home, &cwd, scope, args.dry_run, args.force)
     {
         Ok(report) => report,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
-    emit(&report, args.dry_run)
+    emit(&report, args.dry_run, streams)
 }
 
 /// `session <uuid|latest|list|info>` (§5.2, §5.3).
-fn run_session(args: &SessionArgs) -> std::process::ExitCode {
+fn run_session(args: &SessionArgs, streams: &mut Streams) -> Outcome {
     match (args.verb.as_str(), args.uuid.as_deref()) {
-        ("list", None) => session_list(args.root.as_deref()),
-        ("info", Some(uuid)) => session_info(args.root.as_deref(), uuid),
+        ("list", None) => session_list(args.root.as_deref(), streams),
+        ("info", Some(uuid)) => session_info(args.root.as_deref(), uuid, streams),
         // A verb with a missing argument, or a verb with a stray positional.
-        ("list", Some(_)) => fail("usage: takeover session list"),
-        ("info", None) => fail("usage: takeover session info <uuid>"),
+        ("list", Some(_)) => fail("usage: takeover session list", streams),
+        ("info", None) => fail("usage: takeover session info <uuid>", streams),
         // `latest` and a bare id both import; neither takes a second positional.
-        (target, None) => session_import(args.root.as_deref(), target, args.dry_run, args.force),
+        (target, None) => session_import(
+            args.root.as_deref(),
+            target,
+            args.dry_run,
+            args.force,
+            streams,
+        ),
         // A session id followed by another token: a usage error that writes nothing.
-        _ => fail("usage: takeover session <uuid|latest|list|info>"),
+        _ => fail("usage: takeover session <uuid|latest|list|info>", streams),
     }
 }
 
-fn session_list(root_arg: Option<&Path>) -> std::process::ExitCode {
+fn session_list(root_arg: Option<&Path>, streams: &mut Streams) -> Outcome {
     let root = match source::resolve(root_arg) {
         Ok(root) => root,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
-        return fail(&format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
+        return fail(
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
+            streams,
+        );
     }
     let home = match source::destination_home() {
         Ok(home) => home,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     let entries = session::scan(&root.path);
     if entries.is_empty() {
         // An empty source is a finding, not a failure (§3.3).
-        println!("no sessions found under {}", root.path.display());
-        return std::process::ExitCode::SUCCESS;
+        streams.out(&format!("no sessions found under {}", root.path.display()));
+        return Outcome::Ok;
     }
-    println!("{:<38} {:<12} {:>10}  cwd", "id", "started", "bytes");
+    streams.out(&format!(
+        "{:<38} {:<12} {:>10}  cwd",
+        "id", "started", "bytes"
+    ));
     for entry in &entries {
         let mut probe = entry.clone();
         let _ = session::inspect_bounded(&mut probe, Some(session::SUMMARY_RECORDS));
@@ -250,53 +439,65 @@ fn session_list(root_arg: Option<&Path>) -> std::process::ExitCode {
         } else {
             ""
         };
-        println!(
+        streams.out(&format!(
             "{:<38} {:<12} {:>10}  {cwd}{held}",
             probe.id, started, probe.size
-        );
+        ));
     }
-    std::process::ExitCode::SUCCESS
+    Outcome::Ok
 }
 
-fn session_info(root_arg: Option<&Path>, uuid: &str) -> std::process::ExitCode {
+fn session_info(root_arg: Option<&Path>, uuid: &str, streams: &mut Streams) -> Outcome {
     let root = match source::resolve(root_arg) {
         Ok(root) => root,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
-        return fail(&format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
+        return fail(
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
+            streams,
+        );
     }
     let entries = session::scan(&root.path);
     let Some(mut entry) = entries.into_iter().find(|e| e.id == uuid) else {
-        return fail(&format!("no session with id {uuid} in the source install"));
+        return fail(
+            &format!("no session with id {uuid} in the source install"),
+            streams,
+        );
     };
     if let Err(e) = session::inspect(&mut entry) {
-        return fail(&format!("read {}: {e}", entry.path.display()));
+        return fail(&format!("read {}: {e}", entry.path.display()), streams);
     }
-    println!("id:       {}", entry.id);
-    println!("source:   {}", entry.path.display());
-    println!("slug:     {}", entry.source_slug);
-    println!("bytes:    {}", entry.size);
-    println!(
+    streams.out(&format!("id:       {}", entry.id));
+    streams.out(&format!("source:   {}", entry.path.display()));
+    streams.out(&format!("slug:     {}", entry.source_slug));
+    streams.out(&format!("bytes:    {}", entry.size));
+    streams.out(&format!(
         "cwd:      {}",
         entry.recorded_cwd.as_ref().map_or_else(
             || "(none recorded)".to_string(),
             |c| c.display().to_string()
         )
-    );
-    println!("first:    {}", entry.first_ts.as_deref().unwrap_or("-"));
-    println!("last:     {}", entry.last_ts.as_deref().unwrap_or("-"));
-    println!("records:  {}", entry.records);
+    ));
+    streams.out(&format!(
+        "first:    {}",
+        entry.first_ts.as_deref().unwrap_or("-")
+    ));
+    streams.out(&format!(
+        "last:     {}",
+        entry.last_ts.as_deref().unwrap_or("-")
+    ));
+    streams.out(&format!("records:  {}", entry.records));
     let mut kinds: Vec<(String, usize)> = entry.type_counts.into_iter().collect();
     kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    println!("types:");
+    streams.out("types:");
     for (kind, count) in kinds {
-        println!("  {kind:<28} {count}");
+        streams.out(&format!("  {kind:<28} {count}"));
     }
-    std::process::ExitCode::SUCCESS
+    Outcome::Ok
 }
 
 fn session_import(
@@ -304,24 +505,33 @@ fn session_import(
     target: &str,
     dry_run: bool,
     force: bool,
-) -> std::process::ExitCode {
+    streams: &mut Streams,
+) -> Outcome {
     let root = match source::resolve(root_arg) {
         Ok(root) => root,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if !source::is_readable_dir(&root.path) {
-        return fail(&format!(
-            "source root {} is missing or unreadable",
-            root.path.display()
-        ));
+        return fail(
+            &format!(
+                "source root {} is missing or unreadable",
+                root.path.display()
+            ),
+            streams,
+        );
     }
     let home = match source::destination_home() {
         Ok(home) => home,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => return fail(&format!("cannot determine the current directory: {e}")),
+        Err(e) => {
+            return fail(
+                &format!("cannot determine the current directory: {e}"),
+                streams,
+            )
+        }
     };
 
     let entries = session::scan(&root.path);
@@ -334,24 +544,25 @@ fn session_import(
             Some(found) => {
                 let mut chosen = found.clone();
                 if let Err(err) = session::inspect(&mut chosen) {
-                    return fail(&format!("read {}: {err}", chosen.path.display()));
+                    return fail(&format!("read {}: {err}", chosen.path.display()), streams);
                 }
                 chosen
             }
-            None => return fail("the source install holds no sessions"),
+            None => return fail("the source install holds no sessions", streams),
         }
     } else {
         match entries.into_iter().find(|e| e.id == target) {
             Some(mut e) => {
                 if let Err(err) = session::inspect(&mut e) {
-                    return fail(&format!("read {}: {err}", e.path.display()));
+                    return fail(&format!("read {}: {err}", e.path.display()), streams);
                 }
                 e
             }
             None => {
-                return fail(&format!(
-                    "no session with id {target} in the source install"
-                ))
+                return fail(
+                    &format!("no session with id {target} in the source install"),
+                    streams,
+                )
             }
         }
     };
@@ -359,52 +570,194 @@ fn session_import(
     let mut report = Report::default();
     let action = match session::import_one(&home, &entry, dry_run, force, &mut report) {
         Ok(action) => action,
-        Err(e) => return fail(&e),
+        Err(e) => return fail(&e, streams),
     };
     if action == Action::Refused {
         for path in report.refused_paths() {
-            eprintln!(
+            streams.err(&format!(
                 "takeover: refusing to overwrite {} (pass --force)",
                 path.display()
-            );
+            ));
         }
-        return std::process::ExitCode::from(1);
+        return Outcome::Failed;
     }
     for item in &report.items {
-        eprintln!("{}", item.row());
+        streams.err(&item.row());
     }
     // §7: the line goes to stdout, and only on success — a resume line printed beside an exit 1
     // would hand the caller a command that cannot work.
     if let Some(recorded) = entry.recorded_cwd.clone() {
-        println!("{}", session::resume_line(&entry.id, &recorded, &cwd));
+        streams.out(&session::resume_line(&entry.id, &recorded, &cwd));
     } else {
-        eprintln!(
+        streams.err(&format!(
             "takeover: {} records no cwd; continue it from the directory it was run in",
             entry.id
-        );
+        ));
     }
-    std::process::ExitCode::SUCCESS
+    Outcome::Ok
 }
 
 /// Print a config report and choose the exit code (§3.3, §3.5).
-fn emit(report: &Report, dry_run: bool) -> std::process::ExitCode {
+fn emit(report: &Report, dry_run: bool, streams: &mut Streams) -> Outcome {
     if report.any_refused() {
         for path in report.refused_paths() {
-            eprintln!(
+            streams.err(&format!(
                 "takeover: refusing to overwrite {} (pass --force)",
                 path.display()
-            );
+            ));
         }
-        return std::process::ExitCode::from(1);
+        return Outcome::Failed;
     }
     for item in &report.items {
-        println!("{}", item.row());
+        streams.out(&item.row());
     }
     if !report.any_write() {
         // "There was nothing to import" is a finding, not a failure (§3.3).
-        eprintln!("takeover: nothing to import");
+        streams.err("takeover: nothing to import");
     } else if dry_run {
-        eprintln!("takeover: dry run — nothing was written");
+        streams.err("takeover: dry run — nothing was written");
     }
-    std::process::ExitCode::SUCCESS
+    Outcome::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A SYNTHETIC `$HOME` holding one config layout, so nothing here reads a live tree.
+    struct Home {
+        dir: PathBuf,
+    }
+
+    impl Home {
+        fn new() -> Self {
+            // The thread id keeps concurrently-running tests off each other's directory.
+            let dir = std::env::temp_dir().join(format!(
+                "jack-takeover-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(ident::SOURCE_CONFIG_DIR_NAMES[0]))
+                .expect("create the synthetic source layout");
+            Self { dir }
+        }
+
+        fn source_root(&self) -> PathBuf {
+            self.dir.join(ident::SOURCE_CONFIG_DIR_NAMES[0])
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn detect(root: PathBuf) -> TakeoverArgs {
+        TakeoverArgs {
+            command: TakeoverCommand::Detect(DetectArgs { root: Some(root) }),
+        }
+    }
+
+    /// What the in-session surface gets is exactly what the CLI would put on each stream (#587).
+    ///
+    /// This asserts the two properties that make the parity claim MEANINGFUL and checkable
+    /// without a compiler on this host:
+    ///
+    /// 1. **Both lines land on the right stream.** `detect` writes its report to stdout and its
+    ///    closing diagnostic to stderr (§3.3); if the seam ever crossed them, this fails.
+    /// 2. **`stdout` is non-empty.** That is what rules out the vacuous reading — a sink that
+    ///    captured nothing at all would satisfy an equality against an empty string, so the test
+    ///    refuses to pass unless the rendering really produced rows.
+    ///
+    /// The source root is the synthetic one, so this never reads or writes the operator's install.
+    /// `destination_home` still resolves the REAL `$HOME` (it is a read of the destination, not of
+    /// the source), which is why the assertion is on the report's own line and not on the whole
+    /// transcript: the destination path is whatever this host has.
+    ///
+    /// What it does NOT prove, stated rather than implied: that the bytes equal a `println!` run
+    /// of the same verb. Both sinks here go through [`Streams`], so that comparison would be the
+    /// buffered arm against itself. The CLI arm is `Streams::Stdio`'s `println!`/`eprintln!`, one
+    /// arm of one `match` on the same `&str`, which is why the seam is the whole mechanism; the
+    /// end-to-end byte comparison needs the CI-built binary and is named as non-coverage in the MR.
+    #[test]
+    fn capture_puts_each_stream_where_the_cli_puts_it() {
+        let home = Home::new();
+        let captured = capture(&detect(home.source_root()));
+
+        assert!(
+            !captured.failed,
+            "detect on a readable layout succeeds: {captured:?}"
+        );
+        assert!(
+            !captured.stdout.is_empty(),
+            "the rows are the point — an empty capture would make this test vacuous: {captured:?}"
+        );
+        assert!(
+            captured.stdout.contains("source root:"),
+            "the report's rows belong on stdout (§3.3): {captured:?}"
+        );
+        assert!(
+            !captured.stderr.contains("source root:"),
+            "the rows must not cross onto the diagnostics stream: {captured:?}"
+        );
+        assert!(
+            captured
+                .stdout
+                .contains(&home.source_root().display().to_string()),
+            "the report must name the root it was given, not one it resolved itself: {captured:?}"
+        );
+
+        let transcript = captured.transcript();
+        assert!(
+            transcript.starts_with(&captured.stdout),
+            "the transcript is the rows first, then the diagnostics"
+        );
+    }
+
+    /// A verb that only reports a problem writes NOTHING to stdout (§3.3) — the reading a caller
+    /// relies on to tell "no values" from "no answer".
+    #[test]
+    fn a_failure_writes_nothing_to_stdout() {
+        let home = Home::new();
+        let missing = home.dir.join("does-not-exist");
+        let captured = capture(&detect(missing));
+
+        assert!(
+            captured.failed,
+            "an unreadable root is a failure: {captured:?}"
+        );
+        assert!(
+            captured.stdout.is_empty(),
+            "a failure leaves stdout empty (§3.3): {captured:?}"
+        );
+        assert!(
+            !captured.stderr.is_empty(),
+            "and says why on the diagnostics stream: {captured:?}"
+        );
+    }
+
+    /// The two `Streams` arms put the same text on the same stream, adding only the newline the
+    /// CLI's `println!` adds.
+    ///
+    /// This is the property the whole seam rests on: `capture` differs from `run` by which arm is
+    /// installed, so the arms must agree on everything except where the bytes go. It checks the
+    /// buffered arm's output only — the stdio arm's own text goes to the process's stdout, which a
+    /// unit test cannot read, and asserting nothing about it here is the honest limit.
+    #[test]
+    fn the_buffered_arm_adds_only_the_newline() {
+        let mut buffered = Streams::Buffered {
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        buffered.out("a value");
+        buffered.err("a diagnostic");
+        let Streams::Buffered { stdout, stderr } = buffered else {
+            unreachable!("this test installs the buffered arm")
+        };
+        // `out`/`err` take the line WITHOUT its newline and supply it, matching `println!`.
+        assert_eq!(stdout, "a value\n");
+        assert_eq!(stderr, "a diagnostic\n");
+    }
 }

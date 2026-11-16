@@ -129,6 +129,63 @@ pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
 /// The bundled command this module can expand (#177).
 pub(crate) const ORCHESTRATE: &str = "orchestrate";
 
+/// Parse `/takeover [args]` into the SAME `TakeoverArgs` the `jack takeover` subcommand takes
+/// (#587).
+///
+/// **Why a parser and not an expansion.** `/takeover detect` has to print what
+/// `jack takeover detect` prints. An expansion into a model turn would put a model between the two,
+/// so the acceptance clause would rest on model behaviour — and the importer's `println!`s would
+/// paint over the screen if it were called naively instead. Parsing the operator's words back into
+/// the clap type lets the TUI run the real importer with its streams captured
+/// ([`crate::takeover::capture`]), so the two surfaces are the same code and the parity claim is a
+/// unit test rather than a hope.
+///
+/// **Why clap and not a hand-rolled match.** The verbs, their flags, `--project-only`'s conflict
+/// with `--global-only`, and the `session <uuid|latest|list|info>` positional-as-verb shape are all
+/// already encoded in `takeover::TakeoverArgs` by clap derives. Re-deriving them here would be a
+/// second grammar that could accept something the CLI refuses, or the reverse. `Clap::try_parse_from`
+/// runs the same derive, so `/takeover` accepts exactly what the CLI accepts.
+///
+/// A bare `/takeover` (no words at all) means `detect` — see the note in the body.
+///
+/// # Errors
+///
+/// The rendered clap error, for the caller to show the operator: an unknown verb, a malformed
+/// `session` invocation, or `--project-only --global-only` together.
+// gated: the in-session `/takeover` arm is the only non-test caller, the same split as `help_text`
+// two functions down — a default-feature build has no TUI and `-D warnings` refuses a dead fn.
+#[cfg(any(test, feature = "tui"))]
+pub(crate) fn parse_takeover(args: &str) -> Result<crate::takeover::TakeoverArgs, String> {
+    use clap::Parser;
+    // A bare `/takeover` means `detect`, not a usage error: spec §3.2 makes recon the always-first
+    // command, so the operator's least-informed invocation is also the safe, read-only one. The
+    // CLI keeps requiring an explicit verb — this is a convenience of the in-session spelling.
+    let args = if args.trim().is_empty() {
+        "detect"
+    } else {
+        args
+    };
+    // `[program, verb, …]` — see `PROGRAM_NAME`: `TakeoverInvocation` already IS the `takeover`
+    // level, so the operator's first word must land in the subcommand slot, not be prefixed.
+    let mut argv: Vec<String> = vec![PROGRAM_NAME.to_string()];
+    argv.extend(args.split_whitespace().map(str::to_string));
+    crate::takeover::TakeoverInvocation::try_parse_from(argv)
+        .map(crate::takeover::TakeoverInvocation::into_args)
+        .map_err(|err| err.render().to_string())
+}
+
+/// The program name handed to clap when `/takeover`'s words are parsed; only ever used in an error
+/// message, so it names the command the operator actually typed. Gated with the function that
+/// reads it, so an ungated `const` does not read as dead in a default build.
+///
+/// It occupies clap's program slot ONLY. The operator's first word is the VERB (`detect`,
+/// `config`, `session`), which is `TakeoverCommand`'s subcommand name — so the argv this function
+/// builds is `[<program>, <verb>, …]`, with no `takeover` word in the middle: `TakeoverInvocation`
+/// is already the `takeover` level, and repeating it would ask clap for a subcommand called
+/// `takeover`, which does not exist.
+#[cfg(any(test, feature = "tui"))]
+const PROGRAM_NAME: &str = "/takeover";
+
 /// The interactive built-in names (no leading `/`) — DERIVED from the one command registry in
 /// `jack_tui::slash_menu::COMMANDS` (#512). The interception table can never name a command the
 /// completion menu omits, or vice versa: there is no second list to drift. Kept in this ungated
@@ -607,5 +664,63 @@ Example: /orchestrate find all API endpoints and document their authentication m
                 "the menu offers {name} but the dispatcher rejects it"
             );
         }
+    }
+
+    /// #587 acceptance: `/takeover` is on the ONE registry, so the menu, `/help` and the
+    /// interception table all offer it without a second list (the #512 rule).
+    #[test]
+    fn takeover_is_in_the_single_command_registry() {
+        assert!(
+            jack_tui::slash_menu::names().any(|name| name == "/takeover"),
+            "the registry must carry /takeover"
+        );
+        assert!(
+            interactive_builtins().any(|name| name == "takeover"),
+            "the interception table derives from the registry and must see /takeover"
+        );
+    }
+
+    /// `/takeover` parses into the SAME clap type the CLI subcommand takes, so the verbs and flags
+    /// are the CLI's own grammar rather than a second one (#587).
+    #[test]
+    fn takeover_parses_into_the_cli_args() {
+        use crate::takeover::{TakeoverArgs, TakeoverCommand};
+
+        let parsed = parse_takeover("detect --root /tmp/copy").expect("a valid detect invocation");
+        match parsed {
+            TakeoverArgs {
+                command: TakeoverCommand::Detect(detect),
+            } => assert_eq!(
+                detect.root.as_deref(),
+                Some(std::path::Path::new("/tmp/copy"))
+            ),
+            other => panic!("expected the detect verb, got {other:?}"),
+        }
+
+        // The session verb keeps its positional, including a bare `latest`.
+        let parsed = parse_takeover("session latest").expect("a valid session invocation");
+        match parsed {
+            TakeoverArgs {
+                command: TakeoverCommand::Session(session),
+            } => {
+                assert_eq!(session.verb, "latest");
+                assert_eq!(session.uuid, None);
+            }
+            other => panic!("expected the session verb, got {other:?}"),
+        }
+    }
+
+    /// A usage error is REPORTED, not silently accepted: the grammar that refuses it is the CLI's,
+    /// so `/takeover` cannot accept a word `jack takeover` rejects. Clap renders the reason, which
+    /// is what the arm shows the operator.
+    #[test]
+    fn takeover_refuses_what_the_cli_refuses() {
+        let err = parse_takeover("nonsense").expect_err("an unknown verb must be refused");
+        assert!(!err.is_empty(), "the clap rendering must carry a reason");
+
+        // `--project-only` and `--global-only` are in clap's `conflicts_with`; the slash surface
+        // therefore refuses the pair for the same reason the CLI does, with no rule of its own.
+        parse_takeover("config --project-only --global-only")
+            .expect_err("the conflicting scope flags must be refused");
     }
 }

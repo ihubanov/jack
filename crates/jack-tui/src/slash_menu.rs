@@ -49,6 +49,13 @@ pub const COMMANDS: &[Command] = &[
         name: "/rewind",
         description: "restore the files of an earlier turn",
     },
+    // #587: the importer as a slash command, so the operator need not leave the session. It ACTS
+    // — it runs the same `takeover` code the CLI runs, with its two streams captured instead of
+    // written — so the verbs and flags are the CLI's own clap grammar rather than a second one.
+    Command {
+        name: "/takeover",
+        description: "import agents, skills and sessions from an upstream install",
+    },
     Command {
         name: "/quit",
         description: "end the session",
@@ -189,9 +196,15 @@ mod tests {
     #[test]
     fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
         // `/e` fuzzily matches every command whose name contains an `e` as a subsequence:
-        // `/effort`, `/exit`, `/help`, `/model`, `/review-queue` and `/rewind`. Their common prefix
-        // is just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown disambiguates).
-        // This is the subsequence matcher's behaviour, not prefix matching.
+        // `/effort`, `/exit`, `/help`, `/model`, `/review-queue`, `/rewind` and — since #587 added
+        // it to the registry — `/takeover` (`t-a-k-e`). Their common prefix is just `/`, which
+        // does not extend `/e`, so Tab is a no-op (the dropdown disambiguates). This is the
+        // subsequence matcher's behaviour, not prefix matching.
+        //
+        // The `/takeover` row is the intent, not an incidental: the matcher owes every registered
+        // command its fuzzy match (#512 — the menu may never withhold one Jack serves), so a new
+        // command whose name carries an `e` MUST appear here. Ranking places it by length (9),
+        // after `/rewind` (7) and before `/review-queue` (13).
         assert_eq!(
             matches("/e"),
             vec![
@@ -200,6 +213,7 @@ mod tests {
                 "/help",
                 "/model",
                 "/rewind",
+                "/takeover",
                 "/review-queue"
             ]
         );

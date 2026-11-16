@@ -74,11 +74,20 @@ establish which of these a user's work actually lives in, not as expected values
 | `history.jsonl` (6.8 MB), `shell-snapshots/` (243), `paste-cache/` (91), `file-history/` (84), `session-env/` (416), `telemetry/` (67), `debug/`, `daemon*`, `jobs/`, `tasks/`, `plans/`, `state/`, `notes/`, `transcripts/`, `uploads/`, `cache/`, `backups/`, `downloads/`, `feedback/`, `ide/`, `teams/`, `mcp-servers/` | mixed | internal caches and runtime state | **excluded** — §10 |
 
 **Source root resolution, and `--root`.** The default source root is the install's own config home:
-`$CLAUDE_CONFIG_DIR` if set, else `$HOME/.claude`. **Observed on this machine:** the directory present
-is `~/.claude`, and the same env-var-first rule is what `docs/spec/config/config-resolution.md` §1
-records for the fork under test (there defaulting to `~/.claude-local`) — same mechanism, different
-default directory name. `--root DIR` overrides the resolved value outright and is the only way to
-point `takeover` at a copy, a backup, or a second install.
+`$CLAUDE_CONFIG_DIR` if set, else the first READABLE layout under `$HOME` among, in order,
+`~/.claude` then `~/.claude-local`. **Observed on this machine:** the directory present is `~/.claude`,
+and the same env-var-first rule is what `docs/spec/config/config-resolution.md` §1 records for the fork
+under test (there defaulting to `~/.claude-local`) — same mechanism, different default directory name.
+
+**Both layouts are probed (#587).** The importer serves one Jack, and the install it is reading may be
+either layout, so a single hard-coded name would silently report "source root missing" on the other.
+The order is deliberate: the official name is probed **first**, so an install carrying both keeps the
+meaning it had before #587, and the renamed layout is the fallback. `detect` prints **which** layout it
+used (`from the official layout` / `from the renamed layout`), never a bare "default" that would hide
+the choice, and it is a fact the operator acts on: it decides whether the tree being read is the one
+they expect. When neither exists, the FIRST name is reported so the error names the layout that was
+expected. `--root DIR` overrides all of this outright and is the only way to point `takeover` at a
+copy, a backup, or a second install; the env override sits between them, exactly as before.
 
 **Two `claude.json` files, and this is a trap.** The observation found `.claude.json` **inside** the
 config dir (61 KB, stale) *and* `.claude.json` in `$HOME` (440 KB, current). An importer that globs

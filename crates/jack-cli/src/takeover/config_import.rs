@@ -383,7 +383,10 @@ mod tests {
     fn paths_are_rewritten_from_the_source_root_to_the_jack_home() {
         // The literal is built from the captured identifier, so this file carries it nowhere
         // inline (§8) — the module has exactly two pinned occurrences, both in `ident`.
-        let src_root = format!("/home/u/{}", crate::takeover::ident::SOURCE_CONFIG_DIR_NAME);
+        let src_root = format!(
+            "/home/u/{}",
+            crate::takeover::ident::SOURCE_CONFIG_DIR_NAMES[0]
+        );
         let content = format!("#!/bin/sh\nexec {src_root}/hooks/x.sh\n");
         let out = rewrite_paths(
             content.as_bytes(),
