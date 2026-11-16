@@ -30,7 +30,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CHILD_REPORT: &str = "CHILD-306-REPORT: the parser drops empty input at the lexer.";
 /// The first turn's own answer. Deliberately a DIFFERENT token from the relay's: if the run
@@ -394,9 +394,23 @@ fn an_opted_in_wait_bound_that_fires_exits_non_zero_and_says_the_report_was_not_
     }
     drop(child.stdin.take());
 
+    // #317/#582: the bound fires at 1 s, so a prompt run ends in a few seconds. Measuring it here
+    // is what keeps a teardown wedge from passing as `ok`: at c2db9fd3 this same target took
+    // 600.19 s because nothing cancelled the in-flight model request, and this test could not see
+    // the difference (it asserted the exit code and the line, not the clock). The ceiling sits
+    // far above real latency and far below the 600 s wedge so that CI load cannot flake it.
+    const PROMPT_CEILING: Duration = Duration::from_secs(60);
+    let started = Instant::now();
     let out = child.wait_with_output().expect("wait for bounded jack");
+    let elapsed = started.elapsed();
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        elapsed < PROMPT_CEILING,
+        "the run took {elapsed:?} to end after a 1 s bound fired; a prompt exit is expected and \
+         ~600 s means teardown waited out the model request deadline instead of cancelling it \
+         (#317/#582). stderr: {stderr}"
+    );
     // R5: dropping a report can only be an opt-in, and it must never read as success. The contract
     // a driver keys on is the EXIT CODE and the REASON STRING, so assert both literally rather
     // than "non-zero" plus a substring — a run that failed for some other reason must not pass.
