@@ -472,6 +472,9 @@ impl Plan {
     /// * an operator's explicit library wins verbatim;
     /// * a CPU placement is Ollama's `cpu` runner;
     /// * a CUDA GPU placement is `cuda_v12` below compute capability 7.5 and `cuda_v13` above it;
+    /// * a CUDA GPU whose compute capability the engine did not print yields `None` (#580): an
+    ///   absent measurement is not a version risk to guess at, and the engine's autodetect is the
+    ///   only thing that can name a backend outside Jack's two (the JetPack 6 `cuda_jetpack6`);
     /// * any other GPU backend (Vulkan/Metal/ROCm) yields `None`: Ollama picks its own backend,
     ///   and inventing a CUDA name there would disable the GPU;
     /// * an unverified placement yields `None`, so the engine autodetects.
@@ -509,6 +512,20 @@ impl Plan {
     /// choice belongs to the runtime, which knows whether Ollama's bundled runtime is installed;
     /// this only says which variant the device needs (`cuda_v12` below compute capability 7.5,
     /// `cuda_v13` above it).
+    ///
+    /// # Why this still guesses where [`gpu_library_for`] no longer does (#580)
+    ///
+    /// The two callers are not alike. The judge is launched with exactly one runner and has no
+    /// recovery: a wrong name aborts the engine and the node dies. The reranker's variant only
+    /// seeds [`crate::rerank_server::RerankLocation::engine_candidates`], which is a LIST the
+    /// caller walks when an engine's warm probe fails — so a wrong variant there costs a failed
+    /// probe, not a dead node.
+    ///
+    /// That list also reads `None` as "no CUDA", which demotes the install record's CUDA prebuilt
+    /// (`engine_candidates` skips it unless a variant is present). Returning `None` for an
+    /// unreadable capability would therefore make the reranker give up a prebuilt that does work
+    /// on such a box, which #580 did not measure. So the pre-Turing guess is kept here, and #580
+    /// changes only the path it measured.
     #[must_use]
     pub fn rerank_cuda_library(&self) -> Option<&'static str> {
         let placement = self.placement(ModelKind::Rerank)?;
@@ -517,8 +534,19 @@ impl Plan {
         }
         let device = placement
             .device
-            .and_then(|index| self.devices.iter().find(|d| d.index == index));
-        device.and_then(gpu_library_for)
+            .and_then(|index| self.devices.iter().find(|d| d.index == index))?;
+        if device.backend != Backend::Cuda {
+            return None;
+        }
+        let pre_turing = match device.compute {
+            Some((major, minor)) => (major, minor) < (7, 5),
+            None => true,
+        };
+        Some(if pre_turing {
+            OLLAMA_GPU_LIBRARY_PRE_TURING
+        } else {
+            OLLAMA_GPU_LIBRARY_TURING
+        })
     }
 
     /// One `--debug` line per placed model, naming its device and requested vs effective target.
@@ -528,23 +556,40 @@ impl Plan {
     }
 }
 
-/// The Ollama runner library for one CUDA device, or `None` when the backend is not CUDA (the
-/// engine's own autodetect is authoritative there).
+/// The Ollama runner library for one CUDA device, or `None` when Jack should not pin one.
+///
+/// `None` covers two cases that share an answer: the backend is not CUDA at all, and — since #580
+/// — a CUDA device whose compute capability the engine did not print. In both, the engine's own
+/// autodetect is authoritative and inventing a runner name would disable the GPU.
+///
+/// # Why an unreadable capability must NOT be guessed (#580)
+///
+/// It used to be read as a version risk and resolved to the oldest line (`cuda_v12`, which spans
+/// Maxwell through Hopper). That reasoning assumed the only alternatives were Jack's two names, and
+/// it is measurably wrong on a JetPack 6 Jetson AGX Orin: the box enumerates on `cuda_v12` and then
+/// aborts `rc=134` on the first kernel (`the provided PTX was compiled with an unsupported
+/// toolchain`), while the backend that works there is the install's own `cuda_jetpack6` — a name
+/// outside Jack's vocabulary. Ollama's autodetect picks it and reports 100% GPU residency.
+///
+/// The capability is unreadable for a reason that is itself the signal: the `Device N: …` block
+/// that carries it is printed by the backend that successfully initialised CUDA. A device with no
+/// readable capability on this Orin is one where *every* backend that could be probed is either
+/// unable to initialise (`cuda_v13`) or was not the one that enumerated it — including Jack's own
+/// pinned `cuda_v12`. Guessing a runner name from an absent measurement is how #580 happened.
+///
+/// The measured capability is still honoured when it IS printed (`Device 0: … compute capability
+/// 5.0` on the operator's MX130), so [`OLLAMA_GPU_LIBRARY_PRE_TURING`] still serves the pre-Turing
+/// card #505 was written for.
 fn gpu_library_for(device: &GpuDevice) -> Option<&'static str> {
     if device.backend != Backend::Cuda {
         return None;
     }
-    let pre_turing = match device.compute {
-        Some((major, minor)) => (major, minor) < (7, 5),
-        // An unreadable capability is a VERSION RISK, not a licence to use the newest line:
-        // `cuda_v12` spans Maxwell through Hopper, `cuda_v13` does not.
-        None => true,
-    };
-    Some(if pre_turing {
-        OLLAMA_GPU_LIBRARY_PRE_TURING
-    } else {
-        OLLAMA_GPU_LIBRARY_TURING
-    })
+    match device.compute {
+        Some((major, minor)) if (major, minor) < (7, 5) => Some(OLLAMA_GPU_LIBRARY_PRE_TURING),
+        Some(_) => Some(OLLAMA_GPU_LIBRARY_TURING),
+        // Not a version risk to be guessed at: no measurement, so no pin (#580).
+        None => None,
+    }
 }
 
 /// Place a set of models greedily by VRAM need, smallest first, GPU before CPU.
@@ -1590,5 +1635,81 @@ esac
         );
         assert_eq!(plan.target(ModelKind::Judge), Target::Gpu);
         assert_eq!(plan.judge_library(), None);
+    }
+
+    /// #580: a CUDA device whose compute capability the engine did NOT print pins NO library, so
+    /// Ollama's own autodetect names the backend.
+    ///
+    /// This is the measured Jetson AGX Orin shape: `--list-devices` prints
+    /// `CUDA0: Orin (62840 MiB, …)` with no `Device 0:` capability block, and the old
+    /// `None => pre-Turing` guess pinned `cuda_v12`, which enumerates that card and then aborts
+    /// `rc=134` ("the provided PTX was compiled with an unsupported toolchain") on its first
+    /// kernel. The backend that works there is the install's own `cuda_jetpack6`, a name Jack's
+    /// vocabulary cannot express — so an absent measurement must reach the engine, not be guessed.
+    #[test]
+    fn a_cuda_device_with_an_unprinted_capability_pins_no_library() {
+        let plan = plan(
+            &[ModelKind::Judge.request()],
+            &[device(0, 62840, 62840, None)],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            plan.target(ModelKind::Judge),
+            Target::Gpu,
+            "the fit still places the judge on the device: the VRAM IS measured"
+        );
+        assert_eq!(
+            plan.judge_library(),
+            None,
+            "#580: an unreadable capability is not a licence to guess a runner name"
+        );
+    }
+
+    /// #580's other half: a MEASURED capability still pins its line, so the pre-Turing card #505
+    /// was written for keeps its bundled `cuda_v12`. The fix must not turn the MX130 into an
+    /// autodetect gamble — that card's capability IS printed.
+    #[test]
+    fn a_cuda_device_with_a_printed_capability_still_pins_its_line() {
+        let old = plan(
+            &[ModelKind::Judge.request()],
+            &[device(0, 2048, 2048, Some((5, 0)))],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(old.judge_library(), Some(OLLAMA_GPU_LIBRARY_PRE_TURING));
+
+        let new = plan(
+            &[ModelKind::Judge.request()],
+            &[device(0, 8192, 8192, Some((8, 9)))],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(new.judge_library(), Some(OLLAMA_GPU_LIBRARY_TURING));
+    }
+
+    /// #580 deliberately leaves the RERANKER on the pre-Turing guess for an unreadable
+    /// capability: its variant only seeds `engine_candidates`, a list the caller walks on a failed
+    /// warm probe, and `None` there would demote the install record's own CUDA prebuilt. The
+    /// asymmetry is pinned so a later reader cannot "tidy" the two callers into agreement.
+    #[test]
+    fn the_reranker_keeps_its_guess_where_the_judge_no_longer_does() {
+        let unreadable = device(0, 8192, 8192, None);
+        let plan = plan(
+            &[ModelKind::Rerank.request(), ModelKind::Judge.request()],
+            &[unreadable],
+            Inventory::Probed,
+            &Overrides::none(),
+        );
+        assert_eq!(
+            plan.rerank_cuda_library(),
+            Some(OLLAMA_GPU_LIBRARY_PRE_TURING),
+            "the reranker's variant is a candidate seed, and #580 measured nothing here"
+        );
+        assert_eq!(
+            plan.judge_library(),
+            None,
+            "the judge has exactly one runner and no recovery, so it must not guess"
+        );
     }
 }
