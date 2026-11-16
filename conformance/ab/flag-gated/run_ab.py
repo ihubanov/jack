@@ -957,10 +957,13 @@ def run_sessions(order, env, jack, run_dir, arm, arm_mod, say, jack_args=None, f
                 )
                 say(
                     f"  {flag} only takes effect on a NEW fold, so this fixture never reaches "
-                    f"the code under test: the run would measure nothing. {CONTEXT_WINDOW_ENV} "
-                    f"is pinned to {CONTEXT_WINDOW_PIN!r}; the fixture must be sized to fold at "
-                    "that window. Aborting now rather than spending the remaining "
-                    f"{len(order) - 1} session(s) to reach the same empty result."
+                    f"the code under test: the run would measure nothing. TWO preconditions are "
+                    f"needed and both are the caller's job: {CONTEXT_WINDOW_ENV} pinned to "
+                    f"{CONTEXT_WINDOW_PIN!r} (this harness does that), and a trimmed tool set "
+                    "via `--jack-arg '--disallowed-tools …'` (gen_fixtures.py:36-40 — the full "
+                    "tool set costs ~16k tokens of fixed overhead, which pushes the fold bar "
+                    "out of a ~56k-char fixture's reach). Aborting now rather than spending "
+                    f"the remaining {len(order) - 1} session(s) to reach the same empty result."
                 )
                 rc = 1
                 break
