@@ -102,10 +102,14 @@ Two 160×40 captures speak for this row at real width:
 
 1. **Colour is not carried by the captures.** A pty grid is monochrome, so the label's bold and the
    gutter's `SpeakerJackDim` tone are graded at the renderer seam, not by a grid.
-2. **Markdown-styled answers are not covered.** The mocked replies are deliberately plain so
-   `has_markdown_syntax` takes the fast path; heading/list/code styling inside an answer is not
-   witnessed here.
-3. **The gutter is not measured against a narrow pane.** Both captures are 160 columns; how the bar
+2. **Markdown-styled answers are covered only where a monochrome grid can carry the marker.**
+   `--mock-reply marked` (`capture-160x40-u8-marked/009-main-g23503d3e/`) shows `## MARKHEAD`
+   rendered as `MARKHEAD` and `- MARKBULLET` as `• MARKBULLET`, and `--mock-reply fence`
+   (`capture-160x40-u8-fence/010-main-g23503d3e/`) shows `FENCEBODY` moved inward behind
+   `CODE_INDENT` — both job 243102, pipeline 10233, sha `23503d3e`. What a grid still cannot carry is
+   the **styling** those markers select: a language-named fence is syntax-highlighted and a heading's
+   weight is tone, neither of which survives a pty capture (§4.1).
+3. **The gutter is not measured against a narrow pane.** Every capture is 160 columns; how the bar
    interacts with a pane narrow enough to wrap most rows is not captured.
 4. **No compile or test run was performed on this host (#412).** The CI status of the two capture
    chains is the evidence, not a local `cargo test`.

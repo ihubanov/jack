@@ -109,7 +109,10 @@ With **`pyte`** available (Python venv), `capture_tui.py` also writes a **cell-e
 - the **composer** (bordered) with an `❯ ` prompt and a `? for shortcuts` hint below.
 
 **Consequence:** the pyte path supersedes the stripped renderer for layout. The permission dialog
-(§5) still needs the composer to be *submitted* and a transient frame; that capture is the follow-up.
+(§5) is observed on the same path: with the composer *submitted* and a transient frame, it is
+captured cell-exact as `tui/pty/permission-dialog.txt`, with the Bash variants in
+`permission-dialog-bash.txt`, `permission-dialog-bash-path.txt` and
+`permission-dialog-bash-compound.txt`.
 
 ---
 
