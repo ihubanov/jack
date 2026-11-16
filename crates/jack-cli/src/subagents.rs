@@ -1948,7 +1948,7 @@ mod tests {
         .expect("guard script");
         std::fs::write(
             plugin.join("hooks").join("hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/hooks/no-local-build.sh"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${JACK_PLUGIN_ROOT}/hooks/no-local-build.sh"}]}]}}"#,
         )
         .expect("plugin hooks.json");
 
