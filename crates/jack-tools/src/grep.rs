@@ -160,7 +160,12 @@ impl Tool for Grep {
             multiline,
             crate::scan::GREP_MAX_BYTES_READ,
         ) {
-            Ok((files, capped)) => format_outcome(mode, &files, head_limit, offset, capped),
+            // #574: the third element is the bytes this walk actually cost, DELIBERATELY dropped
+            // here. `data` is pinned to the captured reference
+            // (`conformance/fixtures/tools/grep-tool.json`, `docs/spec/tools/grep.md`), so a new
+            // JSON field would drift from the CLI Jack reproduces. It is returned at all so the
+            // regression test can assert an exact byte count instead of an RSS bound.
+            Ok((files, capped, _)) => format_outcome(mode, &files, head_limit, offset, capped),
             Err(e) => Outcome::error(format!("Grep: {e}")),
         };
         // #544: `head_limit` bounds ENTRIES, not bytes — a page of very long lines can still be
@@ -189,7 +194,7 @@ fn search(
     case_insensitive: bool,
     multiline: bool,
     max_bytes: u64,
-) -> Result<(Vec<FileHits>, Option<&'static str>), String> {
+) -> Result<(Vec<FileHits>, Option<&'static str>, u64), String> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(case_insensitive)
         .multi_line(true)
@@ -288,7 +293,9 @@ fn search(
             hits,
         });
     }
-    Ok((out, capped))
+    // #574: the third element is what this walk actually cost. Returned rather than rendered —
+    // see `call()` for why it must not reach the tool's `data` payload.
+    Ok((out, capped, budget.used()))
 }
 
 /// A `Sink` that records each matched line's number and text.
@@ -652,9 +659,12 @@ mod tests {
     ///
     /// This is the shape of the incident: a lane's `--add-dir` held stale worktrees with
     /// `.cargo-target/` caches, a broad `Grep` decoded them, and the process reached 3.8 GB RSS
-    /// after reading 17.3 GB. The assertion that matters is `bytes_scanned`: it is deterministic,
-    /// whereas an RSS bound is not. The binary is created with `set_len` so the test costs no disk
-    /// I/O for its size.
+    /// after reading 17.3 GB. The assertion that matters is the byte count the walk reports: it is
+    /// deterministic, whereas an RSS bound is not. It is `search()`'s third return value, read
+    /// here directly because `call()` keeps it out of the tool's `data` payload — that shape is
+    /// pinned to the captured reference (`conformance/fixtures/tools/grep-tool.json`,
+    /// `docs/spec/tools/grep.md`) — and it is asserted as an exact 21 bytes. The binary is created
+    /// with `set_len` so the test costs no disk I/O for its size.
     #[tokio::test]
     async fn a_build_cache_is_pruned_and_its_binary_is_never_read() {
         let dir = std::env::temp_dir().join(format!("jack-grep-prune-{}", std::process::id()));
@@ -710,6 +720,31 @@ mod tests {
                 assert!(
                     !content.contains("search capped"),
                     "a 3-file tree must not hit the byte cap: {content:?}"
+                );
+
+                // #574: and the count this test's own doc comment has named all along. Arguments
+                // mirror `call()`'s for a pattern-only search, so this is the same walk.
+                let (walk_files, walk_capped, scanned) =
+                    search(&dir, "alpha", None, false, false, crate::scan::GREP_MAX_BYTES_READ)
+                        .expect("the tree is searchable");
+                assert_eq!(
+                    walk_files.len(),
+                    d["numFiles"].as_u64().unwrap_or(u64::MAX) as usize,
+                    "the counted walk must be the same walk the tool call reported"
+                );
+                assert!(
+                    walk_capped.is_none(),
+                    "this tree is tiny; nothing may cap it: {walk_capped:?}"
+                );
+                // `src/real.rs` holds "alpha in real source\n" = 21 bytes, and a correct walk
+                // charges NOTHING else: `target/` and `.cargo-target/` are pruned by directory
+                // NAME, so the sparse 256 MiB blob and the decoys under them are never opened and
+                // never charged. A larger count means a pruned directory was walked or the cache
+                // binary was READ; a smaller one means the real source was never searched.
+                assert_eq!(
+                    scanned,
+                    21,
+                    "a correct walk charges 21 bytes (src/real.rs alone), got {scanned}"
                 );
             }
             other => panic!("expected Ok, got {other:?}"),
@@ -793,7 +828,7 @@ mod tests {
         // Room for two files and not the third: the charge that would cross the cap is refused.
         let budget = per_file * 2;
 
-        let (files, capped) =
+        let (files, capped, spent) =
             search(&dir, "alpha", None, false, false, budget).expect("the pattern is valid");
 
         assert_eq!(
@@ -810,12 +845,24 @@ mod tests {
             "the walk stopped early: {} of {FILES} files searched within {budget} bytes",
             files.len()
         );
+        // #574: the cost itself, not just the outcome. The charge for the file that crossed the
+        // cap is recorded before it is refused, so the walk spends the budget exactly and never
+        // overshoots by the size of the file it was about to read.
+        assert_eq!(
+            spent, budget,
+            "a capped walk stops AT the cap: charged {spent} against a budget of {budget}"
+        );
 
         // Control: the same tree uncapped finds every file, so the shortfall above is the budget
         // and not a quiet exclusion rule.
-        let (all, uncapped) =
+        let (all, uncapped, uncapped_spent) =
             search(&dir, "alpha", None, false, false, u64::MAX).expect("the pattern is valid");
         assert_eq!(uncapped, None, "an unbounded walk is not capped");
+        assert_eq!(
+            uncapped_spent,
+            per_file * FILES as u64,
+            "uncapped, the walk pays for all {FILES} files — and for nothing else"
+        );
         assert_eq!(
             all.len(),
             FILES,

@@ -160,6 +160,26 @@ impl ScanBudget {
     pub(crate) fn exhausted(&self) -> bool {
         self.used >= self.limit
     }
+
+    /// The bytes charged so far — what this walk actually cost, not what it was allowed.
+    ///
+    /// `Grep` returns this to its regression test and deliberately keeps it OUT of the tool's
+    /// `data` payload: that shape is pinned to the captured reference
+    /// (`conformance/fixtures/tools/grep-tool.json`, `docs/spec/tools/grep.md`), so a new JSON
+    /// field would drift from the CLI Jack reproduces. Without a reader, a cost claim is
+    /// unfalsifiable, which is how a 17.3 GB read passed a green suite (#574).
+    ///
+    /// A charge for a file that CROSSED the cap is included: `take` records it before refusing
+    /// it, because that refused read is what stopped the walk.
+    ///
+    /// This stays inside the `any(feature = "grep-tool", test)` impl, not the feature-only gate
+    /// the constants above use: its consumers are `Grep` (feature build) and the budget test
+    /// below (test build), and those two together are what keep it live under `-D warnings` in
+    /// both. A `feature = "grep-tool"`-alone gate here would red the default `--all-targets` lint
+    /// in the build where `grep.rs` is not compiled at all.
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
 }
 
 #[cfg(test)]
@@ -238,11 +258,18 @@ mod tests {
     fn the_budget_charges_before_it_reads_and_stops_at_the_cap() {
         let mut budget = ScanBudget::new(100);
         assert!(budget.take(60), "60 of 100 is within the cap");
+        // #574: `used` is the number `Grep` reports, so the charge must be RECORDED, not merely
+        // compared against the cap. This assertion is also what keeps the accessor live in the
+        // default `--all-targets` build: `Grep` is behind `grep-tool` and is not compiled there,
+        // so its tests cannot be the consumer.
+        assert_eq!(budget.used(), 60, "the accepted charge is accounted");
         assert!(!budget.exhausted());
         // The charge that would cross the line is the one refused, so the call never overshoots
         // by the size of the file it was about to read.
         assert!(!budget.take(60), "120 of 100 is over the cap");
         assert!(budget.exhausted());
+        // The refused read is still charged: that debt is what stopped the walk.
+        assert_eq!(budget.used(), 120, "a refused charge is recorded too");
     }
 
     #[test]
