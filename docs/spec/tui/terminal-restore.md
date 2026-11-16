@@ -8,6 +8,40 @@ says so instead of being smoothed over (§10).
 **Extends:** `docs/spec/tui/interactive.md` §7 (`not reproduced — do not infer`) and
 `docs/spec/tui/scrollback.md` §4 (mouse reporting is the selection mode).
 
+> **OUTCOME — `#557` is closed, and this page is now history, not a live contract.** `#557` closed
+> **2026-11-13T01:08:00**; the fix landed at **`a6dd0073`** ("Restore the terminal on every exit
+> path (#557)"), merged by `23f5343c`. Everything below was written at **`f838afc2`** and describes
+> the *pre-fix* tree. Its `file:line` cites were correct **there**, and several of its central
+> findings are **false at `8f82dfaa`**. Read §2, §2.1, §4, §5 and §10 as the case that justified the
+> fix, never as a description of current behaviour. What actually shipped, re-read at `8f82dfaa`:
+>
+> - **The SIGHUP gap (§2 row 4, §5 table) is closed.** `Screen::enter` now arms all three signals in
+> one loop — `for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]`
+> (`crates/jack-cli/src/interactive.rs:557-558`) — so the "nobody / **none** / all five lost" row is
+> no longer true. There is no empty fourth path.
+> - **§3 form 1 shipped: one constant.** `TERMINAL_MODES_OFF` (`:387`) is
+> `ESC[?1006l ?1002l ?1000l ?2004l ?1049l ?25h`, and every path writes **that** constant. The two
+> paths are now structurally incapable of diverging, which was §3's preferred outcome.
+> - **§4's option (i) shipped: a fourth static.** The "a pop is owed" fact left `struct Screen`
+> entirely — the `kbd_enhanced: bool` field `:298` cited below **no longer exists**. It is now
+> `static KBD_PUSHED` (`:415`), which signal context can read, and the pop's byte form is the
+> constant `KBD_POP = ESC[<1u` (`:393`). So §2.1's boundary ("genuinely unreachable from where the
+> restore runs") is the constraint that was **solved**, not one that still holds.
+> - **Both paths run one function.** `restore_line_settings` (`:452`) is called by the signal handler
+>   (`:524`, inside `restore_on_signal`) *and* by `impl Drop for Screen` (`:627`); its at-most-once
+>   guard is the `SCREEN_TAKEN` swap (`:458`).
+> - **The deficit this page exists to describe is gone.** §2's "the deficit is exactly two flags on
+>   every signal path" and §11's "four of five on SIGTERM and SIGINT, none on SIGHUP" state the
+>   *motivating* gap. Both are superseded: the off-sequence clears all five, paste included.
+> - **§10's grep claim is now simply wrong.** It says "there is **no literal `2004` anywhere in
+>   `crates/`** (grep over the whole tree, zero hits)". At `8f82dfaa` there is one, by design:
+>   `\x1b[?2004l` in `TERMINAL_MODES_OFF` (`:387`). The bullet's *advice* still stands — a `2004l`
+>   claim should be pinned on the emitted stream — but its factual premise has inverted.
+>
+> The one part of this page that is **still open** is §5's signal-ownership question, and it stays
+> open on purpose: whether `signal_hook_registry`'s chain still reaches `record_fatal_signal` after
+> `restore_on_signal` replaces the handler is a runtime property, settled by test, not by reading.
+
 The terminal is a shared resource. Jack borrows it on start, changes several of its flags, and owes
 it back unchanged on **every** way out. Today it pays that debt on one path and partially on two
 others, and on a fourth it pays nothing. This page pins what "unchanged" means, which path owes
