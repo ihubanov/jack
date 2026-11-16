@@ -1497,6 +1497,24 @@ _TASK_MARK_OTHER = "\u25fb"
 # painted (tui.rs:4409), so a rounded box is some other widget, not the task list.
 _TASK_ROUND_CORNERS = ("\u256d", "\u256e", "\u2570", "\u256f")
 
+# #319: the two SPEAKERS. The renderer identifies a speaker by a SHAPE first and a hue second
+# (docs/spec/tui/speaker-identity.md §1), so the SHAPES are judgeable in a monochrome pty grid
+# even though the palette is not — which is the whole reason this rule can exist as a guard at
+# all. The shapes are the renderer's own constants, read from the tree rather than invented:
+#   user — `USER_PROMPT` = `operator@jack ❯ ` (crates/jack-tui/src/tui.rs:57), so the typist's
+#          turn is a COMMAND with a wordmark, not a bare echo of what they typed;
+#   jack — `JACK_LABEL` = `[jack]` (:65) followed by the pinned clock, over a full-height
+#          `JACK_GUTTER` = `│ ` (:78) that prefixes every row of the reply.
+# The clock after the label is pinned by the capture (`JACK_TUI_CLOCK`), so a settled grid carries
+# a literal `[jack] 00:00:00Z`.
+_SPEAKER_USER = re.compile(r"^operator@jack \u276f \S")
+_SPEAKER_JACK_LABEL = re.compile(r"^\[jack\] \S")
+_SPEAKER_GUTTER = "\u2502 "
+# The pre-#319 shapes this rule must REJECT. #319 replaced an arrow-style prose label with the
+# `[jack]` header and the gutter, so a `jack ▸ …` / `Jack:` row is the shape that was retired.
+# It is matched only to REPORT it as that defect — never to accept it.
+_SPEAKER_ARROW_LABEL = re.compile(r"^\s*(?:jack|assistant|you)\s*(?:\u25b8|\u00bb|:)", re.I)
+
 
 def _task_mark(status):
     """The glyph the renderer draws for `status` — the same fallback, not a copy of the tuple."""
@@ -2226,6 +2244,89 @@ def check_task_list(raw_rows, items=MOCK_TASK_ITEMS):
                            f"{count} row(s) and this item is not one of them")
     if not any(r.strip().startswith("\u2514") for r in raw_rows):
         return False, "the panel box is never closed: no bottom \u2514 border row in the grid"
+    return True, ""
+
+
+def check_speaker_identity(raw_rows, reply=MOCK_REPLY):
+    """Judge the RAW grid of a settled turn for #319's claim. Returns `(ok, reason)`.
+
+    #319's done-when is that it is obvious WHICH TURN IS WHOSE. The design answers that with a
+    SHAPE per speaker and the hue only as a second signal (`docs/spec/tui/speaker-identity.md`
+    §1), which is exactly why a monochrome pty grid can grade the claim: the shapes survive
+    normalisation and this rule reads them.
+
+    Judged as independent properties, so each failure names its own cause:
+      * the TYPIST's turn is a command on a prompt wordmark (`operator@jack ❯ <text>`), not a bare
+        echo of what was typed — a bare echo is the pre-#319 reading where the two turns looked
+        alike;
+      * Jack's reply opens with its own HEADER (`[jack] <clock>`) and every row of it hangs on the
+        GUTTER (`│ `), so the block has one straight left edge;
+      * the two speakers carry DISJOINT marks: no reply row wears the user's prompt and no user row
+        wears the gutter. Two turns that share a mark are the defect #319 names, whatever the
+        colours are;
+      * the retired ARROW label (`jack ▸ …`) is reported as that defect rather than as an absent
+        header, because "the old shape is back" and "nothing was drawn" send a reader to different
+        places.
+
+    Jack-side ONLY. The reference draws its typist as `you ▸ <text>`, so running this on a
+    reference grid would report the pre-#319 defect for a correct reference render — the check is
+    bound to the Jack chain for that reason, the same way U4's footer rule is.
+
+    Deliberate non-coverage, stated rather than implied: COLOUR is not asserted. Every committed
+    grid is `screen.display`, the recorder writes text only, and the `.raw.txt` sidecars carry zero
+    ESC bytes — so NO FIXTURE IN THIS REPO TODAY carries the palette, the `UserBand` background, or
+    the dark/light pair, and the hue half of #319 is unwitnessed here. The limit is the RECORDER,
+    not the harness: measured on a real `pyte.Screen`, feeding it `48;5;236` / `38;2;255;0;0` leaves
+    `screen.display` plain (SGR dropped) while `screen.buffer` keeps `bg='303030'` and
+    `fg='ff0000'`. Persisting those attributes beside the text would make colour judgeable; that
+    change is not made here, and no capture claims it. This rule grades the shape half.
+    """
+    user = [i for i, r in enumerate(raw_rows) if _SPEAKER_USER.match(r)]
+    arrow = [i for i, r in enumerate(raw_rows) if _SPEAKER_ARROW_LABEL.match(r)]
+    # Refuse the retired shape FIRST: when the arrow label is present the header is also missing,
+    # and reporting "no [jack] header" would hide the actual regression (a rollback to #319's
+    # predecessor) behind a missing-detail message.
+    if arrow:
+        return False, (f"rows {arrow!r} carry an arrow-style speaker label "
+                       f"{[raw_rows[i].strip()[:40] for i in arrow][:2]!r}: the pre-#319 shape is "
+                       "back, and #319 replaced it with the `[jack]` header over a `\u2502 ` gutter")
+    if not user:
+        return False, ("no `operator@jack \u276f ` row in the raw grid: the typist's turn is not "
+                       "drawn as a command, so this capture cannot witness #319 at all")
+    if len(user) > 1:
+        return False, (f"{len(user)} prompt-wordmark rows at {user!r}: one submitted turn draws one "
+                       "command row, so this is a repeated or echoed prompt")
+    label = [i for i, r in enumerate(raw_rows) if _SPEAKER_JACK_LABEL.match(r)]
+    if not label:
+        return False, ("no `[jack] <clock>` header row in the raw grid: Jack's reply carries no "
+                       "speaker header, which is the ambiguity #319 exists to remove")
+    gutter = [i for i, r in enumerate(raw_rows) if r.startswith(_SPEAKER_GUTTER)]
+    if not gutter:
+        return False, (f"no row opens with the reply gutter {_SPEAKER_GUTTER!r}: Jack's block has "
+                       "no straight left edge, so the two turns cannot be told apart")
+    # ORDER: the reply follows the turn it answers. A header ABOVE the user's command means the
+    # grid is not one exchange, in which case the attribution proves nothing about this turn.
+    if label[0] < user[0]:
+        return False, (f"the `[jack]` header (row {label[0]}) sits ABOVE the user's command "
+                       f"(row {user[0]}): this is not the reply to that turn")
+    if gutter[0] < label[0]:
+        return False, (f"a gutter row (row {gutter[0]}) sits ABOVE Jack's header (row "
+                       f"{label[0]}): the bar belongs to the reply, not to an earlier block")
+    # DISJOINT MARKS: neither speaker may wear the other's shape.
+    if any(_SPEAKER_USER.match(r) for r in raw_rows if r.startswith(_SPEAKER_GUTTER)):
+        return False, (f"a row opens with BOTH the user wordmark and the reply gutter "
+                       f"{_SPEAKER_GUTTER!r}: the two speakers must not share a mark")
+    if any(r.strip() == "\u276f" for r in raw_rows) and any(
+            _SPEAKER_GUTTER in r for r in raw_rows if r.strip() == "\u276f"):
+        return False, "the composer prompt row carries the reply gutter: the idle composer is not a reply"
+    # MEASURED: the reply's own first row is on the gutter. This is the claim the operator reads,
+    # so it is asserted against the served text rather than inferred from the presence of any bar.
+    if reply:
+        head = reply.split("\n")[0].strip()
+        carrying = [i for i, r in enumerate(raw_rows) if head and head in r]
+        if carrying and not any(raw_rows[i].startswith(_SPEAKER_GUTTER) for i in carrying):
+            return False, (f"the reply {head!r} is drawn on row(s) {carrying!r} with NO gutter "
+                           "prefix: Jack's answer is flush-left, so it reads as unattributed text")
     return True, ""
 
 
@@ -4028,6 +4129,80 @@ def self_test():
                 bad("an empty checklist must not pass a task-list rule")
         except NameError:
             bad("check_task_list is not defined")
+        # The #319 speaker-identity rule. Its value is again the NEGATIVE arms: "the words are on
+        # screen somewhere" is satisfied by a grid where the typist's turn is a bare echo and Jack's
+        # answer is flush-left — precisely the ambiguity #319 removes. The accept arm is MEASURED
+        # against the committed U1 capture (main's own render) rather than invented, so a rule that
+        # drifted from the renderer reds here instead of only in the CI job reading the same grid.
+        s319_ok = [
+            "jack \u00b7 model \u00b7 /tmp \u00b7 main \u2731",
+            "",
+            "\u2500" * 40,
+            "operator@jack \u276f think about it first",
+            "[jack] 00:00:00Z",
+            "\u2502 PARITYOK",
+            "",
+        ]
+        try:
+            rc, why = check_speaker_identity(s319_ok)
+            if rc:
+                ok("#319: the speaker rule ACCEPTS a commanded turn answered behind a gutter")
+            else:
+                bad(f"a correctly attributed exchange must pass the rule: {why}")
+        except NameError:
+            bad("check_speaker_identity is not defined")
+        s319_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures",
+                                "tui", "capture-160x40-u1", "007-main-ga31ae1e4")
+        s319_raw = os.path.join(s319_dir, "submit.raw.txt")
+        if not os.path.exists(s319_raw):
+            bad(f"#319: no committed exchange grid at {s319_raw!r} — the accept arm has no operand")
+        else:
+            try:
+                rows = open(s319_raw, encoding="utf-8").read().splitlines()
+                rc, why = check_speaker_identity(rows)
+                if rc:
+                    ok("#319: the speaker rule accepts the COMMITTED 160x40 exchange capture")
+                else:
+                    bad(f"the committed U1 capture must pass its own speaker rule: {why}")
+            except NameError:
+                bad("check_speaker_identity is not defined")
+        for name, rows in (
+            ("a bare echo with no prompt wordmark",
+             [r for r in s319_ok if "operator@jack" not in r]),
+            ("a reply with no speaker header",
+             [r for r in s319_ok if not r.startswith("[jack]")]),
+            ("a reply flush-left, off the gutter",
+             [r.replace("\u2502 PARITYOK", "PARITYOK") for r in s319_ok]),
+            ("the retired arrow label",
+             [r.replace("[jack] 00:00:00Z", "jack \u25b8 PARITYOK") for r in s319_ok]),
+            ("a header ABOVE the turn it answers",
+             ["jack \u00b7 model \u00b7 /tmp", "", "[jack] 00:00:00Z",
+              "operator@jack \u276f think about it first", "\u2502 PARITYOK", ""]),
+            ("the prompt echoed twice",
+             s319_ok[:4] + ["operator@jack \u276f think about it first"] + s319_ok[4:]),
+        ):
+            try:
+                if not check_speaker_identity(rows)[0]:
+                    ok(f"the speaker rule rejects {name} on its own")
+                else:
+                    bad(f"{name} must be rejected on its own")
+            except NameError:
+                bad("check_speaker_identity is not defined")
+        # An ABSENT header and a RETIRED one send a reader to different places ("nothing was
+        # drawn" vs "the old shape is back"), so the reasons must differ rather than both reading
+        # as a missing detail.
+        try:
+            _, gone_why = check_speaker_identity([r for r in s319_ok if not r.startswith("[jack]")])
+            _, old_why = check_speaker_identity(
+                [r.replace("[jack] 00:00:00Z", "jack \u25b8 PARITYOK") for r in s319_ok])
+            if "no `[jack]" in gone_why and "pre-#319 shape is back" in old_why \
+                    and gone_why != old_why:
+                ok("#319: the speaker rule tells an absent header from a retired one")
+            else:
+                bad(f"absent-header and retired-header reasons must differ: {gone_why!r} vs "
+                    f"{old_why!r}")
+        except NameError:
+            bad("check_speaker_identity is not defined")
         # The `fold` step: TWO keys, not a control byte, and the argument is refused rather than
         # ignored. `key enter`/`key tab` stay refused (their arms are above, untouched) — this is a
         # separate step kind precisely because `_KEY_RE` must not be widened.
