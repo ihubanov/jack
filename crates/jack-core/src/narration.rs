@@ -116,7 +116,10 @@ fn last_sentence(text: &str) -> &str {
 #[must_use]
 pub fn announces_future_work(text: &str) -> bool {
     let tail = last_sentence(text).to_ascii_lowercase();
-    !tail.is_empty() && FUTURE_WORK_PHRASES.iter().any(|phrase| tail.contains(phrase))
+    !tail.is_empty()
+        && FUTURE_WORK_PHRASES
+            .iter()
+            .any(|phrase| tail.contains(phrase))
 }
 
 /// Whether the reply states the **task** is finished.
