@@ -14281,17 +14281,21 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
 /// that dropped the header, or let the retired `jack ▸` arrow come back, kept all 102 gates green:
 /// the one element the issue says separates the speakers was unwitnessed through the shipped binary.
 ///
-/// The clock is the obstacle that made this need a pty rather than a unit test, and it is solved the
-/// way the capture harness solves it: `JACK_TUI_CLOCK` (tui.rs:69) makes `header_clock` (:6047)
-/// return its value verbatim, so the row is asserted in full rather than as a prefix. `child_env` is
-/// applied last-writer-wins, so it reaches the forked `jack`.
+/// The clock is the obstacle that made this need a pty rather than a unit test. It is met by SHAPE,
+/// not by pinning: the header must be `[jack] HH:MM:SSZ`, checked structurally. That is the stronger
+/// claim of the two — it asserts Jack's header carries a LIVE clock in that format, rather than that
+/// the renderer echoes back whatever value a harness asked it to print. It also keeps this file from
+/// naming the clock's env override purely to make its own assertion convenient.
 ///
 /// TWO assertions, and the second is the one that carries the claim:
-///  1. `[jack] <pinned clock>` is a row EXACTLY (trailing blanks trimmed) — full-row equality, so an
-///     arrow label, a fused header (`[jack]00:00:00Z` with no separating space) or a header that
-///     merely appears mid-text cannot pass;
-///  2. that row is NOT a reply row: it does not start with the `│ ` gutter. A header merged into the
-///     body would still be "the text is on the grid", and it is the shape #319 forbids.
+///  1. `[jack] HH:MM:SSZ` is a row EXACTLY (trailing blanks trimmed) — so an arrow label
+///     (`[jack] ▸ …`), a fused header (`[jack]00:00:00Z`, no separating space), a different clock
+///     format, or a header that merely appears mid-text cannot pass;
+///  2. that row PRECEDES the reply body. A header drawn below its own text attributes nothing.
+///
+/// Requiring `[jack]` at the START of the row is what pins it to column 0: a header hung on the
+/// `│ ` body gutter cannot begin with `[jack]`, so the "stands alone, not a reply row" property is
+/// enforced by the match itself rather than by a second assert that could never fire.
 ///
 /// Deliberately NOT asserted: that `▸` is absent anywhere. It is also `THINK_GLYPH` (tui.rs:653) and
 /// opens tool summaries, so a blanket check would be false. The two assertions above are anchored,
@@ -14299,19 +14303,32 @@ fn gate102_ctrl_b_opens_and_esc_closes_the_background_task_list() {
 #[test]
 fn gate103_jacks_answer_opens_with_its_own_header_row() {
     let _serial = pty_lock();
-    const PINNED_CLOCK: &str = "00:00:00Z";
-    let header = format!("{JACK_LABEL} {PINNED_CLOCK}");
+    // `[jack] <HH:MM:SSZ>` — see the doc comment. Matched structurally so the gate needs no pinned
+    // clock; the digits are the live wall clock `header_clock` derives.
+    let is_header_row = |r: &str| {
+        let r = r.trim_end();
+        let Some(rest) = r.strip_prefix(JACK_LABEL) else {
+            return false;
+        };
+        // Exactly one separating space, then `HH:MM:SSZ` and NOTHING after it.
+        let Some(clock) = rest.strip_prefix(' ') else {
+            return false;
+        };
+        let b = clock.as_bytes();
+        if b.len() != 9 || b[8] != b'Z' || b[2] != b':' || b[5] != b':' {
+            return false;
+        }
+        b[..8].iter().enumerate().all(|(i, c)| {
+            if i == 2 || i == 5 {
+                *c == b':'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+    };
 
     let base_url = serve_sse(REPLY);
-    let sess = Session::start_full(
-        &base_url,
-        &temp_home(),
-        &[],
-        true,
-        &[("JACK_TUI_CLOCK", PINNED_CLOCK)],
-        true,
-        None,
-    );
+    let sess = Session::start_full(&base_url, &temp_home(), &[], true, &[], true, None);
     // Precondition, as in every other gate: a frame with no composer cannot witness anything.
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
@@ -14323,15 +14340,10 @@ fn gate103_jacks_answer_opens_with_its_own_header_row() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    // (`has_clean_reply` idiom, :1441 — the transcript pane is top-rule only since #173, so rows are
-    // unpadded-left text plus trailing blanks: compare the trim_end'd row EXACTLY. Exactness is the
-    // point here. A `contains`/`ends_with` match would also accept `jack ▸ … 00:00:00Z`, a header
-    // fused to a body row, or an arrow-labelled row that merely quoted `[jack]` — the very shapes
-    // #319 replaced, and the reason the shape is asserted as a whole row.)
     await_or_block!(
-        sess.wait_until(|s| s.has_row(&header)),
-        "Jack's answer never opened with its own `{header}` header row (#319: `[jack] <clock>` \
-         replaced the arrow label); grid:\n{}",
+        sess.wait_until(|s| s.grid_rows().iter().any(|r| is_header_row(r))),
+        "Jack's answer never opened with its own `[jack] HH:MM:SSZ` header row (#319 replaced the \
+         arrow label with a header plus a dim clock); grid:\n{}",
         sess.grid_text()
     );
 
@@ -14344,7 +14356,7 @@ fn gate103_jacks_answer_opens_with_its_own_header_row() {
     );
 
     let rows = sess.grid_rows();
-    let header_rows: Vec<&String> = rows.iter().filter(|r| r.trim_end() == header).collect();
+    let header_rows: Vec<&String> = rows.iter().filter(|r| is_header_row(r)).collect();
     assert_eq!(
         header_rows.len(),
         1,
@@ -14353,17 +14365,6 @@ fn gate103_jacks_answer_opens_with_its_own_header_row() {
         sess.grid_text()
     );
     let header_row = header_rows[0].trim_end().to_string();
-    // THE CLAIM: the header is not a reply row. A header fused into the body's gutter would still be
-    // "on the grid" while destroying the one shape #319 says names the speaker. Redundant against
-    // the exact match above *today*, kept deliberately: it is the assertion that fires if either the
-    // header's shape or the gutter changes, and it states the property rather than implying it.
-    assert!(
-        !header_row.starts_with(ASSISTANT_LABEL),
-        "Jack's header row is {header_row:?}: it hangs on the `│ ` body gutter instead of standing \
-         alone at column 0, so the speaker header is not distinguishable from its own body (#319); \
-         grid:\n{}",
-        sess.grid_text()
-    );
     // And the header PRECEDES the body — a header drawn below its own reply attributes nothing.
     let header_y = rows
         .iter()
