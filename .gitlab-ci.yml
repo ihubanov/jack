@@ -3458,12 +3458,44 @@ tui-parity:
       print("U7 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"])
       print("U7 RAW ctrl-t GRID (task panel), %d row(s):" % len(rows))
       print("\n".join(r for r in rows if r.strip()))' "$CI_PIPELINE_ID"
+    # --- #319 slice 4: the LIGHT palette, graded on THIS job's CI-built binary ---------------
+    # The hue rule could only ever grade the dark table: no capture carried a light frame, which is
+    # what check_speaker_colour said about itself. #319 asks for the look to be tested on dark AND
+    # light, so this records the same script under --theme light and runs the SAME rule against
+    # the light values. A separate directory, not a step in the chain above, because every other
+    # capture there is dark and --diff now refuses to pair across the palette axis.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40-light/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt
+      --cols 160 --rows 40 --theme light
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} light"
+    # The assertion. Three separate ways this could be a lie, each checked: the manifest must NAME
+    # the table it claims to have recorded (a capture that says light but painted dark is the exact
+    # failure this axis exists to make impossible), the settled frame must carry colour at all (a
+    # mono render would make the rule vacuous), and the light rule must accept it. The dark rule is
+    # then run as a NEGATIVE control on the same frame: if the light palette also passed the dark
+    # table, the axis would be decorative and neither verdict would mean anything.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import json,sys;
+      sys.path.insert(0,"conformance/tools"); import tui_parity_gate as g;
+      d="artifacts/tui-capture-160x40-light/capture";
+      m=json.load(open(d+"/manifest.json"));
+      assert m.get("theme")=="light", "the light capture did not record its table: %r" % m.get("theme");
+      a=json.load(open(d+"/submit.attrs.json"));
+      assert a, "the light submit frame carries no colours at all, so the light hue half is unwitnessed";
+      rc,why=g.check_speaker_colour(a,"light");
+      assert rc, "SPEAKER COLOUR (light): " + why;
+      rc_dark,why_dark=g.check_speaker_colour(a,"dark");
+      assert not rc_dark, "the light frame also passes the DARK table (%s), so the palette axis is decorative" % why_dark;
+      print("SPEAKER COLOUR (light) OK: pale band + light accents present, speakers disjoint across", len(a), "painted row(s); the dark table correctly rejects the same frame")'
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
     expire_in: 1 week
     paths:
       - artifacts/tui-capture-160x40/
+      - artifacts/tui-capture-160x40-light/
       - artifacts/tui-capture-u6/
       - artifacts/tui-capture-u6-fold/
       - artifacts/tui-capture-u8/

@@ -72,6 +72,15 @@ whatever attempt count the ladder happened to reach. Default-OFF, valid only wit
 recorded in the manifest (`mock_fault`), so `--diff` refuses to pair a failed-turn capture with one
 that succeeded.
 
+A capture that must SHOW A PALETTE (#319 slice 4) adds `--theme dark|light`: the driven binary is
+started with `JACK_THEME` set to that table, so the same script paints the dark or the light
+speaker colours. #319 requires the look to "stay readable on dark *and* light; test both", and
+without the axis no capture could carry a light frame — the colour rule (`check_speaker_colour`)
+could only ever grade the dark table, which is what it said about itself until this slice. Valid
+only with `--record` and recorded in the manifest (`theme`, absent meaning dark, the operator's
+default), so `--diff` refuses to pair a dark capture with a light one: every coloured cell differs,
+and the pair would report a palette as a layout defect.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -2545,17 +2554,37 @@ def check_speaker_identity(raw_rows, reply=MOCK_REPLY):
 #     Token::SpeakerJackDim  #1F8A4C  the same accent, receded for the gutter bar
 #     Token::UserBand        #12241A  a faint tint, BACKGROUND only
 # pyte reports lowercase hex without `#`, so these are compared as lowercase strings.
+#
+# #319 slice 4 — the LIGHT table. The issue says the look "must stay readable on dark *and* light
+# terminals; test both", and until this slice the rule graded the dark palette only, because no
+# capture recorded a light frame. These are `Theme::light()`'s values for the same four tokens
+# (`theme.rs:341-344`). They are NOT a shade-rotated copy of the dark set: the light band is a
+# pale tint (`eef7f1`) behind DARK ink rather than a dark tint behind bright ink, so a rule that
+# assumed "the band is darker than chat" would invert. Only the RELATIONSHIPS carry over — an
+# operator hue distinct from Jack's, both accents inside a reply block, the band behind the turn
+# and never under Jack — which is what lets one rule grade two tables.
 _SPEAKER_USER_FG = "7fd7ff"
 _SPEAKER_JACK_FGS = ("39ff88", "1f8a4c")
 _SPEAKER_USER_BG = "12241a"
+_SPEAKER_PALETTES = {
+    "dark": {"user_fg": _SPEAKER_USER_FG, "jack_fgs": _SPEAKER_JACK_FGS,
+             "user_bg": _SPEAKER_USER_BG},
+    "light": {"user_fg": "005f87", "jack_fgs": ("0f7a3f", "5b9a74"), "user_bg": "eef7f1"},
+}
+THEME_NAMES = tuple(sorted(_SPEAKER_PALETTES))
 
 
-def check_speaker_colour(attr_rows):
+def check_speaker_colour(attr_rows, theme="dark"):
     """Judge the PALETTE of a settled frame for #319's hue half. Returns `(ok, reason)`.
 
     `attr_rows` is the `<step>.attrs.json` map: `{row: {col: [fg, bg]}}`, already sparse — only
     cells whose colour is not the terminal default are present (see the `attrs()` closure inside
     `_drive_once`, which is what writes this sidecar).
+
+    `theme` selects the palette table the frame was rendered under (`THEME_NAMES`). The rule is
+    the same for both by design: it grades RELATIONSHIPS — an operator hue distinct from Jack's,
+    both accents inside a reply block, the band behind the turn and never under Jack — not literal
+    hex, so the dark and light tables are two values of one contract rather than two rules.
 
     Judged as independent properties, so each failure names its own cause:
       * the operator's turn sits ON ITS BAND — a `UserBand` background exists AND their glyphs are
@@ -2573,29 +2602,35 @@ def check_speaker_colour(attr_rows):
     empty-vs-broken trap this gate refuses elsewhere, so it is reported as UNWITNESSED — a colour
     claim is simply not graded on a frame that carries no colour.
 
-    NOT asserted here, deliberately: the light table (`theme.rs:341-344`) has different values, and
-    no committed capture records a light-theme frame, so this rule binds to the dark palette only.
+    An UNKNOWN `theme` is refused rather than defaulted: silently grading a light frame against
+    the dark table would report a correct render as a defect, and the reason would name the wrong
+    layer.
     """
+    if theme not in _SPEAKER_PALETTES:
+        return False, (f"unknown theme {theme!r}: the gate knows {list(THEME_NAMES)!r} and cannot "
+                       "grade a palette it has no table for")
+    pal = _SPEAKER_PALETTES[theme]
+    user_fg, jack_fgs, user_bg = pal["user_fg"], pal["jack_fgs"], pal["user_bg"]
     if not attr_rows:
         return False, ("no coloured cell in this frame: it cannot witness the hue half of #319 "
                        "(a mono render resolves every token to the default foreground, and a "
                        "capture recorded before the attribute sidecar carries no palette at all)")
     band = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
-            if bg == _SPEAKER_USER_BG]
-    user_on_band = [(y, x) for y, x in band if attr_rows[y][x][0] == _SPEAKER_USER_FG]
+            if bg == user_bg]
+    user_on_band = [(y, x) for y, x in band if attr_rows[y][x][0] == user_fg]
     user_off_band = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
-                     if fg == _SPEAKER_USER_FG and bg != _SPEAKER_USER_BG]
+                     if fg == user_fg and bg != user_bg]
     jack = [(y, x) for y, cells in attr_rows.items() for x, (fg, bg) in cells.items()
-            if fg in _SPEAKER_JACK_FGS]
-    jack_on_band = [(y, x) for y, x in jack if attr_rows[y][x][1] == _SPEAKER_USER_BG]
+            if fg in jack_fgs]
+    jack_on_band = [(y, x) for y, x in jack if attr_rows[y][x][1] == user_bg]
     if not band:
-        return False, (f"no cell carries the operator's band background {_SPEAKER_USER_BG!r}: the "
+        return False, (f"no cell carries the operator's band background {user_bg!r}: the "
                        "user's turn is not washed, so the two turns differ by hue alone")
     if not user_on_band:
         return False, (f"the band is drawn but no cell in it uses the user accent "
-                       f"{_SPEAKER_USER_FG!r}: the operator's glyphs are not on their own hue")
+                       f"{user_fg!r}: the operator's glyphs are not on their own hue")
     if not jack:
-        return False, (f"neither Jack accent {_SPEAKER_JACK_FGS!r} appears in the frame: his block "
+        return False, (f"neither Jack accent {jack_fgs!r} appears in the frame: his block "
                        "carries no signature colour, so the hue claim is not witnessed")
     if jack_on_band:
         return False, (f"Jack's accent is drawn on the user's band at {jack_on_band[:3]!r}: the "
@@ -2639,7 +2674,7 @@ def load_baseline(dir_path, steps):
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
                     mock_tool=None, mock_reply=None, mock_thinking=None, mock_fault=None,
-                    attr_snaps=None):
+                    attr_snaps=None, theme=None):
     """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -2713,6 +2748,14 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         # succeeded" is the entire subject. Absent means the successful turn, so every earlier
         # capture keeps its meaning — and this is the only axis whose absence is the SUCCESS path.
         manifest["mock_fault"] = mock_fault
+    if theme:
+        # #319 slice 4 — the PALETTE axis. The attribute sidecar records what was painted; this
+        # records WHICH TABLE was meant to paint it, so a colour rule is run against the palette it
+        # was actually given rather than the one it assumed. Absent means the dark table (the
+        # operator's default, `theme.rs:220`), so every capture recorded before this key existed
+        # keeps its meaning — the same "absence is the default, not a missing value" contract the
+        # mock axes use.
+        manifest["theme"] = theme
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
@@ -2790,6 +2833,16 @@ def compare_captures(before_dir, after_dir):
     if bm.get("mock_fault") != am.get("mock_fault"):
         refuse(f"tui_parity_gate: mock-fault mismatch {bm.get('mock_fault')!r} vs "
                f"{am.get('mock_fault')!r}: a before/after pair must run the SAME mock scenario")
+    # And the PALETTE axis (#319 slice 4): the same script, the same window and the same mock
+    # scenario render one grid under the dark table and one under the light, so a pair spanning the
+    # two would report every coloured cell as a layout difference. Absent means dark (the
+    # `theme.rs:220` default and the contract `record_baseline` documents), so the comparison
+    # NORMALISES a missing key to "dark" on both sides rather than comparing raw values: an
+    # unthemed capture recorded before this axis existed must still pair with an explicitly-dark
+    # one, and comparing `.get("theme")` directly would refuse that legitimate pair.
+    if (bm.get("theme") or "dark") != (am.get("theme") or "dark"):
+        refuse(f"tui_parity_gate: theme mismatch {bm.get('theme')!r} vs "
+               f"{am.get('theme')!r}: a before/after pair must be captured under the SAME theme")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -4679,6 +4732,43 @@ def self_test():
                 bad(f"an empty attribute map must refuse to pass, got {rc} / {why!r}")
         except NameError:
             bad("check_speaker_colour is not defined")
+        # --- #319 slice 4: the LIGHT table. The issue says the look must stay readable on dark
+        # AND light; before this slice the rule graded dark only. The same measured-shaped fixture
+        # with the light values must pass the SAME rule, and the dark fixture must NOT pass under
+        # the light table — otherwise `--theme` would be decorative and a light capture would be
+        # graded against the dark palette, reporting a correct render as a defect.
+        s319_light = {
+            "1": {"3": [_SPEAKER_PALETTES["light"]["user_fg"],
+                        _SPEAKER_PALETTES["light"]["user_bg"]],
+                  "4": [_SPEAKER_PALETTES["light"]["user_fg"],
+                        _SPEAKER_PALETTES["light"]["user_bg"]]},
+            "2": {"3": [_SPEAKER_PALETTES["light"]["jack_fgs"][0], "default"]},
+            "3": {"0": [_SPEAKER_PALETTES["light"]["jack_fgs"][1], "default"]},
+        }
+        try:
+            rc, why = check_speaker_colour(s319_light, "light")
+            if rc:
+                ok("#319: the colour rule ACCEPTS the light palette (pale band, dark ink)")
+            else:
+                bad(f"the light palette must pass the colour rule: {why}")
+            rc, why = check_speaker_colour(s319_col, "light")
+            if rc:
+                bad("the DARK fixture must NOT pass under the light table — a theme-blind rule "
+                    "would grade a light capture against the wrong palette")
+            else:
+                ok("#319: the dark palette is REJECTED under the light table (the axis is real)")
+            rc, why = check_speaker_colour(s319_light, "dark")
+            if rc:
+                bad("the LIGHT fixture must NOT pass under the dark table")
+            else:
+                ok("#319: the light palette is REJECTED under the dark table (neither is silent)")
+            rc, why = check_speaker_colour(s319_light, "sepia")
+            if not rc and "unknown theme" in why:
+                ok("#319: an unknown theme is refused by name, never defaulted to dark")
+            else:
+                bad(f"an unknown theme must be refused by name, got {rc} / {why!r}")
+        except NameError:
+            bad("check_speaker_colour is not defined")
         # The sidecar round-trips: what the recorder writes is what the rule reads. Recorded
         # through the real writer, so a change to either side of that seam fails here.
         col_dir = os.path.join(td, "colour")
@@ -4758,6 +4848,46 @@ def self_test():
                 ok("a window mismatch is exit 2, never a PASS")
             else:
                 bad(f"a window mismatch must exit 2 for the CI wrapper, got {e.code}")
+        # #319 slice 4: the PALETTE axis. A dark capture and a light one differ in every coloured
+        # cell, so pairing them would report the palette as a layout defect. Exit 2, like the other
+        # scenario axes — and the ABSENT key means dark, so a capture from before this axis existed
+        # still pairs with an explicitly-dark one instead of being refused.
+        record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40)
+        bm = json.load(open(os.path.join(before_dir, "manifest.json"), encoding="utf-8"))
+        if "theme" not in bm:
+            ok("#319: a capture with no --theme records no theme key (absence means dark)")
+        else:
+            bad(f"an unthemed capture must not grow a theme key: {bm.get('theme')!r}")
+        if all(not d for _, _, d in compare_captures(before_dir, after_dir)[1]):
+            ok("#319: an unthemed capture still diff-pairs (absence is dark, not a mismatch)")
+        else:
+            bad("an unthemed capture must still pair with an unthemed one")
+        # The pair that actually exercises the contract: UNTHEMED before vs EXPLICIT dark after.
+        # Comparing raw `.get("theme")` would see `None` vs `"dark"` and refuse a legitimate pair;
+        # the normalisation is what makes "absence means dark" true rather than merely written down.
+        record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40, theme="dark")
+        try:
+            if all(not d for _, _, d in compare_captures(before_dir, after_dir)[1]):
+                ok("#319: an unthemed capture pairs with an explicitly-DARK one (absent means dark)")
+            else:
+                bad("an unthemed capture must pair with an explicit dark one")
+        except SystemExit as e:
+            bad(f"unthemed vs explicit-dark must pair, not refuse (exit {e.code}): "
+                "absence is normalised to dark")
+        record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40, theme="light")
+        try:
+            compare_captures(before_dir, after_dir)
+            bad("a theme mismatch must not compare")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("#319: a theme mismatch is exit 2, never a PASS (a palette is not layout)")
+            else:
+                bad(f"a theme mismatch must exit 2 for the CI wrapper, got {e.code}")
+        lm = json.load(open(os.path.join(after_dir, "manifest.json"), encoding="utf-8"))
+        if lm.get("theme") == "light":
+            ok("#319: the theme lands in the capture manifest as a named table")
+        else:
+            bad(f"a themed capture must record its theme: {lm.get('theme')!r}")
 
     # The U6 tool-result scenario: a DIFFERENT SSE shape (a `tool_use` block), a fixture that is
     # one LONG line, and a capture comparison that refuses to pair it with a text-only capture
@@ -5313,8 +5443,10 @@ def self_test():
           "TurnSettled and TurnFinished (#482); the paint step "
           "waits for the BANNER, not the composer, so a re-record is never headerless (job 155476); "
           "the committed chain's newest capture loads as a 160x40 operand and the arm's entry point "
-          "prints both verdicts on it (#422); and a pty read that splits a multi-byte rune is HELD "
-          "across reads, not replaced with U+FFFD (#442 u6 torn rule).")
+          "prints both verdicts on it (#422); a pty read that splits a multi-byte rune is HELD "
+          "across reads, not replaced with U+FFFD (#442 u6 torn rule); and the speaker colour rule "
+          "grades the DARK and LIGHT tables as two values of one relationship contract, each "
+          "rejecting the other's palette and an unknown table refused by name (#319 slice 4).")
     return 0
 
 
@@ -5336,6 +5468,7 @@ def main(argv):
     mock_reply = None
     mock_thinking = None
     mock_fault = None
+    theme = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -5380,6 +5513,8 @@ def main(argv):
             attempts = int(v)
         elif k == "--mock-tool":
             mock_tool = v
+        elif k == "--theme":
+            theme = v
         elif k == "--mock-reply":
             mock_reply = v
         elif k == "--mock-thinking":
@@ -5414,9 +5549,16 @@ def main(argv):
         i += 2
     if diff:
         # Pure text comparison: no PTY, no pyte, no --script (both manifests name it already).
-        if any(x is not None for x in (ref, jack, baseline, record, outdir, label)):
+        # Every CAPTURE-INPUT axis is refused here too, not just the path flags: `--theme` changes
+        # what a capture paints and `--mock-*` changes what the script renders, so accepting either
+        # alongside `--diff` would silently ignore a flag the caller believed was in force. Both
+        # captures' manifests already carry those axes, and `compare_captures` is what enforces
+        # them — which is why the flags have nothing to do here.
+        if any(x is not None for x in (ref, jack, baseline, record, outdir, label, theme,
+                                       mock_tool, mock_reply, mock_thinking, mock_fault)):
             sys.exit("tui_parity_gate: --diff compares two recorded captures; it takes neither "
-                     "--jack/--ref nor --baseline/--record/--outdir")
+                     "--jack/--ref nor --baseline/--record/--outdir, nor a capture input such as "
+                     "--theme or --mock-* (both manifests already name those axes)")
         return run_capture_diff(*diff)
     if label and not record:
         sys.exit("tui_parity_gate: --label is provenance for a --record capture; without "
@@ -5429,6 +5571,16 @@ def main(argv):
     if ref and (baseline or record):
         sys.exit("tui_parity_gate: --ref is the live oracle; it cannot be combined with "
                  "--baseline/--record (the recorded oracle IS the reference)")
+    if theme is not None:
+        # #319 slice 4: the PALETTE axis. A capture rendered under one table must never be diffed
+        # against one rendered under the other — every colour cell would differ, and the diff would
+        # report a palette change as a layout defect. Like the other axes it is a CAPTURE input
+        # (`--record`), because it changes what the unit under test paints.
+        if not record:
+            sys.exit("tui_parity_gate: --theme is a capture input; it requires --record")
+        if theme not in THEME_NAMES:
+            sys.exit(f"tui_parity_gate: unsupported --theme {theme!r}; the gate knows "
+                     f"{list(THEME_NAMES)!r}")
     if mock_tool is not None:
         # The U6 tool turn is a CAPTURE input: only Jack runs under the mock (the reference
         # ignores it), so a parity run against a baseline could never compare the tool row.
@@ -5577,6 +5729,22 @@ def main(argv):
     homes = tempfile.mkdtemp(prefix="tui-parity-homes-")
     ref_env = dict(env, HOME=seeded_home(homes, "ref", cwd))
     jack_env = dict(env, HOME=seeded_home(homes, "jack", cwd))
+    if theme:
+        # #319 slice 4: the unit under test must PAINT the table the manifest will name, or the
+        # capture and its provenance disagree. `JACK_THEME` is `Theme::from_vars`' documented
+        # selector (`theme.rs:252`), so this drives the product through its own public surface
+        # rather than through a test hook.
+        #
+        # `NO_COLOR` is set to the EMPTY STRING here, not popped: an inherited one would resolve to
+        # `mono()` (`theme.rs:267`, "set and non-empty"), whose band drop makes every colour
+        # assertion vacuous — the capture would say "light" in the manifest and be a mono frame on
+        # disk. `jack_env` override wins over the inherited parent in `child_env` (:1015), which is
+        # why this is the ONE place that can neutralise it; popping from `jack_env` would have been
+        # a no-op, since `env` above is a fresh literal dict and never carried the variable at all.
+        # Empty, because `from_vars` treats set-but-empty as a shell artefact rather than an
+        # instruction (`theme.rs:267`), so the theme selector below it is what decides.
+        jack_env["NO_COLOR"] = ""
+        jack_env["JACK_THEME"] = theme
 
     try:
         if baseline:
@@ -5623,7 +5791,7 @@ def main(argv):
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
                         cols, rows, label, mock_tool=mock_tool, mock_reply=mock_reply,
                         mock_thinking=mock_thinking, mock_fault=mock_fault,
-                        attr_snaps=jack_attrs)
+                        attr_snaps=jack_attrs, theme=theme)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0
