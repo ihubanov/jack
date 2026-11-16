@@ -14,8 +14,13 @@
 //!   Unlike the two above it is *enforced* — `Read` refuses an over-budget image and the composer's
 //!   paste expansion spills an over-budget blob — because a budget nobody applies is not a rule.
 //!
-//! `estimate` and `thresholds` remain the ruler, not the thing that cuts: compaction itself is a
-//! later step, and no [`thresholds`] value is yet wired to a call site.
+//! `estimate` and `thresholds` are the ruler, not the thing that cuts: neither compacts nor
+//! summarises a session. Both are *read* by a call site now, which the earlier "not yet wired"
+//! wording denied — [`estimate`] prices the assembled request in `jack-core`'s preflight (#547),
+//! and [`thresholds`]' `auto_compact_threshold` sets the dynmem fold's engagement point
+//! (`jack_core::dynmem::fold_limits_with_threshold`, #573). What has no consumer outside this
+//! crate is the refusal band: `warning_at` and `error_at` are unread, and `blocking_refusal` is
+//! never called. Summary compaction stays absent by ruling (H-04, WONT).
 //!
 //! ## Clean-room note
 //!
