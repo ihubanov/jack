@@ -253,11 +253,13 @@ written as `wait_exit(6)` is a six-second deadline, not "expects exit status 6".
 direction: the terminal is switched to `1000h` + `1002h` + `1006h`, explicitly **not** `1003h`, and
 restored on exit, with `gate17` (`tui_pty.rs:2682`) asserting those bytes and the absence of `1003h`.
 
-**Its citations have drifted.** That page cites `crates/jack-cli/src/interactive.rs:253` for the
-switch-on and `:271` for the restore. On this tree those are `:408` (on) and `:457` (off), with the
-signal-path copy at `:317`. The prose is correct; only the line numbers are stale. Recorded here
-rather than silently edited, since `scrollback.md` is a merged page and the drift belongs to whoever
-next touches it.
+**Its citations had drifted — now repaired, and not the way this note first read it.** That page
+cited `crates/jack-cli/src/interactive.rs:253` for the switch-on and `:271` for the restore. Judged
+against **this** tree those would be `:408` (on) and `:457` (off), with the signal-path copy at
+`:317` — but `scrollback.md` anchors at **`a37e8c30`**, not here, and against *its* tree only the
+first cite was wrong: `:253` is `out.flush()?;`, the write is `:252`. `:271` was correct all along
+(it is the off-write in both trees). So the prose was right, one line number was off by one, and the
+rest was this note comparing two different trees. Fixed in `scrollback.md` itself (`:252`).
 
 One direction of reading is worth stating: `scrollback.md` describes mouse reporting as a
 **selection-mode** requirement (it is how a drag selects). This page treats the same three modes as
