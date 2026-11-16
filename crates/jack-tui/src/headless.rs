@@ -567,7 +567,7 @@ mod tests {
 
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         assert!(
-            text.contains("[tool] \u{25cf} Grep(TODO in src)"),
+            text.contains("[tool] \u{00bb} Grep TODO in src"),
             "the Grep header lost its kind's argument shape: {text:?}"
         );
         assert!(
@@ -575,7 +575,7 @@ mod tests {
             "the Grep result did not dispatch to its match summary: {text:?}"
         );
         assert!(
-            text.contains("[tool] \u{25cf} Bash(echo RAW)"),
+            text.contains("[tool] \u{00bb} Bash echo RAW"),
             "the Bash header is missing: {text:?}"
         );
         assert!(
