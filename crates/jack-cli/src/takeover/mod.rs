@@ -905,7 +905,7 @@ mod tests {
         for id in &ids {
             std::fs::write(
                 slug.join(format!("{id}.jsonl")),
-                format!("{{\"type\":\"user\",\"cwd\":\"/home/u/proj\",\"message\":{{}}}}"),
+                "{\"type\":\"user\",\"cwd\":\"/home/u/proj\",\"message\":{}}",
             )
             .expect("write a transcript");
         }
