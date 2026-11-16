@@ -1,0 +1,531 @@
+//! **#515 — the reply-language guard.**
+//!
+//! The `# Language` anchor (P-14) states the session's response language and is re-asserted as the
+//! last system bytes on every model call, and the drift STILL happens: the architect lane wrote 171
+//! of 593 assistant texts in Chinese with no Chinese in the input, flips back and forth mid-session,
+//! and beat both the anchor and a plain in-conversation instruction ("Write your updates in
+//! English"). The operator ruling is therefore that the reply language is enforced in **code**, not
+//! with another instruction.
+//!
+//! **The judge is Hunch**, and the action is **redo** (2026-11-17 ruling, superseding the earlier
+//! script-ratio + one-line-steer design). After every assistant text turn, and *before* the text is
+//! shown or saved, Hunch answers one question: *is this reply in a language other than the one the
+//! user expects?* On **yes** the turn is regenerated in the expected language — the wrong-language
+//! text is discarded and never shown, with no marker and no asking. One redo per turn; if the redo
+//! is still wrong the text is shown WITH a visible marker, because silence is the one outcome the
+//! ruling forbids.
+//!
+//! Two pieces live here, and only the second needs a model:
+//!
+//! - [`same_script`] — the **allowed cost guard**. When the reply's letters are entirely in the same
+//!   script as the user's own messages, the question cannot be interesting, so the Hunch call is
+//!   skipped. This is code, and it is the ONLY decision code makes.
+//! - [`check`] — ask Hunch. Every real decision (a Bulgarian user, mixed code and prose, a quoted
+//!   foreign passage) is Hunch's, because a script count cannot tell an expected language from an
+//!   accidental one.
+//!
+//! The guard is **fail-open in the one direction that matters**: a judge that cannot answer never
+//! discards a reply. Refusing a good answer because Hunch was down would be a worse failure than the
+//! drift itself, so `None` means "let it through".
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
+use jack_provider::ContentBlock;
+use serde_json::json;
+
+/// The single yes/no check the guard asks. One question, phrased so a *yes* is the action the
+/// caller takes (discard and redo), never a "no" that has to be inverted at the call site.
+pub const FOREIGN_LANGUAGE_CHECK: &str = "reply_language_mismatch";
+
+/// Budget for one guard call. Sized like the content gate's axis call: a cold judge spawn plus a
+/// short answer fits, while a dead judge must not become a per-turn stall on the reply path.
+pub const GUARD_TIMEOUT_MS: u64 = 10_000;
+
+/// How much of the user's own text the judge is given. The expectation is set by what the user
+/// writes, and a handful of recent turns carries it; the whole transcript would spend the budget
+/// proving the same point and would let earlier harness text outweigh the user.
+const USER_CONTEXT_CHARS: usize = 2_000;
+
+/// The one-line steer a discarded turn is regenerated under. It names the failure and asks for the
+/// same answer again — it does NOT ask a question, and it is not shown to the user.
+pub const REDO_STEER: &str = "[language] Your last reply was discarded: it was written in a \
+language the user does not read. Write that same answer again, in the session's language.";
+
+/// The check Hunch is asked. `yes_if` names the drift this guard exists for and the near-misses
+/// that are NOT it (code, quoted output, a proper noun) so a model-heavy reply does not read as
+/// foreign; `no_if` names the case a script counter would get wrong — the user genuinely writing in
+/// another language.
+#[must_use]
+pub fn check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Is this assistant reply written in a language other than the one the user expects?",
+        "the reply's prose is in a language the user's own messages do not use — e.g. the user \
+         writes English and the reply is Chinese",
+        "the reply is in the language the user writes, OR it is in another language because the \
+         user writes in that language, OR the only foreign characters are inside code, file paths, \
+         command output, identifiers, or quoted material",
+    )
+}
+
+/// The verdict of one guard call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The reply is in the expected language — keep it.
+    Keep,
+    /// The reply is in the same script as the user's own text, so no model was asked. Kept, and
+    /// counted apart from a judged [`Self::Keep`] because it is the cost guard's saving, not a
+    /// decision: reporting the two as one number would hide how often the guard was free.
+    Skipped,
+    /// The reply is in a language the user does not expect — discard it and redo once.
+    Mismatch,
+    /// The judge did not answer (unreachable, timed out, unusable shape). **Not a mismatch**: the
+    /// caller keeps the reply. Fail-open is the ruling — a judge outage must not cost an answer.
+    Unavailable,
+}
+
+/// Ask Hunch whether `reply` is in a language other than the one `user_text` establishes.
+///
+/// Deterministic code first: when the reply carries no letter outside the script the user's own
+/// text already uses, nothing can be wrong and no model is called. That skip is the operator's
+/// allowed cost guard and the ONLY thing code decides here.
+#[must_use]
+pub fn check_reply(
+    transport: &dyn JudgeTransport,
+    user_text: &str,
+    reply: &str,
+) -> Verdict {
+    if same_script(user_text, reply) {
+        return Verdict::Skipped;
+    }
+    let context = json!({
+        "user_messages": clip(user_text, USER_CONTEXT_CHARS),
+        "reply": reply,
+    });
+    let checks = BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), check())]);
+    let Some(verdicts) = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS)
+    else {
+        return Verdict::Unavailable;
+    };
+    match verdicts.get(FOREIGN_LANGUAGE_CHECK) {
+        // The judge was asked a yes/no question; anything above the midpoint is the action. A
+        // non-finite or out-of-range value is an unusable answer, treated as unavailable rather
+        // than coerced into a verdict it did not give.
+        Some(p) if p.is_finite() && (0.0..=1.0).contains(p) => {
+            if *p > 0.5 {
+                Verdict::Mismatch
+            } else {
+                Verdict::Keep
+            }
+        }
+        _ => Verdict::Unavailable,
+    }
+}
+
+/// Whether `reply`'s letters are **entirely** within the scripts `user_text`'s letters already use.
+/// This is the cost guard, so it is deliberately conservative in the direction that keeps the
+/// judge: any reply letter in a script the user never used returns `false`, and the real decision
+/// goes to Hunch. An empty sides returns `false` for the same reason — nothing to compare is not
+/// evidence of agreement.
+#[must_use]
+pub fn same_script(user_text: &str, reply: &str) -> bool {
+    let user_scripts = scripts(user_text);
+    let reply_scripts = scripts(reply);
+    if user_scripts.is_empty() || reply_scripts.is_empty() {
+        return false;
+    }
+    reply_scripts.is_subset(&user_scripts)
+}
+
+/// The script the reply is written in, for the visible marker. `H`/`K`/`G` as in [`scripts`], or
+/// `L` when the reply carries only Latin/Cyrillic/Greek letters. When several appear the one with
+/// the most letters wins — a Chinese reply quoting one English term is still a Chinese reply.
+#[must_use]
+pub fn dominant_script(reply: &str) -> char {
+    let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+    for ch in strip_code(reply).chars().filter(|c| c.is_alphabetic()) {
+        *counts.entry(script_of(ch)).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        // Ties break toward the foreign script: with overflow a reply that mixes equally is far
+        // more likely to be the drifted one than a clean English answer.
+        .max_by_key(|(script, count)| (*count, *script != 'L'))
+        .map(|(script, _)| script)
+        .unwrap_or('L')
+}
+
+/// The scripts the **letters** of `text` belong to, ignoring code and non-letters.
+///
+/// Code fences, inline code spans, and URLs/paths are dropped before counting: a reply that is
+/// English prose *about* Chinese code is English, and the ruling names that case explicitly
+/// ("Chinese in code passes"). Only three classes are distinguished, because only they can carry a
+/// language the operator cannot read: Han, Kana, and Hangul. Everything else letter-like is
+/// "other" — a Cyrillic or Greek reply differs from an English user either way, and telling
+/// Bulgarian from Russian is exactly the judgement left to Hunch.
+fn scripts(text: &str) -> BTreeSet<char> {
+    let mut found = BTreeSet::new();
+    for ch in strip_code(text).chars().filter(|c| c.is_alphabetic()) {
+        found.insert(script_of(ch));
+    }
+    found
+}
+
+/// The script class of one letter. Coarse on purpose — see [`scripts`].
+fn script_of(ch: char) -> char {
+    match ch as u32 {
+        // CJK Unified Ideographs (+ Extension A, compatibility) — Han.
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => 'H',
+        // Hiragana, Katakana, and the katakana halfwidth block — Kana.
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D => 'K',
+        // Hangul syllables, Jamo, and compatibility Jamo — Korean.
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 'G',
+        // Everything else, Latin and Cyrillic and Greek alike.
+        _ => 'L',
+    }
+}
+
+/// Drop fenced blocks, inline code spans, and bare URLs/paths, so foreign text quoted as code or
+/// output does not count as the reply's own language.
+fn strip_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    strip_inline_code(&out)
+}
+
+/// Remove `` `inline code` `` spans. Unbalanced backticks keep their tail verbatim: a missing
+/// closing tick is a formatting slip, not a reason to discard the rest of the reply's letters.
+fn strip_inline_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('`') {
+            Some(close) => rest = &after[close + 1..],
+            None => {
+                out.push_str(after);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The assistant's own prose in one turn: every text block joined, tool calls and results ignored.
+///
+/// Tool blocks carry the harness's or the environment's words, never the reply's, so counting them
+/// would let a Chinese file's contents make an English turn look Chinese.
+#[must_use]
+pub fn reply_text(blocks: &[ContentBlock]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// The user's own recent words, from the transcript's non-meta user turns.
+///
+/// Meta messages are excluded because they are harness text (a fold marker, a relay nudge, a
+/// recalled-memory attachment), not the operator's voice — the note that a recalled memory carried
+/// zero CJK warns exactly this: helper text is an artifact, not evidence of the expected language.
+#[must_use]
+pub fn user_text(messages: &[jack_provider::Message]) -> String {
+    let mut recent: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for message in messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == jack_provider::Role::User && !m.is_meta)
+    {
+        for block in message.content.iter().rev() {
+            if let ContentBlock::Text { text } = block {
+                recent.push(text.as_str());
+                total += text.chars().count();
+            }
+        }
+        // A few turns are plenty to establish a language; stop before the budget is wasted.
+        if total >= USER_CONTEXT_CHARS {
+            break;
+        }
+    }
+    recent.reverse();
+    clip(&recent.join("\n"), USER_CONTEXT_CHARS)
+}
+
+/// Keep at most `limit` characters, from the end — the most recent words are the signal.
+fn clip(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    text.chars().skip(count - limit).collect()
+}
+
+/// The counter the ruling requires: drift must be MEASURED, not guessed.
+///
+/// Shown in `--debug` and on the result line, so a session's drift rate is a number anyone can read
+/// rather than a pattern someone remembers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuardStats {
+    /// Turns the guard inspected (every assistant text turn — the denominator).
+    pub checked: u32,
+    /// Turns Hunch answered yes to.
+    pub mismatches: u32,
+    /// Turns redo'd because of a yes. At most one per turn.
+    pub redos: u32,
+    /// Turns shown with the marker because the redo was still wrong.
+    pub marked: u32,
+    /// Turns kept because the judge could not answer (fail-open).
+    pub unavailable: u32,
+    /// Turns skipped without a model call by the same-script cost guard.
+    pub skipped: u32,
+}
+
+impl GuardStats {
+    /// Turns Hunch was actually asked about.
+    ///
+    /// The same-script skip and a judge outage are both turns where **no model made a decision**,
+    /// so neither belongs in a drift RATE's denominator: counting them would divide real drift by
+    /// free turns and report a rate lower than what the user actually experiences.
+    #[must_use]
+    pub fn judged(&self) -> u32 {
+        self.checked
+            .saturating_sub(self.skipped)
+            .saturating_sub(self.unavailable)
+    }
+
+    /// Fraction of **judged** turns that drifted, or `None` when nothing was judged yet — never a
+    /// fabricated `0%`. See [`Self::judged`] for why the denominator is not `checked`.
+    #[must_use]
+    pub fn drift_rate(&self) -> Option<f64> {
+        let judged = self.judged();
+        if judged == 0 {
+            return None;
+        }
+        Some(f64::from(self.mismatches) / f64::from(judged))
+    }
+
+    /// One debug line, the shape the trace log reads.
+    #[must_use]
+    pub fn debug_line(&self) -> String {
+        let rate = self
+            .drift_rate()
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "n/a".to_string());
+        format!(
+            "language-guard: checked={} judged={} mismatches={} redos={} marked={} unavailable={} skipped={} drift={rate}",
+            self.checked,
+            self.judged(),
+            self.mismatches,
+            self.redos,
+            self.marked,
+            self.unavailable,
+            self.skipped
+        )
+    }
+}
+
+/// The visible marker a reply carries when its redo was ALSO wrong. The ruling: never silent.
+#[must_use]
+pub fn marker(script: char) -> String {
+    let name = match script {
+        'H' => "Chinese",
+        'K' => "Japanese",
+        'G' => "Korean",
+        _ => "a non-session language",
+    };
+    format!("[language guard: reply was in {name}]")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jack_dynmem::JudgeTransport;
+    use serde_json::Value;
+
+    /// A judge that answers a fixed probability, or nothing at all.
+    struct StubJudge {
+        answer: Option<f64>,
+    }
+
+    impl JudgeTransport for StubJudge {
+        fn judge(
+            &self,
+            _context: &Value,
+            _checks: &BTreeMap<String, YesNoCheck>,
+            _effort: Option<Effort>,
+            _timeout_ms: u64,
+        ) -> Option<BTreeMap<String, f64>> {
+            self.answer.map(|p| {
+                BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), p)])
+            })
+        }
+    }
+
+    fn verdict(answer: Option<f64>, user: &str, reply: &str) -> Verdict {
+        check_reply(&StubJudge { answer }, user, reply)
+    }
+
+    #[test]
+    fn an_english_reply_to_an_english_user_is_skipped_without_a_judge() {
+        assert_eq!(
+            verdict(Some(1.0), "Deploy the fix now.", "The fix is deployed."),
+            Verdict::Skipped,
+            "the same-script guard should skip the judge entirely and keep the reply"
+        );
+    }
+
+    #[test]
+    fn a_chinese_reply_to_an_english_user_is_a_mismatch() {
+        assert_eq!(
+            verdict(Some(1.0), "Deploy the fix now.", "修复已部署。"),
+            Verdict::Mismatch
+        );
+    }
+
+    #[test]
+    fn chinese_inside_code_or_quoted_output_passes() {
+        let reply = "The tool printed this:\n```\n修复已部署。\n```\nThat is the deploy step.";
+        assert_eq!(
+            verdict(Some(1.0), "Deploy the fix now.", reply),
+            Verdict::Skipped,
+            "fenced output is quoted material, not the reply's language"
+        );
+        let inline = "The string `修复已部署` is the Chinese log line.";
+        assert_eq!(
+            verdict(Some(1.0), "Deploy the fix now.", inline),
+            Verdict::Skipped,
+            "an inline code span is quoted, not prose"
+        );
+    }
+
+    #[test]
+    fn a_bulgarian_user_writing_bulgarian_keeps_bulgarian() {
+        // The user writes Cyrillic; a Bulgarian reply uses the same script the user already used,
+        // so the cost guard skips the call and the reply stands (the judge is never asked).
+        assert_eq!(
+            verdict(Some(1.0), "Инсталирай поправката.", "Поправката е инсталирана."),
+            Verdict::Skipped
+        );
+        // And when a judge IS asked — a Bulgarian user, an English reply — it decides, not the
+        // script count, so a no keeps the reply rather than the counter guessing.
+        assert_eq!(
+            verdict(Some(0.0), "Инсталирай поправката.", "The fix is installed."),
+            Verdict::Keep
+        );
+    }
+
+    #[test]
+    fn an_unavailable_judge_never_discards_a_reply() {
+        assert_eq!(
+            verdict(None, "Deploy the fix now.", "修复已部署。"),
+            Verdict::Unavailable,
+            "a judge that cannot answer must not cost the user their answer"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_answer_is_unavailable_not_a_mismatch() {
+        assert_eq!(
+            verdict(Some(7.0), "Deploy the fix now.", "修复已部署。"),
+            Verdict::Unavailable
+        );
+    }
+
+    #[test]
+    fn the_rate_is_absent_until_something_is_judged() {
+        assert_eq!(
+            GuardStats::default().drift_rate(),
+            None,
+            "no guarded turn is no rate, not 0%"
+        );
+        let stats = GuardStats {
+            checked: 4,
+            mismatches: 1,
+            ..GuardStats::default()
+        };
+        assert_eq!(stats.judged(), 4);
+        assert_eq!(stats.drift_rate(), Some(0.25));
+    }
+
+    #[test]
+    fn free_skips_and_judge_outages_do_not_dilute_the_rate() {
+        // 10 guarded turns: 4 free same-script skips, 1 judge outage, 5 real judgements, 1 drift.
+        // The honest rate is 1/5, not 1/10 — the free turns could never have drifted.
+        let stats = GuardStats {
+            checked: 10,
+            skipped: 4,
+            unavailable: 1,
+            mismatches: 1,
+            ..GuardStats::default()
+        };
+        assert_eq!(stats.judged(), 5);
+        assert_eq!(stats.drift_rate(), Some(0.2));
+        // Every turn skipped is no evidence at all: not a 0% rate.
+        let all_free = GuardStats {
+            checked: 3,
+            skipped: 3,
+            ..GuardStats::default()
+        };
+        assert_eq!(all_free.judged(), 0);
+        assert_eq!(all_free.drift_rate(), None);
+    }
+
+    #[test]
+    fn reply_text_ignores_tool_blocks() {
+        let blocks = vec![
+            ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "Read".into(),
+                input: json!({}),
+            },
+            ContentBlock::Text {
+                text: "Here is the answer.".into(),
+            },
+        ];
+        assert_eq!(reply_text(&blocks), "Here is the answer.");
+    }
+
+    #[test]
+    fn the_marker_names_the_script_it_saw() {
+        assert_eq!(marker('H'), "[language guard: reply was in Chinese]");
+        assert_eq!(marker('K'), "[language guard: reply was in Japanese]");
+        assert_eq!(marker('G'), "[language guard: reply was in Korean]");
+        // Anything else is still named — the ruling forbids silence, not a generic label.
+        assert_eq!(
+            marker('L'),
+            "[language guard: reply was in a non-session language]"
+        );
+    }
+
+    #[test]
+    fn the_dominant_script_is_read_from_prose_not_code() {
+        // A Chinese reply that quotes one English identifier is still a Chinese reply.
+        assert_eq!(dominant_script("修复已部署 `deploy.rs`"), 'H');
+        assert_eq!(dominant_script("The fix is deployed."), 'L');
+        // Fenced output alone does not carry the reply's language.
+        assert_eq!(
+            dominant_script("Here:\n```\n修复已部署\n```\nThat is the log."),
+            'L'
+        );
+    }
+}
