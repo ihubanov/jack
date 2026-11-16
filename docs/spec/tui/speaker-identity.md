@@ -188,10 +188,16 @@ changed glyph reds the rule rather than silently de-syncing it.
 
 ## 8. Non-coverage
 
-1. **Colour is not witnessed anywhere yet.** Every committed grid is monochrome, and this page adds no
-   capture chain. The palette values in §4 are read from the tables, not observed drawn. The
-   `Done when` clause "a screenshot at small size still shows which blocks are the user's", dark and
-   light, is **not satisfied** by this page and needs an image the tree does not produce.
+1. **Colour is witnessed in CI, but not as an image.** Every committed grid is monochrome, so the
+   palette is graded from the `<step>.attrs.json` sidecar the capture writes, not from the grid.
+   Slice 3 grades the DARK table on the settled `submit` frame. Slice 4 adds a `--theme light`
+   capture of the same script in the `tui-parity` job and grades the LIGHT table with the same rule
+   (`check_speaker_colour` takes the theme; the dark table is run on the same frame as a negative
+   control, which must fail). That leg is **unverified here**: it runs on CI's binary, and nothing on
+   this machine may drive the harness, so the passing light verdict is asserted by the job, not by
+   this page. The `Done when` clause "a screenshot at small size still shows which blocks are the
+   user's", dark and light, is **still not satisfied** by any page or gate: a colour-coded attribute
+   map is not a screenshot, and the small-size leg needs an image the tree does not produce.
 2. **The squint test is the operator's, not a lane's.** #319 says the live check on a CI bundle is
    "the real gate". Nothing here claims it passed.
 3. **No local compile or test run (#412).** "Nothing compiles on this laptop". The named tests and
