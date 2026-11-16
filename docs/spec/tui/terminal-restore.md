@@ -5,6 +5,11 @@ killed, no test was run, nothing was compiled. Every code assertion below carrie
 was re-read before it was written down. Where a fact could not be read from Jack's own source it
 says so instead of being smoothed over (§10).
 
+**Anchor:** this page has **two** trees, which is why it cannot use the single-sha form the other
+`tui` pages use. The body's `path:line` cites are declared at **`f838afc2`** (the pre-fix tree it
+describes); the OUTCOME block's cites are declared at **`8f82dfaa`** (the tree the fix landed on).
+Every cite belongs to exactly one of the two, and the block it sits in says which.
+
 **Extends:** `docs/spec/tui/interactive.md` §7 (`not reproduced — do not infer`) and
 `docs/spec/tui/scrollback.md` §4 (mouse reporting is the selection mode).
 
