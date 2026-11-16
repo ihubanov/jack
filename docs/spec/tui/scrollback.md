@@ -69,7 +69,7 @@ screens — but the pill and selection are prompt-screen features.
 
 Mouse reporting is the selection mode: the terminal is switched to `1000h` + `1002h` + `1006h`
 (cell + button-drag + SGR), explicitly **not** `1003h`, and restored on exit
-(`crates/jack-cli/src/interactive.rs:253`, restored at :271). Gate17
+(`crates/jack-cli/src/interactive.rs:252`, restored at :271). Gate17
 (`tui_pty.rs::gate17_mouse_reporting_is_the_selection_mode_set`) asserts those three bytes and the
 absence of `1003h`.
 
