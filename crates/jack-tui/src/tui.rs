@@ -4173,8 +4173,7 @@ impl<B: Backend> TuiUi<B> {
         // smallest budget that still makes progress.
         width
             .saturating_sub(JACK_GUTTER_WIDTH)
-            .min(tool_render::ROW_WRAP)
-            .max(1)
+            .clamp(1, tool_render::ROW_WRAP)
     }
 
     /// Record the transcript pane's inner width as last drawn (#584), so the NEXT answer is folded
@@ -6654,7 +6653,7 @@ fn styled_run(chars: &[(char, Style)]) -> Vec<Span<'static>> {
     let mut run = String::new();
     let mut run_style: Option<Style> = None;
     for &(ch, style) in chars {
-        if run_style.map_or(true, |s| s != style) {
+        if run_style != Some(style) {
             if let Some(s) = run_style {
                 spans.push(Span::styled(std::mem::take(&mut run), s));
             }
