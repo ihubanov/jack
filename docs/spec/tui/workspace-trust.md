@@ -85,12 +85,12 @@ This is Jack's intent under #202; it is **not** evidence about the observed CLI:
   test is at `:661`) rather than the bare `read_line` teletype prompt it used to use. The
   **strings** come from this fixture, the way the permission-dialog strings came from observation
   in #75.
-- **Ordering, as shipped:** trust *resolution* still runs first — `main.rs:1287`
+- **Ordering, as shipped:** trust *resolution* still runs first — `main.rs:1739`
   (`let trust = match workspace_trust(&cli)`) — while `interactive::run_interactive` is at
-  `main.rs:1356`. So the TUI does not exist yet when resolution runs; an interactive TTY run
-  therefore returns `Untrusted` without prompting (`main.rs:1531–1532`) and `run_interactive` asks
+  `main.rs:1845`. So the TUI does not exist yet when resolution runs; an interactive TTY run
+  therefore returns `Untrusted` without prompting (`main.rs:2082–2083`) and `run_interactive` asks
   through the dialog once the screen is up. The former bare `read_line` in `workspace_trust` was
-  retired by that move (`main.rs:1525–1529`). The observed CLI evidently has no such problem.
+  retired by that move (`main.rs:2076–2078`). The observed CLI evidently has no such problem.
 - **#188 behaviour is unchanged:** non-interactive still **FAILS** rather than hanging; the refusal
   stays **loud and named**; first run defaults to **not trusted**; there is **no bypass**. This page
   observes the observed CLI's *dialog*; it does not alter #188's resolution rules.
