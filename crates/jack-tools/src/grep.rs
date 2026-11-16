@@ -678,7 +678,8 @@ mod tests {
                     content.contains("src/real.rs"),
                     "real source outside a cache must still match: {content:?}"
                 );
-                let names = data["filenames"].as_array().cloned().unwrap_or_default();
+                let d = data.expect("Grep always returns a data payload");
+                let names = d["filenames"].as_array().cloned().unwrap_or_default();
                 for name in &names {
                     let name = name.as_str().unwrap_or("");
                     assert!(
