@@ -68,7 +68,8 @@ Two properties of this list matter for the rest of the page, and both are easy t
   precisely why it cannot be handled by a hardcoded escape (§4).
 - **Item 2 deliberately avoids crossterm's `EnableMouseCapture`**, which would also switch on
   `1003h`; the three modes are written raw instead (`:406-408`). The absence of `1003h` is part of
-  the contract and is asserted by `gate17` (`crates/jack-cli/tests/tui_pty.rs:2759`).
+  the contract and is asserted by `gate17` (`crates/jack-cli/tests/tui_pty.rs:2682` in this page's
+  tree `f838afc2`; `:2759` at `25267d79`, when a `#295` follow-up re-pointed it).
 
 ---
 
@@ -250,7 +251,7 @@ written as `wait_exit(6)` is a six-second deadline, not "expects exit status 6".
 
 `docs/spec/tui/scrollback.md` §4 (lines `70-74`) already contracts the same flag set from the other
 direction: the terminal is switched to `1000h` + `1002h` + `1006h`, explicitly **not** `1003h`, and
-restored on exit, with `gate17` (`tui_pty.rs:2759`) asserting those bytes and the absence of `1003h`.
+restored on exit, with `gate17` (`tui_pty.rs:2682`) asserting those bytes and the absence of `1003h`.
 
 **Its citations have drifted.** That page cites `crates/jack-cli/src/interactive.rs:253` for the
 switch-on and `:271` for the restore. On this tree those are `:408` (on) and `:457` (off), with the
@@ -293,7 +294,7 @@ close, and the page records it so no one reads a green suite as "every exit path
 | Gate | Asserts | Misses |
 |---|---|---|
 | `gate6_restores_the_tty_line_settings_on_signal` (`:1868`) | `ECHO`/`ICANON` match pre-launch after SIGINT and SIGTERM | mouse off-flags, keyboard pop, paste-off, SIGHUP — **the whole of gaps 1 and 2** |
-| `gate17_mouse_reporting_is_the_selection_mode_set` (`:2759`) | the three `h` modes on start, and no `1003h` | that they come back **off** on a signal |
+| `gate17_mouse_reporting_is_the_selection_mode_set` (`:2682`) | the three `h` modes on start, and no `1003h` | that they come back **off** on a signal |
 | `gate92_keyboard_enhancement_is_pushed_popped_and_shift_enter_inserts_a_newline` (`:13139`) | push `ESC[>1u` (`:13146`) **and the pop as real bytes** `ESC[<1u` (`:13207`) with a failure message | the **signal** path's pop — it tests the Drop path only |
 | `gate5_exits_on_ctrl_c` (`:1851`), `gate22_ctrl_c_double_press_and_ctrl_d_empty_only` (`:3840`) | the exit-key contract | tool-in-flight kill and no-further-request bounds (§6) |
 
