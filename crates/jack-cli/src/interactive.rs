@@ -954,6 +954,9 @@ pub async fn run_interactive(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #579: `Config` is a capture-less Jack tool, so it registers at this layer rather than in
+    // `jack_tools::default_set`, whose names are pinned to the tool capture.
+    set.register(Arc::new(jack_tools::ConfigTool::new()));
     // 3b. (#442) The per-tier startup notices, moved here from before the screen grab. Two of
     //     them read state that only exists once the node is up, and the first call
     //     (`startup_notice` → `from_env` → `sage_node::ensure`) is what STARTS the node — attach,

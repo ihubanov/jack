@@ -1408,6 +1408,10 @@ async fn prepare(
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
     crate::sage::register_with(&mut set, sage_surface.clone());
+    // #579: `Config` is a capture-less Jack tool, so it is registered HERE rather than in
+    // `jack_tools::default_set` — that set is pinned to the tool capture, which has no `Config`.
+    // Same route `Brief` takes at the CLI layer.
+    set.register(Arc::new(jack_tools::ConfigTool::new()));
     // #255/#348: the launch's effective mode is decided ONCE — it governs the permission engine
     // below AND whether `JACK_PERM_DENY` contributes anything to the deny gate.
     let mode = resolve_mode(permission_mode, skip_permissions);

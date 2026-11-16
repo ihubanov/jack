@@ -236,6 +236,12 @@ fn tools_section() -> Value {
     let builtins: Vec<String> = set.names().map(str::to_string).collect();
     crate::sage::register(&mut set);
     let after_sage: Vec<String> = set.names().map(str::to_string).collect();
+    // #579: `Config` registers AFTER both snapshots, so the classifier below sees it in the
+    // `advertised_tool_definitions` pass and labels it `cli` — the same bucket as `SendMessage`
+    // and `Agent`. Registering it into `default_set` instead would red
+    // `description::tests::every_advertised_tool_description_matches_the_capture`, because the
+    // tool capture has no `Config`.
+    set.register(std::sync::Arc::new(jack_tools::ConfigTool::new()));
 
     let mut rows: Vec<(String, Value)> = Vec::new();
     for name in &builtins {

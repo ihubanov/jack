@@ -1205,6 +1205,12 @@
           "summary": "Executes a given bash command and returns its output."
         },
         {
+          "eager": false,
+          "kind": "cli",
+          "name": "Config",
+          "summary": "Show one settings layer (managed, user, project or local) as raw JSON, optionally one dotted key. No merged view: layer precedence is not established. Credential-looking values are redacted."
+        },
+        {
           "eager": true,
           "kind": "builtin",
           "name": "Edit",
