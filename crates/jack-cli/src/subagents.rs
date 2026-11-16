@@ -145,19 +145,39 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             // #370: a background child's tool calls must ALSO reach the live tree. Before this,
             // the registry observer was the child's only sink, so a running child's row read
             // `0 tools` for its whole life — the calls went somewhere with no tool count.
-            let tree_tools = tree.as_ref().map(|t| {
-                Arc::new(jack_core::ChildToolObserver::new(
-                    job.handle.id.clone(),
-                    Arc::clone(t),
-                    progress
-                        .as_ref()
-                        .map(|p| Arc::clone(p) as Arc<dyn jack_core::TurnObserver>),
-                )) as Arc<dyn jack_core::TurnObserver>
+            //
+            // #585: the observer is now built whenever ANY sink exists, not only when a tree does
+            // — because the session's `PreToolUse` gate rides on it. This is the path the incident
+            // came through: a background `jack-tools` worker ran `cargo test` on the laptop, and
+            // the lead's registered `no-local-build.sh` hook never saw the call.
+            let gate: Option<Arc<dyn jack_core::TurnObserver>> = job.hooks.as_ref().map(|seam| {
+                Arc::new(jack_core::hooks::HookTurnObserver::new(seam.clone(), None))
+                    as Arc<dyn jack_core::TurnObserver>
             });
-            let outcome = match (tree_tools.as_ref(), progress.as_ref()) {
-                (Some(tree_observer), _) => {
-                    child.run_with(messages, Some(tree_observer.as_ref())).await
+            let sink: Option<Arc<dyn jack_core::TurnObserver>> = progress
+                .as_ref()
+                .map(|p| Arc::clone(p) as Arc<dyn jack_core::TurnObserver>);
+            let child_observer: Option<Arc<jack_core::ChildToolObserver>> = if tree.is_none()
+                && gate.is_none()
+                && sink.is_none()
+            {
+                None
+            } else {
+                let mut obs = match tree.as_ref() {
+                    Some(tree) => jack_core::ChildToolObserver::new(
+                        job.handle.id.clone(),
+                        Arc::clone(tree),
+                        sink,
+                    ),
+                    None => jack_core::ChildToolObserver::without_tree(job.handle.id.clone(), sink),
+                };
+                if let Some(gate) = gate {
+                    obs = obs.with_gate(gate);
                 }
+                Some(Arc::new(obs))
+            };
+            let outcome = match (child_observer.as_ref(), progress.as_ref()) {
+                (Some(observer), _) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, Some(observer)) => child.run_with(messages, Some(observer.as_ref())).await,
                 (None, None) => child.run(messages).await,
             };
@@ -1801,6 +1821,166 @@ mod tests {
         assert_eq!(payload["last_assistant_message"], "BGOK");
         // The background dispatcher carries no resolved mode, so the field is omitted, not faked.
         assert!(payload.get("permission_mode").is_none());
+    }
+
+    /// #585: a `PreToolUse` hook the lead registered must be able to refuse a **background
+    /// child's** tool call.
+    ///
+    /// The reported defect is exact: a `jack-tools` worker spawned with `run_in_background` ran
+    /// `cargo test` on this laptop straight through the session's `no-local-build.sh` guard. The
+    /// gate existed and the lead was covered by it; the child was not, because nothing in the
+    /// child's observer chain implemented `pre_tool_decision`, so the loop asked, got the trait
+    /// default (allow), and ran the tool.
+    ///
+    /// This drives the **real** seam — [`jack_core::hooks::open_session_seam`] with a plugin root,
+    /// the same call `turn.rs` and `interactive.rs` make — rather than a hand-built emitter, so it
+    /// answers the question that matters: does a *lead-registered plugin hook* reach a background
+    /// child? Two independent facts say yes, and neither is a message assertion:
+    /// - the tool runner is never reached, and
+    /// - the plugin's own script leaves a marker file, so "the hook fired" is the filesystem's
+    ///   testimony rather than an inference from the deny.
+    #[tokio::test]
+    async fn a_background_child_tool_call_is_refused_by_a_plugin_pre_tool_use_hook() {
+        /// Counts executions, so "the tool did not run" is observable rather than inferred.
+        struct CountingRunner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for CountingRunner {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                jack_core::ToolOutput {
+                    content: "line 1".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        /// Run one background child that calls `Bash`, under `hooks`, and report how many times
+        /// its tool runner was reached.
+        async fn run_guarded_background_child(
+            hooks: Option<jack_core::hooks::SubagentHookSeam>,
+        ) -> usize {
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let child = Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(vec![
+                            Event::ToolCallDelta {
+                                id: "c1".into(),
+                                name: Some("Bash".into()),
+                                arguments_json: json!({ "command": "cargo test" }).to_string(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::ToolUse,
+                            },
+                        ])
+                        // The turn after the call: a refused call still needs a model reply, or the
+                        // child would end on the stub's exhausted script instead of on the verdict.
+                        .with_script(vec![
+                            Event::TextDelta {
+                                text: "understood".into(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::EndTurn,
+                            },
+                        ]),
+                ),
+                AgentConfig::default(),
+            )
+            .with_tools(
+                vec![jack_provider::ToolDefinition {
+                    name: "Bash".into(),
+                    description: String::new(),
+                    input_schema: json!({ "type": "object" }),
+                }],
+                Box::new(CountingRunner(std::sync::Arc::clone(&runs))),
+            );
+            let channel = NotificationChannel::new();
+            RuntimeDispatcher::new(tokio::runtime::Handle::current())
+                .dispatch(BackgroundJob {
+                    handle: jack_core::SpawnHandle::new("bg-guard-id", "build it"),
+                    child,
+                    prompt: "run the tests".into(),
+                    channel: channel.clone(),
+                    hooks,
+                    agent_type: "general-purpose".into(),
+                    tasks: None,
+                    tree: None,
+                })
+                .expect("handing the job to an open runtime cannot be refused");
+            for _ in 0..10_000 {
+                if !channel.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!channel.is_empty(), "the background child never completed");
+            runs.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        let tag = format!("jack-585-{}", std::process::id());
+        let home = std::env::temp_dir().join(format!("{tag}-home"));
+        let cwd = std::env::temp_dir().join(format!("{tag}-cwd"));
+        let plugin = std::env::temp_dir().join(format!("{tag}-plugin"));
+        let _ = std::fs::remove_dir_all(&plugin);
+        std::fs::create_dir_all(plugin.join("hooks")).expect("plugin hooks dir");
+        std::fs::create_dir_all(&home).expect("config home");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+
+        // The guard the lead registered: refuse local builds, and leave proof it ran. The marker
+        // is what separates "the hook fired and refused" from "the call was stopped some other way".
+        let marker = plugin.join("fired.marker");
+        std::fs::write(
+            plugin.join("hooks").join("no-local-build.sh"),
+            format!(
+                "#!/bin/sh\ncat >/dev/null\n: > '{}'\nprintf '{{\"decision\":\"block\",\"reason\":\"no local builds: run it on the Jetson\"}}'\n",
+                marker.display()
+            ),
+        )
+        .expect("guard script");
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh ${CLAUDE_PLUGIN_ROOT}/hooks/no-local-build.sh"}]}]}}"#,
+        )
+        .expect("plugin hooks.json");
+
+        let seam =
+            jack_core::hooks::open_session_seam(&home, &cwd, &[plugin.clone()], "session-585");
+
+        assert_eq!(
+            run_guarded_background_child(Some(seam)).await,
+            0,
+            "the lead's plugin PreToolUse deny must stop the child's Bash call before it runs (#585)"
+        );
+        assert!(
+            marker.exists(),
+            "the plugin's PreToolUse script must have actually RUN for the background child — \
+             without the marker the refusal proves nothing about plugin hooks reaching children"
+        );
+
+        // The positive control: the same child and the same call with no seam armed. It runs, and
+        // the plugin script cannot have fired — so the two assertions above are about the hook.
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            run_guarded_background_child(None).await,
+            1,
+            "with no hook armed the call runs, which is what makes the refusal above meaningful"
+        );
+        assert!(
+            !marker.exists(),
+            "with no seam armed the plugin script must not run"
+        );
+        let _ = std::fs::remove_dir_all(&plugin);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     /// #576 / #568 — the **promoted** path delivers a child-bound report whose PARTIAL note

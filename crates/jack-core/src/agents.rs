@@ -1906,21 +1906,37 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 agent_id.clone(),
             ))
         });
-        let child_observer: Option<Arc<dyn TurnObserver>> = self.observer.as_ref().map(|tree| {
-            Arc::new(ChildToolObserver::new(
-                agent_id.clone(),
-                Arc::clone(tree),
-                progress
-                    .as_ref()
-                    .map(|p| Arc::clone(p) as Arc<dyn TurnObserver>),
+        // #585: the session's own `PreToolUse` gate, armed for THIS child. Built from the runner's
+        // seam and the spec's mode, so the child's calls are judged under the mode the child
+        // actually runs in — not the lead's.
+        let gate: Option<Arc<dyn TurnObserver>> = self.hooks.as_ref().map(|seam| {
+            Arc::new(crate::hooks::HookTurnObserver::new(
+                seam.clone(),
+                spec.mode.map(|mode| mode.wire().to_owned()),
             )) as Arc<dyn TurnObserver>
         });
-        let observer: Option<Arc<dyn TurnObserver>> =
-            match (child_observer.as_ref(), progress.as_ref()) {
-                (Some(tree), _) => Some(Arc::clone(tree)),
-                (None, Some(progress)) => Some(Arc::clone(progress) as Arc<dyn TurnObserver>),
-                (None, None) => None,
+        let sink: Option<Arc<dyn TurnObserver>> = progress
+            .as_ref()
+            .map(|p| Arc::clone(p) as Arc<dyn TurnObserver>);
+        // The child observer exists when it has anything to do: a tree to feed, a gate to consult,
+        // or a second sink. `-p` wires no tree, and a child there must STILL be gated (#585).
+        let child_observer: Option<Arc<ChildToolObserver>> =
+            if self.observer.is_none() && gate.is_none() && sink.is_none() {
+                None
+            } else {
+                let mut child = match self.observer.as_ref() {
+                    Some(tree) => ChildToolObserver::new(agent_id.clone(), Arc::clone(tree), sink),
+                    None => ChildToolObserver::without_tree(agent_id.clone(), sink),
+                };
+                if let Some(gate) = gate {
+                    child = child.with_gate(gate);
+                }
+                Some(Arc::new(child))
             };
+        let observer: Option<Arc<dyn TurnObserver>> = match child_observer.as_ref() {
+            Some(child) => Some(Arc::clone(child) as Arc<dyn TurnObserver>),
+            None => progress.map(|progress| Arc::clone(&progress) as Arc<dyn TurnObserver>),
+        };
         let run_fut =
             run_child_for_report_owned(child, spec.description.clone(), messages, observer.clone());
         // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
@@ -2318,11 +2334,25 @@ const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
 /// its calls went to a sink that has no tool count.
 pub struct ChildToolObserver {
     agent_id: String,
-    tree: Arc<dyn TurnObserver>,
+    /// The spawn tree, when this session draws one. `None` on `-p` (no renderer to feed) and in
+    /// embedders — and crucially it must not be what decides whether the *gate* is armed (#585):
+    /// the `-p` driver wires no tree observer, and a guard has to cover its children too.
+    tree: Option<Arc<dyn TurnObserver>>,
     /// #576: owned, not borrowed. A promoted run moves to another executor, so its observer has to
     /// outlive this call frame; `Arc` is what lets one observer type serve the foreground path and
     /// the hand-off without a second forwarding impl that could drift from this one.
     inner: Option<Arc<dyn TurnObserver>>,
+    /// #585: the session's `PreToolUse` gate, forwarded into the **child's** own loop.
+    ///
+    /// A child is a fresh surface, so a hook the lead registered must be able to refuse *its* tool
+    /// calls too — that is the whole point of a guard. Without this field nothing in the child's
+    /// observer chain implemented [`TurnObserver::pre_tool_decision`], so the loop asked its
+    /// observer, got the trait default, and ran the tool: a background worker executed
+    /// `cargo test` on the laptop straight through `no-local-build.sh`.
+    ///
+    /// `None` is the honest state for a runner built without session hooks (tests, embedders), and
+    /// it gates nothing — exactly the behaviour before this existed.
+    gate: Option<Arc<dyn TurnObserver>>,
 }
 
 impl ChildToolObserver {
@@ -2334,9 +2364,35 @@ impl ChildToolObserver {
     ) -> Self {
         Self {
             agent_id,
-            tree,
+            tree: Some(tree),
             inner,
+            gate: None,
         }
+    }
+
+    /// #585: a child observer with **no** spawn tree — the `-p` shape, where no renderer exists.
+    ///
+    /// It still carries the gate, so a session that draws nothing (or a background child under the
+    /// `-p` driver) is still guarded.
+    #[must_use]
+    pub fn without_tree(agent_id: String, inner: Option<Arc<dyn TurnObserver>>) -> Self {
+        Self {
+            agent_id,
+            tree: None,
+            inner,
+            gate: None,
+        }
+    }
+
+    /// #585: arm the session's `PreToolUse` gate for this child's own tool calls.
+    ///
+    /// The gate is a full [`crate::hooks::HookTurnObserver`], so the child gets both halves: a
+    /// `PreToolUse` deny refuses the call before it runs, and a call that *did* run still fires
+    /// `PostToolUse` through the same object's call-identity bookkeeping.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn TurnObserver>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 }
 
@@ -2345,7 +2401,9 @@ impl TurnObserver for ChildToolObserver {
     /// has not returned and the dispatcher's `subagent_finished` therefore cannot fire. Forward the
     /// settle through the same tree seam so the lead's live row stops claiming the child is working.
     fn turn_settled(&self, ok: bool) {
-        self.tree.subagent_settled(&self.agent_id, ok);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_settled(&self.agent_id, ok);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.turn_settled(ok);
         }
@@ -2358,7 +2416,9 @@ impl TurnObserver for ChildToolObserver {
     fn text_delta(&self, text: &str) {
         // #387: the child's own stream feeds its per-agent transcript as well as the second sink.
         // The lead's transcript still receives only the folded report.
-        self.tree.subagent_text(&self.agent_id, text);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_text(&self.agent_id, text);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.text_delta(text);
         }
@@ -2370,7 +2430,9 @@ impl TurnObserver for ChildToolObserver {
     }
     fn thinking_delta(&self, text: &str) {
         // #387: keep the child's reasoning for its own view; it is display-only either way.
-        self.tree.subagent_thinking(&self.agent_id, text);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_thinking(&self.agent_id, text);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.thinking_delta(text);
         }
@@ -2381,10 +2443,36 @@ impl TurnObserver for ChildToolObserver {
         }
     }
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
-        self.tree
-            .subagent_tool(&self.agent_id, call_id, name, input);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool(&self.agent_id, call_id, name, input);
+        }
+        // #585: the gate remembers the call identity here so it can repeat `tool_name`/`tool_input`
+        // on the `PostToolUse` payload when the result comes back.
+        if let Some(gate) = self.gate.as_ref() {
+            gate.tool_call(call_id, name, input);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.tool_call(call_id, name, input);
+        }
+    }
+    /// #585: the `PreToolUse` gate for the **child's** own tool calls.
+    ///
+    /// This is the callback that was missing. The child's loop asks its observer before every call
+    /// ([`crate::agent`]'s dispatch seam); with nothing but the trait default here it was told
+    /// "run it" every time, so a hook the lead had registered — a plugin `PreToolUse` guard, the
+    /// `no-local-build.sh` deny that a background `jack-tools` worker ran straight through — could
+    /// never refuse a child's call. Forwarding is what makes a guard cover the whole session rather
+    /// than only the lead's own turns.
+    fn pre_tool_decision(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> crate::hooks::PreToolGate {
+        match self.gate.as_ref() {
+            Some(gate) => gate.pre_tool_decision(call_id, name, input),
+            // No seam armed: fail-open, exactly as before this existed.
+            None => crate::hooks::PreToolGate::default(),
         }
     }
     fn tool_result(
@@ -2395,15 +2483,25 @@ impl TurnObserver for ChildToolObserver {
         is_error: bool,
     ) {
         // #387: the child's tool output is part of its own transcript, tagged with its spawn id.
-        self.tree
-            .subagent_tool_output(&self.agent_id, call_id, content, is_error);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool_output(&self.agent_id, call_id, content, is_error);
+        }
+        // #585: the matching `PostToolUse`, and the removal of this call's remembered identity. A
+        // call the gate refused never ran, and the gate itself skips it (`HookTurnObserver`
+        // tracks the denied ids) — so this forwards the result either way and emits only for the
+        // calls that actually executed.
+        if let Some(gate) = self.gate.as_ref() {
+            gate.tool_result(call_id, content, _outcome, is_error);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.tool_result(call_id, content, _outcome, is_error);
         }
     }
     fn tool_round_complete(&self, messages: &[Message]) {
         // #387: a completed tool round is a message boundary in the child's own transcript.
-        self.tree.subagent_tool_finished(&self.agent_id, messages);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.subagent_tool_finished(&self.agent_id, messages);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.tool_round_complete(messages);
         }
@@ -2429,7 +2527,9 @@ impl TurnObserver for ChildToolObserver {
         // #378: a child's harness notice (the read budget firing) must reach the **tree**, not
         // only a second sink — otherwise the user sees a child that keeps calling tools and never
         // learns why. Tool calls cross this seam already; this is the same seam, one line.
-        self.tree.notice(text);
+        if let Some(tree) = self.tree.as_ref() {
+            tree.notice(text);
+        }
         if let Some(inner) = self.inner.as_ref() {
             inner.notice(text);
         }
