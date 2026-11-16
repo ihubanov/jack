@@ -8,11 +8,12 @@
 //! - [`HooksConfig`] — the settings `hooks` block: **event name → matcher containers → hooks**
 //!   (§1). A command hook receives the event payload as **JSON on stdin**.
 //! - The **event set + order** (§2): [`SESSION_START`] → [`USER_PROMPT_SUBMIT`] →
-//!   [`PRE_TOOL_USE`] → [`POST_TOOL_USE`] → [`STOP`] → [`SESSION_END`], plus the
-//!   configured-but-not-fired names [`NOTIFICATION`], [`SUBAGENT_STOP`], [`PRE_COMPACT`], and
+//!   [`PRE_TOOL_USE`] → [`POST_TOOL_USE`] → [`STOP`] → [`SESSION_END`], plus
 //!   [`SUBAGENT_START`] — the **10th** event, fired when a **subagent spawns** (§3.1, observed on
 //!   a real `Agent`-tool spawn; jack-spec #174). [`subagent_start_payload`] builds its payload and
-//!   [`HooksConfig::emit`] is the fire path.
+//!   [`HooksConfig::emit`] is the fire path. [`PRE_COMPACT`] is the one name that is neither: it is
+//!   **accepted as a config key and can never fire** — summary compaction is `WONT` (H-04), so
+//!   there is no trigger to fire it from and none is planned (#572 §3).
 //! - [`run_command_hooks`] — runs an event's **command** hooks, feeding the payload (§3) on
 //!   stdin, **fail-open** (plan §5): a hook that is not a command, has no command, exits
 //!   non-zero (other than exit code `2`), or times out is **warned and skipped — never blocks**
@@ -66,7 +67,13 @@ pub const SESSION_END: &str = "SessionEnd";
 pub const NOTIFICATION: &str = "Notification";
 /// Configured-but-not-fired in the observed run (§2).
 pub const SUBAGENT_STOP: &str = "SubagentStop";
-/// Configured-but-not-fired in the observed run (§2).
+/// `PreCompact` — **reserved and unsupported**: accepted as a config key, never fired.
+///
+/// Summary compaction is `WONT` (`docs/harness-implementation-plan.md` H-04, superseded by the
+/// operator's 2026-10-17 ruling that dynamic memories replace conversation compaction), so there is
+/// nothing to fire this event from and no firing site is planned. The **name** is kept because the
+/// reference accepts it as a `hooks` key: a config that spells it must still parse rather than
+/// fail. The self-map lists it under `unsupported_events`, never under `events` (#572 §3).
 pub const PRE_COMPACT: &str = "PreCompact";
 /// `SubagentStart` — the **10th** event, fired when a **subagent spawns** (§2/§3.1, jack-spec
 /// #174). Carries `agent_id` + `agent_type`; see [`subagent_start_payload`].

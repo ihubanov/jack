@@ -1075,7 +1075,6 @@
         "SessionEnd",
         "Notification",
         "SubagentStop",
-        "PreCompact",
         "SubagentStart"
       ],
       "firing_order": [
@@ -1085,6 +1084,9 @@
         "PostToolUse",
         "Stop",
         "SessionEnd"
+      ],
+      "unsupported_events": [
+        "PreCompact"
       ]
     },
     "mcp_servers": {
