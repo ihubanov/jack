@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::ledger::{self, ReadLedger};
+use crate::notebook;
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default cap on lines returned (observed description: "reads up to 2000 lines").
@@ -206,16 +207,49 @@ impl Tool for Read {
             Err(err) => return Outcome::error(format!("Read: {display}: {err}")),
         };
 
+        // #590: a `.ipynb` is decoded into its cells before the text path sees it. The description
+        // promises "all cells with their outputs, combining code, text, and visualizations"; the
+        // raw JSON is nbformat scaffolding, base64 images and metadata instead. Both extensions
+        // above (`is_document_path`, `is_image_path`) are decided by extension and `.ipynb` is
+        // neither, so this branch is the only one it can reach. A file that does not PARSE as a
+        // notebook falls through to the ordinary text read below — a malformed notebook is a
+        // normal read, not a new error class — so the ledger `record` and the empty-file
+        // `<system-reminder>` stay exactly where they were for every path.
+        if notebook::is_notebook_path(&path) {
+            if let Some(decoded) = notebook::parse(&raw) {
+                ledger::record(&self.ledger, &path);
+                let budget = jack_context::payload_budget_from_env();
+                let rendered = notebook::render(&display, &decoded, budget);
+                // The SAME window as a text file, over the RENDERED text: `offset`/`limit` count
+                // lines the model can see, not cells. A 40-cell notebook is longer than 2 000 lines
+                // only in pathological cases, but sharing the helper means it cannot silently
+                // become a second, different rule if it ever is.
+                let (numbered, _, num_lines, start, total_lines) = window(&rendered, &input);
+                return Outcome::Ok {
+                    content: crate::spill::bound("Read", &ctx.call_id, numbered),
+                    data: Some(json!({
+                        "type": "notebook",
+                        "file": {
+                            "filePath": display,
+                            "nbformat": decoded.nbformat,
+                            "numCells": decoded.cells.len(),
+                            "numLines": num_lines,
+                            "startLine": start,
+                            "totalLines": total_lines,
+                        }
+                    })),
+                };
+            }
+        }
+
         // A successful read marks the file as read for this session.
         ledger::record(&self.ledger, &path);
 
-        // Number every `\n`-split segment, including the trailing empty one (the observed
-        // off-by-one: a 4-line file reports 5).
-        let segments: Vec<&str> = raw.split('\n').collect();
-        let total_lines = segments.len();
-
         if raw.is_empty() {
             // §1.4: an empty (or offset-past-end) file yields a warning reminder as content.
+            // Number every `\n`-split segment, including the trailing empty one (the observed
+            // off-by-one: an empty file is one segment, so it reports 1 line).
+            let total_lines = raw.split('\n').count();
             let content = format!(
                 "<system-reminder>Warning: the file exists but is shorter than the provided \
                  offset (1). The file has {total_lines} lines.</system-reminder>"
@@ -230,48 +264,7 @@ impl Tool for Read {
             };
         }
 
-        let windowed = input.get("offset").is_some() || input.get("limit").is_some();
-        let start = input
-            .get("offset")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(1) as usize;
-        let limit = input
-            .get("limit")
-            .and_then(Value::as_u64)
-            .map(|l| l as usize)
-            .unwrap_or(DEFAULT_LIMIT);
-        let first = start.saturating_sub(1);
-        let selected: Vec<&str> = segments.iter().skip(first).take(limit).copied().collect();
-        let num_lines = selected.len();
-
-        // §1.1: numbered content; §1.2: numbering starts at `offset`.
-        let numbered = selected
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{}\t{line}", first + i + 1))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // #544: a cut result must never read as a complete one. When the window does not reach the
-        // end of the file the model is told the range it received and the file's true length — the
-        // default 2,000-line cap used to drop the rest with nothing in the text saying so. (The
-        // structured `totalLines` cannot carry this: the text path discards `data`, so the mark has
-        // to be in `content` itself.)
-        let shown_end = first + num_lines;
-        let numbered = if shown_end < total_lines {
-            format!(
-                "{numbered}\n\n[Read truncated: showing lines {start}-{shown_end} of \
-                 {total_lines}. Pass `offset`/`limit` to read another window.]"
-            )
-        } else {
-            numbered
-        };
-        // `toolUseResult.file.content` is RAW: the whole file (no window) or the joined slice.
-        let raw_slice = if windowed {
-            selected.join("\n")
-        } else {
-            raw.clone()
-        };
+        let (numbered, raw_slice, num_lines, start, total_lines) = window(&raw, &input);
 
         Outcome::Ok {
             content: crate::spill::bound("Read", &ctx.call_id, numbered),
@@ -287,6 +280,65 @@ impl Tool for Read {
             })),
         }
     }
+}
+
+/// The `offset`/`limit` window over `text`, numbered `cat -n` from `offset`.
+///
+/// Returns `(numbered, raw_slice, num_lines, start, total_lines)`. Factored out of the text path
+/// (#590) so a decoded notebook is paged by exactly the same rules instead of growing a second,
+/// subtly different window: a notebook `offset`/`limit` counts the lines of its RENDERED text, not
+/// its cells.
+///
+/// `numbered` carries the `[Read truncated: …]` note when the window does not reach the end of the
+/// text — #544's rule that a cut result must never read as a complete one. `raw_slice` is the
+/// un-numbered selection, and is the whole of `text` when no window was asked for.
+fn window(text: &str, input: &Value) -> (String, String, usize, usize, usize) {
+    let segments: Vec<&str> = text.split('\n').collect();
+    let total_lines = segments.len();
+    let windowed = input.get("offset").is_some() || input.get("limit").is_some();
+    let start = input
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(1) as usize;
+    let limit = input
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|l| l as usize)
+        .unwrap_or(DEFAULT_LIMIT);
+    let first = start.saturating_sub(1);
+    let selected: Vec<&str> = segments.iter().skip(first).take(limit).copied().collect();
+    let num_lines = selected.len();
+
+    // §1.1: numbered content; §1.2: numbering starts at `offset`.
+    let numbered = selected
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}\t{line}", first + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // #544: a cut result must never read as a complete one. When the window does not reach the
+    // end of the file the model is told the range it received and the file's true length — the
+    // default 2,000-line cap used to drop the rest with nothing in the text saying so. (The
+    // structured `totalLines` cannot carry this: the text path discards `data`, so the mark has
+    // to be in `content` itself.)
+    let shown_end = first + num_lines;
+    let numbered = if shown_end < total_lines {
+        format!(
+            "{numbered}\n\n[Read truncated: showing lines {start}-{shown_end} of \
+             {total_lines}. Pass `offset`/`limit` to read another window.]"
+        )
+    } else {
+        numbered
+    };
+    // `toolUseResult.file.content` is RAW: the whole file (no window) or the joined slice.
+    let raw_slice = if windowed {
+        selected.join("\n")
+    } else {
+        text.to_string()
+    };
+
+    (numbered, raw_slice, num_lines, start, total_lines)
 }
 
 #[cfg(test)]
@@ -533,6 +585,105 @@ mod tests {
                 assert!(
                     content.starts_with("image file read:"),
                     "the under-budget wording is unchanged: {content}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #590: the defect, end to end — a `.ipynb` read through the real `Read` tool returns cell
+    /// source and output text, NOT the file's nbformat scaffolding and NOT the base64 payload.
+    #[tokio::test]
+    async fn a_notebook_is_read_as_cells_not_as_raw_json() {
+        let notebook = r##"{
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"name": "python3"}},
+            "cells": [
+                {"cell_type": "markdown", "id": "a1b2c3", "source": ["# Title\n", "Text."]},
+                {"cell_type": "code", "id": "d4e5f6", "source": "print(1)\n",
+                 "outputs": [{"output_type": "stream", "name": "stdout", "text": "1\n"}]}
+            ]
+        }"##;
+        let path = temp_file("nb.ipynb", notebook);
+        let cwd = std::env::temp_dir();
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    content.contains("# Title"),
+                    "cell source is shown: {content}"
+                );
+                assert!(
+                    content.contains("Text."),
+                    "the second source line too: {content}"
+                );
+                assert!(
+                    content.contains("stream (stdout)\n1"),
+                    "outputs are shown: {content}"
+                );
+                assert!(
+                    !content.contains("\"cell_type\"") && !content.contains("\"metadata\""),
+                    "nbformat scaffolding must not reach the model: {content}"
+                );
+                let digest = data.unwrap();
+                assert_eq!(digest["type"], "notebook");
+                assert_eq!(digest["file"]["nbformat"], 4);
+                assert_eq!(digest["file"]["numCells"], 2);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #590: a `.ipynb` that is not a notebook is NOT a new error class — it is the pre-existing
+    /// plain-text read, unchanged. This is the robustness requirement, asserted on the same tool.
+    #[tokio::test]
+    async fn a_malformed_notebook_falls_through_to_the_plain_text_read() {
+        let path = temp_file("broken.ipynb", "not json at all\nsecond line\n");
+        let cwd = std::env::temp_dir();
+        let out = Read::new(new_ledger())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(content, "1\tnot json at all\n2\tsecond line\n3\t");
+                assert_eq!(data.unwrap()["type"], "text");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #590: the decoded text is paged by the SAME window as a text file — `offset`/`limit` count
+    /// lines of the rendered notebook, and the `[Read truncated: …]` note is emitted by the shared
+    /// helper rather than by a second, divergent rule.
+    #[tokio::test]
+    async fn a_notebook_window_counts_rendered_lines_and_states_the_cut() {
+        let mut cells = Vec::new();
+        for i in 0..40 {
+            cells.push(format!(
+                r##"{{"cell_type": "markdown", "source": "line {i}"}}"##
+            ));
+        }
+        let text = format!(r##"{{"nbformat": 4, "cells": [{}]}}"##, cells.join(","));
+        let path = temp_file("many.ipynb", &text);
+        let cwd = std::env::temp_dir();
+        let out = Read::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 3, "limit": 4 }),
+                &ctx(&cwd),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert!(
+                    content.starts_with("3\t"),
+                    "numbering starts at offset: {content}"
+                );
+                assert!(
+                    content.contains("[Read truncated: showing lines 3-6 of"),
+                    "a cut window says so, and how long the whole is: {content}"
                 );
             }
             other => panic!("expected Ok, got {other:?}"),

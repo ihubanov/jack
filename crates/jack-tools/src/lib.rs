@@ -470,6 +470,12 @@ mod mcp_resources;
 // default in its UNWIRED form (see `default_set_with_history_in`) because the sink that turns
 // output into wakes belongs to a session, not to this crate.
 mod monitor;
+// #590: `.ipynb` decoding for `Read`. The description promises "all cells with their outputs,
+// combining code, text, and visualizations", and reading the file as text returned nbformat
+// scaffolding, base64 images and metadata instead. Reached through `Read`, but the seam is public
+// (`notebook::{parse, render}`, `Cell::raw`) because the parallel `NotebookEdit` lane (#591)
+// serialises a notebook back through it.
+mod notebook;
 mod read;
 mod runtime;
 // #544: an oversized tool result is written to disk and the model is handed the path plus a
@@ -515,6 +521,7 @@ pub use monitor::{
     session_output_dir, LiveWatch, MonitorEvent, MonitorExit, MonitorJob, MonitorSink, MonitorTool,
     SAMPLE_INTERVAL,
 };
+pub use notebook::{Cell, Notebook, MAX_CELL_TEXT_CHARS, MAX_OUTPUT_TEXT_CHARS};
 pub use read::Read;
 pub use runtime::ToolRuntime;
 pub use todo::TodoWrite;
