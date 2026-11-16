@@ -156,6 +156,36 @@ The spinner lives in the same voice: `SPINNER_FRAMES` is `▖▘▝▗`
 (`:275`). A capture harness pins the elapsed origin through `JACK_TUI_ELAPSED_MS`
 (`crates/jack-tui/src/tui.rs:72-73`) so the frame is reproducible.
 
+**In the parity gate** — `conformance/tools/tui_parity_gate.py::check_speaker_identity`, which reads
+a committed 160x40 grid rather than the renderer. It is the only grader of this row that runs against
+a **capture**, so it is the one that would catch a renderer and a unit test agreeing with each other
+while the painted screen drifted. It carries **no anchor line number on purpose**: the function is
+newer than this page's `f6d9a7c7` anchor, where that line is unrelated text, so a `path:line` here
+would resolve to the wrong content — the exact drift §7 exists to prevent. The symbol is the stable
+citation; the line number is not.
+
+| the rule asserts | the defect it names |
+|---|---|
+| the typist's turn matches `^operator@jack ❯ \S` | a bare echo — the pre-#319 reading where the two turns looked alike |
+| exactly ONE such row | a prompt echoed or repeated, so the grid is not one exchange |
+| a `[jack] <clock>` header row exists | the reply carries no speaker header at all |
+| header row **below** the turn row | a header floating above the turn it is supposed to answer |
+| some row opens with `│ ` | the reply has no straight left edge |
+| no row wears **both** the wordmark and the gutter | the two speakers sharing a mark — the defect, whatever the colours |
+| the served reply text sits on a gutter-prefixed row | Jack's answer flush-left, reading as unattributed text |
+| no `jack ▸ …` / `Jack:` row | a rollback to the retired arrow label, reported as *that* rather than as a missing detail |
+
+The accept arm is **measured, not invented**: it runs against
+`conformance/fixtures/tui/capture-160x40-u1/007-main-ga31ae1e4/submit.raw.txt`, main's own U1 render,
+so a rule that drifted from the renderer reds locally instead of only in CI. Six negative arms and a
+reason-separation arm (absent header vs retired header must not read alike) sit beside it.
+
+The rule is **Jack-side only**. The other CLI draws its typist as `you ▸ <text>`, so running this on
+that side's grid would report the pre-#319 defect for a *correct* render there; the same stance
+U4's footer rule takes. Its constants are read from the renderer (`USER_PROMPT` at
+`crates/jack-tui/src/tui.rs:57`, `JACK_LABEL` at `:65`, the gutter at `:78`) rather than copied, so a
+changed glyph reds the rule rather than silently de-syncing it.
+
 ## 8. Non-coverage
 
 1. **Colour is not witnessed anywhere yet.** Every committed grid is monochrome, and this page adds no
