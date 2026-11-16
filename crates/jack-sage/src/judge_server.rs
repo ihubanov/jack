@@ -515,7 +515,12 @@ pub fn ps_residency(body: &Value, model: &str) -> Residency {
 /// "not loaded" for the same model spelled two ways — that would turn a real GPU observation into
 /// [`Residency::Unknown`] and lose the evidence this check exists to gather.
 fn tag_matches(reported: &str, wanted: &str) -> bool {
-    let strip = |tag: &str| tag.strip_suffix(":latest").unwrap_or(tag).trim().to_string();
+    let strip = |tag: &str| {
+        tag.strip_suffix(":latest")
+            .unwrap_or(tag)
+            .trim()
+            .to_string()
+    };
     strip(reported) == strip(wanted)
 }
 
@@ -3333,7 +3338,10 @@ mod tests {
         );
         // A missing `size_vram` proves nothing, and must not demote a healthy engine.
         assert_eq!(
-            ps_residency(&json!({"models": [{"name": "jack-judge-v17b", "size": 42}]}), "j"),
+            ps_residency(
+                &json!({"models": [{"name": "jack-judge-v17b", "size": 42}]}),
+                "j"
+            ),
             Residency::Unknown
         );
         // A zero total cannot make `0 >= 0` read as GPU-resident.

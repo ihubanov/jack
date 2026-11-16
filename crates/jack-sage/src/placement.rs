@@ -2127,7 +2127,11 @@ llm_load_tensors:  CPU_Mapped model buffer size =  1075.40 MiB
         assert!(demoted.is_demoted_to_cpu());
         assert!(!demoted.is_verified());
         // Reported as a mismatch so it is never printed as a pass.
-        assert!(demoted.summary().contains("MISMATCH"), "{}", demoted.summary());
+        assert!(
+            demoted.summary().contains("MISMATCH"),
+            "{}",
+            demoted.summary()
+        );
 
         // Planned GPU, engine said nothing readable: a mismatch for REPORTING, but not actionable
         // as a demotion — this is the arm that would otherwise fail a healthy GPU engine.
