@@ -5710,6 +5710,8 @@ mod report_313_tests {
                 stop_reason: Some(StopReason::MaxTokens),
                 thinking_chars: 910,
                 model: None,
+                reasoning_tokens: 0,
+                answer_chars: 0,
             },
             ..result(messages, TurnOutcome::EndTurn, turns)
         }
@@ -5746,6 +5748,8 @@ mod report_313_tests {
                 stop_reason: Some(StopReason::EndTurn),
                 thinking_chars: 400,
                 model: None,
+                reasoning_tokens: 0,
+                answer_chars: 0,
             },
             ..result(
                 vec![user("task"), assistant(vec![])],

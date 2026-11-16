@@ -260,6 +260,11 @@ pub enum Event {
         input_tokens: u32,
         /// Completion tokens.
         output_tokens: u32,
+        /// #599: how many of `output_tokens` were spent on **hidden reasoning**, when the wire
+        /// says so. On a reasoning model these are billed against the output budget, so an answer
+        /// can be silently absent because thinking consumed the whole cap. `0` when the provider
+        /// does not break its completion tokens down.
+        reasoning_tokens: u32,
     },
     /// Per-token log probabilities, when requested and reported (#206/#208). Carries the entries
     /// the provider returned for the turn; an adapter whose wire cannot express logprobs never
