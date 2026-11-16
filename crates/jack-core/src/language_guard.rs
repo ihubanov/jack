@@ -439,7 +439,11 @@ mod tests {
         // exactly the drift), so this one does reach the judge — and the judge decides, not the
         // counter: a "no" keeps the reply.
         assert_eq!(
-            verdict(Some(0.0), "Deploy the fix now.", "Поправката е инсталирана."),
+            verdict(
+                Some(0.0),
+                "Deploy the fix now.",
+                "Поправката е инсталирана."
+            ),
             Verdict::Keep,
             "the script counter only short-circuits a match; the judge owns the verdict"
         );
