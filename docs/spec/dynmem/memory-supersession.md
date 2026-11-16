@@ -241,9 +241,21 @@ counts challenges rather than witness reads would score all of (3) as successes.
   byte and the write path makes today's calls.
 - **Thresholds are calibrated on held-out data before any gate ships.** The existing qualification
   corpora do not measure replacement (§2.4), so a supersede threshold needs its own labelled pairs.
-- The first A/B is **INCONCLUSIVE** and is not evidence about the protocol: it measured realised
-  replacement 0/78 in **both** arms because the submit field could not supersede. A re-run must measure
-  the four-call protocol, not a submitted field.
+- The **first** A/B is INCONCLUSIVE and is not evidence about the protocol: it measured realised
+  replacement 0/78 in **both** arms because the submit field could not supersede. Its pin
+  (`73571199`) predates even the protocol — `git grep run_replacement` and `git grep
+  CHALLENGE_SUFFIX` over `crates/` return 0 hits there — so it had no path that could challenge a
+  record. **The re-run against the four-call protocol decided the flag: KEEP ON.** It lifts
+  `current_recall` from ~0.12 to ~0.59 — p = 0.01172 on all 22 rows, p = 0.02148 on the 17
+  adjudicated — with `stale_recall` 0.000 in every scored row of both arms. Two limits ride that
+  number and must not be dropped when it is quoted: the flag is **not uniformly beneficial** (one
+  real reversal, `replace-0001`), and six of 17 adjudicated pairs fail in **both** arms, so arm B
+  is "fixes most cases, not all" rather than ~1.0. Numbers, method and per-pair detail:
+  `conformance/ab/replaces/RESULTS.md` and issue #456 notes 31143/31155.
+- **The flag's defaults are unchanged** by that decision: absent = OFF, `1`/`true`/`TRUE`/`yes` =
+  ON. The A/B measured exactly that pair, so moving the default would un-decide the experiment.
+  Flipping it to default ON is a separate operator decision, and §7's threshold rule still applies
+  before any gate outside this flag relies on the judge.
 
 ---
 
