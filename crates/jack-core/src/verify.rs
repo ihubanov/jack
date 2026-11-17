@@ -84,6 +84,15 @@ pub struct VerificationSettings {
     /// to cost nothing on no-work turns; it errs toward *skipping*, so leave it off unless a
     /// deployment wants the saving.
     pub pregate_tools: Vec<String>,
+    /// #600: the **general done-check** — the request's own acceptance criteria, derived by the
+    /// verify judge from the request plus the run's log, and grounded in the run's own cited tool
+    /// calls, rather than the endpoint/artifact shapes a regex can see.
+    ///
+    /// **Off by default** and shipped that way on purpose: it changes what "done" means at the
+    /// turn end, so it has to win an A/B (the Terminal-Bench Flash cell **plus** a hold-out set
+    /// that was not used to diagnose #600) before it becomes the default. With this off the turn
+    /// path is unchanged and the regex end-state check still blocks as before.
+    pub done_check: bool,
 }
 
 impl Default for VerificationSettings {
@@ -95,6 +104,7 @@ impl Default for VerificationSettings {
             gate: false,
             confirm: true,
             pregate_tools: Vec::new(),
+            done_check: false,
         }
     }
 }
@@ -112,13 +122,17 @@ impl VerificationSettings {
     }
 
     /// Resolve the switches from the environment: `JACK_VERIFY_GATE` (the gate),
-    /// `JACK_VERIFY_CONFIRM` (the confirm pass) and `JACK_VERIFY_PREGATE_TOOLS` (a comma-separated
-    /// tool list).
+    /// `JACK_VERIFY_CONFIRM` (the confirm pass), `JACK_VERIFY_PREGATE_TOOLS` (a comma-separated
+    /// tool list) and `JACK_VERIFY_DONE_CHECK` (#600's general done-check).
     ///
     /// **Precedence for the gate:** an explicit `JACK_VERIFY_GATE` always wins over the install
     /// default — a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) switches it OFF and a
     /// truthy value (`1`, `true`, …) keeps it ON, so existing launchers that set either value are
     /// unchanged. Only an **unset** variable takes [`Self::install_default`] (ON).
+    ///
+    /// The done-check is the one switch whose **unset** value is OFF (#600): it changes what "done"
+    /// means, so it stays opt-in until it wins its A/B. An explicit truthy value enables it for the
+    /// benchmark cell; a falsy one leaves it off.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -143,6 +157,9 @@ impl VerificationSettings {
                 .map(str::to_string)
                 .collect();
         }
+        if let Some(done) = get("JACK_VERIFY_DONE_CHECK") {
+            settings.done_check = truthy(&done);
+        }
         settings
     }
 }
@@ -160,8 +177,15 @@ pub struct ToolCall {
     pub excerpt: String,
     /// #600: the call's own argument text, bounded. [`excerpt`](Self::excerpt) is the RESULT, so a
     /// criterion about what the run *asked for* — the endpoint it fetched, the path it read — is
-    /// not answerable from it. [`TaskEvidence`] needs the target, and that only rides the input.
+    /// not answerable from it. The done-check needs the target, and that only rides the input.
     pub input: String,
+    /// #600: the call's position in the run's own log, which is the id a derived criterion cites as
+    /// its evidence. A citation is only meaningful if it can be looked back up, and this is the key.
+    pub id: usize,
+    /// #600: did this call **change files or state**? The freshness rule turns on it: evidence from
+    /// before the last such call is stale, because the work that came after it may have invalidated
+    /// what the evidence showed. Set at the call site, because only the runner knows.
+    pub wrote: bool,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -186,6 +210,8 @@ impl ToolCall {
             failed,
             excerpt: result.chars().take(TOOL_EXCERPT_CHARS).collect(),
             input: String::new(),
+            id: 0,
+            wrote: false,
         }
     }
 
@@ -194,6 +220,20 @@ impl ToolCall {
     #[must_use]
     pub fn with_input(mut self, input: &str) -> Self {
         self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self
+    }
+
+    /// #600: give the call the id the done-check cites it by, and say whether it **changed files
+    /// or state**.
+    ///
+    /// Both are recorded at the call site rather than inferred here, because only the runner knows
+    /// whether a `Bash` call mutated anything. The id is the call's position in the run's own log,
+    /// so a criterion's citation is a stable reference the code can look back up; `wrote` is what
+    /// makes the freshness rule possible — evidence older than the last write is stale.
+    #[must_use]
+    pub fn with_effect(mut self, id: usize, wrote: bool) -> Self {
+        self.id = id;
+        self.wrote = wrote;
         self
     }
 }

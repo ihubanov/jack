@@ -14680,6 +14680,7 @@ mod tests {
                     gate: true,
                     confirm: true,
                     pregate_tools: Vec::new(),
+                    done_check: false,
                 },
                 ..Default::default()
             },
