@@ -98,6 +98,9 @@ pub mod preflight;
 // overrides, and `promotion::race` hands back the still-suspended run so a handed-over run
 // continues at the await it reached instead of restarting.
 pub mod promotion;
+// #604: the session scratch directory and the `TMPDIR` enforcement that points every tool process
+// at it. Stage 1 is the resolver plus the flag; the after-turn move/diff is a later stage.
+pub mod scratch;
 pub mod session;
 mod stop;
 // The child task registry (#303 S1): a spawned child is evidence a directive string is not.

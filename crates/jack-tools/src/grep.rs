@@ -498,6 +498,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
 
@@ -693,6 +694,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         let out = run(json!({ "pattern": "alpha" }), &ctx).await;
 
