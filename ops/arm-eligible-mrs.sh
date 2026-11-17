@@ -291,6 +291,107 @@ def head_pipeline_verdict(mr_sha, hp, job_names, markers, draft, touched=None):
                   "every `.release-inputs` path" % hp.get("created_at"))
 
 
+# --- the stale-base guard (#602, option 3) -----------------------------------------------------
+# MEASURED 2026-11-17: !1553 and !1552 were each green against their OWN base and the COMBINATION
+# broke main. !1553's constructors do not set `reasoning_tokens`; `Event` gained that field on main
+# (`b10127ee`, #599) inside the 4 commits that landed between !1553's base `275e9712` and its merge
+# `36b72db3`. Neither tree is wrong alone, so no per-MR rule can see it — and this instance is CE
+# (`/version` enterprise:false, `merge_pipelines_enabled` absent), so a merged-results pipeline does
+# not exist. The mechanism left is the cheap one: a pipeline that never saw the merged tree is not
+# evidence about the merged tree, so do not arm on it.
+#
+# SCOPE, and why it is not "any movement": measured over the last 20 merges into main, main had
+# moved since the pipeline's base for 11 of them (55%), but the movement landed in a scope the MR
+# also touches for only 4 (20%). The blunt rule would freeze or re-run 330 runner-min to buy what
+# 119 buys, and a guard that blocks half the fleet gets disabled rather than obeyed.
+#
+# HONEST LIMIT: this refuses to ARM on a stale base. An MR armed BEFORE main moved is not disarmed
+# here — disarming on every tick would thrash the fleet, since main moves on most ticks. That case
+# is covered by the rebase the supervisor's sweep already asks for, and by the arm-time refusal on
+# the next cycle. Stated rather than hidden.
+_CMP = {}
+_MAIN_TIP = {}
+
+
+def _cmp_paths(base, head):
+    """{path} changed between two commits, or None when it cannot be PROVEN complete.
+
+    Paginated: the endpoint truncates and sets `has_more`, and a truncated set is the one error
+    that matters — it would make a moved main look disjoint from an MR it actually shares code
+    with. A truncated or timed-out compare is UNKNOWN, and every caller refuses on Unknown."""
+    key = (base, head)
+    if key in _CMP:
+        return _CMP[key]
+    paths, page = set(), 1
+    while page <= 20:
+        d = j.gl("/repository/compare?from=%s&to=%s&per_page=100&page=%d" % (base, head, page))
+        if d is None or d.get("compare_timeout"):
+            _CMP[key] = None
+            return None
+        for x in (d.get("diffs") or []):
+            for p in (x.get("old_path"), x.get("new_path")):
+                if p:
+                    paths.add(p)
+        if not d.get("has_more"):
+            _CMP[key] = paths
+            return paths
+        page += 1
+    _CMP[key] = None            # still truncated after 20 pages -> unprovable, so refuse
+    return None
+
+
+def path_scope(path):
+    """The comparison key for a path: the crate directory under `crates/`, else the top-level
+    component. Coarse on purpose — it answers 'same region of the tree', not 'same hunk'."""
+    parts = path.split("/")
+    if parts[0] == "crates" and len(parts) > 1:
+        return "/".join(parts[:2])
+    return parts[0]
+
+
+def main_tip():
+    """The tip of `main` right now, or None. Cached for the run, because a sweep arms many MRs and
+    they must all be judged against the SAME main or the run contradicts itself."""
+    if "v" in _MAIN_TIP:
+        return _MAIN_TIP["v"]
+    b = j.gl("/repository/branches/main")
+    _MAIN_TIP["v"] = ((b or {}).get("commit") or {}).get("id")
+    return _MAIN_TIP["v"]
+
+
+def main_moved_verdict(base_sha, head_sha, tip):
+    """('ok'|'refuse', why) — has main moved since this pipeline's base, in a region the MR touches?
+    EVERY unknown refuses: an unreadable tip, an unreadable compare and a truncated compare are all
+    'cannot prove the merge is covered', which is not a pass."""
+    if not base_sha or not head_sha:
+        return "refuse", ("diff_refs incomplete (base=%s head=%s) — cannot tell what this MR "
+                          "changes" % ((base_sha or "?")[:8], (head_sha or "?")[:8]))
+    if not tip:
+        return "refuse", ("main's tip is unreadable — cannot tell whether this pipeline's base is "
+                          "still current, and an unverifiable base is not a fresh one")
+    if tip == base_sha:
+        return "ok", "main has not moved since the pipeline's base (%s)" % tip[:8]
+    mr = _cmp_paths(base_sha, head_sha)
+    if mr is None:
+        return "refuse", ("this MR's changed-path set is unreadable — cannot prove it is disjoint "
+                          "from what landed on main")
+    mv = _cmp_paths(base_sha, tip)
+    if mv is None:
+        return "refuse", ("main moved (%s..%s) but its changed-path set is unreadable — cannot "
+                          "prove the movement is disjoint from this MR"
+                          % (base_sha[:8], tip[:8]))
+    shared = sorted({path_scope(p) for p in mr} & {path_scope(p) for p in mv})
+    if shared:
+        return "refuse", ("main moved since this pipeline's base (%s..%s) and the movement lands in "
+                          "%s, which this MR also touches — this green is against a tree that will "
+                          "NOT be the merged tree. Rebase onto main and push: a pipeline on the new "
+                          "base is the only evidence that covers the merge (#602)"
+                          % (base_sha[:8], tip[:8], ", ".join(shared[:4])))
+    return "ok", ("main moved (%s..%s) but every changed path is disjoint from this MR's %s"
+                  % (base_sha[:8], tip[:8],
+                     ", ".join(sorted({path_scope(p) for p in mr})[:3]) or "none"))
+
+
 if "--self-test" in sys.argv:
     # Prove the filter refuses both a fresh and an already-armed by-jack MR, and that it does
     # not refuse an ordinary one — a skip nobody watches fire is not a hard filter.
@@ -419,6 +520,59 @@ if "--self-test" in sys.argv:
     assert v == "refuse" and "WOULD carry a marker" in why, why
     # (d) no marker and the diff's anchor coverage is undetermined -> refuse, never assume.
     assert head_pipeline_verdict("abc", HP, ["test"], M, "ready", None)[0] == "refuse"
+
+    # --- #602 option 3: the stale-base guard, BOTH WAYS -------------------------------------
+    # A guard that only ever refuses is untestable and a guard that only ever passes is
+    # decoration, so this drives the arm and the refusal from the same stub.
+    BASE, HEAD_, TIP = "b" * 40, "a" * 40, "c" * 40
+
+    def _cmp_stub(mr_paths, main_paths, *, has_more=False, fail=False, timeout=False):
+        def f(path):
+            if "/repository/compare" not in path:
+                return None
+            if fail:
+                return None
+            if timeout:
+                return {"compare_timeout": True, "diffs": []}
+            to = re.search(r"[?&]to=([0-9a-f]+)", path).group(1)
+            ps = mr_paths if to == HEAD_ else main_paths
+            return {"diffs": [{"old_path": p, "new_path": p} for p in ps],
+                    "has_more": has_more}
+        return f
+
+    _orig_gl2 = j.gl
+    try:
+        # Both ways on the DECISION: disjoint movement arms, shared scope refuses.
+        _CMP.clear()
+        j.gl = _cmp_stub(["crates/jack-cli/src/a.rs"], ["crates/jack-core/src/b.rs"])
+        v, why = main_moved_verdict(BASE, HEAD_, TIP)
+        assert v == "ok" and "disjoint" in why, why
+        # The !1553 shape exactly: main gained `reasoning_tokens` in jack-core, and this MR
+        # constructs those events in jack-core too. Green, and not evidence about the merge.
+        _CMP.clear()
+        j.gl = _cmp_stub(["crates/jack-core/src/event.rs"], ["crates/jack-core/src/lib.rs"])
+        v, why = main_moved_verdict(BASE, HEAD_, TIP)
+        assert v == "refuse" and "crates/jack-core" in why, why
+        # base == tip: main never moved, nothing to cover.
+        _CMP.clear()
+        j.gl = _cmp_stub([], [])
+        assert main_moved_verdict(TIP, HEAD_, TIP)[0] == "ok"
+        # EVERY unknown refuses — fail closed, never "assume disjoint".
+        for kw in ({"fail": True}, {"timeout": True}, {"has_more": True}):
+            _CMP.clear()
+            j.gl = _cmp_stub(["crates/x/a.rs"], ["crates/x/a.rs"], **kw)
+            assert main_moved_verdict(BASE, HEAD_, TIP)[0] == "refuse", kw
+        _CMP.clear()
+        j.gl = _cmp_stub([], [])
+        assert main_moved_verdict(BASE, HEAD_, None)[0] == "refuse"    # main tip unreadable
+        assert main_moved_verdict(None, HEAD_, TIP)[0] == "refuse"     # base unreadable
+        # A path OUTSIDE crates/ scopes to its top-level component, so `docs/` movement does not
+        # silently collide with `crates/` movement just because both are in the repo.
+        assert path_scope("docs/ci/197-x.md") == "docs"
+        assert path_scope("crates/jack-core/src/lib.rs") == "crates/jack-core"
+    finally:
+        j.gl = _orig_gl2
+
     # #486: the credential is fed to curl on STDIN — no temp file, no token on the command line.
     # Prove it by stubbing subprocess.run and making any mkstemp() a hard failure.
     import subprocess as _sp, tempfile as _tf
@@ -450,7 +604,10 @@ if "--self-test" in sys.argv:
           "direction, so an MR CREATED as a Draft (no draft note at all, only the undrafting "
           "'ready') reads 'draft' for its whole pre-undraft life instead of arming a Draft-scoped "
           "green; an MR that never toggled still reads 'ready'. No marker plus an anchor touch, or "
-          "undetermined coverage, refuses. Every unreadable field refuses.")
+          "undetermined coverage, refuses. Every unreadable field refuses. #602: an MR whose base "
+          "is stale AND whose touched scope overlaps what landed on main since is refused (a "
+          "green on a tree that will not be the merged tree is not evidence), while disjoint "
+          "main movement still arms — and an unreadable or truncated compare refuses.")
     raise SystemExit(0)
 
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
@@ -642,8 +799,23 @@ for m in mrs:
     if verdict != "ok":
         skipped.append((iid, why))
         continue
+    # #602 option 3 — the stale-base guard. A pipeline is evidence about the tree it RAN on, and an
+    # MR pipeline runs on the MR's own base: two green MRs whose bases each miss what the other
+    # added can still break main (measured: !1552 + !1553). Refuse to arm when main moved since
+    # this pipeline's base IN A SCOPE THIS MR TOUCHES. Applies to main-targeted MRs only: another
+    # target's tip is a different question this guard has no evidence for.
+    if (m.get("target_branch") or "main") == "main":
+        _dr = det.get("diff_refs") or {}
+        sb_verdict, sb_why = main_moved_verdict(_dr.get("base_sha"), _dr.get("head_sha") or mr_sha,
+                                                main_tip())
+        if sb_verdict != "ok":
+            skipped.append((iid, sb_why))
+            continue
+    else:
+        sb_why = None
     if DRY:
-        arm2d.append((iid, "WOULD ARM [witness: %s]" % why, ds))
+        arm2d.append((iid, "WOULD ARM [witness: %s%s]"
+                      % (why, "; base: " + sb_why if sb_why else ""), ds))
         continue
     # A decline is only worth retrying while GitLab is still COMPUTING mergeability
     # (detailed_merge_status == "checking"). Observed 2026-10-05: !159 and !161 were declined
