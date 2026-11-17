@@ -63,11 +63,41 @@ pub struct WireRequest {
 /// Encode a wire-neutral [`Request`] as a Messages HTTP request.
 ///
 /// `system` is emitted as a **list of text blocks**, not a bare string (§2). The
-/// reference-only gateway knobs (`thinking`, `context_management`, `reasoning_effort`,
+/// reference-only gateway knobs (`context_management`, `reasoning_effort`,
 /// `chat_template_kwargs`, `metadata`) are not part of Jack's neutral request model and are not
 /// emitted. `output_config` **is** emitted now (#167) — `{effort: <level>}` — but only when the
 /// neutral request carries a resolved [`Request::effort`].
+///
+/// **`thinking` (#597)** is the one exception, and it is deliberately resolved here rather than
+/// carried on [`Request`], because it is a gateway knob and not neutral state: the gateway reasons
+/// by default, and that hidden reasoning is billed against `max_tokens` and dominates generation
+/// time — measured at ~2.4x output tokens and ~2x time-to-end-of-body versus
+/// `thinking: {"type":"disabled"}` on the same endpoint, model and prompt (measurements on #597).
+/// `JACK_THINKING` (`disabled`, `adaptive`, `enabled`) sets it; unset emits nothing, so the
+/// observed behaviour is byte-for-byte unchanged for every caller that does not opt in. The value
+/// is passed through verbatim: an unknown mode is rejected loudly by the gateway rather than
+/// silently ignored here.
 pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
+    encode_request_with_thinking(base_url, request, thinking_from_env().as_deref())
+}
+
+/// Read the `JACK_THINKING` escape hatch (#597). Returns the operator's mode, trimmed; `None` when
+/// unset or empty — which emits no `thinking` field at all.
+#[must_use]
+pub fn thinking_from_env() -> Option<String> {
+    let mode = jack_config::env_first_set(&["JACK_THINKING"])?;
+    let mode = mode.trim();
+    (!mode.is_empty()).then(|| mode.to_string())
+}
+
+/// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
+/// without touching process environment. `None` omits the field.
+#[must_use]
+pub fn encode_request_with_thinking(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+) -> WireRequest {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     if let Some(system) = &request.system {
@@ -89,6 +119,11 @@ pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
     // that do not set an effort.
     if let Some(effort) = &request.effort {
         body.insert("output_config".into(), json!({ "effort": effort }));
+    }
+    // #597: the gateway reasons unless told not to, and that hidden reasoning dominates generation
+    // time. Emitted only when the operator sets `JACK_THINKING`, so the default wire is unchanged.
+    if let Some(mode) = thinking {
+        body.insert("thinking".into(), json!({ "type": mode }));
     }
 
     let mut headers = vec![
@@ -714,6 +749,44 @@ mod tests {
         assert!(
             msg.contains("openai-compat"),
             "must say what to do instead: {msg}"
+        );
+    }
+
+    #[test]
+    fn thinking_is_emitted_only_when_the_operator_asks_for_it() {
+        // #597: the wire is unchanged by default. Unset must emit NO `thinking` field, so a caller
+        // that never opted in sends byte-for-byte what it sent before this knob existed.
+        let request = Request {
+            model: "m".into(),
+            system: Some("s".into()),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 32000,
+            stream: true,
+            effort: Some("high".into()),
+            logprobs: false,
+            top_logprobs: None,
+        };
+
+        let unset_wire = encode_request_with_thinking("http://127.0.0.1:8789", &request, None);
+        let unset: Value = serde_json::from_str(&unset_wire.body).unwrap();
+        assert!(
+            unset.get("thinking").is_none(),
+            "unset must emit no `thinking` field, got {unset}"
+        );
+        // The pre-existing fields still ride, so this is a pure addition.
+        assert_eq!(unset["output_config"], json!({ "effort": "high" }));
+        assert_eq!(unset["max_tokens"], 32000);
+
+        // Opted in: the mode rides verbatim as `{type: <mode>}`. The measured shape that removes
+        // the hidden reasoning is exactly `{"type":"disabled"}` — that is the case #597 exists for.
+        let opted_wire =
+            encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("disabled"));
+        let opted: Value = serde_json::from_str(&opted_wire.body).unwrap();
+        assert_eq!(
+            opted["thinking"],
+            json!({ "type": "disabled" }),
+            "the measured thinking-off shape must be what goes on the wire"
         );
     }
 
