@@ -106,15 +106,34 @@ pub struct RecallEnvelope {
     /// (`semantic_only`|…; held as a string — the full enum is OPEN, §7).
     #[serde(default)]
     pub recall_mode: String,
-    /// True if embedding recall degraded (e.g. keyword fallback).
+    /// True when recall ran on the text (`keyword_only`) **lane**. This is a *lane* property, not
+    /// a failure: `wire.rs`'s `RecallLane::semantic_degraded` is `lane == Keyword` and is set on
+    /// the **success** path, so a healthy node with no semantic embedder (a `hash` embedding
+    /// space) reports it too.
     #[serde(default)]
     pub semantic_degraded: bool,
+    /// True **iff the query did not run at all** — the `#345` degraded arm. This is the failure
+    /// signal, deliberately separate from [`semantic_degraded`](Self::semantic_degraded): a
+    /// hash-lane node answers normally, whereas the `#345` arm never reached the index. Keying
+    /// the "DEGRADED" wording on the lane flag alone told a healthy hash-lane store that its
+    /// answer meant nothing, which is false — the text lane did search (#603).
+    ///
+    /// Serialised **only when true**, so a healthy recall's wire bytes are unchanged and the key
+    /// appears exactly when it carries information.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub query_failed: bool,
     /// Why these results are **RRF-ordered rather than reranker-ordered** (#451), when the
     /// client could witness it. `None` means either the reranker finished or there was nothing
     /// to witness; it is never set from a guess. The note is appended to
     /// [`RecallOutcome::render`] so a fallback is visible in the turn, not only under `--debug`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_note: Option<String>,
+}
+
+/// `skip_serializing_if` target for [`RecallEnvelope::query_failed`]: a healthy recall omits the
+/// key entirely, so the field only appears when the query really did not run.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Why a recall returned what it did — the explicit empty-vs-broken signal (see crate docs).
@@ -226,18 +245,19 @@ impl RecallOutcome {
     ///
     /// `None` is the only signal that an empty answer may be believed.
     ///
-    /// **The data check is load-bearing, not defensive.** `semantic_degraded` is set from the LANE
-    /// that ran (`wire.rs`'s `RecallLane::semantic_degraded`), not from whether anything came back,
-    /// so the text (`keyword_only`) lane sets it **on a fully successful recall** — `wire.rs`'s
-    /// `a_hash_node_recalls_through_the_text_lane` asserts `semantic_degraded == true` with
-    /// `memories[0]` populated. Without this arm such an answer would report a degradation, and a
-    /// caller that trusts the note over the rows would throw away records it actually has. When
-    /// rows are present the note is already carried by [`render`](Self::render), which appends
-    /// `filter_note` in every arm, so nothing is lost by returning `None` here.
+    /// **The data check is load-bearing, not defensive.** Only a `#345` failure sets
+    /// [`query_failed`](RecallEnvelope::query_failed); the lane flag
+    /// [`semantic_degraded`](RecallEnvelope::semantic_degraded) is `true` on a fully successful
+    /// text-lane recall — `wire.rs`'s `a_hash_node_recalls_through_the_text_lane` asserts exactly
+    /// that with `memories[0]` populated. Keying on the lane flag would report a degradation for
+    /// every answer a hash-space node ever gives, and a caller that trusted the note over the rows
+    /// would throw away records it actually has. When rows are present the note is already carried
+    /// by [`render`](Self::render), which appends `filter_note` in every arm, so nothing is lost
+    /// by returning `None` here.
     #[must_use]
     pub fn degradation_note(&self) -> Option<&str> {
         let env = self.envelope();
-        if !env.semantic_degraded || self.has_data() {
+        if !env.query_failed || self.has_data() {
             return None;
         }
         // The wire sets `filter_note` on its degraded arm; a transport that sets only the flag
@@ -333,10 +353,21 @@ impl RecallOutcome {
                 // #603: a DEGRADED empty result (the query never ran) must not be worded as a
                 // healthy empty store. The classification is `Empty` either way, so the wording —
                 // not the variant — is what carries the distinction to the reader.
-                let mut out = if env.semantic_degraded {
+                //
+                // The predicate is `query_failed`, NOT `semantic_degraded`: the latter is true on
+                // a healthy hash-lane recall, so keying on it made every empty answer from a node
+                // without a semantic embedder claim its result meant nothing (#603).
+                // Arm 4 of `ops/bundle-session-smoke.sh` accepts ONLY a record sentinel or this
+                // exact phrase; an answer carrying neither reads as "the tool said nothing", a
+                // different failure from "the store holds no such record". So the phrase must
+                // appear in BOTH arms. What must not appear in the degraded arm is the CLAIM it
+                // normally carries (the #217 defect this variant exists to prevent), so the
+                // degraded branch qualifies it in place rather than dropping the phrase.
+                let mut out = if env.query_failed {
                     format!(
-                        "SAGE: recall DEGRADED — the semantic tier did not answer, so this result \
-                         says NOTHING about what the store holds\n{}\n",
+                        "SAGE: no memories matched this query (the node returned 0 and withheld 0 \
+                         — but the semantic tier did not answer, so this says NOTHING about what \
+                         the store holds)\nSAGE: recall DEGRADED — {}\n",
                         self.degradation_note().unwrap_or("")
                     )
                 } else {
@@ -348,7 +379,7 @@ impl RecallOutcome {
                 // be read here — otherwise a held row is invisible exactly when nothing ranked.
                 // On the degraded arm `filter_note` IS the reason already emitted above, so it is
                 // not repeated; only a healthy answer's holding note reaches this point.
-                let holding = if env.semantic_degraded {
+                let holding = if env.query_failed {
                     None
                 } else {
                     env.filter_note.as_deref()
@@ -463,6 +494,7 @@ mod tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         }
     }
@@ -552,6 +584,7 @@ mod tests {
             filter_note: Some("2 held rows exist, see /review-queue".into()),
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         let text = RecallOutcome::from_envelope(envelope).render();

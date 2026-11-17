@@ -334,6 +334,24 @@ fn the_embed_stamp_decides_the_reported_mode() {
         "a hash-stamped node must report semantic_degraded=true"
     );
     assert_eq!(keyword.recall_mode, "keyword_only");
+    // #603: the lane flag above is NOT a failure signal. This node ANSWERED — it simply answered
+    // on the text lane — so `query_failed` must stay false and the empty answer must read as a
+    // healthy empty store. The bundle-session smoke runs exactly this node (no embedder), and
+    // keying the DEGRADED wording on `semantic_degraded` made it fail arm 4 by claiming a healthy
+    // empty recall said "NOTHING about what the store holds".
+    assert!(
+        !keyword.query_failed,
+        "a hash-lane answer ran the query, so it must NOT report query_failed"
+    );
+    let rendered = RecallOutcome::from_envelope(keyword).render();
+    assert!(
+        !rendered.contains("DEGRADED"),
+        "a healthy hash-lane empty recall must not be worded as degraded: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("no memories matched this query"),
+        "it must say the store has no such record: {rendered:?}"
+    );
 
     let semantic = envelope_for(true);
     assert!(
@@ -479,6 +497,12 @@ fn a_failed_query_degrades_the_recall_instead_of_aborting() {
         assert!(
             envelope.semantic_degraded,
             "the degraded marker must be SET and RETURNED (HTTP {status})"
+        );
+        // #603: the failure signal is `query_failed`, not the lane flag — this arm is the ONLY
+        // site that sets it, and it is what the DEGRADED wording keys on.
+        assert!(
+            envelope.query_failed,
+            "a query that never ran must report query_failed (HTTP {status})"
         );
         assert_eq!(envelope.recall_mode, "keyword_only");
         assert!(envelope.memories.is_empty());
