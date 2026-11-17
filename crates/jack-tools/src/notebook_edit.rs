@@ -190,7 +190,10 @@ fn serialise(root: &Value, cells: &[Cell]) -> String {
 fn raw_with_source(cell: &Cell, cell_type: &str, source: &str, mode: Mode) -> Value {
     let mut raw = cell.raw.clone();
     if let Some(obj) = raw.as_object_mut() {
-        obj.insert("cell_type".to_string(), Value::String(cell_type.to_string()));
+        obj.insert(
+            "cell_type".to_string(),
+            Value::String(cell_type.to_string()),
+        );
         obj.insert("source".to_string(), source_lines(source));
         // Outputs belong to the source that produced them. Replacing a code cell's source while
         // keeping its old outputs is a notebook that lies about what ran (spec §4).
@@ -210,7 +213,10 @@ fn raw_with_source(cell: &Cell, cell_type: &str, source: &str, mode: Mode) -> Va
 /// 4.5 one would do the same in the other direction.
 fn new_raw(cell_type: &str, source: &str, id: Option<String>) -> Value {
     let mut obj = serde_json::Map::new();
-    obj.insert("cell_type".to_string(), Value::String(cell_type.to_string()));
+    obj.insert(
+        "cell_type".to_string(),
+        Value::String(cell_type.to_string()),
+    );
     if let Some(id) = id {
         obj.insert("id".to_string(), Value::String(id));
     }
@@ -409,7 +415,12 @@ impl Tool for NotebookEdit {
                     Ok(t) => t,
                     Err(message) => return Outcome::error(message),
                 };
-                let raw = raw_with_source(&notebook.cells[index], &cell_type, new_source, Mode::Replace);
+                let raw = raw_with_source(
+                    &notebook.cells[index],
+                    &cell_type,
+                    new_source,
+                    Mode::Replace,
+                );
                 notebook.cells[index] = cell_from_raw(&raw);
                 format!(
                     "Replaced the source of cell `{wanted}` (now a {cell_type} cell) in \
@@ -474,7 +485,10 @@ fn cell_from_raw(raw: &Value) -> Cell {
                     .unwrap_or("unknown")
                     .to_string(),
                 id: raw.get("id").and_then(Value::as_str).map(str::to_string),
-                cell_id: raw.get("cell_id").and_then(Value::as_str).map(str::to_string),
+                cell_id: raw
+                    .get("cell_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 source: raw.get("source").cloned().unwrap_or(Value::Null),
                 outputs: Vec::new(),
                 raw: raw.clone(),
@@ -508,10 +522,8 @@ mod tests {
     fn nb(name: &str, body: &str) -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "jack-nbedit-{}-{n}-{name}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("jack-nbedit-{}-{n}-{name}", std::process::id()));
         std::fs::write(&path, body).expect("write fixture");
         path
     }
@@ -569,7 +581,10 @@ mod tests {
             .expect("the capture has NotebookEdit");
         assert_eq!(DESCRIPTION, entry["description"].as_str().unwrap());
         // The schema Jack advertises must be the captured one, key for key.
-        assert_eq!(NotebookEdit::new(ledger::new_ledger()).schema(), entry["input_schema"]);
+        assert_eq!(
+            NotebookEdit::new(ledger::new_ledger()).schema(),
+            entry["input_schema"]
+        );
     }
 
     #[test]
@@ -734,7 +749,9 @@ mod tests {
         assert_eq!(text_of(&doc["cells"][1]), "z = 0\n", "placed AFTER aaa111");
         // A notebook that carries ids must not gain an id-less cell.
         assert!(
-            doc["cells"][1]["id"].as_str().is_some_and(|s| !s.is_empty()),
+            doc["cells"][1]["id"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
             "the inserted cell carries a fresh id: {doc}"
         );
 
