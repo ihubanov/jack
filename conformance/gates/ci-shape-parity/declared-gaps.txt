@@ -1,0 +1,18 @@
+# Reasoned declarations for the ci-shape-parity gate (#602).
+#
+# A line here silences ONE rule for ONE job, and the reason after `#` is mandatory: a declaration
+# with no reason is itself a finding. The point is that an asymmetry between the main shape and the
+# MR shape is allowed to exist, but never allowed to exist SILENTLY — a reviewer must be able to see
+# what the MR pipeline does not prove.
+#
+# Format:  <A|B|C> <job-name>  # why this asymmetry is deliberate
+
+B test-macos-census  # main arm is crates/**/* and allow_failure: true; the MR arm deliberately names
+                     # the handful of files it covers (sage_node, peer, herdr_launch, dynmem) because
+                     # the census is a full-workspace macOS build and running it on every MR is not
+                     # affordable. The narrowing is a cost decision, not an oversight.
+
+C msrv-floor  # the MR arm compiles the test targets at the MSRV and then exits 0; the non-MR arm runs
+              # them. This is deliberate: the floor is about what BUILDS at 1.86, and a full suite run
+              # on every MR doubles the long pole. Note this is exactly the shape that let !1543 break
+              # main — it is declared, not fixed, and it stays a known gap rather than a silent one.
