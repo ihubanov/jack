@@ -668,6 +668,12 @@ impl<R: BufRead> OpenAiDecoder<R> {
             self.pending.push_back(Ok(Event::Usage {
                 input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                 output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
+                // #599: OpenAI's shape DOES break completion tokens down, so a reasoning model's
+                // spend is countable rather than inferred. Absent on non-reasoning wires, where
+                // there is genuinely nothing to report.
+                reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
+                    .as_u64()
+                    .unwrap_or(0) as u32,
             }));
         }
     }

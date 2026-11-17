@@ -19,6 +19,11 @@ pub struct Usage {
     pub input_tokens: u32,
     /// Completion tokens.
     pub output_tokens: u32,
+    /// #599: how many of `output_tokens` went to **hidden reasoning**, when the wire reports the
+    /// breakdown. These bill against the same output budget as the answer, so a turn can legally
+    /// produce no text at all because thinking consumed the cap. `0` when the provider is silent
+    /// about it — an absent breakdown is not evidence that no reasoning happened.
+    pub reasoning_tokens: u32,
 }
 
 /// A turn's [`Event`] frames, folded into the assistant output they describe.
@@ -139,10 +144,12 @@ impl TurnAssembler {
             Event::Usage {
                 input_tokens,
                 output_tokens,
+                reasoning_tokens,
             } => {
                 self.usage = Some(Usage {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
+                    reasoning_tokens: *reasoning_tokens,
                 });
             }
             Event::Logprobs { entries } => {
@@ -390,6 +397,7 @@ mod tests {
             Event::Usage {
                 input_tokens: 12,
                 output_tokens: 7,
+                reasoning_tokens: 0,
             },
             stop(StopReason::EndTurn),
         ]);
@@ -397,7 +405,8 @@ mod tests {
             turn.usage,
             Some(Usage {
                 input_tokens: 12,
-                output_tokens: 7
+                output_tokens: 7,
+                reasoning_tokens: 0,
             })
         );
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));

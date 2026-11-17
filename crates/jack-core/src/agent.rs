@@ -552,6 +552,16 @@ const EMPTY_CAP_RETRY: &str = "[output-cap] Your last turn reached the output to
      hidden reasoning and produced no visible text. Answer now — keep the thinking short and write \
      the answer the user is waiting for.";
 
+/// #599: the ceiling the one cap retry may raise the output budget to.
+///
+/// The cap retry doubles `max_tokens` (retrying a reasoning model at the same cap just re-spends
+/// the same budget on the same thinking), and this bounds that doubling. `64_000` is twice the
+/// [`AgentConfig::DEFAULT_MAX_TOKENS`] this gateway is captured at, which is enough headroom for a
+/// turn that over-thought once; a model that over-thinks even here ends the run with the cap named
+/// rather than escalating forever. A configured cap already above this is never lowered — the
+/// `min` only pulls a doubled value down, and retrying cannot go below what was just spent.
+const CAP_RETRY_MAX_TOKENS: u32 = 64_000;
+
 /// #564: how many windows of ONE monitor stay verbatim in the lead's history.
 ///
 /// A monitor deposits a window every sample interval for as long as it runs, and each one is folded
@@ -1249,6 +1259,17 @@ pub struct LastTurnFacts {
     /// actually served the turn, so the transcript records the effective model rather than a
     /// config value read at startup.
     pub model: Option<String>,
+    /// #599: how many of this turn's completion tokens the provider said were spent on hidden
+    /// reasoning. `0` when the wire does not break the count down — the Messages-API wire does
+    /// not — which is "not stated", not "none happened".
+    pub reasoning_tokens: u32,
+    /// #599: characters of **answer text** the final turn actually produced (whitespace excluded).
+    ///
+    /// This is the fact `verdict` needs and the transcript cannot supply: a cap-stopped empty turn
+    /// is deliberately NOT appended (an empty assistant message is invalid on the wire), so the
+    /// last assistant message in the list can be an EARLIER tool round that did carry text. Reading
+    /// that stale message is how a turn with no answer came to be reported as `success`.
+    pub answer_chars: usize,
 }
 
 impl LastTurnFacts {
@@ -1332,6 +1353,11 @@ pub enum EmptyTurn {
     /// (c) #384: the model answered with a text block that carries only whitespace (a lone `\n`
     /// was the observed shape). It is not an answer, so the turn must not read as one.
     BlankReply,
+    /// (d) #599: the final model turn ran out of output budget **inside hidden reasoning** and
+    /// produced no answer text. This is a distinct cause from `BlankReply`: the model did not
+    /// decline to answer, it spent the cap thinking. The wire says so with a `max_tokens` stop,
+    /// and it is the shape that let a lost task be reported as `success`.
+    BudgetExhausted,
 }
 
 impl EmptyTurn {
@@ -1349,6 +1375,10 @@ impl EmptyTurn {
             }
             EmptyTurn::BlankReply => {
                 "model returned an empty reply: the final message carried only whitespace"
+            }
+            EmptyTurn::BudgetExhausted => {
+                "the output token limit was spent inside hidden reasoning, so the turn produced \
+                 no answer text — raise max_tokens for this model, or shorten its thinking"
             }
         }
     }
@@ -1444,6 +1474,24 @@ impl RunResult {
         // observed on the wire was a lone `\n`: the turn ended `EndTurn` and carried one text
         // block, so the zero-block check below called it a success and the user was left looking
         // at a blank screen. Blank and absent are different causes, so they get different names.
+        // #599: the final turn ran out of output budget. On a reasoning model the cap is spent
+        // inside hidden thinking, so the wire says `max_tokens` and no answer text ever arrives.
+        // That is NOT a success and NOT a blank reply — the model never got to answer — so it is
+        // named as its own cause.
+        //
+        // The fact read here is the FINAL TURN's own answer length, not the last assistant
+        // message: a cap-stopped empty turn is never appended (an empty assistant message is
+        // invalid on the wire), so the last assistant message in the list can be an EARLIER tool
+        // round that did carry text. Reading that stale message is exactly how a turn with no
+        // answer was reported as `success` on the Qwen cell.
+        //
+        // Checked BEFORE the no-assistant-message early return below: the cap path appends
+        // nothing, so a run whose only assistant traffic was a tool round can otherwise leave no
+        // assistant message at all, and `NoContent` would hide the cause the operator needs.
+        let capped = matches!(self.last_turn.stop_reason, Some(StopReason::MaxTokens));
+        if capped && self.last_turn.answer_chars == 0 {
+            return TurnVerdict::Empty(EmptyTurn::BudgetExhausted);
+        }
         let final_message = self
             .messages
             .iter()
@@ -2715,6 +2763,13 @@ impl Agent {
         // on hidden thinking; retry it ONCE so the answer can still exist. Bounded per run, so a
         // model that always over-thinks ends the run instead of looping.
         let mut cap_retried = false;
+        // #599: the output budget THIS call carries. It starts at the configured cap and is raised
+        // once for the cap retry below. It is a loop local, not agent state: the run's model calls
+        // share the `Agent` (and may run concurrently), so the budget belongs to the request, and
+        // threading it explicitly is what lets the retry actually ASK FOR MORE ROOM. Retrying a
+        // reasoning model at the same cap would spend the same budget on the same thinking and
+        // land in the same place — a retry that changes nothing but the latency.
+        let mut call_max_tokens = self.config.max_tokens;
         // #384: a final reply carrying only whitespace is not an answer. The model gets exactly one
         // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
         // so the renderer can say so instead of leaving a blank screen.
@@ -2855,6 +2910,7 @@ impl Agent {
                         &advertised,
                         selection.as_ref(),
                         streamed,
+                        call_max_tokens,
                         observer,
                         &active_model,
                         cancel,
@@ -2882,6 +2938,7 @@ impl Agent {
                                         &advertised,
                                         selection.as_ref(),
                                         streamed,
+                                        call_max_tokens,
                                         observer,
                                         fallback,
                                         cancel,
@@ -2961,6 +3018,7 @@ impl Agent {
                                 &advertised,
                                 selection.as_ref(),
                                 streamed,
+                                call_max_tokens,
                                 observer,
                                 &active_model,
                                 cancel,
@@ -3032,6 +3090,7 @@ impl Agent {
                             &advertised,
                             selection.as_ref(),
                             false,
+                            call_max_tokens,
                             observer,
                             &active_model,
                             cancel,
@@ -3134,6 +3193,18 @@ impl Agent {
                 stop_reason: turn.stop_reason.clone(),
                 thinking_chars: turn.thinking_chars,
                 model: turn.model.clone(),
+                // #599: carry the provider's reasoning spend, so the cap cause can name it.
+                reasoning_tokens: turn.usage.map_or(0, |u| u.reasoning_tokens),
+                // #599: the final turn's OWN answer length — not the last assistant message's,
+                // which may be an earlier round that the empty cap turn never replaced.
+                answer_chars: turn
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } => Some(text.trim().chars().count()),
+                        _ => None,
+                    })
+                    .sum(),
             };
             // #313 follow-up: the live main-loop shape — the cap landed inside hidden reasoning, so
             // the turn carries thinking and `max_tokens` but no text. Ending the run there leaves an
@@ -3145,15 +3216,27 @@ impl Agent {
             if empty_capped && !cap_retried {
                 cap_retried = true;
                 let cause = last_turn.empty_cause();
+                // #599: the retry must carry a LARGER budget. The first call proved this model
+                // spends more than the cap inside hidden reasoning, so re-asking with the same
+                // number is a guaranteed second failure — it repeats the thinking and hits the
+                // same wall. Doubling is bounded by CAP_RETRY_MAX_TOKENS so a model that always
+                // over-thinks cannot turn the one retry into an unbounded spend.
+                let raised = call_max_tokens.saturating_mul(2).min(CAP_RETRY_MAX_TOKENS);
                 jack_provider::debug::log(&format!(
-                    "empty-turn round={turns} stop_reason={} thinking_chars={} cause={cause} \
-                     action=retry",
+                    "empty-turn round={turns} stop_reason={} thinking_chars={} \
+                     reasoning_tokens={} cause={cause} action=retry max_tokens={call_max_tokens} \
+                     -> {raised}",
                     last_turn.stop_word(),
                     last_turn.thinking_chars,
+                    last_turn.reasoning_tokens,
                 ));
                 if let Some(obs) = observer {
-                    obs.notice(&format!("{cause} — retrying once"));
+                    obs.notice(&format!(
+                        "{cause} — retrying once with a larger output budget \
+                         ({call_max_tokens} -> {raised} tokens)"
+                    ));
                 }
+                call_max_tokens = raised;
                 messages.push(Message {
                     role: Role::User,
                     content: vec![ContentBlock::Text {
@@ -4120,6 +4203,7 @@ impl Agent {
         advertised: &[ToolDefinition],
         selection: Option<&ToolSelection>,
         streamed: bool,
+        max_tokens: u32,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         attempt: u32,
@@ -4174,7 +4258,7 @@ impl Agent {
             // §7 (#305): the turn's advertised subset — the eager core plus this turn's preloads
             // (the whole catalogue when no selector is armed).
             tools: advertised.to_vec(),
-            max_tokens: self.config.max_tokens,
+            max_tokens,
             stream: streamed,
             effort: self.config.effort.clone(),
             logprobs: false,
@@ -4285,6 +4369,7 @@ impl Agent {
         advertised: &[ToolDefinition],
         selection: Option<&ToolSelection>,
         streamed: bool,
+        max_tokens: u32,
         observer: Option<&dyn TurnObserver>,
         model: &str,
         cancel: Option<&CancelToken>,
@@ -4302,7 +4387,8 @@ impl Agent {
             attempt += 1;
             match self
                 .stream_turn(
-                    messages, advertised, selection, streamed, observer, model, attempt, cancel,
+                    messages, advertised, selection, streamed, max_tokens, observer, model,
+                    attempt, cancel,
                 )
                 .await
             {
@@ -7173,6 +7259,7 @@ async fn drive(
                     if let Event::Usage {
                         input_tokens,
                         output_tokens,
+                        ..
                     } = &event
                     {
                         obs.usage(*input_tokens, *output_tokens);
@@ -8261,6 +8348,206 @@ mod tests {
                 .all(|m| !(m.role == Role::Assistant && m.content.is_empty())),
             "the ended transcript must stay wire-valid: the CLI reassigns it to `history` and \
              re-sends it on the next turn, where an empty assistant turn is rejected"
+        );
+    }
+
+    /// #599: a turn that already spoke a tool round and THEN ran out of output budget must not
+    /// be reported as a success. This is the live Qwen shape: the transcript already holds a
+    /// text-carrying assistant message from an earlier round, the final turn spends its whole
+    /// budget inside hidden reasoning, and the cap path deliberately appends nothing (a zero-block
+    /// assistant message is invalid on the wire). So the last assistant message in the list is the
+    /// STALE earlier round, and reading it is exactly how an empty final answer was reported as
+    /// `success` with exit 0. The verdict must come from the FINAL turn's own answer length.
+    ///
+    /// Non-vacuity: without the fix this run is `Success` — which is what makes this the test that
+    /// discriminates, unlike a run whose only assistant traffic was the empty cap turn (`NoContent`
+    /// fires there and the verdict is already non-success).
+    #[tokio::test]
+    async fn a_cap_eaten_final_turn_is_not_a_success_when_an_earlier_round_carried_text() {
+        /// One tool round: the model speaks, reads, and would continue next turn.
+        fn tool_round() -> Vec<Event> {
+            vec![
+                Event::TextDelta {
+                    text: "Let me read the file first.".into(),
+                },
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_round())
+                // Both the capped turn and its one retry are cap-eaten. The retry must be scripted
+                // too: `StubProvider` answers an exhausted script with an EMPTY frame list, which
+                // would make the retry an empty non-capped turn — `stop_reason: None` would skip
+                // the capped verdict entirely and this test would pass for the wrong reason.
+                .with_script(thinking_only_cap_turn())
+                .with_script(thinking_only_cap_turn()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a cap-eaten turn is an outcome, not a transport error");
+
+        // The precondition this test exists for: the transcript really does hold an earlier
+        // assistant message with answer text, so a verdict that reads it would see a "success".
+        assert!(
+            run.messages
+                .iter()
+                .any(|m| m.role == Role::Assistant && !m.content.is_empty()),
+            "precondition: an earlier assistant round carried text, which is what made the stale \
+             read report a success"
+        );
+        assert_eq!(
+            run.last_turn.answer_chars, 0,
+            "the FINAL turn produced no answer text; only hidden thinking"
+        );
+
+        let verdict = run.verdict("stub-model");
+        assert!(
+            !verdict.is_success(),
+            "an empty final answer after a max_tokens stop is never a success"
+        );
+        assert_eq!(verdict.subtype(), "error");
+        assert_ne!(verdict.exit_code(), 0, "and it must not exit 0");
+        assert!(
+            run.last_turn.empty_cause().contains("max_tokens"),
+            "the cause names the cap: {}",
+            run.last_turn.empty_cause()
+        );
+    }
+
+    /// #599: the cap retry asks for MORE room. Retrying a reasoning model at the same cap re-spends
+    /// the same budget on the same thinking and lands in the same place, so the retry is only worth
+    /// making if the budget actually grows — and it must stay bounded.
+    #[tokio::test]
+    async fn the_cap_retry_asks_for_a_larger_budget() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(thinking_only_cap_turn())
+                .with_script(end_turn_script("the answer the user was waiting for")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the retry answers");
+
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "exactly the first call and its one retry"
+        );
+        assert_eq!(
+            requests[0].max_tokens,
+            AgentConfig::DEFAULT_MAX_TOKENS,
+            "the first call carries the configured cap"
+        );
+        assert!(
+            requests[1].max_tokens > requests[0].max_tokens,
+            "the retry must raise the budget, not repeat it: {} -> {}",
+            requests[0].max_tokens,
+            requests[1].max_tokens
+        );
+        assert!(
+            requests[1].max_tokens <= CAP_RETRY_MAX_TOKENS,
+            "the raise stays bounded: {} <= {CAP_RETRY_MAX_TOKENS}",
+            requests[1].max_tokens
+        );
+        assert_eq!(
+            run.verdict("stub-model").subtype(),
+            "success",
+            "the retry's answer still lands and is a real success"
+        );
+    }
+
+    /// #599: the hidden reasoning a provider reports is COUNTED, not discarded. A cap-turn's cause
+    /// has to be able to say how much of the budget the thinking took, so the `usage` breakdown
+    /// must survive the assembler into the final turn's facts.
+    #[tokio::test]
+    async fn reasoning_tokens_from_the_provider_are_counted() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::Usage {
+                input_tokens: 1_200,
+                output_tokens: 4_096,
+                reasoning_tokens: 3_900,
+            },
+            Event::ThinkingDelta {
+                text: "weighing ".repeat(50),
+            },
+            Event::TextDelta {
+                text: "here is the answer".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "what changed?".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("a plain answered turn");
+
+        assert_eq!(
+            run.last_turn.reasoning_tokens, 3_900,
+            "the provider's reasoning spend is carried into the turn's facts"
         );
     }
 
@@ -10859,6 +11146,7 @@ mod tests {
             Event::Usage {
                 input_tokens: 26850,
                 output_tokens: 3,
+                reasoning_tokens: 0,
             },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
@@ -12603,6 +12891,7 @@ mod tests {
                     Ok(Event::Usage {
                         input_tokens: 42,
                         output_tokens: 0,
+                        reasoning_tokens: 0,
                     }),
                     Err(idle_stall_error()),
                 ])
