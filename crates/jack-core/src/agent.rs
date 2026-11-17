@@ -11387,6 +11387,7 @@ mod tests {
                 Event::Usage {
                     input_tokens: 100,
                     output_tokens: 10,
+                    reasoning_tokens: 0,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::ToolUse,
@@ -11399,6 +11400,7 @@ mod tests {
                 Event::Usage {
                     input_tokens: 200,
                     output_tokens: 4,
+                    reasoning_tokens: 0,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::EndTurn,
