@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
     Agent, AgentConfig, MutexExt, NotificationChannel, PermissionMode, RunResult,
-    SendMessageRunner, SpawnedAgents, TeammateBus, ToolOutput, ToolRunner, TurnObserver,
-    TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
+    SendMessageRunner, SpawnedAgents, TeammateBus, ToolOutput, ToolRunner, TurnOutcome,
+    TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -2237,7 +2237,9 @@ impl jack_core::TurnObserver for StreamJsonObserver {
     /// shows what the model said. Empty text emits nothing — a call that only requested tools has
     /// no narrative of its own, and an empty `text` block would be noise a reader must skip.
     fn text_done(&self) {
-        let Ok(mut buf) = self.text.lock() else { return };
+        let Ok(mut buf) = self.text.lock() else {
+            return;
+        };
         let text = std::mem::take(&mut *buf);
         drop(buf);
         if text.is_empty() {
@@ -2261,6 +2263,19 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         if let Ok(line) = serde_json::to_string(&ev) {
             emit_line(&line);
         }
+    }
+
+    /// #605: REQUIRED by the trait (no default), and deliberately a no-op.
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+        // The observed vocabulary has no tool-result frame, and §7 records tool-lifecycle frames as
+        // NOT pinned, so emitting one here would invent a frame kind. The call is already on the
+        // wire as the `tool_use` block above; the run's answer rides the terminal `result` frame.
     }
 }
 
