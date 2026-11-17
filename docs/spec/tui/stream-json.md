@@ -225,6 +225,16 @@ and `conformance/fixtures/tui/stream-json.jsonl`.
 Jack's own design and owes no fixture; this page pins the **observable output contract** the
 headless renderer must satisfy, which is a different thing.
 
+**#515 — an ADDITIVE `language_guard` key on `result` (Jack's own, no reference counterpart).**
+The reply-language guard's counter rides the `result` frame as `language_guard: {checked,
+judged, mismatches, redos, marked, unavailable, skipped, drift_rate}`. The observed CLI has no such
+key, so this is a deliberate Jack extension in the same class as `jack_code_version` (§4.1), and it
+is **omitted when unattached** (`skip_serializing_if`) so the pinned capture
+`conformance/fixtures/tui/stream-json.jsonl` and the key-for-key test in
+`crates/jack-tui/src/headless.rs` remain exactly as captured. Consumers that tolerate extra keys
+(the reference's own contract, §2) read it; a consumer that pins the key set must allow for it on
+Jack's `-p` output.
+
 ---
 
 ## 7. Not reproduced / open questions

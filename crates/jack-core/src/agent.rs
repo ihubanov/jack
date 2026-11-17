@@ -1780,6 +1780,13 @@ pub struct Agent {
     /// §10.2 (#303 S3): the turn-end verification gate's judge. `None` fails open (no judgement,
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
+    /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
+    /// alone already gives them. Armed by [`Self::with_language_guard`].
+    language_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #515: this session's counter for the guard, so drift is measured rather than guessed. A
+    /// `Mutex` because the loop mutates it per turn and the CLI reads it when the run ends.
+    language_stats: Mutex<crate::language_guard::GuardStats>,
     /// #373: the sub-agent read-budget latch. Set once the one-time "stop reading, produce"
     /// instruction has ridden a request, so a child is nudged once and never every round. The
     /// lead's soft reminder is a separate latch ([`Self::lead_nudged_streak`], #385), so this
@@ -1902,6 +1909,8 @@ impl Agent {
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
+            language_judge: None,
+            language_stats: Mutex::new(crate::language_guard::GuardStats::default()),
             read_budget_nudged: AtomicBool::new(false),
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
             armed_inspection_nudged: AtomicBool::new(false),
@@ -1988,6 +1997,26 @@ impl Agent {
     ) -> Self {
         self.verify_judge = judge;
         self
+    }
+
+    /// Arm the reply-language guard (#515) with Hunch.
+    ///
+    /// `None` leaves the guard off, which is the default for every sub-agent: a child's report is
+    /// the lead's to relay, and a guard that redid a child's turn would double-charge the work. On
+    /// the main lane the CLI arms it with the same live transport the other judges use.
+    #[must_use]
+    pub fn with_language_guard(
+        mut self,
+        judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    ) -> Self {
+        self.language_judge = judge;
+        self
+    }
+
+    /// #515: this session's guard counter, for `--debug` and the result line.
+    #[must_use]
+    pub fn language_stats(&self) -> crate::language_guard::GuardStats {
+        *self.language_stats.lock_ok()
     }
 
     /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
@@ -2812,6 +2841,12 @@ impl Agent {
         // reasoning model at the same cap would spend the same budget on the same thinking and
         // land in the same place — a retry that changes nothing but the latency.
         let mut call_max_tokens = self.config.max_tokens;
+        // #515: a reply in a language the user does not read is discarded and regenerated. Bounded
+        // PER TURN, by the operator ruling: "one redo per turn. If the redo also fails, show it with
+        // a visible `[language guard]` marker." Cleared whenever a turn is accepted, so a long
+        // session gets its one redo back at the next drift instead of spending it once and being
+        // permanently marked thereafter — which would let the drift through unredone for hours.
+        let mut language_retried = false;
         // #384: a final reply carrying only whitespace is not an answer. The model gets exactly one
         // nudge per run to produce real text; a second blank reply ends the turn as `BlankReply`
         // so the renderer can say so instead of leaving a blank screen.
@@ -3421,6 +3456,94 @@ impl Agent {
                     }),
                 }
                 continue;
+            }
+
+            // #515: the reply-language guard. Checked on every text-bearing assistant turn, before
+            // it is pushed (shown/saved), because the witness drift is NARRATION — "收下了。正在实现
+            // 第二项…" alongside tool calls — not only final answers. Discarding a tool round is safe
+            // here: the calls have not run yet (they run after the push), so a redo loses planned
+            // work, never a completed side effect. Hunch makes the call; the same-script skip inside
+            // `check_reply` is the only decision code makes.
+            if has_answer_text(&turn.blocks) {
+                if let Some(judge) = self.language_judge.as_deref() {
+                    let reply = crate::language_guard::reply_text(&turn.blocks);
+                    let spoken = crate::language_guard::user_text(&messages);
+                    let verdict = crate::language_guard::check_reply(judge, &spoken, &reply);
+                    // The accounting is one short critical section: the latch and the counters
+                    // must move together, or two turns could both believe they hold the redo. The
+                    // trace line is built inside (it reads the counters) and logged after the
+                    // guard drops, so a log call never runs under Jack's lock.
+                    //
+                    // It rides EVERY check, not only a mismatch: the ruling asks for the counter
+                    // in `--debug`, and a line that appears only when something went wrong can
+                    // never show the denominator — the drift RATE is the number being watched.
+                    let (redo, trace) = {
+                        let mut stats = self.language_stats.lock_ok();
+                        stats.checked += 1;
+                        let redo = match verdict {
+                            crate::language_guard::Verdict::Keep => false,
+                            // The cost guard's saving: same script, no model was called.
+                            crate::language_guard::Verdict::Skipped => {
+                                stats.skipped += 1;
+                                false
+                            }
+                            // Fail-open: a judge outage never costs the answer.
+                            crate::language_guard::Verdict::Unavailable => {
+                                stats.unavailable += 1;
+                                false
+                            }
+                            crate::language_guard::Verdict::Mismatch => {
+                                stats.mismatches += 1;
+                                let redo = !language_retried;
+                                if redo {
+                                    language_retried = true;
+                                    stats.redos += 1;
+                                } else {
+                                    stats.marked += 1;
+                                }
+                                redo
+                            }
+                        };
+                        (redo, stats.debug_line())
+                    };
+                    jack_provider::debug::log(&trace);
+                    if redo {
+                        jack_provider::debug::log("language-guard action=redo cause=wrong-script");
+                        if let Some(obs) = observer {
+                            obs.notice("the reply came back in another language — regenerating it");
+                        }
+                        // Harness feedback, never the user's own words (#228): a SEPARATE meta
+                        // message, not merged into the user's turn. Merging would be the more
+                        // obvious shape (it avoids two adjacent user messages), but `REDO_STEER`
+                        // is English: folded into a Chinese user's turn it would enter the very
+                        // baseline `user_text` uses, so the next English reply would look
+                        // same-script and be skipped — the guard defeating itself.
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text: crate::language_guard::REDO_STEER.to_string(),
+                            }],
+                            is_meta: true,
+                        });
+                        continue;
+                    }
+                    if verdict == crate::language_guard::Verdict::Mismatch {
+                        // The one redo was also wrong. Show it, marked: silence is the one
+                        // outcome the ruling forbids.
+                        let marker = crate::language_guard::marker(
+                            crate::language_guard::dominant_script(&reply),
+                        );
+                        for block in &mut turn.blocks {
+                            if let ContentBlock::Text { text } = block {
+                                text.insert_str(0, &format!("{marker}\n"));
+                                break;
+                            }
+                        }
+                    }
+                    // This turn is accepted (kept, skipped, or marked): the next drift starts with
+                    // its own one-redo budget, per the ruling's "one redo per turn".
+                    language_retried = false;
+                }
             }
 
             messages.push(Message {
@@ -11264,6 +11387,7 @@ mod tests {
                 Event::Usage {
                     input_tokens: 100,
                     output_tokens: 10,
+                    reasoning_tokens: 0,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::ToolUse,
@@ -11276,6 +11400,7 @@ mod tests {
                 Event::Usage {
                     input_tokens: 200,
                     output_tokens: 4,
+                    reasoning_tokens: 0,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::EndTurn,
@@ -11872,6 +11997,239 @@ mod tests {
             ContentBlock::Text { text } => assert_eq!(text, "It has one line."),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    /// A judge whose answer is a fixed probability for the language check alone.
+    struct LanguageJudge(f64);
+
+    impl jack_dynmem::JudgeTransport for LanguageJudge {
+        fn judge(
+            &self,
+            _context: &Value,
+            checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            Some(
+                checks
+                    .keys()
+                    .map(|key| (key.clone(), self.0))
+                    .collect::<std::collections::BTreeMap<String, f64>>(),
+            )
+        }
+    }
+
+    /// #515 acceptance: the scripted provider answers in Chinese, so the guard discards that turn
+    /// and the model's SECOND answer — English — is what the user ever sees. The discarded text
+    /// must not appear anywhere: not in the returned transcript, not in the saved messages.
+    #[tokio::test]
+    async fn a_chinese_reply_is_redone_and_the_chinese_never_reaches_the_user() {
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "修复已部署。".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "The fix is deployed.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = agent(SharedStub::new(provider))
+            .with_language_guard(Some(Arc::new(LanguageJudge(1.0))));
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Deploy the fix now.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        let shown: String = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !shown.contains('修'),
+            "the wrong-language turn was discarded, so it must not be in the transcript: {shown}"
+        );
+        assert!(shown.contains("The fix is deployed."));
+        // The steer rode the request as harness meta, and it is not the user's words.
+        assert!(
+            result.messages.iter().any(|m| m.role == Role::User
+                && m.is_meta
+                && m.content.iter().any(|b| matches!(
+                    b,
+                    ContentBlock::Text { text } if text.contains("discarded")
+                ))),
+            "the redo runs under the one-line steer, marked as harness feedback"
+        );
+
+        let stats = agent.language_stats();
+        assert_eq!(stats.mismatches, 1, "one drifted turn was caught");
+        assert_eq!(stats.redos, 1, "it was redone once");
+        assert_eq!(stats.marked, 0);
+    }
+
+    /// #515: the redo FAILS the same way, so the second attempt is shown — with the marker. The
+    /// ruling's hard floor is that a drifted reply is never silent; a mark is a failure the user
+    /// can see, a silent pass is the bug.
+    #[tokio::test]
+    async fn a_second_chinese_reply_is_shown_with_the_marker() {
+        let chinese = || {
+            vec![
+                Event::TextDelta {
+                    text: "修复已部署。".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(chinese())
+            .with_script(chinese());
+        let agent = agent(SharedStub::new(provider))
+            .with_language_guard(Some(Arc::new(LanguageJudge(1.0))));
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Deploy the fix now.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        let shown = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            shown.contains("[language guard: reply was in Chinese]"),
+            "a still-wrong redo is shown MARKED, never silently: {shown}"
+        );
+
+        let stats = agent.language_stats();
+        assert_eq!(stats.mismatches, 2, "both turns were wrong");
+        assert_eq!(stats.redos, 1, "the bound is one redo per turn");
+        assert_eq!(stats.marked, 1);
+    }
+
+    /// #515: the cost guard. Clean English costs no Hunch call at all — the guard is free on the
+    /// common path, which is what makes a per-turn judge affordable.
+    #[tokio::test]
+    async fn an_english_reply_costs_no_judge_call() {
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "The fix is deployed.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        // A judge that would say "mismatch" — proving the call was never made.
+        let agent = agent(SharedStub::new(provider))
+            .with_language_guard(Some(Arc::new(LanguageJudge(1.0))));
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Deploy the fix now.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        // Only the assistant's answer, not the user's own prompt, which is also a text block in
+        // the transcript.
+        let shown = result
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(shown, "The fix is deployed.");
+        let stats = agent.language_stats();
+        assert_eq!(stats.skipped, 1, "the same-script skip is the cost guard");
+        assert_eq!(stats.mismatches, 0);
+    }
+
+    /// #515: a judge that cannot answer must never cost the user their reply — fail-open, the one
+    /// direction the ruling requires.
+    #[tokio::test]
+    async fn an_unreachable_judge_keeps_the_chinese_reply() {
+        struct NoJudge;
+        impl jack_dynmem::JudgeTransport for NoJudge {
+            fn judge(
+                &self,
+                _context: &Value,
+                _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+                _effort: Option<jack_dynmem::Effort>,
+                _timeout_ms: u64,
+            ) -> Option<std::collections::BTreeMap<String, f64>> {
+                None
+            }
+        }
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "修复已部署。".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = agent(SharedStub::new(provider)).with_language_guard(Some(Arc::new(NoJudge)));
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Deploy the fix now.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        // Only the assistant's answer; the user's own English prompt is a text block too.
+        let shown = result
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(shown, "修复已部署。", "fail-open: the answer survives");
+        assert_eq!(agent.language_stats().unavailable, 1);
     }
 
     /// #303 S1 acceptance: a scripted provider's FIRST action is an edit. The armed gate refuses

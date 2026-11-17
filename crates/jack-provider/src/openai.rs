@@ -713,6 +713,11 @@ impl<R: BufRead> OpenAiDecoder<R> {
             self.pending.push_back(Ok(Event::Usage {
                 input_tokens: u32::try_from(prompt.saturating_add(cached)).unwrap_or(u32::MAX),
                 output_tokens: u32::try_from(predicted).unwrap_or(u32::MAX),
+                // #599: `timings` carries `prompt_n`/`cache_n`/`predicted_n` only — it does NOT
+                // break the completion count down into thinking, so this wire cannot say how much
+                // of the cap went to hidden reasoning. Reporting `0` here means "not stated", not
+                // "none happened", exactly as the Messages-API arm above records it.
+                reasoning_tokens: 0,
             }));
         }
     }

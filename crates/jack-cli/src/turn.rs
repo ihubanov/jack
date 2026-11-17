@@ -1852,6 +1852,9 @@ async fn prepare(
     // clone so the text enters a turn through `peek_queued_prompts`, the same seam a steered
     // interactive prompt uses.
     let prompts = jack_core::PromptQueue::new();
+    // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
+    // `judges` — the reply-language guard must outlive that move.
+    let language_judge = judges.transport();
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1881,6 +1884,11 @@ async fn prepare(
     // #443: `with_session_judges` also arms the report-back gate, auto-dispatch and the
     // verification gate from the SAME transport the deferred selector above holds, so the session
     // runs one Hunch child rather than one per call site.
+    // #515: the reply-language guard rides the SAME Hunch transport, on the main lane only. A
+    // sub-agent leaves it off: a child's report is the lead's to relay, and redoing a child's turn
+    // would charge the work twice. Its `Arc` was taken before `with_session_judges` moves `judges`,
+    // so the transport outlives the move.
+    .with_language_guard(Some(language_judge))
     .with_session_judges(
         judges,
         &config_home,
@@ -2200,11 +2208,36 @@ fn emit_turn(
         },
         next_event_id(seq),
     )
-    .with_subtype(terminal_subtype);
+    .with_subtype(terminal_subtype)
+    // #515: the reply-language guard's counter rides the result line, so a session's drift rate
+    // is a number a consumer can read rather than a pattern someone has to remember.
+    .with_language_guard(language_guard_counter(prep));
     if let Ok(line) = serde_json::to_string(&terminal) {
         println!("{line}");
         publish(&line, herdr_stream);
     }
+}
+
+/// #515: the reply-language guard's counter, as the result frame carries it.
+///
+/// Always an object: `checked` is the denominator and may legitimately be 0 (a session with no
+/// answer yet, or a lane with no judge), and a reader needs to SEE that zero rather than infer it
+/// from an absent field. `drift_rate` is `null` until something was checked — a fabricated `0%`
+/// would read as proof the guard works when nothing was ever guarded.
+fn language_guard_counter(prep: &Prepared) -> serde_json::Value {
+    let stats = prep.agent.language_stats();
+    serde_json::json!({
+        "checked": stats.checked,
+        // The drift RATE's own denominator: turns Hunch actually ruled on. The free same-script
+        // skips and the judge outages are reported beside it, never folded in.
+        "judged": stats.judged(),
+        "mismatches": stats.mismatches,
+        "redos": stats.redos,
+        "marked": stats.marked,
+        "unavailable": stats.unavailable,
+        "skipped": stats.skipped,
+        "drift_rate": stats.drift_rate(),
+    })
 }
 
 /// Publish one emitted `stream-json` line to the advertised herdr stream, when this session

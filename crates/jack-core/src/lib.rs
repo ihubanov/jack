@@ -47,6 +47,9 @@ pub mod deferred;
 // The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
 // agent with. The fold policy itself lives in `jack-dynmem`.
 pub mod dynmem;
+// #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
+// saved, and a wrong-language turn is redone once. The anchor states the language; this enforces it.
+pub mod language_guard;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;

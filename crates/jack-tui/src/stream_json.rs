@@ -248,6 +248,13 @@ pub struct ResultEvent {
     model_usage: BTreeMap<String, serde_json::Value>,
     permission_denials: Vec<serde_json::Value>,
     fast_mode_state: String,
+    /// #515: the reply-language guard's counter for this run, attached by [`Self::with_language_guard`].
+    ///
+    /// Omitted until a caller attaches one, so every frame from a path that does not know about the
+    /// guard (a test fixture, a non-CLI embedder) stays byte-identical to before. The CLI always
+    /// attaches it, object or not — a reader must be able to see `checked: 0` rather than infer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language_guard: Option<serde_json::Value>,
     uuid: String,
 }
 
@@ -296,8 +303,16 @@ impl ResultEvent {
             model_usage: BTreeMap::new(),
             permission_denials: Vec::new(),
             fast_mode_state: "off".into(),
+            language_guard: None,
             uuid: uuid.into(),
         }
+    }
+
+    /// #515: attach the reply-language guard's counter to the result frame.
+    #[must_use]
+    pub fn with_language_guard(mut self, counter: serde_json::Value) -> Self {
+        self.language_guard = Some(counter);
+        self
     }
 
     /// Override the terminal `subtype`, keeping `is_error` consistent with it.
