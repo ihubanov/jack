@@ -117,7 +117,11 @@ fn omitted_block_standin(kind: &str, item: &Value) -> String {
 /// this wire (a `tool_use` block in a user message). A capability gap is not an error: a non-text
 /// `tool_result` block is carried as a text stand-in so the run can continue (#595).
 pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, ProviderError> {
-    encode_request_with_thinking(base_url, request, crate::wire::thinking_from_env().as_deref())
+    encode_request_with_thinking(
+        base_url,
+        request,
+        crate::wire::thinking_from_env().as_deref(),
+    )
 }
 
 /// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
@@ -1216,9 +1220,8 @@ mod tests {
         );
 
         // Opted in: the measured shape, and only that.
-        let off =
-            encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("disabled"))
-                .unwrap();
+        let off = encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("disabled"))
+            .unwrap();
         let body: Value = serde_json::from_str(&off.body).unwrap();
         assert_eq!(
             body["chat_template_kwargs"],
