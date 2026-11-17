@@ -314,30 +314,69 @@ _MAIN_TIP = {}
 
 
 def _cmp_paths(base, head):
-    """{path} changed between two commits, or None when it cannot be PROVEN complete.
+    """{path} changed in `base..head`, or None when it cannot be PROVEN complete.
 
-    Paginated: the endpoint truncates and sets `has_more`, and a truncated set is the one error
-    that matters — it would make a moved main look disjoint from an MR it actually shares code
-    with. A truncated or timed-out compare is UNKNOWN, and every caller refuses on Unknown."""
+    NOT `/repository/compare`. Measured 2026-11-17 on this instance: that endpoint IGNORES
+    `per_page` and `page` (21 diffs returned for both `per_page=20` and `per_page=100`, and
+    `page=2` repeated page 1's first file) and NEVER sets `has_more` — the key is absent from the
+    response, not false. A truncated diff array there is indistinguishable from a complete one,
+    which would make a moved main look disjoint from an MR it really shares code with: a fail-open
+    in a guard whose entire job is to refuse on ignorance.
+
+    So this walks two endpoints that DO paginate (verified: page 1 != page 2 on both) — the commit
+    list, to find the commits in the range, and each commit's own diff, to collect its paths. A
+    final page that comes back FULL means more exists and we refused to look, which is UNKNOWN,
+    not a short answer. Every caller refuses on None."""
     key = (base, head)
     if key in _CMP:
         return _CMP[key]
-    paths, page = set(), 1
-    while page <= 20:
-        d = j.gl("/repository/compare?from=%s&to=%s&per_page=100&page=%d" % (base, head, page))
-        if d is None or d.get("compare_timeout"):
+    if base == head:
+        _CMP[key] = set()
+        return set()
+    # The range, as commits reachable from `head` and listed before `base` (the endpoint is
+    # reverse-chronological, so every commit strictly between them precedes `base`).
+    shas, seen_base, page = [], False, 1
+    while page <= 60:
+        chunk = j.gl("/repository/commits?ref_name=%s&per_page=100&page=%d" % (head, page))
+        if chunk is None:
             _CMP[key] = None
             return None
-        for x in (d.get("diffs") or []):
-            for p in (x.get("old_path"), x.get("new_path")):
-                if p:
-                    paths.add(p)
-        if not d.get("has_more"):
-            _CMP[key] = paths
-            return paths
+        for c in chunk:
+            cid = c.get("id")
+            if cid == base:
+                seen_base = True
+                break
+            if cid:
+                shas.append(cid)
+        if seen_base or len(chunk) < 100:
+            break
         page += 1
-    _CMP[key] = None            # still truncated after 20 pages -> unprovable, so refuse
-    return None
+    if not seen_base:
+        _CMP[key] = None        # `base` is not reachable from `head` in the window we walked
+        return None
+    if len(shas) > 200:
+        _CMP[key] = None        # pathological movement: refuse rather than spend minutes proving it
+        return None
+    paths = set()
+    for sha in shas:
+        dpage = 1
+        while dpage <= 20:
+            chunk = j.gl("/repository/commits/%s/diff?per_page=100&page=%d" % (sha, dpage))
+            if chunk is None:
+                _CMP[key] = None
+                return None
+            for x in chunk:
+                for p in (x.get("old_path"), x.get("new_path")):
+                    if p:
+                        paths.add(p)
+            if len(chunk) < 100:
+                break
+            dpage += 1
+        else:
+            _CMP[key] = None    # this commit's diff was still full at the page limit: unproven
+            return None
+    _CMP[key] = paths
+    return paths
 
 
 def path_scope(path):
@@ -525,19 +564,33 @@ if "--self-test" in sys.argv:
     # A guard that only ever refuses is untestable and a guard that only ever passes is
     # decoration, so this drives the arm and the refusal from the same stub.
     BASE, HEAD_, TIP = "b" * 40, "a" * 40, "c" * 40
+    MR_C, MAIN_C = "1" * 40, "2" * 40          # one commit inside each range
 
-    def _cmp_stub(mr_paths, main_paths, *, has_more=False, fail=False, timeout=False):
+    def _cmp_stub(mr_paths, main_paths, *, fail=False, truncated=False, diff_full=False):
+        """Stubs the TWO endpoints the guard actually reads. `/repository/compare` is deliberately
+        not stubbed: it is the endpoint the guard must NOT trust (it ignores paging and never sets
+        `has_more`), and a stub for it would hide a regression back to it."""
         def f(path):
-            if "/repository/compare" not in path:
-                return None
             if fail:
                 return None
-            if timeout:
-                return {"compare_timeout": True, "diffs": []}
-            to = re.search(r"[?&]to=([0-9a-f]+)", path).group(1)
-            ps = mr_paths if to == HEAD_ else main_paths
-            return {"diffs": [{"old_path": p, "new_path": p} for p in ps],
-                    "has_more": has_more}
+            m = re.search(r"/repository/commits/([0-9a-f]+)/diff", path)
+            if m:
+                sha = m.group(1)
+                if diff_full:                       # a page that is always FULL -> unproven
+                    return [{"old_path": "crates/x/f%d.rs" % i} for i in range(100)]
+                ps = mr_paths if sha == MR_C else main_paths if sha == MAIN_C else []
+                return [{"old_path": p, "new_path": p} for p in ps]
+            m = re.search(r"/repository/commits\?ref_name=([0-9a-f]+)", path)
+            if m:
+                if truncated:                   # a FULL page that never reaches `base`
+                    return [{"id": "9" * 40} for _ in range(100)]
+                ref = m.group(1)
+                if ref == HEAD_:
+                    return [{"id": MR_C}, {"id": BASE}]
+                if ref == TIP:
+                    return [{"id": MAIN_C}, {"id": BASE}]
+                return []
+            return None
         return f
 
     _orig_gl2 = j.gl
@@ -557,8 +610,11 @@ if "--self-test" in sys.argv:
         _CMP.clear()
         j.gl = _cmp_stub([], [])
         assert main_moved_verdict(TIP, HEAD_, TIP)[0] == "ok"
-        # EVERY unknown refuses — fail closed, never "assume disjoint".
-        for kw in ({"fail": True}, {"timeout": True}, {"has_more": True}):
+        # EVERY unknown refuses — fail closed, never "assume disjoint". These are the three real
+        # unproven shapes: the API is unreadable, the commit list page is FULL and never reaches
+        # `base` (so the range could extend past what we walked), and a commit's diff page is FULL
+        # at the page limit.
+        for kw in ({"fail": True}, {"truncated": True}, {"diff_full": True}):
             _CMP.clear()
             j.gl = _cmp_stub(["crates/x/a.rs"], ["crates/x/a.rs"], **kw)
             assert main_moved_verdict(BASE, HEAD_, TIP)[0] == "refuse", kw
