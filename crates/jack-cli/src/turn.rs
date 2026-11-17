@@ -261,19 +261,18 @@ const STOP_TEARDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_se
 
 /// #604 stage 2: the session scratch directory to exclude **exactly** from the cwd snapshot.
 ///
-/// This is a **seam, not a resolver.** The scratch directory belongs to stage 1
-/// (`crates/jack-core/src/scratch.rs`, `resolve`), which is NOT on `main` yet — so re-deriving its
-/// path here would duplicate another stage's rule and could silently disagree with it, which is
-/// exactly how a scratch tree ends up back in the candidate list. Until stage 1 lands, this answers
-/// `None` and the exclusion is carried by the **structural** rule in
-/// [`jack_core::cwd_snapshot::SnapshotConfig`] (`jack-`-prefixed children of the temp root, which
-/// is a name rule over the resolver's documented layout and not a copy of it).
+/// This was a **seam** while stage 1 (`crates/jack-core/src/scratch.rs`) was unmerged: it answered
+/// `None` rather than re-deriving the resolver's path here, because a second derivation that
+/// disagreed with the first is exactly how a scratch tree ends up back in the candidate list.
 ///
-/// When stage 1 lands, this body becomes `jack_core::scratch::session_scratch()` and nothing else
-/// changes: the exclusion is already plumbed through
-/// [`jack_core::cwd_snapshot::SnapshotConfig::with_exclude_path`].
+/// Stage 1 has since landed on `main`, so the body is now the real answer and nothing else changed —
+/// the exclusion was already plumbed through
+/// [`jack_core::cwd_snapshot::SnapshotConfig::with_exclude_path`]. `None` still means "no scratch
+/// tree for this session" (the flag was off, or no session resolved one), and the structural
+/// `jack-`-prefixed rule in [`jack_core::cwd_snapshot::SnapshotConfig`] still carries the exclusion
+/// in that case.
 fn session_scratch_seam() -> Option<std::path::PathBuf> {
-    None
+    jack_core::scratch::session_scratch()
 }
 
 /// #604 stage 2: one session's cwd observation — the walk config and the baseline taken with it.
@@ -351,14 +350,61 @@ fn cwd_observation_at_session_start(cwd: &std::path::Path) -> Option<CwdObservat
 fn cwd_changes_after_turn(
     observation: Option<&CwdObservation>,
     cwd: &std::path::Path,
-) -> Option<String> {
+) -> Option<jack_core::cwd_snapshot::Changes> {
     let observation = observation?;
     let changes = jack_core::cwd_snapshot::observe_after_turn(
         &observation.baseline,
         cwd,
         &observation.config,
     );
-    changes.notice_line()
+    // No candidates means no line AND no list for stage 3 to judge — the caller reads the `None`.
+    if changes.is_empty() {
+        return None;
+    }
+    Some(changes)
+}
+
+/// #604 stage 3: the after-turn ACTING half — judge the candidates and move the non-deliverables
+/// into the session scratch directory. Returns the one line to show, if anything moved.
+///
+/// **Off by default, and `None` here is the proof:** the transport is `None` unless
+/// `JACK_CWD_JUDGE` was truthy at session start, so an ordinary session returns on the first line
+/// without a judge call and without touching the filesystem.
+///
+/// Runs on `spawn_blocking` because the live Hunch transport `block_on`s its own runtime, which
+/// panics inside the session's async runtime (see `jack_dynmem::thread_judge`'s arming notes). The
+/// candidate list is the stage-2 diff — this function never re-walks and never re-excludes.
+async fn cwd_move_after_turn(
+    judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    request: String,
+    cwd: PathBuf,
+    candidates: Vec<PathBuf>,
+) -> Option<String> {
+    // The flag: no transport, no judge call, no move.
+    let judge = judge?;
+    if candidates.is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        // Resolved INSIDE the blocking call, so the stage-1 root is read on this thread and not
+        // carried across the boundary; `None` (stage 1 off, or no session started) means no move.
+        let scratch = jack_core::scratch::session_scratch();
+        let report = jack_core::cwd_deliverable::run(
+            jack_core::cwd_deliverable::CwdJudgeSetting::On,
+            judge.as_ref(),
+            &request,
+            &cwd,
+            scratch.as_deref(),
+            &candidates,
+            jack_core::cwd_deliverable::JUDGE_TIMEOUT_MS,
+        );
+        scratch
+            .as_deref()
+            .and_then(|scratch| report.notice_line(scratch))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -667,7 +713,27 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // a cumulative list is the candidate set the later stages actually want — the judge
             // classifies each path once, and the move step acts on the union of what the session
             // created rather than on whichever files happened to change in the last turn.
-            if let Some(line) = cwd_changes_after_turn(prep.cwd_observation.as_ref(), &prep.cwd) {
+            //
+            // #604 stage 3 consumes the SAME `Changes` this call returns: the line and the
+            // candidate list come from one diff, so the judge can never classify a path the stage-2
+            // exclusions were supposed to hide, and a turn that reports nothing has nothing to move.
+            let cwd_changes = cwd_changes_after_turn(prep.cwd_observation.as_ref(), &prep.cwd);
+            if let Some(changes) = cwd_changes.as_ref() {
+                if let Some(line) = changes.notice_line() {
+                    eprintln!("{line}");
+                }
+            }
+            // #604 stage 3: the ACTING half. `prep.cwd_judge` is `None` unless `JACK_CWD_JUDGE` was
+            // truthy at session start, so an ordinary session returns here immediately — no judge
+            // call, no filesystem touch, no line.
+            if let Some(line) = cwd_move_after_turn(
+                prep.cwd_judge.clone(),
+                prompt.to_string(),
+                prep.cwd.clone(),
+                cwd_changes.map(|changes| changes.paths().to_vec()).unwrap_or_default(),
+            )
+            .await
+            {
                 eprintln!("{line}");
             }
             if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
@@ -1473,6 +1539,12 @@ struct Prepared {
     /// case the after-turn diff has nothing to diff against, so the turn reports nothing rather
     /// than guessing. Observation only: nothing here moves a file.
     cwd_observation: Option<CwdObservation>,
+    /// #604 stage 3: the session's Hunch transport, **only when `JACK_CWD_JUDGE` is truthy** — the
+    /// flag folded into the handle so the after-turn step needs no second check and an ordinary
+    /// session carries `None` (no judge call, no move, no line). The same shared transport the
+    /// deferred selector, the active-thread tier and the reply-language guard use, so the session
+    /// still runs one Hunch child rather than one for this feature.
+    cwd_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -2036,6 +2108,15 @@ async fn prepare(
     // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
     // `judges` — the reply-language guard must outlive that move.
     let language_judge = judges.transport();
+    // #604 stage 3: the ACTING half's transport, taken from the SAME `Arc` for the same reason —
+    // and folded with the flag HERE so the after-turn step carries no second gate. `None` unless
+    // `JACK_CWD_JUDGE` is truthy, so a default session makes no judge call and moves nothing.
+    let cwd_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>> =
+        if jack_core::cwd_deliverable::CwdJudgeSetting::from_process().is_on() {
+            Some(Arc::clone(&language_judge))
+        } else {
+            None
+        };
     // #600: the general done-check's deriver — one bounded side-call on the session's own provider
     // and model, over the run's call log. Armed unconditionally and INERT until
     // `VerificationSettings::done_check` is on: the flag is the A/B switch, so arming must not be a
@@ -2132,6 +2213,7 @@ async fn prepare(
         relay_wake,
         monitors,
         cwd_observation: None,
+        cwd_judge,
     })
 }
 
