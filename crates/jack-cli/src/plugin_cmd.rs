@@ -955,7 +955,10 @@ mod tests {
         assert_eq!(
             payloads.unconsumed,
             vec![
-                ("oddplug".to_string(), crate::plugin_ident::MCP_FILE.to_string()),
+                (
+                    "oddplug".to_string(),
+                    crate::plugin_ident::MCP_FILE.to_string()
+                ),
                 ("oddplug".to_string(), "vendor-notes".to_string()),
             ],
             "both unconsumed entries must be named, sorted, under the plugin namespace"
