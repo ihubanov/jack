@@ -185,7 +185,10 @@ fn real_temp_root(temp_dir: PathBuf) -> PathBuf {
     let mut cur = temp_dir;
     loop {
         let session = cur.file_name().and_then(|n| n.to_str());
-        let project = cur.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+        let project = cur
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str());
         let uid_root = cur
             .parent()
             .and_then(Path::parent)
@@ -205,8 +208,7 @@ fn real_temp_root(temp_dir: PathBuf) -> PathBuf {
 /// documented `jack-unknown` fallback.
 fn is_uid_root(name: &str) -> bool {
     name.strip_prefix(UID_ROOT_PREFIX).is_some_and(|rest| {
-        !rest.is_empty()
-            && (rest == UNKNOWN_UID || rest.bytes().all(|b| b.is_ascii_digit()))
+        !rest.is_empty() && (rest == UNKNOWN_UID || rest.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
@@ -224,12 +226,7 @@ struct Entry {
 /// The sweep over both classes. The worktree half is the only one that can fail the whole run: a
 /// `repo` that is not a repository is an operator error, not "nothing to do". An unreadable temp
 /// root is not — a machine may simply have no scratch tree.
-fn sweep(
-    roots: &Roots,
-    plan: &Plan,
-    live: &Live,
-    summary: &mut Summary,
-) -> Result<(), String> {
+fn sweep(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) -> Result<(), String> {
     worktrees(roots, plan, live, summary)?;
     scratch(roots, plan, live, summary);
     Ok(())
@@ -238,12 +235,7 @@ fn sweep(
 // --- class 1: git worktrees ----------------------------------------------------------------
 
 /// Sweep every registered checkout but the primary one.
-fn worktrees(
-    roots: &Roots,
-    plan: &Plan,
-    live: &Live,
-    summary: &mut Summary,
-) -> Result<(), String> {
+fn worktrees(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) -> Result<(), String> {
     let text = git(&roots.repo, &["worktree", "list", "--porcelain"])
         .map_err(|err| format!("{}: {err}", roots.repo.display()))?;
     let mut entries = parse_porcelain(&text);
@@ -263,7 +255,14 @@ fn worktrees(
     let here = canonical(&roots.repo);
 
     for entry in &entries {
-        match decide_worktree(entry, &primary, current.as_deref(), &here, &roots.repo, live) {
+        match decide_worktree(
+            entry,
+            &primary,
+            current.as_deref(),
+            &here,
+            &roots.repo,
+            live,
+        ) {
             Verdict::Spare(why) => {
                 summary.spared += 1;
                 if plan.verbose {
@@ -288,7 +287,10 @@ fn worktrees(
                         summary.failures += 1;
                         summary.spared += 1;
                         eprintln!("gc: could not remove {}: {err}", entry.path.display());
-                        println!("SPARED {} (spared: removal refused: {err})", entry.path.display());
+                        println!(
+                            "SPARED {} (spared: removal refused: {err})",
+                            entry.path.display()
+                        );
                     }
                 }
             }
@@ -549,7 +551,10 @@ fn scratch(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) {
             let Ok(sessions) = std::fs::read_dir(&project) else {
                 summary.spared += 1;
                 if plan.verbose {
-                    println!("SPARED {} (spared: project tree unreadable)", project.display());
+                    println!(
+                        "SPARED {} (spared: project tree unreadable)",
+                        project.display()
+                    );
                 }
                 continue;
             };
@@ -844,10 +849,11 @@ mod tests {
 
     /// The set of registered worktree paths, as a sorted vector, for a before/after comparison.
     fn worktree_paths(repo: &Path) -> Vec<String> {
-        let mut paths: Vec<String> = parse_porcelain(&git_ok(&["worktree", "list", "--porcelain"], repo))
-            .into_iter()
-            .map(|e| e.path.display().to_string())
-            .collect();
+        let mut paths: Vec<String> =
+            parse_porcelain(&git_ok(&["worktree", "list", "--porcelain"], repo))
+                .into_iter()
+                .map(|e| e.path.display().to_string())
+                .collect();
         paths.sort();
         paths
     }
@@ -870,7 +876,17 @@ mod tests {
         let repo = repo("report");
         // One merged branch (a real candidate) and one that is not (never a candidate).
         let merged = add_worktree(&repo, "merged");
-        git_ok(&["merge", "--quiet", "--no-ff", "-m", "merge wt-merged", "wt-merged"], &repo);
+        git_ok(
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "-m",
+                "merge wt-merged",
+                "wt-merged",
+            ],
+            &repo,
+        );
         let unmerged = add_worktree(&repo, "unmerged");
         std::fs::write(unmerged.join("wip.txt"), "wip\n").expect("wip file");
 
@@ -880,7 +896,8 @@ mod tests {
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir().join(format!("jack-604-gc-none-{}", std::process::id())),
+            temp_root: std::env::temp_dir()
+                .join(format!("jack-604-gc-none-{}", std::process::id())),
         };
         let plan = Plan {
             delete: false,
@@ -889,10 +906,17 @@ mod tests {
         let mut summary = Summary::default();
         sweep(&roots, &plan, &nothing_live(), &mut summary).expect("the sweep runs");
 
-        assert_eq!(worktree_paths(&repo), before, "a report run must not change the fleet");
+        assert_eq!(
+            worktree_paths(&repo),
+            before,
+            "a report run must not change the fleet"
+        );
         assert!(merged.is_dir(), "the merged checkout must still be on disk");
         assert_eq!(summary.removed, 0, "a report run removes nothing");
-        assert_eq!(summary.candidates, 1, "the merged clean checkout is the one candidate");
+        assert_eq!(
+            summary.candidates, 1,
+            "the merged clean checkout is the one candidate"
+        );
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -904,12 +928,23 @@ mod tests {
     fn a_dirty_worktree_survives_delete() {
         let repo = repo("dirty");
         let dirty = add_worktree(&repo, "dirty");
-        git_ok(&["merge", "--quiet", "--no-ff", "-m", "merge wt-dirty", "wt-dirty"], &repo);
+        git_ok(
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "-m",
+                "merge wt-dirty",
+                "wt-dirty",
+            ],
+            &repo,
+        );
         std::fs::write(dirty.join("uncommitted.txt"), "work in progress\n").expect("dirty file");
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir().join(format!("jack-604-gc-none2-{}", std::process::id())),
+            temp_root: std::env::temp_dir()
+                .join(format!("jack-604-gc-none2-{}", std::process::id())),
         };
         let plan = Plan {
             delete: true,
@@ -935,7 +970,8 @@ mod tests {
     /// sweep simply spares everything.
     #[test]
     fn a_live_session_scratch_dir_is_spared_and_a_dead_one_is_not() {
-        let temp_root = std::env::temp_dir().join(format!("jack-604-gc-live-{}", std::process::id()));
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-604-gc-live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
         let uid_root = temp_root.join("jack-4242");
         let project = uid_root.join("-work-proj");
@@ -964,9 +1000,15 @@ mod tests {
             verbose: true,
         };
         scratch(&roots, &plan, &live_view, &mut summary);
-        assert!(live.is_dir(), "a live session's scratch dir is never removed");
+        assert!(
+            live.is_dir(),
+            "a live session's scratch dir is never removed"
+        );
         assert!(dead.is_dir(), "report mode removes nothing");
-        assert_eq!(summary.candidates, 1, "only the dead session is a candidate");
+        assert_eq!(
+            summary.candidates, 1,
+            "only the dead session is a candidate"
+        );
 
         // Delete mode: the dead tree goes, the live one stays.
         let mut summary = Summary::default();
@@ -996,7 +1038,8 @@ mod tests {
             &repo,
         );
 
-        let temp_root = std::env::temp_dir().join(format!("jack-604-gc-unk-{}", std::process::id()));
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-604-gc-unk-{}", std::process::id()));
         let dead = temp_root
             .join("jack-4242")
             .join("-work-proj")
@@ -1015,7 +1058,11 @@ mod tests {
         let mut summary = Summary::default();
         sweep(&roots, &plan, &Live::unknown(), &mut summary).expect("the sweep runs");
 
-        assert_eq!(worktree_paths(&repo), before, "unknown liveness removes nothing");
+        assert_eq!(
+            worktree_paths(&repo),
+            before,
+            "unknown liveness removes nothing"
+        );
         assert!(dead.is_dir(), "unknown liveness removes no scratch dir");
         assert_eq!(summary.removed, 0);
         let _ = std::fs::remove_dir_all(&repo);
@@ -1028,12 +1075,16 @@ mod tests {
     fn a_merged_clean_worktree_is_removed_when_delete_is_passed() {
         let repo = repo("remove");
         let merged = add_worktree(&repo, "merged3");
-        git_ok(&["merge", "--quiet", "--no-ff", "-m", "merge", "wt-merged3"], &repo);
+        git_ok(
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "wt-merged3"],
+            &repo,
+        );
         assert!(merged.is_dir());
 
         let roots = Roots {
             repo: repo.clone(),
-            temp_root: std::env::temp_dir().join(format!("jack-604-gc-none3-{}", std::process::id())),
+            temp_root: std::env::temp_dir()
+                .join(format!("jack-604-gc-none3-{}", std::process::id())),
         };
         let plan = Plan {
             delete: true,
@@ -1133,11 +1184,12 @@ mod tests {
     #[test]
     fn a_repointed_tmpdir_steps_back_out_to_the_temp_root() {
         let root = Path::new("/tmp");
-        let scratch = root
-            .join("jack-1000")
-            .join("-work-proj")
-            .join(DEAD_SESSION);
-        assert_eq!(real_temp_root(scratch.clone()), root, "the scratch shape is climbed");
+        let scratch = root.join("jack-1000").join("-work-proj").join(DEAD_SESSION);
+        assert_eq!(
+            real_temp_root(scratch.clone()),
+            root,
+            "the scratch shape is climbed"
+        );
         // An ordinary temp root is returned untouched, including one that merely looks similar.
         assert_eq!(real_temp_root(root.to_path_buf()), root);
         assert_eq!(
@@ -1159,7 +1211,14 @@ mod tests {
         for name in ["jack-1000", "jack-0", "jack-unknown"] {
             assert!(is_uid_root(name), "`{name}` names a scratch tree");
         }
-        for name in ["jack-", "jack-x", "jack-1000-old", "jackson", "jack_1000", ""] {
+        for name in [
+            "jack-",
+            "jack-x",
+            "jack-1000-old",
+            "jackson",
+            "jack_1000",
+            "",
+        ] {
             assert!(!is_uid_root(name), "`{name}` does not name a scratch tree");
         }
     }
