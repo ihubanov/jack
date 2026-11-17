@@ -2184,16 +2184,23 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     //    then a hint naming the hidden line count and the expand key. The result BODY is the
     //    full-detail view's by design and never enters the chat text.
     //    #358 moved the expand key to the IDLE footer, so the spinner owns that row until the turn
-    //    ends — wait for the hint itself before reading the frame, or the read races the spinner.
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("expand")),
-        "the idle footer never advertised the expand key (#336/#358):\n{}",
-        sess.grid_text()
-    );
-    let grid = sess.grid_text();
-    let header = sess
-        .grid_rows()
-        .into_iter()
+    //    ends. The hint APPEARING and the frame CARRYING it are two different instants: awaiting
+    //    the hint and then re-reading the grid grades one frame and reads another, so a repaint
+    //    landing between them hands back a footer that has not yet drawn its keys — a bare rule.
+    //    That is the #319 msrv-floor flake (job 250143: the `expand` await passed, the grid two
+    //    lines later did not carry it). Grade a SETTLED frame instead, so the predicate and the
+    //    bytes asserted on are the same sample (#532).
+    let grid = match sess.wait_settled(|grid| grid.contains("expand")) {
+        Some(frame) => frame,
+        None => {
+            let torn = sess.grid_text();
+            fail_blocked(&format!(
+                "the idle footer never advertised the expand key (#336/#358); grid:\n{torn}"
+            ))
+        }
+    };
+    let header = grid
+        .lines()
         .find(|l| l.contains("$ echo TSHPROBE"))
         .unwrap_or_else(|| panic!("the tool call's card never rendered (#186):\n{grid}"));
     assert!(
