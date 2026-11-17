@@ -405,6 +405,37 @@ lint-gates:
     # to its own paths is one narrowed rule away from going silent.
     - echo "=== ci-sha-vs-ref-witness (#281) ==="
     - bash ops/ci-sha-vs-ref-witness.sh --self-test
+    #
+    # #602 — main broke twice overnight after GREEN MRs (!1543, !1553). Incident 1 was a job that
+    # EXECUTES its suite on main but only COMPILES it on an MR, so the MR pipeline proved strictly
+    # less than main did and nothing in either pipeline said so. Merged-results pipelines would be
+    # the general fix and this tier cannot offer them (CE — checked read-only via glapi, recorded on
+    # #602), so the SHAPE itself is what gets judged. This gate parses every job's arms on both
+    # shapes and REDs when a job proves strictly less on the MR shape than on main: created on main
+    # by a path that never creates it on an MR, or skipping work behind a `merge_request_event`
+    # guard. An asymmetry is allowed to exist — it is not allowed to exist SILENTLY, so a
+    # deliberate one is declared WITH A REASON in that gate's declared-gaps.txt, and a declaration
+    # with no reason is itself a RED.
+    #
+    # `--self-test` proves RED is reachable for all three rules before any green is trusted, and the
+    # gate REFUSES to pass when its two readers disagree (a stdlib parser cross-checked against
+    # `yaml.safe_load`). That cross-check is not decoration: it caught this gate's own reader
+    # silently dropping 78 of the file's 79 jobs, then 73, then truncating at a multi-line `script:`
+    # scalar — three separate vacuous-green bugs that the live run alone would have reported as OK.
+    #
+    # Rule D is the one that catches the ACTUAL incident-1 mechanism, and it is why shape parity
+    # alone is not enough: `feature-live-transport` tested `jack-cli`, whose direct dep is
+    # `jack-core`, and its `changes:` never named `jack-core`. The omission was SYMMETRIC — absent
+    # on both shapes — so no main-vs-MR comparison can see it. Rule D reads the dependency graph
+    # from the manifests (verified edge-for-edge against `cargo metadata`: 38/38; no cargo at run
+    # time) and reds when a job compiles a crate it never triggers on. Its existing debt on main is
+    # baselined in that gate's `dep-baseline.txt` as a RATCHET: a violation not in the baseline is a
+    # RED, and a baseline entry that is no longer a violation is also a RED, so the file can only
+    # shrink. Replaying the pre-!1552 tree against this baseline reds on
+    # `feature-live-transport / jack-core`, which is the incident, reproduced.
+    - echo "=== ci-shape-parity (#602) ==="
+    - python3 --version
+    - python3 conformance/gates/ci-shape-parity/check.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
