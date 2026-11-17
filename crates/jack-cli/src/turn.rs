@@ -1563,7 +1563,11 @@ struct Prepared {
     /// `std::process::exit` backstops, and power loss — no destructor runs on any of those. The
     /// `jack_core::scratch` module docs name `jack gc` as the backstop, and this field does not
     /// claim otherwise.
-    scratch: jack_core::scratch::SessionScratchGuard,
+    ///
+    /// Named `_scratch` deliberately: the field exists ONLY for its `Drop`, so nothing ever reads
+    /// it, and an unread field is a `dead_code` error under the repo's `clippy -- -D warnings`.
+    /// The underscore is the idiomatic suppression for a drop guard, not a sign it is unused.
+    _scratch: jack_core::scratch::SessionScratchGuard,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -2244,7 +2248,7 @@ async fn prepare(
         // drivers hold the removal for the whole run. Moving it (rather than resolving a second
         // one) is what keeps the arm-then-hand-off a single guard: two guards would remove the
         // same path twice, which is harmless but would make "armed once" untrue.
-        scratch,
+        _scratch: scratch,
     })
 }
 
