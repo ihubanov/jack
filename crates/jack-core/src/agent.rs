@@ -6494,7 +6494,10 @@ impl Agent {
                 crate::verify::AXIS_VERIFICATION,
                 "ok",
                 None,
-                &format!("all {} derived criteria cite valid evidence", criteria.len()),
+                &format!(
+                    "all {} derived criteria cite valid evidence",
+                    criteria.len()
+                ),
             );
         }
         // The regex end-state check runs only when the done-check did NOT answer — that is, when it
@@ -7382,11 +7385,58 @@ const SHELL_PREFIXES: &[&str] = &["sudo", "env", "time", "nohup", "command", "bu
 /// silent pass. `ssh` is absent on purpose — #600's own failure was a `service … restart` reached
 /// over a shell, and a remote command is not inspectable from here.
 const SHELL_READERS: &[&str] = &[
-    "ls", "cat", "head", "tail", "grep", "egrep", "rg", "find", "stat", "file", "pwd", "wc",
-    "echo", "printf", "diff", "cmp", "sort", "uniq", "cut", "tr", "column", "jq", "which", "type",
-    "basename", "dirname", "realpath", "readlink", "test", "true", "false", "sleep", "date", "id",
-    "whoami", "hostname", "uname", "ps", "df", "du", "free", "uptime", "ss", "netstat", "lsof",
-    "nslookup", "dig", "ping", "curl", "md5sum", "sha1sum", "sha256sum",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "rg",
+    "find",
+    "stat",
+    "file",
+    "pwd",
+    "wc",
+    "echo",
+    "printf",
+    "diff",
+    "cmp",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "column",
+    "jq",
+    "which",
+    "type",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "test",
+    "true",
+    "false",
+    "sleep",
+    "date",
+    "id",
+    "whoami",
+    "hostname",
+    "uname",
+    "ps",
+    "df",
+    "du",
+    "free",
+    "uptime",
+    "ss",
+    "netstat",
+    "lsof",
+    "nslookup",
+    "dig",
+    "ping",
+    "curl",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
 ];
 
 /// `cargo` sub-commands that only compile/check, and so do not change the task's state. `cargo
@@ -7432,7 +7482,14 @@ fn segment_changes_state(segment: &str) -> bool {
     }
     // A write hidden inside an otherwise reading segment.
     let joined = segment.to_ascii_lowercase();
-    for marker in ["sed -i", "perl -i", "awk -i inplace", "-delete", "-exec", "tee "] {
+    for marker in [
+        "sed -i",
+        "perl -i",
+        "awk -i inplace",
+        "-delete",
+        "-exec",
+        "tee ",
+    ] {
         if joined.contains(marker) {
             return true;
         }
@@ -7459,7 +7516,14 @@ fn segment_changes_state(segment: &str) -> bool {
         return !second.is_some_and(|sub| {
             matches!(
                 sub,
-                "status" | "log" | "diff" | "show" | "rev-parse" | "blame" | "describe" | "ls-files"
+                "status"
+                    | "log"
+                    | "diff"
+                    | "show"
+                    | "rev-parse"
+                    | "blame"
+                    | "describe"
+                    | "ls-files"
             )
         });
     }

@@ -282,7 +282,11 @@ async fn a_run_that_verifies_only_its_sub_goal_is_continued() {
                 "Done — the sshd config is fixed and the service is running.",
             ))
             // The steer lands, and the run then does the task's own check.
-            .with_script(tool_turn("c3", "Bash", bash("curl -s localhost:8080/hello.html")))
+            .with_script(tool_turn(
+                "c3",
+                "Bash",
+                bash("curl -s localhost:8080/hello.html"),
+            ))
             .with_script(text_turn("hello.html is served over HTTP on :8080.")),
     );
     // First claim: the criterion the request implies, citing nothing — the log has no fetch of the
@@ -368,7 +372,9 @@ async fn evidence_that_predates_the_last_edit_is_continued() {
                 "Bash",
                 bash("curl -s localhost:8080/hello.html"),
             ))
-            .with_script(text_turn("Re-checked after the edit; hello.html is served.")),
+            .with_script(text_turn(
+                "Re-checked after the edit; hello.html is served.",
+            )),
     );
     let deriver = ScriptedDeriver::scripted(vec![
         // Call 0 is the fetch that ran BEFORE the last edit.
@@ -394,7 +400,11 @@ async fn evidence_that_predates_the_last_edit_is_continued() {
     // firing. The steer deliberately quotes only the criterion ("Not verified yet: …"), while the
     // why-distinction lives in `Unverified::explain()` for the visible final report; the staleness
     // wording itself is asserted at the unit level (verify.rs).
-    assert_eq!(steers.len(), 1, "the stale citation steered once: {steers:?}");
+    assert_eq!(
+        steers.len(),
+        1,
+        "the stale citation steered once: {steers:?}"
+    );
     assert!(
         steers[0].contains("hello.html is served over HTTP on port 8080"),
         "the steer quotes the uncovered criterion: {}",
