@@ -1260,6 +1260,12 @@
           "summary": "Run a script in the background and get woken up by its output as it streams."
         },
         {
+          "eager": false,
+          "kind": "builtin",
+          "name": "NotebookEdit",
+          "summary": "Completely replaces the contents of a specific cell in a Jupyter notebook (.ipynb file) with new source. Jupyter notebooks are interactive documents that combine code, text, and visualizations, commonly used for data analysis and scientific"
+        },
+        {
           "eager": true,
           "kind": "builtin",
           "name": "Read",
