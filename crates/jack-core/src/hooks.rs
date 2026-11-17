@@ -268,6 +268,11 @@ pub fn open_session_seam(
     session_id: &str,
 ) -> SubagentHookSeam {
     let config = session_hooks(config_home, cwd, plugin_dirs);
+    // #572 §5: a hook kind this build cannot run is INERT, not absent. Say so once, where the
+    // config is resolved — a per-firing warning would print once per tool call instead.
+    for line in config.inert_hooks() {
+        jack_provider::debug::log(&format!("hooks: {line}"));
+    }
     let store = crate::session::SessionStore::new(config_home.to_path_buf(), cwd.to_path_buf());
     let transcript = store.transcript_path(session_id);
     let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf());
