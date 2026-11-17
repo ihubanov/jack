@@ -388,16 +388,32 @@ async fn evidence_that_predates_the_last_edit_is_continued() {
         .expect("the run completes");
 
     let steers = steers(&recorder);
+    // The proof this row exists for: the criterion DID carry a citation (call 0, a successful
+    // fetch) and the run was steered anyway. A criterion with no evidence is row 1; only staleness
+    // can reject a criterion that cited a real, successful call — so one steer here IS the rule
+    // firing. The steer deliberately quotes only the criterion ("Not verified yet: …"), while the
+    // why-distinction lives in `Unverified::explain()` for the visible final report; the staleness
+    // wording itself is asserted at the unit level (verify.rs).
     assert_eq!(steers.len(), 1, "the stale citation steered once: {steers:?}");
     assert!(
-        steers[0].contains("before the run's last change"),
-        "the reason names staleness, not absence: {}",
+        steers[0].contains("hello.html is served over HTTP on port 8080"),
+        "the steer quotes the uncovered criterion: {}",
+        steers[0]
+    );
+    assert!(
+        steers[0].contains("Not verified yet"),
+        "the steer uses the note's wording: {}",
         steers[0]
     );
     assert!(
         result.turns >= 5,
         "the run continued and re-checked: {} turns",
         result.turns
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the re-fetch after the last edit clears the criterion"
     );
 }
 
@@ -493,17 +509,18 @@ async fn a_research_answer_with_no_change_is_not_blocked() {
 
 #[tokio::test]
 async fn the_check_is_inert_with_its_flag_off() {
-    // The shipped default. Same request and same deriver as row 1, and the run concludes at once:
-    // a criterion with no evidence cannot steer when `done_check` is off, and no side-call is made.
+    // The shipped default. The request is a coding one on purpose: it names no endpoint and no
+    // artifact, so the OLDER regex end-state check cannot fire on it either, and the only thing
+    // left that could steer this run is the done-check under test. That isolates one variable.
+    //
+    // (With a `hello.html`/`port 8080` request this row could not be read: that extractor blocks
+    // independently of `done_check`, so a steer here would prove nothing about the flag.)
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
-            .with_script(tool_turn("c1", "Edit", edit("/etc/ssh/sshd_config")))
-            .with_script(text_turn("Done — the sshd config is fixed.")),
+            .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
+            .with_script(text_turn("Done — the parser bug is fixed.")),
     );
-    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
-        "hello.html is served over HTTP on port 8080",
-        None,
-    )])]);
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion("the tests pass", None)])]);
     let recorder = Recorder::default();
     let result = agent(
         provider,
@@ -513,7 +530,7 @@ async fn the_check_is_inert_with_its_flag_off() {
             ..done_check_settings()
         },
     )
-    .run_with(vec![user(REQUEST)], Some(&recorder))
+    .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
     .await
     .expect("the run completes");
 
@@ -527,6 +544,7 @@ async fn the_check_is_inert_with_its_flag_off() {
         "the deriver is never called when the flag is off — no wasted side-call"
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(result.turns, 2, "the claim concluded without a steer");
 }
 
 // --- the axes CONST the rows reference are the live ones ------------------------------------
