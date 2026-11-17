@@ -117,6 +117,23 @@ fn omitted_block_standin(kind: &str, item: &Value) -> String {
 /// this wire (a `tool_use` block in a user message). A capability gap is not an error: a non-text
 /// `tool_result` block is carried as a text stand-in so the run can continue (#595).
 pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, ProviderError> {
+    encode_request_with_thinking(base_url, request, crate::wire::thinking_from_env().as_deref())
+}
+
+/// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
+/// without touching process environment (#597).
+///
+/// On this wire the measured off-switch is **not** `reasoning_effort` — that knob raised output
+/// tokens (548 vs 372 median) instead of lowering them. The one that works is
+/// `chat_template_kwargs: {"enable_thinking": false}`, measured at 165-178 output tokens and ~2.0s
+/// to end of body against 372-440 and ~4.7-5.0s for the request Jack sends today. Only the
+/// `disabled` mode is mapped here: it is the single mode with a measurement behind it, and an
+/// unknown mode emits nothing rather than guessing at an unmeasured shape.
+pub fn encode_request_with_thinking(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+) -> Result<WireRequest, ProviderError> {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("messages".into(), Value::Array(encode_messages(request)?));
@@ -144,6 +161,15 @@ pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, 
         if let Some(n) = request.top_logprobs {
             body.insert("top_logprobs".into(), json!(n));
         }
+    }
+    // #597: reasoning is on by default on the routed endpoint and dominates generation time.
+    // `enable_thinking: false` is the measured off-switch on THIS wire (reasoning_effort is not —
+    // it raised output tokens). Unset emits nothing, so the default body is unchanged.
+    if thinking == Some("disabled") {
+        body.insert(
+            "chat_template_kwargs".into(),
+            json!({ "enable_thinking": false }),
+        );
     }
 
     let mut headers = vec![
@@ -1154,6 +1180,51 @@ mod tests {
             ContentBlock::Text { text } => assert!(text.contains("kledger")),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn thinking_off_uses_the_measured_chat_completions_shape() {
+        // #597: the benchmark runs this adapter, so the off-switch must be emitted HERE, in the
+        // exact shape measured to work — `chat_template_kwargs: {"enable_thinking": false}` — and
+        // NOT as `reasoning_effort`, which measured SLOWER (548 vs 372 output tokens).
+        let request = Request {
+            model: "local-model".into(),
+            system: Some("be brief".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32000,
+            stream: true,
+            effort: Some("high".into()),
+            logprobs: false,
+            top_logprobs: None,
+        };
+
+        // Default: untouched, so a caller that does not opt in sends exactly what it sent before.
+        let plain = encode_request_with_thinking("http://127.0.0.1:8789", &request, None).unwrap();
+        let body: Value = serde_json::from_str(&plain.body).unwrap();
+        assert!(
+            body.get("chat_template_kwargs").is_none(),
+            "unset must add nothing, got {body}"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "reasoning_effort is not the measured lever and must not be invented: {body}"
+        );
+
+        // Opted in: the measured shape, and only that.
+        let off =
+            encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("disabled"))
+                .unwrap();
+        let body: Value = serde_json::from_str(&off.body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": false })
+        );
+        assert_eq!(body["max_tokens"], 32000);
     }
 
     #[test]

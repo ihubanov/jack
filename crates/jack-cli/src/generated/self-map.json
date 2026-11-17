@@ -803,6 +803,10 @@
           "path": "crates/jack-tui/src/theme.rs"
         },
         {
+          "name": "JACK_THINKING",
+          "path": "crates/jack-provider/src/wire.rs"
+        },
+        {
           "name": "JACK_TLS_ADDR",
           "path": "crates/jack-cli/src/sage_node.rs"
         },
