@@ -103,6 +103,23 @@
 //! ([`install_is_isolated`]) requires the `<SAGE_HOME>/ollamad.pid` record, while a normal install
 //! keeps shared-service adoption, because the design intends the device's engine to be shared with
 //! the operator's own SAGE node.
+//!
+//! ## An idle node that burns CPU is made VISIBLE, never throttled (#603)
+//!
+//! The node Jack spawns was measured burning **82% of one core while idle** — the cause is named on
+//! the issue (note 32479: it re-reads ~2 GB of Badger value log every 2 s on its own memory
+//! auto-voter, whether or not anything is asking it a question), and the operator paid that cost
+//! invisibly for a long time because nothing Jack did had ever looked. So [`hold_for_votes`]'s
+//! `/ready` poll — the one place this process already wakes up against a running node on a sub-two
+//! second cadence — also samples the node's `/proc/<pid>/stat` CPU clock, and one line names a
+//! SUSTAINED burn ([`NODE_CPU_BURN_SAMPLES`] consecutive one-second windows at or above
+//! [`NODE_CPU_HIGH_WATER_PCT`]).
+//!
+//! It is a REPORTING bound and nothing else: no kill, no restart, no backoff, no new process and no
+//! new thread, and neither the poll's cadence nor its decision changes — every exit from that loop is
+//! still decided by [`vote_poll_step`]. The rate is the delta of `utime + stime` over the delta of
+//! WALL clock ([`cpu_pct_between`], pure and unit-tested), never `ps`'s lifetime average, which is
+//! the figure that made the burn invisible in the first place.
 
 use jack_sage::cuda_cache;
 use jack_sage::embed_server::{start_tiered_with_order, LocalServer, StartedTier};
@@ -1210,6 +1227,43 @@ const VOTE_SETTLE_POLL: Duration = Duration::from_millis(250);
 /// a slow answer is "not observable", never a reason to hang a turn.
 const SETUP_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// `USER_HZ`: the kernel's `/proc/<pid>/stat` clock tick, in ticks per second (#603).
+///
+/// `utime`/`stime` (fields 14 and 15) are counted in these ticks. 100 is the value every Linux
+/// this fleet runs reports, and it is a **build-time** constant of the kernel (`CONFIG_HZ`), not a
+/// per-process one — so a wrong value here would silently scale every rate by the same factor
+/// rather than misfire on one node. Named so the arithmetic below has a visible unit.
+const PROC_CLK_TCK: u64 = 100;
+
+/// The idle-CPU high-water mark for Jack's SAGE node (#603), as a percentage of ONE core.
+///
+/// This is a REPORTING bound, not a limit: crossing it starts no kill, no restart and no
+/// backoff — it makes a cost the operator was paying invisibly become a visible line. 50% is
+/// chosen from the measurement on the issue (note 32479: 82–115% of one core while idle, and 65–100%
+/// across independent 10 s windows), i.e. comfortably below the defect and comfortably above the
+/// noise of a node that is actually serving a recall.
+const NODE_CPU_HIGH_WATER_PCT: u64 = 50;
+
+/// How long the node's CPU must stay above [`NODE_CPU_HIGH_WATER_PCT`] before Jack says so, in
+/// samples of ONE wall-clock second (#603).
+///
+/// One sample is not evidence: a recall, a block commit or a compaction burst legitimately spikes
+/// a node for a second. #603's defect is a CONTINUOUS loop (~57 MB/s re-read at a 2 s period), so
+/// requiring the mark on two consecutive samples separates "busy" from "burning" without adding
+/// window state. Two samples also cost no extra time: the watch samples on the sleeps the vote poll
+/// already takes ([`VOTE_SETTLE_POLL`] inside [`VOTE_SETTLE`]), so it adds neither a sleep nor a
+/// cadence of its own.
+const NODE_CPU_BURN_SAMPLES: u32 = 2;
+
+/// The shortest wall-clock WINDOW a CPU percentage is computed over (#603).
+///
+/// The rate is a delta of tick counters divided by the real time that passed, so the window's width
+/// is the resolution: at [`PROC_CLK_TCK`] = 100 a one-second window resolves 1% of a core, and the
+/// defect measured on the issue is ~80%. A sample arriving sooner than this does not replace the
+/// previous one — the window simply keeps running — so a slow or jittery poll widens the window
+/// rather than inventing a rate from too few ticks.
+const NODE_CPU_SAMPLE: Duration = Duration::from_secs(1);
+
 /// The first-time-setup state of Jack's node, as the node itself reports it.
 ///
 /// The pinned node (v11.25.4) exposes exactly two observables, both read in its own source rather
@@ -1723,15 +1777,202 @@ fn vote_hold_within_cap(hold_since: Option<u64>, now: u64) -> bool {
     }
 }
 
+// --- #603: the node's own CPU, sampled on the vote poll that already runs. ---
+
+/// One reading of the node process's CPU clock (#603): the cumulative `utime + stime` from
+/// `/proc/<pid>/stat`, and the real time the read was taken.
+///
+/// Both halves are needed to get a RATE. `ps` reports the LIFETIME average, which is why the burn
+/// stayed invisible: a node that has been idle at 82% of a core for hours and one that did 82% of
+/// one core's work in a single burst during startup report the same figure there. A delta of ticks
+/// over a delta of wall clock is the only form that answers "is it burning NOW".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CpuSample {
+    /// `utime + stime` (fields 14 and 15), in [`PROC_CLK_TCK`] ticks since the process started.
+    ticks: u64,
+    /// When this reading was taken. Real (wall) time, not CPU time: it is the denominator.
+    at: Instant,
+}
+
+/// The CPU a process consumed between two samples, as a percentage of ONE core (#603).
+///
+/// Pure — ticks and instants in, a number out — so the arithmetic is a test rather than a promise
+/// that needs a live node. `None` means UNOBSERVABLE rather than zero, exactly the posture the rest
+/// of this module takes: a window narrower than [`NODE_CPU_SAMPLE`] has not measured anything yet,
+/// and a tick counter that went BACKWARDS is not a slow node but a different process (or a reset
+/// clock), so it must never be turned into a rate.
+///
+/// Deliberately NOT capped at 100: a multi-threaded process legitimately exceeds one core, and the
+/// measurement on #603 (note 32479) read 82–115% for a node doing this while idle. Capping would
+/// hide the top of the very range the mark exists to distinguish.
+fn cpu_pct_between(prev: CpuSample, now: CpuSample) -> Option<u64> {
+    let elapsed = now.at.saturating_duration_since(prev.at);
+    if elapsed < NODE_CPU_SAMPLE {
+        return None;
+    }
+    let ticks = now.ticks.checked_sub(prev.ticks)?;
+    // percent = 100 * ticks / (elapsed_seconds * ticks_per_second), in integer maths so there is no
+    // float anywhere near a threshold comparison. `u128` only so a long window cannot overflow the
+    // microsecond product — the quotient is small. The denominator cannot be zero here: the width
+    // check above has already refused anything shorter than [`NODE_CPU_SAMPLE`].
+    let numerator = u128::from(ticks) * 100_000_000;
+    let denominator = elapsed.as_micros() * u128::from(PROC_CLK_TCK);
+    u64::try_from(numerator / denominator).ok()
+}
+
+/// `utime + stime` (fields 14 and 15) of `/proc/<pid>/stat`, in [`PROC_CLK_TCK`] ticks. `None` when
+/// the file cannot be read or does not carry both fields.
+///
+/// The fields are counted from the first token AFTER the parenthesised `comm`, which may itself
+/// contain spaces and parentheses — hence the split on the LAST `)`, exactly as [`proc_starttime`]
+/// does. After `)`, token 0 is the state (field 3), so field 14 is token index 11 and field 15 is
+/// the one after it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn proc_cpu_ticks(pid: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = raw.rsplit_once(')')?.1;
+    let mut fields = after.split_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// Without procfs there is no per-process tick counter to read, so the burn is NOT OBSERVABLE on
+/// this target — never "no burn". The watch then reports nothing rather than inventing a figure,
+/// the same failure direction [`proc_starttime`]'s fallback takes.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn proc_cpu_ticks(_pid: u64) -> Option<u64> {
+    None
+}
+
+/// One CPU reading for the node **Jack recorded in its own sentinel** (#603), or `None` when it is
+/// not observable.
+///
+/// The pid comes from the sentinel, never from a scan, and it is checked with [`process_matches`]
+/// first — that predicate deliberately folds "the process is dead" and "the pid was recycled" into
+/// one answer, which is exactly the guard a rate needs: a recycled pid would make the tick delta
+/// meaningless (it belongs to a different process), and there is no reason to ask this question
+/// about any node that is not provably the one Jack started.
+fn sample_node_cpu(home: &Path) -> Option<CpuSample> {
+    let v = read_sentinel_json(home)?;
+    let pid = v.get("pid").and_then(serde_json::Value::as_u64)?;
+    let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+    if !process_matches(pid, starttime) {
+        return None;
+    }
+    Some(CpuSample {
+        ticks: proc_cpu_ticks(pid)?,
+        at: Instant::now(),
+    })
+}
+
+/// The running state of the CPU watch across one vote poll (#603).
+///
+/// It holds the PREVIOUS sample and a count of consecutive hot windows — nothing else. Two samples
+/// above the mark are required because one is not evidence: a recall, a block commit or a compaction
+/// burst legitimately spikes a node for a second, while #603's defect is a continuous loop at a 2 s
+/// period. [`reported`](Self::reported) keeps one burn to ONE line, so a 3 s poll that produces three
+/// hot windows says so once.
+#[derive(Debug, Default)]
+struct CpuWatch {
+    /// The last sample a window could be measured FROM.
+    prev: Option<CpuSample>,
+    /// Consecutive completed windows at or above [`NODE_CPU_HIGH_WATER_PCT`].
+    hot: u32,
+    /// Set once a burn has been reported, so it is not repeated every window.
+    reported: bool,
+}
+
+impl CpuWatch {
+    /// Feed ONE reading and return the measured percentage when this reading completes the
+    /// [`NODE_CPU_BURN_SAMPLES`]-th consecutive hot window. Pure apart from its own state.
+    ///
+    /// `None` in `sample` is "not observable this iteration" (no sentinel, a dead or recycled pid,
+    /// no procfs), which DROPS the window: the next reading then starts a fresh one instead of
+    /// averaging a rate across a gap the node may have spent stopped.
+    fn observe(&mut self, sample: Option<CpuSample>) -> Option<u64> {
+        let Some(now) = sample else {
+            self.prev = None;
+            self.hot = 0;
+            return None;
+        };
+        let Some(prev) = self.prev else {
+            self.prev = Some(now);
+            return None;
+        };
+        // A tick counter that went BACKWARDS is not a slow node but a different process, so the
+        // delta belongs to someone else. Restart the window from THIS reading instead of carrying
+        // it: otherwise every later reading is compared against a counter it can never catch.
+        if now.ticks < prev.ticks {
+            self.prev = Some(now);
+            self.hot = 0;
+            return None;
+        }
+        let Some(pct) = cpu_pct_between(prev, now) else {
+            // The window is still narrower than NODE_CPU_SAMPLE. Keep the SAME `prev` so the next
+            // reading widens it — replacing it here would restart the window every poll interval
+            // and no window would ever complete.
+            return None;
+        };
+        self.prev = Some(now);
+        if pct < NODE_CPU_HIGH_WATER_PCT {
+            self.hot = 0;
+            return None;
+        }
+        self.hot += 1;
+        if self.hot < NODE_CPU_BURN_SAMPLES || self.reported {
+            return None;
+        }
+        self.reported = true;
+        Some(pct)
+    }
+}
+
+/// Report ONE sustained idle CPU burn (#603).
+///
+/// The cost was real and invisible: the operator paid ~82% of a core for hours without a line
+/// anywhere, because nothing Jack does had ever looked. Naming the number is the whole fix here —
+/// this reports and NEVER acts, so the wording says so rather than leaving a reader to wonder
+/// whether the node is about to be restarted or throttled. It rides [`tier_line`] so it lands on
+/// the debug sink always and on the pre-screen stderr only before the TUI takes the screen (a bare
+/// `eprintln!` after the grab corrupts the frame, #436).
+fn warn_node_cpu_burn(pct: u64) {
+    let mark = NODE_CPU_HIGH_WATER_PCT;
+    node_line(format!(
+        "jack: the SAGE node is burning {pct}% of one core while idle — above the {mark}% mark on \
+         consecutive one-second samples (#603). It re-reads its value log on its own 2 s poll even \
+         when nothing is asking it anything. REPORTED ONLY: the node is not restarted, throttled or \
+         backed off."
+    ));
+}
+
+/// One SAGE-node lifecycle line (#603) — [`tier_line`] under the node's own name, so the idle-CPU
+/// report follows the same contract as the reranker's and the judge's: stderr while this process
+/// owns the screen, the debug sink always, and nothing after the TUI grab.
+fn node_line(line: String) {
+    tier_line("node", &line);
+}
+
 /// Whether the last attacher's teardown must LEAVE the node running so its own voter can commit
 /// what this turn just stored (#364). Polls `/ready` across at least one voter tick, because the
 /// block is a snapshot the store's own write has not yet reached.
+///
+/// #603 rides this loop: it is the one place Jack already wakes up against a running node at a
+/// sub-two-second cadence, so the node's CPU clock is sampled on the sleeps it already takes
+/// ([`VOTE_SETTLE_POLL`] inside [`VOTE_SETTLE`]) and a sustained burn is reported. It adds no
+/// thread, no process, no extra sleep and no change to the poll's cadence or its decision — the
+/// sampling is observation only, and every exit from this function is decided by [`vote_poll_step`]
+/// exactly as before.
 fn hold_for_votes(home: &Path, hold_since: Option<u64>, now: u64) -> bool {
     if !vote_hold_within_cap(hold_since, now) {
         return false;
     }
+    let mut cpu = CpuWatch::default();
     let deadline = Instant::now() + VOTE_SETTLE;
     loop {
+        if let Some(pct) = cpu.observe(sample_node_cpu(home)) {
+            warn_node_cpu_burn(pct);
+        }
         match vote_poll_step(pending_votes(home).as_ref()) {
             VotePoll::Hold => return true,
             VotePoll::Stop => return false,
@@ -8174,6 +8415,176 @@ mod tests {
             Some(1_000),
             1_000 + VOTE_HOLD_CAP_SECS
         ));
+    }
+
+    /// One CPU reading at `micros` after `base`, carrying `ticks` cumulative ticks (#603).
+    fn cpu_at(base: Instant, micros: u64, ticks: u64) -> CpuSample {
+        CpuSample {
+            ticks,
+            at: base + Duration::from_micros(micros),
+        }
+    }
+
+    /// The rate between two readings `micros` apart, from tick counters `from` and `to` (#603).
+    /// A helper so each case below stays one short line.
+    fn rate(from: u64, to: u64, micros: u64) -> Option<u64> {
+        let base = Instant::now();
+        cpu_pct_between(cpu_at(base, 0, from), cpu_at(base, micros, to))
+    }
+
+    /// #603: the tick delta over the WALL-CLOCK delta is the rate. The arithmetic is a pure function
+    /// precisely so these cases need no process, no `/proc` and no live node — a test that needed a
+    /// real pid could not run in CI's shape, and sampling the operator's node from a test would be
+    /// the one thing this module must never do.
+    #[test]
+    fn the_cpu_percentage_is_ticks_over_wall_clock() {
+        // 100 ticks in one second at PROC_CLK_TCK=100 is exactly one core, i.e. 100%.
+        assert_eq!(rate(0, 100, 1_000_000), Some(100));
+        // The same ticks over TWO seconds is half a core — the window width is the divisor, which
+        // is what makes a lifetime average and a live rate different numbers for one process.
+        assert_eq!(rate(0, 100, 2_000_000), Some(50));
+        // #603's measured defect: 82% of one core over a one-second window, read as a delta of
+        // lifetime counters rather than as `ps`'s average.
+        assert_eq!(rate(1_000, 1_082, 1_000_000), Some(82));
+        // Above one core is REAL (a multi-threaded node), not a bug to be capped away: note 32479
+        // measured 82–115%, and clamping would blur the top of the range the mark distinguishes.
+        assert_eq!(rate(0, 115, 1_000_000), Some(115));
+        // A fully idle node: the counter stands still and the rate is zero, not "unobservable".
+        assert_eq!(rate(500, 500, 1_000_000), Some(0));
+    }
+
+    /// #603: a window NARROWER than [`NODE_CPU_SAMPLE`] has measured nothing, and a tick counter
+    /// that went backwards is a different process — neither may become a rate. `None` is
+    /// "unobservable", never zero, the same posture every other probe in this module takes.
+    #[test]
+    fn an_unmeasurable_cpu_window_never_becomes_a_rate() {
+        // Too narrow: one tick in 250 ms would read 4%, a figure this window cannot support.
+        assert_eq!(rate(0, 1, 250_000), None);
+        // Zero elapsed is not a division by zero to be papered over — it is no window at all.
+        assert_eq!(rate(7, 99, 0), None);
+        // Ticks going BACKWARDS (a recycled pid sampled across the gap, or a reset clock).
+        assert_eq!(rate(900, 100, 1_000_000), None);
+    }
+
+    /// #603: one sample is not evidence. A recall, a block commit or a compaction burst legitimately
+    /// spikes a node for a second; the defect is a CONTINUOUS loop. So a burn is named on the
+    /// SECOND consecutive hot window, and a cold window in between clears the run.
+    #[test]
+    fn a_single_hot_sample_is_not_reported_as_a_burn() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        // The first reading can only start a window; it cannot be a rate.
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 0))), None);
+        // One hot window (#603's 82%) — still not evidence.
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 82))), None);
+        // The second consecutive hot window is the burn, and it carries the rate it measured.
+        assert_eq!(w.observe(Some(cpu_at(base, 2_000_000, 164))), Some(82));
+    }
+
+    /// #603: the run must be CONSECUTIVE. A node that burns, then answers a recall (dropping below
+    /// the mark), then burns again has had one hot window each time, not two in a row.
+    #[test]
+    fn a_cold_sample_breaks_the_hot_run() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 0))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 82))), None);
+        // A quiet second resets the count even though the window measured fine.
+        assert_eq!(w.observe(Some(cpu_at(base, 2_000_000, 90))), None);
+        // So one more hot window is a FIRST hot window again, not the second.
+        assert_eq!(w.observe(Some(cpu_at(base, 3_000_000, 172))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 4_000_000, 254))), Some(82));
+    }
+
+    /// #603: exactly at the mark counts. The bound is a high-WATER mark (the line is drawn at 50%,
+    /// not above it), so a node sitting precisely on it is on the report's side — and a node one
+    /// percent under it is not.
+    #[test]
+    fn the_cpu_high_water_mark_is_inclusive() {
+        let base = Instant::now();
+        let mut at = CpuWatch::default();
+        assert_eq!(at.observe(Some(cpu_at(base, 0, 0))), None);
+        assert_eq!(at.observe(Some(cpu_at(base, 1_000_000, 50))), None);
+        assert_eq!(at.observe(Some(cpu_at(base, 2_000_000, 100))), Some(50));
+
+        let mut under = CpuWatch::default();
+        assert_eq!(under.observe(Some(cpu_at(base, 0, 0))), None);
+        assert_eq!(
+            under.observe(Some(cpu_at(base, 1_000_000, 49))),
+            None,
+            "49% is under the mark, so the first window is cold"
+        );
+        assert_eq!(
+            under.observe(Some(cpu_at(base, 2_000_000, 98))),
+            None,
+            "a second 49% window is a cold run, not a burn"
+        );
+    }
+
+    /// #603: a burn is ONE line per poll, not one per window. A 3 s poll that yields three hot
+    /// windows must not print three times — the cost is noteworthy, not a stream.
+    #[test]
+    fn a_burn_is_reported_once_per_poll() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 0))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 82))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 2_000_000, 164))), Some(82));
+        // Every later hot window in the same poll stays quiet.
+        assert_eq!(w.observe(Some(cpu_at(base, 3_000_000, 246))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 4_000_000, 328))), None);
+    }
+
+    /// #603: an UNOBSERVABLE reading (a dead or recycled pid, a vanished sentinel, no procfs) drops
+    /// the window instead of being carried across it. A rate computed over a gap the node may have
+    /// spent stopped is a number about two different things — so the hot run restarts too, and the
+    /// burn needs two fresh consecutive windows rather than completing the pre-gap one.
+    #[test]
+    fn an_unobservable_sample_drops_the_cpu_window() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 0))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 82))), None);
+        // Not observable: the hot run so far is discarded with the window.
+        assert_eq!(w.observe(None), None);
+        // One fresh hot window, then the second: only THAT pair is a burn. If the pre-gap window
+        // had survived, the first of these would already have completed a run.
+        assert_eq!(w.observe(Some(cpu_at(base, 4_000_000, 400))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 5_000_000, 482))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 6_000_000, 564))), Some(82));
+    }
+
+    /// #603: a tick counter that goes BACKWARDS is a different process, not a slower one. The
+    /// window restarts from the new reading rather than being compared against a counter it can
+    /// never catch — the recycled-pid shape [`process_matches`] folds into "not ours".
+    #[test]
+    fn a_backwards_tick_counter_restarts_the_window() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 5_000))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 5_082))), None);
+        // A smaller counter: unmeasurable, and the run so far goes with it.
+        assert_eq!(w.observe(Some(cpu_at(base, 2_000_000, 12))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 3_000_000, 94))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 4_000_000, 176))), Some(82));
+    }
+
+    /// #603: a reading that arrives BEFORE the window is wide enough keeps the window RUNNING. The
+    /// vote poll ticks every [`VOTE_SETTLE_POLL`] (250 ms), i.e. four times per one-second window —
+    /// if a sub-window reading replaced `prev`, no window would ever complete and the burn could
+    /// never be reported on the very cadence this rides.
+    #[test]
+    fn a_sub_second_reading_widens_the_window_instead_of_restarting_it() {
+        let base = Instant::now();
+        let mut w = CpuWatch::default();
+        assert_eq!(w.observe(Some(cpu_at(base, 0, 0))), None);
+        // The 250 ms poll ticks carry no usable window yet...
+        assert_eq!(w.observe(Some(cpu_at(base, 250_000, 20))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 500_000, 41))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 750_000, 61))), None);
+        // ...and the one-second reading measures the WHOLE second from the original sample.
+        assert_eq!(w.observe(Some(cpu_at(base, 1_000_000, 82))), None);
+        assert_eq!(w.observe(Some(cpu_at(base, 2_000_000, 164))), Some(82));
     }
 
     /// #364: the readiness shapes are the pinned node's own, lifted from its source
