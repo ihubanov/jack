@@ -718,6 +718,76 @@ fn plugin_payload_hooks_register_from_the_root_e12() {
 }
 
 #[test]
+fn plugin_payload_unconsumed_entries_are_reported_572() {
+    // #572: a plugin root may carry entries outside the five consumed payload kinds. They are not
+    // loaded — and before this change they were not reported either, so "this root carried nothing
+    // else" and "this root carried things Jack ignored" were indistinguishable from the surface.
+    // The dump must NAME them, under the same `<plugin>:<entry>` namespacing the kinds use.
+    let root = scratch("payload-unconsumed");
+    plugin_payload_root(
+        &root,
+        "oddplug",
+        &[(
+            "skills",
+            "probe-skill/SKILL.md",
+            "---\nname: probe-skill\n---\nbody\n",
+        )],
+    );
+    // `.mcp.json` is the spec's own example of a kind this loader does not consume (§4.4); an
+    // unexpected directory is the shape no reader looks for at all.
+    std::fs::write(root.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::create_dir_all(root.join("vendor-notes")).unwrap();
+    let r = root.to_str().unwrap();
+
+    let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
+    assert_eq!(
+        parsed["plugin_unconsumed"],
+        serde_json::json!(["oddplug:.mcp.json", "oddplug:vendor-notes"]),
+        "both unconsumed entries must be reported: {stdout}"
+    );
+    assert_eq!(
+        parsed["plugin"],
+        serde_json::json!(["oddplug:probe-skill"]),
+        "the consumed kind still reports normally: {stdout}"
+    );
+    assert_eq!(parsed["counts"]["plugin_unconsumed"], 2, "{stdout}");
+
+    // Negative control: a root with nothing extra reports an EMPTY list, not an absent key — so a
+    // reader can tell "nothing extra" from "this surface did not answer".
+    let clean = scratch("payload-unconsumed-clean");
+    plugin_payload_root(&clean, "cleanplug", &[]);
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        clean.to_str().unwrap(),
+        "--dump-skills",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
+    assert_eq!(
+        parsed["plugin_unconsumed"],
+        serde_json::json!([]),
+        "a fully consumed root must report an empty list: {stdout}"
+    );
+
+    // The text form carries the same census on `unconsumed\t<plugin>:<entry>` rows, in the shape
+    // the sibling kind rows already use (`plugin\t<name>`), so a `--json`-less caller sees it too.
+    let (code, text, err) = run(&["--plugin-dir", r, "--dump-skills"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(
+        text.contains("unconsumed\toddplug:.mcp.json"),
+        "the text form must name the unconsumed file: {text}"
+    );
+    assert!(
+        text.contains("unconsumed\toddplug:vendor-notes"),
+        "the text form must name the unconsumed directory: {text}"
+    );
+}
+
+#[test]
 fn plugin_is_a_real_subcommand_in_help() {
     // #172: the plugin subtree is VISIBLE surface — the level-2 and level-3 checks in
     // `ops/surface-coverage-gate.sh` read exactly these Usage lines and Commands blocks.

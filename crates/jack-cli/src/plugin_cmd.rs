@@ -397,6 +397,11 @@ pub struct PluginPayloads {
     /// `hooks/hooks.json` — `(plugin, the file's "hooks" object)` for each root that carries one
     /// (§2.8, E12). Parsed as JSON only; the schema semantics are `jack-hooks`'.
     pub hooks: Vec<(String, serde_json::Value)>,
+    /// Top-level entries under a root that **no payload kind consumed** — `(plugin, entry name)`
+    /// (#572). A `.mcp.json`, an unexpected directory or a stray file lands here instead of
+    /// vanishing, so a root's coverage is reported rather than assumed complete. Reporting only:
+    /// nothing listed here is loaded, parsed or run.
+    pub unconsumed: Vec<(String, String)>,
 }
 
 /// Discover every payload kind under each root, in argument order.
@@ -428,6 +433,9 @@ pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
         }
         for name in markdown_names(&root.join("output-styles")) {
             out.output_styles.push(format!("{plugin}:{name}"));
+        }
+        for entry in unconsumed_entries(root) {
+            out.unconsumed.push((plugin.clone(), entry));
         }
         if let Some(hooks) = plugin_hooks(root) {
             out.hooks.push((plugin, hooks));
@@ -511,6 +519,42 @@ fn command_body(path: &std::path::Path) -> Option<String> {
         return Some(text.trim().to_string());
     }
     Some(body.join("\n").trim().to_string())
+}
+
+/// The top-level names a plugin root may carry that the loader CONSUMES: the five payload kinds
+/// (§2.7–§2.8) plus the manifest directory (§2). Every other top-level entry is reported as
+/// unconsumed (#572).
+const CONSUMED_ENTRIES: [&str; 6] = [
+    crate::plugin_ident::MANIFEST_DIR,
+    "agents",
+    "skills",
+    "commands",
+    "output-styles",
+    "hooks",
+];
+
+/// Top-level entries under one root that no payload kind consumed, sorted by name (#572).
+///
+/// This exists because a root's extra entries were previously dropped without a trace, which made
+/// "this root carried nothing else" indistinguishable from "this root carried things Jack ignored"
+/// — the silent-acceptance failure the `plugin` surface exists to prevent. Only TOP-LEVEL entries
+/// are reported: a file inside a consumed directory that the kind's own reader skipped (say
+/// `commands/README.txt`) is not listed, so this does not restate each reader's filter.
+///
+/// A `.mcp.json` appears here because **the payload loader** does not read it. `turn.rs` bridges a
+/// root's MCP servers separately when the build enables them, so this is a statement about loader
+/// coverage, not a claim that the binary ignores the file.
+fn unconsumed_entries(root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| !CONSUMED_ENTRIES.contains(&name.as_str()))
+        .collect();
+    names.sort();
+    names
 }
 
 /// The `hooks` object of `<root>/hooks/hooks.json` (the plugin's standard hook location, §2.8).
@@ -889,5 +933,69 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert!(defs[0].tools.is_none(), "no tools key → None (All)");
         assert_eq!(defs[0].allowlist(), jack_core::ToolAllowlist::All);
+    }
+
+    /// #572: a root's top-level entries outside the five payload kinds are REPORTED rather than
+    /// dropped in silence. `.mcp.json` is the spec's own example of a kind this loader does not
+    /// consume (§4.4); a directory no reader looks for is the other shape.
+    #[test]
+    fn unconsumed_root_entries_are_reported() {
+        let root = ScratchRoot::new("unconsumed");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"oddplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        root.write(crate::plugin_ident::MCP_FILE, r#"{"mcpServers":{}}"#);
+        root.write("vendor-notes/README.txt", "notes\n");
+
+        let payloads = plugin_payloads(std::slice::from_ref(&root.0));
+        assert_eq!(
+            payloads.unconsumed,
+            vec![
+                (
+                    "oddplug".to_string(),
+                    crate::plugin_ident::MCP_FILE.to_string()
+                ),
+                ("oddplug".to_string(), "vendor-notes".to_string()),
+            ],
+            "both unconsumed entries must be named, sorted, under the plugin namespace"
+        );
+        // Reporting is add-only: the consumed kinds are unchanged, and being LISTED as unconsumed
+        // never means being loaded — the unexpected directory contributes no payload of any kind.
+        assert_eq!(payloads.agents.len(), 1, "the agent still loads");
+        assert!(payloads.skills.is_empty());
+        assert!(payloads.commands.is_empty());
+        assert!(payloads.output_styles.is_empty());
+        assert!(payloads.hooks.is_empty());
+    }
+
+    /// #572 negative control: a root carrying ONLY consumed entries reports nothing unconsumed, so
+    /// a non-empty list is attributable to the extra entry and not to the surface always ticking.
+    #[test]
+    fn a_fully_consumed_root_reports_no_unconsumed_entries() {
+        let root = ScratchRoot::new("consumed");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"cleanplug"}"#);
+        root.write("agents/helper.md", HELPER_MD);
+        root.write(
+            "skills/probe-skill/SKILL.md",
+            "---\nname: probe-skill\n---\nbody\n",
+        );
+
+        let payloads = plugin_payloads(std::slice::from_ref(&root.0));
+        assert!(
+            payloads.unconsumed.is_empty(),
+            "a fully consumed root must report nothing: {:?}",
+            payloads.unconsumed
+        );
+        assert_eq!(payloads.agents.len(), 1);
+        assert_eq!(payloads.skills.len(), 1);
     }
 }
