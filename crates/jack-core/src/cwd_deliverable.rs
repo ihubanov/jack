@@ -30,6 +30,12 @@
 //! A/B says zero. So `unset`, `0`, `false`, a typo and an empty value all mean **off**: no judge
 //! call, no move, no changed line on an ordinary turn.
 //!
+//! **One flag is not enough to run it**, and that is a trap worth stating plainly:
+//! [`CWD_JUDGE_ENV`] on its own judges nothing, because the candidates come from stage 2 and the
+//! destination from stage 1. [`missing_prerequisite`] is the single answer to "why did this session
+//! do nothing", and the driver prints it at session start rather than letting a session look armed
+//! and behave inert.
+//!
 //! ## Why the judge answers in three states, not two
 //!
 //! [`jack_dynmem::is_unsure`] is the middle band (`0.15 < p < 0.85`). A read in that band is a
@@ -120,6 +126,73 @@ impl CwdJudgeSetting {
     pub fn from_process() -> Self {
         Self::from_value(std::env::var(CWD_JUDGE_ENV).ok().as_deref())
     }
+}
+
+/// Why this session would run the judge and move nothing — a **prerequisite** is missing.
+///
+/// Stage 3 deliberately collects no candidates of its own: it consumes the stage-2 snapshot diff
+/// ([`crate::cwd_snapshot`]) and puts what it moves into the stage-1 scratch root
+/// ([`crate::scratch::session_scratch`]). Both of those are separately defaulted, so
+/// `JACK_CWD_JUDGE=1` **on its own measures nothing at all** — the failure the 2026-11-16 A/B
+/// recorded, where an operator set the one flag the feature is named after and got an inert
+/// session with no line on screen. A dead path that says nothing is worse than a flag that refuses:
+/// it reads as "the feature is on and has nothing to do".
+///
+/// So the three gates are written down ONE place, as one [`Prerequisite`] a driver prints as a
+/// session-start warning. `None` means every prerequisite holds; each `Some` is the sentence naming
+/// the one that does not, and the "or unset it" clause is there because the honest advice for a
+/// session that cannot complete the feature is to stop asking for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prerequisite {
+    /// `JACK_CWD_SNAPSHOT` is off, so there is no after-turn candidate list to judge.
+    SnapshotOff,
+    /// No scratch root was resolved, so a judge verdict would have nowhere to move a file to.
+    NoScratchRoot,
+}
+
+impl Prerequisite {
+    /// The operator-facing sentence for this missing prerequisite.
+    #[must_use]
+    pub fn warning(self) -> &'static str {
+        match self {
+            Prerequisite::SnapshotOff => {
+                "JACK_CWD_JUDGE is on but JACK_CWD_SNAPSHOT is off — stage 3 judges the stage-2 \
+                 snapshot diff, so with no snapshot there are no candidates and nothing is judged. \
+                 Set JACK_CWD_SNAPSHOT=1 as well, or unset JACK_CWD_JUDGE."
+            }
+            Prerequisite::NoScratchRoot => {
+                "JACK_CWD_JUDGE is on but this session has no scratch directory (stage 1 off or \
+                 unresolved) — a judged path would have nowhere to move, so nothing is judged and \
+                 nothing moves. Unset JACK_CWD_JUDGE, or stop disabling JACK_SCRATCH_TMPDIR."
+            }
+        }
+    }
+}
+
+/// Which prerequisite of the judge+move mechanism is missing, if any.
+///
+/// `snapshot_on` and `has_scratch` are passed IN rather than read here: the caller already
+/// resolved both at session start, and a second resolution is how a warning comes to disagree with
+/// the mechanism it is describing. Pure, so the whole truth table is unit-testable.
+///
+/// **The judge being off is not a missing prerequisite** — that is the default and it must stay
+/// silent; only a session that asked for the feature and cannot have it says anything.
+#[must_use]
+pub fn missing_prerequisite(
+    setting: CwdJudgeSetting,
+    snapshot_on: bool,
+    has_scratch: bool,
+) -> Option<Prerequisite> {
+    if !setting.is_on() {
+        return None;
+    }
+    if !snapshot_on {
+        return Some(Prerequisite::SnapshotOff);
+    }
+    if !has_scratch {
+        return Some(Prerequisite::NoScratchRoot);
+    }
+    None
 }
 
 /// `p_yes` at or above this is a **yes** (a deliverable the user asked for).
@@ -719,6 +792,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- the missing prerequisite ----
+
+    /// The failure the A/B found, pinned: `JACK_CWD_JUDGE` alone must NOT be silent.
+    ///
+    /// Snapshot off is the case an operator actually hit — one flag, no line on screen, no judge
+    /// call — so it is asserted first and asserted alone.
+    #[test]
+    fn the_judge_alone_names_the_snapshot_as_the_missing_prerequisite() {
+        assert_eq!(
+            missing_prerequisite(CwdJudgeSetting::On, false, true),
+            Some(Prerequisite::SnapshotOff)
+        );
+        // A scratch root does not rescue it: with no candidates there is nothing to move.
+        assert_eq!(
+            missing_prerequisite(CwdJudgeSetting::On, false, false),
+            Some(Prerequisite::SnapshotOff)
+        );
+    }
+
+    /// With the snapshot on, the scratch root is the last gate — and it is reported, not ignored.
+    #[test]
+    fn a_missing_scratch_root_is_named_once_the_snapshot_is_on() {
+        assert_eq!(
+            missing_prerequisite(CwdJudgeSetting::On, true, false),
+            Some(Prerequisite::NoScratchRoot)
+        );
+        assert_eq!(missing_prerequisite(CwdJudgeSetting::On, true, true), None);
+    }
+
+    /// The default session stays silent. A warning on a session that never asked for the feature
+    /// would be noise, and noise is how a real one gets missed.
+    #[test]
+    fn an_off_judge_never_warns_whatever_the_other_gates_say() {
+        for snapshot_on in [true, false] {
+            for has_scratch in [true, false] {
+                assert_eq!(
+                    missing_prerequisite(CwdJudgeSetting::Off, snapshot_on, has_scratch),
+                    None,
+                    "judge off, snapshot_on={snapshot_on}, has_scratch={has_scratch}"
+                );
+            }
+        }
+    }
+
+    /// Each sentence has to name its own flag, so the operator is told what to change rather than
+    /// that something is wrong.
+    #[test]
+    fn each_warning_names_the_flag_the_operator_must_change() {
+        let snapshot = Prerequisite::SnapshotOff.warning();
+        assert!(snapshot.contains("JACK_CWD_SNAPSHOT"), "{snapshot}");
+        assert!(snapshot.contains("JACK_CWD_JUDGE"), "{snapshot}");
+        let scratch = Prerequisite::NoScratchRoot.warning();
+        assert!(scratch.contains("JACK_SCRATCH_TMPDIR"), "{scratch}");
+        assert!(scratch.contains("JACK_CWD_JUDGE"), "{scratch}");
     }
 
     // ---- the three-state read ----

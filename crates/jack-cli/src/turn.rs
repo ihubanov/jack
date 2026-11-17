@@ -1657,6 +1657,20 @@ async fn prepare(
     // guard on to `Prepared`, so the drivers keep it for the run's lifetime.
     let scratch = jack_core::scratch::SessionScratchGuard::from_process();
 
+    // #604 stage 3: a session that asked for the judge and cannot complete it says so HERE, once, at
+    // session start. Before this, `JACK_CWD_JUDGE=1` with the snapshot off ran a whole session with
+    // no judge call and no line anywhere — the operator's "silently does nothing". The gates are
+    // resolved once, from the same values the mechanism itself will use (`scratch.path()` is the
+    // guard just armed; the snapshot setting is the one `cwd_observation_at_session_start` reads), so
+    // this warning cannot disagree with the behaviour it describes.
+    if let Some(prerequisite) = jack_core::cwd_deliverable::missing_prerequisite(
+        jack_core::cwd_deliverable::CwdJudgeSetting::from_process(),
+        jack_core::cwd_snapshot::CwdSnapshotSetting::from_process().is_on(),
+        scratch.path().is_some(),
+    ) {
+        eprintln!("warning: #604: {}", prerequisite.warning());
+    }
+
     // The config home is resolved before the tool runners because the teammate bus
     // (`SendMessage`) writes under it (the file inbox, `peering.md` §4).
     let store = SessionStore::from_env(cwd.clone())
