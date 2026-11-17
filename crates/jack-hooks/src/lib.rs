@@ -33,7 +33,8 @@
 //!   **declared extension** (the observed CLI's grammar beyond exact tool names is unmeasured —
 //!   §8.1 "not reproduced"). General wildcards/regex are not implemented.
 //! - **Hook types beyond `command`** (prompt/agent/http, §7/§8) — a non-`command` entry yields
-//!   [`HookOutcome::Skipped`].
+//!   [`HookOutcome::Skipped`] and is **named** by [`HooksConfig::inert_hooks`], so an inert guard
+//!   is reported once at config load rather than looking like a working one (#572 §5).
 //!
 //! ## Clean-room note
 //!
@@ -78,6 +79,11 @@ pub const PRE_COMPACT: &str = "PreCompact";
 /// `SubagentStart` — the **10th** event, fired when a **subagent spawns** (§2/§3.1, jack-spec
 /// #174). Carries `agent_id` + `agent_type`; see [`subagent_start_payload`].
 pub const SUBAGENT_START: &str = "SubagentStart";
+
+/// The hook **kinds** that execute. `type: "command"` was the only kind observed; `prompt`,
+/// `agent` and `http` are parsed and preserved but never run (§7), so a config carrying one is
+/// **inert** rather than silently ignored — see [`HooksConfig::inert_hooks`] (#572 §5).
+pub const RUNNABLE_HOOK_KINDS: [&str; 1] = ["command"];
 
 /// The fired event order observed for a one-tool `-p` turn (§2).
 pub const FIRING_ORDER: &[&str] = &[
@@ -138,6 +144,38 @@ impl HooksConfig {
     #[must_use]
     pub fn emit(&self, event: &str, payload: &Value, cwd: &Path) -> Vec<HookOutcome> {
         run_command_hooks(self.for_event(event), payload, cwd)
+    }
+
+    /// The entries in this config that can **never run**, as operator-facing lines (#572 §5).
+    ///
+    /// Only [`RUNNABLE_HOOK_KINDS`] execute. Every other kind is preserved by the parser and then
+    /// inert, so without this the silence is indistinguishable from a working guard: the config
+    /// parses, the matcher matches, and nothing happens — the exact failure the `plugin` surface
+    /// exists to prevent. A `command` hook with no `command` is reported for the same reason.
+    ///
+    /// Reporting is per **config**, not per firing: a `prompt` hook on `PreToolUse` would
+    /// otherwise print once per tool call, which is noise rather than a warning.
+    #[must_use]
+    pub fn inert_hooks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (event, matchers) in &self.0 {
+            for matcher in matchers {
+                for hook in &matcher.hooks {
+                    if !RUNNABLE_HOOK_KINDS.contains(&hook.kind.as_str()) {
+                        out.push(format!(
+                            "{event}: hook type '{}' never runs — only {} is executed (#572 §5)",
+                            hook.kind,
+                            RUNNABLE_HOOK_KINDS.join("/")
+                        ));
+                    } else if hook.command.is_none() {
+                        out.push(format!(
+                            "{event}: command hook has no `command` — it can never run (#572 §5)"
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -916,6 +954,63 @@ mod tests {
         let outcomes = run_command_hooks(&matchers, &json!({"tool_name": "Bash"}), &dir);
         assert!(matches!(outcomes[0], HookOutcome::Skipped { .. }));
         assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
+    }
+
+    /// #572 §5: a hook kind that cannot run must be REPORTED, not merely skipped.
+    ///
+    /// This is the failure the audit flags: the config parses, the matcher matches, and nothing
+    /// happens — indistinguishable from a working guard. Revert arm: empty `inert_hooks` (or drop
+    /// the kind check) and every assert here reds.
+    #[test]
+    fn every_inert_hook_is_named_with_its_event() {
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [
+                { "type": "prompt", "command": null },
+                { "type": "http",   "command": null },
+                { "type": "command", "command": "exit 0" },
+                { "type": "command" }
+            ]}],
+            "Stop": [{ "hooks": [ { "type": "agent" } ] }]
+        }))
+        .expect("config parses");
+        let lines = cfg.inert_hooks();
+        assert_eq!(
+            lines.len(),
+            4,
+            "three foreign kinds + one commandless: {lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("PreToolUse:") && l.contains("'prompt'")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("PreToolUse:") && l.contains("'http'")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("Stop:") && l.contains("'agent'")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("PreToolUse:") && l.contains("has no `command`")),
+            "a command hook with no command is just as inert: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("'command' never runs")),
+            "a runnable command hook must not be reported: {lines:?}"
+        );
+    }
+
+    /// The clean case: an ordinary command config reports NOTHING. Without this, a reporter that
+    /// emitted a line per hook would still satisfy the test above.
+    #[test]
+    fn a_fully_runnable_config_reports_nothing() {
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [
+                { "type": "command", "command": "exit 0" }
+            ]}]
+        }))
+        .expect("config parses");
+        assert_eq!(cfg.inert_hooks(), Vec::<String>::new());
     }
 
     #[test]
