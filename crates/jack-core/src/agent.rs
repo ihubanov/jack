@@ -3407,11 +3407,14 @@ impl Agent {
                     // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
                     // never the transcript — a completion claim is only judgeable against what the
                     // turn actually ran.
-                    used.push(crate::verify::ToolCall::new(
-                        name.clone(),
-                        out.is_error,
-                        &out.content,
-                    ));
+                    //
+                    // #600: the call's INPUT rides along too. The excerpt above is the result, so
+                    // without it "did this run fetch the endpoint the task named?" is unanswerable
+                    // — the target only ever appears in the request.
+                    used.push(
+                        crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
+                            .with_input(&input.to_string()),
+                    );
                     // #577: a successful `Brief` is this worker's typed result. Captured HERE
                     // because the value never reaches the transcript: `tool_output` keeps
                     // `Outcome::Ok { data }` only as `ToolOutput::outcome`, and
@@ -6100,6 +6103,36 @@ impl Agent {
         if !crate::verify::pregate_runs(settings, used) {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
+        }
+        // #600: the ORIGINAL task statement — the first real user turn of the run, not the most
+        // recent one. On a long run the latest ask is a sub-goal ("the sudoers file was missing");
+        // what must be satisfied is what the run was OPENED with. A run that fixed the real bug but
+        // never stood up the service the task named belongs here.
+        let task = messages
+            .iter()
+            .filter(|message| message.is_user_turn() && !message.is_meta())
+            .map(|message| message.user_text().into_owned())
+            .find(|text| !text.trim().is_empty())
+            .map(|text| crate::verify::TaskStatement::from_text(&text))
+            .unwrap_or_default();
+        // The check runs BEFORE the judge and needs no judge: "the endpoint the task named was never
+        // fetched" is a fact about the call log, and a fact must not be outvoted by a probability —
+        // nor skipped merely because no judge is armed.
+        //
+        // It runs on the correction turn too, and MUST: an (A) failure is allowed to re-block
+        // (spec :317 — only (C) is dropped on the retry), and the caller caps the loop at one
+        // correction turn before ending `StopGatePrevented`. If this were skipped when
+        // `blocked_once`, a model that ignored the demand and claimed done again would fall through
+        // to the judge — which can pass on confidence — and end `success` without ever reaching the
+        // end-state the task named. That is precisely the #600 failure.
+        if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
+            emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
+            return Some(StopDecision {
+                axis: verdict.axis,
+                reason: verdict.reason,
+                score: Some(verdict.score),
+                decision: "confirmed",
+            });
         }
         let Some(judge) = &self.verify_judge else {
             return Some(make_unavailable(
@@ -13781,6 +13814,114 @@ mod tests {
         ) -> Option<std::collections::BTreeMap<String, f64>> {
             Some(checks.keys().map(|k| (k.clone(), self.0)).collect())
         }
+    }
+
+    /// #600: a run whose task names a served endpoint must not be allowed to conclude until the
+    /// endpoint was actually fetched — the `configure-git-webserver` failure, where the run fixed
+    /// the real sshd bug, verified *that*, and stopped without ever serving `hello.html`.
+    ///
+    /// The judge here answers "pass" to every axis, so axis (A) via the LLM can never be what
+    /// blocks: any block that fires is the deterministic end-state check, which is the whole point
+    /// (a fact about the call log must not be outvoted by a probability).
+    #[tokio::test]
+    async fn a_task_naming_an_unfetched_endpoint_cannot_end_success() {
+        // A work tool is used (so the pre-gate runs), then the run claims completion. The call
+        // touches the sshd file — the REAL bug it found — but never the endpoint.
+        fn sshd_turn() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: r#"{"file_path":"/etc/ssh/sshd_config"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(sshd_turn())
+                .with_script(end_turn_script("done — sshd now serves the correct config"))
+                // The model ignores the correction and claims done again WITHOUT fetching. The
+                // endpoint is still unexercised, so the second pass blocks too and the turn is
+                // prevented: a run that never reaches the named end-state must not end `success`.
+                .with_script(end_turn_script("done — sshd is fixed")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    confirm: true,
+                    pregate_tools: Vec::new(),
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("Match User deploy")),
+        )
+        // Every axis passes: only the deterministic end-state check can block.
+        .with_verify_judge(Some(Arc::new(FixedJudge(1.0))));
+
+        let run = agent
+            .run_with(task(), None)
+            .await
+            .expect("the run completes");
+
+        // The core assertion of #600: the run MUST NOT be reported as a success.
+        assert_eq!(
+            run.outcome,
+            TurnOutcome::StopGatePrevented,
+            "a task naming an unexercised endpoint must not end success"
+        );
+        assert!(
+            !run.verified,
+            "the turn answered nothing the task asked for, so it cannot be recorded as verified"
+        );
+
+        // Non-vacuity: the gate must actually have reached the model once more — a gate that
+        // silently skipped would also "not be a success".
+        assert_eq!(
+            provider.requests().len(),
+            3,
+            "one tool turn, one claim, one correction turn"
+        );
+        // The correction demand names the gap, so the model can act rather than guess.
+        let correction = provider
+            .requests()
+            .iter()
+            .flat_map(|r| &r.messages)
+            .filter_map(|m| match &m.content[..] {
+                [ContentBlock::Text { text }] if m.role == Role::User && m.is_meta => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .find(|text| text.contains("#600"))
+            .expect("the correction turn must name the failed check");
+        assert!(
+            correction.contains("localhost:8080") && correction.contains("never exercised"),
+            "the demand must name the endpoint and the gap: {correction}"
+        );
+    }
+
+    /// The #600 task statement: an end-state (`http://localhost:8080/hello.html`) the run must
+    /// exercise before it is allowed to conclude. Module-level, not nested in the test, because
+    /// the #578 integrity gate counts a `fn` within five lines below a test attribute as a test
+    /// this change added — nested here it read as a `task` test that never reported a result
+    /// line (job 249352), a false red.
+    fn task() -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Serve http://localhost:8080/hello.html and confirm it loads.".into(),
+            }],
+            is_meta: false,
+        }]
     }
 
     /// A judge transport that never answers — the fail-open path.
