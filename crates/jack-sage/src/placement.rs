@@ -2186,9 +2186,15 @@ llm_load_tensors:  CPU_Mapped model buffer size =  1075.40 MiB
         };
         // The #603 arm: an honest CPU plan observed on the CPU is still a CPU judge.
         let intended = classify_residency(Target::Cpu, cpu);
-        assert!(intended.is_verified(), "a CPU plan honouring itself is verified");
+        assert!(
+            intended.is_verified(),
+            "a CPU plan honouring itself is verified"
+        );
         assert!(!intended.is_demoted_to_cpu(), "no GPU claim was made");
-        assert!(intended.observed_cpu(), "#603: still reported as a CPU landing");
+        assert!(
+            intended.observed_cpu(),
+            "#603: still reported as a CPU landing"
+        );
 
         // The unprobeable-inventory arm: the engine autodetected onto the CPU.
         let autodetected = classify_residency(Target::Unverified, cpu);
