@@ -21438,4 +21438,241 @@ mod tests {
             "a run that never briefed must not inherit the previous run's typed result"
         );
     }
+
+    // --- #600: the freshness classifier `shell_changes_state` ---------------------------------
+    //
+    // It had NO test at main: its only occurrences were its doc comment, its call site and its
+    // definition. It is the freshness rule's boundary, and it is load-bearing in BOTH directions —
+    // a read judged a write makes an honest check look stale (a self-inflicted #600), and a write
+    // judged a read lets a stale citation pass (the defect #600 exists for). Every case below is a
+    // real command line from a Jack run, not a synthetic one.
+
+    #[test]
+    fn read_only_shell_commands_are_not_writes() {
+        let read: &[&str] = &[
+            // The #600 reproduction itself: the research row's own grep.
+            "grep -n archive ops/release.sh",
+            "ls -la src",
+            "cat Cargo.toml",
+            "rg 'fn main' crates/",
+            "head -20 README.md",
+            "wc -l src/lib.rs",
+            "jq '.version' package.json",
+            // The git inspection set — every sub-command the classifier names as a read.
+            "git status",
+            "git log --oneline -3",
+            "git diff HEAD~1",
+            "git show HEAD",
+            "git rev-parse HEAD",
+            "git blame src/main.rs",
+            "git describe --tags",
+            "git ls-files",
+            // Compilers and linters: they write their own target/, never the task's end state.
+            "cargo test -p jack-core",
+            "cargo check",
+            "cargo clippy --all-targets",
+            "cargo build --release",
+            "cargo metadata --no-deps",
+            "pytest -q",
+            "go test ./...",
+            "npm test",
+            "npm run build",
+            // The end-state exercise #600's own criterion is about.
+            "curl -s localhost:8080/hello.html",
+            // Redirections that are NOT file writes: the null device, and a descriptor dup.
+            "cargo test 2>/dev/null",
+            "cargo test >/dev/null",
+            "cargo test > /dev/null",
+            // Wrapper prefixes and `VAR=value` assignments say nothing about writing.
+            "FOO=1 cargo test",
+            "FOO=1 BAR=2 grep -n x src/lib.rs",
+            "sudo grep -rn boot /var/log/syslog",
+            "env FOO=1 ls -la",
+            "time cargo test",
+            // Degenerate inputs: no segment at all, and a segment with no command word.
+            "",
+            "true",
+        ];
+        for &command in read {
+            assert!(
+                !shell_changes_state(command),
+                "a read-only command was classified as a write: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn writing_shell_commands_are_writes() {
+        let write: &[&str] = &[
+            // `>` into a real file, attached and detached, including for an otherwise-read command.
+            "echo hi > out.txt",
+            "cat a.txt >b.txt",
+            "git diff > out.patch",
+            "echo hi >> out.txt",
+            // The explicit write markers the classifier names.
+            "sed -i 's/a/b/' src/lib.rs",
+            "perl -i -pe 's/a/b/' src/lib.rs",
+            "awk -i inplace '{print}' f.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -name '*.rs' -exec rm {} +",
+            "echo x | tee out.txt",
+            // The git sub-commands outside the inspection set.
+            "git commit -m wip",
+            "git checkout main",
+            "git apply fix.patch",
+            "git stash",
+            "cargo fmt",
+            "npm install",
+            "go build -o /tmp/x ./cmd",
+            "rm -rf target",
+            "cp a b",
+            "mkdir -p out",
+            "chmod +x run.sh",
+        ];
+        for &command in write {
+            assert!(
+                shell_changes_state(command),
+                "a state-changing command was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    /// The segment split: one writing segment makes the whole line a write, and an operator inside
+    /// quotes is argument text, never a split point.
+    #[test]
+    fn the_segment_split_respects_quotes_and_a_writing_segment_wins() {
+        // Every segment reads, so the line reads.
+        for command in [
+            "grep x src; ls",
+            "grep x src && ls",
+            "cat Cargo.toml || cat package.json",
+            "find . -name '*.rs' | head",
+            "printf 'a\\nb\\n' | sort | uniq -c",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a line of read-only segments was classified as a write: {command:?}"
+            );
+        }
+        // One reading segment beside one writing segment: the line writes.
+        for command in [
+            "git status && git commit -m x",
+            "cargo test && sed -i 's/a/b/' f.rs",
+            "grep x src; rm -rf target",
+        ] {
+            assert!(
+                shell_changes_state(command),
+                "a writing segment did not make the line a write: {command:?}"
+            );
+        }
+        // A `|`, `||`, `;` or `&` INSIDE a quoted argument is text, not an operator.
+        for command in [
+            "grep -n 'a || b' src/lib.rs",
+            "rg 'x || y' src/",
+            "echo 'a; b'",
+            "grep -c 'a&b' f",
+            "git log --grep 'port 8080 | served'",
+        ] {
+            assert_eq!(
+                shell_segments(command).len(),
+                1,
+                "an operator inside quotes must not split: {command:?}"
+            );
+            assert!(
+                !shell_changes_state(command),
+                "a quoted operator turned a read into a write: {command:?}"
+            );
+        }
+    }
+
+    /// DOCUMENTED CHARACTERISATION — this row pins today's behaviour; it does NOT approve of it.
+    ///
+    /// `segment_changes_state` ends in `true` for every command it does not recognise, on purpose
+    /// and for the right reason: the expensive mistake is a stale citation passing, not an extra
+    /// steer. The cost is real, though — these commands are all read-only in practice and are
+    /// recorded as WRITES, so each one becomes a freshness boundary and can push an earlier honest
+    /// check stale. That is the self-inflicted-#600 direction, and it costs a run one extra steer.
+    ///
+    /// Asserted rather than left unwritten so widening `SHELL_READERS` has to move this row
+    /// deliberately: if a change makes one of these a read, this row reds and the fix is to move
+    /// that command up into `read_only_shell_commands_are_not_writes`.
+    #[test]
+    fn unrecognised_commands_default_to_write_today_documented_defect() {
+        let unknown_means_write: &[&str] = &[
+            "sed 's/a/b/' src/lib.rs",
+            "awk '{print $1}' src/lib.rs",
+            "python3 -c 'print(1)'",
+            "openssl x509 -in cert.pem -noout -text",
+            "systemctl status nginx",
+            "make test",
+            "cargo nextest run",
+            "go vet ./...",
+        ];
+        for &command in unknown_means_write {
+            assert!(
+                shell_changes_state(command),
+                "the unknown-command default is 'write' at this commit; {command:?} was a read"
+            );
+        }
+    }
+
+    /// DOCUMENTED DEFECT — a descriptor DUP (`2>&1`) is classified as a file write, which the code's
+    /// own comment says it must not be.
+    ///
+    /// The redirection arm is written to skip a descriptor dup: `trimmed.starts_with(">&")` is meant
+    /// to `continue` on `2>&1`. It never gets the chance. [`shell_segments`] splits on `&` BEFORE
+    /// the redirection check runs, so `cargo test 2>&1` becomes the two segments `cargo test 2>` and
+    /// `1`. In the first, the `2>` has no attached target so its target resolves to `""`, which is
+    /// not `/dev/null`, and the segment is judged a write. The `>&` guard is therefore dead code on
+    /// that shape — the one input it was written for.
+    ///
+    /// Why it matters: `2>&1` is how a shell script captures a check's stderr, and #600's own
+    /// acceptance names it read-only. Every `cmd 2>&1` in a run is recorded as a state change, so it
+    /// re-dates the freshness boundary and can invalidate a genuinely fresh citation — #600
+    /// manufactured by its own classifier. A fix is to recognise a trailing `N>` whose next
+    /// character (before the split) is `&`, or to strip descriptor dups before splitting.
+    ///
+    /// Delete this row and move both commands into `read_only_shell_commands_are_not_writes` when
+    /// that is fixed.
+    #[test]
+    fn descriptor_dups_are_mistaken_for_writes_today_defect() {
+        for command in ["cargo test 2>&1", "grep -rn todo src 2>&1", "2>&1"] {
+            assert!(
+                shell_changes_state(command),
+                "DEFECT: {command:?} is a descriptor dup and writes no file"
+            );
+        }
+        // The split is the cause, named so a fix cannot be mistaken for the guard already working.
+        assert_eq!(
+            shell_segments("cargo test 2>&1"),
+            vec!["cargo test 2>".to_string(), "1".to_string()],
+            "the `&` in a descriptor dup is being treated as a command separator"
+        );
+    }
+
+    /// The wiring above the classifier: the non-`Bash` tool default, and the `Bash` hand-off that
+    /// treats an unreadable command line as a write.
+    #[test]
+    fn the_tool_level_default_and_the_bash_hand_off() {
+        assert!(
+            call_changed_state("Edit", &serde_json::json!({ "file_path": "src/lib.rs" })),
+            "an Edit changes state"
+        );
+        assert!(
+            !call_changed_state("Read", &serde_json::json!({ "file_path": "src/lib.rs" })),
+            "a Read does not change state"
+        );
+        assert!(
+            !call_changed_state("Bash", &serde_json::json!({ "command": "cargo test" })),
+            "a reading command decides the `Bash` call"
+        );
+        assert!(
+            call_changed_state("Bash", &serde_json::json!({ "command": "cargo fmt" })),
+            "a writing command decides the `Bash` call"
+        );
+        assert!(
+            call_changed_state("Bash", &serde_json::json!({ "cmd": "cargo test" })),
+            "a `Bash` call whose arguments cannot be read is assumed to write"
+        );
+    }
 }
