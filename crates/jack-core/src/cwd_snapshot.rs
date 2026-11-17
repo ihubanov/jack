@@ -205,7 +205,7 @@ impl Entry {
     /// Whether `self` and `other` describe the same on-disk state.
     ///
     /// One definition, used by [`diff`] and available to a caller that wants to compare entries
-    /// without reimplementing the rule: same kind, same size, same mtime.
+    /// without restating the rule: same kind, same size, same mtime.
     #[must_use]
     pub fn same_state(&self, other: &Entry) -> bool {
         self.kind == other.kind && self.size == other.size && self.mtime == other.mtime
@@ -670,11 +670,16 @@ mod tests {
     /// observation is opt-in, not something every session pays for.
     #[test]
     fn the_flag_defaults_off_when_unset() {
-        assert_eq!(CwdSnapshotSetting::from_value(None), CwdSnapshotSetting::Off);
+        assert_eq!(
+            CwdSnapshotSetting::from_value(None),
+            CwdSnapshotSetting::Off
+        );
         assert!(!CwdSnapshotSetting::from_value(None).is_on());
         assert_eq!(CwdSnapshotSetting::default(), CwdSnapshotSetting::Off);
         // The pre-#604-stage-2 path for every value that is not an explicit yes.
-        for value in ["", "  ", "0", "false", "no", "off", "maybe", "2", "-1", "enabled"] {
+        for value in [
+            "", "  ", "0", "false", "no", "off", "maybe", "2", "-1", "enabled",
+        ] {
             assert_eq!(
                 CwdSnapshotSetting::from_value(Some(value)),
                 CwdSnapshotSetting::Off,
@@ -736,7 +741,10 @@ mod tests {
             );
         }
         assert_eq!(changes.paths().len(), 2, "exactly two reported paths");
-        assert_eq!(changes.notice_line().as_deref(), Some("new: 2 paths (see --debug)"));
+        assert_eq!(
+            changes.notice_line().as_deref(),
+            Some("new: 2 paths (see --debug)")
+        );
         assert!(!changes.is_truncated());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -767,7 +775,10 @@ mod tests {
         set_mtime(&root.join("grows.txt"), grow_mtime);
         // 3. `touched.txt` keeps its bytes and its size; only its mtime moves — the discriminating
         //    case for "an mtime change alone IS reported".
-        set_mtime(&root.join("touched.txt"), original + std::time::Duration::from_secs(60));
+        set_mtime(
+            &root.join("touched.txt"),
+            original + std::time::Duration::from_secs(60),
+        );
 
         let after = Snapshot::walk(&root, &config(&root)).expect("the after walk");
         // The premise of each half, asserted rather than assumed.
@@ -775,13 +786,22 @@ mod tests {
         let size_after = after.get(Path::new("grows.txt")).expect("recorded").size();
         assert!(size_after > size_before, "the size really changed");
         assert_eq!(
-            before.get(Path::new("grows.txt")).expect("recorded").mtime(),
+            before
+                .get(Path::new("grows.txt"))
+                .expect("recorded")
+                .mtime(),
             after.get(Path::new("grows.txt")).expect("recorded").mtime(),
             "the mtime really did not change for `grows.txt`"
         );
         assert_eq!(
-            before.get(Path::new("touched.txt")).expect("recorded").size(),
-            after.get(Path::new("touched.txt")).expect("recorded").size(),
+            before
+                .get(Path::new("touched.txt"))
+                .expect("recorded")
+                .size(),
+            after
+                .get(Path::new("touched.txt"))
+                .expect("recorded")
+                .size(),
             "the size really did not change for `touched.txt`"
         );
 
@@ -796,7 +816,9 @@ mod tests {
             changes.paths()
         );
         assert!(
-            !changes.paths().contains(&Path::new("untouched.txt").to_path_buf()),
+            !changes
+                .paths()
+                .contains(&Path::new("untouched.txt").to_path_buf()),
             "a file nobody wrote to must never be reported"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -1025,7 +1047,11 @@ mod tests {
         // Sorted, by path.
         let mut sorted = first.paths().to_vec();
         sorted.sort();
-        assert_eq!(first.paths(), sorted.as_slice(), "the list is sorted by path");
+        assert_eq!(
+            first.paths(),
+            sorted.as_slice(),
+            "the list is sorted by path"
+        );
         // And the specific order, so a change of ordering rule is caught.
         assert_eq!(
             first.paths(),
