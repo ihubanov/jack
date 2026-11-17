@@ -92,18 +92,24 @@ nothing into the composer.
 
 ## 6. What is graded, and where
 
-**The settle half, over a committed grid.**
-`conformance/fixtures/tui/capture-160x40-u6-fold/005-main-g135ccc6c/` is main's own folded render,
-file-for-file from `tui-parity` job **236967** (pipeline **10095**, sha **135ccc6c**). Its eleven
-sidecars differ across the two recordings only in their `manifest.json` label, which `--diff` reports
-as `CAPTURE DIFF: IDENTICAL`. The manifest records `"window": [160, 40]`, `"mock_tool": "Read"` and the
-step script `paint → type → submit → fold → ctrl-c`.
+**The settle half: no committed grid, so the rule stands on its self-test.**
+`conformance/fixtures/tui/capture-160x40-u6-fold/` is now **README-only**. The grid that used to be
+graded here — `005-main-g135ccc6c/`, main's own folded render from `tui-parity` job **236967**
+(pipeline **10095**, sha **135ccc6c**) — was **removed** by #319's look work, because several of its
+sidecars still draw the retired `⎿` lead-in (`fold.txt` line 4 reads `  ⎿  {"matches":…`) that
+`crates/jack-tui/src/tool_render.rs` no longer emits since #319 replaced it with `↳`. A committed grid
+showing a glyph the tree cannot produce is a false witness, and the rule's `_RAW_LEADS`
+(`conformance/tools/tui_parity_gate.py:1410`) now accepts **both** `  ⎿` and `  ↳` so a re-recorded
+grid either way still judges.
 
-Its `fold.raw.txt` carries the focused call row `▶ read … ✔ ok 0.0s · 2 lines` with the body beneath
-at column 5 — `  ⎿  ` for the first row, five spaces for the continuation — ending in `… +825 chars`.
-So the collapse into `· N lines` is gone and the indent is on screen.
+That leaves the accept arm of `check_folded_block` **derived** from the renderer's own constants
+(`TOOL_RESULT`, `TOOL_RESULT_CONT`, `ROW_SHOW`) rather than observed on a captured grid, while its
+four reject arms — including the MEASURED one over the committed collapsed
+`../capture-160x40-u6/002-main-g3caea861/submit.raw.txt` — still pin what stops a `fold` step that
+sent nothing from going green. The CI witness still calls `check_folded_block` on `fold.raw.txt`; it
+simply has no committed grid to feed it until a `tui-parity` run records one to that shape.
 
-**The rule.** `check_folded_block` (`tui_parity_gate.py:1393`) judges that grid, with its own
+**The rule.** `check_folded_block` (`tui_parity_gate.py:1511`) carries its own
 `--self-test` arms. The CI witness imports the rule rather than re-inlining it, so the shape CI judges
 is the one the self-test exercises — a copy would let the two drift apart while the job stayed green.
 That drift is exactly what the sibling `check_tool_block` (`:1315`) had, and the fix was to call it.

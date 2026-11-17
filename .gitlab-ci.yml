@@ -2395,6 +2395,7 @@ tui-parity:
         - "conformance/tools/tui_parity_words_reply_script.txt"
         - "conformance/tools/tui_parity_fault_script.txt"
         - "conformance/tools/capture_tui.py"
+        - "conformance/tools/tui_screenshot.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
         - "conformance/fixtures/tui/capture-160x40-u6/**/*"
@@ -2418,9 +2419,14 @@ tui-parity:
     # python3 itself is not in the rust image (same reason `hunch-zipapp` installs it); egress
     # runs through the default authenticated proxy. `git` is needed by the gate's clean-repo
     # fixture, not by the build.
-    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv git
+    #
+    # `fonts-dejavu-core` (the DejaVu Sans Mono face) and `pillow` are for the #319 squint-test
+    # renderer at the end of this job. They are installed HERE rather than in a second job so the
+    # images come from the same binary this job builds and captures — a renderer in its own job
+    # would have to re-record the frames and could photograph a different build.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv git fonts-dejavu-core
     - python3 -m venv /tmp/ptyenv
-    - /tmp/ptyenv/bin/pip install --quiet "pyte==0.8.2"
+    - /tmp/ptyenv/bin/pip install --quiet "pyte==0.8.2" pillow
     - cargo build -p jack-cli --features tui
     # Prove the gate discriminates BEFORE scoring the product: pure python, no PTY.
     - /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --self-test
@@ -3567,6 +3573,159 @@ tui-parity:
       rc_dark,why_dark=g.check_speaker_colour(a,"dark");
       assert not rc_dark, "the light frame also passes the DARK table (%s), so the palette axis is decorative" % why_dark;
       print("SPEAKER COLOUR (light) OK: pale band + light accents present, speakers disjoint across", len(a), "painted row(s); the dark table correctly rejects the same frame")'
+    # --- #319 slice 5: the SQUINT TEST. The done-when asks for before/after screenshots on dark
+    # AND light, and until this block nothing in CI produced an image at all (measured before the
+    # slice: `grep -n 'screenshot|\.png' .gitlab-ci.yml` = 0 hits). Every hue verdict above is
+    # made of hex strings; a human still has to be able to LOOK at the thing, which is what these
+    # three PNGs (and the one sheet stacking them) are for.
+    #
+    # WHY HERE. The frames are rendered from the captures THIS job just recorded with the binary
+    # THIS job just built, so the after images cannot drift from the graded capture and cannot
+    # photograph a different build. A renderer in its own job would have to re-record the frames.
+    #
+    # WHAT IS HONEST ABOUT THE BEFORE IMAGE. It is not a screenshot and the caption inside it says
+    # so. The pre-issue-319 reference is `capture-160x40/000-main-gfbbb9593ac/submit.txt`, a
+    # NORMALISED grid: it has no `.raw.txt` sidecar and carries NO colour, because `screen.display`
+    # never held SGR and the attribute sidecar did not exist yet (`fixtures/tui/capture-160x40/
+    # README.md`). So it is rendered with `--attrs` ABSENT, on the dark canvas only, with no
+    # invented colour, and there is no before-light image because the light palette did not exist
+    # before issue 319. BEFORE = dark only; AFTER = dark + light. That is the whole claim.
+    #
+    # The before path is the LITERAL `000-` directory, NOT the `tail -1` selector the slice-diff
+    # arm uses: the newest committed entry is a POST-change look, and picking it would make this
+    # "before" a second "after". This also never writes under that fixtures chain, so it cannot
+    # become the newest fixture and red the diff arm.
+    #
+    # NO `#` AND NO COLON-SPACE ANYWHERE BELOW. These are YAML plain scalars, where ` #` opens a
+    # comment and `: ` opens a mapping; either would silently truncate a caption or a payload.
+    # Prove the renderer discriminates before trusting it to render the product (pure python, no
+    # PTY, no capture, no network).
+    - /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py --self-test
+    - >-
+      /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
+      --grid conformance/fixtures/tui/capture-160x40/000-main-gfbbb9593ac/submit.txt
+      --out artifacts/squint/before-dark.png
+      --cols 160 --rows 40 --theme dark
+      --caption "BEFORE, issue 319 pre-change look, dark. RECONSTRUCTED from the MASKED parity fixture capture-160x40/000-main-gfbbb9593ac/submit.txt, which has no raw grid and no colour, so this is NOT a captured screenshot. The tokens <BANNER> and <HINTS> are drawn as the literal text that fixture carries. There is no light counterpart, because the light palette did not exist before issue 319. No colour is invented here."
+    - >-
+      /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
+      --grid artifacts/tui-capture-160x40/capture/submit.raw.txt
+      --attrs artifacts/tui-capture-160x40/capture/submit.attrs.json
+      --out artifacts/squint/after-dark.png
+      --cols 160 --rows 40 --theme dark
+      --caption "AFTER, issue 319 current look, dark. Captured in CI from the binary this job built (target/debug/jack, script tui_parity_script.txt, 160x40), settled submit frame. Pixels painted from submit.raw.txt and its submit.attrs.json colour sidecar. CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}."
+    - >-
+      /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
+      --grid artifacts/tui-capture-160x40-light/capture/submit.raw.txt
+      --attrs artifacts/tui-capture-160x40-light/capture/submit.attrs.json
+      --out artifacts/squint/after-light.png
+      --cols 160 --rows 40 --theme light
+      --caption "AFTER, issue 319 current look, light. Captured in CI from the same binary under --theme light, settled submit frame. Pixels painted from submit.raw.txt and its submit.attrs.json colour sidecar. CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}."
+    # One sheet, so the squint test is one glance instead of three. Each panel keeps its OWN caption
+    # strip, which is where the provenance lives: a sheet that re-labelled its panels would be a
+    # second, weaker claim about the same pixels.
+    - >-
+      /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
+      --sheet artifacts/squint/squint-test.png
+      --panels artifacts/squint/before-dark.png artifacts/squint/after-dark.png artifacts/squint/after-light.png
+      --theme dark
+      --sheet-caption "issue 319 squint test. Top is the retired pre-change look, reconstructed from a masked fixture with no colour, dark only. Middle and bottom are captures of this job's own build, dark and light. This repo has no committed PNGs, these are CI artifacts only."
+    # THE NON-VACUITY ASSERTIONS. A renderer that wrote a 1x1 blank PNG would satisfy every line
+    # above, and this repo has a history of green jobs that asserted nothing. So each image is
+    # opened and checked on four independent axes: it exists and is non-empty; its pixel size is
+    # exactly pad + cols x cell and pad + caption + rows x cell (recomputed here from the manifest's
+    # own cell metrics, so a font swap cannot smuggle in a wrong geometry); it is not flat; and,
+    # for the two AFTER images, it contains a colour that exists ONLY in the capture's sidecar,
+    # which is what proves the palette reached the pixels instead of being dropped. The BEFORE
+    # image is checked the other way, that every colour in it lies on the canvas-to-default-ink
+    # line, which is what proves no colour was fabricated for a frame that never had any.
+    - |
+      /tmp/ptyenv/bin/python -c 'import json,os,sys
+      sys.path.insert(0,"conformance/tools")
+      import tui_screenshot as t
+      from PIL import Image
+      F="artifacts/squint/before-dark.png"
+      D="artifacts/squint/after-dark.png"
+      L="artifacts/squint/after-light.png"
+      S="artifacts/squint/squint-test.png"
+      def manifest(p):
+          assert os.path.exists(p), "missing screenshot %r" % p
+          assert os.path.getsize(p)>0, "%r is zero bytes" % p
+          assert os.path.exists(p+".json"), "%r has no geometry manifest" % p
+          return json.load(open(p+".json"))
+      def image(p):
+          im=Image.open(p); im.load(); im=im.convert("RGB"); return im
+      def check_frame(p,theme,cols,rows,attrs_path):
+          m=manifest(p); im=image(p); w,h=im.size
+          cw,ch=m["cell"]
+          assert m["kind"]=="frame", "%r manifest kind is %r" % (p,m["kind"])
+          assert m["theme"]==theme, "%r was rendered under %r, expected %r" % (p,m["theme"],theme)
+          assert m["grid"]==[cols,rows], "%r covers a %r grid, expected %r" % (p,m["grid"],[cols,rows])
+          gw,gh=cols*cw,rows*ch
+          assert m["grid_px"]==[gw,gh], "%r grid area is %r, expected %d x %d from cell %dx%d" % (p,m["grid_px"],gw,gh,cw,ch)
+          assert [w,h]==m["size_px"], "%r is %dx%d on disk but its manifest says %r" % (p,w,h,m["size_px"])
+          assert w==2*m["pad"]+gw, "%r is %d px wide, expected 2x pad %d + grid %d" % (p,w,m["pad"],gw)
+          assert h==2*m["pad"]+m["caption_block_px"]+gh, "%r is %d px tall, expected pad + caption %d + grid %d + pad" % (p,h,m["caption_block_px"],gh)
+          assert m["caption_lines"]>=1 and m["caption_block_px"]>ch, "%r has no caption strip, so its provenance is not in the image" % p
+          assert w>gw and h>gh, "%r leaves no room for its frame, so it is not a captioned screenshot" % p
+          colours=t.distinct_colour_count(im)
+          painted=t.painted_pixels(im,t.CANVAS[theme])
+          area=w*h
+          assert colours>1, "%r is a single flat colour (%d distinct), so it shows nothing at all" % (p,colours)
+          assert painted>=2000, "%r painted %d pixel(s) of %d, which is not a rendered grid" % (p,painted,area)
+          palette=[tuple(rgb) for _,rgb in t.colour_histogram(im)]
+          if attrs_path is None:
+              inks=[t.DEFAULT_FG[theme],t.CAPTION_FG[theme]]
+              canvas=t.CANVAS[theme]
+              stray=[]
+              for rgb in palette:
+                  on=False
+                  for ink in inks:
+                      ratios=[(rgb[i]-canvas[i])/float(ink[i]-canvas[i]) for i in range(3) if abs(ink[i]-canvas[i])>8]
+                      if not ratios: continue
+                      if all(-0.02<=r<=1.02 for r in ratios) and max(ratios)-min(ratios)<=0.02:
+                          on=True; break
+                  if not on: stray.append(rgb)
+              assert not stray, "%r carries %d colour(s) that are not a blend of its canvas and the two theme inks, so colour was FABRICATED for a frame that has none, e.g. %r" % (p,len(stray),stray[:4])
+              why="no sidecar colours, every pixel is a canvas-to-ink blend"
+          else:
+              cells=json.load(open(attrs_path))
+              wanted={}
+              for row in cells.values():
+                  for fg,bg in row.values():
+                      for token in (fg,bg):
+                          if token!="default": wanted[token]=wanted.get(token,0)+1
+              assert wanted, "%r has a sidecar with no non-default colour, so the palette cannot be witnessed at all" % attrs_path
+              top=max(wanted.items(),key=lambda kv: kv[1])[0]
+              rgb=(int(top[0:2],16),int(top[2:4],16),int(top[4:6],16))
+              assert rgb in palette, "%r carries no pixel of %r, the most common sidecar colour in %r, so the capture palette never reached the image" % (p,top,attrs_path)
+              why="carries %d cell(s) of sidecar colour %r" % (wanted[top],top)
+          assert os.path.getsize(p+".json")>0, "%r manifest is empty" % p
+          print("SQUINT RENDER OK: %s %dx%d %d bytes, %d colour(s), %d painted px, %s" % (p,w,h,os.path.getsize(p),colours,painted,why))
+          return [w,h]
+      fb=check_frame(F,"dark",160,40,None)
+      fd=check_frame(D,"dark",160,40,"artifacts/tui-capture-160x40/capture/submit.attrs.json")
+      fl=check_frame(L,"light",160,40,"artifacts/tui-capture-160x40-light/capture/submit.attrs.json")
+      ld=json.load(open("artifacts/tui-capture-160x40/capture/manifest.json"))
+      ll=json.load(open("artifacts/tui-capture-160x40-light/capture/manifest.json"))
+      assert ld.get("theme") in (None,"dark"), "the dark arm recorded %r as its theme" % ld.get("theme")
+      assert ll.get("theme")=="light", "the light arm recorded %r as its theme" % ll.get("theme")
+      ms=manifest(S); sm=image(S); sw,sh=sm.size
+      assert ms["kind"]=="sheet", "%r is a %r, not a sheet" % (S,ms["kind"])
+      panels=ms["panels"]
+      assert len(panels)==3, "the sheet stacks %d panel(s), expected the before and both afters" % len(panels)
+      assert [os.path.basename(q["path"]) for q in panels]==["before-dark.png","after-dark.png","after-light.png"], "the sheet stacks %r" % [q["path"] for q in panels]
+      assert [list(q["size_px"]) for q in panels]==[fb,fd,fl], "the sheet panel sizes %r do not match the frames on disk %r" % ([q["size_px"] for q in panels],[fb,fd,fl])
+      widest=max(q["size_px"][0] for q in panels)
+      tall=sum(q["size_px"][1] for q in panels)
+      assert sw==2*ms["pad"]+widest, "%r is %d px wide, expected 2x pad %d + widest panel %d" % (S,sw,ms["pad"],widest)
+      assert sh==2*ms["pad"]+ms["title_block_px"]+tall+ms["gutter_px"]*(len(panels)-1), "%r is %d px tall, expected pad + title %d + panels %d + 2 gutters + pad" % (S,sh,ms["title_block_px"],tall)
+      assert ms["title_lines"]>=1 and ms["title_block_px"]>0, "%r has no title strip" % S
+      scolours=t.distinct_colour_count(sm)
+      spainted=t.painted_pixels(sm,t.CANVAS["dark"])
+      assert scolours>1 and spainted>=2000, "%r is flat (%d colour(s), %d painted px)" % (S,scolours,spainted)
+      print("SQUINT RENDER OK: %s %dx%d %d bytes, %d colour(s), %d painted px, 3 captioned panels stacked" % (S,sw,sh,os.path.getsize(S),scolours,spainted))
+      print("SQUINT SHEET OK: before dark only (no colour existed pre-change), after dark + light; the before caption names itself a reconstruction")'
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
@@ -3587,6 +3746,7 @@ tui-parity:
       - artifacts/tui-capture-u8-quote/
       - artifacts/tui-capture-u8-words/
       - artifacts/tui-capture-80x40-u8-words/
+      - artifacts/squint/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

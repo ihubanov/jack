@@ -42,3 +42,8 @@ conformance/out/
 # `JACK_JUDGE_CAPTURE`/`--debug-file` points inside the tree.
 judge-capture.jsonl
 .jack/debug/
+
+# CI artifacts (captures, rendered PNGs) — produced by the pipeline, never committed. The #319
+# squint images are the exception the whole slice exists for: they are attached to the issue from
+# the job's uploaded artifacts, not checked in here.
+/artifacts/
