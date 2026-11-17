@@ -2836,7 +2836,13 @@ pub(crate) fn resolve_mode(
 
 /// The tool names that MUTATE the workspace (the **edit class**). Used by the `plan` and
 /// `acceptEdits` arms of [`ModeEngine`].
-const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
+///
+/// `NotebookEdit` belongs here because it replaces a cell's source in a `.ipynb` file — it is a
+/// whole-file write in disguise. It was registered (#591) without being named here, so a plan-mode
+/// session could rewrite a notebook while `Write` and `Edit` were refused, and `acceptEdits` would
+/// still prompt for it. The appending order matches `READ_ONLY_WRITE_TOOLS`
+/// (`jack_core::agents`) and `WRITE_TOOLS` (`jack_core::read_budget`), which already list it.
+const EDIT_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 
 /// The registered plan-exit tool (#263 / T-43). Under `plan` this tool's call is the plan
 /// **approval** path: the engine asks instead of denying, and a human answer of "approve" latches
@@ -3334,6 +3340,38 @@ mod engine_tests {
             tool: EXIT_PLAN_TOOL.into(),
             input: json!({ "plan": "1. read the code 2. write the fix" }),
         }
+    }
+
+    /// #591 — `NotebookEdit` writes a `.ipynb` file, so it is in the edit class: under `plan` the
+    /// same request is refused exactly like `Write`, and `acceptEdits` upgrades an `Ask` on it.
+    /// Both arms are driven by [`EDIT_TOOLS`], so this pins the list membership rather than the
+    /// two arms separately.
+    #[tokio::test]
+    async fn notebook_edit_is_an_edit_tool_in_every_mode_arm() {
+        let (plan_engine, accept_engine) = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_ASK", "NotebookEdit");
+            let accept = engine_from_env(PermissionMode::AcceptEdits, &[]);
+            std::env::remove_var("JACK_PERM_ASK");
+            (engine_from_env(PermissionMode::Plan, &[]), accept)
+        };
+        let req = request("NotebookEdit");
+        // plan refuses it, carrying the plan-block reason (not a rule deny).
+        match plan_engine.evaluate(&req, &ctx()).await {
+            Decision::Deny { reason } => {
+                assert!(
+                    reason.contains("plan"),
+                    "plan refusal must name the plan block: {reason}"
+                );
+            }
+            other => panic!("plan mode must refuse a NotebookEdit, got {other:?}"),
+        }
+        // acceptEdits treats the explicit Ask on it as an edit → Allow.
+        assert_eq!(
+            accept_engine.evaluate(&req, &ctx()).await,
+            Decision::Allow,
+            "acceptEdits must auto-approve an Ask on NotebookEdit (it is an edit tool)"
+        );
     }
 
     /// T-43 acceptance: under `plan`, a mutation is a DENY whose reason names the plan block, the

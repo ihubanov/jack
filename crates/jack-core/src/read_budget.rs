@@ -611,10 +611,30 @@ mod tests {
             input_schema: serde_json::json!({ "type": "object" }),
         };
         assert!(has_write_tool(&[def("Read"), def("Edit")]));
+        // #591: `NotebookEdit` replaces a cell's source, so it is a write — an Explore/Plan child
+        // holding it is not read-only and the budget must account for it as an edit.
+        assert!(has_write_tool(&[def("Read"), def("NotebookEdit")]));
         assert!(
             !has_write_tool(&[def("Read"), def("Grep"), def("Bash")]),
             "an Explore/Plan child cannot edit, so the budget must not refuse its reads"
         );
+    }
+
+    /// #591 — the write class is one list, not per-call-site: every name in [`WRITE_TOOLS`] must
+    /// be recognised as a write, so adding a tool to the constant cannot leave a call site behind.
+    #[test]
+    fn every_write_tool_is_recognised_as_a_write() {
+        for tool in WRITE_TOOLS {
+            let def = ToolDefinition {
+                name: (*tool).into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            };
+            assert!(
+                has_write_tool(&[def]),
+                "{tool} must count as a write for the read budget"
+            );
+        }
     }
 
     #[test]

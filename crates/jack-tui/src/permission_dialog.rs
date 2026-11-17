@@ -80,7 +80,7 @@ impl PermissionDialog {
     /// Build the dialog for `req`, choosing the variant by tool name (spec §5 / §5.1).
     pub fn from_request(req: &PermissionRequest) -> Self {
         match req.tool.as_str() {
-            "Write" | "Edit" | "MultiEdit" => Self::write_like(req),
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => Self::write_like(req),
             "Bash" => Self::bash(req),
             "EnterPlanMode" => Self::plan_enter(req),
             "ExitPlanMode" => Self::plan_exit(req),
@@ -147,8 +147,14 @@ impl PermissionDialog {
     }
 
     /// §5 — the `Write`/`Edit` "create file" dialog.
+    ///
+    /// `NotebookEdit` shares this shape because it writes a file, but its path lives in
+    /// `notebook_path` (#591), so the field is resolved by falling back rather than assumed to be
+    /// `file_path` — otherwise a notebook approval would ask about a file named "".
     fn write_like(req: &PermissionRequest) -> Self {
-        let path = str_field(&req.input, "file_path").unwrap_or_default();
+        let path = str_field(&req.input, "file_path")
+            .or_else(|| str_field(&req.input, "notebook_path"))
+            .unwrap_or_default();
         let basename = Path::new(&path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -412,6 +418,32 @@ mod tests {
             .iter()
             .any(|l| l.trim() == "/tmp/jack-perm-probe.txt"));
         assert!(d.body.iter().any(|l| l.contains("1 hello")));
+    }
+
+    /// #591 — `NotebookEdit` writes a notebook, so its approval is the write-shaped dialog, and
+    /// the path it names lives in `notebook_path` (not `file_path`). Routing it to the write
+    /// dialog without that field would ask the human about a file named "".
+    #[test]
+    fn notebook_edit_dialog_names_the_notebook_path() {
+        let req = PermissionRequest {
+            call_id: "n1".into(),
+            tool: "NotebookEdit".into(),
+            input: json!({
+                "notebook_path": "/tmp/analysis.ipynb",
+                "cell_id": "cell-2",
+                "new_source": "print(1)"
+            }),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.header, "● NotebookEdit(analysis.ipynb)");
+        // The full notebook path is shown, and the basename (not the empty string) in the question.
+        assert!(
+            d.body.iter().any(|l| l.trim() == "/tmp/analysis.ipynb"),
+            "{:?}",
+            d.body
+        );
+        assert_eq!(d.question, "Do you want to create analysis.ipynb?");
     }
 
     #[test]
