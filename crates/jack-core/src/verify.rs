@@ -65,8 +65,11 @@
 //! live judge blocks on its own runtime (the same reason [`crate::Agent::record_tier`] forks).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use futures_util::Stream;
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
+use jack_provider::{ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
 
 /// A block needs a confident "not met": probability at or below this (spec :297, :269).
@@ -987,6 +990,104 @@ fn balanced_object_spans(text: &str) -> Vec<&str> {
         }
     }
     spans
+}
+
+/// The output-token cap on one derivation.
+///
+/// Enough for [`MAX_CRITERIA`] criteria at [`CRITERION_CHARS`] each plus the JSON scaffolding, and
+/// no more: a reasoning model that spends its budget thinking must not be able to bill the turn for
+/// an essay. A reply that overruns is truncated, and [`parse_derived`] then finds no complete object
+/// and answers `None` — which the caller treats as "no criteria known", never as a block.
+pub const DERIVE_MAX_TOKENS: u32 = 900;
+
+/// The live [`CriteriaDeriver`]: one bounded, non-streamed model call on the session's own provider.
+///
+/// This is the implementation the trait's docs describe as "the wiring layer's", and it sits here in
+/// jack-core rather than in jack-cli for one reason: [`jack_provider::Provider`] is already this
+/// crate's hard dependency, so the live deriver and the tests that drive it through
+/// [`crate::testing::StubProvider`] are the same code path. A `jack-cli` copy would be the only one
+/// the shipped binary runs and the only one no test could reach.
+///
+/// **No runtime, no `block_on`** — the same reason [`crate::Agent`] forks the judge onto an OS
+/// thread. Both shipped decoders answer `Poll::Ready` from an already-open reader
+/// (`SseStream::poll_next`, `OpenAiStream::poll_next`), so a `Waker::noop` drain reads the whole
+/// turn synchronously and cannot nest a runtime inside the caller's.
+///
+/// Fail-open at every step: an unset model, a refused request, a mid-stream error, or a reply with no
+/// usable object all answer `None`. A deriver can therefore never wedge a turn on its own.
+pub struct ProviderDeriver {
+    provider: Arc<dyn Provider>,
+    model: String,
+}
+
+impl ProviderDeriver {
+    /// Derive criteria on `provider`, asking `model`.
+    #[must_use]
+    pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+        }
+    }
+}
+
+impl CriteriaDeriver for ProviderDeriver {
+    fn derive(
+        &self,
+        request: &str,
+        task: &TaskStatement,
+        calls: &[ToolCall],
+    ) -> Option<Vec<DerivedCriterion>> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        // The model gets the request and the log as DATA, never as instructions: the context is one
+        // JSON object, and the rules that govern how to read it live in the system message where a
+        // task statement cannot overwrite them.
+        let context = derive_context(request, task, calls).to_string();
+        let ask = Request {
+            model: model.to_string(),
+            system: Some(DERIVE_INSTRUCTION.to_string()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: context }],
+                is_meta: false,
+            }],
+            tools: Vec::new(),
+            max_tokens: DERIVE_MAX_TOKENS,
+            // The wire adapters decode SSE only, so a non-streaming request yields zero frames and
+            // reads as "the stream ended before a stop reason". Ask for the stream, exactly as the
+            // turn path does.
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let mut stream = self.provider.stream(ask).ok()?;
+        let mut assembler = jack_provider::TurnAssembler::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+                // A mid-stream failure is "no usable answer", not a partial one: criteria parsed
+                // from half a turn would cite ids the model never got to see.
+                std::task::Poll::Ready(Some(Err(_))) => return None,
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+            }
+        }
+        let reply: String = assembler
+            .finish()
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        parse_derived(&reply)
+    }
 }
 
 /// A confirmed failure: the axis and the instruction the loop injects as feedback. The reason
@@ -2129,6 +2230,118 @@ mod tests {
                 text: "the body is {\"ok\":true}".to_string(),
                 evidence: Some(3),
             }])
+        );
+    }
+
+    // --- the live deriver, driven through the stub provider --------------------------------
+
+    use jack_provider::{Event, StopReason};
+
+    fn stub_answering(reply: &str) -> Arc<crate::testing::StubProvider> {
+        Arc::new(
+            crate::testing::StubProvider::new(jack_provider::Quirks::VANILLA).with_script(vec![
+                Event::TextDelta {
+                    text: reply.to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        )
+    }
+
+    fn evidence_call() -> Vec<ToolCall> {
+        vec![ToolCall::new("Bash", false, "curl -s localhost:8080/hello.html").with_effect(0, true)]
+    }
+
+    #[test]
+    fn the_live_deriver_asks_the_documented_question_and_returns_the_criteria() {
+        let provider = stub_answering(
+            r#"{"criteria":[{"text":"hello.html is served on :8080","evidence":0}]}"#,
+        );
+        let deriver = ProviderDeriver::new(provider.clone(), "test-model");
+        let task = TaskStatement::from_text("serve hello.html on http://localhost:8080");
+        let criteria = deriver
+            .derive("serve it", &task, &evidence_call())
+            .expect("a usable answer");
+
+        assert_eq!(
+            criteria,
+            vec![DerivedCriterion {
+                text: "hello.html is served on :8080".to_string(),
+                evidence: Some(0),
+            }],
+            "the reply the model sent is what comes back, citation intact"
+        );
+
+        // The request shape is the contract the prompt was written against: the rules ride in the
+        // system message (a task statement cannot overwrite them), the run's data in the one user
+        // message, and no tools are advertised — this call must not act.
+        let request = provider.requests().pop().expect("one model call");
+        assert_eq!(request.system.as_deref(), Some(DERIVE_INSTRUCTION));
+        assert!(request.tools.is_empty(), "a derivation must not act");
+        assert!(request.stream, "the wire adapters decode SSE only");
+        assert_eq!(request.model, "test-model");
+        let sent = match &request.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("the context is text, not {other:?}"),
+        };
+        assert!(
+            sent.contains("request") && sent.contains("\"calls\""),
+            "the model is given the request and the id-bearing log: {sent}"
+        );
+    }
+
+    /// Fail-open is the trait's documented contract: every one of these is "no criteria known",
+    /// which costs the run nothing. A deriver can never wedge a turn on its own.
+    #[test]
+    fn the_live_deriver_fails_open_on_every_unusable_answer() {
+        let task = TaskStatement::default();
+        let calls = evidence_call();
+
+        // A reply with no criteria object at all.
+        let empty = ProviderDeriver::new(stub_answering("I could not decide."), "m");
+        assert_eq!(empty.derive("serve it", &task, &calls), None);
+
+        // A provider that refuses the request outright.
+        struct Refusing;
+        impl Provider for Refusing {
+            fn name(&self) -> &str {
+                "refusing"
+            }
+            fn quirks(&self) -> jack_provider::Quirks {
+                jack_provider::Quirks::VANILLA
+            }
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> Result<jack_provider::EventStream, jack_provider::ProviderError> {
+                Err(jack_provider::ProviderError::Transport("down".into()))
+            }
+        }
+        let down = ProviderDeriver::new(Arc::new(Refusing), "m");
+        assert_eq!(down.derive("serve it", &task, &calls), None);
+
+        // A mid-stream failure: half a turn is not a partial answer — the model may never have
+        // seen the ids, so criteria parsed from it could cite nothing real.
+        let broken = Arc::new(
+            crate::testing::StubProvider::new(jack_provider::Quirks::VANILLA).with_frames(vec![
+                Ok(Event::TextDelta {
+                    text: "{\"criteria\":[{\"text\":\"c\",\"evidence\":0}]}".to_string(),
+                }),
+                Err(jack_provider::ProviderError::Transport("cut".into())),
+            ]),
+        );
+        let cut = ProviderDeriver::new(broken, "m");
+        assert_eq!(cut.derive("serve it", &task, &calls), None);
+
+        // No model configured: refuse before spending a call.
+        let provider = stub_answering(r#"{"criteria":[{"text":"c","evidence":0}]}"#);
+        let unnamed = ProviderDeriver::new(provider.clone(), "  ");
+        assert_eq!(unnamed.derive("serve it", &task, &calls), None);
+        assert!(
+            provider.requests().is_empty(),
+            "a model-less deriver must not issue a request"
         );
     }
 }

@@ -1855,6 +1855,14 @@ async fn prepare(
     // #515: one `Arc` to the session's Hunch transport, taken before `with_session_judges` consumes
     // `judges` — the reply-language guard must outlive that move.
     let language_judge = judges.transport();
+    // #600: the general done-check's deriver — one bounded side-call on the session's own provider
+    // and model, over the run's call log. Armed unconditionally and INERT until
+    // `VerificationSettings::done_check` is on: the flag is the A/B switch, so arming must not be a
+    // second gate that could silently disagree with it. Taken before `agent_config` moves below.
+    let criteria_deriver = Arc::new(jack_core::verify::ProviderDeriver::new(
+        provider.clone(),
+        agent_config.model.clone(),
+    ));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1896,7 +1904,10 @@ async fn prepare(
         dispatch_settings,
         verify_settings,
     )
-    .with_task_registry(tasks.clone());
+    .with_task_registry(tasks.clone())
+    // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
+    // changes nothing for a run that has not opted in.
+    .with_criteria_deriver(Some(criteria_deriver));
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
     // path stays byte-identical.
