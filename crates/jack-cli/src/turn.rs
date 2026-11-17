@@ -1547,6 +1547,27 @@ struct Prepared {
     /// deferred selector, the active-thread tier and the reply-language guard use, so the session
     /// still runs one Hunch child rather than one for this feature.
     cwd_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #604 stage 4: this session's scratch directory, removed when this value drops.
+    ///
+    /// Armed here — not in each driver — because `Prepared` is exactly what a *started* session
+    /// owns, and both drivers (`run_held` and the single `-p` turn) hold it for the run's whole
+    /// lifetime. Placing it in the struct means neither driver has to remember a cleanup call on
+    /// any of its exits: the normal end of the loop, an early `return ExitCode`, and a panic
+    /// unwinding out of the turn all drop this field, and dropping is what removes the tree.
+    ///
+    /// `None`-armed when the flag was off or the scratch dir could not be created: an inert guard
+    /// whose `path()` is `None`, so there is nothing of this session's to remove and nothing is
+    /// guessed at. Holding it unconditionally is what keeps the drivers branch-free.
+    ///
+    /// Not covered, by construction: a hard kill (`SIGKILL`, the OOM killer), the drivers' own
+    /// `std::process::exit` backstops, and power loss — no destructor runs on any of those. The
+    /// `jack_core::scratch` module docs name `jack gc` as the backstop, and this field does not
+    /// claim otherwise.
+    ///
+    /// Named `_scratch` deliberately: the field exists ONLY for its `Drop`, so nothing ever reads
+    /// it, and an unread field is a `dead_code` error under the repo's `clippy -- -D warnings`.
+    /// The underscore is the idiomatic suppression for a drop guard, not a sign it is unused.
+    _scratch: jack_core::scratch::SessionScratchGuard,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -1628,6 +1649,13 @@ async fn prepare(
     if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
         eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
     }
+    // #604 stage 3: arm the removal HERE, the instant the dir can exist, and not only in the
+    // `Prepared` below. `prepare` has early returns of its own AFTER this point (an MCP connect
+    // that fails, a session store that cannot open, the schema gate) — a guard created only in the
+    // returned struct would leak the tree on every one of them. Armed here, dropping it happens on
+    // any return from this function, including the error ones, and the success path hands the same
+    // guard on to `Prepared`, so the drivers keep it for the run's lifetime.
+    let scratch = jack_core::scratch::SessionScratchGuard::from_process();
 
     // The config home is resolved before the tool runners because the teammate bus
     // (`SendMessage`) writes under it (the file inbox, `peering.md` §4).
@@ -2216,6 +2244,11 @@ async fn prepare(
         monitors,
         cwd_observation: None,
         cwd_judge,
+        // #604 stage 4: the guard armed the instant the dir could exist, moved in here so the
+        // drivers hold the removal for the whole run. Moving it (rather than resolving a second
+        // one) is what keeps the arm-then-hand-off a single guard: two guards would remove the
+        // same path twice, which is harmless but would make "armed once" untrue.
+        _scratch: scratch,
     })
 }
 

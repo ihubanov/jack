@@ -9,10 +9,45 @@
 //!
 //! ## Stage scope
 //!
-//! This module is the **stage-1** half only: the resolver and the flag. The move-and-diff step
-//! (snapshot the scratch tree, diff it after the turn, let the Hunch judge decide what to keep,
-//! `jack gc`, worktree cleanup, the `.jack/` relocation) is a later stage and is deliberately
-//! absent here.
+//! This module carries the **stage-1** half — the resolver and the flag — and the **session-end
+//! removal** of that same directory ([`discard`], [`end_session`], [`SessionScratchGuard`]).
+//!
+//! The move-and-diff step (snapshot the scratch tree, diff it after the turn, let the Hunch judge
+//! decide what to keep, `jack gc`, worktree cleanup, the `.jack/` relocation) is a later stage and
+//! is deliberately absent here.
+//!
+//! ## Removal at session end
+//!
+//! The directory is created at session start and removed at session end, by the session's **own**
+//! id — see [`discard`] for what "own" is enforced to mean. The two live drivers (`turn.rs`'s `-p`
+//! path and the interactive host in `jack-cli`) both call [`end_session`] on every return path they
+//! control, so:
+//!
+//! - the normal end of the turn loop,
+//! - the interactive host's quit, and
+//! - an early error return (a failed launch, a provider that cannot resolve, a fatal input event)
+//!
+//! all leave the tree gone. A failure to remove is a **warning on stderr and nothing else**: this
+//! is a housekeeping step, and it must never turn a session that succeeded into one that failed.
+//! [`discard`] is idempotent, so a cleanup that runs twice is not an error and a directory that was
+//! already removed is success.
+//!
+//! **A hard kill is NOT covered, and this module does not pretend otherwise.** `SIGKILL` (or the
+//! kernel's `OOM` killer) ends the process with no handler and no destructor, so nothing in this
+//! process can run — the session leaf stays on disk. The same is true of a driver's own
+//! `std::process::exit` backstops, which deliberately skip destructors (`turn.rs`, the #329 stop
+//! path), and of a power loss.
+//!
+//! The ruled backstop for those residuals is `jack gc`, the sweep that must exist for the general
+//! case anyway (a crash, a `SIGKILL`, a machine that lost power). **That sweep is not in this tree
+//! yet** — it is a later stage of #604, and `jack worktree-gc` (#550) is a different command that
+//! sweeps worktrees, not temp trees. So the honest statement of this stage is: every path this
+//! process can run leaves the tree gone, and a hard kill can leave a leaf on disk until `jack gc`
+//! lands. Nothing here claims the directory is always removed.
+//!
+//! Every signal the process *does* handle runs the guard, and every ordinary return runs it too;
+//! the dir is removed on all of those, and is not guaranteed on the ones no in-process code can
+//! reach.
 //!
 //! ## The recursion this module is built to make impossible
 //!
@@ -209,7 +244,245 @@ pub fn create(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The current process's effective uid as a decimal string, or a stable non-secret substitute.
+/// Remove **one session's own** scratch directory (#604, session end).
+///
+/// This is the enforced half of "Jack does not litter the temp directory": what
+/// [`start_session_from_process`] created, this removes.
+///
+/// ## What "own" is enforced to mean
+///
+/// The directory is addressed by the **session id**, and nothing else is accepted:
+///
+/// - it must be a valid session id ([`crate::session::is_valid_session_id`]), which is a canonical
+///   hyphenated uuid. Anything else is refused **without touching the filesystem**. This is what
+///   makes a glob, a `..`, an absolute path and an empty string unreachable here rather than
+///   filtered: there is no shape a caller can pass that is not exactly one uuid-shaped segment;
+/// - the removed path is then that id resolved the **one** way the layout defines it, through
+///   [`resolve`], off the callers's own uid and project cwd. The caller cannot supply a path, so a
+///   value from user input has no route into this function;
+/// - the leaf is never a parent directory: a uuid has no separator and never ends in `.`/`..`, so
+///   the path this builds is always the session leaf, never `<slug>` or `jack-<uid>`.
+///
+/// ## Symlinks
+///
+/// The leaf is deleted with [`std::fs::remove_dir_all`], which is `unlinkat(2)`-based and does not
+/// follow a symlink for the directory it is given or for any entry it meets — a symlink inside the
+/// tree is deleted as a link, and the directory it points at is untouched. `scanned` is therefore
+/// the only place this function looks at the shape of the tree at all, and it only ever uses
+/// [`std::fs::symlink_metadata`] (never `metadata`), which does not follow links either.
+///
+/// ## Idempotence
+///
+/// A directory that is already gone is **success**, not an error: two cleanup paths can race, and
+/// the second one observing "nothing there" is the outcome it wanted. Missing is checked before any
+/// removal so that this is stated, not merely incidental to how `remove_dir_all` reports `ENOENT`.
+///
+/// The per-uid root and the project slug are deliberately left in place. They may hold another live
+/// session's tree, and this function's contract is that it removes one id and nothing else.
+///
+/// # Errors
+///
+/// [`io::Error`] when the id is not a valid session id ([`io::ErrorKind::InvalidInput`]), or when the
+/// tree exists and cannot be fully removed (a permission, a busy mount, an I/O failure). The caller
+/// is expected to treat any error as a **warning** — see [`end_session`], which is the entry point
+/// the drivers call.
+pub fn discard(root: &Path, uid: &str, project_cwd: &Path, session: &str) -> io::Result<()> {
+    let dir = session_leaf(root, uid, project_cwd, session)?;
+    discard_path(&dir)
+}
+
+/// Resolve one session's leaf, refusing anything but a valid session id.
+///
+/// This is the single door both [`discard`] and [`SessionScratchGuard::new`] go through, so the
+/// "addressed by session id and nothing else" rule cannot be enforced on one entry point and
+/// forgotten on the other. An id that is not uuid-shaped never reaches [`resolve`], which means no
+/// caller — including one a future stage adds — can turn this into a glob, a parent directory, or a
+/// path of its choosing.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] when `session` is not a valid session id.
+fn session_leaf(root: &Path, uid: &str, project_cwd: &Path, session: &str) -> io::Result<PathBuf> {
+    if !crate::session::is_valid_session_id(session) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a session id: {session:?}"),
+        ));
+    }
+    Ok(resolve(root, uid, project_cwd, session))
+}
+
+/// Remove exactly `dir`, tolerating its absence — the path-taking half of [`discard`].
+///
+/// Split out so the removal mechanic is testable against a directory a test owns, and so the
+/// production path has no branch a test cannot reach. Callers outside this module go through
+/// [`discard`], which is what constrains the path to a session id.
+///
+/// # Errors
+///
+/// [`io::Error`] only when the tree is present and cannot be fully removed. Absent is `Ok`.
+pub fn discard_path(dir: &Path) -> io::Result<()> {
+    // Idempotence stated, not inherited: an already-removed dir (or one that was never created —
+    // the flag can be off) is the outcome this function wanted, so it is `Ok`, never `NotFound`.
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    // A leaf that is a symlink or a regular file is NOT the session's directory: it is unlinked
+    // itself and whatever it points at is left alone. This is the one place a hostile or accidental
+    // symlink at the leaf could have sent the removal somewhere else, and taking the link's own
+    // `symlink_metadata` (never `metadata`) is what closes it. `remove_dir_all` alone would also
+    // refuse or unlink rather than recurse, but stating it here means the guarantee does not depend
+    // on the standard library's implementation choice for that input.
+    if !meta.is_dir() {
+        return std::fs::remove_file(dir);
+    }
+    // `remove_dir_all` walks with `unlinkat(2)` and does not follow symlinks it meets inside the
+    // tree: a link entry is deleted as a link, never traversed.
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        // A concurrent cleanup won the race between the check above and this call: the postcondition
+        // — "the dir is gone" — holds, so this is success. Reported as such rather than as a warning
+        // the operator would read as litter still on disk.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// This process's session scratch directory, removed when the value is dropped (#604).
+///
+/// The drivers hold this for the session's lifetime, so the cleanup runs on **every** return path —
+/// the normal end of the turn loop, a quit, and an early `return ExitCode` — without each path
+/// having to remember to call something. It is also why the drivers need not enumerate their own
+/// exits: a `Drop` is not a place a future arm can forget.
+///
+/// The value is cheap to hold: it captures the temp root, uid and session id at construction and
+/// resolves the path once, from those, so a later environment mutation (`TMPDIR` is repointed at
+/// this very directory at session start) cannot change what gets removed.
+///
+/// **What this does NOT cover, by construction:** a hard kill. `Drop` does not run on `SIGKILL`, on
+/// the drivers' own `std::process::exit` backstops, or on a power loss — see the module docs, which
+/// name `jack gc` as the backstop for those residuals rather than claiming the dir always goes.
+///
+/// The removal is silent on success and **never panics and never propagates an error**: a failing
+/// `Drop` has no caller to return to, so a problem is reported as a warning line naming the path,
+/// exactly as [`end_session`] does. A housekeeping failure must not be able to fail a session.
+#[derive(Debug)]
+pub struct SessionScratchGuard {
+    /// `None` once the directory has been claimed by [`SessionScratchGuard::release`] or removed by
+    /// `Drop` — so the removal is attempted exactly once, by whichever happens first.
+    dir: Option<PathBuf>,
+}
+
+impl SessionScratchGuard {
+    /// Arm the guard for one session. The directory is resolved from the session's **id** (see
+    /// [`discard`]) and is not touched until the guard is dropped or released.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when `session` is not a valid session id — the same door [`discard`] enforces.
+    pub fn new(
+        root: &Path,
+        uid: &str,
+        project_cwd: &Path,
+        session: &str,
+    ) -> io::Result<SessionScratchGuard> {
+        Ok(SessionScratchGuard {
+            dir: Some(session_leaf(root, uid, project_cwd, session)?),
+        })
+    }
+
+    /// The directory this guard will remove.
+    ///
+    /// `None` once the guard has been released or has already run, so a caller can tell "still
+    /// armed" from "already cleaned".
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// Arm a guard for **this process's** session scratch dir — the drivers' constructor.
+    ///
+    /// The path is taken from the value [`start_session_from_process`] published, not from a
+    /// caller-supplied argument and not from a re-resolution. That is what makes it impossible for a
+    /// driver to name a different directory than the one that was created: there is exactly one
+    /// published path per process, it was resolved from a validated session id, and this constructor
+    /// cannot be handed anything else.
+    ///
+    /// `None` when no session resolved a scratch dir — the flag was off, or this is an embedder that
+    /// never called [`start_session_from_process`]. A `None` guard is the correct outcome there:
+    /// there is nothing to remove, so it is returned as an inert guard rather than as `None`, and
+    /// the driver holds it with a plain `let _scratch = …` and never branches.
+    #[must_use]
+    pub fn from_process() -> SessionScratchGuard {
+        SessionScratchGuard {
+            dir: session_scratch(),
+        }
+    }
+
+    /// Remove the directory NOW and disarm the guard, reporting the outcome.
+    ///
+    /// A driver that wants the removal to happen at a point it chooses — before it prints a summary,
+    /// say — calls this; the later `Drop` then finds nothing armed and does nothing. Idempotent, so
+    /// the "already released" and "already removed" cases are both `Ok(())`.
+    ///
+    /// # Errors
+    ///
+    /// As [`discard_path`]: only a present-and-unremovable tree.
+    pub fn release(&mut self) -> io::Result<()> {
+        let Some(dir) = self.dir.take() else {
+            return Ok(());
+        };
+        discard_path(&dir)
+    }
+}
+
+impl Drop for SessionScratchGuard {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        if let Err(err) = discard_path(&dir) {
+            // stderr, not an error return: there is no caller to return to, and this step is
+            // housekeeping. Naming the path is what lets an operator clear it by hand, or name it
+            // to `jack gc`.
+            eprintln!(
+                "warning: #604: could not remove the session scratch dir {}: {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// Remove this session's scratch directory, if this process resolved one — the drivers' call.
+///
+/// Reads the value [`start_session_from_process`] published, so the drivers do not have to thread a
+/// path through their signatures, and cannot disagree with the directory that was actually created.
+///
+/// Returns the path that was removed, so a caller can log or assert it; `None` when no session
+/// resolved a scratch dir (the flag was off, or this is an embedder that never called
+/// [`start_session_from_process`]) — a no-op, not a failure.
+///
+/// **Idempotent**: the `OnceLock` is left armed, so a second call re-attempts a removal that is
+/// already a success. That is deliberate — one process, one session (see [`CAPTURED_ROOT`]) — and
+/// it means a driver that cleans up on an early error path and again on its normal return needs no
+/// "have I already done this" flag of its own.
+///
+/// A failure is **printed as a warning and swallowed**, never returned: cleanup must not be able to
+/// turn a successful session into a failed one. That is the whole contract of this entry point, and
+/// it is why it answers `Option<PathBuf>` (what it cleaned) rather than a `Result`.
+pub fn end_session() -> Option<PathBuf> {
+    let dir = session_scratch()?;
+    if let Err(err) = discard_path(&dir) {
+        eprintln!(
+            "warning: #604: could not remove the session scratch dir {}: {err}",
+            dir.display()
+        );
+    }
+    Some(dir)
+}
+
 ///
 /// **No dependency is added for this.** `/proc/self/status` carries `Uid:` on Linux; elsewhere the
 /// uid comes from the metadata of a file this process just created in `temp_root`, via
@@ -754,6 +1027,205 @@ mod tests {
         }
         // Calling it twice is not an error: "on demand" means every caller may ask.
         create(&dir).expect("creating an existing tree is not an error");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- removal at session end ----
+
+    /// Removing a session's own tree leaves its siblings, the slug, and the per-uid root alone.
+    ///
+    /// This is the property that makes "identified by the session id" worth anything: the walk up
+    /// the layout stops at the leaf, so a second live session in the same project keeps its files.
+    #[test]
+    fn discard_removes_only_the_named_session_and_leaves_siblings() {
+        let root = scratch_root("discard-scope");
+        let proj = Path::new("/work/alpha");
+        let other = "11111111-1111-4111-8111-111111111111";
+        let mine = resolve(&root, "1000", proj, SESSION);
+        let theirs = resolve(&root, "1000", proj, other);
+        create(&mine).expect("my tree");
+        create(&theirs).expect("the sibling tree");
+        std::fs::write(mine.join("mine.txt"), b"x").expect("a file in my tree");
+        std::fs::write(theirs.join("theirs.txt"), b"y").expect("a file in the sibling's tree");
+
+        discard(&root, "1000", proj, SESSION).expect("discarding my own tree succeeds");
+
+        assert!(!mine.exists(), "the named session's tree must be gone");
+        assert!(theirs.is_dir(), "a sibling session's tree must survive");
+        assert!(
+            theirs.join("theirs.txt").is_file(),
+            "a sibling session's files must survive"
+        );
+        // Nothing above the leaf was removed: the slug dir and the uid root both remain.
+        let slug = mine.parent().expect("the slug dir");
+        assert!(slug.is_dir(), "the project slug dir must survive");
+        let uid_root = slug.parent().expect("the uid root");
+        assert!(uid_root.is_dir(), "the per-uid root must survive");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A tree that is already gone is SUCCESS — the requirement that cleanup is idempotent.
+    #[test]
+    fn discarding_an_already_absent_tree_is_success() {
+        let root = scratch_root("discard-twice");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        create(&dir).expect("the tree");
+        discard(&root, "1000", proj, SESSION).expect("the first removal");
+        assert!(!dir.exists());
+        // Second call: exactly the "already removed" state a racing cleanup finds.
+        discard(&root, "1000", proj, SESSION)
+            .expect("an already-absent tree must be success, not an error");
+        // And a session that was NEVER created is the same outcome (the flag can be off).
+        discard(&root, "1000", proj, "22222222-2222-4222-8222-222222222222")
+            .expect("a never-created tree must be success, not an error");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Anything that is not one canonical session id is refused without touching the filesystem.
+    ///
+    /// The cases are the ones the issue names: a glob, a traversal, an absolute path, an empty
+    /// string. Each must be a hard refusal, and — the load-bearing half — nothing may be removed,
+    /// so the test keeps a file next to the tree and asserts it survives each attempt.
+    #[test]
+    fn discard_refuses_anything_but_one_session_id() {
+        let root = scratch_root("discard-door");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        create(&dir).expect("the tree");
+        let canary = dir.join("canary.txt");
+        std::fs::write(&canary, b"alive").expect("the canary");
+
+        for bad in [
+            "",
+            "*",
+            "..",
+            "../..",
+            "/etc",
+            "../../../",
+            "87654321-4321-4321-8321",
+            "87654321432143218321210987654321",
+            "87654321-4321-4321-8321-21098765432z",
+            "87654321-4321-4321-8321-210987654321/..",
+        ] {
+            let err = discard(&root, "1000", proj, bad)
+                .expect_err(&format!("`{bad}` must be refused as a session id"));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "`{bad}` must be refused as InvalidInput, got {err:?}"
+            );
+            assert!(
+                canary.is_file(),
+                "a refused id must not remove anything (`{bad}` removed the canary)"
+            );
+        }
+        assert!(dir.is_dir(), "the real session tree must survive refusals");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The guard removes the tree when it drops, and reports nothing on success.
+    #[test]
+    fn the_guard_removes_its_tree_on_drop() {
+        let root = scratch_root("guard-drop");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        create(&dir).expect("the tree");
+        std::fs::write(dir.join("payload"), b"x").expect("content");
+        {
+            let guard = SessionScratchGuard::new(&root, "1000", proj, SESSION).expect("armed");
+            assert_eq!(
+                guard.path(),
+                Some(dir.as_path()),
+                "the guard names the leaf"
+            );
+            assert!(dir.is_dir(), "arming must not remove anything");
+        }
+        assert!(
+            !dir.exists(),
+            "dropping the guard must remove the session tree"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `release` removes early and is idempotent; the later `Drop` then does nothing.
+    #[test]
+    fn release_removes_now_and_a_second_release_is_success() {
+        let root = scratch_root("guard-release");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        create(&dir).expect("the tree");
+        let mut guard = SessionScratchGuard::new(&root, "1000", proj, SESSION).expect("armed");
+        guard.release().expect("the early removal succeeds");
+        assert!(!dir.exists(), "release must remove the tree");
+        assert_eq!(guard.path(), None, "a released guard is disarmed");
+        guard
+            .release()
+            .expect("releasing a disarmed guard must be success");
+        drop(guard); // The Drop now finds nothing armed: no second attempt, no warning.
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A symlink inside the tree is unlinked as a link; its target is untouched.
+    ///
+    /// This is the "do not follow symlinks out of the scratch dir" requirement, made checkable: the
+    /// 0700 leaf plus `remove_dir_all`'s unlink-based walk are what deliver it, and a change to
+    /// either would show up here as a deleted target.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_tree_is_not_followed_out() {
+        let root = scratch_root("symlink");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        create(&dir).expect("the tree");
+        // The target sits OUTSIDE the session tree, and holds a file we must not lose.
+        let outside = root.join("outside-target");
+        std::fs::create_dir_all(&outside).expect("the outside target");
+        let treasure = outside.join("treasure.txt");
+        std::fs::write(&treasure, b"keep me").expect("the outside file");
+        std::os::unix::fs::symlink(&outside, dir.join("escape-link")).expect("the symlink");
+
+        discard(&root, "1000", proj, SESSION).expect("discard succeeds");
+
+        assert!(!dir.exists(), "the session tree must be gone");
+        assert!(
+            treasure.is_file(),
+            "the symlink must be unlinked, never followed out of the tree"
+        );
+        assert_eq!(
+            std::fs::read(&treasure).expect("the outside file is still readable"),
+            b"keep me"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A symlink AT the leaf is unlinked itself; the directory it points at survives.
+    ///
+    /// Distinct from the case above and the more dangerous one: here the removal's own argument is
+    /// the link, so following it would delete an unrelated directory wholesale.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_leaf_is_unlinked_not_traversed() {
+        let root = scratch_root("symlink-leaf");
+        let proj = Path::new("/work/alpha");
+        let dir = resolve(&root, "1000", proj, SESSION);
+        // The real victim: a directory that is NOT this session's scratch tree.
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).expect("the victim dir");
+        let treasure = victim.join("treasure.txt");
+        std::fs::write(&treasure, b"keep me").expect("the victim's file");
+        // Put the link exactly where the session leaf belongs.
+        std::fs::create_dir_all(dir.parent().expect("the slug dir")).expect("the parent chain");
+        std::os::unix::fs::symlink(&victim, &dir).expect("the leaf symlink");
+
+        discard(&root, "1000", proj, SESSION).expect("discard succeeds");
+
+        assert!(
+            std::fs::symlink_metadata(&dir).is_err(),
+            "the leaf symlink itself must be gone"
+        );
+        assert!(victim.is_dir(), "the symlink target must NOT be removed");
+        assert!(treasure.is_file(), "the target's contents must survive");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
