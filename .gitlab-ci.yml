@@ -436,6 +436,22 @@ lint-gates:
     - echo "=== ci-shape-parity (#602) ==="
     - python3 --version
     - python3 conformance/gates/ci-shape-parity/check.py --self-test
+    #
+    # #603 — the cgroup-scope gate. It asks whether the managed SAGE node is in its OWN scope
+    # (`jack-sage-node-<16 hex>.scope`), whether the KERNEL agrees with the sentinel's claim, and
+    # whether that scope carries a real `MemoryMax`. Only `--self-test` runs here, deliberately:
+    # the live checks read `/proc/<pid>/cgroup` and `systemctl --user show` for a node that does
+    # not exist on a runner, and a container has no user systemd manager to ask. So CI grades the
+    # gate's LOGIC — that the positive fixture passes and each of the seven seeded violations
+    # (attacher scope, a 5 G cap, a missing cap, `scope: null`, no `scope` field, a sentinel that
+    # disagrees with the kernel, a dead node) goes RED for its OWN reason — never a live placement.
+    # That split is stated in the script's header, so a green here cannot be read as one.
+    #
+    # It must be NAMED to run at all: the `gate-wiring` step above enumerates `ops/*gate*.sh` and
+    # reds on any gate nothing executes. Unconditional for this job's standing reason — a gate
+    # wired only to its own paths is one narrowed `changes:` rule away from going silent.
+    - echo "=== sage-node-scope-gate (#603) ==="
+    - bash ops/sage-node-scope-gate.sh --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the

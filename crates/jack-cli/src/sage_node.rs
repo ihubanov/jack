@@ -7262,9 +7262,11 @@ fn spawn_and_wait(
                 "jack: starting the SAGE node in THIS session's cgroup: {NODE_SCOPE_DISABLE_ENV} is set, so #603's own-scope isolation is OFF and a memory cap on this session can OOM the node"
             )
         } else {
-            format!(
-                "jack: starting the SAGE node in THIS session's cgroup: no systemd-run on PATH (no user systemd manager?), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node"
-            )
+            // `.to_string()` and NOT `format!`: this arm has no interpolation, and
+            // `clippy::useless_format` would RED the `-D warnings` lint rows on a `format!` of a
+            // bare literal. The arm above keeps its `format!` because it really does interpolate
+            // `NODE_SCOPE_DISABLE_ENV`; both arms must still be one type, so both are `String`.
+            "jack: starting the SAGE node in THIS session's cgroup: no systemd-run on PATH (no user systemd manager?), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node".to_string()
         };
         jack_provider::debug::log(&line);
         // Same discipline as `tier_line`: once the TUI owns the screen a new stderr row would
@@ -8191,12 +8193,16 @@ mod tests {
     /// changed per run would leak a new transient unit on every start).
     #[test]
     fn two_installs_on_one_host_get_different_scopes() {
-        let a = node_scope_unit_name(Path::new("/home/op/.jack/sage"));
-        let b = node_scope_unit_name(Path::new("/home/op/.jack-other/sage"));
+        // `/home/u/`, not a real-looking home: the publication scanners
+        // (`ops/publish-gate.sh`, `conformance/gates/ip-fixtures/scan.py`) accept that synthetic
+        // placeholder BY CONSTRUCTION and RED on any other `/home/<name>/` — a tree the lanes
+        // publish cannot carry a plausible local absolute path, even inside a test.
+        let a = node_scope_unit_name(Path::new("/home/u/.jack/sage"));
+        let b = node_scope_unit_name(Path::new("/home/u/.jack-other/sage"));
         assert_ne!(a, b, "distinct data roots must get distinct scope units");
         assert_eq!(
             a,
-            node_scope_unit_name(Path::new("/home/op/.jack/sage")),
+            node_scope_unit_name(Path::new("/home/u/.jack/sage")),
             "the unit name must be stable for one install across runs"
         );
         assert!(
@@ -8204,10 +8210,10 @@ mod tests {
             "the unit must be a .scope under Jack's own prefix, got {a}"
         );
         assert_eq!(
-            node_scope_unit_name(Path::new("/home/op/.jack/sage")),
+            node_scope_unit_name(Path::new("/home/u/.jack/sage")),
             format!(
                 "{NODE_SCOPE_UNIT_PREFIX}-{:016x}.scope",
-                install_id(Path::new("/home/op/.jack/sage"))
+                install_id(Path::new("/home/u/.jack/sage"))
             ),
             "the name must be the prefix plus the install id"
         );
