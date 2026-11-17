@@ -535,7 +535,7 @@ mod tests {
             Path::new("/tmp/jack-604/jack-1000/-work-alpha-beta").join(SESSION),
             "layout must be <root>/jack-<uid>/<project-slug>/<session>"
         );
-        // The slug is the session store's own rule, applied rather than reimplemented.
+        // The slug is the session store's own rule, applied rather than restated here.
         assert_eq!(
             dir.components()
                 .rev()
