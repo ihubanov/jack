@@ -100,7 +100,11 @@ fn announce_recall_degraded(note: Option<&str>, mode: &str) {
         return;
     };
     ANNOUNCED.call_once(|| {
-        let mode = if mode.is_empty() { "unknown lane" } else { mode };
+        let mode = if mode.is_empty() {
+            "unknown lane"
+        } else {
+            mode
+        };
         let line = format!(
             "warning: SAGE recall DEGRADED (via {mode}) — recall is answering without its \
              semantic tier, so an empty result does NOT mean the store is empty. Reason: {reason}"

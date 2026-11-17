@@ -2404,9 +2404,7 @@ fn attach_plan(
             "a SAGE node is answering on Jack's address but its recorded process is gone \
              (a stale sentinel); Jack's node is started only after that foreign address is refused"
         }
-        (true, false, false) => {
-            "the recorded SAGE node process is gone; started a new node"
-        }
+        (true, false, false) => "the recorded SAGE node process is gone; started a new node",
         _ => "no SAGE node was running; started one",
     };
     AttachPlan::Respawn { stale, reason }
@@ -2424,7 +2422,9 @@ fn reap_stale_node(home: &Path, stale: StaleNode, reason: &str) {
     if !SCREEN_OWNED.load(Ordering::Relaxed) {
         eprintln!("SAGE: {reason}");
     }
-    jack_provider::debug::log(&format!("jack-sage-node: respawn after a stale sentinel: {reason}"));
+    jack_provider::debug::log(&format!(
+        "jack-sage-node: respawn after a stale sentinel: {reason}"
+    ));
     if !process_matches(stale.pid, stale.starttime) {
         let _ = std::fs::remove_file(sentinel(home));
         return;
@@ -10049,7 +10049,10 @@ mod tests {
         // `pid_matches == false` is what `process_matches` reports for a mismatched start time.
         match attach_plan(Some(&v), true, false) {
             AttachPlan::Respawn { stale, .. } => {
-                assert_eq!(stale, None, "a stranger holding a recycled pid is not ours to kill");
+                assert_eq!(
+                    stale, None,
+                    "a stranger holding a recycled pid is not ours to kill"
+                );
             }
             AttachPlan::Attach => panic!("a recycled pid must never attach"),
         }
