@@ -730,7 +730,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 prep.cwd_judge.clone(),
                 prompt.to_string(),
                 prep.cwd.clone(),
-                cwd_changes.map(|changes| changes.paths().to_vec()).unwrap_or_default(),
+                cwd_changes
+                    .map(|changes| changes.paths().to_vec())
+                    .unwrap_or_default(),
             )
             .await
             {

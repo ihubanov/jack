@@ -264,7 +264,9 @@ pub fn judge_batch(
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            let p_yes = answers.as_ref().and_then(|a| a.get(&check_id(index)).copied());
+            let p_yes = answers
+                .as_ref()
+                .and_then(|a| a.get(&check_id(index)).copied());
             Vote {
                 path: path.clone(),
                 p_yes,
@@ -664,10 +666,8 @@ mod tests {
 
     /// A temp tree for one test: `(cwd, scratch)`, siblings, so the scratch is never inside the cwd.
     fn tree(tag: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "jack-604-judge-{tag}-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-604-judge-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let cwd = root.join("cwd");
         let scratch = root.join("scratch");
@@ -879,7 +879,10 @@ mod tests {
         );
         assert_eq!(
             report.notice_line(&scratch),
-            Some(format!("moved 1 non-deliverable path(s) -> {}", scratch.display()))
+            Some(format!(
+                "moved 1 non-deliverable path(s) -> {}",
+                scratch.display()
+            ))
         );
     }
 
@@ -964,8 +967,23 @@ mod tests {
             eprintln!("skipping: git is unavailable in this environment");
             return;
         }
-        assert!(git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "tracked.txt"]));
-        assert!(git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]));
+        assert!(git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "add",
+            "tracked.txt"
+        ]));
+        assert!(git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init"
+        ]));
         put(&cwd, "tracked.txt", "modified after the commit");
         assert!(tracked_and_modified(&cwd, Path::new("tracked.txt")));
         assert_eq!(
@@ -1074,6 +1092,9 @@ mod tests {
         assert!(text.starts_with("cwd judge: judged=2 unsure=0 unjudged=0 calls=1"));
         assert!(text.contains("moved: "));
         assert!(text.contains("a.log"));
-        assert!(!text.contains("b.md"), "a deliverable is not reported as moved");
+        assert!(
+            !text.contains("b.md"),
+            "a deliverable is not reported as moved"
+        );
     }
 }
