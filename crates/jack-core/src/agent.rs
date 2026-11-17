@@ -13825,19 +13825,6 @@ mod tests {
     /// (a fact about the call log must not be outvoted by a probability).
     #[tokio::test]
     async fn a_task_naming_an_unfetched_endpoint_cannot_end_success() {
-        // The task states the end-state. Nothing in the run ever touches :8080.
-        fn task() -> Vec<Message> {
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text:
-                        "Set up the git web server and make sure http://localhost:8080/hello.html \
-                           is served."
-                            .into(),
-                }],
-                is_meta: false,
-            }]
-        }
         // A work tool is used (so the pre-gate runs), then the run claims completion. The call
         // touches the sshd file — the REAL bug it found — but never the endpoint.
         fn sshd_turn() -> Vec<Event> {
@@ -13920,6 +13907,21 @@ mod tests {
             correction.contains("localhost:8080") && correction.contains("never exercised"),
             "the demand must name the endpoint and the gap: {correction}"
         );
+    }
+
+    /// The #600 task statement: an end-state (`http://localhost:8080/hello.html`) the run must
+    /// exercise before it is allowed to conclude. Module-level, not nested in the test, because
+    /// the #578 integrity gate counts a `fn` within five lines below a test attribute as a test
+    /// this change added — nested here it read as a `task` test that never reported a result
+    /// line (job 249352), a false red.
+    fn task() -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Serve http://localhost:8080/hello.html and confirm it loads.".into(),
+            }],
+            is_meta: false,
+        }]
     }
 
     /// A judge transport that never answers — the fail-open path.
