@@ -1412,6 +1412,21 @@ async fn prepare(
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    // #604: resolve this session's scratch directory and — with the flag on, which is the default —
+    // repoint this process's `TMPDIR`/`TMP` at it. This is the ONE session-start call: the
+    // interactive host calls the same `jack_core::scratch::start_session_from_process` rather than
+    // inventing its own path. It runs HERE, before any child process can be spawned (MCP servers,
+    // tool calls, sub-agents), because the parent mutation is what covers every inheritor this
+    // stage's explicit spawn plumbing does not reach — a Python helper and a spawned sub-agent get
+    // the right temp dir by inheritance.
+    //
+    // A failure is NOT fatal. The enforcement is containment, not a prerequisite: a session that
+    // cannot create its scratch tree must still run, so it runs without the containment and says so
+    // on the ordinary screen.
+    if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
+        eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
+    }
+
     // The config home is resolved before the tool runners because the teammate bus
     // (`SendMessage`) writes under it (the file inbox, `peering.md` §4).
     let store = SessionStore::from_env(cwd.clone())
@@ -2827,6 +2842,10 @@ impl ToolRunner for McpRunner {
                             background: None,
                             interviewer: None,
                             cancelled: cancel_signal(),
+                            // #604: the same session-start value `PermittedRunner` hands its own
+                            // context, so a built-in MCP call and a built-in tool call in one
+                            // session cannot see different temp dirs.
+                            scratch_tmpdir: jack_core::scratch::session_scratch(),
                         };
                         tool_output(mcp.call(input.clone(), &ctx).await)
                     }
@@ -2852,6 +2871,7 @@ impl ToolRunner for McpRunner {
                 background: None,
                 interviewer: None,
                 cancelled: cancel_signal(),
+                scratch_tmpdir: jack_core::scratch::session_scratch(),
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -2943,6 +2963,11 @@ impl ToolRunner for PermittedRunner {
             background: self.background.get().cloned(),
             interviewer: None,
             cancelled: cancel_signal(),
+            // #604: the session-start resolution, read from the process cell rather than carried on
+            // the runner — the same "not known when the runner is built" shape `background`
+            // handles, but the answer is a plain session fact. A child factory in this process
+            // reads this SAME value, so a sub-agent cannot mint a path under its own session id.
+            scratch_tmpdir: jack_core::scratch::session_scratch(),
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -3949,6 +3974,7 @@ mod engine_tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
     /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
@@ -4257,6 +4283,7 @@ mod tool_result_tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
     /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.

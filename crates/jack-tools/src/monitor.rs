@@ -482,6 +482,10 @@ impl Tool for MonitorTool {
             use std::os::unix::process::CommandExt as _;
             command_builder.process_group(0);
         }
+        // #604: a monitor script is a tool process, so its temp dir is the session's scratch tree.
+        // Same helper `Bash` uses, for the same reason `confinement_from_process` above is shared:
+        // the two must never be able to disagree about what this session runs under.
+        crate::bash::apply_scratch_tmpdir(&mut command_builder, ctx.scratch_tmpdir.as_deref());
         if let Some(spec) = spec.as_ref() {
             if let Err(err) = crate::bash::apply_confinement(&mut command_builder, spec) {
                 return Outcome::error(err);
@@ -940,6 +944,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
 

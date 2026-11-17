@@ -2424,6 +2424,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
 

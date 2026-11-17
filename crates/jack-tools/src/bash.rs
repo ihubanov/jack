@@ -199,6 +199,39 @@ pub(crate) fn sandbox_spec(ctx: &ToolContext) -> SandboxSpec {
     }
 }
 
+/// #604: the child environment variables every tool process is given.
+///
+/// Both are set, not just one: `TMPDIR` is what `std` and most Unix software reads, and `TMP` is
+/// what shell scripts and a good deal of native tooling reads. Setting one and not the other leaves
+/// a documented hole. Kept as one list so no spawn site can set a different pair.
+pub(crate) const SCRATCH_TMPDIR_VARS: [&str; 2] = ["TMPDIR", "TMP"];
+
+/// #604: point a child's `TMPDIR`/`TMP` at `dir`, before `spawn`.
+///
+/// Called at every spawn site in this module — foreground [`run`], background
+/// [`spawn_background`] — and by `Monitor`, so the tools that start a process cannot disagree about
+/// which temp dir a child gets. One helper for the same reason [`confinement_from_process`] exists:
+/// `Bash` and `Monitor` ask the same question and must get the same answer.
+///
+/// The dir comes from [`ToolContext::scratch_tmpdir`], which the **session** resolved once at start
+/// (`jack_core::scratch`, called before anything repoints `TMPDIR`). It is passed in as a value
+/// rather than read from that context here so the helper is total and pure: it cannot consult the
+/// environment, and therefore cannot be the place the nesting bug is reintroduced.
+///
+/// `None` — a test, an embedder that started no session — sets nothing, and the child inherits
+/// whatever `TMPDIR` the parent holds, which keeps every pre-#604 spawn path byte-identical.
+///
+/// This runs **before** [`apply_confinement`] at each site: the confinement hooks only arm on the
+/// `Command` and the env is fixed at exec, so confinement never depends on the env write.
+pub(crate) fn apply_scratch_tmpdir(cmd: &mut Command, dir: Option<&Path>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    for var in SCRATCH_TMPDIR_VARS {
+        cmd.env(var, dir);
+    }
+}
+
 /// Apply confinement to `cmd` and return the **honest** layer report for the tool result.
 ///
 /// The backend is chosen by cfg: the native [`LinuxSandbox`](jack_sandbox::LinuxSandbox) when this
@@ -441,6 +474,7 @@ impl Tool for Bash {
                 &description,
                 &ctx.cwd,
                 &profile_shell(),
+                ctx.scratch_tmpdir.as_deref(),
                 spec.as_ref(),
                 background,
             );
@@ -458,6 +492,7 @@ impl Tool for Bash {
                 Duration::from_millis(timeout_ms),
                 &profile_shell(),
                 ctx.output.clone(),
+                ctx.scratch_tmpdir.as_deref(),
                 spec.as_ref(),
                 ctx.cancelled.clone(),
             ),
@@ -698,6 +733,8 @@ fn spawn_background(
     description: &str,
     cwd: &Path,
     shell: &str,
+    // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
+    scratch_tmpdir: Option<&Path>,
     spec: Option<&SandboxSpec>,
     background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
@@ -739,6 +776,9 @@ fn spawn_background(
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    // #604: the job's temp dir is the session scratch tree too — a background command writes just
+    // as much as a foreground one does.
+    apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
     // Its own process group, so the job's whole tree is addressable when it ends.
     spawn.process_group(0);
     let sandbox_note = match spec {
@@ -832,6 +872,7 @@ fn spawn_background(
     _description: &str,
     _cwd: &Path,
     _shell: &str,
+    _scratch_tmpdir: Option<&Path>,
     _spec: Option<&SandboxSpec>,
     _background: std::sync::Arc<dyn crate::BackgroundShells>,
 ) -> Outcome {
@@ -861,6 +902,8 @@ fn run(
     timeout: Duration,
     shell: &str,
     output: Option<crate::OutputSink>,
+    // #604: the session scratch dir for the child's `TMPDIR`/`TMP`; `None` sets nothing.
+    scratch_tmpdir: Option<&Path>,
     spec: Option<&SandboxSpec>,
     // #480 (note 25663): the owning turn's stop signal. `None` is the whole pre-#480 path.
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -873,6 +916,9 @@ fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // #604: the temp dir an agent's command writes to is the session's scratch tree, set on the
+    // child before the confinement hooks arm below.
+    apply_scratch_tmpdir(&mut spawn, scratch_tmpdir);
     // #396: its own process group, so a timeout or an exit can kill the descendants too — the
     // direct shell is not the only process a `cmd &` line leaves behind.
     #[cfg(unix)]
@@ -1121,6 +1167,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
     /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
@@ -1149,6 +1196,7 @@ mod tests {
             cancelled: Some(std::sync::Arc::new(move || {
                 seen.load(std::sync::atomic::Ordering::SeqCst)
             })),
+            scratch_tmpdir: None,
         };
         let flipper = {
             let flag = std::sync::Arc::clone(&flag);
@@ -1532,6 +1580,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
@@ -1547,6 +1596,60 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    /// #604: a spawned shell actually SEES the session scratch dir as its temp dir.
+    ///
+    /// This is the load-bearing end-to-end check: it goes through the real `Bash` tool, spawns the
+    /// real shell, and reads `$TMPDIR` / `$TMP` back out of it. A resolver test that only compared
+    /// paths would not prove the enforcement reached a child. `scratch_tmpdir` is set directly on
+    /// the context rather than by mutating the process env, so the test cannot race the harness.
+    #[tokio::test]
+    async fn a_spawned_shell_sees_the_scratch_dir_as_its_temp_dir() {
+        let root = std::env::temp_dir().join(format!("jack-604-spawn-{}", std::process::id()));
+        let scratch = root
+            .join("jack-1000")
+            .join("-import-ws")
+            .join("session-604");
+        std::fs::create_dir_all(&scratch).expect("the scratch dir");
+        let ctx = ToolContext {
+            workspace_root: root.clone(),
+            cwd: root.clone(),
+            call_id: "scratch-tmpdir".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: Some(scratch.clone()),
+        };
+        let out = Bash::new()
+            .call(
+                json!({ "command": "printf '%s\\n%s\\n' \"$TMPDIR\" \"$TMP\"" }),
+                &ctx,
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let seen: Vec<&str> = stdout.lines().collect();
+                // `/tmp` may be a symlink (e.g. `/private/tmp`); compare resolved paths.
+                let want = std::fs::canonicalize(&scratch).unwrap_or_else(|_| scratch.clone());
+                for (idx, var) in ["TMPDIR", "TMP"].into_iter().enumerate() {
+                    let got = std::fs::canonicalize(seen.get(idx).copied().unwrap_or_default())
+                        .unwrap_or_default();
+                    assert_eq!(
+                        got, want,
+                        "{var} must point at the session scratch dir; stdout was {stdout:?}"
+                    );
+                }
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1629,6 +1732,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         // A command whose side effect is visible, so "refused" cannot be confused with "ran".
         let marker = dir.join(format!("jack-428-must-not-exist-{}", std::process::id()));
@@ -1695,6 +1799,7 @@ mod tests {
             background: Some(sinks.clone()),
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         (sinks, ctx)
     }
@@ -1712,6 +1817,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         let marker =
             std::env::temp_dir().join(format!("jack-431-must-not-exist-{}", std::process::id()));

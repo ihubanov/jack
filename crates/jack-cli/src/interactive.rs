@@ -742,6 +742,16 @@ pub async fn run_interactive(
         }
     };
 
+    // #604: the ONE session-start resolution, shared with `-p` (`turn::prepare` calls the same
+    // function). It runs here — after `-w` has settled `cwd`, and before the provider, the MCP
+    // connects and any tool call — because the parent mutation is what covers Python helpers and
+    // spawned sub-agents by inheritance, and it must precede every spawn to do that. A failure is
+    // not fatal: the enforcement is containment, so a session that cannot create its scratch tree
+    // still runs, just without it, and says so on the ordinary screen.
+    if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
+        eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
+    }
+
     // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
     //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
     //    full interactive frame it cannot use and then die over it, the error mangled into the
@@ -4969,6 +4979,10 @@ impl ToolRunner for SessionRunner {
             // #480: the turn's stop signal, read from the scope the agent loop opens around this
             // call. A foreground `Bash` polls it and kills its own process group.
             cancelled: crate::turn::cancel_signal(),
+            // #604: the session-start resolution, published once by
+            // `jack_core::scratch::start_session_from_process` and read here — not re-resolved, so a
+            // built-in MCP call and a `Bash` call in the same session cannot disagree.
+            scratch_tmpdir: jack_core::scratch::session_scratch(),
         };
         if let Some(builtin) = &self.builtin {
             if builtin.owns(tool) {

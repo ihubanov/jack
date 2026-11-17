@@ -172,6 +172,19 @@ pub struct ToolContext {
     /// in-flight `git commit && git push` finished and pushed AFTER the lead had stopped it.
     /// `None` keeps every pre-#480 path byte-identical.
     pub cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// #604: this session's scratch directory, or `None` when no session resolved one.
+    ///
+    /// The **session** owns the value: `jack_core::scratch` resolves it once at session start,
+    /// before anything repoints `TMPDIR`, and the caller installs the resolved path here. A tool
+    /// that starts a process sets `TMPDIR`/`TMP` on the child to this path (see
+    /// `bash::apply_scratch_tmpdir`), so the temp dir an agent's shell or monitor script writes
+    /// to is the session's own tree "without the model choosing it" — the operator ruling on #604.
+    ///
+    /// `None` is not an error and not a hole: the session also sets `TMPDIR` on its own process at
+    /// start, so a child inherits the same value even when a caller left this unset. It is `None`
+    /// in tests and in an embedder that never started a session, which keeps every pre-#604 spawn
+    /// path byte-identical.
+    pub scratch_tmpdir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -185,6 +198,7 @@ impl std::fmt::Debug for ToolContext {
             .field("output", &self.output.as_ref().map(|_| "<sink>"))
             .field("background", &self.background.as_ref().map(|_| "<sink>"))
             .field("cancelled", &self.cancelled.as_ref().map(|_| "<signal>"))
+            .field("scratch_tmpdir", &self.scratch_tmpdir)
             .finish()
     }
 }
@@ -660,6 +674,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         }
     }
 
@@ -760,6 +775,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         assert!(ctx.permits_read(&f_ws), "the primary checkout is in scope");
         assert!(
@@ -804,6 +820,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(

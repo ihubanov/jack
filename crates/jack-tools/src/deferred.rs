@@ -1647,6 +1647,7 @@ mod tests {
             background: None,
             interviewer: None,
             cancelled: None,
+            scratch_tmpdir: None,
         };
         let out = tool
             .call(serde_json::json!({ "query": "split a pdf" }), &ctx)
