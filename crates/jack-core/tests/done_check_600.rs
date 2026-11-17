@@ -263,6 +263,19 @@ fn steers(recorder: &Recorder) -> Vec<String> {
         .collect()
 }
 
+/// The `prevented` observations: the axis and the reason the loop refused to conclude a second time.
+/// This is the bound's own record, and nothing before the bound row below read it.
+fn prevented(recorder: &Recorder) -> Vec<(String, String)> {
+    recorder
+        .verdicts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, decision, _)| decision == "prevented")
+        .map(|(axis, _, reason)| (axis.clone(), reason.clone()))
+        .collect()
+}
+
 // --- row 1: a run that verifies only its sub-goal is continued -------------------------------
 
 #[tokio::test]
@@ -512,6 +525,230 @@ async fn a_research_answer_with_no_change_is_not_blocked() {
     assert!(
         meta_feedback(&result.messages).is_empty(),
         "no steer was inserted into a research run"
+    );
+}
+
+// --- row 5: the BOUND — a criterion still unsatisfied at the bound is REPORTED, never passed ---
+
+#[tokio::test]
+async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
+    // Every row above clears after ONE steer, so none of them can tell "the gate steered, then the
+    // criterion was satisfied" from "the gate steers forever, and a run that never satisfies it is
+    // somehow still recorded as done". This row is the only one that keeps the criterion
+    // unsatisfied: the deriver returns the SAME `evidence: None` criterion at every done-claim, so
+    // the second claim cannot clear it.
+    //
+    // The shape it pins is `agent.rs:4047-4086`: the first block sets `blocked_once = true` and
+    // continues; the second returns `TurnOutcome::StopGatePrevented` with `verified: false` after
+    // recording `stop_gate_verdict(axis, "prevented", score, reason)`. The bound is ONE steer, never
+    // a loop — so a text-only run has exactly three model calls and then ends.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            // The steer lands, and the model claims done AGAIN without running the suite.
+            .with_script(text_turn("Done — I am confident the parser bug is fixed.")),
+    );
+    // The same criterion, unsatisfied, both times. The `ScriptedDeriver` repeats its last answer
+    // once the script runs out, so this is the honest shape: nothing in the log ever covers it.
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion("the tests pass", None)])]);
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), deriver.clone(), done_check_settings())
+        .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    // The never-silent-pass invariant, which is the whole point of this row.
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::StopGatePrevented,
+        "a criterion still unsatisfied at the bound is PREVENTED, not passed"
+    );
+    assert!(
+        !result.verified,
+        "a prevented turn is never recorded as verified"
+    );
+
+    // The bound: exactly one steer INSERTED, and the block re-reported at both done-claims. The
+    // count here is two because `emit` records a `block` verdict at each claim, not because two
+    // steers were inserted — `meta_feedback` below is the count of steers, and it is one.
+    let steers = steers(&recorder);
+    assert_eq!(
+        steers.len(),
+        2,
+        "the criterion blocked at both done-claims, and was never silently passed: {steers:?}"
+    );
+    assert_eq!(
+        steers[0], steers[1],
+        "the same criterion, still unverified at the bound: {steers:?}"
+    );
+    assert!(
+        steers[0].contains("the tests pass"),
+        "the steer quotes the criterion it could not verify: {}",
+        steers[0]
+    );
+    let feedback = meta_feedback(&result.messages);
+    assert_eq!(
+        feedback.len(),
+        1,
+        "exactly one steer was inserted into the transcript: {feedback:?}"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        3,
+        "one call for the work, one for the claim, one for the claim after the steer"
+    );
+    assert_eq!(
+        result.turns, 3,
+        "the loop asked three times and then stopped"
+    );
+
+    // The bound is REPORTED: the observer carries a `prevented` verdict on the done-check's axis,
+    // and the reason names the criterion — so the operator can see what was never checked rather
+    // than reading a silent success.
+    let prevented = prevented(&recorder);
+    assert_eq!(
+        prevented.len(),
+        1,
+        "the prevention is reported once, not swallowed: {prevented:?}"
+    );
+    assert_eq!(
+        prevented[0].0, "A",
+        "the prevention rides the verification axis (AXIS_VERIFICATION)"
+    );
+    assert!(
+        prevented[0].1.contains("the tests pass"),
+        "the reported reason names the criterion still unverified: {}",
+        prevented[0].1
+    );
+    assert!(
+        deriver.asked() >= 2,
+        "the criterion was re-derived at the second done-claim (asked {} times)",
+        deriver.asked()
+    );
+}
+
+// --- row 6: a ZERO-TOOL answer — the usability gate row (iv) never reached ---------------------
+//
+// Row 4 above scripts a `Bash` grep, so `used` is NOT empty and the read-only classification is
+// what makes it a read. The genuinely uncovered path is the one with no tool call AT ALL: the model
+// answers in plain text, `used` is empty, `pregate_runs` still returns true (it returns true when
+// `pregate_tools` is empty, which is the shipped default), and `stop_verify` still runs with an
+// empty log. That path is the usability gate — a text-only answer is the most common shape in the
+// product and the cheapest to over-block.
+
+#[tokio::test]
+async fn a_zero_tool_answer_with_no_criteria_concludes_unsteered() {
+    // THE CONTRACT. With no tool call the log is empty, so there is no evidence to cite and nothing
+    // a criterion could be grounded in. The deriver's legitimate answer for a request that names
+    // nothing checkable is `{"criteria":[]}` — [`jack_core::verify::parse_derived`] documents the
+    // empty array as "this request names nothing checkable", not as a failure — and code must then
+    // conclude. Asserted here because no row reached the zero-tool path before this one.
+    let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn(
+        "The gate rejects the archive because it is unsigned; see ops/release.sh:41.",
+    )));
+    let deriver = ScriptedDeriver::scripted(vec![Some(Vec::new())]);
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), deriver.clone(), done_check_settings())
+        .run_with(vec![user(RESEARCH_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    assert!(
+        steers(&recorder).is_empty(),
+        "a zero-tool answer with no criteria must not be steered: {:?}",
+        steers(&recorder)
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the answer concludes on the first turn"
+    );
+    assert!(result.verified, "a gate-passed zero-tool turn is verified");
+    assert!(
+        meta_feedback(&result.messages).is_empty(),
+        "no steer was inserted into a text-only run"
+    );
+    assert_eq!(result.turns, 1, "one model call, no continuation");
+    assert_eq!(provider.requests().len(), 1, "the loop did not ask again");
+    // The zero-tool path really was the one exercised: the deriver was handed an EMPTY call log,
+    // which is what distinguishes this row from row 4 (`…|1calls`).
+    let seen = deriver.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![format!("{RESEARCH_REQUEST}|0calls")],
+        "the deriver ran with no tool call to cite: {seen:?}"
+    );
+}
+
+/// DOCUMENTED DEFECT — this row pins TODAY'S WRONG behaviour on purpose and must be deleted, with
+/// its assertion inverted, when the defect is fixed. It is a characterisation, not a contract.
+///
+/// **The defect.** On a zero-tool answer, `agent.rs:4047` still calls `stop_verify`, and line 6463
+/// still runs the deriver over an EMPTY call log. A criterion the deriver returns with
+/// `evidence: None` therefore becomes `Unverified::NoEvidence`, which blocks — and because a
+/// text-only task has no call the model could ever add evidence from, the run cannot satisfy it.
+/// The first claim is steered and the second is `StopGatePrevented`. Row 4's `Some(0)` citation is
+/// what saved it from this: with a `Bash` grep in the log the criterion HAS evidence, and it is
+/// preserved by the read-only classification. The empty log inverts the outcome entirely.
+///
+/// **Why this is not merely conservative.** A block on a criterion nobody could ground is not the
+/// safe direction of #600's rule; it is the over-blocking failure row (iv) exists to forbid. The
+/// live `ProviderDeriver` is asked to return `null` when "no call in the log shows" a criterion,
+/// which on a zero-tool answer is every criterion — so a model answering §600's own research shape
+/// in prose is steered into a check it has no means to run, and if it does not invent one the run
+/// ends unverified.
+///
+/// **The fix this row is waiting for** is NOT written here (this MR changes no production code, by
+/// instruction). It is one of: skip the done-check when `used` is empty, or treat `NoEvidence` with
+/// an empty log as "not checkable here" rather than as a failure. Either makes this row's assertion
+/// `EndTurn` / `!steered`, and the row should then move up into
+/// `a_zero_tool_answer_with_no_criteria_concludes_unsteered`.
+#[tokio::test]
+async fn a_zero_tool_answer_with_an_uncitable_criterion_blocks_today_defect() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn(
+                "The gate rejects the archive because it is unsigned.",
+            ))
+            // The steer lands, and the model answers again — still with no tool call, because a
+            // text-only task gives it nothing to call.
+            .with_script(text_turn(
+                "It is unsigned, so the gate rejects it. I cannot show you a command for that.",
+            )),
+    );
+    // The deriver asks for a citation it can never get, and repeats the answer at the bound.
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "the reason the gate rejects the archive is stated and cites the code",
+        None,
+    )])]);
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), deriver, done_check_settings())
+        .run_with(vec![user(RESEARCH_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    // TODAY'S WRONG ANSWER, asserted so the defect cannot be fixed-and-forgotten or silently
+    // renamed. If this row fails after a production change, that change is the fix: delete this row
+    // and move the contract up into the green row above.
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::StopGatePrevented,
+        "DEFECT: a zero-tool answer cannot cite anything, yet an uncitable criterion blocks it"
+    );
+    assert!(
+        !result.verified,
+        "DEFECT: the text-only answer is left unverified for want of a call it could not make"
+    );
+    assert_eq!(
+        steers(&recorder).len(),
+        2,
+        "DEFECT: the answer was steered, and the criterion re-blocked at the bound"
+    );
+    assert_eq!(
+        meta_feedback(&result.messages).len(),
+        1,
+        "DEFECT: one steer was inserted before the prevention"
     );
 }
 
