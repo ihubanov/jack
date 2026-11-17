@@ -874,6 +874,33 @@ pub fn derive_context(request: &str, task: &TaskStatement, calls: &[ToolCall]) -
     })
 }
 
+/// The instruction a [`CriteriaDeriver`] sends as the side-call's system prompt.
+///
+/// It lives here, beside [`parse_derived`], so the shape the model is asked for and the shape this
+/// crate parses cannot drift apart. The two constraints that matter are stated in the prompt
+/// because the model, not the code, is the one that can violate them: **cite only ids present in
+/// the supplied log** (an invented id is [`Unverified::Missing`], which costs the run a steer), and
+/// **do not invent requirements the request does not imply** (an invented criterion can steer a
+/// run that has already done the task — the over-blocking failure row 4 exists to forbid).
+pub const DERIVE_INSTRUCTION: &str = "\
+You extract acceptance criteria from a software task. You are given the task's original request and \
+the list of tool calls a run has made, each with an `id`.\n\
+\n\
+Reply with ONE JSON object and nothing else:\n\
+{\"criteria\":[{\"text\":\"...\",\"evidence\":12}]}\n\
+\n\
+Rules:\n\
+- Each criterion is a check the request implies, in one short line. State the end-state the request \
+asks for, not the means to reach it.\n\
+- `evidence` is the `id` of a call in the supplied log whose output already shows that criterion \
+holds. Use an id ONLY if it appears in the log. Use `null` when no call in the log shows it.\n\
+- Never invent an id, and never cite a call whose result does not actually demonstrate the \
+criterion.\n\
+- If the request names a served endpoint or an output artifact, that is a criterion: it counts as \
+met only by a call that actually fetched or produced it.\n\
+- Give at most 8 criteria, most important first. If the request implies none beyond what the log \
+already shows, reply {\"criteria\":[]}.";
+
 /// Parse a deriver's reply into criteria. The wire shape is one JSON object —
 /// `{"criteria":[{"text":"…","evidence":12}]}` — with `evidence` an id, `null`, or absent.
 ///
