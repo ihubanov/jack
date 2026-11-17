@@ -215,6 +215,40 @@ impl RecallOutcome {
         self.has_data().then_some(MEMORY_SENTINEL)
     }
 
+    /// The **degradation reason** this answer carries — `Some` **iff** the node reported that its
+    /// semantic tier degraded (`semantic_degraded`, #345/#603) **and** the answer carries no rows.
+    ///
+    /// A degraded recall is classified [`Empty`](Self::Empty): it has no rows to show. It is **not**
+    /// an empty store — the query never ran against the index — and [`has_data`](Self::has_data)
+    /// cannot tell the two apart. Every surface that renders "nothing to show" must therefore ask
+    /// this FIRST, or a dead node renders **byte-identically** to a healthy empty store: the #217
+    /// "a report that cannot say no" class, which is what #603 is about.
+    ///
+    /// `None` is the only signal that an empty answer may be believed.
+    ///
+    /// **The data check is load-bearing, not defensive.** `semantic_degraded` is set from the LANE
+    /// that ran (`wire.rs`'s `RecallLane::semantic_degraded`), not from whether anything came back,
+    /// so the text (`keyword_only`) lane sets it **on a fully successful recall** — `wire.rs`'s
+    /// `a_hash_node_recalls_through_the_text_lane` asserts `semantic_degraded == true` with
+    /// `memories[0]` populated. Without this arm such an answer would report a degradation, and a
+    /// caller that trusts the note over the rows would throw away records it actually has. When
+    /// rows are present the note is already carried by [`render`](Self::render), which appends
+    /// `filter_note` in every arm, so nothing is lost by returning `None` here.
+    #[must_use]
+    pub fn degradation_note(&self) -> Option<&str> {
+        let env = self.envelope();
+        if !env.semantic_degraded || self.has_data() {
+            return None;
+        }
+        // The wire sets `filter_note` on its degraded arm; a transport that sets only the flag
+        // still degrades, so the fallback is a real reason ("a flag with no note"), never `None`.
+        Some(
+            env.filter_note
+                .as_deref()
+                .unwrap_or("the node reports its semantic tier is degraded"),
+        )
+    }
+
     /// Render the outcome for the model / session context.
     ///
     /// The sentinel line is prepended whenever data exists. `Empty` renders a distinct,
@@ -296,13 +330,30 @@ impl RecallOutcome {
                 out
             }
             Self::Empty { .. } => {
-                let mut out =
+                // #603: a DEGRADED empty result (the query never ran) must not be worded as a
+                // healthy empty store. The classification is `Empty` either way, so the wording —
+                // not the variant — is what carries the distinction to the reader.
+                let mut out = if env.semantic_degraded {
+                    format!(
+                        "SAGE: recall DEGRADED — the semantic tier did not answer, so this result \
+                         says NOTHING about what the store holds\n{}\n",
+                        self.degradation_note().unwrap_or("")
+                    )
+                } else {
                     "SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n"
-                        .to_string();
+                        .to_string()
+                };
                 // #498: a zero-result committed recall says nothing about rows the gate is
                 // holding. The queue count (or its read failure) is on the envelope, and it must
                 // be read here — otherwise a held row is invisible exactly when nothing ranked.
-                if let Some(note) = &env.filter_note {
+                // On the degraded arm `filter_note` IS the reason already emitted above, so it is
+                // not repeated; only a healthy answer's holding note reaches this point.
+                let holding = if env.semantic_degraded {
+                    None
+                } else {
+                    env.filter_note.as_deref()
+                };
+                if let Some(note) = holding {
                     out.push_str(note);
                     out.push('\n');
                 }

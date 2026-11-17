@@ -399,6 +399,15 @@ pub(crate) fn set_screen_owned(owned: bool) {
     SCREEN_OWNED.store(owned, Ordering::Relaxed);
 }
 
+/// Whether the interactive TUI currently owns the terminal.
+///
+/// Ungated on purpose: a caller that only *wants to stay off a grabbed screen* must be able to ask
+/// in a default build too. Only the setter is TUI-gated, so outside the TUI this is always `false`
+/// and asking is one relaxed load.
+pub(crate) fn screen_owned() -> bool {
+    SCREEN_OWNED.load(Ordering::Relaxed)
+}
+
 /// Say one TIER lifecycle line (`kind` is `"embed"` or `"rerank"`). Before the TUI takes the
 /// screen this is the ordinary screen, as it has always been; after the grab neither stderr nor
 /// the transcript may take a new row — the line lands on the composer row and overwrites what the
@@ -2296,14 +2305,139 @@ fn addr_answers(home: &Path) -> bool {
 /// #218: liveness is `pid` **anded** with the recorded `starttime`, so a RECYCLED pid (an unrelated
 /// process now holding that number) does not make a dead node read as Jack's.
 fn node_is_jacks(home: &Path) -> bool {
-    let Some(v) = read_sentinel_json(home) else {
+    let v = read_sentinel_json(home);
+    let pid_matches = v.as_ref().is_some_and(sentinel_pid_matches);
+    attach_plan(v.as_ref(), addr_answers(home), pid_matches).attach()
+}
+
+/// Does the sentinel's recorded process still exist **as itself**? `false` when the sentinel has no
+/// pid; `process_matches` folds a recycled pid (mismatched start time) and a dead one together.
+fn sentinel_pid_matches(v: &serde_json::Value) -> bool {
+    let Some(pid) = pid_of(v) else {
         return false;
     };
-    let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) else {
-        return false;
+    process_matches(pid, starttime_of(v))
+}
+
+/// The sentinel's recorded pid, if it names one.
+fn pid_of(v: &serde_json::Value) -> Option<u64> {
+    v.get("pid").and_then(serde_json::Value::as_u64)
+}
+
+/// The sentinel's recorded process start time (absent on a sentinel written by an older Jack).
+fn starttime_of(v: &serde_json::Value) -> Option<u64> {
+    v.get("starttime").and_then(serde_json::Value::as_u64)
+}
+
+/// What [`ensure`] should do about the node, decided from three observed facts and nothing else.
+///
+/// This is the attach decision pulled out of the I/O around it so every arm is a unit test (#603).
+/// Before the extraction the decision was one boolean expression in the middle of `ensure`, and one
+/// of its arms was wrong: **a sentinel whose pid was alive but whose port was dead** read as "not
+/// Jack's node", the code fell through to [`start_locked`], and the old process was never reaped —
+/// so its sentinel was still on disk when the new node was spawned, and two records could claim the
+/// same node. That is the stale-sentinel hazard; naming it as its own arm is what makes it testable.
+///
+/// The address is deliberately NOT an input beyond `port_answers`: only a sentinel + a live port can
+/// prove ownership, so "something is listening" never attaches (#195).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttachPlan {
+    /// Jack's own node is up and answering: join it.
+    Attach,
+    /// Start a node, after reaping the recorded-but-dead one (if any).
+    Respawn {
+        /// The stale sentinel that must be cleared first, or `None` when there is nothing to clear:
+        /// no sentinel at all, a malformed one with no pid, or a pid that is already gone.
+        stale: Option<StaleNode>,
+        /// Why a start is happening — carried into the session's report, never only `--debug`.
+        reason: &'static str,
+    },
+}
+
+/// The recorded node that is **alive but not answering** on its own recorded address.
+///
+/// Signalled only after [`process_matches`] proved the pid is still the recorded process (#218 item
+/// 4), so a recycled pid is never touched. It is Jack's own — the sentinel is Jack's — so killing it
+/// is the same operation [`stop_locked`] already performs for `jack sage stop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StaleNode {
+    /// The recorded pid.
+    pid: u64,
+    /// The recorded start time, re-checked immediately before signalling.
+    starttime: Option<u64>,
+}
+
+impl AttachPlan {
+    /// Whether this plan attaches to a running node (the `already_running` bit `ensure` records).
+    fn attach(&self) -> bool {
+        matches!(self, Self::Attach)
+    }
+}
+
+/// Decide the attach plan: [`AttachPlan::Attach`] only when a sentinel records Jack's node **and**
+/// that node is alive **and** its recorded address answers. Every other input combination starts a
+/// node, and the ones that carry a recorded-but-unresponsive process say so as [`StaleNode`].
+fn attach_plan(
+    sentinel: Option<&serde_json::Value>,
+    port_answers: bool,
+    pid_matches: bool,
+) -> AttachPlan {
+    if sentinel.is_some() && pid_matches && port_answers {
+        return AttachPlan::Attach;
+    }
+    // A recorded pid that is still the recorded process but whose port is not answering: the node
+    // is wedged (crashed mid-serve, or bound elsewhere). It must be reaped BEFORE a start, or the
+    // stale sentinel and the new node both claim to own the address.
+    let stale = match (sentinel, pid_matches, port_answers) {
+        (Some(v), true, false) => pid_of(v).map(|pid| StaleNode {
+            pid,
+            starttime: starttime_of(v),
+        }),
+        _ => None,
     };
-    let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
-    process_matches(pid, starttime) && addr_answers(home)
+    let reason = match (sentinel.is_some(), pid_matches, port_answers) {
+        (true, true, false) => {
+            "a recorded SAGE node process was alive but not answering on its own address; \
+             reaped it and started a new node"
+        }
+        (true, false, true) => {
+            "a SAGE node is answering on Jack's address but its recorded process is gone \
+             (a stale sentinel); Jack's node is started only after that foreign address is refused"
+        }
+        (true, false, false) => {
+            "the recorded SAGE node process is gone; started a new node"
+        }
+        _ => "no SAGE node was running; started one",
+    };
+    AttachPlan::Respawn { stale, reason }
+}
+
+/// Reap the recorded node an [`AttachPlan::Respawn`] named as stale, before a new node starts.
+///
+/// Caller holds the start lock. The identity is re-checked here rather than trusted from the
+/// decision: the process can exit between the probe and the lock, and a recycled pid must never be
+/// signalled (#218 item 4). When the process is already gone only the stale RECORD is removed — which
+/// is the part that would otherwise let two claims name the same address.
+fn reap_stale_node(home: &Path, stale: StaleNode, reason: &str) {
+    // Before the TUI takes the screen, so a plain stderr line is the right channel here — the state
+    // is exactly what the operator needs to see, and it must not be `--debug`-only (#603).
+    if !SCREEN_OWNED.load(Ordering::Relaxed) {
+        eprintln!("SAGE: {reason}");
+    }
+    jack_provider::debug::log(&format!("jack-sage-node: respawn after a stale sentinel: {reason}"));
+    if !process_matches(stale.pid, stale.starttime) {
+        let _ = std::fs::remove_file(sentinel(home));
+        return;
+    }
+    match read_sentinel_json(home) {
+        // `stop_locked` is the same operation `jack sage stop` performs: signal ONLY the recorded
+        // pid, stop the embedder/reranker the same sentinel names (each under the same pid+start
+        // rule), and remove the sentinel.
+        Some(v) => stop_locked(home, &v),
+        None => {
+            let _ = std::fs::remove_file(sentinel(home));
+        }
+    }
 }
 
 /// Is the node at `url` **provably Jack's own**?
@@ -2375,7 +2509,24 @@ pub(crate) fn ensure() -> Result<String, String> {
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
     // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
-    let already_running = node_is_jacks(&home);
+    //
+    // #603: the decision itself is `attach_plan`, a pure function, so every arm — including the
+    // stale-sentinel hazard — is a unit test rather than a property of the I/O around it.
+    let sentinel_now = read_sentinel_json(&home);
+    let pid_matches = sentinel_now.as_ref().is_some_and(sentinel_pid_matches);
+    let plan = attach_plan(sentinel_now.as_ref(), addr_answers(&home), pid_matches);
+    let already_running = plan.attach();
+    // #603: a recorded process that is ALIVE but not answering is not "nothing to do" — it has to
+    // go before a new node starts, or its sentinel and the new node both claim the address. Reap it
+    // HERE, under the start lock, using the same pid+starttime identity rule every other stop path
+    // uses (#218 item 4) so a recycled pid is never signalled.
+    if let AttachPlan::Respawn {
+        stale: Some(stale),
+        reason,
+    } = plan
+    {
+        reap_stale_node(&home, stale, reason);
+    }
     // #436 S3 / #447: what the first-run judge provisioning did, carried into the gate report so a
     // failed install/start is never replaced by a later green read without a trace. An attacher
     // prepares nothing (it joins the node's own judge), so its arm is `Ok`.
@@ -9789,6 +9940,119 @@ mod tests {
     /// Pure form of [`sage_home`] for a given config home (the env-free part).
     fn sage_home_for(config_home: &Path) -> PathBuf {
         config_home.join("sage")
+    }
+
+    // --- #603: the attach decision, as a pure function so every arm is testable. ---
+
+    /// A sentinel naming a recorded pid + start time, as `ensure` writes it.
+    fn recorded_node(pid: u64, starttime: u64) -> serde_json::Value {
+        serde_json::json!({ "pid": pid, "starttime": starttime, "url": "127.0.0.1:8081" })
+    }
+
+    /// The ONLY attach case: a sentinel, its process still itself, and its address answering.
+    #[test]
+    fn attach_requires_a_live_recorded_process_and_a_live_port() {
+        let v = recorded_node(4242, 99);
+        assert_eq!(
+            attach_plan(Some(&v), true, true),
+            AttachPlan::Attach,
+            "sentinel + matching pid + answering port is Jack's own node"
+        );
+        assert!(attach_plan(Some(&v), true, true).attach());
+    }
+
+    /// **The stale-sentinel hazard.** A recorded process that is ALIVE but no longer answering must
+    /// be reaped before a start — not attached to, and not silently started over.
+    #[test]
+    fn an_alive_process_with_a_dead_port_is_reaped_before_the_respawn() {
+        let v = recorded_node(4242, 99);
+        let plan = attach_plan(Some(&v), false, true);
+        assert!(!plan.attach(), "a silent process must not be attached to");
+        match plan {
+            AttachPlan::Respawn { stale, reason } => {
+                assert_eq!(
+                    stale,
+                    Some(StaleNode {
+                        pid: 4242,
+                        starttime: Some(99)
+                    }),
+                    "the wedged node must be named so `ensure` reaps it BEFORE starting"
+                );
+                assert!(
+                    reason.contains("not answering"),
+                    "the reason must say what was wrong: {reason:?}"
+                );
+            }
+            AttachPlan::Attach => panic!("a dead port must never attach"),
+        }
+    }
+
+    /// A stale sentinel whose process is GONE starts a node and clears the record — the reason is
+    /// the ordinary one, and there is nothing to signal.
+    #[test]
+    fn a_sentinel_whose_process_is_gone_starts_a_node_and_signals_nothing() {
+        let v = recorded_node(4242, 99);
+        for port_answers in [true, false] {
+            match attach_plan(Some(&v), port_answers, false) {
+                AttachPlan::Respawn { stale, reason } => {
+                    assert_eq!(
+                        stale, None,
+                        "a dead or recycled pid must never be signalled (#218 item 4)"
+                    );
+                    assert!(!reason.is_empty(), "a start must have a stated reason");
+                }
+                AttachPlan::Attach => panic!("a dead recorded process must never attach"),
+            }
+        }
+    }
+
+    /// No sentinel at all is the fresh-install case: start, and nothing to reap.
+    #[test]
+    fn no_sentinel_starts_a_node_with_nothing_to_reap() {
+        assert_eq!(
+            attach_plan(None, false, false),
+            AttachPlan::Respawn {
+                stale: None,
+                reason: "no SAGE node was running; started one"
+            }
+        );
+        // A bare listener with no sentinel is NOT Jack's — the foreign-brain refusal (#195/#207)
+        // reads this as "start Jack's own node", and `ensure` refuses the foreign address itself.
+        assert_eq!(
+            attach_plan(None, true, false),
+            AttachPlan::Respawn {
+                stale: None,
+                reason: "no SAGE node was running; started one"
+            },
+            "a bare listener with no sentinel must never be adopted"
+        );
+    }
+
+    /// A malformed sentinel (no pid) is not a node and not something to reap.
+    #[test]
+    fn a_malformed_sentinel_starts_a_node_and_reaps_nothing() {
+        let junk = serde_json::json!({ "url": "127.0.0.1:8081" });
+        assert_eq!(
+            attach_plan(Some(&junk), false, false),
+            AttachPlan::Respawn {
+                stale: None,
+                reason: "the recorded SAGE node process is gone; started a new node"
+            }
+        );
+    }
+
+    /// #218: liveness is the pid ANDed with the recorded start time, so a RECYCLED pid is never
+    /// treated as the node — it neither attaches nor gets signalled.
+    #[test]
+    fn a_recycled_pid_neither_attaches_nor_is_reaped() {
+        let v = recorded_node(u64::from(std::process::id()), 1);
+        // `pid_matches == false` is what `process_matches` reports for a mismatched start time.
+        match attach_plan(Some(&v), true, false) {
+            AttachPlan::Respawn { stale, .. } => {
+                assert_eq!(stale, None, "a stranger holding a recycled pid is not ours to kill");
+            }
+            AttachPlan::Attach => panic!("a recycled pid must never attach"),
+        }
     }
 
     // --- #218: pid-reuse safety and the age-out predicate. ---

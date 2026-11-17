@@ -110,7 +110,9 @@ mod wire;
 pub mod write_audit;
 
 pub use client::{SageClient, SageError, SageTransport, StagedCommit};
-pub use hooks::{HookedSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
+pub use hooks::{
+    HookedSage, StopReport, RECENT_MEMORIES_DEGRADED, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE,
+};
 pub use request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
     TaskRequest, TaskStatus, TurnRequest,

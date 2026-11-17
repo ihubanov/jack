@@ -9,8 +9,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use jack_sage::{
-    signed_message, Enrollment, HttpSageConfig, HttpSageTransport, RecallOutcome, RecallRequest,
-    SageError, SageTransport,
+    signed_message, Enrollment, HookedSage, HttpSageConfig, HttpSageTransport, RecallOutcome,
+    RecallRequest, SageError, SageTransport,
 };
 
 /// A scripted HTTP response keyed by a path substring.
@@ -489,6 +489,163 @@ fn a_failed_query_degrades_the_recall_instead_of_aborting() {
             "the failure must be carried in the returned envelope: {note:?}"
         );
     }
+}
+
+/// #603: a degraded recall must never render as a healthy empty store.
+///
+/// The incident: the managed node dies while a dedicated embedder is still alive, so the embed step
+/// succeeds and the query degrades (`wire.rs`'s `#345` arm). The result is `RecallOutcome::Empty`
+/// with `semantic_degraded: true` and the node's reason in `filter_note`. Before this change BOTH
+/// hook surfaces rendered it as the healthy empty string — `render_warm` bypassed `render` and
+/// printed [`RECENT_MEMORIES_NONE`], and `dispatch` injected nothing at all because `has_data()` is
+/// false — so the two states were byte-identical in the turn. This drives the REAL transport against
+/// the mock node, so the emitted text (not a hand-built envelope) is what is asserted.
+///
+/// `spawn_mock` serves exactly ONE connection per route, and each hook surface makes its own
+/// embed+query round trip, so every surface below gets its OWN mock via these two helpers.
+fn degrading_transport() -> HttpSageTransport {
+    let endpoint = spawn_mock(vec![
+        Route {
+            path: "/v1/embeddings",
+            status: 200,
+            body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+        },
+        Route {
+            path: "/v1/memory/hybrid",
+            status: 500,
+            body: r#"{"title":"Query failed","detail":"node said no"}"#,
+        },
+        Route {
+            path: "/v1/memory/query",
+            status: 500,
+            body: r#"{"title":"Query failed","detail":"node said no"}"#,
+        },
+    ]);
+    let mut cfg = config(endpoint.clone());
+    // A dedicated embedder, so the embed SUCCEEDS and the failure is the query's — the silent shape.
+    cfg.embedder_configured = true;
+    cfg.embed_endpoint = format!("{endpoint}/v1/embeddings");
+    HttpSageTransport::new(cfg).unwrap()
+}
+
+fn empty_store_transport() -> HttpSageTransport {
+    let endpoint = spawn_mock(vec![
+        Route {
+            path: "/v1/embeddings",
+            status: 200,
+            body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+        },
+        Route {
+            path: "/v1/memory/hybrid",
+            status: 200,
+            body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+        },
+    ]);
+    let mut cfg = config(endpoint.clone());
+    cfg.embedder_configured = true;
+    cfg.embed_endpoint = format!("{endpoint}/v1/embeddings");
+    HttpSageTransport::new(cfg).unwrap()
+}
+
+#[test]
+fn a_degraded_recall_is_visible_in_the_hook_context_and_never_renders_as_empty() {
+    // The embedder is alive and the query fails: the degraded arm, not an error.
+    let outcome = RecallOutcome::from_envelope(
+        serde_json::from_value(
+            call(&degrading_transport(), "degraded probe").expect("the query must degrade"),
+        )
+        .expect("the degraded arm returns an envelope"),
+    );
+    assert_eq!(
+        outcome.status(),
+        jack_sage::RecallStatus::Empty,
+        "a degraded answer carries no rows, so it classifies Empty -- which is exactly why \
+         Empty alone cannot decide the wording"
+    );
+    assert!(!outcome.has_data());
+    let reason = outcome
+        .degradation_note()
+        .expect("the node's degradation reason must be readable off the outcome")
+        .to_string();
+    assert!(
+        reason.contains("query failed"),
+        "the node's failure text must be carried: {reason:?}"
+    );
+
+    // The SessionStart context: DEGRADED with the reason, never the healthy empty line.
+    let ctx = HookedSage::new(degrading_transport())
+        .session_start("degraded probe")
+        .unwrap();
+    assert!(
+        ctx.contains(&reason),
+        "the session-start context must carry the node's reason: {ctx:?}"
+    );
+    assert!(
+        ctx.contains(jack_sage::RECENT_MEMORIES_DEGRADED),
+        "the session-start context must be marked DEGRADED: {ctx:?}"
+    );
+    assert!(
+        !ctx.contains(jack_sage::RECENT_MEMORIES_NONE),
+        "a degraded recall must NOT be worded as an empty store: {ctx:?}"
+    );
+
+    // The mid-turn hook: a warning string, not silence. `has_data()` is false here, so before this
+    // change the whole arm returned `None` -- no context and no warning.
+    let injected = HookedSage::new(degrading_transport())
+        .dispatch(
+            "UserPromptSubmit",
+            &serde_json::json!({"prompt": "degraded probe"}),
+        )
+        .unwrap()
+        .expect("a degraded mid-turn recall must inject a warning, not nothing");
+    assert!(
+        injected.contains(&reason),
+        "the mid-turn warning must carry the node's reason: {injected:?}"
+    );
+    assert!(
+        injected.contains("DEGRADED"),
+        "the mid-turn warning must be marked DEGRADED: {injected:?}"
+    );
+    assert!(
+        !injected.contains(jack_sage::RECENT_MEMORIES_NONE),
+        "the mid-turn warning must not claim the store returned none: {injected:?}"
+    );
+}
+
+/// The control for the test above: a HEALTHY empty store still says so, on both surfaces. Without
+/// this, "always print DEGRADED" would pass — and the honest empty answer is the behaviour #217
+/// exists to protect.
+#[test]
+fn a_healthy_empty_store_still_renders_as_empty_on_both_hook_surfaces() {
+    let outcome = RecallOutcome::from_envelope(
+        serde_json::from_value(call(&empty_store_transport(), "empty probe").unwrap()).unwrap(),
+    );
+    assert!(
+        outcome.degradation_note().is_none(),
+        "a healthy zero-result answer carries NO degradation note -- this is the only signal that \
+         an empty answer may be believed"
+    );
+    let ctx = HookedSage::new(empty_store_transport())
+        .session_start("empty probe")
+        .unwrap();
+    assert!(
+        ctx.contains(jack_sage::RECENT_MEMORIES_NONE),
+        "a genuinely empty store must still say so: {ctx:?}"
+    );
+    assert!(
+        !ctx.contains(jack_sage::RECENT_MEMORIES_DEGRADED),
+        "a healthy empty store must NOT be worded as degraded: {ctx:?}"
+    );
+    assert_eq!(
+        HookedSage::new(empty_store_transport())
+            .dispatch(
+                "UserPromptSubmit",
+                &serde_json::json!({"prompt": "empty probe"})
+            )
+            .unwrap(),
+        None,
+        "a cold store still injects nothing"
+    );
 }
 
 fn hex(s: &str) -> Vec<u8> {

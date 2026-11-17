@@ -30,6 +30,23 @@ pub const RECENT_MEMORIES_HEADER: &str =
 pub const RECENT_MEMORIES_NONE: &str =
     "SAGE: no committed memories to prefetch (the store returned none)";
 
+/// The machine-stable token a **degraded** recall carries, so a checker can never confuse "the
+/// store is empty" with "the node could not answer" (#603).
+pub const RECENT_MEMORIES_DEGRADED: &str = "SAGE: DEGRADED —";
+
+/// The warm-context line for a recall that came back **degraded**: it is NOT an empty store, and
+/// it must not be rendered as one.
+///
+/// #603: [`RECENT_MEMORIES_NONE`] asserts "the store returned none" — a claim a degraded answer
+/// cannot support, because the query never ran against the index. Rendering the two identically is
+/// the #217 "a report that cannot say no" defect, so the reason travels with the warning.
+fn degraded_warm_line(reason: &str) -> String {
+    format!(
+        "{RECENT_MEMORIES_DEGRADED} recall did not answer semantically, so this session's memory \
+         prefetch is INCOMPLETE (this is not an empty store). Reason: {reason}"
+    )
+}
+
 /// What a `Stop` hook pass submitted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StopReport {
@@ -86,7 +103,14 @@ impl<T: SageTransport> HookedSage<T> {
         let mut out = String::from(RECENT_MEMORIES_HEADER);
         out.push('\n');
         match outcome {
-            RecallOutcome::Empty { .. } => out.push_str(RECENT_MEMORIES_NONE),
+            // #603: an EMPTY outcome is only "the store has nothing" when the answer was not
+            // degraded. A dead node also lands here (the degraded envelope carries no rows), so
+            // the reason is consulted FIRST — before this, a dead node's session-start context was
+            // byte-identical to a healthy empty store's.
+            RecallOutcome::Empty { .. } => match outcome.degradation_note() {
+                Some(reason) => out.push_str(&degraded_warm_line(reason)),
+                None => out.push_str(RECENT_MEMORIES_NONE),
+            },
             _ => out.push_str(&outcome.render()),
         }
         out
@@ -213,6 +237,17 @@ impl<T: SageTransport> HookedSage<T> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let outcome = self.mid_turn_recall(query)?;
+                // #603: a DEGRADED outcome has no rows, so `has_data()` is false — but the hook is
+                // not empty, it is broken, and injecting nothing left the turn with neither context
+                // nor a warning. Report it instead: the reason is what tells the reader the store
+                // was never asked.
+                if let Some(reason) = outcome.degradation_note() {
+                    return Ok(Some(format!(
+                        "{RECENT_MEMORIES_DEGRADED} the mid-turn recall could not answer, so no \
+                         memories were retrieved for this turn (this is not an empty store). \
+                         Reason: {reason}"
+                    )));
+                }
                 // A cold store injects nothing (no sentinel, no noise).
                 Ok(outcome.has_data().then(|| outcome.render()))
             }
