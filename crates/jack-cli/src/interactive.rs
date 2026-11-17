@@ -751,6 +751,23 @@ pub async fn run_interactive(
     if let Err(err) = jack_core::scratch::start_session_from_process(&cwd, &plan.id) {
         eprintln!("warning: #604: could not prepare the session scratch dir: {err}");
     }
+    // #604 stage 3: remove this session's scratch dir when the host ends.
+    //
+    // A drop guard, deliberately, rather than a call at the final `return ExitCode` below: this
+    // function has a dozen early exits AFTER this point — a provider that cannot resolve, a screen
+    // that cannot be taken, an unusable renderer, the trust refusal, the worktree failure — and a
+    // cleanup written at the end would miss every one of them. Declared here, it drops on all of
+    // them and on the ordinary quit alike.
+    //
+    // Drop order is the reverse of declaration, so declaring it HERE — before `screen` and the
+    // renderer — makes it drop AFTER them: the terminal is already restored when the removal runs.
+    // That ordering is the one we want, because the removal prints a warning on failure and the
+    // operator should read it on a normal screen, never in the middle of a takeover.
+    //
+    // Not covered, and not claimed: a hard kill (`SIGKILL`, the OOM killer) runs no destructor, so
+    // the leaf survives. The `jack_core::scratch` module docs state that plainly and name the
+    // sweep that must cover it.
+    let _scratch = jack_core::scratch::SessionScratchGuard::from_process();
 
     // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
     //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
