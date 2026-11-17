@@ -221,6 +221,58 @@ the same `emit_turn` (`crates/jack-cli/src/turn.rs`), so it emits `system`/`init
 `result` in that order. Pinned by `crates/jack-cli/tests/print_stream_json_529.rs` against §2/§3
 and `conformance/fixtures/tui/stream-json.jsonl`.
 
+**#605 — frames are written AND flushed AS THEY HAPPEN, not at turn end.**
+
+Before this, the plain `-p` path wired **no** `TurnObserver` and printed the whole frame group from
+a single `emit_turn` call after the turn loop returned, through `println!` — which block-buffers
+when stdout is a pipe. A benchmark harness that runs `jack … | tee /logs/agent/jack.txt` and kills
+the trial at its timeout therefore captured **no frames at all**: in `jack-flash-full` all 13
+timed-out trials held a byte-identical 2,317-byte file containing only the startup warnings, while
+all 17 completed trials held the full group. The trials that most needed a diagnosis were exactly
+the ones that left no record.
+
+Two changes, both additive to the pinned shape:
+
+1. **`system`/`init` leads the RUN, not the turn end.** It is written before the turn loop starts, so
+   even an immediately-killed run names its session, model and tool table.
+2. **Per-event frames are emitted during the turn** by a `stream-json` observer: one `assistant`
+   frame per completed model call's text (`text_early`), and one `assistant` frame per tool call
+   carrying a single `tool_use` content block (`tool_use`). Tool calls are therefore visible while
+   they run — previously no `tool_use` block was ever emitted on this path, even in a run that
+   completed.
+
+Every line is flushed with an explicit `flush()` per frame (`emit_line`,
+`crates/jack-cli/src/turn.rs`), so a SIGTERM/SIGKILL mid-run loses at most the line in flight.
+
+**A turn that calls no tools still emits exactly the pinned 3-frame group** — `system/init`,
+`assistant`, `result` — so the `stream-json.jsonl` capture and the key-for-key assertions in
+`crates/jack-cli/tests/print_stream_json_529.rs` remain valid. The added frames appear only when
+there is work to show. The terminal `result` frame is still emitted once per turn, by
+`emit_result`; it is the only frame the end-of-turn path writes.
+
+**New content-block type: `tool_use`.** It is an additive block inside the existing `assistant`
+`message.content` array (§4.2), never a new top-level frame kind, so a consumer that dispatches on
+`content[].type` keeps working:
+
+```
+{"type":"assistant",
+ "message":{"id":"","type":"message","role":"assistant",
+            "content":[{"type":"tool_use","id":"<call_id>","name":"Bash","input":{…}}],
+            "model":"<model id>","stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":0,"output_tokens":0},
+            "context_management":null},
+ "parent_tool_use_id":null,"session_id":"<uuid>","uuid":"<uuid>"}
+```
+
+`tool_result` is **not** emitted as its own frame: the observed vocabulary has no tool-result frame,
+and §7 records tool-lifecycle frames as not pinned, so Jack does not invent one. A harness reading
+the stream learns *which* tool ran, with what input, and the final answer — which is what loss
+analysis needs — without a fabricated frame kind.
+
+Pinned by `crates/jack-cli/tests/print_stream_json_kill_605.rs` (a run piped through a reader, then
+`SIGKILL`ed mid-run, must have received the `init` frame first) and
+`crates/jack-tui/src/stream_json.rs::tool_use_frame_adds_a_block_without_changing_the_message_shape`.
+
 **Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
 Jack's own design and owes no fixture; this page pins the **observable output contract** the
 headless renderer must satisfy, which is a different thing.
