@@ -3686,7 +3686,20 @@ impl Agent {
             // working. Reached only for a turn that would otherwise END (`EndTurn`), so the
             // declared-quirk stop gate above still wins; interactive runs are untouched, and the
             // continuation is bounded so a model that only ever narrates still ends.
+            //
+            // #596 re-land: this gate must NOT fire while background work is outstanding. Ending
+            // the turn is the RIGHT answer there — the driver settles it after `run` returns
+            // (`turn.rs` #306 S1 headless settle loop, and `relay_background` for the held path),
+            // and only then does the child's report fold in and earn its own relay turn. Continuing
+            // here holds the run inside the loop instead, so the relay turn never happens: the
+            // report is lost and the run reports a narration as the answer. "It is running, I will
+            // report back" is exactly the announcement this detector matches, and it is a truthful
+            // one when a child is live — so a live child makes the sentence a status, not a
+            // truncated task.
+            let background_outstanding =
+                self.tasks.running() > 0 || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
             if self.config.dispatch.headless
+                && !background_outstanding
                 && narration_continues < crate::narration::MAX_CONTINUATIONS
                 && crate::narration::decide(&turn_text(&turn.blocks))
                     == crate::narration::Decision::Continue

@@ -1967,9 +1967,13 @@ feature-live-transport:
   rules:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
+    # #596 re-land: `crates/jack-core/**/*` belongs here. jack-core carries the agent
+    # loop these tests drive, and without it a jack-core-only MR produced a pipeline
+    # with NO feature-live-transport job at all — which is how #596 merged green while
+    # breaking the three background-relay tests. A gate that does not run cannot fail.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
