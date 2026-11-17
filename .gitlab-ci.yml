@@ -1602,25 +1602,24 @@ test:
     # in its description. Never lower it alone to un-red a run whose cause you have not explained:
     # an unexplained drop is the regression the guard is for. Adding arms needs no edit (the floor
     # is a strict `-lt`, so the count only ever needs raising, never to be pinned exactly).
-    - |
-      # Raised to the measured 147 by #586. Deliberately a bare literal with its derivation in the
-      # comment above: one diff both moves the floor and records why, with no second file to skew.
-      require_min_gates() { # $1 = observed arm count, $2 = floor
-        if [ "$1" -lt "$2" ]; then
-          echo "tui arms: only $1 compiled, floor is $2 — the tui::tests module did not run (#369)"
-          return 1
-        fi
-      }
-      # negative control: a vacuous (0-arm) list must be REJECTED ...
-      if require_min_gates 0 147; then
-        echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-arm list"; exit 1
-      fi
-      echo "self-test ok: the guard rejects a vacuous 0-arm count"
-      # ... and the real count must be ACCEPTED.
-      n=$(grep -c '^test tui::tests::' target/test-trace.log || true)
-      n=${n:-0}
-      require_min_gates "$n" 147 || exit 1
-      echo "tui arms: $n tui::tests arms ran in the required test job"
+    #
+    # #586 FLAKE: the COUNT used to be `grep -c '^test tui::tests::'`, an anchor on BYTE POSITION in
+    # a trace that is a MERGED stdout+stderr stream (`stderr=subprocess.STDOUT` in
+    # `ops/ci-test-integrity.py`). libtest announces an arm (`test <name> ... `, no newline) and the
+    # test body writes its own fd-2 witness; those are separate syscalls on separate threads, so
+    # the order is not fixed. Pipeline 10539 (job 254048) interleaved them as
+    #     #513 live status row: "…"test tui::tests::join_rows_joins_a_soft_wrap_and_trims_padding ...
+    #     ok
+    # — the arm RAN and PASSED, but its row no longer began at column 0, so the anchored grep said
+    # 146 and this guard refused a correct run. Pipeline 10543 (job 254261), same tree, folded the
+    # other way and said 147. The arm was never conditional and nothing was lost; the COUNT was
+    # measuring newline position rather than the run. So the count is now by ARM NAME, deduplicated,
+    # in `ops/tui-arm-floor.sh` — a glued witness cannot hide a row, and a name libtest never
+    # announced is still absent. Floor stays 147: all 147 `#[test]`/`#[tokio::test]` attributes in
+    # `crates/jack-tui/src/tui.rs` are unconditional (0 carry a `#[cfg]`), so there is no
+    # configuration in which fewer than 147 arms legitimately run.
+    - bash ops/tui-arm-floor.sh --self-test
+    - bash ops/tui-arm-floor.sh target/test-trace.log 147
   # #283: the child-seam witness's raw observation, so the fixture can be GENERATED from it.
   # `when: always` because a red job's capture is exactly when it is most useful (the same reason
   # `tui-parity` does it), and `expire_in` keeps it from accumulating. The capture is only written

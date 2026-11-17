@@ -7414,9 +7414,22 @@ mod tests {
 
     /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
     /// them for a PASSING test, so this is what reaches the CI trace.
+    ///
+    /// #586: the payload and its newline go out in ONE `write_all`, and that is load-bearing. fd 2
+    /// is UNBUFFERED, so `writeln!` is two syscalls — the text, then the `\n` — and libtest runs
+    /// each test on its own thread while printing `test <name> ... ` (no newline) from the harness
+    /// thread. Two writes leave a window in which the harness lands BETWEEN them, which is exactly
+    /// the trace on pipeline 10539:
+    ///     #513 live status row: "…exit"test tui::tests::join_rows_joins_a_soft_wrap_and_trims_padding ...
+    ///     ok
+    /// The arm ran and passed, but its result row no longer started at column 0 and the job's
+    /// arm-floor grep counted 146 of 147. One write cannot be split, so this writer can no longer
+    /// manufacture that shape.
     fn witness(line: &str) {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let mut err = std::io::stderr();
+        let _ = err.write_all(format!("{line}\n").as_bytes());
+        let _ = err.flush();
     }
 
     /// #513: the FIRST frame on the real terminal paints before the launch has spawned its key
