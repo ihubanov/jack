@@ -125,11 +125,23 @@ impl SessionInit {
     }
 }
 
+/// One entry of an `assistant` message's `content` array.
+///
+/// #605: a turn that calls tools emits a `tool_use` block per call, so a harness reading the
+/// stream can see the work while it happens instead of only the final text. The `Text` variant
+/// serializes byte-identically to the former `TextBlock` (`{"type":"text","text":…}`), so every
+/// frame pinned by `stream-json.jsonl` and §4.2 is unchanged.
 #[derive(Debug, Clone, Serialize)]
-struct TextBlock {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: String,
+#[serde(tag = "type")]
+enum ContentBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,7 +156,7 @@ struct AssistantMessage {
     #[serde(rename = "type")]
     kind: &'static str,
     role: &'static str,
-    content: Vec<TextBlock>,
+    content: Vec<ContentBlock>,
     model: String,
     stop_reason: Option<String>,
     stop_sequence: Option<String>,
@@ -177,10 +189,78 @@ impl AssistantEvent {
                 id: String::new(),
                 kind: "message",
                 role: "assistant",
-                content: vec![TextBlock {
-                    kind: "text",
-                    text: text.into(),
-                }],
+                content: vec![ContentBlock::Text { text: text.into() }],
+                model: model.into(),
+                stop_reason: None,
+                stop_sequence: None,
+                usage: AssistantUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                context_management: None,
+            },
+            parent_tool_use_id: None,
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+
+    /// #605: an `assistant` frame carrying a tool call, emitted **at the call** so a harness sees
+    /// the work while it runs. Without this a killed run left no record of any tool at all.
+    ///
+    /// The frame shape is the pinned §4.2 one with a `tool_use` content block added to the same
+    /// `message.content` array — an additive block type in an existing frame, never a new frame
+    /// kind, so a consumer that reads `content[].type` keeps working.
+    pub fn tool_use(
+        input: &serde_json::Value,
+        call_id: impl Into<String>,
+        name: impl Into<String>,
+        model: impl Into<String>,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self::with_blocks(
+            vec![ContentBlock::ToolUse {
+                id: call_id.into(),
+                name: name.into(),
+                input: input.clone(),
+            }],
+            model,
+            session_id,
+            uuid,
+        )
+    }
+
+    /// #605: an `assistant` frame for text the loop has already delivered, emitted as soon as the
+    /// model call's text completes rather than only at turn end — so a kill between tool rounds
+    /// still leaves the narrative that led there.
+    pub fn text_early(
+        text: impl Into<String>,
+        model: impl Into<String>,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self::with_blocks(
+            vec![ContentBlock::Text { text: text.into() }],
+            model,
+            session_id,
+            uuid,
+        )
+    }
+
+    fn with_blocks(
+        content: Vec<ContentBlock>,
+        model: impl Into<String>,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "assistant",
+            message: AssistantMessage {
+                id: String::new(),
+                kind: "message",
+                role: "assistant",
+                content,
                 model: model.into(),
                 stop_reason: None,
                 stop_sequence: None,
@@ -408,6 +488,28 @@ mod tests {
             v["message"]["usage"]["input_tokens"], 0,
             "usage present in reference shape"
         );
+    }
+
+    #[test]
+    fn tool_use_frame_adds_a_block_without_changing_the_message_shape() {
+        // #605: a tool call rides an EXISTING `assistant` frame as one more content block, so
+        // everything a consumer already reads (`type`, `message.role`, `session_id`) is unchanged.
+        let ev = AssistantEvent::tool_use(
+            &serde_json::json!({"command": "ls"}),
+            "call-1",
+            "Bash",
+            "m",
+            "sid",
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "assistant");
+        assert_eq!(v["message"]["role"], "assistant");
+        assert_eq!(v["message"]["content"][0]["type"], "tool_use");
+        assert_eq!(v["message"]["content"][0]["id"], "call-1");
+        assert_eq!(v["message"]["content"][0]["name"], "Bash");
+        assert_eq!(v["message"]["content"][0]["input"]["command"], "ls");
+        assert_eq!(v["session_id"], "sid");
     }
 
     #[test]

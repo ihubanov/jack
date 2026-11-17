@@ -11,7 +11,7 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -375,6 +375,31 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // owns the same monotonic event ids and measures the model turn once, around the loop.
     let mut frame_seq: u64 = 0;
     let started = Instant::now();
+
+    // #605: for `stream-json`, the `system`/`init` preamble and every per-event frame are written
+    // BEFORE this run's turn loop returns, each flushed as it is produced. A harness that kills the
+    // trial at its timeout now keeps the session header and the tool calls it got through, instead
+    // of a log holding nothing but startup warnings.
+    //
+    // The seq is shared with `emit_result` (which still owns the terminal frame) so event ids stay
+    // monotonic across both emitters.
+    let stream_seq = Arc::new(AtomicU64::new(0));
+    let stream_observer = if format == "stream-json" {
+        let mut init = build_init(&prep, hook_permission_mode.as_deref().unwrap_or("default"));
+        init.uuid = next_event_id(&mut frame_seq);
+        stream_seq.store(frame_seq, Ordering::Relaxed);
+        if let Ok(line) = stream_json::system_init(&init) {
+            emit_line(&line);
+            publish(&line, herdr_stream);
+        }
+        Some(StreamJsonObserver::new(
+            stream_seq.clone(),
+            prep.session_id.clone(),
+            prep.model.clone(),
+        ))
+    } else {
+        None
+    };
     // #531: report `working` for this run and `idle` when the guard drops on ANY return path.
     let _herdr_turn = herdr.map(|state| state.turn());
 
@@ -479,9 +504,19 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         });
     }
 
+    // #605: `stream-json` runs through the streaming emitter layered over the hook adapter, so
+    // frames appear while the turn runs. Every other format keeps the hook observer alone.
+    let tee_observer = stream_observer.as_ref().map(|stream| TeeObserver {
+        stream,
+        inner: &hook_observer,
+    });
+    let observer: &dyn jack_core::TurnObserver = match tee_observer.as_ref() {
+        Some(tee) => tee,
+        None => &hook_observer,
+    };
     let run_result = prep
         .agent
-        .run_with_cancel(messages, Some(&hook_observer), Some(cancel.clone()))
+        .run_with_cancel(messages, Some(observer), Some(cancel.clone()))
         .await;
 
     // #329: a run that was stopped from outside did NOT produce an answer, so it must not fall
@@ -653,11 +688,14 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
             // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
             if format == "stream-json" {
-                emit_turn(
+                // #605: the init preamble and the assistant/tool frames were already written as the
+                // loop produced them; only the terminal frame is owed here. A no-tool turn still
+                // emits exactly the pinned 3-frame group (init, assistant, result).
+                frame_seq = stream_seq.load(Ordering::Relaxed);
+                emit_result(
                     &prep,
                     &result,
                     &last_text,
-                    hook_permission_mode.as_deref().unwrap_or("default"),
                     started.elapsed().as_millis() as u64,
                     verdict.subtype(),
                     &mut frame_seq,
@@ -2135,23 +2173,166 @@ pub(crate) fn stream_init_slash_commands() -> Vec<String> {
     jack_tui::slash_menu::names().map(str::to_string).collect()
 }
 
-/// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
-/// observed order; the `system`/`init` preamble leads every turn).
+/// #605: write one `stream-json` line to stdout and **flush it immediately**.
 ///
-/// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
-/// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
-/// one (`TurnVerdict`, #193); the frame shape itself is unchanged.
-#[allow(clippy::too_many_arguments)]
-fn emit_turn(
-    prep: &Prepared,
-    result: &RunResult,
-    final_text: &str,
-    permission_mode: &str,
-    duration_ms: u64,
-    terminal_subtype: &str,
-    seq: &mut u64,
-    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
-) {
+/// The defect this exists for: a harness that pipes the run through `tee` lost every frame of a
+/// trial that was killed at its timeout, because `println!` buffers when stdout is a pipe. A
+/// grammar that only flushes at process exit writes nothing at all when the process is SIGKILLed
+/// — and a benchmark harness kills on timeout, so the trials that need diagnosing most are
+/// exactly the ones that leave no record.
+///
+/// Flushing per line costs one `write` syscall per frame, which a `stream-json` consumer choosing
+/// this format has already accepted.
+fn emit_line(line: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+/// #605: the `-p` path's per-event `stream-json` emitter.
+///
+/// Before this, `-p` wired NO observer (its own comment said "`-p` draws no tree"), and every
+/// frame was printed by one `emit_turn` call **after the turn loop returned**. Two consequences
+/// made a killed run undiagnosable: nothing was on stdout until the turn ended, and the single
+/// `assistant` frame carried only the final text — so no `tool_use` block ever appeared, even in a
+/// run that completed.
+///
+/// This observer emits *as the loop reaches each event*: model text when a call's text completes,
+/// and one `assistant` frame carrying a `tool_use` block per tool call. The terminal `result`
+/// frame is still `emit_turn`'s job, so the frame vocabulary keeps its one emitter.
+struct StreamJsonObserver {
+    /// Shared with `emit_turn` so event ids stay monotonic across both emitters.
+    seq: Arc<AtomicU64>,
+    session_id: String,
+    model: String,
+    /// Text streamed for the CURRENT model call, emitted when that call's text completes.
+    text: std::sync::Mutex<String>,
+}
+
+impl StreamJsonObserver {
+    fn new(seq: Arc<AtomicU64>, session_id: String, model: String) -> Self {
+        Self {
+            seq,
+            session_id,
+            model,
+            text: std::sync::Mutex::new(String::new()),
+        }
+    }
+
+    fn next_id(&self) -> String {
+        format!("jack-{:08x}", self.seq.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+impl jack_core::TurnObserver for StreamJsonObserver {
+    fn text_delta(&self, text: &str) {
+        if let Ok(mut buf) = self.text.lock() {
+            buf.push_str(text);
+        }
+    }
+
+    /// The model call's text is complete: emit it now, so a kill before the next tool round still
+    /// shows what the model said. Empty text emits nothing — a call that only requested tools has
+    /// no narrative of its own, and an empty `text` block would be noise a reader must skip.
+    fn text_done(&self) {
+        let Ok(mut buf) = self.text.lock() else {
+            return;
+        };
+        let text = std::mem::take(&mut *buf);
+        drop(buf);
+        if text.is_empty() {
+            return;
+        }
+        let ev = AssistantEvent::text_early(text, &self.model, &self.session_id, self.next_id());
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
+    }
+
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        let ev = AssistantEvent::tool_use(
+            input,
+            call_id,
+            name,
+            &self.model,
+            &self.session_id,
+            self.next_id(),
+        );
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
+    }
+
+    /// #605: REQUIRED by the trait (no default), and deliberately a no-op.
+    fn tool_result(
+        &self,
+        _call_id: &str,
+        _content: &Value,
+        _outcome: Option<&Value>,
+        _is_error: bool,
+    ) {
+        // The observed vocabulary has no tool-result frame, and §7 records tool-lifecycle frames as
+        // NOT pinned, so emitting one here would invent a frame kind. The call is already on the
+        // wire as the `tool_use` block above; the run's answer rides the terminal `result` frame.
+    }
+}
+
+/// #605: layer the `stream-json` emitter over another observer (the lifecycle-hook adapter), so
+/// `-p` can emit frames AS IT GOES without losing the `PreToolUse`/`PostToolUse` seam (#256) —
+/// one `TurnObserver` slot, two consumers. Every other callback forwards untouched.
+struct TeeObserver<'a> {
+    stream: &'a StreamJsonObserver,
+    inner: &'a dyn jack_core::TurnObserver,
+}
+
+impl jack_core::TurnObserver for TeeObserver<'_> {
+    fn text_delta(&self, text: &str) {
+        self.stream.text_delta(text);
+        self.inner.text_delta(text);
+    }
+
+    fn text_done(&self) {
+        self.stream.text_done();
+        self.inner.text_done();
+    }
+
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        self.stream.tool_call(call_id, name, input);
+        self.inner.tool_call(call_id, name, input);
+    }
+
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
+        self.inner.tool_result(call_id, content, outcome, is_error);
+    }
+
+    /// The hook adapter's gate CAN refuse a tool call, so it must stay the deciding one — a tee
+    /// that swallowed the verdict would silently disable `PreToolUse`.
+    fn pre_tool_decision(
+        &self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+    ) -> jack_core::hooks::PreToolGate {
+        self.inner.pre_tool_decision(call_id, name, input)
+    }
+
+    /// `stream-json` has no frame for a plain-language harness notice, but the hook adapter emits
+    /// one (the #388 fail-open "stood down" line). Dropping it here would make the tee hide a
+    /// warning the un-teed path showed, so it forwards to the inner observer untouched.
+    fn notice(&self, text: &str) {
+        self.inner.notice(text);
+    }
+}
+
+/// Build the `system`/`init` preamble for this session.
+///
+/// Split out of [`emit_turn`] for #605: the preamble must be written *before* the turn loop runs,
+/// so a run killed at a harness timeout still names the session, its model and its tool table.
+/// (Before, it was printed after the loop returned, which is why a killed trial's log held only
+/// startup warnings.)
+fn build_init(prep: &Prepared, permission_mode: &str) -> SessionInit {
     let mut init = SessionInit::new(
         prep.cwd.display().to_string(),
         prep.session_id.clone(),
@@ -2172,23 +2353,23 @@ fn emit_turn(
     init.slash_commands = Some(stream_init_slash_commands());
     // init.agents / init.plugins remain None — genuinely ABSENT.
     init.permission_mode = permission_mode.to_string();
-    init.uuid = next_event_id(seq);
-    if let Ok(line) = stream_json::system_init(&init) {
-        println!("{line}");
-        publish(&line, herdr_stream);
-    }
+    init
+}
 
-    let assistant = AssistantEvent::text(
-        final_text.to_string(),
-        prep.model.clone(),
-        prep.session_id.clone(),
-        next_event_id(seq),
-    );
-    if let Ok(line) = serde_json::to_string(&assistant) {
-        println!("{line}");
-        publish(&line, herdr_stream);
-    }
-
+/// Emit the terminal `result` frame for one turn.
+///
+/// The second half of the former [`emit_turn`]; split for #605 so the streaming `-p` observer can
+/// emit frames DURING the turn and this closes the run at its end.
+#[allow(clippy::too_many_arguments)]
+fn emit_result(
+    prep: &Prepared,
+    result: &RunResult,
+    final_text: &str,
+    duration_ms: u64,
+    terminal_subtype: &str,
+    seq: &mut u64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
     let stop_reason = match result.outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
@@ -2224,9 +2405,55 @@ fn emit_turn(
     // is a number a consumer can read rather than a pattern someone has to remember.
     .with_language_guard(language_guard_counter(prep));
     if let Ok(line) = serde_json::to_string(&terminal) {
-        println!("{line}");
+        emit_line(&line);
         publish(&line, herdr_stream);
     }
+}
+
+/// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
+/// observed order; the `system`/`init` preamble leads every turn).
+///
+/// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
+/// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
+/// one (`TurnVerdict`, #193); the frame shape itself is unchanged.
+#[allow(clippy::too_many_arguments)]
+fn emit_turn(
+    prep: &Prepared,
+    result: &RunResult,
+    final_text: &str,
+    permission_mode: &str,
+    duration_ms: u64,
+    terminal_subtype: &str,
+    seq: &mut u64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
+    let mut init = build_init(prep, permission_mode);
+    init.uuid = next_event_id(seq);
+    if let Ok(line) = stream_json::system_init(&init) {
+        emit_line(&line);
+        publish(&line, herdr_stream);
+    }
+
+    let assistant = AssistantEvent::text(
+        final_text.to_string(),
+        prep.model.clone(),
+        prep.session_id.clone(),
+        next_event_id(seq),
+    );
+    if let Ok(line) = serde_json::to_string(&assistant) {
+        emit_line(&line);
+        publish(&line, herdr_stream);
+    }
+
+    emit_result(
+        prep,
+        result,
+        final_text,
+        duration_ms,
+        terminal_subtype,
+        seq,
+        herdr_stream,
+    );
 }
 
 /// #515: the reply-language guard's counter, as the result frame carries it.
