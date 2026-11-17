@@ -659,6 +659,8 @@ impl WireQueryResponse {
             filter_note: synthesise_filter_note(hidden, floor),
             recall_mode: lane.mode().to_string(),
             semantic_degraded: lane.semantic_degraded(),
+            // Reaching here means the query ANSWERED; the lane it ran on says nothing failed.
+            query_failed: false,
             // The rerank witness is client-side and lands after the round-trip (#451).
             rerank_note: None,
         }
@@ -3251,6 +3253,8 @@ impl SageTransport for HttpSageTransport {
                             )),
                             recall_mode: RECALL_MODE_KEYWORD.to_string(),
                             semantic_degraded: true,
+                            // The ONLY construction site that means "the query never ran".
+                            query_failed: true,
                             rerank_note: None,
                         };
                         return serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
@@ -4363,6 +4367,7 @@ mod egress_tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         let request = RecallRequest::new("the held fact");
@@ -4423,6 +4428,7 @@ mod egress_tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         // The held lane returns NOTHING: no held row ranked for this query.
@@ -4475,6 +4481,7 @@ mod egress_tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         t.append_review_queue_count(&mut envelope);
@@ -4504,6 +4511,7 @@ mod egress_tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         t.append_review_queue_count(&mut envelope);
@@ -4560,6 +4568,7 @@ mod egress_tests {
             filter_note: None,
             recall_mode: "semantic_only".into(),
             semantic_degraded: false,
+            query_failed: false,
             rerank_note: None,
         };
         t.append_review_queue_count(&mut envelope);

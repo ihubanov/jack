@@ -76,6 +76,47 @@ use jack_sage::{
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
 
+/// Promote a **degraded** recall off the `--debug` sink onto a channel a normal run actually shows
+/// (#603).
+///
+/// The incident shape: the managed node dies, the dedicated embedder is still alive, so
+/// `wire.rs`'s embed succeeded and the query degraded — `semantic_degraded: true`,
+/// `keyword_only`, an empty result carrying the node's reason in `filter_note`. Until this line
+/// existed the ONLY report of that was `jack_provider::debug::log`, which is silent without
+/// `--debug`; so the operator saw a healthy session returning nothing, which is
+/// indistinguishable from an empty store. That is the #217 "a report that cannot say no" class.
+///
+/// It announces **once per process**: this is a state of the session's node, not a per-call event,
+/// and `recall` is also the background decisions refresh (#434) — a per-call line would write one
+/// row per turn. The reason itself is carried in the turn's recall context by
+/// `jack-sage`'s `render_warm`/`dispatch`, so this notice only has to make the state known.
+///
+/// The stderr half is skipped once the TUI owns the screen, for the same measured reason
+/// [`crate::sage_node`]'s tier lines are: a line written after the grab lands on the composer row
+/// and overwrites what the user is typing. There the turn-context warning is the visible channel.
+fn announce_recall_degraded(note: Option<&str>, mode: &str) {
+    static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+    let Some(reason) = note else {
+        return;
+    };
+    ANNOUNCED.call_once(|| {
+        let mode = if mode.is_empty() {
+            "unknown lane"
+        } else {
+            mode
+        };
+        let line = format!(
+            "warning: SAGE recall DEGRADED (via {mode}) — recall is answering without its \
+             semantic tier, so an empty result does NOT mean the store is empty. Reason: {reason}"
+        );
+        if crate::sage_node::screen_owned() {
+            jack_provider::debug::log(&line);
+        } else {
+            eprintln!("{line}");
+        }
+    });
+}
+
 /// The model-facing record tool name, verbatim from `conformance/fixtures/tools/tools.json`.
 pub(crate) const REMEMBER_FACT_NAME: &str = "remember_fact";
 
@@ -1224,6 +1265,15 @@ impl SageSurface {
             status_word(outcome.status()),
             outcome.envelope().recall_mode
         ));
+        // #603: that line is invisible without `--debug`, so a degraded recall — the managed node
+        // died, the embedder is still alive, and the query degraded to an empty answer — reached
+        // the operator on no channel at all. The session-notice channel this file already uses for
+        // `startup_notice`/`join_line` matches how it surfaces everything else; see
+        // [`announce_recall_degraded`] for why it fires once per session mode rather than per call.
+        announce_recall_degraded(
+            outcome.degradation_note(),
+            outcome.envelope().recall_mode.as_str(),
+        );
         // #436/#451: "via hybrid" says which LANE served the call, not whether its reranker did.
         // The witness is the reranker's OWN log: the node's request to it is recorded there (a
         // finished task, or `stop: cancel task` when the node's deadline fired). Reading that log
