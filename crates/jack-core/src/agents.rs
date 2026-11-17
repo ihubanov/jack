@@ -34,6 +34,7 @@ use crate::agent::{
     Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
     TurnObserver, SPAWNED_MARKER,
 };
+use crate::dispatch::{classify_specialist, Specialist};
 use crate::hooks::SubagentHookSeam;
 use crate::stop::TurnOutcome;
 use crate::MutexExt;
@@ -1302,6 +1303,48 @@ impl SubagentSpec {
     }
 }
 
+/// The corrective notice for a spawn that asks a **read-only** type to implement (#601), or
+/// `None` when the dispatch is legitimate.
+///
+/// Four leads dispatched `agent:Plan` for work that needed edits and got a plan back, each only
+/// noticing after 5-25 minutes. Nothing was wrong with the *brief* — the type could not write — so
+/// the refusal names the capability, not the wording.
+///
+/// Derived from [`is_read_only_subagent`] (itself derived from [`tool_allowlist`]) and
+/// [`classify_specialist`] — the same two judges the rest of the harness uses, so this cannot drift
+/// from the fence it describes and there is no second keyword list.
+///
+/// **`verification` is exempt on purpose.** It is read-only by allowlist, but the lead's own system
+/// prompt tells it to hand the verifier "the original task" — an implementation brief — so refusing
+/// there would make the mandated verification gate impossible to run. #601's four incidents were
+/// all `Plan`.
+#[must_use]
+pub fn read_only_dispatch_refusal(spec: &SubagentSpec) -> Option<String> {
+    let agent_type = spec.subagent_type.as_deref()?;
+    if agent_type.eq_ignore_ascii_case("verification") {
+        return None;
+    }
+    if !is_read_only_subagent(Some(agent_type)) {
+        return None;
+    }
+    if classify_specialist(&spec.prompt) != Specialist::Plan {
+        return None;
+    }
+    // The type that can do this work: get it from the allowlist, not a hardcoded name.
+    let write_capable = SUBAGENT_TYPES
+        .iter()
+        .copied()
+        .find(|ty| !is_read_only_subagent(Some(*ty)))
+        .unwrap_or(DEFAULT_SUBAGENT_TYPE);
+    Some(format!(
+        "this Agent call was NOT run: `subagent_type=\"{agent_type}\"` is a READ-ONLY agent — it \
+         cannot edit, write, or commit — but the brief asks for changes. It would have returned a \
+         plan and no change, after several minutes. Re-issue the SAME brief with \
+         `subagent_type=\"{write_capable}\"` to actually make the change (or keep \
+         `\"{agent_type}\"` only if you really do want a plan back)."
+    ))
+}
+
 fn required_string(
     value: Option<&Value>,
     field: &'static str,
@@ -2285,7 +2328,17 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if tool == AGENT_TOOL_NAME {
             return match SubagentSpec::from_input(input) {
-                Ok(spec) => self.spawner.spawn(spec).await,
+                Ok(spec) => match read_only_dispatch_refusal(&spec) {
+                    // #601: refuse rather than spend minutes producing a plan nobody wanted.
+                    Some(notice) => ToolOutput {
+                        content: notice,
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                        outcome: None,
+                    },
+                    None => self.spawner.spawn(spec).await,
+                },
                 Err(err) => ToolOutput {
                     content: format!("invalid Agent tool input: {err}"),
                     blocks: None,
@@ -5954,5 +6007,124 @@ mod report_313_tests {
             "and reads the error itself: {}",
             out.content
         );
+    }
+
+    /// A [`SubagentSpawner`] that records whether it was asked to spawn (#601).
+    struct RecordingSpawner {
+        spawns: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingSpawner {
+        fn new() -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn spawns(&self) -> usize {
+            self.spawns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl SubagentSpawner for RecordingSpawner {
+        async fn spawn(&self, _spec: SubagentSpec) -> ToolOutput {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #601: a brief that asks for changes must not go to a read-only type in silence. The lead is
+    /// told the type cannot write and is offered the one that can, and no child is spawned.
+    #[tokio::test]
+    async fn a_write_brief_on_a_read_only_type_is_refused_and_names_a_write_capable_type() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "fix the pty test",
+                    "prompt": "fix the failing pty test and open an MR",
+                    "subagent_type": "Plan",
+                }),
+            )
+            .await;
+        assert!(
+            out.is_error,
+            "the dispatch is a visible refusal, not a silent run: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("READ-ONLY"),
+            "the notice names the capability it lacks: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("general-purpose"),
+            "and offers the write-capable type by name: {}",
+            out.content
+        );
+        assert_eq!(
+            runner.spawner.spawns(),
+            0,
+            "no read-only child was spawned for a write brief"
+        );
+    }
+
+    /// #601's other half: a genuine research brief still goes to `Plan` untouched — no refusal, no
+    /// warning, and the spawn happens.
+    #[tokio::test]
+    async fn a_research_brief_on_plan_is_spawned_with_no_warning() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c2",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "map the spinner",
+                    "prompt": "find where the spinner glyphs are defined",
+                    "subagent_type": "Plan",
+                }),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "a research brief is not refused: {}",
+            out.content
+        );
+        assert_eq!(out.content, "spawned", "the child ran as asked");
+        assert_eq!(runner.spawner.spawns(), 1, "exactly one child was spawned");
+    }
+
+    /// #601 does not become a blocker for the verification gate the lead's own system prompt
+    /// mandates: `verification` is read-only by allowlist but is handed the original task.
+    #[tokio::test]
+    async fn a_verification_spawn_is_never_refused_even_with_a_write_brief() {
+        let runner = AgentToolRunner::only(RecordingSpawner::new());
+        let out = runner
+            .run(
+                "c3",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "verify the fix",
+                    "prompt": "implement this change and verify it",
+                    "subagent_type": "verification",
+                }),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "the verifier is never refused: {}",
+            out.content
+        );
+        assert_eq!(runner.spawner.spawns(), 1);
     }
 }
