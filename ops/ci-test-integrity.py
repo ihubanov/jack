@@ -42,6 +42,10 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # `#[tokio::test(flavor = "multi_thread")]`. Requiring a bare `]` would have missed those, so a
 # new test written that way would never be demanded to run.
 TEST_ATTR = re.compile(r"^\s*#\[(?:tokio::)?test\b[^\]]*\]")
+# The same two attributes, unanchored and `]`-free, for matching inside a joined attribute block
+# (`#[allow(dead_code)] #[test]`, or a multi-line `#[tokio::test(flavor = …)]`).
+TEST_ATTR_ANY = re.compile(r"#\[(?:tokio::)?test\b")
+CFG_ANY = re.compile(r"#\[cfg[!(]")
 FN_DECL = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
 COMPILING = re.compile(r"\sCompiling\s+([A-Za-z0-9_-]+)\s+v\d")
 RESULT = re.compile(r"\stest\s+(.+?)\s+\.\.\.\s+(?:ok|ignored|FAILED)")
@@ -54,25 +58,54 @@ def git(*args: str) -> str:
 
 
 def test_names_in_source(text: str) -> set[str]:
-    """Test fn names declared in one file's text: a fn whose nearest preceding attribute is a
-    test attribute (within a short window, so a doc comment cannot leak across).
+    """Test fn names declared in one file's text: a fn whose OWN attribute block carries a test
+    attribute.
+
+    The block is the run of attributes and doc comments immediately above the fn. It ends at the
+    first line of CODE — the previous item's declaration, its closing brace, or any other statement
+    — because Rust attaches an attribute to the item that follows it and to nothing else. A
+    forward pass is what makes "immediately above" exact; an earlier version matched any `#[test]`
+    within a fixed 5-line window, which ran past the end of the previous item and turned a helper
+    fn into a demanded test (#578). The live false red was !1546's
+    `agent::tests::…::tool_round`, a nested helper returning `Vec<Event>` defined a few lines under
+    a short `#[tokio::test]` fn: it inherited that test's attribute, so the guard demanded a result
+    line the harness never prints, and the same red hit !1545 and !1547.
+
+    Attributes may span several lines (`#[tokio::test(` … `)]`, `#[cfg(all(` … `))]`), so a block
+    is held open until its brackets balance and is matched as ONE string — matching line by line
+    would miss the multi-line arms the first version already knew about.
 
     A test carrying `#[cfg(...)]` is EXCLUDED: whether it compiles depends on the feature set the
     job was given, so demanding it ran would false-red a correct run. Only unconditionally
     compiled tests are gated.
     """
     names: set[str] = set()
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
+    pending: list[str] = []
+    depth = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if depth > 0:
+            # Mid-attribute: keep collecting until the brackets balance.
+            pending.append(stripped)
+            depth = max(0, depth + stripped.count("[") - stripped.count("]"))
+            continue
+        if not stripped or stripped.startswith(("//", "/*", "*", "*/")):
+            continue
+        if stripped.startswith("#"):
+            pending.append(stripped)
+            depth = max(0, stripped.count("[") - stripped.count("]"))
+            continue
         decl = FN_DECL.match(line)
-        if not decl:
-            continue
-        window = [w.strip() for w in lines[max(0, i - 5) : i]]
-        if not any(TEST_ATTR.match(w) for w in window):
-            continue
-        if any(w.startswith("#[cfg!") or w.startswith("#[cfg(") for w in window):
-            continue
-        names.add(decl.group(1))
+        if decl and pending:
+            # Join the block so a multi-line attribute matches as one string, and search rather
+            # than match: `TEST_ATTR` is `^`-anchored, so a test attribute that follows another
+            # (`#[allow(dead_code)] #[test]`) would otherwise be missed and the test silently
+            # ungated — the false green this whole gate exists to stop.
+            attrs = " ".join(pending)
+            if TEST_ATTR_ANY.search(attrs) and not CFG_ANY.search(attrs):
+                names.add(decl.group(1))
+        # Any other line of code ends the block: attributes belong to the item directly below.
+        pending = []
     return names
 
 
@@ -532,6 +565,57 @@ def self_test(quiet: bool = False) -> int:
             print("SELFTEST FAILED: excused a test from a file-gated binary the trace proves RAN")
             return 1
         print("self-test ok: still demands the test when the trace proves the file's binary ran")
+
+        # Fixture J: a helper fn defined a few lines under a short one-line test is NOT a test.
+        # This is the live false red on !1545, !1546 and !1547: `test_names_in_source` matched any
+        # `#[test]` within a 5-line window, which ran past the end of the preceding item, so
+        # `agent::tests::…::tool_round` — a nested helper returning `Vec<Event>`, defined two lines
+        # under a doc comment inside a `#[tokio::test]` fn — was demanded to report a result line
+        # the harness never prints for a non-test.
+        #
+        # Both directions matter: the helper must be EXCUSED, and the real test above it must
+        # still be DEMANDED (otherwise this fix would silently stop gating short tests).
+        (tmp / "crates/jack-core/src/helper.rs").write_text(
+            "#[test]\nfn a_real_test_above_the_helper() {}\n\n"
+            "/// A doc comment on the helper.\n"
+            "fn helper_right_after_a_short_test() -> Vec<u8> {\n"
+            "    vec![]\n"
+            "}\n"
+        )
+        git("add", "-A")
+        git("commit", "-qm", "base for the helper-window case")
+        helper_base = git("rev-parse", "HEAD").strip()
+        (tmp / "crates/jack-core/src/helper.rs").write_text(
+            "#[test]\nfn a_real_test_above_the_helper() {}\n\n"
+            "/// A doc comment on the helper.\n"
+            "fn helper_right_after_a_short_test() -> Vec<u8> {\n"
+            "    vec![]\n"
+            "}\n\n"
+            "#[test]\nfn a_new_test_beside_the_helper() {}\n"
+        )
+        git("add", "-A")
+        git("commit", "-qm", "add a test beside the helper")
+        (tmp / "j.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-core v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O test helper::a_new_test_beside_the_helper ... ok\n"
+            "2026-11-15T12:28:57Z 01O test helper::a_real_test_above_the_helper ... ok\n"
+        )
+        problems = check(helper_base, "j.log", "crates")
+        if any("helper_right_after_a_short_test" in p for p in problems):
+            print("SELFTEST FAILED: counted a helper fn under a short test as a test (the !1546 shape)")
+            for p in problems:
+                print("   ", p)
+            return 1
+        # And the real test next to the helper must still be gated: omit it from the trace.
+        (tmp / "j2.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-core v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O test helper::a_real_test_above_the_helper ... ok\n"
+        )
+        problems = check(helper_base, "j2.log", "crates")
+        if not any("a_new_test_beside_the_helper" in p for p in problems):
+            print("SELFTEST FAILED: stopped gating a real test that shares a file with a helper")
+            return 1
+        print("self-test ok: ignores a helper under a short test, still gates the tests beside it")
 
         # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
         # are violations of a change set, so an empty-or-unavailable change set passes them
