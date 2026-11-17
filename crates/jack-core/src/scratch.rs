@@ -483,7 +483,6 @@ pub fn end_session() -> Option<PathBuf> {
     Some(dir)
 }
 
-
 ///
 /// **No dependency is added for this.** `/proc/self/status` carries `Uid:` on Linux; elsewhere the
 /// uid comes from the metadata of a file this process just created in `temp_root`, via
@@ -1135,7 +1134,11 @@ mod tests {
         std::fs::write(dir.join("payload"), b"x").expect("content");
         {
             let guard = SessionScratchGuard::new(&root, "1000", proj, SESSION).expect("armed");
-            assert_eq!(guard.path(), Some(dir.as_path()), "the guard names the leaf");
+            assert_eq!(
+                guard.path(),
+                Some(dir.as_path()),
+                "the guard names the leaf"
+            );
             assert!(dir.is_dir(), "arming must not remove anything");
         }
         assert!(
