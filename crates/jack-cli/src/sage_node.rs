@@ -279,6 +279,57 @@ const TEARDOWN_LOCK_WAIT: Duration = Duration::from_secs(2);
 /// How long a NON-signal caller may wait for the start lock ([`ensure`], [`stop`], [`wipe`]).
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
+// --- #603: the managed node runs in its OWN scope, never the attacher's cgroup. ---
+
+/// Unit-name prefix for the scope the node runs in. The install id ([`install_id`]) is appended so
+/// two Jack installs on one host — each with its own `SAGE_HOME`, and so its own node — never share
+/// a unit. A `.scope` and not a `.service`: `systemd-run --scope` EXECs the payload rather than
+/// forking a managed service, so the pid Jack records in the sentinel is the node's own pid (see
+/// [`scope_command`], where that property is load-bearing for the pid-based teardown).
+///
+/// NO `#[cfg(unix)]`, unlike the cap/oom constants below: this one is read by [`node_scope_unit_name`],
+/// which the always-compiled [`spawn_and_wait`] calls on EVERY target (the pid/name pair is computed
+/// outside the `Option`, so the sentinel can record which unit a node is in). Gating it would break
+/// the `windows-msvc-check` row, which compiles `jack-cli` for `x86_64-pc-windows-msvc`.
+const NODE_SCOPE_UNIT_PREFIX: &str = "jack-sage-node";
+
+/// The node scope's memory cap. The node, the managed Ollama judge IT spawns, and its own reranker
+/// all live inside this one scope, so the cap has to cover the whole brain; 8G is the value the
+/// operator's hand-made scope on this host uses. Overridable per install ([`NODE_SCOPE_MEMORY_MAX_ENV`]).
+///
+/// Unix-only because its only reader is [`node_scope_command`], which does not exist off unix; an
+/// unused `const` is a `dead_code` warning and the lint rows run `-D warnings`.
+#[cfg(unix)]
+const NODE_SCOPE_MEMORY_MAX: &str = "8G";
+
+/// Operator override for [`NODE_SCOPE_MEMORY_MAX`]; the literal `none` emits NO `MemoryMax`
+/// property at all, which is the escape hatch for a big-memory box whose node must be unbounded.
+#[cfg(unix)]
+const NODE_SCOPE_MEMORY_MAX_ENV: &str = "JACK_SAGE_NODE_MEMORY_MAX";
+
+/// Operator override for [`NODE_SCOPE_OOM_POLICY`].
+#[cfg(unix)]
+const NODE_SCOPE_OOM_POLICY_ENV: &str = "JACK_SAGE_NODE_OOM_POLICY";
+
+/// The scope's `OOMPolicy`. `continue`, deliberately NOT `stop`: under `stop` systemd takes the
+/// WHOLE scope down when ONE of its processes is OOM-killed. The judge (`ollama`/`llama-server`,
+/// which the NODE spawns) and the node's own reranker are the scope's biggest consumers, so the
+/// likeliest victim inside the cap is the judge — and killing the node with it takes recall down
+/// too, which is the original incident at smaller scale. `continue` keeps the node answering
+/// whatever the cap leaves it; the judge being gone is a degraded recall quality, and #603's
+/// silent-degradation half is what SURFACES that rather than letting it be quiet.
+#[cfg(unix)]
+const NODE_SCOPE_OOM_POLICY: &str = "continue";
+
+/// Set this to run the node in the attacher's cgroup, the pre-#603 behaviour. A named opt-out,
+/// not a silent fallback: on a host with no user systemd manager or no `systemd-run` the wrap is
+/// skipped LOUDLY (see [`spawn_and_wait`]), and this variable is how an operator who cannot use a
+/// scope states that up front instead of on every start.
+///
+/// NO `#[cfg(unix)]`: [`spawn_and_wait`] reads it on every target to decide WHICH fallback sentence
+/// to print, and that function is compiled for Windows too.
+const NODE_SCOPE_DISABLE_ENV: &str = "JACK_SAGE_NODE_NO_SCOPE";
+
 // --- #218 lifecycle state, process-global. ---
 
 /// Set once this process has attached to (or started) Jack's node, so [`detach_on_exit`] knows
@@ -6833,6 +6884,185 @@ fn rerank_max_candidates_for(rerank_target: Target) -> u32 {
     }
 }
 
+/// A stable 64-bit id for THIS install, derived from its data root (#603).
+///
+/// The scope unit name has to differ per install — two Jack installs on one host each run their own
+/// node, and a shared unit name would put both in one cgroup, so a cap set for one would OOM the
+/// other. The data root is the thing that already distinguishes installs (every other isolation
+/// decision keys on it), so the id is FNV-1a over its string form: no dependency, deterministic
+/// across runs and hosts, and short enough to read in `systemctl --user list-units`. It is an
+/// IDENTIFIER, not a hash in any security sense; nothing is authenticated with it.
+///
+/// Compiled on EVERY target, unlike the cap/oom knobs: [`spawn_and_wait`] is common code and calls
+/// [`node_scope_unit_name`], which calls this, on the path that builds the sentinel. A `#[cfg(unix)]`
+/// here would not compile under the `windows-msvc-check` row, which grades `jack-cli` for
+/// `x86_64-pc-windows-msvc`.
+fn install_id(home: &Path) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for byte in home.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// The systemd `--user` scope unit this install's node runs in (#603). Fixed width hex so the name
+/// sorts and reads uniformly; the `.scope` suffix is what `systemd-run --scope` creates.
+///
+/// Also compiled on every target, for the same reason as [`install_id`]: [`spawn_and_wait`] names
+/// the unit for the sentinel whether or not a scope could be applied. On Windows nothing consumes
+/// the name (the wrap is `None` and the sentinel records `null`), but computing it unconditionally
+/// keeps the sentinel-building code free of a `cfg` and keeps the field's type the same everywhere.
+fn node_scope_unit_name(home: &Path) -> String {
+    format!("{NODE_SCOPE_UNIT_PREFIX}-{:016x}.scope", install_id(home))
+}
+
+/// Wrap `payload` in a `systemd-run --user --scope` invocation so the node is placed in its OWN
+/// cgroup rather than inheriting the attacher's (#603).
+///
+/// **Why a wrapper and not a cgroup call of our own.** `fork`/`exec` puts the node wherever the
+/// spawning Jack already is — under a Jack session owned by a `MemoryMax`-capped unit, that is the
+/// SESSION's cgroup, so the session's cap applies to the node and the session can OOM the brain it
+/// depends on. `systemd-run --scope` is the supported way to move a process you are about to start
+/// into a new transient unit.
+///
+/// **The pid stays correct, and that is load-bearing.** Teardown in this module is entirely
+/// pid-based (`NODE_CHILD`, `stop_pid`, `terminate_gracefully`), and the sentinel records
+/// `child.id()`, so the wrap is only safe if `Command::spawn`'s child IS the node. Measured on
+/// systemd 259: under `--scope` the tool `exec`s into the payload rather than forking a child and
+/// waiting, so the child pid of `systemd-run` and the node's own pid are the same process, and its
+/// `/proc/<pid>/cgroup` is the new `…/jack-sage-node-<id>.scope`. (`--scope` does wait for the
+/// payload to exit, which is why this must NOT be spawned through `Command::output()` or waited on
+/// before readiness — [`spawn_detached`] takes the child handle and returns immediately, exactly as
+/// it already did, and `wait_ready` polls the node's own port.)
+///
+/// Every parameter that decides the outcome is INJECTED (`bin`, `unit`, `cap`, `oom`) for the same
+/// reason [`apply_judge_env`] takes `enabled` as an argument: a unit test asserts the exact argv
+/// without a user systemd manager, without a live node, and without depending on the PATH of the
+/// machine running the test.
+///
+/// **The payload's environment is carried across — with the right reason.** A `--scope` DOES
+/// inherit the caller's environment (the tool execs the payload in place), so nothing is lost if it
+/// is omitted; but inheriting is exactly what the payload's `env_remove`s exist to PREVENT. The
+/// payload deliberately removes `SAGE_HUNCH_URL`/`_INCLUDE_DOMAINS`, and the judge triple's
+/// `OLLAMA_LLM_LIBRARY` when the gate is off, so that a value in the LAUNCHER's environment cannot
+/// redirect the node behind Jack's back (#436 S3). Replaying only the `env`s and leaning on
+/// inheritance would hand every one of those a path back in. So each entry is replayed faithfully:
+/// `Some(v)` sets it, `None` keeps the removal — the `env_remove`s are as load-bearing as the
+/// `env`s.
+#[cfg(unix)]
+fn scope_command(payload: &Command, bin: &Path, unit: &str, cap: &str, oom: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--user")
+        .arg("--scope")
+        // `--quiet` keeps a start/stop transcript out of the node's captured stderr (`NODE_LOG`,
+        // #451), which is a channel Jack reads SAGE's own degradation sentence from.
+        .arg("--quiet")
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--property=OOMPolicy={oom}"));
+    if cap != "none" {
+        cmd.arg(format!("--property=MemoryMax={cap}"));
+    }
+    // `--` closes the options: everything after it is the payload's argv, so a payload argument
+    // that happens to start with a dash can never be read as a `systemd-run` flag.
+    cmd.arg("--").arg(payload.get_program());
+    cmd.args(payload.get_args());
+    for (key, value) in payload.get_envs() {
+        match value {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    cmd
+}
+
+/// The node scope, or `None` when the node must be spawned the pre-#603 way (#603).
+///
+/// `None` is returned for two reasons, and [`spawn_and_wait`] names which one on every start: the
+/// operator opted out ([`NODE_SCOPE_DISABLE_ENV`]), or there is no `systemd-run` on `PATH` — the
+/// case on a host with no user systemd manager (a container, a minimal CI image, a non-systemd
+/// init). Wrapping unconditionally would turn "no scope available" into "no node at all", so the
+/// fallback is to the old behaviour — but LOUDLY, because a silent fallback here is exactly the
+/// failure mode #603 exists to remove: the guarantee would be absent while every surface said
+/// otherwise. The sentinel records the unit name as `null` in that case, so the absence is
+/// machine-readable too.
+///
+/// Path walking instead of `Command::new("systemd-run").spawn()`: an absolute path is chosen ONCE
+/// here, so the decision (`do we have it?`) and the use (the path in the command) cannot disagree,
+/// and a unit test can point `PATH` at a fixture directory to exercise both branches.
+///
+/// **Known limitation, stated rather than hidden.** This returns `None` only when `systemd-run` is
+/// ABSENT. A host that HAS the binary but no running `--user` manager (or a scope the manager
+/// refuses) is discovered later, when the spawn itself fails, and [`spawn_and_wait`] reports that
+/// as a start failure rather than retrying without the scope. Falling back at that point would mean
+/// spawning a process we could no longer trust to be unstarted — worse than a loud failure — so the
+/// fallback decision is deliberately made on a cheap, pre-spawn test only. A host in that state is
+/// exactly what [`NODE_SCOPE_DISABLE_ENV`] is for.
+#[cfg(unix)]
+fn node_scope_command(payload: &Command, home: &Path) -> Option<Command> {
+    if std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some() {
+        return None;
+    }
+    let bin = find_on_path("systemd-run")?;
+    let cap = std::env::var(NODE_SCOPE_MEMORY_MAX_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| NODE_SCOPE_MEMORY_MAX.to_string());
+    let oom = std::env::var(NODE_SCOPE_OOM_POLICY_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| NODE_SCOPE_OOM_POLICY.to_string());
+    Some(scope_command(
+        payload,
+        &bin,
+        &node_scope_unit_name(home),
+        &cap,
+        &oom,
+    ))
+}
+
+/// Windows has no `systemd-run` and no cgroups, so there is nothing to move the node INTO: the
+/// node stays in the attacher's job object, which is the pre-#603 behaviour. Kept as an explicit
+/// `None` rather than a `cfg` around the call site so `spawn_and_wait` has one shape on every
+/// target and the fallback it reports is the same sentence everywhere.
+#[cfg(not(unix))]
+fn node_scope_command(_payload: &Command, _home: &Path) -> Option<Command> {
+    None
+}
+
+/// Find an executable on `PATH` without spawning a process, or `None` (#603).
+///
+/// `which(1)` would be one more external command on the node-start path and one more thing to be
+/// missing; the standard library has no `PATH` lookup, so this walks it. A non-empty entry that is
+/// actually executable is the only accepted answer: a directory named `systemd-run`, or a file
+/// without the executable bit, is not a program we can run.
+#[cfg(unix)]
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        // An empty `PATH` entry means "the current directory" to the shell, and so to us.
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(program)
+        } else {
+            dir.join(program)
+        };
+        let executable = std::fs::metadata(&candidate)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if executable {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Build the `sage-gui serve` command Jack spawns, carrying the FULL environment the node runs
 /// under.
 ///
@@ -7000,7 +7230,18 @@ fn spawn_and_wait(
     // #335: measure the fresh bootstrap BEFORE the child runs (it writes `config.yaml` once it
     // initializes). This timestamp fences the pre-activation grace window.
     let bootstrap_at = performs_first_init(home).then(unix_now);
-    let mut node_cmd = spawn_command(
+    // #603: put the node in its OWN cgroup. `spawn_command` stays the pure payload builder; the
+    // scope is a WRAPPER around it, applied here — the one place a real child is about to exist —
+    // so every existing unit test that inspects the payload keeps inspecting the payload.
+    //
+    // Without this the node inherits the ATTACHER's cgroup, so a `MemoryMax` on a Jack session
+    // applies to the brain the session depends on and that cap can OOM the node (and through it
+    // recall) at a limit set for a CLI turn. In its own scope the session's cap cannot reach it,
+    // and the node's own cap (NODE_SCOPE_MEMORY_MAX) is the only one that governs it.
+    //
+    // Every failure to scope is NAMED on stderr. A silent fallback would be this issue's defect
+    // wearing a green light: the guarantee absent while every surface reads as if it were there.
+    let payload = spawn_command(
         bin,
         home,
         ports,
@@ -7009,6 +7250,31 @@ fn spawn_and_wait(
         judge_model,
         rerank,
     );
+    let scoped = node_scope_command(&payload, home);
+    let scope_unit = scoped.as_ref().map(|_| node_scope_unit_name(home));
+    let mut node_cmd = scoped.unwrap_or(payload);
+    if scope_unit.is_none() {
+        // The two reasons are different problems with different fixes, so they are not conflated:
+        // an opt-out is an operator DECISION; a missing `systemd-run` is a host that cannot offer
+        // the guarantee at all (no user systemd manager: a container, a minimal image).
+        let line = if std::env::var_os(NODE_SCOPE_DISABLE_ENV).is_some() {
+            format!(
+                "jack: starting the SAGE node in THIS session's cgroup: {NODE_SCOPE_DISABLE_ENV} is set, so #603's own-scope isolation is OFF and a memory cap on this session can OOM the node"
+            )
+        } else {
+            // `.to_string()` and NOT `format!`: this arm has no interpolation, and
+            // `clippy::useless_format` would RED the `-D warnings` lint rows on a `format!` of a
+            // bare literal. The arm above keeps its `format!` because it really does interpolate
+            // `NODE_SCOPE_DISABLE_ENV`; both arms must still be one type, so both are `String`.
+            "jack: starting the SAGE node in THIS session's cgroup: no systemd-run on PATH (no user systemd manager?), so #603's own-scope isolation CANNOT be applied and a memory cap on this session can OOM the node".to_string()
+        };
+        jack_provider::debug::log(&line);
+        // Same discipline as `tier_line`: once the TUI owns the screen a new stderr row would
+        // overwrite what the operator is typing, so the line goes to the debug sink only.
+        if !SCREEN_OWNED.load(Ordering::Relaxed) {
+            eprintln!("{line}");
+        }
+    }
     node_cmd.stdin(Stdio::null());
     // #451: capture SAGE's own stderr instead of discarding it, so the node's fallback sentence
     // (`hybrid recall reranker failed; results kept RRF order`) is readable from THIS process.
@@ -7045,6 +7311,12 @@ fn spawn_and_wait(
         "ports": { "rest": ports.rest, "tls": ports.tls,
                    "cmt_rpc": ports.cmt_rpc, "cmt_p2p": ports.cmt_p2p },
         "attachers": [],
+        // #603: the scope unit this node was placed in, ALWAYS present and `null` when the node
+        // runs in the attacher's cgroup instead. An absent guarantee has to be machine-readable:
+        // `ops/sage-node-scope-gate.sh` reads this field and a missing key would be indistinguishable
+        // from a Jack that predates the field, which is precisely the "looks fine, is not" shape
+        // this issue is about.
+        "scope": scope_unit,
     });
     if let (Some(at), Some(obj)) = (bootstrap_at, record.as_object_mut()) {
         obj.insert("bootstrap_at".into(), serde_json::json!(at));
@@ -7741,6 +8013,209 @@ mod tests {
         assert!(
             has,
             "the spawn command must set SAGE_NO_BROWSER=1 so no browser tab opens"
+        );
+    }
+
+    /// #603: the wrapper must NOT lose the payload's environment.
+    ///
+    /// The payload's env is the whole judge contract (`SAGE_HOME`, the four bind addresses,
+    /// `SAGE_NO_BROWSER`, the judge model, the CUDA cache pair, the rerank caps, the vendored
+    /// companion key) plus a set of deliberate `env_remove`s whose entire purpose is to STOP an
+    /// inherited value reaching the node. A `--scope` inherits the caller's environment, so the
+    /// `env`s would survive by accident — but the REMOVALS would not: they only exist as removals
+    /// on the command, and this wrapper is what has to reproduce them. Counting the `None` half as
+    /// "nothing to carry" is the bug this test is written to catch.
+    ///
+    /// The parameters are injected (`/usr/bin/systemd-run`, a literal unit/cap/oom) so this is a
+    /// pure builder assertion: no systemd, no spawn, no PATH dependence.
+    ///
+    /// `#[cfg(unix)]` because `scope_command` itself is unix-only: `node_scope_command` is what
+    /// Windows compiles, and it is a `None`-returning stub, so the wrapper has no Windows caller and
+    /// its tests would reference a function that does not exist there.
+    #[cfg(unix)]
+    #[test]
+    fn the_scope_wrap_carries_every_payload_env_var() {
+        let ports = NodePorts {
+            rest: 1,
+            tls: 2,
+            cmt_rpc: 3,
+            cmt_p2p: 4,
+        };
+        let payload = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            Path::new("/tmp/sage-home"),
+            ports,
+            RERANK_MAX_CANDIDATES_CPU,
+            Some("cpu"),
+            judge_server::JUDGE_MODEL,
+            None,
+        );
+        let wrapped = scope_command(
+            &payload,
+            Path::new("/usr/bin/systemd-run"),
+            "jack-sage-node-0000000000000001.scope",
+            "8G",
+            "continue",
+        );
+        // `get_envs` yields `(&OsStr, Option<&OsStr>)`, and the `None` half is MEANINGFUL (an
+        // explicit `env_remove`), so neither side can be flattened to a bare `String`: that would
+        // silently drop every removal and make the check pass for the wrong reason. Collected into
+        // owned pairs so the two iterators can be compared after the borrows end.
+        let want: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = payload
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        let got: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = wrapped
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        assert!(
+            !want.is_empty(),
+            "the payload sets no env at all — this check would be vacuous"
+        );
+        for pair in &want {
+            assert!(
+                got.contains(pair),
+                "env {:?} lost (or its value changed) in the systemd-run wrap",
+                pair.0
+            );
+        }
+        // The isolation env is set UNCONDITIONALLY by `spawn_command`, so these can be named
+        // rather than trusted to the sweep. (`SAGE_LOCAL_JUDGE_MODEL` is deliberately NOT in this
+        // list: `apply_judge_env` sets it only when the judge gate is enabled, which reads the
+        // process environment — asserting it would make this test depend on the harness.) The
+        // sweep above still covers it whenever it IS present.
+        for key in [
+            "SAGE_HOME",
+            "REST_ADDR",
+            "SAGE_TLS_ADDR",
+            "SAGE_CMT_RPC_ADDR",
+            "SAGE_CMT_P2P_ADDR",
+            "SAGE_NO_BROWSER",
+        ] {
+            assert!(
+                got.iter().any(|(k, v)| k == key && v.is_some()),
+                "{key} must reach the node through the wrap, not just be present in the payload"
+            );
+        }
+        // The `None` half must really be exercised. `apply_judge_env` ALWAYS removes these two, so
+        // their survival as removals is the check that the wrap reproduces `env_remove` and does
+        // not just inherit it away (an inherited launcher value would silently re-point the judge).
+        let removed = std::ffi::OsString::from("SAGE_HUNCH_URL");
+        assert!(
+            want.iter().any(|(k, v)| *k == removed && v.is_none()),
+            "the payload must remove SAGE_HUNCH_URL — this half of the check would be vacuous"
+        );
+        assert!(
+            got.iter().any(|(k, v)| *k == removed && v.is_none()),
+            "SAGE_HUNCH_URL must stay REMOVED through the wrap, not merely be absent"
+        );
+    }
+
+    /// #603: the wrapper's argv is exactly the scope invocation, and the payload follows the `--`.
+    ///
+    /// `--quiet` is asserted because the node's stderr IS `NODE_LOG` (#451): a `systemd-run`
+    /// transcript would land in the file the reranker-degradation sentence is read from.
+    #[cfg(unix)]
+    #[test]
+    fn the_scope_wrap_names_the_unit_the_cap_and_the_oom_policy() {
+        let payload = Command::new("/nonexistent/sage-gui");
+        let wrapped = scope_command(
+            &payload,
+            Path::new("/usr/bin/systemd-run"),
+            "jack-sage-node-0000000000000001.scope",
+            "8G",
+            "continue",
+        );
+        let argv: Vec<String> = wrapped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit=jack-sage-node-0000000000000001.scope",
+                "--property=OOMPolicy=continue",
+                "--property=MemoryMax=8G",
+                // `--` closes systemd-run's own options: everything after is payload argv. The
+                // payload's PROGRAM is an argument to systemd-run (systemd-run is the program we
+                // exec), then the payload's own args follow — `Command::get_args` excludes the
+                // program, which is why it has to be pushed explicitly and checked here.
+                "--",
+                "/nonexistent/sage-gui",
+            ],
+            "the scope invocation must be exactly these options, then `--`, then the payload"
+        );
+        assert_eq!(
+            wrapped.get_program(),
+            std::ffi::OsStr::new("/usr/bin/systemd-run"),
+            "the wrapper must exec the systemd-run it was given"
+        );
+    }
+
+    /// #603: `cap = none` is the documented escape hatch, and it must emit NO `MemoryMax` property
+    /// at all — not `MemoryMax=infinity`, not an empty value, which systemd rejects and which would
+    /// turn "unbounded" into "the node never starts".
+    #[cfg(unix)]
+    #[test]
+    fn a_none_cap_emits_no_memory_max() {
+        let payload = Command::new("/nonexistent/sage-gui");
+        let wrapped = scope_command(
+            &payload,
+            Path::new("/usr/bin/systemd-run"),
+            "jack-sage-node-0000000000000001.scope",
+            "none",
+            "continue",
+        );
+        let argv: Vec<String> = wrapped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv.iter().any(|a| a.starts_with("--property=MemoryMax")),
+            "cap `none` must emit no MemoryMax at all, got {argv:?}"
+        );
+        // The rest of the scope invocation is unchanged: only the cap is dropped.
+        assert!(argv.iter().any(|a| a == "--property=OOMPolicy=continue"));
+        assert!(argv.iter().any(|a| a == "--scope"));
+        assert!(argv.iter().any(|a| a == "--"));
+    }
+
+    /// #603: two installs on ONE host must not share a scope.
+    ///
+    /// Each install runs its own node under its own `SAGE_HOME`. A shared unit name would put both
+    /// nodes in one cgroup, so the `MemoryMax` written for one would OOM the other — the same class
+    /// of defect as the attacher-cgroup bug, just relocated. The id is derived from the data root,
+    /// so distinct roots must produce distinct units, and the SAME root must be STABLE (a name that
+    /// changed per run would leak a new transient unit on every start).
+    #[test]
+    fn two_installs_on_one_host_get_different_scopes() {
+        // `/home/u/`, not a real-looking home: the publication scanners
+        // (`ops/publish-gate.sh`, `conformance/gates/ip-fixtures/scan.py`) accept that synthetic
+        // placeholder BY CONSTRUCTION and RED on any other `/home/<name>/` — a tree the lanes
+        // publish cannot carry a plausible local absolute path, even inside a test.
+        let a = node_scope_unit_name(Path::new("/home/u/.jack/sage"));
+        let b = node_scope_unit_name(Path::new("/home/u/.jack-other/sage"));
+        assert_ne!(a, b, "distinct data roots must get distinct scope units");
+        assert_eq!(
+            a,
+            node_scope_unit_name(Path::new("/home/u/.jack/sage")),
+            "the unit name must be stable for one install across runs"
+        );
+        assert!(
+            a.starts_with(NODE_SCOPE_UNIT_PREFIX) && a.ends_with(".scope"),
+            "the unit must be a .scope under Jack's own prefix, got {a}"
+        );
+        assert_eq!(
+            node_scope_unit_name(Path::new("/home/u/.jack/sage")),
+            format!(
+                "{NODE_SCOPE_UNIT_PREFIX}-{:016x}.scope",
+                install_id(Path::new("/home/u/.jack/sage"))
+            ),
+            "the name must be the prefix plus the install id"
         );
     }
 
