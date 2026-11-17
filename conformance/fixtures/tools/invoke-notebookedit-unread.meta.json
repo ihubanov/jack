@@ -1,0 +1,36 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "f7e16b0af7cd756800bdf408e056434d96bb1917",
+  "name": "invoke-notebookedit-unread",
+  "spec": "docs/spec/tools/notebook-edit.md \u00a77",
+  "reason": "jack-internal, not reference: no transcript of a notebook edit was ever captured, so the read-before-edit refusal is the ONLY part of NotebookEdit whose string is a byte-pinned contract (the same NOT_READ string Edit/Write carry). The success path is unreachable on this surface for the reason given in invoke-edit-success.meta.json: `jack --invoke-tool` builds a fresh `jack_tools::default_set()` per process, so the shared ReadLedger is empty and the tool always takes the refusal. This case therefore pins the gate, not the edit.",
+  "workspace": {
+    "files": {
+      "nb.ipynb": "{\"nbformat\": 4, \"nbformat_minor\": 5, \"metadata\": {}, \"cells\": [{\"cell_type\": \"code\", \"id\": \"c1\", \"metadata\": {}, \"source\": \"x = 1\"}]}"
+    }
+  },
+  "invoke": {
+    "tool": "NotebookEdit",
+    "input": {
+      "notebook_path": "$WORKSPACE/nb.ipynb",
+      "cell_id": "c1",
+      "new_source": "x = 2"
+    }
+  },
+  "expect": {
+    "status": "error",
+    "content": {
+      "compare": "exact",
+      "value": "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: File has not been read yet. Read it first before writing to it.\"",
+      "normalise": [
+        "json_canonical"
+      ]
+    }
+  }
+}

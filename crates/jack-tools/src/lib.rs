@@ -476,6 +476,9 @@ mod monitor;
 // (`notebook::{parse, render}`, `Cell::raw`) because the parallel `NotebookEdit` lane (#591)
 // serialises a notebook back through it.
 mod notebook;
+// #591: the write half of the notebook lane. `Read` decodes a `.ipynb`; this edits one cell and
+// serialises the notebook back through the same `Cell::raw` model, so the two halves cannot drift.
+mod notebook_edit;
 mod read;
 mod runtime;
 // #574: the scan bounds every filesystem tool shares. A lane's wide `--add-dir` holds worktrees
@@ -527,6 +530,7 @@ pub use monitor::{
     SAMPLE_INTERVAL,
 };
 pub use notebook::{Cell, Notebook, MAX_CELL_TEXT_CHARS, MAX_OUTPUT_TEXT_CHARS};
+pub use notebook_edit::NotebookEdit;
 pub use read::Read;
 pub use runtime::ToolRuntime;
 pub use todo::TodoWrite;
@@ -575,7 +579,11 @@ pub fn default_set_with_history_in(
     set.register(Arc::new(
         Edit::with_env(ledger.clone(), env).with_history(history.clone()),
     ));
-    set.register(Arc::new(Write::new(ledger).with_history(history)));
+    set.register(Arc::new(Write::new(ledger.clone()).with_history(history)));
+    // #591: the notebook half of the write surface. Registered BESIDE `Write` because it takes the
+    // same `ReadLedger`: a `.ipynb` read through `Read` licenses the cell edit, exactly as a text
+    // file read licenses `Edit`.
+    set.register(Arc::new(NotebookEdit::new(ledger)));
     #[cfg(feature = "grep-tool")]
     set.register(Arc::new(Grep::new()));
     set.register(Arc::new(TodoWrite::new()));
