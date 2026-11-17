@@ -68,7 +68,6 @@ pub const TOKEN_CEILING_FIELD: &str = "max_tokens";
 /// prompt_tokens` (35 + 1 = 36) with `predicted_n == completion_tokens` (3).
 pub const TIMINGS_FIELD: &str = "timings";
 
-
 /// Refuse a neutral field this adapter cannot map to the OpenAI wire, naming the field.
 fn refuse(field: &str, why: &str) -> ProviderError {
     ProviderError::Unsupported(format!("openai-compat: cannot map `{field}`: {why}"))
@@ -710,7 +709,6 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 output_tokens: u32::try_from(predicted).unwrap_or(u32::MAX),
             }));
         }
-
     }
 }
 
