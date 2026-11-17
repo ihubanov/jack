@@ -178,3 +178,153 @@ fn plain_print_stream_json_emits_the_documented_frame_group() {
         "all three frames name the same session"
     );
 }
+
+/// A gateway that answers the FIRST request and then holds every later one open.
+///
+/// #605's counterpart to [`serve_one_answer`]: the first answer lets the run reach a real turn (so
+/// `system`/`init` and an `assistant` frame are produced); the held second request is what a
+/// harness timeout kills during.
+fn serve_then_hang(reply: &str) -> String {
+    let body = format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{reply}\"}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    std::thread::spawn(move || {
+        let mut first = true;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut request = [0u8; 65536];
+            let _ = sock.read(&mut request);
+            if first {
+                first = false;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            } else {
+                // Hold this request open and park the thread: the run is now "still working", which
+                // is the state a benchmark harness times out and kills.
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// #605 acceptance — frames reach a PIPED stdout WHILE the run is going, so a kill mid-run loses at
+/// most the line in flight.
+///
+/// The defect: in the `jack-flash-full` TB harness every timed-out trial's `agent/jack.txt` held
+/// only the two startup warnings — zero stream-json events, zero `tool_use` — while every completed
+/// trial's log held the whole frame group. All 13 timed-out trials were byte-identical (2,317
+/// bytes, 9+ exactly), which is not what a lazy flush looks like: a buffer that is merely flushed
+/// too late loses events *sometimes*, but this was structural. `-p` wired no observer at all and
+/// printed the entire group from one `emit_turn` call **after** the turn loop returned, through
+/// `println!`, which block-buffers on a pipe.
+///
+/// This test reproduces the harness's shape: the gateway answers once then hangs, the child's stdout
+/// is piped through a reader, and the child is `SIGKILL`ed. `SIGKILL` cannot be caught, so it
+/// defeats any exit-time flush: if the frames are on the pipe while the run is alive the test
+/// passes; if they were only ever buffered, it fails.
+#[test]
+fn frames_reach_the_pipe_before_the_run_is_killed() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let base_url = serve_then_hang("working");
+    let home = scratch_home();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "do the thing",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "88888888-8888-4888-8888-888888888888",
+            "--model",
+            "stub-605",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-605")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn jack --print --output-format stream-json");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    // Read the pipe on a thread and report each frame as it ARRIVES, so the assertion is about what
+    // was on the pipe while the process lived, not about what survived an exit-time flush.
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Collect frames until the `system`/`init` preamble arrives, bounded so a regression that writes
+    // nothing fails instead of hanging the suite.
+    let mut seen: Vec<String> = Vec::new();
+    let mut saw_init = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                let is_init = line.contains(r#""type":"system""#)
+                    && line.contains(r#""subtype":"init""#);
+                seen.push(line);
+                if is_init {
+                    saw_init = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    // THE discrimination: kill the run the way the harness does, WITHOUT letting it exit cleanly.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+
+    assert!(
+        saw_init,
+        "the `system`/`init` preamble must reach a PIPED stdout while the run is still alive — a \
+         killed run that writes nothing leaves the harness an empty log (#605). Frames seen: \
+         {seen:?}"
+    );
+
+    // What was read must be complete JSON: losing "at most the line in flight" means the frames
+    // BEFORE the kill are intact, not torn.
+    for line in &seen {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|e| panic!("a frame reached the pipe torn ({e}): {line}"));
+    }
+}
