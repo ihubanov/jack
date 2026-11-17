@@ -21,6 +21,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Serve one scripted text answer on every connection until the test process exits.
 fn serve_one_answer(reply: &str) -> String {
@@ -58,8 +59,21 @@ fn serve_one_answer(reply: &str) -> String {
 
 /// A scratch config home with trust recorded, so the run reaches the turn instead of stopping at
 /// the workspace gate (the same opt-in path the shipped binary gives a user).
-fn scratch_home() -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-print-stream-529-{}", std::process::id()));
+///
+/// Unique per CALL, not per process: both tests in this binary run concurrently, so a
+/// process-keyed directory let one test's `remove_dir_all` pull the ground out from under the
+/// other's live child, which then died with `session: No such file or directory` (#605). The
+/// label separates the tests and the counter separates two calls even from the same label.
+///
+/// The prune is for a leftover, not for a live peer: a run that panics before its cleanup leaves
+/// its directory behind, and a recycled pid plus the same label and counter could name it again —
+/// so the reused name starts empty instead of inheriting a stale trust record and session file.
+fn scratch_home(label: &str) -> std::path::PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("jack-print-stream-529-{}-{label}-{seq}", std::process::id());
+    let home = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
@@ -75,7 +89,7 @@ fn scratch_home() -> std::path::PathBuf {
 #[test]
 fn plain_print_stream_json_emits_the_documented_frame_group() {
     let base_url = serve_one_answer("OK");
-    let home = scratch_home();
+    let home = scratch_home("group");
 
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
@@ -247,7 +261,7 @@ fn frames_reach_the_pipe_before_the_run_is_killed() {
     use std::time::{Duration, Instant};
 
     let base_url = serve_then_hang("working");
-    let home = scratch_home();
+    let home = scratch_home("kill");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
