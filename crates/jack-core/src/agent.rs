@@ -1780,6 +1780,15 @@ pub struct Agent {
     /// §10.2 (#303 S3): the turn-end verification gate's judge. `None` fails open (no judgement,
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #600: the general done-check's **deriver** — the bounded, provider-shaped side-call that
+    /// turns the original request into acceptance criteria with cited evidence. `None` fails open
+    /// (no criteria known, the regex hint is the only input), and the whole check is additionally
+    /// gated on `config.verify.done_check`, which is OFF by default.
+    ///
+    /// Armed separately from the judge on purpose: a [`jack_dynmem::JudgeTransport`] answers one
+    /// probability per check id and cannot carry a criterion's text plus the call id it cites, so
+    /// the two seams are different traits over different wires (see `verify.rs`'s module docs).
+    criteria_deriver: Option<Arc<dyn crate::verify::CriteriaDeriver>>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -1909,6 +1918,7 @@ impl Agent {
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
+            criteria_deriver: None,
             language_judge: None,
             language_stats: Mutex::new(crate::language_guard::GuardStats::default()),
             read_budget_nudged: AtomicBool::new(false),
@@ -1996,6 +2006,27 @@ impl Agent {
         judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     ) -> Self {
         self.verify_judge = judge;
+        self
+    }
+
+    /// Arm the #600 **general done-check**'s deriver — the bounded provider side-call that turns the
+    /// original request into acceptance criteria with cited evidence.
+    ///
+    /// `None` fails open: no criteria are known, so the check contributes nothing and the turn path
+    /// is what it was before #600. The check is *additionally* gated on
+    /// [`crate::verify::VerificationSettings::done_check`], which is OFF by default, so arming a
+    /// deriver is inert until an operator turns the flag on.
+    ///
+    /// Separate from [`Self::with_verify_judge`] because the two are different wires: a
+    /// [`jack_dynmem::JudgeTransport`] answers one probability per check id and carries no free
+    /// text, so a criterion's own wording plus the call id it cites cannot ride it (the finding
+    /// that settled #600's design — see `crate::verify`'s module docs).
+    #[must_use]
+    pub fn with_criteria_deriver(
+        mut self,
+        deriver: Option<Arc<dyn crate::verify::CriteriaDeriver>>,
+    ) -> Self {
+        self.criteria_deriver = deriver;
         self
     }
 
@@ -3680,9 +3711,17 @@ impl Agent {
                     // #600: the call's INPUT rides along too. The excerpt above is the result, so
                     // without it "did this run fetch the endpoint the task named?" is unanswerable
                     // — the target only ever appears in the request.
+                    //
+                    // #600: and its `id`/`wrote` are stamped HERE, the one place a call is
+                    // recorded. `id` is the log position a derived criterion cites as evidence;
+                    // `wrote` is the freshness boundary, and the runner is the only code that sees
+                    // the command line, so the read-only-`Bash` decision has to be made here rather
+                    // than inferred in `verify` (see `call_changed_state`).
+                    let position = used.len();
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
-                            .with_input(&input.to_string()),
+                            .with_input(&input.to_string())
+                            .with_effect(position, call_changed_state(&name, &input)),
                     );
                     // #577: a successful `Brief` is this worker's typed result. Captured HERE
                     // because the value never reaches the transcript: `tool_output` keeps
@@ -6400,31 +6439,83 @@ impl Agent {
         // recent one. On a long run the latest ask is a sub-goal ("the sudoers file was missing");
         // what must be satisfied is what the run was OPENED with. A run that fixed the real bug but
         // never stood up the service the task named belongs here.
-        let task = messages
+        let request = messages
             .iter()
             .filter(|message| message.is_user_turn() && !message.is_meta())
             .map(|message| message.user_text().into_owned())
             .find(|text| !text.trim().is_empty())
-            .map(|text| crate::verify::TaskStatement::from_text(&text))
             .unwrap_or_default();
-        // The check runs BEFORE the judge and needs no judge: "the endpoint the task named was never
-        // fetched" is a fact about the call log, and a fact must not be outvoted by a probability —
-        // nor skipped merely because no judge is armed.
+        // The regex extractor over that same text is the deriver's **hint**, never a verdict:
+        // `from_text` bounds the copy it keeps, so the deriver is handed the full `request`.
+        let task = crate::verify::TaskStatement::from_text(&request);
+        // #600: the GENERAL done-check. When armed, the request's own acceptance criteria are
+        // derived by a bounded model side-call and each cited call is then checked by CODE
+        // ([`crate::verify::check_citations`]): it exists, it succeeded, and it ran after the run's
+        // last state-changing call. Any criterion without valid evidence is not done.
         //
+        // It **replaces** the regex end-state check when it answers: the extractor's finding is an
+        // input (the `task` hint) and, per the design note, "once the done-check is on, it must not
+        // block on its own". A deriver that returns `None` fails open to the regex hint below, so an
+        // unreachable or garbled side-call can never wedge a turn.
+        //
+        // Forked onto an OS thread for the same reason as the judge: the live transport blocks on
+        // its own runtime, and a panicked derivation thread is "no criteria known", never a block.
+        let derived = if settings.done_check {
+            self.criteria_deriver.as_ref().and_then(|deriver| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| deriver.derive(&request, &task, used)).join()
+                })
+                .unwrap_or_default()
+            })
+        } else {
+            None
+        };
+        if let Some(criteria) = &derived {
+            let unverified = crate::verify::check_citations(criteria, used);
+            if !unverified.is_empty() {
+                // Not a probability: the criterion is the request's own, and the call it cites is
+                // absent, failed or older than the last write. `0.0` reuses the confident-failure
+                // end rather than inventing a fourth kind of verdict.
+                let reason = crate::verify::unverified_reason(&unverified);
+                emit(
+                    crate::verify::AXIS_VERIFICATION,
+                    "block",
+                    Some(0.0),
+                    &reason,
+                );
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_VERIFICATION,
+                    reason,
+                    score: Some(0.0),
+                    decision: "confirmed",
+                });
+            }
+            emit(
+                crate::verify::AXIS_VERIFICATION,
+                "ok",
+                None,
+                &format!("all {} derived criteria cite valid evidence", criteria.len()),
+            );
+        }
+        // The regex end-state check runs only when the done-check did NOT answer — that is, when it
+        // is off, or armed with no deriver, or the derivation failed open. With the done-check
+        // armed and answered, the criteria above are the whole verdict on the task's end state.
         // It runs on the correction turn too, and MUST: an (A) failure is allowed to re-block
         // (spec :317 — only (C) is dropped on the retry), and the caller caps the loop at one
         // correction turn before ending `StopGatePrevented`. If this were skipped when
         // `blocked_once`, a model that ignored the demand and claimed done again would fall through
         // to the judge — which can pass on confidence — and end `success` without ever reaching the
         // end-state the task named. That is precisely the #600 failure.
-        if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
-            emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
-            return Some(StopDecision {
-                axis: verdict.axis,
-                reason: verdict.reason,
-                score: Some(verdict.score),
-                decision: "confirmed",
-            });
+        if derived.is_none() {
+            if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
+                emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
+                return Some(StopDecision {
+                    axis: verdict.axis,
+                    reason: verdict.reason,
+                    score: Some(verdict.score),
+                    decision: "confirmed",
+                });
+            }
         }
         let Some(judge) = &self.verify_judge else {
             return Some(make_unavailable(
@@ -7256,6 +7347,177 @@ fn jitter_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::from(d.subsec_nanos()) % 100)
+}
+
+/// #600: did this call **change files or state**? This is the freshness rule's boundary.
+///
+/// [`crate::verify::ToolCall::wrote`] decides whether evidence a derived criterion cites is still
+/// current: evidence older than the run's last state-changing call is stale. The classification is
+/// therefore load-bearing in both directions — a read-only `Bash` called a write makes an honest
+/// check look stale (a self-inflicted version of #600), and a real write called a read lets a stale
+/// citation pass (the defect #600 exists for).
+///
+/// Only the runner sees the command line, so the `Bash` decision has to be made here rather than in
+/// `verify`, whose [`crate::verify::MUTATING_TOOLS`] is the tool-level default. A non-`Bash` tool
+/// takes that default; a `Bash` call is decided by its command (see [`shell_changes_state`]).
+fn call_changed_state(name: &str, input: &Value) -> bool {
+    if name != "Bash" {
+        return crate::verify::MUTATING_TOOLS.contains(&name);
+    }
+    let Some(command) = input.get("command").and_then(Value::as_str) else {
+        // A `Bash` call whose arguments we cannot read is assumed to change state: guessing
+        // "write" costs one more cheap re-check, guessing "read" costs a silent pass.
+        return true;
+    };
+    shell_changes_state(command)
+}
+
+/// Leading words that only *wrap* a command and say nothing about whether it writes.
+const SHELL_PREFIXES: &[&str] = &["sudo", "env", "time", "nohup", "command", "builtin"];
+
+/// Commands whose whole job is to **read**. A segment that starts with one of these, carries no
+/// write marker, and is not given a write sub-command is recorded as a read.
+///
+/// Deliberately not exhaustive: every miss falls to "write", which costs a re-check, never a
+/// silent pass. `ssh` is absent on purpose — #600's own failure was a `service … restart` reached
+/// over a shell, and a remote command is not inspectable from here.
+const SHELL_READERS: &[&str] = &[
+    "ls", "cat", "head", "tail", "grep", "egrep", "rg", "find", "stat", "file", "pwd", "wc",
+    "echo", "printf", "diff", "cmp", "sort", "uniq", "cut", "tr", "column", "jq", "which", "type",
+    "basename", "dirname", "realpath", "readlink", "test", "true", "false", "sleep", "date", "id",
+    "whoami", "hostname", "uname", "ps", "df", "du", "free", "uptime", "ss", "netstat", "lsof",
+    "nslookup", "dig", "ping", "curl", "md5sum", "sha1sum", "sha256sum",
+];
+
+/// `cargo` sub-commands that only compile/check, and so do not change the task's state. `cargo
+/// fmt` is NOT here: it rewrites source files.
+const CARGO_READS: &[&str] = &["test", "build", "check", "clippy", "metadata", "tree"];
+
+/// Does one shell command line change files or state?
+///
+/// Split into segments (`;`, `&&`, `||`, `|`, `&`, newlines, quote-aware) and judged per segment;
+/// one writing segment makes the whole call a write.
+fn shell_changes_state(command: &str) -> bool {
+    shell_segments(command)
+        .iter()
+        .any(|segment| segment_changes_state(segment))
+}
+
+/// Does one command segment change state?
+fn segment_changes_state(segment: &str) -> bool {
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    // A redirection writes a file, unless the target is the null device (a common way to silence
+    // a read-only check). `2>&1` redirects a descriptor onto another, not into a file — and the
+    // target is the NEXT word, so `cmd > /dev/null` must be judged as a pair, not by the `>` alone.
+    for (index, word) in words.iter().enumerate() {
+        let trimmed = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if trimmed.starts_with(">&") {
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            // `>file` (target attached) or `> file` (target is the next word).
+            let attached = trimmed.trim_start_matches('>');
+            let target = if attached.is_empty() {
+                words.get(index + 1).copied().unwrap_or("")
+            } else {
+                attached
+            };
+            if !target.contains("/dev/null") {
+                return true;
+            }
+        }
+    }
+    // A write hidden inside an otherwise reading segment.
+    let joined = segment.to_ascii_lowercase();
+    for marker in ["sed -i", "perl -i", "awk -i inplace", "-delete", "-exec", "tee "] {
+        if joined.contains(marker) {
+            return true;
+        }
+    }
+    // Drop leading wrappers and `VAR=value` assignments to find the real command word.
+    let mut words = words.into_iter().peekable();
+    while let Some(word) = words.peek() {
+        if SHELL_PREFIXES.contains(word) || (word.contains('=') && !word.starts_with('-')) {
+            words.next();
+        } else {
+            break;
+        }
+    }
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let second = words.next();
+    if first == "cargo" {
+        return !second.is_some_and(|sub| CARGO_READS.contains(&sub));
+    }
+    if first == "git" {
+        // Only the inspection sub-commands read; everything else (commit, checkout, reset, apply,
+        // stash, clean, …) can change the tree.
+        return !second.is_some_and(|sub| {
+            matches!(
+                sub,
+                "status" | "log" | "diff" | "show" | "rev-parse" | "blame" | "describe" | "ls-files"
+            )
+        });
+    }
+    if SHELL_READERS.contains(&first) {
+        return false;
+    }
+    // A test runner is a check: it may write its own cache, never the task's end state.
+    if matches!(first, "pytest" | "jest" | "vitest" | "mocha" | "rspec") {
+        return false;
+    }
+    if matches!(first, "go" | "npm" | "yarn" | "pnpm") {
+        // `go test` / `npm test` are checks; `go build -o` / `npm install` are not.
+        return !second.is_some_and(|sub| matches!(sub, "test" | "run" | "check"));
+    }
+    // Unknown command: assume it writes. The conservative direction here is "write", because the
+    // expensive mistake is a stale citation passing, not an extra steer.
+    true
+}
+
+/// Split a shell command line into segments at the operators that start a new command, respecting
+/// single and double quotes so a `|` inside a quoted argument does not split.
+fn shell_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(open) => {
+                current.push(ch);
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                ';' | '\n' | '&' | '|' => {
+                    // `&&` and `||` are two characters; the second is swallowed here.
+                    if matches!(chars.peek(), Some(next) if *next == ch) {
+                        chars.next();
+                    }
+                    segments.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    segments.push(current);
+    segments.retain(|segment| !segment.trim().is_empty());
+    segments
 }
 
 /// Whether a provider error is the live transport's **idle-stream abort** (#372) — the stream
