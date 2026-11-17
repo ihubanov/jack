@@ -29,21 +29,31 @@ it. That is the gate's `fold` step kind. `key ctrl-o` is NOT it: that paints the
 transcript view, whose `run_full` is deliberately uncapped and therefore the one view guaranteed to
 stay unfolded.
 
-## The entries
+## Status: no entry is committed
 
-| directory | what it is |
-|---|---|
-| `005-main-g135ccc6c/` | main's own **folded** U6 render at CI job **236967** (pipeline **10095**, sha **135ccc6c**, the `jack-dev/j2-295-u6-fold` head whose merge is `6e87ef03`), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u6-fold/capture`: all eleven sidecars, the two recordings differing only in the `manifest.json` label (`… u6-fold` vs `… u6-fold (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 5 step(s) match at 160x40`. |
+**This chain is README-only.** It holds no numbered capture directory, and that is a deliberate,
+stated posture rather than an omission — the same one `../capture-160x40-u8-fence/`,
+`../capture-160x40-u8-marked/` and `../capture-160x40-u8-para/` carry.
 
-The `005-` prefix follows `../capture-160x40-u7/004-main-g30f6e27a/` in the shared numbering: this
-build's own recording is the fifth in the sequence. No greeting, U6-collapsed or U8 capture exists
-for `135ccc6c`, so reusing an earlier number would name a grid that is not on the tree.
+The chain previously held `005-main-g135ccc6c/`, recorded by CI job 236967 (pipeline 10095, sha
+135ccc6c). It was **removed** in #319's look work: four of its eleven sidecars still carried the retired
+`⎿` lead-in (`fold.txt` line 4 reads `  ⎿  {"matches":…`), a glyph the renderer no longer draws
+since #319 replaced it with `↳` in `crates/jack-tui/src/tool_render.rs`. A committed grid showing a
+glyph the tree cannot produce is a false witness of the product, so it was deleted rather than kept
+as history. Nothing reads this directory: no `.rs` and no `.py` names the path, and the `tui-parity`
+job's `rules: changes:` glob (`.gitlab-ci.yml`) is over the chain *directory*, which still exists.
 
-The previous revision of this table said "no entry checked in yet". The MR that introduced the
-chain delivered the instrument (the `fold` step), the recording script, the shape rule
-(`check_folded_block`) and the CI witness; this entry is the grid itself, copied out of that job's
-artifact. Every raw sidecar is 6439 characters — `160 × 40 + 39`, the 160×40 geometry the job
-asserts — and the `fold.raw.txt` grid passes `check_folded_block` as main ships it.
+What this chain still carries is the instrument, pending a fresh grid:
+
+- the `fold` recording script, `conformance/tools/tui_parity_tool_fold_script.txt`;
+- the shape rule `check_folded_block` in `conformance/tools/tui_parity_gate.py`, self-tested by its
+  own `--self-test` arms;
+- the CI record/diff/witness steps in the `tui-parity` job.
+
+A first committed entry returns the moment a `tui-parity` run records one and its artifact is
+copied in file-for-file — the path `../capture-160x40-u8-lines/006-main-g135ccc6c/` took, and the
+one `../capture-160x40-u8-para/012-main-g23503d3e/` records in its own Status section. Until then
+this README says so, rather than implying a grid exists.
 
 ## What a committed grid must show
 

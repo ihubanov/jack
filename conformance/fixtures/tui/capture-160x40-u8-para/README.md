@@ -75,7 +75,10 @@ pty frame (6439 characters: 160×40 rows joined, no trailing terminator).
 `check_paragraph_break` accepts it (`(True, '')`).
 
 Chain entry numbering is shared across chains (`u8/003`, `u7/004`, `u6-fold/005`, `u8-lines/006`,
-`u1/007`), so a first committed entry here was previously reserved as `008-`. That reservation was
+`u1/007`). The `u6-fold/005` ordinal is now RETIRED rather than filled: that chain's
+`005-main-g135ccc6c` entry was removed by #319's look work for carrying a glyph the renderer no
+longer draws, so it is README-only and the ordinal stays spent. A number, once used, is not
+reassigned. A first committed entry here was previously reserved as `008-`; that reservation was
 **overtaken before it was filled**: `u3-fault/008` landed first, so this chain takes the next free
 ordinal rather than the one it had reserved. The reservation is corrected here rather than left
 standing, because a README that promises an ordinal another chain already holds sends the next

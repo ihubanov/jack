@@ -113,9 +113,11 @@ grid still compares byte-for-byte.
 - `CAPTURE DIFF: IDENTICAL — all N step(s) match at W.` (`:2442`)
 - `CAPTURE DIFF: DIFFERENT — K of N step(s) differ: …` (`:2439`), with the differing row indices.
 
-A **chain** is a directory of numbered entries (`005-main-g135ccc6c`, …), each a full recording, and the
-gallery on `main` is `capture-160x40`, `-u1`, `-u3-fault`, `-u6`, `-u6-fold`, `-u7`, `-u8`,
+A **chain** is a directory of numbered entries (`006-main-g135ccc6c`, …), each a full recording, and
+the gallery on `main` is `capture-160x40`, `-u1`, `-u3-fault`, `-u6`, `-u6-fold`, `-u7`, `-u8`,
 `-u8-lines`, `-u8-marked`, `-u8-fence`, `-u8-quote`, `-u8-para`, plus `parity` and `pty`.
+`-u6-fold` is **README-only right now**: its `005-main-g135ccc6c` entry was removed by #319's look
+work for carrying a retired `⎿` glyph, so the chain holds its ordinal and no entry.
 
 **A new scenario gets a new chain directory, not a new entry in an existing one.** The slice diff selects
 an entry **by name**, so a second scenario placed beside the first would be picked as "the latest" and

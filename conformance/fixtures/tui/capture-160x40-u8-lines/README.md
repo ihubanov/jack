@@ -80,10 +80,12 @@ there; a count of three across the whole file would red on a correct render.
 |---|---|
 | `006-main-g135ccc6c/` | main's own newline-answer render at CI job **236967** (pipeline **10095**, sha **135ccc6c**), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u8-lines/capture`: all nine sidecars, the two recordings differing only in the `manifest.json` label (`… u8-lines` vs `… u8-lines (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40`. |
 
-The `006-` prefix follows the `005-main-g135ccc6c` entry this same capture round adds to the
-sibling `../capture-160x40-u6-fold/` chain, in the shared numbering. **That entry lands in !1432
-(relates to #295), so the ordering is only true once !1432 merges;** if it does not, this grid
-should be renumbered to `005-` rather than left pointing at a gap. No greeting, U6, or `long`
+The `006-` prefix follows the `005-` ordinal this capture round assigned to the sibling
+`../capture-160x40-u6-fold/` chain. **That chain is now README-only:** its `005-main-g135ccc6c`
+entry was removed by #319's look work, because several of its sidecars still drew the retired `⎿`
+lead-in that `crates/jack-tui/src/tool_render.rs` no longer emits. The numbering is unchanged — an
+ordinal, once used, is not reassigned — so `006-` is still the correct number here and this chain
+points at a retired ordinal, not at a gap that needs renumbering. No greeting, U6, or `long`
 capture exists for `135ccc6c`, so reusing an earlier number would name a grid that is not on the
 tree.
 
