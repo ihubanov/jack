@@ -134,6 +134,10 @@ mod worktree_tools;
 // list` parse plus `git` subprocess calls, std only, so the default build stays green and the
 // contract gate can drive the binary the project actually ships rather than a feature nobody sets.
 mod worktree_gc;
+// #604: the litter sweep — `jack gc`. UNCONDITIONAL like `worktree_gc` above, for the same reason:
+// a `git worktree list` parse, `git` subprocesses and `std::fs`, so the default build stays green.
+// It REPORTS by default and removes only with `--delete`.
+mod gc;
 // #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
@@ -963,6 +967,13 @@ enum TopSubcommand {
     /// Sweep finished git worktrees (dry run unless DRYRUN=0)
     #[command(hide = true)]
     WorktreeGc(crate::worktree_gc::WorktreeGcArgs),
+    // #604: `gc` ACTS — it reclaims stale worktrees and stale session scratch directories. HIDDEN
+    // like `worktree-gc`/`sage`/`herdr`: fleet maintenance is an internal control surface, so it is
+    // absent from `--help` and the surface gate's command list is unchanged. It REPORTS by default
+    // and removes only with `--delete`, so an unqualified call is always read-only.
+    /// Reclaim stale worktrees and scratch dirs (reports unless --delete)
+    #[command(hide = true)]
+    Gc(crate::gc::GcArgs),
 }
 
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -1049,6 +1060,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             unreachable!(
                 "`worktree-gc` acts; refused_reason is never called with TopSubcommand::WorktreeGc"
             )
+        }
+        TopSubcommand::Gc(_) => {
+            // #604: `gc` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here means the dispatch order regressed.
+            unreachable!("`gc` acts; refused_reason is never called with TopSubcommand::Gc")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1301,6 +1317,13 @@ async fn run(cli: Cli) -> ExitCode {
             },
         };
         return worktree_gc::run(&args.mode, &repo, args.idle_days);
+    }
+    // #604: Jack's OWN `gc` command ACTS — the litter sweep over stale worktrees and stale session
+    // scratch dirs. Below the plugin-dir guard like every acting arm (#280) and before the bucket-D
+    // block, which would otherwise print a refusal for a command that works. It REPORTS by default
+    // and removes only with `--delete`, so an unqualified call is read-only by construction.
+    if let Some(TopSubcommand::Gc(args)) = &cli.command {
+        return gc::run(args);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
