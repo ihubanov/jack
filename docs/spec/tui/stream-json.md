@@ -164,6 +164,18 @@ The assistant content is a provider-style **content-block array** (`{"type":"tex
 
 `result` repeats the final assistant text; the `result` line is the terminal event of the stream.
 
+**What `usage` counts (#598).** `input_tokens` and `output_tokens` are the **run total** — the sum
+of what the provider reported for *every* model call the run made, not just the final round. A turn
+is multi-round whenever the model calls a tool (each round is a separate billed request), so a
+last-round figure would under-report by the earlier rounds' entire prompts. A cancelled or capped
+run still reports the calls it did make. `0` means **no call reported a count** — it is never a
+fabricated figure, and cost fields stay `null`/omitted for the same reason.
+
+The `openai-compat` provider reaches this total from a **streamed** response's `timings` object
+(`input_tokens = cache_n + prompt_n`, `output_tokens = predicted_n`), because that wire carries no
+`usage` object on a streamed turn at all — see `docs/provenance/provider/598-streamed-usage.md` for
+the captures and the arithmetic.
+
 ---
 
 ## 5. Environment-dependence of the header

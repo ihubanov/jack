@@ -1232,6 +1232,48 @@ pub struct RunResult {
     /// never able to answer the ask for a report, and the lead must read that reason rather than
     /// infer it from a short answer.
     pub nudge_error: Option<String>,
+    /// #598: the token counts **every model call of this run** reported, summed. The terminal
+    /// `result` frame's `usage` is this total, so a benchmark harness records the run's real
+    /// cost. A trial is a multi-round turn (several provider round-trips with tool calls between
+    /// them), so the **last** round's figure would under-report by orders of magnitude. Zero is
+    /// the honest answer when no provider call reported anything: the loop never claims a count
+    /// it did not see.
+    pub usage: UsageTotals,
+}
+
+/// #598: the run's accumulated token counts.
+///
+/// Deliberately the plain sum of what the provider reported per model call — no cache tiers, no
+/// pricing, nothing inferred. [`TurnAssembler`]'s per-turn `usage` stays **last-wins** (it is one
+/// model call's verdict, and its consumers read it that way); this is the run-level total the
+/// `result` frame needs, accumulated where the loop sees every round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    /// Prompt tokens summed across the run's model calls.
+    pub input_tokens: u64,
+    /// Completion tokens summed across the run's model calls.
+    pub output_tokens: u64,
+}
+
+impl UsageTotals {
+    /// Add one model call's reported usage, saturating so a pathological provider cannot wrap.
+    pub fn add(&mut self, usage: jack_provider::Usage) {
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(u64::from(usage.input_tokens));
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(u64::from(usage.output_tokens));
+    }
+
+    /// Sum two already-accumulated totals (a multi-pass child run: #598).
+    #[must_use]
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+        }
+    }
 }
 
 /// #313: what the provider said about the loop's final turn — the facts the transcript cannot
@@ -2765,6 +2807,11 @@ impl Agent {
         // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
         // the run instead of spinning; a turn that calls a tool resets it.
         let mut narration_continues: u32 = 0;
+        // #598: the run's token total. Every model call of the run adds what the provider reported
+        // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
+        // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
+        // returns this total, so the calls it DID make are still counted.
+        let mut usage = UsageTotals::default();
 
         loop {
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -2777,6 +2824,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             if self.config.max_turns.is_some_and(|max| turns >= max) {
@@ -2787,6 +2835,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             // Fold any teammate that finished since the last turn back into the lead's context,
@@ -2864,10 +2913,10 @@ impl Agent {
             // #480: the transport returns an ERROR when it is stopped before the headers arrive,
             // so the token is checked before an error is allowed to propagate as a failed call.
             if token_is_cancelled(cancel) {
-                return Ok(aborted_result(messages, turns, last_turn));
+                return Ok(aborted_result(messages, turns, last_turn, usage));
             }
             let Some(primary) = primary else {
-                return Ok(aborted_result(messages, turns, last_turn));
+                return Ok(aborted_result(messages, turns, last_turn, usage));
             };
             let mut turn = match primary {
                 Ok(turn) => turn,
@@ -2890,10 +2939,10 @@ impl Agent {
                                 .await;
                             // The same pre-headers error arm as the primary call.
                             if token_is_cancelled(cancel) {
-                                return Ok(aborted_result(messages, turns, last_turn));
+                                return Ok(aborted_result(messages, turns, last_turn, usage));
                             }
                             let Some(fallback_call) = fallback_call else {
-                                return Ok(aborted_result(messages, turns, last_turn));
+                                return Ok(aborted_result(messages, turns, last_turn, usage));
                             };
                             fallback_call?
                         }
@@ -2968,10 +3017,10 @@ impl Agent {
                         )
                         .await;
                     if token_is_cancelled(cancel) {
-                        return Ok(aborted_result(messages, turns, last_turn));
+                        return Ok(aborted_result(messages, turns, last_turn, usage));
                     }
                     let Some(retried) = retried else {
-                        return Ok(aborted_result(messages, turns, last_turn));
+                        return Ok(aborted_result(messages, turns, last_turn, usage));
                     };
                     match retried {
                         Ok(turn) => {
@@ -3005,13 +3054,19 @@ impl Agent {
                 }
                 Err(err) => return Err(err),
             };
+            // #598: this model call is COMPLETE, so whatever the provider reported for it is owed
+            // to the run total — accumulated before the cancel check below, because a call that
+            // returned has been billed whether or not the turn continues.
+            if let Some(reported) = turn.usage {
+                usage.add(reported);
+            }
             // #480 / #435: a cancel that arrived while the request was in flight is honoured
             // BEFORE the response is acted on. The live transport's send/read can block the loop
             // thread, so the race above may never be polled; this synchronous check is the point
             // that always runs once the call returns. Without it a cancelled child consumed a
             // final-text reply and ended `EndTurn`, silently ignoring the stop.
             if token_is_cancelled(cancel) {
-                return Ok(aborted_result(messages, turns, last_turn));
+                return Ok(aborted_result(messages, turns, last_turn, usage));
             }
             turns += 1;
 
@@ -3040,16 +3095,22 @@ impl Agent {
                     .await;
                 // The same pre-headers error arm as the primary call.
                 if token_is_cancelled(cancel) {
-                    return Ok(aborted_result(messages, turns, last_turn));
+                    return Ok(aborted_result(messages, turns, last_turn, usage));
                 }
                 let Some(recovered) = recovered else {
-                    return Ok(aborted_result(messages, turns, last_turn));
+                    return Ok(aborted_result(messages, turns, last_turn, usage));
                 };
-                turn = recovered?;
+                // #598: the recovery is a SECOND real request, so its usage adds to the run
+                // total alongside the abandoned streamed call's — a benchmark is billed for both.
+                let recovered = recovered?;
+                if let Some(reported) = recovered.usage {
+                    usage.add(reported);
+                }
+                turn = recovered;
                 // Same post-call check as the primary arm: a cancel during the recovery request is
                 // honoured before the recovered turn ends the run.
                 if token_is_cancelled(cancel) {
-                    return Ok(aborted_result(messages, turns, last_turn));
+                    return Ok(aborted_result(messages, turns, last_turn, usage));
                 }
                 turns += 1;
             }
@@ -3192,6 +3253,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             if turn.blocks.is_empty() {
@@ -3250,6 +3312,7 @@ impl Agent {
                         verified: false,
                         last_turn,
                         nudge_error: None,
+                        usage,
                     });
                 }
                 degenerate_retried = true;
@@ -3517,6 +3580,7 @@ impl Agent {
                         verified: false,
                         last_turn,
                         nudge_error: None,
+                        usage,
                     });
                 }
                 // #577 (spec §6.2): the correction budget is spent and the model still did not
@@ -3577,6 +3641,7 @@ impl Agent {
                             verified: false,
                             last_turn,
                             nudge_error: None,
+                            usage,
                         });
                     }
                 }
@@ -3592,6 +3657,7 @@ impl Agent {
                             verified: false,
                             last_turn,
                             nudge_error: None,
+                            usage,
                         });
                     }
                     let uses = crate::read_budget::tool_uses(&messages);
@@ -3640,6 +3706,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             // #223 report-back gate: a tool-free turn driven by a finished background work report
@@ -3677,6 +3744,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             // #596: a headless `--print` run has no reader to answer "go on", so a turn that only
@@ -3768,6 +3836,7 @@ impl Agent {
                     verified: false,
                     last_turn,
                     nudge_error: None,
+                    usage,
                 });
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
@@ -3780,6 +3849,7 @@ impl Agent {
                 verified,
                 last_turn,
                 nudge_error: None,
+                usage,
             });
         }
     }
@@ -7816,7 +7886,12 @@ fn token_is_cancelled(cancel: Option<&CancelToken>) -> bool {
 /// The run result a cancel produces (#480 / #435): the loop stops [`TurnOutcome::Aborted`] with
 /// the transcript it already holds. The same shape the between-calls check returns, so a cancel
 /// that lands mid-model-call and one that lands at the loop top are indistinguishable downstream.
-fn aborted_result(messages: Vec<Message>, turns: u32, last_turn: LastTurnFacts) -> RunResult {
+fn aborted_result(
+    messages: Vec<Message>,
+    turns: u32,
+    last_turn: LastTurnFacts,
+    usage: UsageTotals,
+) -> RunResult {
     RunResult {
         messages,
         outcome: TurnOutcome::Aborted,
@@ -7824,6 +7899,7 @@ fn aborted_result(messages: Vec<Message>, turns: u32, last_turn: LastTurnFacts) 
         verified: false,
         last_turn,
         nudge_error: None,
+        usage,
     }
 }
 
@@ -10877,6 +10953,94 @@ mod tests {
             "the usage frame must reach the observer, in arrival order"
         );
         witness("WITNESS #295-U2 usage_callback=in:26850,out:3");
+    }
+
+    /// #598: the run's reported usage is the SUM over every model call, not the last round's
+    /// figure. The issue's evidence is a benchmark trial — a multi-round turn with a tool call
+    /// between rounds — whose terminal `result` frame read `input_tokens: 0, output_tokens: 0`.
+    /// A last-wins accumulator would give `200/4` here (the second round only) and under-report
+    /// the trial by the first round's whole prompt; the sum is `300/14`.
+    ///
+    /// The first round is a TOOL turn (its usage arrives with the tool call), so the loop really
+    /// does make two round-trips: the defect is a per-round sum, and a one-round fixture could
+    /// not tell a sum from a last-wins overwrite.
+    #[tokio::test]
+    async fn the_runs_reported_usage_sums_every_round_of_a_multi_round_turn() {
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call-1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::Usage {
+                    input_tokens: 200,
+                    output_tokens: 4,
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read the file".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the two-round turn runs");
+
+        assert_eq!(
+            result.turns, 2,
+            "the fixture must really be two provider round-trips, or the sum is untested"
+        );
+        assert_eq!(
+            result.usage,
+            UsageTotals {
+                input_tokens: 300,
+                output_tokens: 14,
+            },
+            "the run total is the sum over BOTH rounds (100+200 in, 10+4 out) — a last-wins \
+             accumulator would report 200/4, and the pre-#598 literal would report 0/0"
+        );
+        witness("WITNESS #598 run_usage=in:300,out:14 rounds=2");
+    }
+
+    /// #598: a run whose provider reports NO usage reports zero, not a guess. The honest answer
+    /// to "how many tokens" when nothing was seen is the absence of a count; the loop must not
+    /// derive one from the transcript's size or from a partial round.
+    #[tokio::test]
+    async fn a_run_with_no_reported_usage_reports_zero() {
+        let provider =
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("no counts here"));
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        let result = agent.run(vec![]).await.expect("stub turn runs");
+        assert_eq!(
+            result.usage,
+            UsageTotals::default(),
+            "no provider-reported count must not become an invented one"
+        );
     }
 
     #[tokio::test]

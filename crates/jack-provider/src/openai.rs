@@ -57,6 +57,18 @@ pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
 /// the gate RED instead of the adapter silently disagreeing with the observation.
 pub const TOKEN_CEILING_FIELD: &str = "max_tokens";
 
+/// llama.cpp's per-request timing block, the ONLY place a **streamed** response on this wire
+/// carries its token counts (#598).
+///
+/// The captures are the evidence. `plain-nonstream.response.http` carries a `usage` object
+/// (`prompt_tokens: 36`, `completion_tokens: 3`), but all four STREAMED captures
+/// (`plain-stream`, `token-ceiling`, `tool-one`, `tool-two`) carry **no `usage` at all** — they
+/// put the counts in a `timings` object on the final chunk instead. The mapping is not a guess:
+/// `plain-nonstream` is the one capture carrying BOTH, and there `cache_n + prompt_n ==
+/// prompt_tokens` (35 + 1 = 36) with `predicted_n == completion_tokens` (3).
+pub const TIMINGS_FIELD: &str = "timings";
+
+
 /// Refuse a neutral field this adapter cannot map to the OpenAI wire, naming the field.
 fn refuse(field: &str, why: &str) -> ProviderError {
     ProviderError::Unsupported(format!("openai-compat: cannot map `{field}`: {why}"))
@@ -120,6 +132,13 @@ pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, 
     }
     body.insert(TOKEN_CEILING_FIELD.into(), json!(request.max_tokens));
     body.insert("stream".into(), json!(request.stream));
+    // #598: NO `stream_options` here. An earlier revision of this change sent
+    // `stream_options: {"include_usage": true}` on the guess that a streamed response needs to be
+    // asked for its counts. That is not what this wire does: all four streamed captures report
+    // their counts unprompted in `timings`, and no capture carries `stream_options`, so sending it
+    // would be inventing a request field against the observation this adapter exists to reproduce
+    // — and a server that rejects unknown fields would fail the turn outright. The counts are
+    // read from `timings` below.
     // #206/#208: logprobs are first-class — the judge's single-token call sets both.
     if request.logprobs {
         body.insert("logprobs".into(), json!(true));
@@ -669,7 +688,29 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
                 output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
             }));
+        } else if let Some(timings) = value.get(TIMINGS_FIELD).filter(|t| !t.is_null()) {
+            // #598: a STREAMED response on this wire carries no `usage` object at all — its counts
+            // are in `timings` on the final chunk (see [`TIMINGS_FIELD`] for the captures and the
+            // arithmetic that maps the two). Without this arm a streamed turn reported no usage,
+            // so a benchmark recorded zero tokens for every trial. Both keys must be present: an
+            // absent count is not a zero, and reporting one it did not see would be a lie.
+            let (Some(prompt), Some(predicted)) = (
+                timings["prompt_n"].as_u64(),
+                timings["predicted_n"].as_u64(),
+            ) else {
+                return;
+            };
+            // `prompt_n` counts the tokens actually processed this request; `cache_n` is the prefix
+            // the server served from its cache. The non-streaming capture proves `usage` reports
+            // the SUM of both (35 + 1 = 36), so the same total is reproduced here rather than a
+            // smaller number that would under-report a cached prompt.
+            let cached = timings["cache_n"].as_u64().unwrap_or(0);
+            self.pending.push_back(Ok(Event::Usage {
+                input_tokens: u32::try_from(prompt.saturating_add(cached)).unwrap_or(u32::MAX),
+                output_tokens: u32::try_from(predicted).unwrap_or(u32::MAX),
+            }));
         }
+
     }
 }
 
@@ -960,6 +1001,44 @@ mod tests {
         assert_eq!(
             turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
             Some((36, 3))
+        );
+    }
+
+    #[test]
+    fn a_streamed_capture_reports_its_counts_from_timings() {
+        // #598: the defect this fixes. A STREAMED response on this wire carries no `usage` object
+        // at all, so the old decoder arm never fired and every streamed turn reported zero tokens
+        // — exactly what the benchmark saw. The counts are in `timings` on the final chunk, and
+        // this asserts them against the capture's OWN numbers (`plain-stream.response.http`:
+        // `prompt_n: 36`, `predicted_n: 2`, `cache_n: 0`).
+        let Some(plain_stream) = read_fixture("provider/openai/plain-stream.response.http") else {
+            return;
+        };
+        let turn = assemble(&plain_stream);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(
+            turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
+            Some((36, 2)),
+            "a streamed turn must report its `timings` counts; zero is the #598 defect"
+        );
+    }
+
+    #[test]
+    fn a_streamed_capture_with_a_cached_prefix_reports_the_prompt_total() {
+        // #598: `prompt_n` alone is the UNCACHED prompt, so reporting it verbatim under-reports a
+        // cached prompt. The non-streaming capture is the one place both renderings appear, and it
+        // proves `usage` reports the sum: `cache_n: 35` + `prompt_n: 1` = `prompt_tokens: 36`.
+        // This drives the SAME relationship through the streamed path, using the `token-ceiling`
+        // capture's own figures (`cache_n: 24`, `prompt_n: 24`, `predicted_n: 6`).
+        let Some(token_ceiling) = read_fixture("provider/openai/token-ceiling.response.http")
+        else {
+            return;
+        };
+        let turn = assemble(&token_ceiling);
+        assert_eq!(
+            turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
+            Some((48, 6)),
+            "cached + uncached prompt tokens, 24 + 24, and predicted_n 6"
         );
     }
 
