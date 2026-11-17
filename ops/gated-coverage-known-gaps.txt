@@ -9,10 +9,6 @@
 #
 # This file is expected to shrink to empty. A line here is an admission, not an exemption.
 
-# 1 test, `a_turn_streams_assistant_then_result_to_a_subscriber`. No job enables jack-tui's `herdr`
-# feature: `test` passes `--features jack-tui/tui`, and jack-cli depends on jack-tui with no
-# features at all, so the module compiles to zero tests everywhere. Confirmed against the required
-# `test` job's trace: 0 `herdr::` result lines there, while the same trace shows 13 `resident::`,
-# 7 `highlight::`, 27 `keymap::` and 147 `tui::` — so those four are covered and this one is not.
-# Belongs with the herdr lane (#178).
-jack-tui	herdr	herdr	no CI job enables jack-tui/herdr; herdr pane bridge is #178's surface
+# CLOSED 2026-11-17 (#594): `jack-tui` / `herdr` was the last entry. `feature-herdr` now enables
+# the feature in a required job, so `crates/jack-tui/src/herdr.rs:117` executes instead of
+# compiling to zero tests, and the entry is removed rather than left as a stale admission.
