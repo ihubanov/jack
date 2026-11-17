@@ -296,8 +296,8 @@ fn frames_reach_the_pipe_before_the_run_is_killed() {
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) => {
-                let is_init = line.contains(r#""type":"system""#)
-                    && line.contains(r#""subtype":"init""#);
+                let is_init =
+                    line.contains(r#""type":"system""#) && line.contains(r#""subtype":"init""#);
                 seen.push(line);
                 if is_init {
                     saw_init = true;
