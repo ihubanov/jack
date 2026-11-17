@@ -374,7 +374,16 @@ pub fn dump_skills(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
             .join(jack_config::PROJECT_SETTINGS_DIR)
             .join("skills"),
     );
-    let plugin = crate::plugin_cmd::plugin_payloads(plugin_dirs).skills;
+    let payloads = crate::plugin_cmd::plugin_payloads(plugin_dirs);
+    let plugin = payloads.skills;
+    // #572: what each root carries that NO payload kind consumed, as flat `<plugin>:<entry>`
+    // names — the same namespacing the kinds above use. Reported here because this is the dump
+    // that already accounts a plugin root's coverage; it changes nothing about what loads.
+    let plugin_unconsumed: Vec<String> = payloads
+        .unconsumed
+        .iter()
+        .map(|(plugin, entry)| format!("{plugin}:{entry}"))
+        .collect();
 
     let value = json!({
         "bundled": bundled,
@@ -382,12 +391,14 @@ pub fn dump_skills(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
         "user": user,
         "project": project,
         "plugin": plugin,
+        "plugin_unconsumed": plugin_unconsumed,
         "counts": {
             "bundled": bundled.len(),
             "managed": managed.len(),
             "user": user.len(),
             "project": project.len(),
             "plugin": plugin.len(),
+            "plugin_unconsumed": plugin_unconsumed.len(),
         },
     });
     if json_out {
@@ -411,6 +422,9 @@ pub fn dump_skills(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
             for name in names {
                 println!("{source}\t{name}");
             }
+        }
+        for name in &plugin_unconsumed {
+            println!("unconsumed\t{name}");
         }
     }
     ExitCode::SUCCESS
