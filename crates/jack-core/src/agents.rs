@@ -3033,6 +3033,76 @@ mod tests {
         }
     }
 
+    /// #591 — every read-only type must exclude **every** entry of [`READ_ONLY_WRITE_TOOLS`], not
+    /// just the two named when `#219` landed. `is_read_only_subagent` is an *all-of* test over that
+    /// list, so a write tool added to the constant but omitted from the allowlist would make the
+    /// classification silently false — and `#601`'s dispatch guard, which derives from it, would
+    /// stop firing. Pinning the set relation rather than the literal vector keeps a future write
+    /// tool a one-line addition to the constant.
+    #[test]
+    fn every_read_only_type_excludes_every_write_tool() {
+        for ty in ["Explore", "Plan", "verification"] {
+            match tool_allowlist(Some(ty)) {
+                ToolAllowlist::AllExcept(excluded) => {
+                    for write in READ_ONLY_WRITE_TOOLS {
+                        assert!(
+                            excluded.iter().any(|name| name == write),
+                            "{ty} must exclude {write} — it writes the workspace"
+                        );
+                    }
+                }
+                other => panic!("{ty} must be AllExcept, got {other:?}"),
+            }
+        }
+    }
+
+    /// #591 — the same pin for a **plugin** agent, whose allowlist is an `Only` list rather than
+    /// the built-in `AllExcept`: a plugin holding `NotebookEdit` is a writer, because that tool
+    /// replaces a cell's source in the notebook file.
+    #[test]
+    fn a_plugin_agent_holding_notebook_edit_is_not_read_only() {
+        let writer = PluginAgent {
+            name: "jack-dev:jack-nbedit".into(),
+            description: "writes notebooks".into(),
+            system: "body".into(),
+            tools: Some(vec!["Read".into(), "NotebookEdit".into()]),
+        };
+        assert!(
+            !is_read_only_subagent_resolved(Some("jack-dev:jack-nbedit"), &[writer]),
+            "NotebookEdit writes a file, so a plugin holding it is not read-only"
+        );
+    }
+
+    /// #591 / #601 — the dispatch guard derives its verdict from [`READ_ONLY_WRITE_TOOLS`] via
+    /// [`is_read_only_subagent`], so it must still fire for **both** read-only types after the
+    /// write class grows. `NotebookEdit` being a real write tool is what makes `Explore`/`Plan`
+    /// read-only at all; if the classification ever went false, the guard would go silent and a
+    /// lead would again spend minutes on a plan it never wanted.
+    #[test]
+    fn the_dispatch_guard_still_fires_for_every_read_only_type() {
+        let spec = |ty: &str| SubagentSpec {
+            description: "fix the failing test".into(),
+            prompt: "implement the fix and open an MR".into(),
+            subagent_type: Some(ty.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+        };
+        for ty in ["Explore", "Plan"] {
+            let refusal = read_only_dispatch_refusal(&spec(ty))
+                .unwrap_or_else(|| panic!("{ty} must refuse a write brief (#601)"));
+            assert!(
+                refusal.contains("READ-ONLY"),
+                "{ty}'s refusal names the capability: {refusal}"
+            );
+        }
+        // A write-capable type is never refused, so the guard is not blanket.
+        assert!(read_only_dispatch_refusal(&spec("general-purpose")).is_none());
+    }
+
     /// A representative `--plugin-dir` agent payload (#388d): plugin-qualified name, one-line
     /// description, a markdown body as its system prompt, and a non-empty `tools:` list.
     fn plugin_agent_fixture() -> PluginAgent {

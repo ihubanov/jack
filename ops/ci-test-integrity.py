@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -230,8 +231,88 @@ def ran_tests(trace: str) -> set[str]:
 
 
 def ran_modules(trace: str) -> set[str]:
-    """Module names that reported at least one test — PROOF the module was compiled and ran."""
+    """Module names that reported at least one test — PROOF the module was compiled and ran.
+
+    GLOBAL across every crate in the trace. Kept for callers that want the whole picture; the
+    gated-module excusal in `check()` must NOT use it (see `ran_modules_by_crate`).
+    """
     return set(MOD_RESULT.findall(ANSI.sub("", trace)))
+
+
+# The artifact path of a compiled test binary: `(target/debug/deps/<stem>-<hash>)`. The stem is
+# the package name with `-`→`_` (or a declared `[[bin]]`/`[lib]` name), so it identifies WHICH
+# crate's sources produced this binary — the fact `ran_modules` alone throws away.
+DEP_BINARY = re.compile(r"target/debug/deps/([A-Za-z0-9_]+)-[0-9a-f]{6,}")
+
+
+def crate_binary_stems(root: str) -> dict[str, str]:
+    """Map a test-binary stem to its crate DIRECTORY (`jack_cli` → `jack-cli`).
+
+    A stem is the package name underscored, plus any declared `[lib]`/`[[bin]]` name. `jack-cli`
+    declares `[[bin]] name = "jack"`, which is why the binary is `jack-<hash>` and not
+    `jack_cli-<hash>`; both spellings map back to the same crate.
+
+    Returns `{}` when `tomllib` is unavailable (Python < 3.11): the caller then falls back to the
+    old global behaviour rather than crashing the gate — a gate that cannot run is not a gate, but
+    a gate that crashes is worse than one that is merely blind in a documented way.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover — CI's python is ≥3.11
+        return {}
+    stems: dict[str, str] = {}
+    for manifest in sorted(Path(root).glob("*/Cargo.toml")):
+        crate = manifest.parent.name
+        try:
+            data = tomllib.loads(manifest.read_text(errors="replace"))
+        except Exception:
+            continue
+        package = str((data.get("package") or {}).get("name") or "")
+        if not package:
+            continue
+        lib = data.get("lib") or {}
+        declared = [package, str(lib.get("name") or "")]
+        declared += [str(b.get("name") or "") for b in (data.get("bin") or [])]
+        for name in declared:
+            if name:
+                stems[name] = crate
+                stems[name.replace("-", "_")] = crate
+    return stems
+
+
+def ran_modules_by_crate(trace: str, stems: dict[str, str]) -> tuple[dict[str, set[str]], set[str]]:
+    """Modules that ran, attributed to the crate whose binary printed the result line.
+
+    Why this exists (#591 / pipeline 10471): `ran_modules` matches the bare module stem anywhere
+    in the trace, and module names are NOT unique across a workspace. `jack-provider` has a `turn`
+    module and `jack-cli` has a `turn` module; the `test` job runs `--workspace --features
+    jack-tui/tui`, which CANNOT compile jack-cli's `turn` (it is `#[cfg(feature =
+    "live-transport")]`, `main.rs:81`). Because jack-provider's 20 `turn::tests::` lines were in
+    the same trace, the gated-module excusal below saw `"turn" in seen` and demanded a test this
+    job could not run — a false red that failed the whole `test` job for a test that genuinely
+    passed in `feature-live-transport`.
+
+    Attribution is the fix: a result line counts for the crate only when the binary that printed
+    it belongs to that crate. Anything whose binary cannot be resolved is returned as
+    `unattributed` and is still treated as global, so this change can only ever narrow the proof
+    for a crate we positively identified — never invent a demand the old code would not have made.
+    """
+    by_crate: dict[str, set[str]] = {}
+    unattributed: set[str] = set()
+    current: str | None = None
+    for raw in ANSI.sub("", trace).splitlines():
+        if "Running" in raw:
+            found = DEP_BINARY.search(raw)
+            current = stems.get(found.group(1)) if found else None
+            continue
+        module = MOD_RESULT.search(raw)
+        if not module:
+            continue
+        if current is None:
+            unattributed.add(module.group(1))
+        else:
+            by_crate.setdefault(current, set()).add(module.group(1))
+    return by_crate, unattributed
 
 
 BINARY_RUNNING = re.compile(r"Running\s+[^\s]*tests/([A-Za-z0-9_]+)\.rs")
@@ -319,7 +400,10 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
             )
 
     ran = ran_tests(trace)
-    seen = ran_modules(trace)
+    # Module names are NOT unique across a workspace: `jack-provider` and `jack-cli` both have a
+    # `turn` module. Attribute each result line to the crate whose binary printed it, so one
+    # crate's module can never vouch for another's (#591 / pipeline 10471).
+    seen_by_crate, seen_global = ran_modules_by_crate(trace, crate_binary_stems(root))
     # Test-binary stems this trace PROVED actually executed at least one test.
     live = live_binaries(trace)
     skipped: list[str] = []
@@ -334,11 +418,19 @@ def check(base: str, trace_path: str, root: str) -> list[str]:
         # declaration alone would excuse a test that actually ran. `subagents` is the live case for
         # absence: no feature enables `jack-cli/live-transport`, and that trace has zero
         # `subagents::` lines. Reported as unproven — named on stderr, neither passed nor failed.
+        #
+        # The proof must be scoped to THIS crate. `jack-cli/turn` is gated behind `live-transport`
+        # and cannot compile in the `test` job, but `jack-provider/turn` runs there and printed 20
+        # `turn::tests::` lines — so a global module-name match treated the gated module as proven
+        # and demanded a test this job cannot run (#591 / pipeline 10471, a false red). A module
+        # that could not be attributed to a crate's binary still counts, so this can only narrow a
+        # wrongly-global proof, never invent a new demand.
         parts = Path(path).parts
         crate = parts[1] if len(parts) > 1 else ""
         module = Path(path).stem
         crate_dir = Path(root) / crate
-        if module in gated_modules(crate_dir) and module not in seen:
+        proven = seen_by_crate.get(crate, set()) | seen_global
+        if module in gated_modules(crate_dir) and module not in proven:
             skipped.append(f"{name} ({crate}/{path.split('src/', 1)[-1]})")
             continue
         # The same rule for an integration test whose whole FILE is gated `#![cfg(...)]`, and for
@@ -616,6 +708,59 @@ def self_test(quiet: bool = False) -> int:
             print("SELFTEST FAILED: stopped gating a real test that shares a file with a helper")
             return 1
         print("self-test ok: ignores a helper under a short test, still gates the tests beside it")
+
+        # Fixture K: a same-named module in ANOTHER crate must not prove this one compiled.
+        # The live false red (#591 / pipeline 10471): the `test` job runs
+        # `--workspace --features jack-tui/tui`, which cannot compile jack-cli's `turn`
+        # (`#[cfg(feature = "live-transport")]`), but `jack-provider`'s `turn` module DOES run
+        # there and printed 20 `turn::tests::` lines. Matching module names globally made the
+        # gated jack-cli module look proven and demanded a test the job cannot run, failing the
+        # whole `test` job for a test that passed in `feature-live-transport`.
+        #
+        # Both directions are pinned, because either one alone is a lie about the gate:
+        #   (i)  another crate's module does NOT vouch for a gated module here  -> excused
+        #   (ii) the SAME crate's module DOES                                -> still demanded
+        (tmp / "crates/jack-provider/src").mkdir(parents=True, exist_ok=True)
+        (tmp / "crates/jack-cli/Cargo.toml").write_text(
+            '[package]\nname = "jack-cli"\nversion = "0.2.0"\n\n'
+            '[[bin]]\nname = "jack"\npath = "src/main.rs"\n'
+        )
+        (tmp / "crates/jack-provider/Cargo.toml").write_text(
+            '[package]\nname = "jack-provider"\nversion = "0.2.0"\n'
+        )
+        (tmp / "crates/jack-provider/src/lib.rs").write_text("fn p() {}\n")
+        git("add", "-A")
+        git("commit", "-qm", "name the crates so binary stems resolve")
+
+        # (i) jack-provider's binary runs a `behind_a_feature` module; jack-cli's stays uncompiled.
+        (tmp / "k1.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O      Running unittests src/lib.rs "
+            "(target/debug/deps/jack_provider-4835f463dfb1c1c0)\n"
+            "2026-11-15T12:28:57Z 01O test behind_a_feature::tests::from_the_other_crate ... ok\n"
+        )
+        problems = check(feature_base, "k1.log", "crates")
+        if any("added_behind_the_feature" in p for p in problems):
+            print(
+                "SELFTEST FAILED: let jack-provider's module vouch for jack-cli's gated module "
+                "(the #591 / pipeline 10471 false red)"
+            )
+            return 1
+        print("self-test ok: a same-named module in another crate does not prove this one ran")
+
+        # (ii) ...but jack-cli's OWN binary running that module still counts: omitting the added
+        # test there must fail, or the scoping above would excuse a genuinely un-run test.
+        (tmp / "k2.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-cli v0.2.0 (/x)\n"
+            "2026-11-15T12:28:57Z 01O      Running unittests src/main.rs "
+            "(target/debug/deps/jack-4ee5f206cdec0be8)\n"
+            "2026-11-15T12:28:57Z 01O test behind_a_feature::tests::something_else ... ok\n"
+        )
+        problems = check(feature_base, "k2.log", "crates")
+        if not any("added_behind_the_feature" in p for p in problems):
+            print("SELFTEST FAILED: crate-scoping excused a test the owning crate DID run")
+            return 1
+        print("self-test ok: still demands the test when the owning crate's binary ran the module")
 
         # Fixture E: a diff that FAILS must be refused, not read as "nothing changed". Both checks
         # are violations of a change set, so an empty-or-unavailable change set passes them
