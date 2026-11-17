@@ -383,6 +383,10 @@
           "path": "crates/jack-core/src/dynmem.rs"
         },
         {
+          "name": "JACK_CWD_SNAPSHOT",
+          "path": "crates/jack-core/src/cwd_snapshot.rs"
+        },
+        {
           "name": "JACK_DYNMEM_SCOPE",
           "path": "crates/jack-config/src/lib.rs"
         },

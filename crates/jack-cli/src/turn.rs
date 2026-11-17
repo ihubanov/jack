@@ -259,6 +259,108 @@ fn stop_exit(stopped: Option<Stopped>, timeout: Option<u32>) -> Option<ExitCode>
 /// the `--timeout` stop is not unix-only.
 const STOP_TEARDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// #604 stage 2: the session scratch directory to exclude **exactly** from the cwd snapshot.
+///
+/// This is a **seam, not a resolver.** The scratch directory belongs to stage 1
+/// (`crates/jack-core/src/scratch.rs`, `resolve`), which is NOT on `main` yet — so re-deriving its
+/// path here would duplicate another stage's rule and could silently disagree with it, which is
+/// exactly how a scratch tree ends up back in the candidate list. Until stage 1 lands, this answers
+/// `None` and the exclusion is carried by the **structural** rule in
+/// [`jack_core::cwd_snapshot::SnapshotConfig`] (`jack-`-prefixed children of the temp root, which
+/// is a name rule over the resolver's documented layout and not a copy of it).
+///
+/// When stage 1 lands, this body becomes `jack_core::scratch::session_scratch()` and nothing else
+/// changes: the exclusion is already plumbed through
+/// [`jack_core::cwd_snapshot::SnapshotConfig::with_exclude_path`].
+fn session_scratch_seam() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// #604 stage 2: one session's cwd observation — the walk config and the baseline taken with it.
+///
+/// The two are stored **together** because they are only valid together. The config captures the
+/// temp root at session start; re-deriving it at the after-turn boundary would read an environment
+/// stage 1 has already repointed (`JACK_SCRATCH_TMPDIR` sets `TMPDIR` to the session scratch dir),
+/// so the after walk would compute a different temp root than the before walk and the structural
+/// `jack-<uid>` exclusion would silently stop matching between the two walks of one session. One
+/// config, one baseline, both walks.
+struct CwdObservation {
+    config: jack_core::cwd_snapshot::SnapshotConfig,
+    baseline: jack_core::cwd_snapshot::Snapshot,
+}
+
+/// #604 stage 2: the walk config, built ONCE at session start.
+///
+/// Reading the temp root here rather than per walk is the same discipline stage 1's resolver
+/// applies, for the reason [`CwdObservation`] states.
+///
+/// Exclusions, in the order the walk considers them:
+///
+/// - `.git` and `.jack` at any depth — version-control internals and Jack's own worktree directory
+///   (all worktrees are created under `.jack/wt/`, so a nested one is Jack's too). Reporting either
+///   would be a false positive on every turn;
+/// - every `jack-`-prefixed **child of the temp root**, the structural shape of stage 1's
+///   `<temp root>/jack-<uid>/<project-slug>/<session>/` tree. A name rule, not a resolver: it
+///   hardcodes no uid, slug or session id, so it cannot disagree with the resolver's layout and it
+///   still works in a build that does not carry stage 1;
+/// - the session scratch directory **exactly**, once [`session_scratch_seam`] can answer. This is
+///   the belt to the structural rule's braces — a tool handed `TMPDIR` may well have pointed a
+///   write at it, and those files are plumbing, not the session's artefacts.
+fn cwd_snapshot_config() -> jack_core::cwd_snapshot::SnapshotConfig {
+    let config = jack_core::cwd_snapshot::SnapshotConfig::from_process();
+    if let Some(scratch) = session_scratch_seam() {
+        config.with_exclude_path(scratch)
+    } else {
+        config
+    }
+}
+
+/// #604 stage 2: take the cwd baseline the after-turn diff is taken against, at `SessionStart`.
+///
+/// Returns `None` when the observation is off (the default) **or** when the walk fails. Both mean
+/// the same thing downstream — nothing to diff against, so no candidates and no line — and keeping
+/// them the same is the fail-open policy: this is a diagnostic, a cwd that cannot be read must
+/// never fail a session, and the ruling's own mechanic is that a false move is a failure.
+fn cwd_observation_at_session_start(cwd: &std::path::Path) -> Option<CwdObservation> {
+    if !jack_core::cwd_snapshot::CwdSnapshotSetting::from_process().is_on() {
+        return None;
+    }
+    let config = cwd_snapshot_config();
+    match jack_core::cwd_snapshot::Snapshot::walk(cwd, &config) {
+        Ok(baseline) => Some(CwdObservation { config, baseline }),
+        Err(err) => {
+            jack_provider::debug::log(&format!(
+                "cwd snapshot: the session-start walk of {} failed ({err}); \
+                 no candidates for this session",
+                cwd.display()
+            ));
+            None
+        }
+    }
+}
+
+/// #604 stage 2: the after-turn observation. Diffs the cwd against the session-start baseline and
+/// returns the one line to show, if any.
+///
+/// The line has the SHAPE the operator's ruling names for the acting step (`moved 301 intermediate
+/// files -> <scratch>`) with no move in it: a count and a pointer to `--debug`, never a path list
+/// on every turn. `None` on a quiet turn, so a session that created nothing says nothing.
+///
+/// Full paths go to `--debug` through [`jack_core::cwd_snapshot::observe_after_turn`], which also
+/// owns the fail-open degrade to "no candidates".
+fn cwd_changes_after_turn(
+    observation: Option<&CwdObservation>,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    let observation = observation?;
+    let changes = jack_core::cwd_snapshot::observe_after_turn(
+        &observation.baseline,
+        cwd,
+        &observation.config,
+    );
+    changes.notice_line()
+}
+
 /// Run one turn against the live gateway, printing its transcript.
 ///
 /// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)
@@ -362,6 +464,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         eprintln!("error: session: {err}");
         return ExitCode::from(1);
     }
+    // #604 stage 2: the cwd baseline, taken right after `SessionStart` fired and BEFORE the model
+    // gets a chance to write anything. Deliberately positioned here and not in `prepare`: the
+    // snapshot describes the session's cwd at its start, and `prepare` builds the agent before the
+    // session-start hook fires. `None` when the observation is off (the default) or the walk fails.
+    let cwd_observation = cwd_observation_at_session_start(&prep.cwd);
+    prep.cwd_observation = cwd_observation;
 
     // #232: open the user turn before the tools run (so each edit snapshots against it) and close
     // it after, scanning for changes made outside the edit tools.
@@ -547,6 +655,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             ) {
                 eprintln!("error: session: {err}");
                 return ExitCode::from(1);
+            }
+            // #604 stage 2: the after-turn observation, immediately after `Stop` fired — the turn's
+            // messages are recorded and the files are written, so the diff describes a completed
+            // turn. OBSERVATION ONLY: one line, no path list, nothing moved. A quiet turn prints
+            // nothing, and a walk that fails degrades to "no candidates" inside
+            // `observe_after_turn` rather than failing this turn.
+            //
+            // The baseline is the SESSION-START snapshot and is deliberately not advanced per turn:
+            // the ruling asks for one snapshot at session start and a listing after each turn, and
+            // a cumulative list is the candidate set the later stages actually want — the judge
+            // classifies each path once, and the move step acts on the union of what the session
+            // created rather than on whichever files happened to change in the last turn.
+            if let Some(line) = cwd_changes_after_turn(prep.cwd_observation.as_ref(), &prep.cwd) {
+                eprintln!("{line}");
             }
             if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
                 if let Err(err) = h.end_turn(turn) {
@@ -1345,6 +1467,12 @@ struct Prepared {
     /// without this the end-of-run predicate is false the instant the turn settles and `-p` exits,
     /// killing the script and the wake the tool result just promised.
     monitors: crate::monitor_relay::PendingMonitors,
+    /// #604 stage 2: the cwd observation taken at `SessionStart`, when `JACK_CWD_SNAPSHOT` is on —
+    /// the walk config and the baseline it was taken with, together. `None` means the observation
+    /// is off for this session, or that the session-start walk could not read the cwd; in either
+    /// case the after-turn diff has nothing to diff against, so the turn reports nothing rather
+    /// than guessing. Observation only: nothing here moves a file.
+    cwd_observation: Option<CwdObservation>,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -2003,6 +2131,7 @@ async fn prepare(
         tasks,
         relay_wake,
         monitors,
+        cwd_observation: None,
     })
 }
 

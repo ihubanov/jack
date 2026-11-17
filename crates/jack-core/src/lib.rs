@@ -38,6 +38,12 @@ pub mod agents;
 // child's report calls [`child_bound::Bound::note`] to append the PARTIAL note, and names where the
 // text went with a [`child_bound::Partial`]. The cap arithmetic itself stays `pub(crate)`.
 pub mod child_bound;
+// #604 stage 2: the cwd snapshot and the after-turn diff — OBSERVATION ONLY. It produces the list
+// of paths a turn left new or changed in the cwd (the candidate list the Hunch judge and the move
+// step will consume); it moves nothing, classifies nothing, and is off unless `JACK_CWD_SNAPSHOT`
+// says otherwise. See the module docs for the exclusion policy that keeps Jack's own bookkeeping
+// out of the list.
+pub mod cwd_snapshot;
 // §4.4 (#543): the degenerate-reply detector — the six classes the operator ruling names, with
 // the thresholds this crate pins. The loop owns the discard/retry/stop; this module only classifies.
 pub mod degenerate;
