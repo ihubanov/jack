@@ -291,7 +291,7 @@ fn safe_project_segment(cwd: &Path) -> String {
 }
 
 /// Keep `raw` usable as ONE path segment: ASCII alphanumeric plus `.`, `_`, `-`; never empty and
-/// never `.`/`..`.
+/// never containing `..`.
 ///
 /// The uid and the session id are the callers. Both are expected to be well-formed, so this is a
 /// guard rather than a transformation: an ordinary uid (`1000`) and an ordinary session id (a
@@ -302,8 +302,11 @@ fn safe_segment(raw: &str, fallback: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .collect();
     // `..` would escape the parent and `.` would name the parent itself: neither is a directory
-    // this code is willing to create or to point `TMPDIR` at.
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    // this code is willing to create or to point `TMPDIR` at. A `..` ANYWHERE in the segment is
+    // refused for that same reason, not only a segment that IS `..`: dropping the separators out
+    // of `../../etc` leaves `....etc`, which is not a traversal on disk but still reads as one in
+    // every path, log line and `..` check downstream.
+    if cleaned.is_empty() || cleaned == "." || cleaned.contains("..") {
         fallback.to_string()
     } else {
         cleaned
