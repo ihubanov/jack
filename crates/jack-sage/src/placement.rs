@@ -1154,6 +1154,27 @@ impl LoadCheck {
         )
     }
 
+    /// Whether a real load MEASURED the model running on the host, whatever the plan said (#603).
+    ///
+    /// [`Self::is_demoted_to_cpu`] answers a narrower question — "did a GPU claim turn out false" —
+    /// so it stays silent when the plan never claimed the GPU. That is exactly the #603 hole: the
+    /// judge falls back to SAGE's stock tag, the stock tag autodetects, and the engine settles on
+    /// the CPU while `planned` is `Cpu`/`Unverified`. `classify_residency` calls that
+    /// `Verified`, so nothing is printed and the operator is told the judge is healthy.
+    ///
+    /// This is the **report** predicate for a caller that must not let that pass quietly. Like
+    /// [`Self::is_demoted_to_cpu`] it requires a MEASURED observation: [`Residency::Unknown`] is an
+    /// absence of evidence, not proof of CPU residence, and must not be reported as one.
+    #[must_use]
+    pub fn observed_cpu(&self) -> bool {
+        let observed = match self {
+            Self::Verified(residency) => residency,
+            Self::ResidencyMismatch { observed, .. } => observed,
+            Self::Failed { .. } | Self::NotRun => return false,
+        };
+        matches!(observed, Residency::Cpu { .. })
+    }
+
     /// One `--debug` line. `NotRun` says so plainly rather than reading as a pass.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -2148,5 +2169,54 @@ llm_load_tensors:  CPU_Mapped model buffer size =  1075.40 MiB
         let over = classify_residency(Target::Cpu, gpu);
         assert!(!over.is_verified());
         assert!(!over.is_demoted_to_cpu());
+    }
+
+    /// #603: a measured CPU landing must be REPORTABLE even when the plan never claimed the GPU.
+    ///
+    /// The old reporting test was `is_demoted_to_cpu`, which by construction needs `planned: Gpu`.
+    /// The #603 shape is the opposite: the judge falls back to SAGE's stock tag, the stock tag
+    /// autodetects the offload, and the engine settles on the CPU while the plan says `Cpu` or
+    /// `Unverified`. `classify_residency` calls that `Verified`, so nothing was printed and the
+    /// operator was told the judge was healthy.
+    #[test]
+    fn a_measured_cpu_landing_is_reportable_whatever_the_plan_claimed() {
+        let cpu = Residency::Cpu {
+            offloaded: 0,
+            layers: 29,
+        };
+        // The #603 arm: an honest CPU plan observed on the CPU is still a CPU judge.
+        let intended = classify_residency(Target::Cpu, cpu);
+        assert!(intended.is_verified(), "a CPU plan honouring itself is verified");
+        assert!(!intended.is_demoted_to_cpu(), "no GPU claim was made");
+        assert!(intended.observed_cpu(), "#603: still reported as a CPU landing");
+
+        // The unprobeable-inventory arm: the engine autodetected onto the CPU.
+        let autodetected = classify_residency(Target::Unverified, cpu);
+        assert!(autodetected.is_verified());
+        assert!(autodetected.observed_cpu());
+
+        // A GPU plan measured on the host is BOTH a mismatch and a CPU landing.
+        let demoted = classify_residency(Target::Gpu, cpu);
+        assert!(demoted.is_demoted_to_cpu());
+        assert!(demoted.observed_cpu());
+
+        // Neither predicate may read an unreadable report as a CPU verdict: absence of evidence is
+        // not proof of CPU residence, and reporting it as one would cry wolf on a healthy engine.
+        for planned in [Target::Gpu, Target::Cpu, Target::Unverified] {
+            let unknown = classify_residency(planned, Residency::Unknown);
+            assert!(
+                !unknown.observed_cpu(),
+                "{planned:?}: an unreadable report is not a CPU landing"
+            );
+        }
+
+        // A GPU landing is never a CPU landing.
+        let gpu = Residency::Gpu {
+            offloaded: 29,
+            layers: 29,
+        };
+        for planned in [Target::Gpu, Target::Cpu, Target::Unverified] {
+            assert!(!classify_residency(planned, gpu).observed_cpu());
+        }
     }
 }

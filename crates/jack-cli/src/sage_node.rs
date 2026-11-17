@@ -2189,7 +2189,15 @@ pub(crate) fn ensure() -> Result<String, String> {
         // #505 fresh install: the plan-time probe can run BEFORE SAGE installs its managed engine,
         // so `Unverified` is "not yet knowable", not "no GPU". Re-probe the now-installed engine
         // after provisioning and re-derive the decision (see `prepare_managed_judge`).
-        let reprobe_judge = placement_plan.target(ModelKind::Judge) == Target::Unverified;
+        //
+        // #603: re-decide whenever the plan did NOT already choose the GPU. The narrow
+        // `== Unverified` test left a plan-time CPU decision unrevisited for the whole run, so an
+        // engine that finished appearing — or a card that freed VRAM while the install ran — could
+        // never be upgraded to the GPU-first tag, and the judge spent the session on SAGE's stock
+        // tag. Re-planning is cheap and idempotent: when the judge genuinely does not fit, the same
+        // fit runs again and derives `Cpu` again with the CURRENT numbers, which is what the normal
+        // line then reports.
+        let reprobe_judge = placement_plan.target(ModelKind::Judge) != Target::Gpu;
         // The first boot carries the stock tag; keep the plan's reason so the normal gate line
         // explains a non-GPU fallback even when the derived tag is never attempted.
         judge_choice = judge_server::JudgeModelChoice {
@@ -2843,6 +2851,21 @@ const JUDGE_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// record means "ours to start" (the #509 refusal still covers a port something ANSWERS on).
 const JUDGE_LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long #603 lets a managed Ollama that SAGE has just spawned take to answer its `/api/tags`
+/// route before the GPU-first tag is given up on.
+///
+/// The liveness probe above is a *verification*, not a wait: 2 s answers "is the device-wide port
+/// occupied". Using it as the readiness test for an engine started seconds ago is the #603 defect —
+/// the engine is still loading, the probe times out, and the judge falls back to the stock tag,
+/// which autodetects the offload and can land on the CPU even though the GPU-first tag fits. This
+/// budget is the readiness wait; it is bounded, so a wedged engine still ends in a REPORTED
+/// fallback instead of a stalled session.
+const JUDGE_PREPARE_WAIT: Duration = Duration::from_secs(60);
+
+/// How often the #603 readiness wait re-probes. A loopback `/api/tags` answers in milliseconds, so
+/// this only bounds how quickly a starting engine is noticed.
+const JUDGE_PREPARE_POLL: Duration = Duration::from_millis(250);
+
 /// How long the managed judge gets to load and answer the startup probe. This is a truth check,
 /// not a latency budget: a model that cannot answer within it is reported UNAVAILABLE (the safe
 /// direction — the gate holds writes rather than accepting them unjudged), never assumed healthy.
@@ -3344,8 +3367,9 @@ fn decide_judge_model_where(
                 ServiceOwnership::Start => {
                     refusal = Some(format!(
                         "the managed Ollama at {} is not answering and this run did not start it, \
-                         so the GPU-first tag {} was not attempted; SAGE's stock tag {} auto-fits \
-                         the offload",
+                         so the GPU-first tag {} was not attempted; this is a fallback to SAGE's \
+                         stock tag {}, which autodetects the offload and may place the judge on the \
+                         CPU",
                         managed_judge_url(home),
                         judge_server::JUDGE_GPU_MODEL,
                         judge_server::JUDGE_MODEL
@@ -3353,16 +3377,31 @@ fn decide_judge_model_where(
                 }
             }
         }
+        // #603: WAIT for the engine, do not sample it. A managed Ollama that this run started (or
+        // that is still loading) answers `/api/tags` only after it is up, and the old single
+        // 2 s liveness probe read that as "not answering" and gave up on the GPU-first tag. The
+        // judge then loaded under SAGE's stock tag, which autodetects the offload and can land on
+        // the CPU even though `v17b-gpu` fits in VRAM. The wait is bounded, so a genuinely wedged
+        // engine still ends in a REPORTED fallback below.
+        //
+        // The long budget is spent ONLY when this run started the engine (`runtime_changed`), which
+        // is the case the defect is about: then it is known to be coming up. On the skip path
+        // nothing was started, so waiting cannot make it appear and `#448`'s keyword-only install
+        // keeps the short probe instead of stalling the turn.
+        let readiness_budget = if runtime_changed {
+            JUDGE_PREPARE_WAIT
+        } else {
+            JUDGE_LIVENESS_TIMEOUT
+        };
         if refusal.is_none()
-            && !judge_server::managed_ollama_answers(
-                &managed_judge_url(home),
-                JUDGE_LIVENESS_TIMEOUT,
-            )
+            && !wait_for_managed_ollama_until(&managed_judge_url(home), readiness_budget)
         {
             refusal = Some(format!(
-                "the managed Ollama at {} is not answering, so the GPU-first tag {} was not \
-                 attempted; SAGE's stock tag {} auto-fits the offload",
+                "the managed Ollama at {} did not answer within {} s, so the GPU-first tag {} was \
+                 not attempted; this is a fallback to SAGE's stock tag {}, which autodetects the \
+                 offload and may place the judge on the CPU",
                 managed_judge_url(home),
+                readiness_budget.as_secs(),
                 judge_server::JUDGE_GPU_MODEL,
                 judge_server::JUDGE_MODEL
             ));
@@ -3570,7 +3609,8 @@ fn ensure_judge_model(
         Err(reason) => {
             let failure = format!(
                 "could not create or verify the GPU-first judge model {} in SAGE's managed Ollama \
-                 ({reason}); SAGE's stock tag {} auto-fits the offload — {}",
+                 ({reason}); this is a fallback to SAGE's stock tag {}, which autodetects the \
+                 offload and may place the judge on the CPU — {}",
                 judge_server::JUDGE_GPU_MODEL,
                 judge_server::JUDGE_MODEL,
                 intent.reason
@@ -3710,6 +3750,36 @@ fn service_ownership(isolated: bool, recorded_pid: Option<u64>, answers: bool) -
 /// Whether anything answers the managed-Ollama endpoint this install would probe (#521).
 fn managed_ollama_answers(home: &Path) -> bool {
     judge_server::managed_ollama_answers(&managed_judge_url(home), JUDGE_LIVENESS_TIMEOUT)
+}
+
+/// #603: WAIT for an engine started by this run to answer, instead of probing it once and giving
+/// up.
+///
+/// The #521 liveness probe answers "is the device-wide port occupied", which is the right question
+/// for ownership and the wrong one for readiness: an engine spawned seconds ago is still loading,
+/// so a single short probe reports "not answering" and the judge falls back to SAGE's stock tag.
+/// That tag autodetects the offload and can put the judge on the CPU even though the GPU-first tag
+/// fits in VRAM. This is the readiness test: bounded by `budget`, so a genuinely wedged engine
+/// still ends in the caller's REPORTED fallback rather than a stalled session.
+///
+/// Each attempt uses [`JUDGE_LIVENESS_TIMEOUT`], not the poll interval: the interval paces the
+/// RETRIES, and a too-tight per-request timeout would flake on a loaded runner. A listener that
+/// accepts but never answers therefore costs one bounded attempt, and the loop still stops at the
+/// deadline.
+///
+/// `budget` is a parameter rather than the constant so the deadline is a unit test.
+#[must_use]
+fn wait_for_managed_ollama_until(url: &str, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        if judge_server::managed_ollama_answers(url, JUDGE_LIVENESS_TIMEOUT) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(JUDGE_PREPARE_POLL);
+    }
 }
 
 /// #521: the ownership decision, probing the port ONLY when the answer can change it — an isolated
@@ -3967,11 +4037,24 @@ fn reconcile_judge(
         // GPU claim the operator was just shown; `Unknown` is a `judge_debug`, because an engine
         // that did not report is an absence of evidence, not proof of a demotion — `is_demoted_to_cpu`
         // is the distinction, and only a measured CPU residency trips it.
+        //
+        // #603: a MEASURED CPU landing is loud whatever the plan claimed. The old test was
+        // `is_demoted_to_cpu`, which by construction only fires for a GPU plan, so the #603 shape —
+        // fall back to the stock tag, let it autodetect, watch it settle on the CPU — was classified
+        // `Verified` and printed nothing at all. `observed_cpu` covers both that case and the GPU
+        // mismatch, and still refuses to read `Unknown` as a CPU verdict.
         if probe.load.is_demoted_to_cpu() {
             judge_line(format!(
                 "jack: the memory judge is placed {} by the fit, but the engine reports it loaded \
                  on the CPU — {}",
                 planned_target.as_str(),
+                probe.load.summary()
+            ));
+        } else if probe.load.observed_cpu() {
+            judge_line(format!(
+                "jack: the memory judge is running on the CPU — {}. The judge is meant to run on \
+                 the GPU; if this device has a GPU that fits it, this is a fallback and not a \
+                 placement decision",
                 probe.load.summary()
             ));
         } else {
@@ -8235,6 +8318,49 @@ mod tests {
         assert!(
             request.contains("Sec-Fetch-Site: same-origin"),
             "the dashboard call must present Sec-Fetch-Site: {request:?}"
+        );
+    }
+
+    /// #603: the readiness wait must WAIT, not sample once. A single `/api/tags` probe against an
+    /// engine that is still starting reads as "not answering", which is exactly how the judge fell
+    /// back to SAGE's stock tag and onto the CPU. This asserts the helper keeps retrying for its
+    /// whole budget instead of returning on the first failure.
+    #[test]
+    fn the_judge_prepare_wait_retries_on_an_engine_that_is_not_up_yet() {
+        // A port nothing listens on: bind to reserve a free one, then drop the listener.
+        let addr = {
+            let reserved = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            reserved.local_addr().unwrap()
+        };
+        let budget = Duration::from_millis(300);
+        let started = Instant::now();
+        let answered = wait_for_managed_ollama_until(&format!("http://{addr}"), budget);
+        let waited = started.elapsed();
+        assert!(
+            !answered,
+            "nothing is listening, so the wait must not claim an answer"
+        );
+        assert!(
+            waited >= budget,
+            "#603: the wait must retry for its whole budget rather than giving up on the first \
+             failed probe (waited {waited:?} of {budget:?})"
+        );
+    }
+
+    /// #603: and it returns as soon as the engine answers, so a healthy start pays nothing extra.
+    #[test]
+    fn the_judge_prepare_wait_returns_once_the_engine_answers() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // #532: the PEER runs on the test thread and the product call is the sibling, so a loaded
+        // runner cannot starve the peer past the client's deadline.
+        let client = std::thread::spawn(move || {
+            wait_for_managed_ollama_until(&format!("http://{addr}"), Duration::from_secs(10))
+        });
+        serve_one(&listener, "200 OK", r#"{"models":[]}"#);
+        assert!(
+            client.join().unwrap(),
+            "an engine that answers must satisfy the readiness wait"
         );
     }
 

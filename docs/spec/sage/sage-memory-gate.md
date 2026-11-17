@@ -227,6 +227,42 @@ the decision on the NORMAL line without `--debug`: derived vs stock, the effecti
 (`v17b-gpu` / `v17b`), and the reason (fit, unprobeable inventory, create/verify failure, or
 provisioning skipped).
 
+### 2.2.1 Never on the CPU because we sampled too early (#603)
+
+The judge is **not** allowed to end up on the CPU on a host whose GPU fits it. Two defects conspired
+to do exactly that, and both are fixed here.
+
+**Readiness is a wait, not a sample.** The #521 liveness probe (2 s, `JUDGE_LIVENESS_TIMEOUT`)
+answers "is the device-wide port occupied", which is the right question for *ownership* and the
+wrong one for *readiness*. It was also gating the derivative: an engine spawned seconds earlier is
+still starting, so the single probe read "not answering" and the GPU-first tag was never attempted.
+`wait_for_managed_ollama_until` replaces that sample with a bounded poll (`JUDGE_PREPARE_POLL` 250 ms
+up to `JUDGE_PREPARE_WAIT` 60 s). The long budget is spent only when **this run started the engine**
+(`runtime_changed`); on the skip path nothing was started, so waiting cannot make it appear and
+#448's keyword-only turn keeps the 2 s probe instead of stalling.
+
+**A CPU landing is never silent.** `classify_residency` calls a CPU observation under a `Cpu` or
+`Unverified` plan `Verified`, so the stock-tag fallback that autodetected onto the CPU was reported
+as healthy. The reporting test was `is_demoted_to_cpu`, which by construction needs `planned: Gpu`.
+`LoadCheck::observed_cpu` is the report predicate for that shape: it fires on any **measured** CPU
+residency whatever the plan claimed, and still refuses to read `Residency::Unknown` as a CPU
+verdict — absence of evidence is not evidence of a demotion. `reconcile_judge` prints it as a
+`judge_line` (visible without `--debug`) saying the judge is running on the CPU and that, on a device
+with a fitting GPU, that is a fallback rather than a placement decision.
+
+**The decision is re-derived whenever the plan did not already choose the GPU.** The re-probe was
+gated on `target == Target::Unverified`, which is only the fresh-install arm, so a plan-time `Cpu`
+decision was never revisited for the rest of the run: an engine that finished appearing, or VRAM
+that freed while the install streamed, could not upgrade the judge to the GPU-first tag. The gate is
+now `!= Target::Gpu`. Re-planning is cheap and idempotent — when the judge genuinely does not fit,
+the same fit runs again against the current numbers and derives `Cpu` again, which is what the
+normal line reports.
+
+Every fallback line now states the consequence instead of the old reassurance "the stock tag
+auto-fits the offload": it names SAGE's stock tag and says it **autodetects** the offload and **may
+place the judge on the CPU**. "Auto-fits" described the best case as if it were the guaranteed one,
+which is how a CPU judge read as intended behaviour.
+
 **The sentinel records the placement the node is ACTUALLY running (#526).** After the gate report
 is read, the `judge` block carries the plan's kind of record — `model` (the tag the node was booted
 with), `enabled`, `url`, `runtime` — plus the runner placement itself: `device` (`cpu`, `gpu`, or
