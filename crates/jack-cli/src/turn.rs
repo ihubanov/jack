@@ -2191,8 +2191,12 @@ fn emit_turn(
         result.turns,
         duration_ms,
         RunUsage {
-            input_tokens: 0,
-            output_tokens: 0,
+            // #598: the run-level total the loop accumulated across EVERY model call of the turn.
+            // Before this the field was a literal zero, so a benchmark harness reading
+            // `result.usage` recorded no tokens at all. Zero still means "no call reported a
+            // count", never a guess.
+            input_tokens: result.usage.input_tokens,
+            output_tokens: result.usage.output_tokens,
         },
         next_event_id(seq),
     )

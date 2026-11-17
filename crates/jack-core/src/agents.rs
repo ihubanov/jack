@@ -2588,6 +2588,9 @@ async fn run_child_for_report(
             log_child_end(child.config().agent_id.as_deref(), label, "nudge", &second);
             Ok(RunResult {
                 turns: first.turns + second.turns,
+                // #598: both passes really ran and were billed, so the child's reported total is
+                // the sum — the same accumulation the loop does within one pass.
+                usage: first.usage.plus(second.usage),
                 ..second
             })
         }
@@ -5699,6 +5702,7 @@ mod report_313_tests {
             verified: false,
             last_turn: Default::default(),
             nudge_error: None,
+            usage: Default::default(),
         }
     }
 
