@@ -3693,8 +3693,8 @@ impl Agent {
             // report back" is exactly the announcement this detector matches, and it is a truthful
             // one when a child is live — so a live child makes the sentence a status, not a
             // truncated task.
-            let background_outstanding = self.tasks.running() > 0
-                || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
+            let background_outstanding =
+                self.tasks.running() > 0 || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
             if self.config.dispatch.headless
                 && !background_outstanding
                 && narration_continues < crate::narration::MAX_CONTINUATIONS
