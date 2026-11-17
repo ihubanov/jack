@@ -383,6 +383,10 @@
           "path": "crates/jack-core/src/dynmem.rs"
         },
         {
+          "name": "JACK_CWD_JUDGE",
+          "path": "crates/jack-core/src/cwd_deliverable.rs"
+        },
+        {
           "name": "JACK_CWD_SNAPSHOT",
           "path": "crates/jack-core/src/cwd_snapshot.rs"
         },

@@ -44,6 +44,11 @@ pub mod child_bound;
 // says otherwise. See the module docs for the exclusion policy that keeps Jack's own bookkeeping
 // out of the list.
 pub mod cwd_snapshot;
+// #604 stage 3: the Hunch deliverable-or-not judge and the move of non-deliverables into the session
+// scratch directory — the ACTING half, behind `JACK_CWD_JUDGE`, DEFAULT OFF until its A/B shows zero
+// false moves. It consumes stage 2's candidate list; it classifies each path three ways and only a
+// confident "no" moves anything. See the module docs for the verdict bands and the move guards.
+pub mod cwd_deliverable;
 // §4.4 (#543): the degenerate-reply detector — the six classes the operator ruling names, with
 // the thresholds this crate pins. The loop owns the discard/retry/stop; this module only classifies.
 pub mod degenerate;
