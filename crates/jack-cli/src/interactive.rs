@@ -1586,6 +1586,13 @@ pub async fn run_interactive(
     };
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
     // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
+    // #600: the general done-check's deriver — one bounded side-call on this session's provider and
+    // model, over the run's call log. Armed unconditionally and INERT until `done_check` is on, so a
+    // session that has not opted in behaves exactly as before. Taken before `agent_config` moves.
+    let criteria_deriver = Arc::new(jack_core::verify::ProviderDeriver::new(
+        provider.clone(),
+        agent_config.model.clone(),
+    ));
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1618,7 +1625,9 @@ pub async fn run_interactive(
         dispatch_settings,
         verify_settings,
     )
-    .with_task_registry(tasks.clone());
+    .with_task_registry(tasks.clone())
+    // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
+    .with_criteria_deriver(Some(criteria_deriver));
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice printed before the screen is the only warning, and
     // the turn path stays byte-identical.

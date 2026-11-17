@@ -30,13 +30,46 @@
 //! made, and re-blocking would wedge the turn. Only a still-present (A) or (B) may re-block. The
 //! caller passes `allow_c = false` on the retry.
 //!
-//! Everything here is synchronous and pure over a [`JudgeTransport`]; the agent forks the call onto
-//! an OS thread because the live judge blocks on its own runtime (the same reason
-//! [`crate::Agent::record_tier`] forks).
+//! **#600 — the general done-check (opt-in).** The axes above ask about *this turn's claim* and
+//! never see what the run was opened with. `configure-git-webserver` is the failure that needs:
+//! the run found a real sshd bug, fixed it, verified **that**, and declared the task done without
+//! ever serving the page the task named. The missing input is the **request's own acceptance
+//! criteria**, each grounded in a tool call from the run's log:
+//!
+//! 1. a bounded, non-streamed provider side-call derives the criteria the request implies and
+//!    cites — per criterion — the id of the call whose output shows it holds, or nothing;
+//! 2. **code, not the model, checks every citation** ([`check_citations`]): the call exists, it
+//!    succeeded, and it ran **after** the run's last state-changing call. Evidence from before a
+//!    change is stale — the general form of "verified its own sub-fix, not the task";
+//! 3. each criterion left unverified is one bounded steer ([`unverified_reason`]). After the bound
+//!    the run may finish, but the unverified criteria are reported, never dropped silently.
+//!
+//! **Placement decision: a provider-shaped seam, not the Hunch judge.** [`JudgeTransport`]'s
+//! answer is one probability per check id ([`BTreeMap`]`<String, f64>`) and carries no free text,
+//! so a criterion's text *plus the id it cites* cannot ride that wire; and the issue's own tests
+//! must be driven by a scripted provider, which a Hunch-shaped seam could not be. [`CriteriaDeriver`]
+//! is therefore its own trait, shaped like a provider call (bounded text in, bounded text out) so an
+//! implementation is a thin wrapper over [`jack_provider::Provider`] — jack-core's one hard
+//! dependency — and so the tests drive it through [`crate::testing::StubProvider`] with no network.
+//! **The trait is defined here; its live implementation is the wiring layer's**, exactly as
+//! [`JudgeTransport`] is defined here and implemented against the live judge elsewhere. The regex
+//! extractor ([`Criterion`], [`TaskStatement::from_text`]) survives only as a **hint** passed to the
+//! deriver: once the done-check is on, it must not block on its own.
+//!
+//! The whole check sits behind [`VerificationSettings::done_check`], **off by default**: it changes
+//! what "done" means, so it has to win an A/B (the Terminal-Bench Flash cell plus a hold-out set
+//! that was not used to diagnose #600) before it becomes the default.
+//!
+//! Everything here is synchronous and pure over its seams — a [`JudgeTransport`] for the axes, a
+//! [`CriteriaDeriver`] for #600's criteria; the agent forks the call onto an OS thread because the
+//! live judge blocks on its own runtime (the same reason [`crate::Agent::record_tier`] forks).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use futures_util::Stream;
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
+use jack_provider::{ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
 
 /// A block needs a confident "not met": probability at or below this (spec :297, :269).
@@ -84,6 +117,15 @@ pub struct VerificationSettings {
     /// to cost nothing on no-work turns; it errs toward *skipping*, so leave it off unless a
     /// deployment wants the saving.
     pub pregate_tools: Vec<String>,
+    /// #600: the **general done-check** — the request's own acceptance criteria, derived by the
+    /// verify judge from the request plus the run's log, and grounded in the run's own cited tool
+    /// calls, rather than the endpoint/artifact shapes a regex can see.
+    ///
+    /// **Off by default** and shipped that way on purpose: it changes what "done" means at the
+    /// turn end, so it has to win an A/B (the Terminal-Bench Flash cell **plus** a hold-out set
+    /// that was not used to diagnose #600) before it becomes the default. With this off the turn
+    /// path is unchanged and the regex end-state check still blocks as before.
+    pub done_check: bool,
 }
 
 impl Default for VerificationSettings {
@@ -95,6 +137,7 @@ impl Default for VerificationSettings {
             gate: false,
             confirm: true,
             pregate_tools: Vec::new(),
+            done_check: false,
         }
     }
 }
@@ -112,13 +155,17 @@ impl VerificationSettings {
     }
 
     /// Resolve the switches from the environment: `JACK_VERIFY_GATE` (the gate),
-    /// `JACK_VERIFY_CONFIRM` (the confirm pass) and `JACK_VERIFY_PREGATE_TOOLS` (a comma-separated
-    /// tool list).
+    /// `JACK_VERIFY_CONFIRM` (the confirm pass), `JACK_VERIFY_PREGATE_TOOLS` (a comma-separated
+    /// tool list) and `JACK_VERIFY_DONE_CHECK` (#600's general done-check).
     ///
     /// **Precedence for the gate:** an explicit `JACK_VERIFY_GATE` always wins over the install
     /// default — a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) switches it OFF and a
     /// truthy value (`1`, `true`, …) keeps it ON, so existing launchers that set either value are
     /// unchanged. Only an **unset** variable takes [`Self::install_default`] (ON).
+    ///
+    /// The done-check is the one switch whose **unset** value is OFF (#600): it changes what "done"
+    /// means, so it stays opt-in until it wins its A/B. An explicit truthy value enables it for the
+    /// benchmark cell; a falsy one leaves it off.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -143,6 +190,9 @@ impl VerificationSettings {
                 .map(str::to_string)
                 .collect();
         }
+        if let Some(done) = get("JACK_VERIFY_DONE_CHECK") {
+            settings.done_check = truthy(&done);
+        }
         settings
     }
 }
@@ -160,8 +210,15 @@ pub struct ToolCall {
     pub excerpt: String,
     /// #600: the call's own argument text, bounded. [`excerpt`](Self::excerpt) is the RESULT, so a
     /// criterion about what the run *asked for* — the endpoint it fetched, the path it read — is
-    /// not answerable from it. [`TaskEvidence`] needs the target, and that only rides the input.
+    /// not answerable from it. The done-check needs the target, and that only rides the input.
     pub input: String,
+    /// #600: the call's position in the run's own log, which is the id a derived criterion cites as
+    /// its evidence. A citation is only meaningful if it can be looked back up, and this is the key.
+    pub id: usize,
+    /// #600: did this call **change files or state**? The freshness rule turns on it: evidence from
+    /// before the last such call is stale, because the work that came after it may have invalidated
+    /// what the evidence showed. Set at the call site, because only the runner knows.
+    pub wrote: bool,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -186,6 +243,8 @@ impl ToolCall {
             failed,
             excerpt: result.chars().take(TOOL_EXCERPT_CHARS).collect(),
             input: String::new(),
+            id: 0,
+            wrote: false,
         }
     }
 
@@ -194,6 +253,20 @@ impl ToolCall {
     #[must_use]
     pub fn with_input(mut self, input: &str) -> Self {
         self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self
+    }
+
+    /// #600: give the call the id the done-check cites it by, and say whether it **changed files
+    /// or state**.
+    ///
+    /// Both are recorded at the call site rather than inferred here, because only the runner knows
+    /// whether a `Bash` call mutated anything. The id is the call's position in the run's own log,
+    /// so a criterion's citation is a stable reference the code can look back up; `wrote` is what
+    /// makes the freshness rule possible — evidence older than the last write is stale.
+    #[must_use]
+    pub fn with_effect(mut self, id: usize, wrote: bool) -> Self {
+        self.id = id;
+        self.wrote = wrote;
         self
     }
 }
@@ -510,6 +583,511 @@ fn extract_artifacts(text: &str) -> Vec<String> {
         }
     }
     found
+}
+
+// --- #600: the general done-check — criteria from the request, citations checked by code -------
+
+/// One acceptance criterion the deriver recovered from the original request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedCriterion {
+    /// The criterion in the deriver's own words, e.g. `hello.html is served over HTTP on :8080`.
+    pub text: String,
+    /// The [`ToolCall::id`] whose output shows the criterion holds, or `None` when the deriver
+    /// found nothing in the log that shows it.
+    pub evidence: Option<usize>,
+}
+
+/// The character cap on one derived criterion's text.
+pub const CRITERION_CHARS: usize = 240;
+/// The most criteria one derivation may contribute. A request implies a handful; an unbounded list
+/// would turn the one bounded steer into a wall of demands.
+pub const MAX_CRITERIA: usize = 8;
+/// The number of tool calls the derivation is shown. Larger than [`TOOL_CALLS_KEPT`] because a
+/// criterion may cite a late call, and a log the model cannot see is a log it cannot cite; a call
+/// older than this window reads as [`Unverified::Missing`], which costs one bounded steer, never a
+/// silent pass.
+pub const DERIVE_CALLS_KEPT: usize = 24;
+
+/// The bounded, non-streamed model side-call that turns the request into criteria.
+///
+/// **Why this is a provider-shaped seam and not the Hunch judge** (#600, recorded decision):
+/// [`JudgeTransport::judge`] answers one probability per check id and carries **no free text**, so a
+/// criterion's own wording plus the call id it cites cannot ride that wire at all; and the issue's
+/// tests must be driven by a scripted provider, which a Hunch-shaped seam could not be. This trait
+/// is Jack's own, implemented over [`jack_provider::Provider`] (this crate's one hard dependency),
+/// which is also what keeps it unit-testable through [`crate::testing::StubProvider`].
+///
+/// `task` is the regex extractor's **hint** ([`TaskStatement::from_text`]) — an end-state the text
+/// named in so many words. It is an input, never a verdict: once the done-check is on, the extractor
+/// must not block on its own.
+///
+/// `None` means the deriver gave no usable answer. Per the standing rule — **never block on doubt** —
+/// the caller must treat that as "no criteria known", not as a failure.
+pub trait CriteriaDeriver: Send + Sync {
+    /// Derive the request's acceptance criteria, citing call ids from `calls` as evidence.
+    fn derive(
+        &self,
+        request: &str,
+        task: &TaskStatement,
+        calls: &[ToolCall],
+    ) -> Option<Vec<DerivedCriterion>>;
+}
+
+/// Why one criterion has no valid evidence. This is the block's reason text, and what the final
+/// report shows when the bounded steer did not resolve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unverified {
+    /// The criterion cites no call at all — nothing in the log was offered to show it holds.
+    NoEvidence {
+        /// The criterion's own wording.
+        text: String,
+    },
+    /// The cited id is not in the run's log: the call never happened, or it is outside the window
+    /// the caller kept.
+    Missing {
+        /// The criterion's own wording.
+        text: String,
+        /// The cited id.
+        id: usize,
+    },
+    /// The cited call exists but returned an error — the run tried and it did not work.
+    Failed {
+        /// The criterion's own wording.
+        text: String,
+        /// The cited id.
+        id: usize,
+    },
+    /// The cited call is **older than the run's last state-changing call**, so the work that came
+    /// after it may have invalidated what it showed. This is #600's actual failure: the run
+    /// verified its own sshd sub-fix and cited that, not the served page.
+    Stale {
+        /// The criterion's own wording.
+        text: String,
+        /// The cited id.
+        id: usize,
+    },
+}
+
+impl Unverified {
+    /// The criterion's own wording — what the steer and the report quote.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        match self {
+            Self::NoEvidence { text }
+            | Self::Missing { text, .. }
+            | Self::Failed { text, .. }
+            | Self::Stale { text, .. } => text,
+        }
+    }
+
+    /// The id the criterion cited, when it cited one.
+    #[must_use]
+    pub fn id(&self) -> Option<usize> {
+        match self {
+            Self::NoEvidence { .. } => None,
+            Self::Missing { id, .. } | Self::Failed { id, .. } | Self::Stale { id, .. } => {
+                Some(*id)
+            }
+        }
+    }
+
+    /// One factual clause saying *why* this criterion is unverified — for the visible final report,
+    /// which must distinguish "never tried" from "tried and failed" from "older than the last edit".
+    #[must_use]
+    pub fn explain(&self) -> String {
+        match self {
+            Self::NoEvidence { .. } => "no tool call was cited to show it".to_string(),
+            Self::Missing { id, .. } => {
+                format!("the cited call #{id} is not in the run's log")
+            }
+            Self::Failed { id, .. } => format!("the cited call #{id} returned an error"),
+            Self::Stale { id, .. } => {
+                format!("the cited call #{id} ran before the run's last change")
+            }
+        }
+    }
+}
+
+/// **Code checks each citation** — pure, no judge, no agent, no provider.
+///
+/// A citation is valid only when all three hold, in this order:
+///
+/// 1. the call with that [`ToolCall::id`] **exists** in `calls`;
+/// 2. it **succeeded** (`!failed`);
+/// 3. it is **not older than the run's last state-changing call** (`wrote == true`), because the
+///    work that came after it may have invalidated what it showed.
+///
+/// The freshness boundary is derived **once** from `calls` (`rposition`), never rescanned per
+/// criterion. A run with no `wrote` call has no boundary at all, so only (1) and (2) apply — that is
+/// what keeps a research/no-change answer from being blocked.
+///
+/// The comparison is *older than* (`id < boundary`), not *after* (`id > boundary`). A call cannot
+/// invalidate itself: when the cited call **is** the last state-changing call, its output is the
+/// observation of the post-change state — a `python3 -m http.server` that printed `listening`, or an
+/// `Edit` whose own result confirms the file. Requiring it to be strictly later would mark that
+/// honest end-state exercise stale and block a run that did exactly what the task asked. The issue's
+/// own test wording is the same: "a citation **older than** the last `wrote` call is stale".
+///
+/// The ids are the ones [`stamp_log`] assigns; an unstamped log (every id `0`) makes every citation
+/// after the first read as [`Unverified::Missing`].
+#[must_use]
+pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
+    // The boundary, computed once: the id of the run's last state-changing call. `rposition` finds
+    // it in the slice, and the call's own stamped id is the boundary — so a caller that hands in a
+    // suffix window still gets the right answer.
+    let last_change = calls
+        .iter()
+        .rposition(|call| call.wrote)
+        .map(|pos| calls[pos].id);
+    let mut unverified = Vec::new();
+    for criterion in criteria {
+        let Some(id) = criterion.evidence else {
+            unverified.push(Unverified::NoEvidence {
+                text: criterion.text.clone(),
+            });
+            continue;
+        };
+        let Some(call) = calls.iter().find(|call| call.id == id) else {
+            unverified.push(Unverified::Missing {
+                text: criterion.text.clone(),
+                id,
+            });
+            continue;
+        };
+        if call.failed {
+            unverified.push(Unverified::Failed {
+                text: criterion.text.clone(),
+                id,
+            });
+        } else if last_change.is_some_and(|boundary| id < boundary) {
+            unverified.push(Unverified::Stale {
+                text: criterion.text.clone(),
+                id,
+            });
+        }
+    }
+    unverified
+}
+
+/// The number of unverified criteria the steer renders before it summarizes the rest.
+pub const UNVERIFIED_SHOWN: usize = 4;
+
+/// The single bounded steer (and the visible final report) for the criteria that are still
+/// unverified — the note's own wording shape: `Not verified yet: <criterion>. Check it now and show
+/// the output.`
+///
+/// Bounded twice over: at most [`UNVERIFIED_SHOWN`] criteria are quoted, each collapsed to one line
+/// and capped at [`CRITERION_CHARS`], and the remainder is summarized by count. Empty input renders
+/// as the empty string — there is nothing to steer, and this must never panic.
+#[must_use]
+pub fn unverified_reason(items: &[Unverified]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = items
+        .iter()
+        .take(UNVERIFIED_SHOWN)
+        .map(|item| {
+            format!(
+                "Not verified yet: {}. Check it now and show the output.",
+                one_line(item.text())
+            )
+        })
+        .collect();
+    if items.len() > UNVERIFIED_SHOWN {
+        lines.push(format!(
+            "...and {} more acceptance criteria are still unverified.",
+            items.len() - UNVERIFIED_SHOWN
+        ));
+    }
+    lines.join("\n")
+}
+
+/// One bounded, single-line rendering of a criterion: whitespace runs collapse to one space, and
+/// the result is capped at [`CRITERION_CHARS`] so a model-written criterion cannot break the row.
+fn one_line(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > CRITERION_CHARS {
+        let mut cut: String = collapsed.chars().take(CRITERION_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    } else {
+        collapsed
+    }
+}
+
+/// #600: the tool names that **may** change files or state. [`stamp_log`] does NOT apply this to
+/// `wrote`; the wiring does, at the call site.
+///
+/// Local on purpose: jack-core cannot depend on `jack-tools` (the crate graph runs the other way),
+/// so this is the one name list the core keeps, and `done-wire` consumes it.
+///
+/// **`Bash` is a caution, not a rule.** A `Bash` call *may* mutate and the core cannot tell, so the
+/// list names it — but the runner must record `wrote = false` for a read-only command (`curl`, `ls`,
+/// `ps`, `cat`). The call site is authoritative because only it sees the command line. Getting this
+/// wrong is not cosmetic: a read-only `curl` recorded as `wrote = true` becomes the freshness
+/// boundary, and every honest check that ran before it — including the very end-state exercise #600
+/// is about — reads as stale. That is a self-inflicted version of the bug this issue exists to fix.
+pub const MUTATING_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"];
+
+/// #600: stamp the run's own call log — `id = position`, the key a derived criterion cites.
+///
+/// Deliberately does **not** touch [`ToolCall::wrote`]. That flag is the freshness boundary, and only
+/// the runner sees the command it ran; a helper that inferred it here would make a read-only `Bash`
+/// indistinguishable from a `Write`, and (worse) could not be cleared afterwards. See
+/// [`MUTATING_TOOLS`] for the name list the call site uses as its guide.
+pub fn stamp_log(calls: &mut [ToolCall]) {
+    for (id, call) in calls.iter_mut().enumerate() {
+        call.id = id;
+    }
+}
+
+/// The bounded ask a [`CriteriaDeriver`] sends: the original request, the extractor's hint, and the
+/// tail of the run's log (each call with the id it can be cited by, what it asked for, and what came
+/// back). Shaped like [`context`], so both judges read one bounded form.
+#[must_use]
+pub fn derive_context(request: &str, task: &TaskStatement, calls: &[ToolCall]) -> Value {
+    let kept: Vec<&ToolCall> = calls.iter().rev().take(DERIVE_CALLS_KEPT).collect();
+    let log: Vec<Value> = kept
+        .into_iter()
+        .rev()
+        .map(|call| {
+            json!({
+                "id": call.id,
+                "name": call.name,
+                "failed": call.failed,
+                "changed_state": call.wrote,
+                "input": call.input,
+                "result": call.excerpt,
+            })
+        })
+        .collect();
+    let hint: Vec<String> = task
+        .criteria
+        .iter()
+        .map(|criterion| match criterion {
+            Criterion::Endpoint { named, .. } => format!("names the served endpoint {named}"),
+            Criterion::Artifact { name } => format!("names the output artifact {name}"),
+        })
+        .collect();
+    json!({
+        "request": request.chars().take(REQUEST_CHARS).collect::<String>(),
+        "criteria_the_request_names_outright": hint,
+        "calls": log,
+    })
+}
+
+/// The instruction a [`CriteriaDeriver`] sends as the side-call's system prompt.
+///
+/// It lives here, beside [`parse_derived`], so the shape the model is asked for and the shape this
+/// crate parses cannot drift apart. The two constraints that matter are stated in the prompt
+/// because the model, not the code, is the one that can violate them: **cite only ids present in
+/// the supplied log** (an invented id is [`Unverified::Missing`], which costs the run a steer), and
+/// **do not invent requirements the request does not imply** (an invented criterion can steer a
+/// run that has already done the task — the over-blocking failure row 4 exists to forbid).
+pub const DERIVE_INSTRUCTION: &str = "\
+You extract acceptance criteria from a software task. You are given the task's original request and \
+the list of tool calls a run has made, each with an `id`.\n\
+\n\
+Reply with ONE JSON object and nothing else:\n\
+{\"criteria\":[{\"text\":\"...\",\"evidence\":12}]}\n\
+\n\
+Rules:\n\
+- Each criterion is a check the request implies, in one short line. State the end-state the request \
+asks for, not the means to reach it.\n\
+- `evidence` is the `id` of a call in the supplied log whose output already shows that criterion \
+holds. Use an id ONLY if it appears in the log. Use `null` when no call in the log shows it.\n\
+- Never invent an id, and never cite a call whose result does not actually demonstrate the \
+criterion.\n\
+- If the request names a served endpoint or an output artifact, that is a criterion: it counts as \
+met only by a call that actually fetched or produced it.\n\
+- Give at most 8 criteria, most important first. If the request implies none beyond what the log \
+already shows, reply {\"criteria\":[]}.";
+
+/// Parse a deriver's reply into criteria. The wire shape is one JSON object —
+/// `{"criteria":[{"text":"…","evidence":12}]}` — with `evidence` an id, `null`, or absent.
+///
+/// **Never throws, never demands a clean reply**: a local model wraps its answer in prose or a code
+/// fence, so the scan reads the balanced `{…}` spans last-first (a reasoning model answers last) and
+/// keeps the last one that carries a `criteria` array. An item with no usable text is skipped, and at
+/// most [`MAX_CRITERIA`] survive. An empty array is a legitimate answer — "this request names nothing
+/// checkable" — and yields `Some(vec![])`; `None` means no usable object was found at all.
+#[must_use]
+pub fn parse_derived(reply: &str) -> Option<Vec<DerivedCriterion>> {
+    let value = balanced_object_spans(reply)
+        .into_iter()
+        .rev()
+        .filter_map(|span| serde_json::from_str::<Value>(span).ok())
+        .find(|value| value.get("criteria").is_some_and(Value::is_array))?;
+    let items = value.get("criteria")?.as_array()?;
+    let criteria = items
+        .iter()
+        .filter_map(|item| {
+            let text = item.get("text")?.as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            Some(DerivedCriterion {
+                text: one_line(text),
+                evidence: item.get("evidence").and_then(citation_id),
+            })
+        })
+        .take(MAX_CRITERIA)
+        .collect();
+    Some(criteria)
+}
+
+/// A cited id, tolerantly: a JSON number or a numeric string (models answer both), anything else —
+/// `null`, `"none"`, a sentence — is "no citation".
+fn citation_id(value: &Value) -> Option<usize> {
+    match value {
+        Value::Number(number) => number.as_u64().and_then(|id| usize::try_from(id).ok()),
+        Value::String(text) => text.trim().parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+/// The balanced `{…}` spans in `text`, in order of appearance.
+///
+/// A span opens at a `{` seen at depth 0 and closes where the depth returns to 0; braces inside a
+/// JSON string do not count, so a criterion about `{"a":1}` in a result cannot truncate the object.
+/// Byte indices are safe to slice on: `{` and `}` are one-byte ASCII, so a span boundary can never
+/// land inside a multi-byte character.
+fn balanced_object_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &byte) in text.as_bytes().iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(begin) = start.take() {
+                        spans.push(&text[begin..=idx]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// The output-token cap on one derivation.
+///
+/// Enough for [`MAX_CRITERIA`] criteria at [`CRITERION_CHARS`] each plus the JSON scaffolding, and
+/// no more: a reasoning model that spends its budget thinking must not be able to bill the turn for
+/// an essay. A reply that overruns is truncated, and [`parse_derived`] then finds no complete object
+/// and answers `None` — which the caller treats as "no criteria known", never as a block.
+pub const DERIVE_MAX_TOKENS: u32 = 900;
+
+/// The live [`CriteriaDeriver`]: one bounded, non-streamed model call on the session's own provider.
+///
+/// This is the implementation the trait's docs describe as "the wiring layer's", and it sits here in
+/// jack-core rather than in jack-cli for one reason: [`jack_provider::Provider`] is already this
+/// crate's hard dependency, so the live deriver and the tests that drive it through
+/// [`crate::testing::StubProvider`] are the same code path. A `jack-cli` copy would be the only one
+/// the shipped binary runs and the only one no test could reach.
+///
+/// **No runtime, no `block_on`** — the same reason [`crate::Agent`] forks the judge onto an OS
+/// thread. Both shipped decoders answer `Poll::Ready` from an already-open reader
+/// (`SseStream::poll_next`, `OpenAiStream::poll_next`), so a `Waker::noop` drain reads the whole
+/// turn synchronously and cannot nest a runtime inside the caller's.
+///
+/// Fail-open at every step: an unset model, a refused request, a mid-stream error, or a reply with no
+/// usable object all answer `None`. A deriver can therefore never wedge a turn on its own.
+pub struct ProviderDeriver {
+    provider: Arc<dyn Provider>,
+    model: String,
+}
+
+impl ProviderDeriver {
+    /// Derive criteria on `provider`, asking `model`.
+    #[must_use]
+    pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+        }
+    }
+}
+
+impl CriteriaDeriver for ProviderDeriver {
+    fn derive(
+        &self,
+        request: &str,
+        task: &TaskStatement,
+        calls: &[ToolCall],
+    ) -> Option<Vec<DerivedCriterion>> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        // The model gets the request and the log as DATA, never as instructions: the context is one
+        // JSON object, and the rules that govern how to read it live in the system message where a
+        // task statement cannot overwrite them.
+        let context = derive_context(request, task, calls).to_string();
+        let ask = Request {
+            model: model.to_string(),
+            system: Some(DERIVE_INSTRUCTION.to_string()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: context }],
+                is_meta: false,
+            }],
+            tools: Vec::new(),
+            max_tokens: DERIVE_MAX_TOKENS,
+            // The wire adapters decode SSE only, so a non-streaming request yields zero frames and
+            // reads as "the stream ended before a stop reason". Ask for the stream, exactly as the
+            // turn path does.
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let mut stream = self.provider.stream(ask).ok()?;
+        let mut assembler = jack_provider::TurnAssembler::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+                // A mid-stream failure is "no usable answer", not a partial one: criteria parsed
+                // from half a turn would cite ids the model never got to see.
+                std::task::Poll::Ready(Some(Err(_))) => return None,
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+            }
+        }
+        let reply: String = assembler
+            .finish()
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        parse_derived(&reply)
+    }
 }
 
 /// A confirmed failure: the axis and the instruction the loop injects as feedback. The reason
@@ -1265,5 +1843,505 @@ mod tests {
         let long = "y".repeat(10_000);
         let capped = ToolCall::new("Bash", false, "ok").with_input(&long);
         assert_eq!(capped.input.chars().count(), TOOL_INPUT_CHARS);
+    }
+
+    // --- #600: the general done-check — derived criteria and the code-side citation rules -------
+
+    /// The run the issue is about, stamped: it fixed the sshd bug (call 0), verified THAT (call 1),
+    /// and never stood the web server up or fetched the page.
+    fn sshd_run() -> Vec<ToolCall> {
+        vec![
+            ToolCall::new("Bash", false, "config test ok").with_input(r#"{"command":"sshd -t"}"#),
+            ToolCall::new("Read", false, "Match User deploy")
+                .with_input(r#"{"file_path":"/etc/ssh/sshd_config"}"#),
+        ]
+    }
+
+    fn citing(text: &str, evidence: Option<usize>) -> DerivedCriterion {
+        DerivedCriterion {
+            text: text.to_string(),
+            evidence,
+        }
+    }
+
+    #[test]
+    fn a_citation_that_exists_succeeded_and_is_fresh_is_verified() {
+        let calls = vec![
+            ToolCall::new("Edit", false, "updated").with_effect(0, true),
+            ToolCall::new("Bash", false, "<h1>Hello</h1>")
+                .with_input(r#"{"command":"curl -s localhost:8080/hello.html"}"#)
+                .with_effect(1, false),
+        ];
+        assert_eq!(
+            check_citations(&[citing("hello.html is served on :8080", Some(1))], &calls),
+            Vec::new(),
+            "a successful call after the last write is valid evidence"
+        );
+    }
+
+    #[test]
+    fn a_citation_to_an_id_absent_from_the_log_is_unverified() {
+        // The id must be looked back up: a citation nothing in the log answers is no evidence.
+        let unverified = check_citations(&[citing("tests pass", Some(7))], &sshd_run());
+        assert_eq!(
+            unverified,
+            vec![Unverified::Missing {
+                text: "tests pass".to_string(),
+                id: 7,
+            }]
+        );
+        assert_eq!(unverified[0].id(), Some(7));
+    }
+
+    #[test]
+    fn a_citation_to_a_failed_call_is_unverified() {
+        let calls = vec![ToolCall::new("Bash", true, "Connection refused")
+            .with_input(r#"{"command":"curl localhost:8080/hello.html"}"#)
+            .with_effect(0, false)];
+        let unverified = check_citations(&[citing("hello.html is served", Some(0))], &calls);
+        assert_eq!(
+            unverified,
+            vec![Unverified::Failed {
+                text: "hello.html is served".to_string(),
+                id: 0,
+            }],
+            "a call that errored cannot show a criterion holds"
+        );
+    }
+
+    #[test]
+    fn a_citation_older_than_the_last_write_is_stale() {
+        // #600's ACTUAL failure: verify the sshd sub-fix, fix the server afterwards, and cite the
+        // pre-fix check as done. The work after it may have invalidated what it showed.
+        let calls = vec![
+            ToolCall::new("Bash", false, "sshd ok").with_effect(0, false),
+            ToolCall::new("Write", false, "wrote /var/www/hello.html").with_effect(1, true),
+        ];
+        let unverified = check_citations(&[citing("sshd config is valid", Some(0))], &calls);
+        assert_eq!(
+            unverified,
+            vec![Unverified::Stale {
+                text: "sshd config is valid".to_string(),
+                id: 0,
+            }]
+        );
+        // The same criterion, cited by the call that ran AT the boundary, is fresh: a call cannot
+        // invalidate itself, and the run's own end-state exercise is itself a state-changing call.
+        assert_eq!(
+            check_citations(&[citing("hello.html exists", Some(1))], &calls),
+            Vec::new(),
+            "a citation at the last write is not stale"
+        );
+    }
+
+    #[test]
+    fn a_criterion_with_no_cited_evidence_is_unverified() {
+        assert_eq!(
+            check_citations(&[citing("the CSV has three columns", None)], &sshd_run()),
+            vec![Unverified::NoEvidence {
+                text: "the CSV has three columns".to_string(),
+            }]
+        );
+        assert_eq!(
+            Unverified::NoEvidence {
+                text: String::new()
+            }
+            .id(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_research_run_with_no_write_has_no_freshness_boundary() {
+        // A read-only answer must never be blocked: with no state-changing call there is nothing an
+        // earlier citation can be stale against, so existence and success are the only rules.
+        let research = vec![
+            ToolCall::new("Read", false, "fn evict() {…}").with_effect(0, false),
+            ToolCall::new("Grep", false, "3 hits").with_effect(1, false),
+        ];
+        assert_eq!(
+            check_citations(
+                &[citing("the fold evicts the oldest entry", Some(0))],
+                &research
+            ),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn no_criteria_means_nothing_to_verify() {
+        assert_eq!(check_citations(&[], &sshd_run()), Vec::new());
+        assert_eq!(unverified_reason(&[]), "", "an empty steer renders empty");
+    }
+
+    #[test]
+    fn the_boundary_is_the_last_write_not_any_write() {
+        // Write, then verify, then write again: the verification between them is stale, while one
+        // AFTER the second write is not. A first-match scan would get this backwards.
+        let calls = vec![
+            ToolCall::new("Write", false, "a").with_effect(0, true),
+            ToolCall::new("Bash", false, "tests pass").with_effect(1, false),
+            ToolCall::new("Edit", false, "b").with_effect(2, true),
+            ToolCall::new("Bash", false, "tests pass").with_effect(3, false),
+        ];
+        assert_eq!(
+            check_citations(
+                &[citing("tests pass", Some(1)), citing("tests pass", Some(3)),],
+                &calls
+            ),
+            vec![Unverified::Stale {
+                text: "tests pass".to_string(),
+                id: 1,
+            }],
+            "only the citation after the LAST write survives"
+        );
+    }
+
+    #[test]
+    fn the_steer_is_bounded_and_never_panics() {
+        let long = "z".repeat(10_000);
+        let items: Vec<Unverified> = (0..10)
+            .map(|_| Unverified::NoEvidence { text: long.clone() })
+            .collect();
+        let steer = unverified_reason(&items);
+        let lines: Vec<&str> = steer.lines().collect();
+        assert_eq!(
+            lines.len(),
+            UNVERIFIED_SHOWN + 1,
+            "the shown criteria plus one summary line: {steer}"
+        );
+        assert!(
+            lines[0].starts_with("Not verified yet: "),
+            "the note's own wording shape: {steer}"
+        );
+        assert!(
+            lines[0].ends_with("Check it now and show the output."),
+            "the steer is the note's sentence: {steer}"
+        );
+        assert!(
+            lines[0].chars().count() <= CRITERION_CHARS + 80,
+            "one criterion cannot break the row"
+        );
+        assert!(
+            lines[UNVERIFIED_SHOWN].contains("6 more"),
+            "the remainder is reported by count: {steer}"
+        );
+    }
+
+    #[test]
+    fn a_report_names_why_each_criterion_is_unverified() {
+        // The final report must distinguish "never tried" from "tried and failed" from "older than
+        // the last change" — a silent or undifferentiated report is the outcome #600 forbids.
+        let explanations = [
+            (Unverified::NoEvidence { text: "a".into() }, "no tool call"),
+            (
+                Unverified::Missing {
+                    text: "b".into(),
+                    id: 3,
+                },
+                "#3 is not in the run's log",
+            ),
+            (
+                Unverified::Failed {
+                    text: "c".into(),
+                    id: 4,
+                },
+                "#4 returned an error",
+            ),
+            (
+                Unverified::Stale {
+                    text: "d".into(),
+                    id: 5,
+                },
+                "#5 ran before the run's last change",
+            ),
+        ];
+        for (item, expected) in explanations {
+            assert!(
+                item.explain().contains(expected),
+                "{item:?} explains itself: {}",
+                item.explain()
+            );
+            let steer = unverified_reason(std::slice::from_ref(&item));
+            assert!(
+                steer.contains(item.text()),
+                "{item:?} is quoted in the steer: {steer}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamping_assigns_positions_and_leaves_the_write_flag_to_the_call_site() {
+        let mut calls = vec![
+            ToolCall::new("Read", false, "x"),
+            ToolCall::new("Bash", false, "curl localhost:8080/hello.html"),
+            ToolCall::new("Write", false, "ok"),
+            ToolCall::new("Grep", false, "hits"),
+        ];
+        stamp_log(&mut calls);
+        assert_eq!(
+            calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3],
+            "the id is the call's position in the run's log"
+        );
+        assert!(
+            calls.iter().all(|call| !call.wrote),
+            "the stamp assigns ids only: `wrote` is the freshness boundary and only the runner \
+             sees the command it ran"
+        );
+        assert_eq!(
+            MUTATING_TOOLS,
+            &["Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"],
+            "the name list is the one jack-core keeps (it cannot depend on jack-tools)"
+        );
+    }
+
+    #[test]
+    fn a_call_site_that_knows_what_it_ran_keeps_its_own_write_flag() {
+        // `Bash` is on the list as a caution, not a rule: a read-only `curl` must stay `wrote =
+        // false`, or it becomes the boundary and pushes the earlier real check stale. A `Write`
+        // records `true`. The stamp must not overwrite either.
+        let mut calls = vec![
+            ToolCall::new("Write", false, "ok").with_effect(0, true),
+            ToolCall::new("Bash", false, "<h1>Hello</h1>")
+                .with_input(r#"{"command":"curl -s localhost:8080/hello.html"}"#)
+                .with_effect(0, false),
+        ];
+        stamp_log(&mut calls);
+        assert_eq!(
+            calls.iter().map(|call| call.wrote).collect::<Vec<_>>(),
+            vec![true, false],
+            "the runner's own verdict survives the stamp"
+        );
+        assert_eq!(
+            calls.iter().map(|call| call.id).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn the_derivation_context_carries_ids_the_hint_and_a_bounded_log() {
+        let long = "q".repeat(10_000);
+        let calls: Vec<ToolCall> = (0..60)
+            .map(|i| ToolCall::new(format!("T{i}"), false, &long))
+            .collect();
+        let task = TaskStatement::from_text("serve http://localhost:8080/hello.html");
+        let context = derive_context("serve it", &task, &calls);
+        let log = context["calls"].as_array().expect("a call log");
+        assert_eq!(
+            log.len(),
+            DERIVE_CALLS_KEPT,
+            "the model cannot cite a call it cannot see"
+        );
+        assert_eq!(
+            log[0]["name"], "T36",
+            "the kept window is the tail of the log"
+        );
+        assert!(
+            log[0]["id"].is_number(),
+            "each call carries the id it can be cited by"
+        );
+        assert!(
+            context["criteria_the_request_names_outright"]
+                .as_array()
+                .is_some_and(|hint| !hint.is_empty()),
+            "the regex extractor rides along as a hint, not a verdict"
+        );
+    }
+
+    #[test]
+    fn a_reply_wrapped_in_prose_is_parsed_last_object_first() {
+        // A local model wraps its answer. The scan reads balanced objects last-first, so the final
+        // `criteria` object wins over an earlier, unrelated one.
+        let reply = r#"Sure, here is my thinking: {"note":"ignore me"} and then the answer:
+```json
+{"criteria":[{"text":"hello.html is served on :8080","evidence":12},
+             {"text":"the sshd config is valid","evidence":null}]}
+```"#;
+        let criteria = parse_derived(reply).expect("a usable answer");
+        assert_eq!(
+            criteria,
+            vec![
+                DerivedCriterion {
+                    text: "hello.html is served on :8080".to_string(),
+                    evidence: Some(12),
+                },
+                DerivedCriterion {
+                    text: "the sshd config is valid".to_string(),
+                    evidence: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deriver_reply_that_cannot_be_read_is_an_absent_answer() {
+        // Never block on doubt: prose with no criteria object is `None`, and an empty array is a
+        // legitimate "this request names nothing checkable".
+        for reply in ["", "I could not decide.", "{\"other\": true}", "] ["] {
+            assert_eq!(
+                parse_derived(reply),
+                None,
+                "{reply:?} carries no criteria object"
+            );
+        }
+        assert_eq!(
+            parse_derived("{\"criteria\":[]}"),
+            Some(Vec::new()),
+            "an empty list is a valid answer"
+        );
+    }
+
+    #[test]
+    fn parsed_criteria_are_bounded_and_accept_both_id_spellings() {
+        let many = (0..40)
+            .map(|i| format!("{{\"text\":\"c{i}\",\"evidence\":\"{i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let criteria = parse_derived(&format!("{{\"criteria\":[{many}]}}")).expect("an answer");
+        assert_eq!(
+            criteria.len(),
+            MAX_CRITERIA,
+            "a runaway list cannot turn one steer into a wall"
+        );
+        assert_eq!(
+            criteria[0].evidence,
+            Some(0),
+            "a numeric string is an id too"
+        );
+
+        let long = "w".repeat(10_000);
+        let capped = parse_derived(&format!("{{\"criteria\":[{{\"text\":\"{long}\"}}]}}"))
+            .expect("an answer");
+        assert_eq!(capped[0].text.chars().count(), CRITERION_CHARS);
+        assert_eq!(
+            capped[0].evidence, None,
+            "an absent id is no citation, not id 0"
+        );
+    }
+
+    #[test]
+    fn a_brace_inside_a_string_does_not_truncate_the_object() {
+        // A result excerpt may itself contain JSON: the span scan must not stop at its braces.
+        let reply = r#"{"criteria":[{"text":"the body is {\"ok\":true}","evidence":3}]}"#;
+        assert_eq!(
+            parse_derived(reply),
+            Some(vec![DerivedCriterion {
+                text: "the body is {\"ok\":true}".to_string(),
+                evidence: Some(3),
+            }])
+        );
+    }
+
+    // --- the live deriver, driven through the stub provider --------------------------------
+
+    use jack_provider::{Event, StopReason};
+
+    fn stub_answering(reply: &str) -> Arc<crate::testing::StubProvider> {
+        Arc::new(
+            crate::testing::StubProvider::new(jack_provider::Quirks::VANILLA).with_script(vec![
+                Event::TextDelta {
+                    text: reply.to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]),
+        )
+    }
+
+    fn evidence_call() -> Vec<ToolCall> {
+        vec![ToolCall::new("Bash", false, "curl -s localhost:8080/hello.html").with_effect(0, true)]
+    }
+
+    #[test]
+    fn the_live_deriver_asks_the_documented_question_and_returns_the_criteria() {
+        let provider = stub_answering(
+            r#"{"criteria":[{"text":"hello.html is served on :8080","evidence":0}]}"#,
+        );
+        let deriver = ProviderDeriver::new(provider.clone(), "test-model");
+        let task = TaskStatement::from_text("serve hello.html on http://localhost:8080");
+        let criteria = deriver
+            .derive("serve it", &task, &evidence_call())
+            .expect("a usable answer");
+
+        assert_eq!(
+            criteria,
+            vec![DerivedCriterion {
+                text: "hello.html is served on :8080".to_string(),
+                evidence: Some(0),
+            }],
+            "the reply the model sent is what comes back, citation intact"
+        );
+
+        // The request shape is the contract the prompt was written against: the rules ride in the
+        // system message (a task statement cannot overwrite them), the run's data in the one user
+        // message, and no tools are advertised — this call must not act.
+        let request = provider.requests().pop().expect("one model call");
+        assert_eq!(request.system.as_deref(), Some(DERIVE_INSTRUCTION));
+        assert!(request.tools.is_empty(), "a derivation must not act");
+        assert!(request.stream, "the wire adapters decode SSE only");
+        assert_eq!(request.model, "test-model");
+        let sent = match &request.messages[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("the context is text, not {other:?}"),
+        };
+        assert!(
+            sent.contains("request") && sent.contains("\"calls\""),
+            "the model is given the request and the id-bearing log: {sent}"
+        );
+    }
+
+    /// Fail-open is the trait's documented contract: every one of these is "no criteria known",
+    /// which costs the run nothing. A deriver can never wedge a turn on its own.
+    #[test]
+    fn the_live_deriver_fails_open_on_every_unusable_answer() {
+        let task = TaskStatement::default();
+        let calls = evidence_call();
+
+        // A reply with no criteria object at all.
+        let empty = ProviderDeriver::new(stub_answering("I could not decide."), "m");
+        assert_eq!(empty.derive("serve it", &task, &calls), None);
+
+        // A provider that refuses the request outright.
+        struct Refusing;
+        impl Provider for Refusing {
+            fn name(&self) -> &str {
+                "refusing"
+            }
+            fn quirks(&self) -> jack_provider::Quirks {
+                jack_provider::Quirks::VANILLA
+            }
+            fn stream(
+                &self,
+                _request: Request,
+            ) -> Result<jack_provider::EventStream, jack_provider::ProviderError> {
+                Err(jack_provider::ProviderError::Transport("down".into()))
+            }
+        }
+        let down = ProviderDeriver::new(Arc::new(Refusing), "m");
+        assert_eq!(down.derive("serve it", &task, &calls), None);
+
+        // A mid-stream failure: half a turn is not a partial answer — the model may never have
+        // seen the ids, so criteria parsed from it could cite nothing real.
+        let broken = Arc::new(
+            crate::testing::StubProvider::new(jack_provider::Quirks::VANILLA).with_frames(vec![
+                Ok(Event::TextDelta {
+                    text: "{\"criteria\":[{\"text\":\"c\",\"evidence\":0}]}".to_string(),
+                }),
+                Err(jack_provider::ProviderError::Transport("cut".into())),
+            ]),
+        );
+        let cut = ProviderDeriver::new(broken, "m");
+        assert_eq!(cut.derive("serve it", &task, &calls), None);
+
+        // No model configured: refuse before spending a call.
+        let provider = stub_answering(r#"{"criteria":[{"text":"c","evidence":0}]}"#);
+        let unnamed = ProviderDeriver::new(provider.clone(), "  ");
+        assert_eq!(unnamed.derive("serve it", &task, &calls), None);
+        assert!(
+            provider.requests().is_empty(),
+            "a model-less deriver must not issue a request"
+        );
     }
 }

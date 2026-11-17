@@ -163,6 +163,7 @@ fn gate(confirm: bool) -> VerificationSettings {
         gate: true,
         confirm,
         pregate_tools: Vec::new(),
+        done_check: false,
     }
 }
 

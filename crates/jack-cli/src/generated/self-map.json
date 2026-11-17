@@ -839,6 +839,10 @@
           "path": "crates/jack-core/src/verify.rs"
         },
         {
+          "name": "JACK_VERIFY_DONE_CHECK",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/background_child_debug_501.rs"
         },
