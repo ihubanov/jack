@@ -287,8 +287,9 @@ lint-gates:
     #      translated with git-glob semantics (`*` does not cross `/`), so no list here can go stale.
     # `--self-test` proves both REDs are reachable (a module no job enables; an enabling job that
     # never triggers), plus the allow_failure escape hatch and the stale-declaration case. The
-    # committed `ops/gated-coverage-known-gaps.txt` names the one real gap (`jack-tui/herdr`, 1 test,
-    # no job enables it — #178's surface) and REDs the moment an entry stops being true.
+    # committed `ops/gated-coverage-known-gaps.txt` is now EMPTY: its last entry (`jack-tui/herdr`,
+    # 1 test) was closed by the `feature-herdr` job below (#594), and it REDs the moment an entry
+    # stops being true — which is how moving that declaration out forced a visible edit here.
     - echo "=== gated-coverage (#578) ==="
     - python3 ops/gated-test-coverage.py --self-test
     - python3 ops/gated-test-coverage.py
@@ -2257,6 +2258,62 @@ feature-tui:
         rm -f "$log"
       else
         echo "tui feature not declared yet — skipping"
+      fi
+
+# Feature-gated herdr pane bridge (jack-tui, #88/#594): the herdr module publishes this session's
+# `UiEvent`s as `herdr-agent-stream/1` frames, behind the off-by-default `herdr` feature.
+#
+# Why a job of its own rather than a feature added to `test`: `jack-tui/herdr` and `jack-tui/tui`
+# are independent sets over different code, and `test` already runs the whole workspace behind an
+# 85-arm floor whose count is asserted. Folding herdr into that command would move the floor's
+# meaning (a number that was measured for `tui` now silently covers two features) and would spend
+# `jack-herdr`'s compile on every MR — including the large majority that never touch the bridge.
+# A named job keeps the red attributable: a failure here names herdr rather than a 40-minute suite.
+#
+# #594 — before this job, nothing in CI passed `--features herdr` or `jack-tui/herdr`:
+# `test` passes `--features jack-tui/tui`, and `jack-cli` depends on `jack-tui` with no features at
+# all, so `crates/jack-tui/src/herdr.rs:117` compiled to ZERO tests under every CI configuration and
+# the job still exited 0 — the vacuous-pass class of #330/#578. `ops/gated-coverage-known-gaps.txt`
+# carried that as a DECLARED gap; this job closes it, and the declaration is removed in the same
+# change because the gate REDs a declaration that has stopped being true.
+feature-herdr:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it (a CI change that redefines
+    # a gate must be able to reach the gate it redefines). `crates/jack-herdr/**/*` is the bridge's
+    # own producer-server crate: a change there can break every arm here without touching jack-tui.
+    - changes: ["crates/jack-tui/**/*", "crates/jack-herdr/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"herdr"'; then
+        echo "herdr feature present — building + testing the pane bridge"
+        # `pipefail` inside the block, not assumed: without it the pipeline status is `tee`'s and a
+        # RED suite would be laundered into a green job — the shape the #233/#330 guards exist to
+        # stop, and the reason this run is teed at all.
+        set -o pipefail
+        log=$(mktemp)
+        cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
+        # Non-vacuity guard (#594): a feature/cfg drift compiles the module to ZERO tests and the
+        # `cargo test` above would still exit 0. Count the herdr result lines and refuse a count
+        # below the floor — a run that executed nothing must not read as coverage.
+        ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
+        # Negative control: a 0-count must be REJECTED, proved here rather than asserted (a guard
+        # only ever seen to pass is a claim, not a gate — §6.4.1).
+        require_min_herdr() { # $1 = observed count, $2 = floor
+          if [ "$1" -lt "$2" ]; then
+            echo "herdr: only $1 test(s) compiled, floor is $2 — the pane-bridge tests did not run (#594)"
+            return 1
+          fi
+        }
+        if require_min_herdr 0 1; then
+          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-test count"; rm -f "$log"; exit 1
+        fi
+        require_min_herdr "$ran" 1 || { rm -f "$log"; exit 1; }
+        echo "herdr: $ran test(s) ran, floor 1"
+        rm -f "$log"
+      else
+        echo "herdr feature not declared yet — skipping"
       fi
 
 # The conformance gate (§13, required): replay the golden fixtures. Kept independent of
