@@ -657,10 +657,13 @@ mod tests {
             "the scratch dir must be created on demand"
         );
         // Both child variables are set, to the same directory.
+        // Read by index rather than via `[T; N]::map`, which takes `self` by value and so made the
+        // loop below a use-after-move (E0382, caught by CI's clippy).
         let pairs = scratch.env_pairs();
-        assert_eq!(pairs.map(|(name, _)| name), ["TMPDIR", "TMP"]);
-        for (_, value) in pairs {
-            assert_eq!(Path::new(&value), scratch.path());
+        assert_eq!(pairs[0].0, "TMPDIR");
+        assert_eq!(pairs[1].0, "TMP");
+        for (_, value) in &pairs {
+            assert_eq!(Path::new(value), scratch.path());
         }
         let _ = std::fs::remove_dir_all(&root);
     }

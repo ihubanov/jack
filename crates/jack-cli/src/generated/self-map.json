@@ -775,6 +775,10 @@
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
+          "name": "JACK_SCRATCH_TMPDIR",
+          "path": "crates/jack-core/src/scratch.rs"
+        },
+        {
           "name": "JACK_SQUIRE_ENDPOINT",
           "path": "crates/jack-tools/src/websearch.rs"
         },
