@@ -485,6 +485,7 @@ mod tests {
             "ExitPlanMode",
             "Glob",
             "Monitor",
+            "NotebookEdit",
             "Read",
             "TodoWrite",
             "WebFetch",
