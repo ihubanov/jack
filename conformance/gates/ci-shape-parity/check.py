@@ -77,6 +77,7 @@ from pathlib import Path
 
 CI_REL = ".gitlab-ci.yml"
 DECL_REL = "conformance/gates/ci-shape-parity/declared-gaps.txt"
+BASELINE_REL = "conformance/gates/ci-shape-parity/dep-baseline.txt"
 CRATES_REL = "crates"
 
 # top-level keys that are not jobs
@@ -469,19 +470,91 @@ def _covered(job, shape, crates):
 # Crate graph, from the manifests (no cargo: the gate must run in any image)
 # ---------------------------------------------------------------------------------------------
 def _read_crates(root):
+    """{crate: set(direct local deps)} from the manifests, WITHOUT shelling out to cargo.
+
+    Inheritance is the DEFAULT form in this tree: a member writes `jack-core.workspace = true`
+    (or `jack-provider = { workspace = true, optional = true }`) and the `path` lives in the root
+    `[workspace.dependencies]`. A reader that only greps `path = "../x"` inside member manifests
+    finds 19 of this tree's 38 edges and misses EVERY edge `jack-cli` has — including
+    `jack-cli -> jack-core`, which is precisely the edge !1543 was about. That reader would have
+    certified the incident-1 tree as clean, so it is the one bug here that matters most.
+
+    Verified edge-for-edge against `cargo metadata --no-deps` (38/38, all 18 crates). lint-gates
+    asserts no cargo, so this reader is what runs in CI.
+    """
     base = Path(root) / CRATES_REL
     if not base.is_dir():
         return None
     names = {d.name for d in base.iterdir() if d.is_dir()}
+    workspace = {}
+    root_manifest = Path(root) / "Cargo.toml"
+    if not root_manifest.is_file():
+        # Missing root manifest means every inherited edge disappears, which yields FEWER findings
+        # — the vacuous-green direction. Refuse rather than certify a tree whose graph is partial.
+        return None
+    txt = root_manifest.read_text(encoding="utf-8", errors="replace")
+    for m in re.finditer(
+            r"^([A-Za-z0-9_-]+)\s*=\s*\{[^}]*?path\s*=\s*[\"']([^\"']+)", txt, re.M):
+        path = m.group(2)
+        if path.startswith(CRATES_REL + "/"):
+            workspace[m.group(1)] = path.split("/")[-1]
     crates = {}
     for name in sorted(names):
         manifest = base / name / "Cargo.toml"
         if not manifest.is_file():
             continue
         txt = manifest.read_text(encoding="utf-8", errors="replace")
-        deps = set(re.findall(r"path\s*=\s*[\"']\.\./([A-Za-z0-9_-]+)", txt))
+        deps = set()
+        # inherited:  name = { workspace = true[, optional = true] }   and   name.workspace = true
+        for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=\s*\{[^}]*workspace\s*=\s*true", txt, re.M):
+            if m.group(1) in workspace:
+                deps.add(workspace[m.group(1)])
+        for m in re.finditer(r"^([A-Za-z0-9_-]+)\.workspace\s*=\s*true", txt, re.M):
+            if m.group(1) in workspace:
+                deps.add(workspace[m.group(1)])
+        # inline path
+        for m in re.finditer(r"path\s*=\s*[\"']\.\./([A-Za-z0-9_-]+)", txt):
+            deps.add(m.group(1))
         crates[name] = deps & names
     return crates
+
+
+def _tested_crates(job, crates):
+    """Crates a job's `script` names: `-p X`, `--workspace`, or `cargo ... -pX`."""
+    script = job.get("script") or ""
+    if isinstance(script, list):
+        script = "\n".join(str(s) for s in script)
+    tested = set()
+    if re.search(r"--workspace\b", script):
+        tested |= set(crates)
+    for m in re.finditer(r"-p\s+([A-Za-z0-9_-]+)", script):
+        if m.group(1) in crates:
+            tested.add(m.group(1))
+    return tested
+
+
+def _read_baseline(root):
+    """{(job, crate)} of KNOWN Rule D violations — the debt already on main, ratcheted.
+
+    No reason column: a baseline line is not a justification, it is a measurement. The stale-entry
+    check above is what forces it to shrink — pay a violation down and the line must go, or the
+    gate reds. That is deliberately the opposite of `declared-gaps.txt`, where an asymmetry is a
+    decision someone made and the reason is the point.
+    """
+    path = Path(root) / BASELINE_REL
+    out, bad = set(), []
+    if not path.is_file():
+        return out, bad
+    for line in path.read_text(encoding="utf-8").splitlines():
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        toks = body.split()
+        if len(toks) != 2:
+            bad.append("malformed baseline entry (want `<job> <crate>`): %r" % line)
+            continue
+        out.add((toks[0], toks[1]))
+    return out, bad
 
 
 def _declarations(root):
@@ -517,7 +590,13 @@ def judge(text, root, label=CI_REL, jobs=None):
     findings = []
     crates = _read_crates(root)
     if crates is None:
-        return False, ["FAIL: %s is missing — cannot judge crate coverage" % CRATES_REL]
+        # name the ACTUAL missing file, or the message misleads: a tree with crates/ but no root
+        # manifest sends a reader looking for the wrong thing, and that is the state in which the
+        # dependency graph is silently partial (see _read_crates).
+        why = ("root manifest is missing — every inherited dependency edge would vanish"
+               if (Path(root) / "Cargo.toml").is_file() is False
+               else "%s is missing" % CRATES_REL)
+        return False, ["FAIL: %s — cannot judge crate coverage" % why]
     if not crates:
         return False, ["FAIL: %s holds no crate with a Cargo.toml — refusing a vacuous pass"
                        % CRATES_REL]
@@ -533,6 +612,8 @@ def judge(text, root, label=CI_REL, jobs=None):
 
     decl, bad = _declarations(root)
     findings.extend("DECLARATION: " + b for b in bad)
+    baseline, bbad = _read_baseline(root)
+    findings.extend("BASELINE: " + b for b in bbad)
 
     # --- RULE A: every crate covered on every shape ---------------------------------------
     for shape in ("mr", "main"):
@@ -554,6 +635,80 @@ def judge(text, root, label=CI_REL, jobs=None):
             findings.append(
                 "B: %s is created on main for %s but NOT on an MR — nothing it proves runs "
                 "before merge" % (name, ", ".join(sorted(gap))))
+
+    # --- RULE D: a job must trigger on the crates it COMPILES, not just the one it names -------
+    # This is the rule that catches incident 1 (!1543): `feature-live-transport` tests jack-cli,
+    # whose direct dep is jack-core. Before !1552 the job's `changes:` named jack-cli but not
+    # jack-core, so a jack-core edit compiled that job's tests on main and never SCHEDULED it on
+    # the MR. Rule B cannot see this — the omission is symmetric, absent on BOTH shapes — which is
+    # why a shape-parity gate alone would have passed the !1543 tree. Direct edges only:
+    # transitive closure would flag every job that names jack-cli for all 17 of its crates and is
+    # not falsifiable by a `changes:` list.
+    for name, job in sorted(jobs.items()):
+        tested = _tested_crates(job, crates)
+        if not tested:
+            continue
+        need = set(tested)
+        for t in tested:
+            need |= crates.get(t, set())
+        for shape in ("mr", "main"):
+            scope = _job_scope(job, shape)
+            if scope is None:
+                continue                      # no `changes:` filter: always runs, cannot miss
+            matched = set()
+            for g in scope:
+                matched |= _glob_full_crates(g, crates)
+                # a job scoped to a manifest glob matches no crate SOURCE: it does not trigger
+                # on an edit to the crate at all, which is the msrv-floor MR arm exactly.
+            missing = sorted(need - matched)
+            for crate in missing:
+                # RATCHET, not a waiver. Rule D's debt is real and already on main (163 pairs
+                # across 14 jobs, all cost decisions recorded on #602), so shipping it blocking
+                # would red main on day one — the !1531 failure mode this gate exists to prevent.
+                # Instead the CURRENT violations are baselined, and any violation NOT in the
+                # baseline is a RED. That is what closes the gap: before !1552, the missing pair
+                # `feature-live-transport / jack-core` was a violation, and it is absent from the
+                # baseline precisely because it was FIXED — so replaying the !1543 tree against
+                # this baseline reds. New debt cannot enter; old debt must be paid down visibly.
+                if (name, crate) in baseline:
+                    continue
+                if ("D", name) in decl:
+                    continue
+                findings.append(
+                    "D: on the %s shape %s compiles %s but its `changes:` never triggers on %s — "
+                    "an edit there changes what it builds and the job is not scheduled"
+                    % (shape, name, ", ".join(sorted(tested)), crate))
+
+    # a baseline entry that is no longer a violation is stale: pay it down by deleting the line
+    for (job, crate) in sorted(baseline):
+        if job not in jobs:
+            findings.append(
+                "BASELINE: %s / %s names a job not in %s — remove the stale entry"
+                % (job, crate, label))
+            continue
+        tested = _tested_crates(jobs[job], crates)
+        if not tested:
+            findings.append(
+                "BASELINE: %s / %s names a job that compiles no crate — remove the stale entry"
+                % (job, crate))
+            continue
+        need = set(tested)
+        for t in tested:
+            need |= crates.get(t, set())
+        still = False
+        for shape in ("mr", "main"):
+            scope = _job_scope(jobs[job], shape)
+            if scope is None:
+                continue
+            matched = set()
+            for g in scope:
+                matched |= _glob_full_crates(g, crates)
+            if crate in (need - matched):
+                still = True
+        if not still:
+            findings.append(
+                "BASELINE: %s / %s is no longer a violation — delete the line, the debt is paid"
+                % (job, crate))
 
     # --- RULE C: execution parity ---------------------------------------------------------
     for name, job in sorted(jobs.items()):
@@ -610,6 +765,11 @@ def self_test():
     def tree(ci, crates, decl=None):
         d = Path(tempfile.mkdtemp())
         (d / CRATES_REL).mkdir()
+        # The REAL tree always has a root manifest, and the dependency reader requires it: without
+        # one every inherited edge vanishes and the gate would find FEWER violations, which is the
+        # vacuous-green direction. Fixtures therefore carry one too, so they exercise the same
+        # reader the live tree does.
+        (d / "Cargo.toml").write_text("[workspace]\n")
         for c, deps in crates.items():
             (d / CRATES_REL / c).mkdir()
             body = '[package]\nname = "%s"\n' % c
@@ -659,8 +819,12 @@ msrv-floor:
     - changes: ["crates/*/Cargo.toml"]
 """
     expect("B: main-wide vs MR-manifest is RED", False, tree(narrowed, C), "B: msrv-floor")
-    expect("B: ...and a reasoned declaration silences it", True,
-           tree(narrowed, C, "B msrv-floor  # compile-only stance, cost trade-off, see #602\n"))
+    # baselined for Rule D as well, so this case tests the B declaration and nothing else: a
+    # manifest-glob MR arm violates B AND D, and letting D leak in would let a broken B pass.
+    b_ok = tree(narrowed, C, "B msrv-floor  # compile-only stance, cost trade-off, see #602\n")
+    (b_ok / BASELINE_REL).parent.mkdir(parents=True, exist_ok=True)
+    (b_ok / BASELINE_REL).write_text("msrv-floor jack-cli\nmsrv-floor jack-core\n")
+    expect("B: ...and a reasoned declaration silences it", True, b_ok)
     expect("B: ...but a reasonless declaration is still RED", False,
            tree(narrowed, C, "B msrv-floor\n"), "NO reason")
 
@@ -716,6 +880,59 @@ build:
     # (g) a stale declaration is guidance nobody follows
     expect("decl: a stale declaration is RED", False,
            tree(wide, C, "B gone-job  # reason\n"), "not in")
+
+    # (h) RULE D — the incident-1 mechanism, one crate deep. A job tests jack-cli, and jack-cli
+    # depends on jack-core, but the job's `changes:` never names jack-core. Symmetric across both
+    # shapes, so Rule B CANNOT see it: a shape-parity gate alone passes the !1543 tree. If this
+    # case ever goes green, the gate has lost the only rule that catches tonight's actual break.
+    dep_tree = {"jack-core": set(), "jack-cli": {"jack-core"}}
+    dep_ci = """\
+build:
+  script:
+    - cargo test --workspace
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/**/*"]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: ["crates/**/*"]
+feature-live-transport:
+  script:
+    - cargo test -p jack-cli
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: ["crates/jack-cli/**/*"]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: ["crates/jack-cli/**/*"]
+"""
+    expect("D: a job ignoring its crate's dep is RED", False,
+           tree(dep_ci, dep_tree), "never triggers on jack-core")
+
+    # (i) RATCHET: the same violation, baselined, is GREEN — and a NEW one is still RED. Without
+    # the not-baselined arm, the baseline would be a blanket waiver and could never block anything.
+    d = tree(dep_ci, dep_tree)
+    Path(d, BASELINE_REL).parent.mkdir(parents=True, exist_ok=True)
+    Path(d, BASELINE_REL).write_text("feature-live-transport jack-core\n")
+    expect("D: ...baselined debt is GREEN (ratchet holds)", True, d)
+    d2 = tree(dep_ci, dep_tree)
+    Path(d2, BASELINE_REL).parent.mkdir(parents=True, exist_ok=True)
+    Path(d2, BASELINE_REL).write_text("build jack-core\n")
+    expect("D: ...debt NOT in the baseline is still RED", False, d2, "never triggers on jack-core")
+
+    # (j) the baseline cannot launder: an entry that is no longer a violation is itself a RED, so
+    # the file can only shrink.
+    d3 = tree(wide, dep_tree)
+    Path(d3, BASELINE_REL).parent.mkdir(parents=True, exist_ok=True)
+    Path(d3, BASELINE_REL).write_text("build jack-core\n")
+    expect("baseline: a PAID-DOWN entry is RED (file can only shrink)", False, d3, "no longer a violation")
+
+    # (k) the ROOT-MANIFEST guard: a tree with no root Cargo.toml must FAIL, never pass. Every
+    # inherited edge disappears without it, so the gate would report fewer violations than exist —
+    # this exact shape produced a false green while this rule was being written (the replay tree
+    # symlinked only `crates/`, so `feature-live-transport -> jack-core` went invisible and the
+    # !1543 case looked clean).
+    d4 = tree(wide, dep_tree)
+    (d4 / "Cargo.toml").unlink()
+    expect("root manifest missing => RED, never green", False, d4, "root manifest")
 
     if fails:
         print("SELFTEST FAILED: %d case(s) did not behave — a guard only ever seen to pass is a claim"

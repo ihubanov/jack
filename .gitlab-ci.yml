@@ -422,9 +422,17 @@ lint-gates:
     # `yaml.safe_load`). That cross-check is not decoration: it caught this gate's own reader
     # silently dropping 78 of the file's 79 jobs, then 73, then truncating at a multi-line `script:`
     # scalar — three separate vacuous-green bugs that the live run alone would have reported as OK.
-    # Unconditional and stdlib-only for this job's standing reason: a gate wired only to its own
-    # paths is one narrowed `changes:` rule away from going silent, and the drift it guards lives in
-    # THIS file, which no `changes:` rule can be trusted to notice.
+    #
+    # Rule D is the one that catches the ACTUAL incident-1 mechanism, and it is why shape parity
+    # alone is not enough: `feature-live-transport` tested `jack-cli`, whose direct dep is
+    # `jack-core`, and its `changes:` never named `jack-core`. The omission was SYMMETRIC — absent
+    # on both shapes — so no main-vs-MR comparison can see it. Rule D reads the dependency graph
+    # from the manifests (verified edge-for-edge against `cargo metadata`: 38/38; no cargo at run
+    # time) and reds when a job compiles a crate it never triggers on. Its existing debt on main is
+    # baselined in that gate's `dep-baseline.txt` as a RATCHET: a violation not in the baseline is a
+    # RED, and a baseline entry that is no longer a violation is also a RED, so the file can only
+    # shrink. Replaying the pre-!1552 tree against this baseline reds on
+    # `feature-live-transport / jack-core`, which is the incident, reproduced.
     - echo "=== ci-shape-parity (#602) ==="
     - python3 --version
     - python3 conformance/gates/ci-shape-parity/check.py --self-test
