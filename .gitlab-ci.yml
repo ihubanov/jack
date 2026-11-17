@@ -3577,7 +3577,7 @@ tui-parity:
     # AND light, and until this block nothing in CI produced an image at all (measured before the
     # slice: `grep -n 'screenshot|\.png' .gitlab-ci.yml` = 0 hits). Every hue verdict above is
     # made of hex strings; a human still has to be able to LOOK at the thing, which is what these
-    # three PNGs (and the one sheet stacking them) are for.
+    # four PNGs (and the one sheet stacking them) are for.
     #
     # WHY HERE. The frames are rendered from the captures THIS job just recorded with the binary
     # THIS job just built, so the after images cannot drift from the graded capture and cannot
@@ -3595,6 +3595,12 @@ tui-parity:
     # arm uses: the newest committed entry is a POST-change look, and picking it would make this
     # "before" a second "after". This also never writes under that fixtures chain, so it cannot
     # become the newest fixture and red the diff arm.
+    #
+    # THE SMALL-SIZE FRAME IS THE OTHER HALF OF THE DONE-WHEN. It asks for "before/after screenshots
+    # on dark AND light" and ALSO for a screenshot at small size; the before and both wide afters are
+    # 160x40. The 80x40 chain (`tui-capture-80x40-u8-words`) is already recorded by this job for
+    # #584, so `after-dark-80.png` reuses it: an AFTER frame, captured from the binary this job
+    # built, with real sidecar colour.
     #
     # NO `#` AND NO COLON-SPACE ANYWHERE BELOW. These are YAML plain scalars, where ` #` opens a
     # comment and `: ` opens a mapping; either would silently truncate a caption or a payload.
@@ -3621,21 +3627,35 @@ tui-parity:
       --out artifacts/squint/after-light.png
       --cols 160 --rows 40 --theme light
       --caption "AFTER, issue 319 current look, light. Captured in CI from the same binary under --theme light, settled submit frame. Pixels painted from submit.raw.txt and its submit.attrs.json colour sidecar. CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}."
-    # One sheet, so the squint test is one glance instead of three. Each panel keeps its OWN caption
+    # THE SMALL-SIZE FRAME. The done-when does not only ask for dark and light, it asks for a
+    # screenshot AT SMALL SIZE, and all three panels above are 160 columns wide. This job already
+    # records the evidence that answers it -- `artifacts/tui-capture-80x40-u8-words/capture/`, the
+    # #584 narrow-budget chain recorded, re-recorded and diffed further up this same job -- so the
+    # frame costs one render and no new capture. It is an AFTER frame, it is 80x40, and it carries
+    # real colour because `--record` writes the `submit.attrs.json` sidecar unconditionally in the
+    # capture path.
+    - >-
+      /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
+      --grid artifacts/tui-capture-80x40-u8-words/capture/submit.raw.txt
+      --attrs artifacts/tui-capture-80x40-u8-words/capture/submit.attrs.json
+      --out artifacts/squint/after-dark-80.png
+      --cols 80 --rows 40 --theme dark
+      --caption "AFTER, issue 319 current look, SMALL SIZE 80x40. This is the done-when screenshot at small size, and it is a CAPTURE, not a reconstruction. Recorded in CI by this same job from the same binary it built (target/debug/jack, script tui_parity_words_reply_script.txt, 80 columns by 40 rows), settled submit frame. Pixels painted from submit.raw.txt and its submit.attrs.json colour sidecar. CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}."
+    # One sheet, so the squint test is one glance instead of four. Each panel keeps its OWN caption
     # strip, which is where the provenance lives: a sheet that re-labelled its panels would be a
     # second, weaker claim about the same pixels.
     - >-
       /tmp/ptyenv/bin/python conformance/tools/tui_screenshot.py
       --sheet artifacts/squint/squint-test.png
-      --panels artifacts/squint/before-dark.png artifacts/squint/after-dark.png artifacts/squint/after-light.png
+      --panels artifacts/squint/before-dark.png artifacts/squint/after-dark.png artifacts/squint/after-light.png artifacts/squint/after-dark-80.png
       --theme dark
-      --sheet-caption "issue 319 squint test. Top is the retired pre-change look, reconstructed from a masked fixture with no colour, dark only. Middle and bottom are captures of this job's own build, dark and light. This repo has no committed PNGs, these are CI artifacts only."
+      --sheet-caption "issue 319 squint test. Top is the retired pre-change look, reconstructed from a masked fixture with no colour, dark only. The next two are captures of this job's own build at full width, dark and light. The bottom panel is the done-when SMALL SIZE case, the same current look captured at 80x40. This repo has no committed PNGs, these are CI artifacts only."
     # THE NON-VACUITY ASSERTIONS. A renderer that wrote a 1x1 blank PNG would satisfy every line
     # above, and this repo has a history of green jobs that asserted nothing. So each image is
     # opened and checked on four independent axes: it exists and is non-empty; its pixel size is
     # exactly pad + cols x cell and pad + caption + rows x cell (recomputed here from the manifest's
     # own cell metrics, so a font swap cannot smuggle in a wrong geometry); it is not flat; and,
-    # for the two AFTER images, it contains a colour that exists ONLY in the capture's sidecar,
+    # for the THREE AFTER images, it contains a colour that exists ONLY in the capture's sidecar,
     # which is what proves the palette reached the pixels instead of being dropped. The BEFORE
     # image is checked the other way, that every colour in it lies on the canvas-to-default-ink
     # line, which is what proves no colour was fabricated for a frame that never had any.
@@ -3647,6 +3667,7 @@ tui-parity:
       F="artifacts/squint/before-dark.png"
       D="artifacts/squint/after-dark.png"
       L="artifacts/squint/after-light.png"
+      Z="artifacts/squint/after-dark-80.png"
       S="artifacts/squint/squint-test.png"
       def manifest(p):
           assert os.path.exists(p), "missing screenshot %r" % p
@@ -3706,6 +3727,7 @@ tui-parity:
       fb=check_frame(F,"dark",160,40,None)
       fd=check_frame(D,"dark",160,40,"artifacts/tui-capture-160x40/capture/submit.attrs.json")
       fl=check_frame(L,"light",160,40,"artifacts/tui-capture-160x40-light/capture/submit.attrs.json")
+      fz=check_frame(Z,"dark",80,40,"artifacts/tui-capture-80x40-u8-words/capture/submit.attrs.json")
       ld=json.load(open("artifacts/tui-capture-160x40/capture/manifest.json"))
       ll=json.load(open("artifacts/tui-capture-160x40-light/capture/manifest.json"))
       assert ld.get("theme") in (None,"dark"), "the dark arm recorded %r as its theme" % ld.get("theme")
@@ -3713,19 +3735,19 @@ tui-parity:
       ms=manifest(S); sm=image(S); sw,sh=sm.size
       assert ms["kind"]=="sheet", "%r is a %r, not a sheet" % (S,ms["kind"])
       panels=ms["panels"]
-      assert len(panels)==3, "the sheet stacks %d panel(s), expected the before and both afters" % len(panels)
-      assert [os.path.basename(q["path"]) for q in panels]==["before-dark.png","after-dark.png","after-light.png"], "the sheet stacks %r" % [q["path"] for q in panels]
-      assert [list(q["size_px"]) for q in panels]==[fb,fd,fl], "the sheet panel sizes %r do not match the frames on disk %r" % ([q["size_px"] for q in panels],[fb,fd,fl])
+      assert len(panels)==4, "the sheet stacks %d panel(s), expected the before, both full-width afters and the small-size after" % len(panels)
+      assert [os.path.basename(q["path"]) for q in panels]==["before-dark.png","after-dark.png","after-light.png","after-dark-80.png"], "the sheet stacks %r" % [q["path"] for q in panels]
+      assert [list(q["size_px"]) for q in panels]==[fb,fd,fl,fz], "the sheet panel sizes %r do not match the frames on disk %r" % ([q["size_px"] for q in panels],[fb,fd,fl,fz])
       widest=max(q["size_px"][0] for q in panels)
       tall=sum(q["size_px"][1] for q in panels)
       assert sw==2*ms["pad"]+widest, "%r is %d px wide, expected 2x pad %d + widest panel %d" % (S,sw,ms["pad"],widest)
-      assert sh==2*ms["pad"]+ms["title_block_px"]+tall+ms["gutter_px"]*(len(panels)-1), "%r is %d px tall, expected pad + title %d + panels %d + 2 gutters + pad" % (S,sh,ms["title_block_px"],tall)
+      assert sh==2*ms["pad"]+ms["title_block_px"]+tall+ms["gutter_px"]*(len(panels)-1), "%r is %d px tall, expected pad + title %d + panels %d + %d gutters + pad" % (S,sh,ms["title_block_px"],tall,len(panels)-1)
       assert ms["title_lines"]>=1 and ms["title_block_px"]>0, "%r has no title strip" % S
       scolours=t.distinct_colour_count(sm)
       spainted=t.painted_pixels(sm,t.CANVAS["dark"])
       assert scolours>1 and spainted>=2000, "%r is flat (%d colour(s), %d painted px)" % (S,scolours,spainted)
-      print("SQUINT RENDER OK: %s %dx%d %d bytes, %d colour(s), %d painted px, 3 captioned panels stacked" % (S,sw,sh,os.path.getsize(S),scolours,spainted))
-      print("SQUINT SHEET OK: before dark only (no colour existed pre-change), after dark + light; the before caption names itself a reconstruction")'
+      print("SQUINT RENDER OK: %s %dx%d %d bytes, %d colour(s), %d painted px, 4 captioned panels stacked" % (S,sw,sh,os.path.getsize(S),scolours,spainted))
+      print("SQUINT SHEET OK: before dark only (no colour existed pre-change), after dark + light + the 80x40 small-size frame; the before caption names itself a reconstruction")'
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
