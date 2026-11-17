@@ -1568,9 +1568,27 @@ test:
     # #369 floor guard, in the shape of `feature-tui`'s `require_min_gates` (#233): a future
     # cfg/feature drift compiles the module to ZERO arms and `cargo test` still exits 0. Refuse a
     # count below the floor — and PROVE the refusal fires, because a guard only ever seen to pass
-    # is a claim, not a gate (§6.4.1). Floor 85 = the measured `tui::tests::` line count at two
-    # independent heads (17cd15f1, 1fc97655); the count only moves up as arms are added.
+    # is a claim, not a gate (§6.4.1).
+    #
+    # #586 RATCHET: the floor is the count MEASURED AT THIS HEAD, not the 85 of an older one. A
+    # floor far below the real count cannot see a partial loss — at 85 a drift that dropped 60 of
+    # 147 arms still cleared it, and the guard certified a green that measured almost nothing. The
+    # whole value of the guard is the PARTIAL case, so the floor tracks it 1:1.
+    #
+    # Measured 2026-11-17, origin/main 39ce5c99 (147 arms; re-derive it in one command):
+    #     grep -cE '#\[(tokio::)?test' crates/jack-tui/src/tui.rs   # every `tui::tests::` arm
+    # The module is `mod tests` at crates/jack-tui/src/tui.rs:7382; this grep counts the whole file
+    # and every arm in it lives under that mod (45 `#[test]` + 102 `#[tokio::test]`).
+    #
+    # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT — the one visible diff this policy exists
+    # to force. Delete arms and this job goes RED on the next run; that red is the point. To land a
+    # legitimate removal, lower the number HERE, in the same MR that removes the arms, and say why
+    # in its description. Never lower it alone to un-red a run whose cause you have not explained:
+    # an unexplained drop is the regression the guard is for. Adding arms needs no edit (the floor
+    # is a strict `-lt`, so the count only ever needs raising, never to be pinned exactly).
     - |
+      # Raised to the measured 147 by #586. Deliberately a bare literal with its derivation in the
+      # comment above: one diff both moves the floor and records why, with no second file to skew.
       require_min_gates() { # $1 = observed arm count, $2 = floor
         if [ "$1" -lt "$2" ]; then
           echo "tui arms: only $1 compiled, floor is $2 — the tui::tests module did not run (#369)"
@@ -1578,14 +1596,14 @@ test:
         fi
       }
       # negative control: a vacuous (0-arm) list must be REJECTED ...
-      if require_min_gates 0 85; then
+      if require_min_gates 0 147; then
         echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-arm list"; exit 1
       fi
       echo "self-test ok: the guard rejects a vacuous 0-arm count"
       # ... and the real count must be ACCEPTED.
       n=$(grep -c '^test tui::tests::' target/test-trace.log || true)
       n=${n:-0}
-      require_min_gates "$n" 85 || exit 1
+      require_min_gates "$n" 147 || exit 1
       echo "tui arms: $n tui::tests arms ran in the required test job"
   # #283: the child-seam witness's raw observation, so the fixture can be GENERATED from it.
   # `when: always` because a red job's capture is exactly when it is most useful (the same reason
@@ -2233,7 +2251,7 @@ feature-tui:
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
         echo "tui feature present — running the real-pty gates"
         # jack-tui's own `tui::tests` are NOT re-run here: `test` runs them under the identical
-        # `--features jack-tui/tui` (line 1458) behind its own 85-arm floor, and `test`'s
+        # `--features jack-tui/tui` (line 1458) behind its own 147-arm floor, and `test`'s
         # `.rust-inputs` globs are a strict SUPERSET of this job's `changes:` list, so there is no
         # MR on which this job runs while `test` does not. Re-running them here cost ~11 min of
         # duplicate compile+run on every TUI-touching MR (#309).
@@ -2251,6 +2269,26 @@ feature-tui:
         # Non-vacuity guard (#233): a feature/cfg drift compiles the target to ZERO tests, and the
         # `cargo test` above would still exit 0. Refuse a count below the floor — and PROVE the
         # refusal fires, because a guard only ever seen to pass is a claim, not a gate (§6.4.1).
+        #
+        # #586 RATCHET: the floor is the count MEASURED AT THIS HEAD, not the 20 of an older one.
+        # At 20 a drift that dropped 120 of 144 gates still cleared it — the guard fired only on a
+        # total collapse, which the 0-gate negative control below already covers, and stayed silent
+        # through exactly the partial loss it exists to catch.
+        #
+        # Measured 2026-11-17, origin/main 39ce5c99 (145 gates; re-derive it in one command):
+        #     grep -cE '^#\[test\]' crates/jack-cli/tests/tui_pty.rs   # 146 defined, 1 `#[ignore]`d
+        # The floor guards the RUN SUMMARY's `N passed`, so it counts what libtest EXECUTED: the
+        # 146 test fns in that file minus the one `#[ignore]`d row is 145. (The cross-platform
+        # `process_is_gone` cfg pair at tui_pty.rs:9965 is a helper, not a test, so it does not
+        # enter the count.) The file opens `#![cfg(all(feature = "tui", unix))]`, so a feature
+        # drift removes every gate at once — the 0-gate control's job; the floor's is the partial.
+        #
+        # LOWERING THE FLOOR IS A DELIBERATE, REVIEWED EDIT — the one visible diff this policy
+        # exists to force. Remove gates and this job goes RED on the next run; that red is the
+        # point. To land a legitimate removal, lower the number HERE, in the same MR that removes
+        # the gates, and say why in its description. Never lower it alone to un-red a run whose
+        # cause you have not explained: an unexplained drop is the regression the guard is for.
+        # Adding gates needs no edit (the check is a strict `-lt`).
         require_min_gates() { # $1 = observed gate count, $2 = floor
           if [ "$1" -lt "$2" ]; then
             echo "tui_pty: only $1 gate(s) compiled, floor is $2 — the real-pty gates did not run (#233)"
@@ -2258,7 +2296,7 @@ feature-tui:
           fi
         }
         # negative control: a vacuous (0-test) count must be REJECTED ...
-        if require_min_gates 0 20; then
+        if require_min_gates 0 145; then
           echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate count"; exit 1
         fi
         echo "self-test ok: the guard rejects a vacuous 0-gate count"
@@ -2278,7 +2316,7 @@ feature-tui:
         fi
         n=$(printf '%s\n' "$summary" | sed -nE 's/.* ([0-9]+) passed.*/\1/p')
         n=${n:-0}
-        require_min_gates "$n" 20 || exit 1
+        require_min_gates "$n" 145 || exit 1
         echo "tui_pty: $n gates PASSED (run summary, not --list)"
         # #330: a skipped gate is REPORTED as SKIPPED and cannot be added silently. The script owns
         # a CONSTANT allowlist of the gates permitted to be `#[ignore]`d and requires each skip's
@@ -2296,7 +2334,7 @@ feature-tui:
 #
 # Why a job of its own rather than a feature added to `test`: `jack-tui/herdr` and `jack-tui/tui`
 # are independent sets over different code, and `test` already runs the whole workspace behind an
-# 85-arm floor whose count is asserted. Folding herdr into that command would move the floor's
+# 147-arm floor whose count is asserted. Folding herdr into that command would move the floor's
 # meaning (a number that was measured for `tui` now silently covers two features) and would spend
 # `jack-herdr`'s compile on every MR — including the large majority that never touch the bridge.
 # A named job keeps the red attributable: a failure here names herdr rather than a 40-minute suite.
