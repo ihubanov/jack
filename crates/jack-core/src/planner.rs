@@ -113,6 +113,12 @@ impl Debounce {
         self.last_write = Some(at);
     }
 
+    /// The settling window this debouncer was built with.
+    #[must_use]
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
     /// Whether the window has gone quiet as of `now` — and if so, consume the pending burst so the
     /// next call answers `false` until another write arrives.
     ///
@@ -528,6 +534,22 @@ impl PlanGate {
     /// Record that the graph changed, restarting the debounce window.
     pub fn note_write(&mut self, at: Instant) {
         self.debounce.note_write(at);
+    }
+
+    /// Request the next [`Self::evaluate`] outright, bypassing the settling window.
+    ///
+    /// This exists for one caller: the turn loop (#611 Stage 2). The loop calls `evaluate` at most
+    /// once per turn and bounds the total spend, so [`Debounce`] has nothing to protect there — and
+    /// [`Self::note_change`] is actively wrong for it, because it only re-arms when the graph's
+    /// signature *moves*. A stalled subtask or a repeating summary is precisely a graph whose
+    /// signature is not moving, so `note_change` left the gate evaluating once and then skipping
+    /// forever (measured: `NON_SKIP_EVALUATIONS = 1` over eight drives; pinned by
+    /// `a_static_graph_is_evaluated_only_once`). Back-dating the write by one window makes the next
+    /// `due` call true, so this evaluation happens; the burst-coalescing the window provides is not
+    /// needed because the loop cannot call here more than once per turn.
+    pub fn request_evaluation(&mut self, at: Instant) {
+        let window = self.debounce.window();
+        self.debounce.note_write(at.checked_sub(window).unwrap_or(at));
     }
 
     /// Note a write **only if the graph actually changed** since the last evaluation, so the loop
@@ -1096,6 +1118,159 @@ mod tests {
         assert_eq!(
             gate.evaluate(&graph, CheapGuards::default(), t0 + Duration::from_millis(2800)),
             Decision::Skip
+        );
+    }
+
+    /// #611 regression: trigger 2 (§3) must survive the quiet-check.
+    ///
+    /// A `blocked` subtask adds no new open goal, so the fingerprint is unchanged on the second
+    /// evaluation — which is exactly the state the quiet-check suppresses *when a worker turn is in
+    /// flight*. With nothing in flight (the loop's real state at the top of a turn) the second
+    /// evaluation must still return `Planner`.
+    ///
+    /// **What this test does NOT prove.** It was written to pin the `agent.rs` call site, and it
+    /// does not: the negative control (reverting that call site to `set_in_flight(true)`) leaves
+    /// this test green, because the test supplies its own in-flight state. It pins [`decide`]'s
+    /// contract under `in_flight = false`; the call site needs an agent-level test.
+    #[test]
+    fn a_stalled_subtask_fires_through_the_gate_with_nothing_in_flight() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            state("s1", store::NodeState::Blocked),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), t0 + DEBOUNCE),
+            Decision::Planner,
+            "a blocked subtask branches the frontier"
+        );
+        // Same graph: no new open goal, so the fingerprint does not move. Nothing is in flight.
+        gate.set_in_flight(false);
+        gate.note_write(t0 + Duration::from_millis(2000));
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), t0 + Duration::from_millis(2800)),
+            Decision::Planner,
+            "the quiet-check must not mask a stalled subtask"
+        );
+    }
+
+    /// #611 regression: trigger 3 (§6) must survive the quiet-check on an unchanged fingerprint.
+    ///
+    /// The repeating summary is the *defining* case of "nothing new": no evidence is added, so the
+    /// open-goal fingerprint never moves. That must still reach `Planner`, not `Skip`.
+    ///
+    /// **Scope, measured.** This drives `evaluate` with an explicit `note_write` before each call,
+    /// so it pins what the gate does *given an evaluation*. It does NOT prove the loop ever reaches
+    /// one: `PlanGate::note_change` only restarts the debounce when the graph's signature actually
+    /// moves, so a **static** graph is evaluated exactly once and never again — measured at
+    /// `NON_SKIP_EVALUATIONS = 1` over eight drives. See `a_static_graph_is_evaluated_only_once`
+    /// for that limit pinned as its own test.
+    #[test]
+    fn stagnation_fires_through_the_gate_with_an_unchanged_fingerprint() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        // Three evaluations of the SAME summary with a constant evidence count reach `Repeating`.
+        let mut seen = Vec::new();
+        for n in 1..=STAGNATION_REPEATS {
+            let at = t0 + DEBOUNCE * n as u32;
+            gate.note_write(at);
+            seen.push(gate.evaluate(&graph, CheapGuards::default(), at + DEBOUNCE));
+        }
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Repeating,
+            "three identical summaries with no new evidence stagnate"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(Decision::Planner),
+            "a repeating summary must re-plan, not repeat the worker turn"
+        );
+    }
+
+    /// The measured limit of the **`note_change`** path (#611 Stage 2): on a static graph,
+    /// `note_change` reports no change after the first drive, so the debounce is never restarted and
+    /// `evaluate` returns `Skip` forever. Measured over eight drives at 2× the debounce window
+    /// apart: exactly ONE non-skip evaluation, and `stagnation` never leaves `Progressing`.
+    ///
+    /// This is why the turn loop does NOT use `note_change`: a stalled subtask or a repeating
+    /// summary is precisely a graph whose signature is not moving, so `note_change` would leave
+    /// triggers 2 and 3 inert. The loop calls [`PlanGate::request_evaluation`] instead, which
+    /// [`a_requested_evaluation_repeats_on_a_static_graph`] pins from the other side. Keep this test
+    /// to characterise `note_change`; it is a property of that method, not of the wired path.
+    #[test]
+    fn a_static_graph_is_evaluated_only_once() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.set_in_flight(false);
+        let t0 = Instant::now();
+        let mut non_skip = 0;
+        for i in 0..8u32 {
+            let at = t0 + DEBOUNCE * (i * 2 + 1);
+            gate.note_change(&graph, at);
+            if gate.evaluate(&graph, CheapGuards::default(), at + DEBOUNCE) != Decision::Skip {
+                non_skip += 1;
+            }
+        }
+        assert_eq!(
+            non_skip, 1,
+            "a static graph is evaluated once and then never again"
+        );
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Progressing,
+            "the detector never advances, so stagnation cannot fire through the gate"
+        );
+    }
+
+    /// The wired path (#611 Stage 2): `request_evaluation` bypasses the settling window, so a
+    /// **static** graph keeps being evaluated — which is what makes triggers 2 and 3 reachable. The
+    /// per-run `PLANNER_TURNS_MAX` bound in `agent.rs`, not the debounce, is what stops the spend.
+    ///
+    /// This is the regression guard for the defect the negative control found: with `note_change`
+    /// the count below is 1 and the repeating summary is never observed.
+    #[test]
+    fn a_requested_evaluation_repeats_on_a_static_graph() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.set_in_flight(false);
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        for n in 1..=STAGNATION_REPEATS {
+            let at = t0 + DEBOUNCE * (n as u32 * 2);
+            gate.request_evaluation(at);
+            seen.push(gate.evaluate(&graph, CheapGuards::default(), at));
+        }
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Repeating,
+            "a requested evaluation must reach the detector, so a stalled loop stagnates"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(Decision::Planner),
+            "a repeating summary on a collapsed frontier still re-plans"
         );
     }
 

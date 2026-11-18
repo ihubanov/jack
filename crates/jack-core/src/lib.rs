@@ -63,9 +63,10 @@ pub mod dynmem;
 // Core depends on it and imports `jack_graph::{Graph, Journal, ...}` directly — there is no
 // re-export, so a reader looking for the format type finds it in one crate.
 // #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check,
-// and the stagnation detector. PURE AND UNWIRED — it decides when a planner inference *would* be
-// spent and when a loop is stagnating; it spends nothing and mutates no graph. OFF by default
-// behind `JACK_GRAPH_PLANNER` until its §9 A/B shows it wins.
+// and the stagnation detector. WIRED into `agent.rs`'s turn loop but ARMED-INERT: the loop can
+// decide when a planner inference would be spent, yet no `PlannerSplit` implementor and no
+// production `jack_graph::Journal` exist yet, so in production the gate decides nothing and spends
+// nothing. OFF by default behind `JACK_GRAPH_PLANNER` until its §9 A/B shows it wins.
 pub mod planner;
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
 // saved, and a wrong-language turn is redone once. The anchor states the language; this enforces it.

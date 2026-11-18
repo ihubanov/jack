@@ -10,7 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -547,6 +547,11 @@ const REPORT_BACK_NUDGE: &str = "[report-back] Your last message did not tell th
 /// the only thing that produces this, so its presence in the history says exactly one planner
 /// inference was spent — which is what the §9 A/B counts.
 const PLANNER_STEER_PREFIX: &str = "[planner] The task graph branched. Re-plan it before continuing: use this to prioritise, prune, or spawn the open subtasks rather than repeating the last step. ";
+
+/// #611 Stage 2: the most planner inferences one run may spend. Every other retry seam in this
+/// file is bounded per run for the same reason: a graph that keeps reporting `Repeating` must not
+/// turn one stagnating run into an unbounded spend of planner turns.
+const PLANNER_TURNS_MAX: u32 = 4;
 
 /// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
 /// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
@@ -1813,6 +1818,10 @@ pub struct Agent {
     /// Leniently locked: it is advanced on `&self` from the turn loop, and a poisoned lock degrades
     /// to "skip", which is the safe direction for a feature that adds an inference.
     plan_gate: Mutex<crate::planner::PlanGate>,
+    /// #611 Stage 2: how many planner turns this agent has spent, bounded by
+    /// [`PLANNER_TURNS_MAX`]. An `AtomicU32` rather than a `Mutex<u32>` because it is incremented
+    /// on `&self` from the loop and never read under a second lock.
+    planner_turns: AtomicU32,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -1950,6 +1959,7 @@ impl Agent {
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
                 crate::planner::PlannerSettings::from_env(),
             )),
+            planner_turns: AtomicU32::new(0),
             language_judge: None,
             language_stats: Mutex::new(crate::language_guard::GuardStats::default()),
             read_budget_nudged: AtomicBool::new(false),
@@ -3038,8 +3048,9 @@ impl Agent {
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
             // no-op unless the operator set `JACK_GRAPH_PLANNER` AND a graph and planner are armed,
-            // so the linear loop is untouched by default.
-            self.apply_planner_split(&mut messages);
+            // so the linear loop is untouched by default. `turns` is passed so the seam can refuse
+            // to fire on a run's FIRST request (see the arming check in `apply_planner_split`).
+            self.apply_planner_split(&mut messages, turns);
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
@@ -4738,59 +4749,6 @@ impl Agent {
     /// itself).
     // #480 added the per-run cancel token (8th argument); it mirrors `stream_turn`'s own allow.
     #[allow(clippy::too_many_arguments)]
-    /// #611 Stage 2: the one planner inference the loop may spend at this point in the turn.
-    ///
-    /// Returns a steer to fold into the turn, or `None` when no inference was spent. Every reason
-    /// to spend nothing — the flag off, no graph, no planner armed, the debounce still settling, a
-    /// cheap guard, the quiet-check, or a planner that declined — returns `None` here, so an
-    /// unarmed build takes exactly the linear path it took before #611.
-    ///
-    /// The graph is **re-read per call** (`replay`) rather than cached: it is a few dozen records
-    /// for a live task, and re-reading is what makes a resumed session see the work of the process
-    /// before it (§2's resumability). Any read error is `None` — a planner must never fail a turn.
-    fn planner_steer(&self) -> Option<String> {
-        let planner = self.planner_split.as_ref()?;
-        let graph = self.graph_journal.as_ref()?.replay().ok()?;
-        let decision = {
-            let mut gate = self.plan_gate.lock_ok();
-            if !gate.enabled() {
-                return None;
-            }
-            gate.note_change(&graph, Instant::now());
-            // A worker turn is in flight by definition here: this is called inside one.
-            gate.set_in_flight(true);
-            gate.evaluate(&graph, crate::planner::CheapGuards::default(), Instant::now())
-        };
-        if decision != crate::planner::Decision::Planner {
-            return None;
-        }
-        let frontier = crate::planner::Frontier::of(&graph);
-        // Defaulted, not propagated: a planner that fails declines to re-plan, and the loop
-        // continues as it would have. A re-plan is an improvement, never a requirement.
-        planner.plan(&graph, &frontier)
-    }
-
-    /// #611 Stage 2: spend a planner turn if the gate says so, folding its plan into the turn.
-    ///
-    /// The plan rides the same meta-`User` message channel the report-back nudge uses: harness
-    /// feedback rather than the user's words, so it is never treated as a cue or a pin (#228).
-    fn apply_planner_split(&self, messages: &mut Vec<Message>) {
-        if self.planner_split.is_none() || self.graph_journal.is_none() {
-            return;
-        }
-        if let Some(plan) = self.planner_steer() {
-            messages.push(Message {
-                role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: format!("{PLANNER_STEER_PREFIX}{plan}"),
-                }],
-                is_meta: true,
-            });
-        }
-    }
-
-    /// #611 Stage 2: this turn's execution function, from the fork-join side calls that already
-    /// exist in this file.
     async fn stream_turn_with_retry(
         &self,
         messages: &[Message],
@@ -4896,6 +4854,97 @@ impl Agent {
                     spent_ms = spent_ms.saturating_add(wait);
                 }
             }
+        }
+    }
+
+    /// #611 Stage 2: how many times this run has already spent a planner turn. Bounded, like every
+    /// other retry seam in this file: a planner that keeps asking for a re-plan must not turn a
+    /// stagnating run into an unbounded one.
+    fn planner_turns_spent(&self) -> u32 {
+        self.planner_turns.load(Ordering::Relaxed)
+    }
+
+    /// #611 Stage 2: the one planner inference the loop may spend at this point in the turn.
+    ///
+    /// Returns a steer to fold into the turn, or `None` when no inference was spent. Every reason
+    /// to spend nothing — the flag off, no graph, no planner armed, the debounce still settling, a
+    /// cheap guard, the quiet-check, or a planner that declined — returns `None` here, so an
+    /// unarmed build takes exactly the linear path it took before #611.
+    ///
+    /// The graph is **re-read per call** (`replay`) rather than cached: it is a few dozen records
+    /// for a live task, and re-reading is what makes a resumed session see the work of the process
+    /// before it (§2's resumability). Any read error is `None` — a planner must never fail a turn.
+    fn planner_steer(&self) -> Option<String> {
+        let planner = self.planner_split.as_ref()?;
+        let graph = self.graph_journal.as_ref()?.replay().ok()?;
+        let decision = {
+            let mut gate = self.plan_gate.lock_ok();
+            if !gate.enabled() {
+                return None;
+            }
+            // Measured (#611 Stage 2): `note_change` only restarts the debounce when the graph's
+            // *signature* moves, so a stalled or stagnating graph — by definition one whose
+            // signature is not moving — drove `evaluate` to `Skip` forever after the first call
+            // (`NON_SKIP_EVALUATIONS = 1` over eight drives; see
+            // `planner::tests::a_static_graph_is_evaluated_only_once`). The loop already evaluates
+            // at most once per turn and `PLANNER_TURNS_MAX` bounds the spend, so the debounce has
+            // nothing left to protect here: request this evaluation explicitly.
+            gate.request_evaluation(Instant::now());
+            // NOT in flight: `apply_planner_split` runs at the top of the loop, after the previous
+            // model call returned and before the next is issued. Asserting `true` here would make
+            // the quiet-check collapse to "the open-goal fingerprint is unchanged" — which is
+            // exactly what a stalled or stagnating graph looks like — and `decide` would return
+            // `Skip` on that before ever consulting `Stagnation`, killing triggers 2 and 3.
+            gate.set_in_flight(false);
+            gate.evaluate(&graph, crate::planner::CheapGuards::default(), Instant::now())
+        };
+        if decision != crate::planner::Decision::Planner {
+            return None;
+        }
+        let frontier = crate::planner::Frontier::of(&graph);
+        // Defaulted, not propagated: a planner that fails declines to re-plan, and the loop
+        // continues as it would have. A re-plan is an improvement, never a requirement.
+        planner.plan(&graph, &frontier)
+    }
+
+    /// #611 Stage 2: spend a planner turn if the gate says so, folding its plan into the turn.
+    ///
+    /// The plan rides the same meta-`User` message channel the report-back nudge uses: harness
+    /// feedback rather than the user's words, so it is never treated as a cue or a pin (#228).
+    ///
+    /// **Arming check (#611):** this may only run inside a live turn loop, never before the
+    /// session's bootstrap turn. An unarmed agent returns on the first line, so no `User` message
+    /// exists to reach the bootstrap chain; and a planner steer is only ever pushed onto the
+    /// running turn's history, which by construction already carries the user's ask.
+    ///
+    /// `turns` is the loop's completed-turn count. On the run's **first** request it is `0`, and a
+    /// steer appended there would be the last `User` message on a request that is still the
+    /// session's opening ask — `turn_request_text` reads the *last* user message, so a planner
+    /// steer ahead of the bootstrap would become the turn's request and inflate the bootstrap
+    /// chain. Refusing at `turns == 0` is what makes that unrepresentable: the earliest a planner
+    /// turn can be spent is after one worker turn has actually completed.
+    fn apply_planner_split(&self, messages: &mut Vec<Message>, turns: u32) {
+        if self.planner_split.is_none() || self.graph_journal.is_none() {
+            return;
+        }
+        // The arming check: never on the run's first request, never before a worker turn ran.
+        if turns == 0 {
+            return;
+        }
+        // Bounded: at most `PLANNER_TURNS_MAX` planner turns per run. Without this a stagnating
+        // graph could spend an inference on every loop iteration.
+        if self.planner_turns_spent() >= PLANNER_TURNS_MAX {
+            return;
+        }
+        if let Some(plan) = self.planner_steer() {
+            self.planner_turns.fetch_add(1, Ordering::Relaxed);
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("{PLANNER_STEER_PREFIX}{plan}"),
+                }],
+                is_meta: true,
+            });
         }
     }
 
@@ -9005,10 +9054,6 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// #313 follow-up: an empty turn that stopped on the output cap must be retried, not silently
-    /// end the run. The live main loop hit exactly this (round 19, `max_tokens`, 15 646 thinking
-    /// chars, 0 text) and then sent no request again. The retry request must NOT carry the empty
-    /// assistant message: a zero-block assistant turn is invalid on the wire.
     /// #611 Stage 2: an Agent built the ordinary way arms no planner, so the loop takes the linear
     /// path. This is the guarantee that lets the wiring land before Stage 1's journal reaches
     /// production: with nothing armed there is no gate evaluation and no extra inference.
@@ -9062,6 +9107,10 @@ mod tests {
         );
     }
 
+    /// #313 follow-up: an empty turn that stopped on the output cap must be retried, not silently
+    /// end the run. The live main loop hit exactly this (round 19, `max_tokens`, 15 646 thinking
+    /// chars, 0 text) and then sent no request again. The retry request must NOT carry the empty
+    /// assistant message: a zero-block assistant turn is invalid on the wire.
     #[tokio::test]
     async fn an_empty_cap_turn_on_the_main_loop_is_retried_once_and_the_answer_lands() {
         let provider = SharedStub::new(
