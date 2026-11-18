@@ -312,10 +312,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "jack-todo-{name}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("jack-todo-{name}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         dir
     }
@@ -398,7 +396,10 @@ mod tests {
             .filter(|n| n.kind == jack_graph::NodeKind::Subtask)
             .map(|n| n.fields["content"].as_str().unwrap().to_string())
             .collect();
-        assert!(contents.contains(&"Write tests".to_string()), "{contents:?}");
+        assert!(
+            contents.contains(&"Write tests".to_string()),
+            "{contents:?}"
+        );
         assert!(contents.contains(&"Ship".to_string()), "{contents:?}");
     }
 
@@ -413,10 +414,16 @@ mod tests {
         ]});
 
         tool.call(list.clone(), &ctx()).await;
-        let after_first = std::fs::read_to_string(journal.path()).expect("read").lines().count();
+        let after_first = std::fs::read_to_string(journal.path())
+            .expect("read")
+            .lines()
+            .count();
 
         tool.call(list, &ctx()).await;
-        let after_second = std::fs::read_to_string(journal.path()).expect("read").lines().count();
+        let after_second = std::fs::read_to_string(journal.path())
+            .expect("read")
+            .lines()
+            .count();
         assert_eq!(
             after_first, after_second,
             "a re-sent list must add no records"
