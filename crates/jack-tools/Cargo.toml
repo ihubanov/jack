@@ -34,6 +34,11 @@ jack-config = { path = "../jack-config" }
 # The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
 # block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
 jack-bridge = { path = "../jack-bridge" }
+# The persisted task graph (#610, RFC #609 §2/§5): `TodoWrite` mirrors its list into the journal
+# so a kill no longer costs the plan. jack-graph is a dep-light leaf (serde_json only) and does
+# NOT depend back on this crate, so the edge cannot cycle. The types must be the SAME ones
+# jack-core consumes, which is the whole reason §4 ruled the graph into its own crate.
+jack-graph = { path = "../jack-graph" }
 # The payload budget (#546): `Read` must refuse an over-budget image BEFORE base64-encoding it,
 # and the budget number belongs with the other numbers that govern request size. jack-context is
 # a dep-light leaf (jack-provider + serde_json), so this edge cannot cycle.
