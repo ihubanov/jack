@@ -1687,7 +1687,7 @@ pub async fn run_interactive(
             .then(|| jack_graph::Journal::new(store.graph_path(&plan.id))),
     )
     .with_graph_workers(
-        pool_execute,
+        graph_spawner,
         store.graph_path(&plan.id).with_extension("claims"),
     )
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
