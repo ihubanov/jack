@@ -39,6 +39,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+// §5: claiming a subtask — the CAS that sets `running`, the lease that keeps it alive, and the
+// sweep that reclaims what a killed worker left behind. MR 2 of the Stage 1 sequence.
+pub mod claims;
+
 /// What a node *is* (§2's four kinds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
