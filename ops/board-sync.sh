@@ -121,11 +121,18 @@ def pages(path):
         page += 1
 
 
+FAILED = []
+
+
 def write(verb, path, body):
-    r = j.curl(["-m", "25", "-X", verb, "-H", "Content-Type: application/json",
-                "--data", json.dumps(body), f"{j.API}/projects/{j.PROJECT}{path}"])
-    if r.returncode != 0:
-        print(f"WARN: {verb} {path} failed rc={r.returncode}")
+    """A write that does not land is a FAILURE, not a warning: curl exits 0 on an HTTP 401/403,
+    so the status code is checked (the first live run reported 124 changes and applied none)."""
+    r = j.curl(["-m", "25", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-X", verb,
+                "-H", "Content-Type: application/json", "--data", json.dumps(body),
+                f"{j.API}/projects/{j.PROJECT}{path}"])
+    code = r.stdout.strip()
+    if r.returncode != 0 or not code.startswith("2"):
+        FAILED.append(f"{verb} {path} http={code!r} rc={r.returncode} err={r.stderr.strip()[:120]!r}")
 
 
 issues = pages("/issues?state=opened") + pages("/issues?state=closed&updated_after=" +
@@ -145,5 +152,9 @@ for n, op, arg in acts:
         write("POST", f"/issues/{n}/notes", {"body": f"board-sync: closed — !{arg} says `Completes #{n}`."})
         write("PUT", f"/issues/{n}", {"state_event": "close", "add_labels": "state::done",
               "remove_labels": ",".join(s for s in STATES if s != "state::done")})
-print(f"board-sync: {len(acts)} change(s){' (dry run)' if DRY else ''}")
+print(f"board-sync: {len(acts)} change(s){' (dry run)' if DRY else ''}, {len(FAILED)} write(s) failed")
+for f in FAILED[:10]:
+    print("FAILED: " + f, file=sys.stderr)
+if FAILED:
+    sys.exit(1)
 PY
