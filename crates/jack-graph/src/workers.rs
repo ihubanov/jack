@@ -664,6 +664,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+    use std::time::Instant;
 
     /// A clock that only moves when something waits on it.
     ///
@@ -774,7 +775,13 @@ mod tests {
         let report = pool
             .run(&["long".to_string()], move |id| {
                 assert_eq!(id, "long");
-                while watch.waits() < cadences_past_expiry {
+                // Bounded on WALL-CLOCK, not just on the cadence count. The count only advances
+                // while the heartbeat loop is running, so if the heartbeat stops early — precisely
+                // what this test exists to catch, e.g. a renewal that leaves the lease expired —
+                // an unbounded spin would never reach it and the run would HANG instead of
+                // failing. A broken heartbeat must produce a red assertion, not a stuck suite.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watch.waits() < cadences_past_expiry && Instant::now() < deadline {
                     thread::yield_now();
                 }
                 Ok(Spent::default())
