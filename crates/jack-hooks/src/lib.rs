@@ -533,7 +533,7 @@ pub fn run_command_hooks(
 /// exact tool name is **unmeasured** (§8.1 "not reproduced"). An empty alternative matches nothing;
 /// a payload with no `tool_name` (e.g. `SessionStart`) matches only an absent/`"*"` matcher.
 #[must_use]
-fn matcher_matches(matcher: Option<&str>, tool: Option<&str>) -> bool {
+pub(crate) fn matcher_matches(matcher: Option<&str>, tool: Option<&str>) -> bool {
     match matcher {
         None | Some("*") => true,
         Some(spec) => match tool {

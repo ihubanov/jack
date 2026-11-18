@@ -64,6 +64,9 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use serde_json::Value;
+
+use crate::{matcher_matches, Hook, HookMatcher, HookOutcome};
 /// The `type` string this module implements. Named once so `lib.rs` compares against it rather
 /// than repeating a literal in the validation arm.
 pub const KIND: &str = "http";
@@ -232,4 +235,144 @@ fn parse_response(raw: &[u8]) -> Result<HttpReply, String> {
         status,
         body: body.to_string(),
     })
+}
+
+/// Validate an entry's `url` (§4): **required** and **absolute**.
+///
+/// Both failures discard the entry and let the turn proceed, with the reference's wording:
+/// `Invalid input: expected string, received undefined` for a missing url, `Invalid URL` for a
+/// relative one. A relative path is **rejected, not resolved** against anything.
+///
+/// # Errors
+///
+/// The reference's reason text, for [`invalid_http_entry`] to wrap.
+pub fn validate_http_url(url: Option<&str>) -> Result<&str, String> {
+    let Some(url) = url else {
+        return Err("Invalid input: expected string, received undefined".to_string());
+    };
+    let absolute = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'));
+    if absolute {
+        Ok(url)
+    } else {
+        Err("Invalid URL".to_string())
+    }
+}
+
+/// The operator-facing line for an entry that will never run, in the reference's form:
+/// `Invalid http hook (<field>: <reason>); entry ignored.`
+#[must_use]
+pub fn invalid_http_entry(field: &str, reason: &str) -> String {
+    format!("Invalid http hook ({field}: {reason}); entry ignored.")
+}
+
+/// Turn one HTTP response into a [`HookOutcome`] — **status first, body second** (§6).
+///
+/// A non-2xx is [`HookOutcome::Failed`] naming the status and the URL, and the body is **not**
+/// looked at: a `{"decision":"block"}` delivered with a `404`/`500` does **not** block. On a 2xx
+/// the body is interpreted by [`crate::interpret_control`] (the `command` vocabulary), with the
+/// capital [`HTTP_BLOCK_FALLBACK`] substituted for a block that carried no reason. Anything
+/// unparseable or unrecognised is [`HookOutcome::Ok`] — fail-open.
+#[must_use]
+pub fn verdict_from_response(url: &str, reply: &HttpReply) -> HookOutcome {
+    if !(200..300).contains(&reply.status) {
+        return HookOutcome::Failed {
+            reason: format!(
+                "HTTP {} from {url} (fail-open: the body is not interpreted)",
+                reply.status
+            ),
+        };
+    }
+    match crate::interpret_control(&reply.body) {
+        // §4: a bare `{"decision":"block"}` still blocks, and the model-visible text is the literal
+        // `Blocked by hook`. `interpret_control` has already collapsed "no reason" into the command
+        // kind's lowercase default, so that exact value is what gets replaced — the command path's
+        // text itself is untouched.
+        Some(HookOutcome::Blocked { reason }) if reason == COMMAND_BLOCK_FALLBACK => {
+            HookOutcome::Blocked {
+                reason: HTTP_BLOCK_FALLBACK.to_string(),
+            }
+        }
+        Some(outcome) => outcome,
+        // A 2xx with no verdict (including `{"ok":false}`, which this kind does NOT understand —
+        // §4) leaves the action alone.
+        None => HookOutcome::Ok {
+            stdout: reply.body.clone(),
+        },
+    }
+}
+
+/// Run a single http entry, applying the configured `timeout`.
+///
+/// Public because the event walk in [`crate::HooksConfig::emit_with`] dispatches **per hook**, in
+/// configured order, so a kind's own runner must be reachable on its own. [`run_http_hooks`] is the
+/// batch form, for callers that only want the http entries of one event.
+///
+/// The timeout is an optional override so a test can drive the deadline without waiting on a
+/// production-length one — the same parameterisation the command path uses.
+#[must_use]
+pub fn run_http_hook(
+    hook: &Hook,
+    payload: &Value,
+    transport: &dyn HttpTransport,
+    timeout_override: Option<Duration>,
+) -> HookOutcome {
+    let url = match validate_http_url(hook.url.as_deref()) {
+        Ok(url) => url,
+        Err(reason) => {
+            return HookOutcome::Skipped {
+                reason: invalid_http_entry("url", &reason),
+            }
+        }
+    };
+    // §4: the body is the SAME event object a command hook receives on stdin. `serde_json` cannot
+    // fail on an in-memory `Value`, but the command path already falls back to `{}` rather than
+    // unwrapping, so this keeps the same posture.
+    let body = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+    let headers = hook.headers.clone().unwrap_or_default();
+    let secs = hook.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let timeout = timeout_override.unwrap_or_else(|| Duration::from_secs(secs));
+    let reply = transport.post(url, &headers, &body, timeout);
+    match reply {
+        Ok(reply) => verdict_from_response(url, &reply),
+        // §6: a network failure is fail-open. The reason names the URL, never a header value.
+        Err(reason) => HookOutcome::Failed {
+            reason: format!("HTTP request to {url} failed: {reason} (fail-open: continuing)"),
+        },
+    }
+}
+
+/// Run the **http** hooks of an event: POST `payload` to each matching entry's `url`, fail-open.
+///
+/// The matcher container is the **same, kind-independent outer filter** as the command path (§5),
+/// so this shares [`matcher_matches`] verbatim rather than re-deriving it: an absent matcher and
+/// `"*"` match every tool, an exact `|`-separated tool name matches that tool.
+///
+/// Only an explicit negative verdict blocks. An entry whose `url` is missing or relative is
+/// [`HookOutcome::Skipped`] and is also named once at config load by
+/// [`crate::HooksConfig::inert_hooks`] (§5); a transport error, a non-2xx status and a timeout are
+/// [`HookOutcome::Failed`] (§6).
+#[must_use]
+pub fn run_http_hooks(
+    matchers: &[HookMatcher],
+    payload: &Value,
+    transport: &dyn HttpTransport,
+    timeout_override: Option<Duration>,
+) -> Vec<HookOutcome> {
+    let mut out = Vec::new();
+    let tool = payload.get("tool_name").and_then(Value::as_str);
+    for matcher in matchers {
+        if !matcher_matches(matcher.matcher.as_deref(), tool) {
+            continue;
+        }
+        for hook in &matcher.hooks {
+            if hook.kind != KIND {
+                continue;
+            }
+            out.push(run_http_hook(hook, payload, transport, timeout_override));
+        }
+    }
+    out
 }
