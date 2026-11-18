@@ -133,17 +133,16 @@ impl HttpTransport for StdHttpTransport {
         body: &str,
         timeout: Duration,
     ) -> Result<HttpReply, String> {
-        let rest = match url.strip_prefix("http://") {
-            Some(rest) => rest,
-            None if url.starts_with("https://") => {
-                return Err(
+        let rest =
+            match url.strip_prefix("http://") {
+                Some(rest) => rest,
+                None if url.starts_with("https://") => return Err(
                     "https:// is not supported by the built-in transport (jack-hooks carries no \
                      TLS); supply an HttpTransport that does"
                         .to_string(),
-                )
-            }
-            None => return Err(format!("not an absolute http URL: {url}")),
-        };
+                ),
+                None => return Err(format!("not an absolute http URL: {url}")),
+            };
         // The configured URL is used AS-IS (§4: no path appended, no query string added). This
         // split only separates the authority from the request target; nothing is rewritten.
         let (authority, target) = match rest.find('/') {
@@ -231,13 +230,13 @@ fn parse_response(raw: &[u8]) -> Result<HttpReply, String> {
 
 /// Validate an entry's `url` (§4): **required** and **absolute**.
 ///
-/// Both failures discard the entry and let the turn proceed, with the reference's wording:
+/// Both failures discard the entry and let the turn proceed, in the spec's wording:
 /// `Invalid input: expected string, received undefined` for a missing url, `Invalid URL` for a
 /// relative one. A relative path is **rejected, not resolved** against anything.
 ///
 /// # Errors
 ///
-/// The reference's reason text, for [`invalid_http_entry`] to wrap.
+/// The spec's reason text, for [`invalid_http_entry`] to wrap.
 pub fn validate_http_url(url: Option<&str>) -> Result<&str, String> {
     let Some(url) = url else {
         return Err("Invalid input: expected string, received undefined".to_string());
@@ -253,7 +252,7 @@ pub fn validate_http_url(url: Option<&str>) -> Result<&str, String> {
     }
 }
 
-/// The operator-facing line for an entry that will never run, in the reference's form:
+/// The operator-facing line for an entry that will never run, in the spec's form:
 /// `Invalid http hook (<field>: <reason>); entry ignored.`
 #[must_use]
 pub fn invalid_http_entry(field: &str, reason: &str) -> String {
@@ -450,7 +449,7 @@ mod tests {
     }
 
     /// §4: `url` is required and must be absolute; both failures DROP the entry and let the turn
-    /// proceed, with the reference's wording.
+    /// proceed, in the spec's wording.
     #[test]
     fn url_is_required_and_must_be_absolute() {
         assert_eq!(
@@ -458,7 +457,10 @@ mod tests {
             Err("Invalid input: expected string, received undefined".to_string())
         );
         // A relative path is rejected, NOT resolved against anything.
-        assert_eq!(validate_http_url(Some("/hook")), Err("Invalid URL".to_string()));
+        assert_eq!(
+            validate_http_url(Some("/hook")),
+            Err("Invalid URL".to_string())
+        );
         assert_eq!(
             validate_http_url(Some("not a url")),
             Err("Invalid URL".to_string())
@@ -641,9 +643,7 @@ mod tests {
         let transport = FakeTransport::ok(200, body);
         assert_eq!(
             run(http_hook(Some("http://x/hook"), None), &transport)[0],
-            HookOutcome::Blocked {
-                reason: "Y".into()
-            }
+            HookOutcome::Blocked { reason: "Y".into() }
         );
     }
 
@@ -653,7 +653,10 @@ mod tests {
     fn transport_failures_and_timeouts_fail_open() {
         for why in ["operation timed out after 2s", "connection refused"] {
             let transport = FakeTransport::err(why);
-            let outcomes = run(http_hook(Some("http://127.0.0.1:8799/hook"), None), &transport);
+            let outcomes = run(
+                http_hook(Some("http://127.0.0.1:8799/hook"), None),
+                &transport,
+            );
             match &outcomes[0] {
                 HookOutcome::Failed { reason } => {
                     assert!(reason.contains("fail-open"), "{reason:?}");

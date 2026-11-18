@@ -88,7 +88,7 @@ pub const SUBAGENT_START: &str = "SubagentStart";
 
 /// The hook **kinds** that execute: `command` and `http`.
 ///
-/// `http` runs as of #572 §5 — the reference POSTs the event payload to the configured URL and
+/// `http` runs as of #572 §5 — the kind POSTs the event payload to the configured URL and
 /// gates on the `decision`/`permissionDecision` vocabulary, with the **status checked before the
 /// body** (`docs/spec/hooks/hook-kinds.md` §4/§6). It shares the `command` kind's verdict
 /// vocabulary and, deliberately, NOT the `prompt`/`agent` kind's `ok`.
@@ -221,7 +221,7 @@ impl HooksConfig {
     ///
     /// **Each kind is validated on its own required field.** A `command` hook with no `command`
     /// cannot run, and an `http` hook with a missing or relative `url` is dropped at load (§4) —
-    /// being dropped silently is the same #572 §5 failure, so it is reported with the reference's
+    /// being dropped silently is the same #572 §5 failure, so it is reported in the spec's
     /// own wording. The two are separate arms: an `http` hook legitimately has **no** `command`,
     /// so a shared "no `command`" arm would warn about a hook that now works.
     ///
