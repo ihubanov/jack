@@ -2178,8 +2178,8 @@ feature-linux-sandbox:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-sandbox/**/*", "crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
@@ -2216,8 +2216,8 @@ feature-webfetch:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
@@ -2234,8 +2234,8 @@ feature-grep-tool:
     # #309: explicit MR arm — same changes set as the branch arm, so this job
     # runs on a merge-request pipeline whenever its input paths change.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-tools/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-tools/**/*", "crates/jack-graph/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then

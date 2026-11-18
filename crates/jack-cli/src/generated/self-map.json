@@ -1097,6 +1097,7 @@
             "../jack-bridge",
             "../jack-config",
             "../jack-context",
+            "../jack-graph",
             "../jack-perm",
             "../jack-provider",
             "../jack-sandbox"
