@@ -582,9 +582,20 @@ where
 
     thread::scope(|scope| -> Result<(), PoolError> {
         scope.spawn(|| {
+            // `done` must be set even when the work PANICS. Without this, a panicking executor
+            // leaves the heartbeat loop below waiting for a thread that has already died: `done`
+            // is never stored, `pace.wait` keeps returning, and the pool hangs instead of
+            // unwinding. The guard runs on the panic path too, so the loop always terminates;
+            // `thread::scope` then re-raises the panic once the loop has broken.
+            struct MarkDoneOnDrop<'a>(&'a AtomicBool);
+            impl Drop for MarkDoneOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done = MarkDoneOnDrop(&done);
             let outcome = execute(id);
             *result.lock().expect("result lock") = Some(outcome);
-            done.store(true, Ordering::Release);
         });
 
         // Wait one cadence before the first heartbeat: the claim was just written, so the lease is
@@ -992,5 +1003,101 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Each row is executed **once**, counted by the executor itself.
+    ///
+    /// The receipts above are store-derived, and a store that recorded one winner while two workers
+    /// both ran the row would still show one `Done`. This counter is independent of the store and
+    /// bumped from inside the work, so it fails if the pool ever hands a row to a second worker —
+    /// including the case where a finished row is released early and re-claimed by a peer that has
+    /// not reached it yet.
+    #[test]
+    fn the_pool_executes_every_row_exactly_once_counted_by_the_executor() {
+        const WORKERS: usize = 4;
+        let dir = scratch("execcount");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let subtasks: Vec<String> = (0..12).map(|i| format!("s{i:02}")).collect();
+        let borrowed: Vec<&str> = subtasks.iter().map(String::as_str).collect();
+        seed(&journal, &borrowed);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(WORKERS)
+            .with_pace(clock.as_ref());
+
+        let calls: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        pool.run(&subtasks, |id| {
+            *calls
+                .lock()
+                .expect("calls lock")
+                .entry(id.to_string())
+                .or_insert(0) += 1;
+            Ok(Spent::default())
+        })
+        .expect("the pool must run");
+
+        let counts = calls.lock().expect("calls lock");
+        for id in &subtasks {
+            assert_eq!(
+                counts.get(id).copied().unwrap_or(0),
+                1,
+                "`{id}` must be executed exactly once by {WORKERS} racing workers"
+            );
+        }
+        drop(counts);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A panic in the work must END the wait, not hang it.
+    ///
+    /// The heartbeat loop waits for the work to set `done`; an executor that panics without setting
+    /// it would leave the loop waiting on a thread that has already died. This runs the pool on its
+    /// own thread and fails on a timeout, so a regression is a red test rather than a hung suite.
+    #[test]
+    fn a_panicking_executor_propagates_instead_of_hanging_the_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!(
+                "jack-workers-panic-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let claims = Claims::new(dir.join("claims"));
+            let journal = Journal::new(dir.join("graph.jsonl"));
+            seed(&journal, &["boom"]);
+
+            let clock = VirtualClock::new(1_000);
+            let pool = Pool::new(&claims, &journal)
+                .with_workers(1)
+                // A lease far longer than one cadence, so every heartbeat RENEWS. With the guard
+                // removed the loop then has no way out — it renews for ever and never sees `done`
+                // — which is the hang this test must catch. A short lease here would make the
+                // expiry check refuse the first heartbeat and end the loop by a different route,
+                // so the test would pass whether or not the guard existed.
+                .with_lease(1_000, 5)
+                .with_pace(&clock);
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // The return value is deliberately dropped: this test asks only whether the call
+                // UNWINDS. A hang is the failure, and it is caught by the timeout below.
+                let _ = pool.run(&["boom".to_string()], |_id| panic!("executor blew up"));
+            }))
+            .is_err();
+
+            let _ = tx.send(panicked);
+            std::fs::remove_dir_all(&dir).ok();
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(panicked) => assert!(panicked, "the executor's panic must propagate out of run"),
+            Err(_) => panic!("the pool hung waiting on a dead executor instead of unwinding"),
+        }
     }
 }
