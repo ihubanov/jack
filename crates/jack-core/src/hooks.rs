@@ -295,7 +295,9 @@ pub fn open_session_seam(
     // #572 §5: a caller with no session provider passes `None`. The transport then REFUSES by
     // name ([`crate::hooks_prompt::NoPromptTransport`]) instead of asking some other model, and
     // the refusal surfaces as a failed `decide` outcome — visible, never a silent allow.
-    let prompt = prompt.unwrap_or_else(|| Arc::new(crate::hooks_prompt::NoPromptTransport));
+    let prompt = prompt.unwrap_or_else(|| {
+        Arc::new(crate::hooks_prompt::NoPromptTransport) as Arc<dyn jack_hooks::prompt::PromptTransport>
+    });
     let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf(), prompt);
     SubagentHookSeam::new(
         Arc::new(emitter),
