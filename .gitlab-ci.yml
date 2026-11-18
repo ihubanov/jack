@@ -1060,12 +1060,14 @@ board-sync:
     GITLAB_API: "$CI_API_V4_URL"
   script:
     - bash ops/board-sync.sh --self-test
+    # The project's api-scope token is the protected+masked `GITLAB_TOKEN` variable (there is no
+    # ARM_MRS_TOKEN on this instance), available on main because main is protected.
     - |
-      if [ -z "${ARM_MRS_TOKEN:-}" ]; then
-        echo "ERROR: ARM_MRS_TOKEN (masked, api scope) is not set — cannot update the board." >&2
+      if [ -z "${GITLAB_TOKEN:-}" ]; then
+        echo "ERROR: GITLAB_TOKEN (protected, masked, api scope) is not set — cannot update the board." >&2
         exit 1
       fi
-    - GITLAB_TOKEN="$ARM_MRS_TOKEN" bash ops/board-sync.sh
+    - bash ops/board-sync.sh
 
 # M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
 # captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
