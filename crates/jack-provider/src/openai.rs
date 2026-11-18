@@ -132,7 +132,9 @@ pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, 
 /// `chat_template_kwargs: {"enable_thinking": false}`, measured at 165-178 output tokens and ~2.0s
 /// to end of body against 372-440 and ~4.7-5.0s for the request Jack sends today. Only the
 /// `disabled` mode is mapped here: it is the single mode with a measurement behind it, and an
-/// unknown mode emits nothing rather than guessing at an unmeasured shape.
+/// unknown mode emits nothing rather than guessing at an unmeasured shape. The env path cannot
+/// deliver an unknown mode — [`crate::wire::thinking_from_env`] validates and warns before either
+/// wire sees it (#597) — so an unknown mode here means a caller that bypassed that resolution.
 pub fn encode_request_with_thinking(
     base_url: &str,
     request: &Request,
@@ -1228,6 +1230,94 @@ mod tests {
             json!({ "enable_thinking": false })
         );
         assert_eq!(body["max_tokens"], 32000);
+
+        // #597: an unknown mode must not reach this wire as nothing. Resolved the way
+        // `thinking_from_env` resolves it — fail-safe to `disabled` — a typo produces exactly the
+        // measured off-shape rather than a silent fail-open to reasoning.
+        let (resolved, warning) = crate::wire::resolve_thinking(Some("disable"));
+        assert!(warning.is_some(), "the typo must be announced, not swallowed");
+        let typo =
+            encode_request_with_thinking("http://127.0.0.1:8789", &request, resolved).unwrap();
+        let body: Value = serde_json::from_str(&typo.body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": false }),
+            "a typo must turn reasoning OFF, not leave it on silently"
+        );
+    }
+
+    #[test]
+    fn an_unknown_thinking_mode_is_resolved_to_disabled_and_named_in_a_warning() {
+        // #597: this wire only understands the literal `disabled`, so a value it does not
+        // recognise has to be resolved BEFORE it arrives — otherwise it emits nothing, the
+        // endpoint keeps reasoning, and a benchmark arm silently measures the wrong thing. The
+        // pure resolver is what both env paths go through, so it is tested without touching
+        // process env.
+        let (mode, warning) = crate::wire::resolve_thinking(Some("disable"));
+        assert_eq!(mode, Some("disabled"), "a typo must fail SAFE, i.e. OFF");
+        let warning = warning.expect("an unknown mode must warn, never resolve silently");
+        assert!(warning.starts_with("warning: "), "must read as a warning: {warning}");
+        assert!(
+            warning.contains("disable`"),
+            "must name the value the operator actually typed: {warning}"
+        );
+        for valid in ["disabled", "adaptive", "enabled"] {
+            assert!(
+                warning.contains(valid),
+                "must name the valid value `{valid}`: {warning}"
+            );
+        }
+
+        // Everything that is not a documented mode is unknown — including the near-misses a human
+        // actually types and the case variants the old code passed straight through.
+        for unknown in [
+            "DISABLED",
+            "Disabled",
+            "enable",
+            "true",
+            "1",
+            "off",
+            "disabled;",
+            "adaptive junk",
+            "none",
+        ] {
+            let (mode, warning) = crate::wire::resolve_thinking(Some(unknown));
+            assert_eq!(
+                mode,
+                Some("disabled"),
+                "`{unknown}` must fail safe (reasoning off), not open"
+            );
+            assert!(
+                warning.is_some(),
+                "`{unknown}` must warn; a silent fail-open is the defect"
+            );
+        }
+
+        // The documented modes ride verbatim and stay silent: valid values behave exactly as today.
+        for valid in ["disabled", "adaptive", "enabled"] {
+            assert_eq!(
+                crate::wire::resolve_thinking(Some(valid)),
+                (Some(valid), None),
+                "`{valid}` must pass through unchanged and warn about nothing"
+            );
+        }
+        // Trimmed like the old `thinking_from_env`, so surrounding whitespace is not a typo.
+        for padded in ["  disabled  ", "adaptive\n"] {
+            assert_eq!(
+                crate::wire::resolve_thinking(Some(padded)),
+                (Some(padded.trim()), None),
+                "`{padded}` is the mode it spells, not an unknown value"
+            );
+        }
+
+        // Unset and empty are byte-identical to before: no field, no warning.
+        for unset in [None, Some(""), Some("   ")] {
+            assert_eq!(
+                crate::wire::resolve_thinking(unset),
+                (None, None),
+                "unset/empty must stay silent and emit nothing"
+            );
+        }
     }
 
     #[test]

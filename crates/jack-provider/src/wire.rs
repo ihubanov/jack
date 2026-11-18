@@ -74,20 +74,70 @@ pub struct WireRequest {
 /// time — measured at ~2.4x output tokens and ~2x time-to-end-of-body versus
 /// `thinking: {"type":"disabled"}` on the same endpoint, model and prompt (measurements on #597).
 /// `JACK_THINKING` (`disabled`, `adaptive`, `enabled`) sets it; unset emits nothing, so the
-/// observed behaviour is byte-for-byte unchanged for every caller that does not opt in. The value
-/// is passed through verbatim: an unknown mode is rejected loudly by the gateway rather than
-/// silently ignored here.
+/// observed behaviour is byte-for-byte unchanged for every caller that does not opt in. A value
+/// outside that set is resolved — and warned about — by [`resolve_thinking`] before it reaches
+/// either wire, never passed through verbatim: this endpoint does *not* reject an unknown mode, it
+/// ignores it and reasons anyway (#597), so a pass-through would be a silent fail-open.
 pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
     encode_request_with_thinking(base_url, request, thinking_from_env().as_deref())
 }
 
+/// The thinking modes `JACK_THINKING` accepts (#597) — the three the gateway documents, and the
+/// list an unrecognised value is told to choose from.
+const THINKING_MODES: &[&str] = &["disabled", "adaptive", "enabled"];
+
+/// Resolve a raw `JACK_THINKING` value into the mode to put on the wire plus, for an unrecognised
+/// value, the warning the operator must see (#597).
+///
+/// `None` — unset, empty, or whitespace-only — yields `(None, None)`: no field and no warning, so
+/// every caller that never sets the variable stays byte-for-byte unchanged. One of
+/// [`THINKING_MODES`] yields itself verbatim and stays silent.
+///
+/// Anything else is a typo (`disable`, `false`, `DISABLED`, a mode with junk appended) and is
+/// **fail-safe**: it resolves to `disabled` and carries a warning naming the valid values. Failing
+/// *open* is the defect this guards: on the openai-compat wire an unknown mode emits nothing, the
+/// endpoint keeps reasoning, and a benchmark arm silently measures twice the tokens it thinks it
+/// measured. Typing an unknown value can therefore only make the run cheaper and faster, never
+/// leave hidden reasoning on unannounced. Unset stays untouched, so a normal user who never sets
+/// the variable sees no change at all.
+pub(crate) fn resolve_thinking(raw: Option<&str>) -> (Option<&'static str>, Option<String>) {
+    let Some(raw) = raw else {
+        return (None, None);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return (None, None);
+    }
+    match THINKING_MODES.iter().copied().find(|mode| *mode == raw) {
+        Some(mode) => (Some(mode), None),
+        // Same message shape as `build_provider`'s unknown-adapter refusal (lib.rs): name the
+        // offending value, then `expected one of` the valid set.
+        None => (
+            Some("disabled"),
+            Some(format!(
+                "warning: JACK_THINKING=`{raw}` is not a known mode; expected one of \
+                 {THINKING_MODES:?}. Treating it as `disabled`, so hidden reasoning is OFF — fix \
+                 the value if that is not what you meant."
+            )),
+        ),
+    }
+}
+
 /// Read the `JACK_THINKING` escape hatch (#597). Returns the operator's mode, trimmed; `None` when
-/// unset or empty — which emits no `thinking` field at all.
+/// unset or empty — which emits no `thinking` field at all. An unrecognised value resolves to
+/// `disabled` (see [`resolve_thinking`]) and warns once per process on stderr (a `std::sync::Once`,
+/// as `jack-cli`'s one-shot degrade notices do): the value comes from
+/// process env, so it is one process-wide fact, and both wires call through here — one warning is
+/// the whole story, and repeating it every turn would bury the line it has to surface.
 #[must_use]
 pub fn thinking_from_env() -> Option<String> {
-    let mode = jack_config::env_first_set(&["JACK_THINKING"])?;
-    let mode = mode.trim();
-    (!mode.is_empty()).then(|| mode.to_string())
+    let (mode, warning) =
+        resolve_thinking(jack_config::env_first_set(&["JACK_THINKING"]).as_deref());
+    if let Some(warning) = warning {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| eprintln!("{warning}"));
+    }
+    mode.map(str::to_string)
 }
 
 /// [`encode_request`] with the `thinking` mode supplied explicitly, so the encoding is testable
