@@ -114,7 +114,13 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 ///
 /// `first` is the turn the FIRST request gets (process 1's `TodoWrite` call). Every later request
 /// is answered with plain text, so the run cannot loop on tool calls forever.
-fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
+///
+/// `hold_after_first` is slept BEFORE answering any later request. `write_then_kill` passes a long
+/// hold so process 1 stays blocked in that second round trip and the SIGKILL is deterministic: the
+/// `TodoWrite` append is already durable at that point, and without the hold the process finishes
+/// the turn and exits 0 first, which races the kill and proved to be the flake CI hit at :235.
+/// Process 2 (`--resume`) passes `Duration::ZERO` and never sees it.
+fn serve(first: String, hold_after_first: Duration) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -141,6 +147,7 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 if n == 0 {
                     respond(&mut sock, &first);
                 } else {
+                    std::thread::sleep(hold_after_first);
                     respond(&mut sock, &sse_text("GRAPH-610-ACK"));
                 }
             });
@@ -209,7 +216,7 @@ fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
 /// list. The kill is the test's whole point — a graceful exit would let the process flush on the
 /// way out and prove nothing about durability at append time.
 fn write_then_kill(home: &Path, session_id: &str) {
-    let (base_url, _bodies) = serve(todo_turn());
+    let (base_url, _bodies) = serve(todo_turn(), Duration::from_secs(120));
     let mut child = spawn_print(
         home,
         &base_url,
@@ -260,7 +267,7 @@ fn write_then_kill(home: &Path, session_id: &str) {
 
 /// Process 2: resume and return the FIRST request body it sends.
 fn resume_and_capture_first_request(home: &Path, session_id: &str) -> (String, Vec<String>) {
-    let (base_url, bodies) = serve(sse_text("GRAPH-610-RESUMED"));
+    let (base_url, bodies) = serve(sse_text("GRAPH-610-RESUMED"), Duration::ZERO);
     let out = spawn_print(
         home,
         &base_url,
@@ -308,13 +315,24 @@ fn a_killed_session_resumes_from_the_persisted_graph() {
     );
 
     let (first, rows) = resume_and_capture_first_request(&home, session_id);
+    // Key on the restored-note header, NOT on ITEM_TWO: the items also ride the replayed
+    // transcript's own TodoWrite turn, so an ITEM_TWO check would pass on transcript replay alone —
+    // the very thing this test exists to rule out. The header is only ever produced by the graph
+    // restore.
     assert!(
-        first.contains(ITEM_TWO),
-        "the resumed lead's first request does not carry the restored list — the plan did not \
+        first.contains(jack_graph::RESTORED_TODOS_HEADER),
+        "the resumed lead's first request carries no restored-list note, so the plan did not \
          survive the kill. request: {first}"
     );
+    assert!(
+        first.contains(ITEM_TWO),
+        "the restored note is present but does not carry the killed session's list. request: {first}"
+    );
     // The note is a meta turn, so it must appear ONCE, not once per resume.
-    let carrying = rows.iter().filter(|body| body.contains(ITEM_TWO)).count();
+    let carrying = rows
+        .iter()
+        .filter(|body| body.contains(jack_graph::RESTORED_TODOS_HEADER))
+        .count();
     assert_eq!(
         carrying, 1,
         "the restored list must ride exactly one request, not {}: {rows:?}",
@@ -336,8 +354,11 @@ fn without_the_journal_the_resume_carries_no_list() {
     }
 
     let (first, _rows) = resume_and_capture_first_request(&home, session_id);
+    // The discriminator is the restored-note header, not ITEM_TWO. The items live in the replayed
+    // transcript's TodoWrite turn, so `!first.contains(ITEM_TWO)` is unsatisfiable with the journal
+    // deleted — it asserted transcript replay, not graph restore, and could never pass.
     assert!(
-        !first.contains(ITEM_TWO),
+        !first.contains(jack_graph::RESTORED_TODOS_HEADER),
         "the journal is gone, so the resume must not claim to have restored the list. \
          request: {first}"
     );
