@@ -43,6 +43,8 @@
 
 #![deny(missing_docs)]
 
+pub mod http;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -106,6 +108,15 @@ pub struct Hook {
     /// The shell command a `command` hook runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The absolute URL an `http` hook POSTs the event payload to (§4). Required for that kind; a
+    /// missing or relative value drops the entry fail-open and is reported by
+    /// [`HooksConfig::inert_hooks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Extra request headers for an `http` hook, merged **verbatim** (§4) — a configured
+    /// `Authorization` value arrives at the server intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
     /// Optional timeout in **seconds** (§1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
@@ -774,6 +785,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some(cmd),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
@@ -798,6 +811,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some("exit 1".into()),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
@@ -814,6 +829,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some("echo 'denied by guard' >&2; exit 2".into()),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
@@ -830,6 +847,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some("exit 2".into()),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
@@ -888,6 +907,8 @@ mod tests {
         let hook = Hook {
             kind: "command".into(),
             command: Some("true".into()),
+            url: None,
+            headers: None,
             timeout: Some(5),
         };
         let with_matcher = |m: Option<&str>| {
@@ -942,11 +963,15 @@ mod tests {
                 Hook {
                     kind: "prompt".into(),
                     command: None,
+                    url: None,
+                    headers: None,
                     timeout: None,
                 },
                 Hook {
                     kind: "command".into(),
                     command: None,
+                    url: None,
+                    headers: None,
                     timeout: None,
                 },
             ],
@@ -1025,6 +1050,8 @@ mod tests {
             // Never exits on its own. The loop keeps the process a shell (no exec'd `sleep` that
             // could outlive a SIGKILL of the shell by more than the current one-second nap).
             command: Some("while :; do sleep 1; done".into()),
+            url: None,
+            headers: None,
             timeout: Some(600),
         };
         let started = Instant::now();
@@ -1059,6 +1086,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some(r#"printf '{"decision":"block","reason":"nope"}'"#.into()),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
@@ -1093,6 +1122,8 @@ mod tests {
             hooks: vec![Hook {
                 kind: "command".into(),
                 command: Some("true".into()),
+                url: None,
+                headers: None,
                 timeout: Some(5),
             }],
         }];
