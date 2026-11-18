@@ -966,9 +966,11 @@ fn terminal_error(calls: &[ToolCall]) -> Option<EvidenceRefusal> {
 
 /// (2) The previous turn had a parse error and no command ran in it.
 fn parse_error_no_command(previous: PreviousTurn) -> Option<EvidenceRefusal> {
-    (previous.parse_fault && !previous.ran_command).then_some(EvidenceRefusal::ParseErrorNoCommand {
-        fault: "parse error in the reply's tool call",
-    })
+    (previous.parse_fault && !previous.ran_command).then_some(
+        EvidenceRefusal::ParseErrorNoCommand {
+            fault: "parse error in the reply's tool call",
+        },
+    )
 }
 
 /// (3) The previous turn's commands were discarded and nothing ran in it.
@@ -2588,7 +2590,10 @@ mod tests {
         let refusal = execution_evidence(&calls, PreviousTurn::default())
             .expect("a visible terminal error must refuse the claim");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
-        assert_eq!(refusal.score, 0.0, "a fact about the log, not a probability");
+        assert_eq!(
+            refusal.score, 0.0,
+            "a fact about the log, not a probability"
+        );
         assert!(
             refusal.reason.contains("ERROR"),
             "the reason names the failed check: {}",

@@ -6567,12 +6567,7 @@ impl Agent {
                     "execution-evidence: rejection cap reached, letting the claim through",
                 );
             } else if let Some(refusal) = evidence.check(used, previous) {
-                emit(
-                    refusal.axis,
-                    "block",
-                    Some(refusal.score),
-                    &refusal.reason,
-                );
+                emit(refusal.axis, "block", Some(refusal.score), &refusal.reason);
                 return Some(StopDecision {
                     axis: refusal.axis,
                     reason: refusal.reason,
