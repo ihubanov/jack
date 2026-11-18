@@ -4973,8 +4973,8 @@ mod hook_event_tests {
         transcript_at_stop: Mutex<Option<String>>,
     }
 
-    impl HookEmitter for RecordingEmitter {
-        fn emit(&self, event: &str, payload: &Value) {
+    impl RecordingEmitter {
+        fn record(&self, event: &str, payload: &Value) {
             if event == "Stop" {
                 let text = std::fs::read_to_string(&self.transcript).unwrap_or_default();
                 *self.transcript_at_stop.lock().unwrap() = Some(text);
@@ -4983,6 +4983,22 @@ mod hook_event_tests {
                 .lock()
                 .unwrap()
                 .push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    impl HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &Value) {
+            self.record(event, payload);
+        }
+
+        /// #572 §5: `UserPromptSubmit` is **decided**, not emitted — the seam calls this so a
+        /// `prompt` hook can refuse the turn. A double that only implemented [`Self::emit`] would
+        /// observe nothing for that event, which is what these tests used to assert. Recording it
+        /// here keeps the recorder a faithful stand-in for the production emitter, which drives
+        /// both paths. The verdict is empty: a recorder never vetoes anything.
+        fn decide(&self, event: &str, payload: &Value) -> Vec<jack_hooks::HookOutcome> {
+            self.record(event, payload);
+            Vec::new()
         }
     }
 
