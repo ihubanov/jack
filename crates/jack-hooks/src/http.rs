@@ -59,6 +59,11 @@ use serde_json::Value;
 
 use crate::{matcher_matches, Hook, HookMatcher, HookOutcome};
 
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
 /// The `type` string this module implements. Named once so `lib.rs` compares against it rather
 /// than repeating a literal in the validation arm.
 pub const KIND: &str = "http";
@@ -85,4 +90,146 @@ pub struct HttpReply {
     pub status: u16,
     /// The response body, read as text. Only meaningful on a 2xx.
     pub body: String,
+}
+
+/// The HTTP seam a caller supplies: POST `body` to `url` with `headers`, bounded by `timeout`.
+///
+/// Implementations must be `Send + Sync` because a hook emitter is shared across the turn and its
+/// sub-agents. `Err` means "the request did not produce a response" (connect failure, DNS, timeout)
+/// and is treated as fail-open by [`run_http_hooks`] — a missing verdict is **allow**, never deny
+/// (§6).
+pub trait HttpTransport: Send + Sync {
+    /// POST `body` to `url`, merging `headers` verbatim, and return the status and body text.
+    ///
+    /// # Errors
+    ///
+    /// A human-readable reason the request produced no response. Never a verdict.
+    fn post(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<HttpReply, String>;
+}
+
+/// The built-in transport: a blocking `HTTP/1.1` POST over `std::net`.
+///
+/// Sends `Connection: close` so the response is delimited by EOF and can be read without a chunked
+/// parser, and bounds connect/read/write individually by the same timeout. It supports `http://`
+/// only — `https://` needs TLS, which this dependency-light crate does not carry; such a URL
+/// fails **open** with a message naming that, rather than silently not firing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StdHttpTransport;
+
+impl StdHttpTransport {
+    /// A transport. Stateless, so constructing one per event is free.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl HttpTransport for StdHttpTransport {
+    fn post(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<HttpReply, String> {
+        let rest = match url.strip_prefix("http://") {
+            Some(rest) => rest,
+            None if url.starts_with("https://") => {
+                return Err(
+                    "https:// is not supported by the built-in transport (jack-hooks carries no \
+                     TLS); supply an HttpTransport that does"
+                        .to_string(),
+                )
+            }
+            None => return Err(format!("not an absolute http URL: {url}")),
+        };
+        // The configured URL is used AS-IS (§4: no path appended, no query string added). This
+        // split only separates the authority from the request target; nothing is rewritten.
+        let (authority, target) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let addr = if authority.contains(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        };
+        let addrs: Vec<_> = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("could not resolve {authority}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("could not resolve {authority}: no addresses"));
+        }
+
+        let mut stream = None;
+        let mut last_err = String::new();
+        for candidate in &addrs {
+            match TcpStream::connect_timeout(candidate, timeout) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = format!("connect to {candidate} failed: {e}"),
+            }
+        }
+        let Some(mut stream) = stream else {
+            return Err(last_err);
+        };
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("set read timeout: {e}"))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| format!("set write timeout: {e}"))?;
+
+        // `Content-Type: application/json`, then the configured map VERBATIM (§4) — a configured
+        // `Authorization` value must arrive intact, so nothing is filtered or normalised here.
+        let mut request = format!(
+            "POST {target} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str("\r\n");
+        request.push_str(body);
+
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("write failed: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read failed: {e}"))?;
+        parse_response(&raw)
+    }
+}
+
+/// Split a raw HTTP/1.x response into `(status, body)`.
+///
+/// Tolerant on purpose: the status line is all that is required, and a response with no body is a
+/// legitimate `(status, "")` rather than an error. A completely unparseable response is an error,
+/// which [`run_http_hooks`] turns into a fail-open `Failed`.
+fn parse_response(raw: &[u8]) -> Result<HttpReply, String> {
+    let raw_text = String::from_utf8_lossy(raw);
+    let text: &str = &raw_text;
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "malformed HTTP response: no status line".to_string())?;
+    Ok(HttpReply {
+        status,
+        body: body.to_string(),
+    })
 }
