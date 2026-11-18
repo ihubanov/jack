@@ -292,7 +292,8 @@ fn clip(text: &str, limit: usize) -> String {
 pub struct GuardStats {
     /// Turns the guard inspected (every assistant text turn — the denominator).
     pub checked: u32,
-    /// Turns Hunch answered yes to.
+    /// Turns Hunch answered yes to — the wrong-language **catches**. Read it through
+    /// [`Self::catches`], which is the name #615's acceptance criterion measures.
     pub mismatches: u32,
     /// Turns redo'd because of a yes. At most one per turn.
     pub redos: u32,
@@ -305,6 +306,19 @@ pub struct GuardStats {
 }
 
 impl GuardStats {
+    /// Wrong-language **catches** — the number #615's acceptance criterion watches.
+    ///
+    /// This is [`Self::mismatches`] under the name the #615 measurement uses, not a second count:
+    /// the field already moves on the real catch path (the `Verdict::Mismatch` arm of the agent
+    /// loop), so nothing has to be incremented twice and no reader has to work out which of the
+    /// struct's fields "the catches" means. One catch is one turn the guard judged as drifted,
+    /// whether or not it still had a redo left to spend — the rule being measured is how often
+    /// drift reaches the generation point, which a redo does not undo.
+    #[must_use]
+    pub fn catches(&self) -> u32 {
+        self.mismatches
+    }
+
     /// Turns Hunch was actually asked about.
     ///
     /// The same-script skip and a judge outage are both turns where **no model made a decision**,
@@ -336,14 +350,15 @@ impl GuardStats {
             .map(|r| format!("{:.1}%", r * 100.0))
             .unwrap_or_else(|| "n/a".to_string());
         format!(
-            "language-guard: checked={} judged={} mismatches={} redos={} marked={} unavailable={} skipped={} drift={rate}",
+            "language-guard: checked={} judged={} mismatches={} redos={} marked={} unavailable={} skipped={} drift={rate} catches={}",
             self.checked,
             self.judged(),
             self.mismatches,
             self.redos,
             self.marked,
             self.unavailable,
-            self.skipped
+            self.skipped,
+            self.catches()
         )
     }
 }
@@ -469,6 +484,111 @@ mod tests {
         assert_eq!(
             verdict(Some(7.0), "Deploy the fix now.", "修复已部署。"),
             Verdict::Unavailable
+        );
+    }
+
+    // ---- #615: the catch counter ---------------------------------------------------------------
+
+    /// The catch counter is a NAMED number. #615's acceptance criterion is "wrong-language catches
+    /// fall to ~0", so a reader must be able to read that number, not reconstruct it out of other
+    /// fields and a guess about which ones mean "caught".
+    #[test]
+    fn catches_is_the_named_number_of_wrong_language_turns() {
+        assert_eq!(
+            GuardStats::default().catches(),
+            0,
+            "a session with nothing judged has caught nothing"
+        );
+        let stats = GuardStats {
+            checked: 20,
+            mismatches: 9,
+            redos: 7,
+            marked: 2,
+            ..GuardStats::default()
+        };
+        assert_eq!(
+            stats.catches(),
+            9,
+            "a catch is a catch whether the redo was spent or the turn had to be marked"
+        );
+    }
+
+    /// The accounting the agent loop runs inside its `language_stats` critical section
+    /// (`crates/jack-core/src/agent.rs`: `stats.checked += 1` on every check, and one counter per
+    /// non-`Keep` verdict). Driven here through the REAL verdict path — `check_reply` with a stub
+    /// judge — rather than by constructing a verdict by hand, so a change that made a keep, a free
+    /// skip or a judge outage start counting as a catch would fail here. That direction matters:
+    /// an inflated counter would never fall, which is the one thing #615 measures.
+    #[test]
+    fn only_a_mismatch_is_counted_as_a_catch() {
+        let cases: [(Option<f64>, &str, &str, u32); 4] = [
+            // A matching reply: the same-script guard skips the judge, and nothing was caught.
+            (Some(1.0), "Deploy the fix now.", "The fix is deployed.", 0),
+            // The judge IS asked here (Latin user, Cyrillic reply) and answers no: the reply is
+            // kept, and nothing was caught.
+            (
+                Some(0.0),
+                "Deploy the fix now.",
+                "Поправката е инсталирана.",
+                0,
+            ),
+            // The judge cannot answer: fail-open, kept, and NOT a catch.
+            (None, "Deploy the fix now.", "修复已部署。", 0),
+            // The judge says yes: this is the catch.
+            (Some(1.0), "Deploy the fix now.", "修复已部署。", 1),
+        ];
+        for (answer, user, reply, expected) in cases {
+            // Exactly the agent loop's accounting, in struct-literal form: one turn checked, and
+            // the mismatch field moved only when the guard actually ruled `Mismatch`.
+            let stats = GuardStats {
+                checked: 1,
+                mismatches: u32::from(verdict(answer, user, reply) == Verdict::Mismatch),
+                ..GuardStats::default()
+            };
+            assert_eq!(
+                stats.catches(),
+                expected,
+                "check_reply({answer:?}) on {reply:?} must contribute {expected} catches"
+            );
+        }
+    }
+
+    /// The counter is OUTSIDE the decision path: `check_reply` is not given any stats, so no verdict
+    /// can depend on how many catches came before. Reading it must not move it either.
+    #[test]
+    fn reading_the_counter_never_moves_it() {
+        let stats = GuardStats {
+            checked: 2,
+            mismatches: 1,
+            ..GuardStats::default()
+        };
+        assert_eq!(stats.catches(), 1);
+        assert_eq!(stats.catches(), 1, "a read must not be a second catch");
+        assert_eq!(stats.debug_line(), stats.debug_line());
+        assert_eq!(stats.catches(), 1, "debug_line must not be a second catch");
+    }
+
+    /// `debug_line()` carries the counter. The #515 fields keep their names, order and spacing and
+    /// the new field is APPENDED, so a line reader that only knows the pre-#615 shape still parses.
+    #[test]
+    fn the_debug_line_reports_the_catch_counter_without_restructuring_the_old_fields() {
+        // 4 checked, 1 catch: a quarter is exactly representable, so the rate text is stable.
+        let stats = GuardStats {
+            checked: 4,
+            mismatches: 1,
+            redos: 1,
+            ..GuardStats::default()
+        };
+        // The whole line, so this pins BOTH halves at once: the #515 prefix byte-for-byte, and the
+        // new `catches=` field appended after it rather than woven in among the old fields.
+        let expected = concat!(
+            "language-guard: checked=4 judged=4 mismatches=1 redos=1 marked=0 ",
+            "unavailable=0 skipped=0 drift=25.0% catches=1"
+        );
+        assert_eq!(
+            stats.debug_line(),
+            expected,
+            "the #515 fields must keep their names, order and spacing, with catches= appended"
         );
     }
 

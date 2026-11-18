@@ -84,6 +84,12 @@ pub mod graph_workers;
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
 // saved, and a wrong-language turn is redone once. The anchor states the language; this enforces it.
 pub mod language_guard;
+// #615: the session-language pin — the PREVENTIVE half of #515. [`language_pin::detect`] names the
+// script of one text by Unicode block, and [`language_pin::pin`] takes the majority of the user's own
+// messages (ties to the most recent, an explicit language winning outright), so the caller can
+// restate the language at the tail of the request where nothing outranks it. Pure code: no model
+// call, no network, and no env read — the configured language arrives as a parameter.
+pub mod language_pin;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;

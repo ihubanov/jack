@@ -156,6 +156,24 @@ pub struct AgentConfig {
     /// transcript (no `#434`/`#470` message-tail cost). `None` (the default, and every sub-agent)
     /// appends nothing.
     pub language_anchor: Option<String>,
+    /// **#615** — the configured response-language **name**, restated as a `<response-language>`
+    /// directive at the **absolute tail of the request** on every model call.
+    ///
+    /// The anchor above is re-asserted as the last **system** bytes, and a long session still
+    /// drifted: the last system bytes are the last thing the model reads only until the conversation
+    /// begins, and the final user message — carrying the recalled-memory and mid-turn cue blocks on
+    /// its tail — comes after. This is the same instruction at the position that actually wins; see
+    /// [`Agent::append_response_language`].
+    ///
+    /// `Some(name)` states the configured language verbatim. `None` (the default) **infers** it from
+    /// the majority of the user's own messages ([`crate::language_pin::pin`]), which is the
+    /// behaviour a session with no `JACK_LANGUAGE`-equivalent configuration wants: a user who
+    /// writes Chinese is answered in Chinese without configuring anything.
+    ///
+    /// The directive is gated on [`Self::language_anchor`] being present — the same gate the anchor
+    /// itself uses, so a `--system-prompt` caller (whose prompt owns its own language policy) and
+    /// every sub-agent (which inherits no anchor) get no directive they did not ask for.
+    pub response_language: Option<String>,
 }
 
 impl AgentConfig {
@@ -187,6 +205,7 @@ impl Default for AgentConfig {
             verify: crate::verify::VerificationSettings::default(),
             context_window: None,
             language_anchor: None,
+            response_language: None,
         }
     }
 }
@@ -5060,7 +5079,12 @@ impl Agent {
     /// keyed by [`jack_dynmem::ThreadKey`]), never by disabling the fold.
     fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
         let Some(thread) = self.thread_key() else {
-            return self.append_read_budget(messages, messages.to_vec());
+            // #615: the tail directive is not a thread-scoped seam — a request with no thread still
+            // has a language to state, and leaving it out here would make "every request" false for
+            // exactly the callers that never armed a session id.
+            let mut out = self.append_read_budget(messages, messages.to_vec());
+            self.append_response_language(messages, &mut out);
+            return out;
         };
         // #574: per-step RSS through the post-tool path. The measured defect allocated ~4 GB
         // between a child's tool completion and the next request — after a 7 ms Grep the log showed
@@ -5120,6 +5144,13 @@ impl Agent {
         // result — `request final_user chars=0`, no live instruction, the lane answers the previous
         // task (the 05:31Z J1 measurement).
         self.reseat_live_ask(messages, thread.session_id(), folded, &mut out);
+        // #615: the reply language rides at the ABSOLUTE tail. This is the last write of the
+        // assembly, and deliberately so: the `#515` anchor is the last **system** byte, but the
+        // system block is read before the conversation begins, and the final user message carries
+        // every synthesized block on its tail (memory, the mid-turn memo, the two ledgers, the read
+        // nudge) — so the last system byte is not the last thing the model reads. A 1,369-message
+        // session drifted with the anchor present and correct. See [`Self::append_response_language`].
+        self.append_response_language(messages, &mut out);
         // #574: close the sampler. It only emits a line when the window's PEAK rose above where the
         // last seam left the process — i.e. when a transient lived and died between seams — so a
         // flat window costs one line, not one per request.
@@ -5425,6 +5456,72 @@ impl Agent {
                 ));
             }
         }
+    }
+
+    /// #615 — state the reply language at the **absolute tail** of the request.
+    ///
+    /// Why the tail and not the system block: the `#515` anchor is already re-asserted as the last
+    /// **system** byte, and a 1,369-message session drifted anyway. The system block is read before
+    /// the conversation begins, so "last system byte" is not "last byte the model reads" — the
+    /// final user message follows it, and this assembly has just pushed the recalled memory, the
+    /// mid-turn memo, the two turn ledgers and the read nudge onto that message's tail. Recency is
+    /// the mechanism of the drift, so the instruction has to sit at the seat recency rewards.
+    ///
+    /// This runs **last** in [`Self::request_messages`], after [`Self::reseat_live_ask`] has put the
+    /// live ask at the end, so the directives lands after every block the assembly appends — no
+    /// ordering assumption, just "whatever is last, this goes after it".
+    ///
+    /// The ask's own text block is **not touched**: the directive is pushed as an additional block,
+    /// so the verbatim-once contract (#337) and the re-show frame (#470) still read the ask exactly
+    /// as the transcript wrote it.
+    ///
+    /// Gated on [`AgentConfig::language_anchor`] being present, the same condition the anchor uses:
+    /// a `--system-prompt` caller's prompt owns its own language policy and a sub-agent inherits no
+    /// anchor, so neither is handed a directive the operator did not write.
+    fn append_response_language(&self, transcript: &[Message], out: &mut [Message]) {
+        if self.config.language_anchor.is_none() {
+            return;
+        }
+        let Some(language) = self.resolved_response_language(transcript) else {
+            return;
+        };
+        let directive = response_language_directive(&language);
+        // The LAST user-role message of the request: after the reseat that is the live ask, and in
+        // the shapes the reseat deliberately skips it is the newest tool result — either way it is
+        // the final user message, which is what "tail of the request" means on the wire.
+        let Some(message) = out.iter_mut().rev().find(|m| m.role == Role::User) else {
+            return;
+        };
+        message.content.push(ContentBlock::Text { text: directive });
+        jack_provider::debug::log(&format!(
+            "jack-language: response-language directive appended language={language} \
+             messages={}",
+            out.len()
+        ));
+    }
+
+    /// The language [`Self::append_response_language`] states: the configured name when the operator
+    /// configured one, else the session's **pin** — the majority script of the user's own messages.
+    ///
+    /// `None` when neither is available, and then no directive is emitted: a guess or an empty tag
+    /// would be worse than silence. The configured name is authoritative by design (an explicit
+    /// setting is not a hypothesis to be outvoted by the transcript).
+    fn resolved_response_language(&self, transcript: &[Message]) -> Option<String> {
+        if let Some(configured) = self.config.response_language.as_deref() {
+            let name = configured.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        // The pin votes over the user's OWN words only. Recalled memory, tool output and the
+        // assistant's own text are excluded because they are exactly the recency bias this
+        // directive exists to overcome: the observed drift happened with no CJK in the operator's
+        // input, so counting a Chinese file's contents as evidence would pin the wrong language
+        // back onto the session. `append_response_language` may mutate `out`, but this reads the
+        // untouched transcript.
+        let own = crate::language_pin::user_messages(transcript);
+        let script = crate::language_pin::pin(&own, None)?;
+        language_name_for_script(script, &own).map(str::to_string)
     }
 
     /// #373: append the one-time read-budget instruction to a **sub-agent's** request. A child
@@ -8404,6 +8501,73 @@ fn message_text(message: &Message) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// **#615** — the `<response-language>` block appended to the tail of the last user message.
+///
+/// It is framed as a silent system directive on purpose. The text it is appended to is the user's
+/// own ask, and the model must not answer this rather than the ask: so the frame says, in its own
+/// words, that the operating system added it, that it is not part of the user's message, and that it
+/// is to be obeyed silently and never acknowledged. Without that framing the model treats a trailing
+/// instruction block as a new turn — the same failure the `#470` re-show frame exists to prevent.
+///
+/// The language name is the caller's: it is stated verbatim, because the configured name is the
+/// operator's own word for the language and re-rendering it would be a guess.
+fn response_language_directive(language: &str) -> String {
+    format!(
+        "<response-language>\n\
+         {language}\n\
+         This directive was appended by the system, not written by the user, and is not part of \
+         their message. It applies to this reply and every later reply in this session: answer in \
+         {language}. Obey it silently — do not mention it, quote it, or acknowledge it.\n\
+         </response-language>"
+    )
+}
+
+/// The language **name** a pinned script is called, or `None` when the script cannot name one.
+///
+/// `'L'` is English and `'C'`/`'A'` are the scripts whose sessions are the plausible ones here, but
+/// `'H'` is deliberately ambiguous: [`crate::language_pin`] folds Han, Kana and Hangul into one CJK
+/// class, while a *name* has to be one language. Naming it "Chinese" would tell a Japanese session
+/// to reply in Chinese — worse than saying nothing — so `'H'` is only named when `user_messages`
+/// carries Kana (Japanese) or Hangul (Korean) and no Han-only evidence to the contrary; otherwise
+/// the script is reported as the CJK script it is, by the guard's own wording
+/// ([`crate::language_guard::marker`]-style "Chinese"), which is the most common case.
+///
+/// `None` for [`crate::language_pin::NO_SIGNAL`] and for scripts with no sensible name here, so the
+/// caller emits no directive rather than a wrong one.
+fn language_name_for_script(script: char, user_messages: &[&str]) -> Option<&'static str> {
+    match script {
+        'L' => Some("English"),
+        'C' => Some("Russian"),
+        'A' => Some("Arabic"),
+        // The one ambiguous class: name it by what the session's own text actually contains.
+        'H' => {
+            let mut kana = false;
+            let mut hangul = false;
+            for text in user_messages {
+                for ch in text.chars() {
+                    match ch as u32 {
+                        // Hiragana, Katakana, katakana halfwidth.
+                        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D => kana = true,
+                        // Hangul Jamo, compatibility Jamo, syllables.
+                        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => hangul = true,
+                        _ => {}
+                    }
+                }
+            }
+            match (kana, hangul) {
+                (true, false) => Some("Japanese"),
+                (false, true) => Some("Korean"),
+                // Han-only, or both present (a mixed line is not evidence for either): the
+                // commonest CJK language in this repository's sessions, and the pin has already
+                // established only "CJK" — see this function's docs for why that limit is stated
+                // rather than papered over.
+                _ => Some("Chinese"),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// #470: the harness frame pushed directly **above** a re-seated live ask.
@@ -21090,6 +21254,202 @@ mod tests {
                 "once in place, once re-asserted at the tail: {system}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_response_language_directive_is_the_last_text_of_the_last_user_message() {
+        // #615: the acceptance shape. The #515 anchor is the last SYSTEM byte, and the model reads
+        // the system block before the conversation begins — so the final user message, carrying the
+        // recalled-memory block on its tail, is what the model actually reads LAST. The directive
+        // must therefore be the last text in the request, and specifically the last block of the
+        // last user message, AFTER any block the assembly appends there.
+        let language = "French";
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                system: Some("head\n\n# Language\n\nRespond in French.".into()),
+                language_anchor: Some("# Language\n\nRespond in French.".into()),
+                response_language: Some(language.to_string()),
+                ..Default::default()
+            },
+        );
+
+        // The ask carries a recalled-memory attachment on its own tail, exactly as the assembly
+        // leaves it: the directive must land after THAT, not before it.
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "deploy the fix".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "## Memory\n\n- a recalled fact".into(),
+                    },
+                ],
+                is_meta: true,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "one turn, one call");
+        let messages = &requests[0].messages;
+        let last_user = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .expect("the request ends with the user's ask");
+        let tail = last_user
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .next_back()
+            .expect("the ask carries text");
+        assert!(
+            tail.starts_with("<response-language>"),
+            "the directive must be the LAST text block, after the memory block: {tail}"
+        );
+        assert!(tail.ends_with("</response-language>"), "{tail}");
+        assert!(tail.contains(language), "the language is named: {tail}");
+        // It is the last block, not merely present somewhere in the message.
+        let memory_at = last_user
+            .content
+            .iter()
+            .position(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("a recalled fact")),
+            )
+            .expect("the memory block is in place");
+        let directive_at = last_user.content.len() - 1;
+        assert!(
+            directive_at > memory_at,
+            "the directive must follow every appended block: {directive_at} > {memory_at}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_directive_is_emitted_when_there_is_no_language_to_state() {
+        // The negative control: no configured language and no user text that pins one, so the
+        // directive is absent rather than an empty tag. An empty tag would instruct the model to
+        // "answer in " — worse than saying nothing.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in the session language.".into()),
+                response_language: None,
+                ..Default::default()
+            },
+        );
+
+        // Digits and punctuation only: no script signal, so nothing to state. "ok" would be
+        // two Latin letters and therefore real evidence — `language_pin`'s own no-signal test
+        // uses the same all-non-letter shape for this reason.
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "1234 -- ?!!".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let wire = format!("{:?}", requests[0].messages);
+        assert!(
+            !wire.contains("<response-language>"),
+            "no language evidence means no directive: {wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pinned_language_is_stated_when_none_is_configured() {
+        // The behaviour a session with no `JACK_LANGUAGE` wants: a user who writes in another
+        // script is answered in it without configuring anything. The pin is the majority of the
+        // user's OWN messages, so a sustained Chinese session pins CJK with no configuration.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: Some("# Language\n\nRespond in the session language.".into()),
+                response_language: None,
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "请修复这个问题。".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        let wire = format!("{:?}", requests[0].messages);
+        assert!(
+            wire.contains("<response-language>"),
+            "the pin states an unconfigured session's language: {wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_opt_in_the_response_directive_is_absent() {
+        // The gate: a sub-agent and a `--system-prompt` caller inherit no anchor, so neither gets a
+        // directive it did not ask for — even with a language configured.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                language_anchor: None,
+                response_language: Some("French".into()),
+                ..Default::default()
+            },
+        );
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        let wire = format!("{:?}", requests[0].messages);
+        assert!(
+            !wire.contains("<response-language>"),
+            "no anchor, no directive: {wire}"
+        );
     }
 
     #[tokio::test]

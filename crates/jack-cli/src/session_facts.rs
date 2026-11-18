@@ -337,6 +337,23 @@ pub(crate) fn language_anchor(system_override: Option<&str>, facts: &Facts) -> O
         .then(|| jack_core::prompt::language::render(facts))
 }
 
+/// The configured language **name** restated as a `<response-language>` directive at the tail of the
+/// last user message ([`jack_core::AgentConfig::response_language`], #615).
+///
+/// The same gate as [`language_anchor`] and for the same reason: a `--system-prompt` caller's prompt
+/// owns its own language policy. `None` when the session configured no language — that case is not
+/// silence in the end-to-end behaviour, because the agent then *infers* the language from the
+/// user's own messages ([`jack_core::language_pin::pin`]), which is exactly what a session with no
+/// configuration wants. This function supplies only the explicit override.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+pub(crate) fn response_language(system_override: Option<&str>, facts: &Facts) -> Option<String> {
+    if system_override.is_some() {
+        return None;
+    }
+    let name = facts.language.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
