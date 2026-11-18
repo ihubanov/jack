@@ -104,10 +104,14 @@ impl TodoWrite {
         let ts = now_ms();
 
         let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        // The ids the current list owns, so the loop below can tell a live subtask from one the
+        // model has dropped from its plan.
+        let mut live_ids: Vec<String> = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let occurrence = seen.entry(item.content.as_str()).or_insert(0);
             let id = todo_id(&item.content, *occurrence);
             *occurrence += 1;
+            live_ids.push(id.clone());
             let state = state_for(&item.status);
 
             if graph.node(&id).is_none() {
@@ -141,12 +145,86 @@ impl TodoWrite {
                 journal.append(&GraphEvent::State { id, state, ts })?;
             }
         }
+
+        // A call sends the FULL list (the pinned schema says "The updated todo list"), so a
+        // subtask this call omits is a subtask the model has taken out of its plan. The journal is
+        // append-only and has no "removed" state, so the retirement is recorded as the one
+        // terminal state the frontier already excludes. Without this the item stays `open` and a
+        // kill + resume resurrects work the model had deliberately dropped — the one regression
+        // the in-memory list never had, because a wholesale replace simply forgot it.
+        //
+        // Known imprecision, deliberately not hidden: `done` also means "completed", so a dropped
+        // subtask renders as completed rather than as withdrawn. A distinct `retired` state is
+        // what would say it exactly; that changes the journalled wire vocabulary the design note
+        // §6 pins, so it needs a ruling rather than a unilateral edit.
+        for node in graph.nodes() {
+            // Only subtasks THIS tool wrote. A journal can be shared with another writer (the
+            // Stage 3 pool writes `Subtask` nodes too), and a full-list call says nothing about
+            // work it never knew about — retiring those would silently cancel another writer's
+            // task. `todo_id` is the only prefix this tool mints, so it is the only one it owns.
+            if node.kind != NodeKind::Subtask
+                || !node.id.starts_with("todo-")
+                || live_ids.iter().any(|id| id == &node.id)
+            {
+                continue;
+            }
+            if graph.state(&node.id).unwrap_or(NodeState::Open) != NodeState::Done {
+                journal.append(&GraphEvent::State {
+                    id: node.id.clone(),
+                    state: NodeState::Done,
+                    ts,
+                })?;
+            }
+        }
         Ok(())
     }
 
-    /// The current list (a clone) — for tests and for callers that want to render it.
+    /// The current list — for tests and for callers that want to render it.
+    ///
+    /// #610 MR 5, the flip: with a [`Journal`] installed **the graph is the record**. This folds
+    /// the journal instead of reading the `items` cache, so the plan comes from disk and not from
+    /// one process's memory. A second tool instance on the same journal — what a restarted process
+    /// builds — therefore reports the same list; under MR 4's mirror that held only for a replay,
+    /// because memory was authoritative and the graph was a copy of it.
+    ///
+    /// Ordering is the `priority` field MR 3 recorded, so the plan returns in its own order.
+    ///
+    /// Without a journal there is no graph, so the in-memory list stays the record for that case
+    /// and every pre-#610 embedder and test keeps its exact behaviour. A journal that cannot be
+    /// folded also falls back to the cache: a resume over a torn journal must degrade to "what
+    /// this process knew", never to "you have no tasks".
     #[must_use]
     pub fn snapshot(&self) -> Vec<Value> {
+        if let Some(journal) = &self.journal {
+            if let Ok(graph) = journal.replay() {
+                let mut rows: Vec<(u64, Value)> = graph
+                    .nodes()
+                    .filter(|node| node.kind == NodeKind::Subtask)
+                    .map(|node| {
+                        // A subtask written by something that omitted `priority` sorts last
+                        // rather than being dropped.
+                        let priority = node.fields["priority"].as_u64().unwrap_or(u64::MAX);
+                        let state = graph.state(&node.id).unwrap_or(NodeState::Open);
+                        let content = node.fields["content"].as_str().unwrap_or(&node.id);
+                        let active_form = node
+                            .fields
+                            .get("active_form")
+                            .and_then(Value::as_str)
+                            .unwrap_or(content);
+                        (
+                            priority,
+                            json!({
+                                "content": content,
+                                "status": status_for(state),
+                                "activeForm": active_form,
+                            }),
+                        )
+                    })
+                    .collect();
+                rows.sort_by_key(|(priority, _)| *priority);
+                return rows.into_iter().map(|(_, row)| row).collect();
+            }
+        }
         self.items
             .lock()
             .expect("todo lock")
@@ -225,8 +303,10 @@ impl Tool for TodoWrite {
             });
         }
 
-        // A call replaces the list wholesale (the model always sends the full list).
+        // A call replaces the plan wholesale (the model always sends the full list).
         let rendered = render(&parsed);
+        // #610 MR 5: kept as the fallback `snapshot` uses when there is no journal, and when a
+        // journal cannot be folded. It is no longer the record — `write_through` below is.
         *self.items.lock().expect("todo lock") = parsed.clone();
 
         // $journal: mirror into the persisted graph. A write failure is reported as a tool error
@@ -270,6 +350,18 @@ fn state_for(status: &str) -> NodeState {
         "completed" => NodeState::Done,
         "in_progress" => NodeState::Running,
         _ => NodeState::Open,
+    }
+}
+
+/// The pinned `TodoWrite` status word for a graph state — the inverse of [`state_for`].
+///
+/// A list read back from the graph must speak the schema the model reads, not the graph's own
+/// vocabulary, so every state outside the two near-matches reports as `pending`.
+fn status_for(state: NodeState) -> &'static str {
+    match state {
+        NodeState::Done => "completed",
+        NodeState::Running => "in_progress",
+        _ => "pending",
     }
 }
 
@@ -532,6 +624,88 @@ mod tests {
             )
             .await;
         assert!(matches!(out, Outcome::Error { .. }), "got {out:?}");
+    }
+
+    /// The flip: the GRAPH is the record, so a second tool instance on the same journal reports
+    /// the same plan. Under MR 4's mirror this could not hold — memory was authoritative, so a
+    /// fresh instance started empty and only a restart's replay ever saw the list.
+    #[tokio::test]
+    async fn the_graph_is_the_record_so_a_second_instance_sees_the_plan() {
+        let journal = Journal::new(scratch("record").join("g.jsonl"));
+        let first = TodoWrite::with_journal(journal.clone());
+        first
+            .call(
+                json!({ "todos": [
+                    { "content": "Write tests", "status": "in_progress", "activeForm": "Writing tests" },
+                    { "content": "Ship", "status": "pending", "activeForm": "Shipping" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+
+        // A DIFFERENT instance, as a restarted process builds. Nothing is shared in memory.
+        let second = TodoWrite::with_journal(journal.clone());
+        let rows = second.snapshot();
+        let contents: Vec<&str> = rows
+            .iter()
+            .map(|r| r["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            ["Write tests", "Ship"],
+            "the plan comes back in its recorded order: {rows:?}"
+        );
+        assert_eq!(rows[0]["status"], "in_progress");
+        assert_eq!(rows[1]["status"], "pending");
+    }
+
+    /// A dropped subtask must not be resurrected by a resume. The journal cannot delete a record,
+    /// so the retirement is a terminal state; without it the item stays `open` and a kill + resume
+    /// brings back work the model had removed.
+    #[tokio::test]
+    async fn a_dropped_item_is_retired_so_a_resume_does_not_resurrect_it() {
+        let journal = Journal::new(scratch("drop").join("g.jsonl"));
+        let tool = TodoWrite::with_journal(journal.clone());
+        tool.call(
+            json!({ "todos": [
+                { "content": "Keep", "status": "pending", "activeForm": "Keeping" },
+                { "content": "Drop", "status": "pending", "activeForm": "Dropping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+        // The full list again, now without "Drop".
+        tool.call(
+            json!({ "todos": [
+                { "content": "Keep", "status": "pending", "activeForm": "Keeping" }
+            ]}),
+            &ctx(),
+        )
+        .await;
+
+        let graph = journal.replay().expect("replay");
+        let dropped = graph
+            .nodes()
+            .find(|n| n.kind == jack_graph::NodeKind::Subtask && n.fields["content"] == "Drop")
+            .expect("the dropped subtask stays in the append-only journal");
+        assert_eq!(
+            graph.state(&dropped.id),
+            Some(jack_graph::NodeState::Done),
+            "a dropped subtask must be terminal, or a resume revives it"
+        );
+        // The property that matters: it is no longer pending work. It still renders — the journal
+        // cannot remove a record — but never as something to do.
+        let rows = tool.snapshot();
+        let drop_row = rows
+            .iter()
+            .find(|r| r["content"] == "Drop")
+            .expect("still listed");
+        assert_eq!(
+            drop_row["status"], "completed",
+            "not resurrected as pending work"
+        );
+        let keep_row = rows.iter().find(|r| r["content"] == "Keep").expect("kept");
+        assert_eq!(keep_row["status"], "pending");
     }
 
     /// The default constructor keeps the tool purely in-memory: no journal, no file, no change.
