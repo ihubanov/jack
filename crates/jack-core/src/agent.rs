@@ -4896,7 +4896,11 @@ impl Agent {
             // exactly what a stalled or stagnating graph looks like — and `decide` would return
             // `Skip` on that before ever consulting `Stagnation`, killing triggers 2 and 3.
             gate.set_in_flight(false);
-            gate.evaluate(&graph, crate::planner::CheapGuards::default(), Instant::now())
+            gate.evaluate(
+                &graph,
+                crate::planner::CheapGuards::default(),
+                Instant::now(),
+            )
         };
         if decision != crate::planner::Decision::Planner {
             return None;

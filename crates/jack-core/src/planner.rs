@@ -244,9 +244,7 @@ impl Frontier {
     /// inference — that is §3's frontier-collapse rule.
     #[must_use]
     pub fn branches(&self) -> bool {
-        self.ready_total() > 1
-            || self.ready_by_goal.values().any(|&n| n == 0)
-            || self.stalled > 0
+        self.ready_total() > 1 || self.ready_by_goal.values().any(|&n| n == 0) || self.stalled > 0
     }
 }
 
@@ -498,9 +496,7 @@ pub struct PlanGate {
 fn change_signature(graph: &store::Graph) -> (usize, usize, usize, u64) {
     let moved = graph
         .nodes()
-        .filter(|n| {
-            !matches!(graph.state(&n.id), None | Some(store::NodeState::Open))
-        })
+        .filter(|n| !matches!(graph.state(&n.id), None | Some(store::NodeState::Open)))
         .count();
     (
         graph.nodes().count(),
@@ -549,7 +545,8 @@ impl PlanGate {
     /// needed because the loop cannot call here more than once per turn.
     pub fn request_evaluation(&mut self, at: Instant) {
         let window = self.debounce.window();
-        self.debounce.note_write(at.checked_sub(window).unwrap_or(at));
+        self.debounce
+            .note_write(at.checked_sub(window).unwrap_or(at));
     }
 
     /// Note a write **only if the graph actually changed** since the last evaluation, so the loop
@@ -582,7 +579,12 @@ impl PlanGate {
     /// Returns the [`Decision`] the loop acts on. A disabled, still-settling, guarded or no-op
     /// evaluation is [`Decision::Skip`] — and the detector is only advanced on a real evaluation,
     /// so a debounced burst cannot inflate the repeat count.
-    pub fn evaluate(&mut self, graph: &store::Graph, guards: CheapGuards, now: Instant) -> Decision {
+    pub fn evaluate(
+        &mut self,
+        graph: &store::Graph,
+        guards: CheapGuards,
+        now: Instant,
+    ) -> Decision {
         if !self.settings.planner {
             return Decision::Skip;
         }
@@ -592,9 +594,10 @@ impl PlanGate {
         let after = open_goal_fingerprint(graph);
         let quiet = quiet_check(self.in_flight, &self.fingerprint, &after);
         self.fingerprint = after;
-        self.stagnation = self
-            .detector
-            .observe(current_subtask_summary(graph).as_deref(), evidence_count(graph));
+        self.stagnation = self.detector.observe(
+            current_subtask_summary(graph).as_deref(),
+            evidence_count(graph),
+        );
         decide(
             self.settings.planner,
             guards,
@@ -1069,7 +1072,11 @@ mod tests {
         // Still settling: every call inside the window skips, however many there are.
         for offset in [100u64, 200, 300, 440] {
             assert_eq!(
-                gate.evaluate(&graph, CheapGuards::default(), start + Duration::from_millis(offset)),
+                gate.evaluate(
+                    &graph,
+                    CheapGuards::default(),
+                    start + Duration::from_millis(offset)
+                ),
                 Decision::Skip
             );
         }
@@ -1116,7 +1123,11 @@ mod tests {
         gate.set_in_flight(true);
         gate.note_write(t0 + Duration::from_millis(2000));
         assert_eq!(
-            gate.evaluate(&graph, CheapGuards::default(), t0 + Duration::from_millis(2800)),
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(2800)
+            ),
             Decision::Skip
         );
     }
@@ -1152,7 +1163,11 @@ mod tests {
         gate.set_in_flight(false);
         gate.note_write(t0 + Duration::from_millis(2000));
         assert_eq!(
-            gate.evaluate(&graph, CheapGuards::default(), t0 + Duration::from_millis(2800)),
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(2800)
+            ),
             Decision::Planner,
             "the quiet-check must not mask a stalled subtask"
         );
@@ -1289,7 +1304,11 @@ mod tests {
         gate.note_write(t0);
         // Many calls inside the window: all skip, none observes.
         for offset in [10u64, 20, 30, 40] {
-            gate.evaluate(&graph, CheapGuards::default(), t0 + Duration::from_millis(offset));
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(offset),
+            );
         }
         assert_eq!(gate.stagnation(), Stagnation::Progressing);
         assert_eq!(
@@ -1303,7 +1322,10 @@ mod tests {
     /// quiet-check must notice.
     #[test]
     fn the_fingerprint_tracks_open_goals() {
-        let graph = build(&[node("g1", store::NodeKind::Goal), node("g2", store::NodeKind::Goal)]);
+        let graph = build(&[
+            node("g1", store::NodeKind::Goal),
+            node("g2", store::NodeKind::Goal),
+        ]);
         assert_eq!(
             open_goal_fingerprint(&graph),
             vec!["g1".to_string(), "g2".to_string()]
