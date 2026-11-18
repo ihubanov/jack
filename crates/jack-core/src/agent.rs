@@ -5478,7 +5478,7 @@ impl Agent {
     /// Gated on [`AgentConfig::language_anchor`] being present, the same condition the anchor uses:
     /// a `--system-prompt` caller's prompt owns its own language policy and a sub-agent inherits no
     /// anchor, so neither is handed a directive the operator did not write.
-    fn append_response_language(&self, transcript: &[Message], out: &mut Vec<Message>) {
+    fn append_response_language(&self, transcript: &[Message], out: &mut [Message]) {
         if self.config.language_anchor.is_none() {
             return;
         }
@@ -21264,12 +21264,11 @@ mod tests {
         // must therefore be the last text in the request, and specifically the last block of the
         // last user message, AFTER any block the assembly appends there.
         let language = "French";
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
-        );
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -21313,7 +21312,7 @@ mod tests {
                 ContentBlock::Text { text } => Some(text.as_str()),
                 _ => None,
             })
-            .last()
+            .next_back()
             .expect("the ask carries text");
         assert!(
             tail.starts_with("<response-language>"),
@@ -21325,7 +21324,9 @@ mod tests {
         let memory_at = last_user
             .content
             .iter()
-            .position(|b| matches!(b, ContentBlock::Text { text } if text.contains("a recalled fact")))
+            .position(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("a recalled fact")),
+            )
             .expect("the memory block is in place");
         let directive_at = last_user.content.len() - 1;
         assert!(
@@ -21339,12 +21340,11 @@ mod tests {
         // The negative control: no configured language and no user text that pins one, so the
         // directive is absent rather than an empty tag. An empty tag would instruct the model to
         // "answer in " — worse than saying nothing.
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
-        );
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -21380,12 +21380,11 @@ mod tests {
         // The behaviour a session with no `JACK_LANGUAGE` wants: a user who writes in another
         // script is answered in it without configuring anything. The pin is the majority of the
         // user's OWN messages, so a sustained Chinese session pins CJK with no configuration.
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
-        );
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
@@ -21418,12 +21417,11 @@ mod tests {
     async fn without_the_opt_in_the_response_directive_is_absent() {
         // The gate: a sub-agent and a `--system-prompt` caller inherit no anchor, so neither gets a
         // directive it did not ask for — even with a language configured.
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA)
-                .with_script(vec![Event::MessageStop {
-                    stop_reason: StopReason::EndTurn,
-                }]),
-        );
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {

@@ -292,7 +292,8 @@ fn clip(text: &str, limit: usize) -> String {
 pub struct GuardStats {
     /// Turns the guard inspected (every assistant text turn — the denominator).
     pub checked: u32,
-    /// Turns Hunch answered yes to.
+    /// Turns Hunch answered yes to — the wrong-language **catches**. Read it through
+    /// [`Self::catches`], which is the name #615's acceptance criterion measures.
     pub mismatches: u32,
     /// Turns redo'd because of a yes. At most one per turn.
     pub redos: u32,
@@ -305,6 +306,19 @@ pub struct GuardStats {
 }
 
 impl GuardStats {
+    /// Wrong-language **catches** — the number #615's acceptance criterion watches.
+    ///
+    /// This is [`Self::mismatches`] under the name the #615 measurement uses, not a second count:
+    /// the field already moves on the real catch path (the `Verdict::Mismatch` arm of the agent
+    /// loop), so nothing has to be incremented twice and no reader has to work out which of the
+    /// struct's fields "the catches" means. One catch is one turn the guard judged as drifted,
+    /// whether or not it still had a redo left to spend — the rule being measured is how often
+    /// drift reaches the generation point, which a redo does not undo.
+    #[must_use]
+    pub fn catches(&self) -> u32 {
+        self.mismatches
+    }
+
     /// Turns Hunch was actually asked about.
     ///
     /// The same-script skip and a judge outage are both turns where **no model made a decision**,
@@ -336,14 +350,15 @@ impl GuardStats {
             .map(|r| format!("{:.1}%", r * 100.0))
             .unwrap_or_else(|| "n/a".to_string());
         format!(
-            "language-guard: checked={} judged={} mismatches={} redos={} marked={} unavailable={} skipped={} drift={rate}",
+            "language-guard: checked={} judged={} mismatches={} redos={} marked={} unavailable={} skipped={} drift={rate} catches={}",
             self.checked,
             self.judged(),
             self.mismatches,
             self.redos,
             self.marked,
             self.unavailable,
-            self.skipped
+            self.skipped,
+            self.catches()
         )
     }
 }
@@ -511,7 +526,12 @@ mod tests {
             (Some(1.0), "Deploy the fix now.", "The fix is deployed.", 0),
             // The judge IS asked here (Latin user, Cyrillic reply) and answers no: the reply is
             // kept, and nothing was caught.
-            (Some(0.0), "Deploy the fix now.", "Поправката е инсталирана.", 0),
+            (
+                Some(0.0),
+                "Deploy the fix now.",
+                "Поправката е инсталирана.",
+                0,
+            ),
             // The judge cannot answer: fail-open, kept, and NOT a catch.
             (None, "Deploy the fix now.", "修复已部署。", 0),
             // The judge says yes: this is the catch.

@@ -332,7 +332,9 @@ fn script_of(ch: char) -> char {
 
 /// Whether code point `cp` falls in any of `blocks`.
 fn in_blocks(cp: u32, blocks: &[Block]) -> bool {
-    blocks.iter().any(|&(first, last)| (first..=last).contains(&cp))
+    blocks
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&cp))
 }
 
 #[cfg(test)]
@@ -394,7 +396,11 @@ mod tests {
             "请修复这个问题。",
             "请运行测试。",
         ];
-        assert_eq!(pin(&two, None), Some('L'), "two turns in is not yet a switch");
+        assert_eq!(
+            pin(&two, None),
+            Some('L'),
+            "two turns in is not yet a switch"
+        );
         // The third new-language turn outvotes the remainders of the old language: 3 vs 2.
         let three = [
             "Deploy the fix.",
