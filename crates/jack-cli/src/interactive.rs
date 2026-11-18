@@ -980,8 +980,16 @@ pub async fn run_interactive(
     // #610 Stage 1 (RFC #609 §2/§5): the persisted task graph — same wiring as the `--print`
     // launcher, so the TODO list survives a kill on the interactive path too. No journal for an
     // unpersisted run: there is no session id to name the file after.
-    if plan.persist {
-        set.register_with_journal(jack_graph::Journal::new(store.graph_path(&plan.id)));
+    //
+    // #611 Stage 2: ONE journal value for the whole session, resolved here so the `TodoWrite`
+    // mirror, the Stage 3 worker pool and the planner split all address the same file. A second
+    // `Journal::new` would name the same path, but two values drift the moment anyone changes one;
+    // a clone cannot.
+    let graph_journal: Option<jack_graph::Journal> = plan
+        .persist
+        .then(|| jack_graph::Journal::new(store.graph_path(&plan.id)));
+    if let Some(journal) = graph_journal.as_ref() {
+        set.register_with_journal(journal.clone());
     }
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
@@ -1644,6 +1652,19 @@ pub async fn run_interactive(
         provider.clone(),
         agent_config.model.clone(),
     ));
+    // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
+    // below, and `None` unless `JACK_GRAPH_PLANNER` is truthy. Taking the model here rather than
+    // re-resolving it keeps the planner on the session's own model, so a planner turn is never
+    // charged to a model the session was not configured to run.
+    let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
+        .is_some()
+        && jack_core::planner::PlannerSettings::from_env().planner)
+        .then(|| {
+            Arc::new(jack_core::planner_spend::ModelPlanner::new(
+                provider.clone(),
+                agent_config.model.clone(),
+            )) as Arc<dyn jack_core::planner::PlannerSplit>
+        });
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -1677,19 +1698,29 @@ pub async fn run_interactive(
         verify_settings,
     )
     .with_task_registry(tasks.clone())
+    // #611 Stage 2: arm the branch-triggered planner split — the same three arms as the `-p`
+    // launcher, over the same one journal value.
+    //
+    // **The root goal is seeded when the first prompt arrives**, not here: the interactive host has
+    // no task prompt at build time (the operator types it), and RFC #609 §2 makes the goal the
+    // prompt. The turn loop seeds it at the first submitted prompt, via
+    // `turn::seed_planner_goal` — the same helper the `-p` driver calls.
+    //
+    // Every arm is gated on `JACK_GRAPH_PLANNER`, and the split additionally on a persisted session
+    // (no graph on disk ⇒ nothing to plan over), so a default launch builds the same `Agent` it
+    // built before: default settings, no planner, no inference, the linear loop.
+    .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
     // #612 Stage 3: the SAME journal `TodoWrite` mirrors into (armed above) and the SAME sub-agent
     // dispatch the `Agent` tool uses, so the worker pool runs a ready subtask as a normal child.
     // Persisted sessions only — an unpersisted run has no graph on disk and no id to name a claims
     // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless
     // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is unchanged.
-    .with_graph_journal(
-        plan.persist
-            .then(|| jack_graph::Journal::new(store.graph_path(&plan.id))),
-    )
+    .with_graph_journal(graph_journal.clone())
     .with_graph_workers(
         graph_spawner,
         store.graph_path(&plan.id).with_extension("claims"),
     )
+    .with_planner_split(planner_split)
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
     .with_criteria_deriver(Some(criteria_deriver));
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
@@ -2621,6 +2652,22 @@ pub async fn run_interactive(
                         content: vec![ContentBlock::Text { text: text.clone() }],
                         is_meta: false,
                     });
+                    // #611 Stage 2: the root goal, seeded from the FIRST prompt this session was
+                    // given — RFC #609 §2 makes the goal the task prompt, and on this path the
+                    // operator is the one who supplies it, so this is the earliest instant one
+                    // exists. Without it a frontier has no goals, `Frontier::of` reports a ready
+                    // total of zero, and the branch trigger collapses forever.
+                    //
+                    // Idempotent (`Journal::seed_goal` replays before it appends), so a long
+                    // session seeds once and later turns are no-ops. Gated on `JACK_GRAPH_PLANNER`
+                    // so a default launch writes nothing it did not write before, and best-effort
+                    // because a turn must never fail over an optional inference.
+                    if let (Some(journal), true) = (
+                        graph_journal.as_ref(),
+                        jack_core::planner::PlannerSettings::from_env().planner,
+                    ) {
+                        let _ = journal.seed_goal(&text, 0);
+                    }
                     if let Some(session) = session.as_ref() {
                         if let Err(err) = session.lock_ok().record_prompt(&text) {
                             eprintln!("error: session: {err}");
