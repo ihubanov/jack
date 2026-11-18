@@ -1377,6 +1377,22 @@ pub trait SubagentSpawner: Send + Sync {
     async fn spawn(&self, spec: SubagentSpec) -> ToolOutput;
 }
 
+/// A shared spawner is a spawner, so one dispatch can be lent to two consumers.
+///
+/// #612 Stage 3 needs exactly that: the `Agent` tool runner owns the real spawner, and the worker
+/// pool's executor must reach the *same* one rather than build a second child factory. Without this
+/// impl the pool would have to construct its own dispatch — the "second executor" the ruling
+/// forbids — so `Arc` is what lets one be lent instead of duplicated.
+///
+/// Not cosmetic: `AgentToolRunner::new` requires `S: SubagentSpawner`, and the runner handed to it
+/// here is `Arc<dyn SubagentSpawner>`. Removing this impl stops jack-cli compiling.
+#[async_trait]
+impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        (**self).spawn(spec).await
+    }
+}
+
 /// Builds a fresh child [`Agent`] for a subagent.
 ///
 /// The factory owns provider construction and applies the spec's tool allowlist — that is

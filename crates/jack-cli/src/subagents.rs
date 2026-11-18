@@ -1014,7 +1014,7 @@ pub fn agent_tool_runner(
     // #443 one-child-per-session rule). `None` is only a caller with no gate transport at all.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     inner: Box<dyn ToolRunner>,
-) -> Box<dyn ToolRunner> {
+) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
     let factory = ChildFactory {
         provider,
         config,
@@ -1050,7 +1050,43 @@ pub fn agent_tool_runner(
     if let Some(observer) = observer {
         spawner = spawner.with_observer(observer);
     }
-    Box::new(AgentToolRunner::new(spawner, inner))
+    // #612 Stage 3: hand back an executor as well as wrapping the runner, so the worker pool drives
+    // this SAME dispatch rather than building a second one. Both share one `Arc`, so a pool child
+    // is a normal child with the session's allowlist, hooks, ceiling and observer.
+    //
+    // The await happens HERE because this is the side that owns a runtime. `run_graph_pool` runs on
+    // the pool's own OS threads (`thread::scope`), never on the async executor, so `block_on` from
+    // them drives the session runtime rather than nesting inside it — and the runtime is alive for
+    // the whole turn the pool runs in.
+    let shared: Arc<dyn jack_core::SubagentSpawner> = Arc::new(spawner);
+    let handle = tokio::runtime::Handle::current();
+    let pool_execute: jack_core::graph_workers::GraphExecute = {
+        let shared = Arc::clone(&shared);
+        Arc::new(move |id: &str, prompt: &str| {
+            let spec = jack_core::SubagentSpec {
+                description: format!("graph subtask {id}"),
+                prompt: prompt.to_string(),
+                subagent_type: None,
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+            };
+            let started = std::time::Instant::now();
+            let output = handle.block_on(shared.spawn(spec));
+            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match jack_core::graph_workers::failure_for(output.is_error) {
+                Some(failure) => jack_core::graph_workers::SubtaskRun::failed(failure, wall_ms),
+                None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
+            }
+        })
+    };
+    (
+        Box::new(AgentToolRunner::new(Arc::clone(&shared), inner)),
+        pool_execute,
+    )
 }
 
 #[cfg(test)]

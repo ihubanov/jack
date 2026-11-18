@@ -10,6 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,8 @@ use jack_provider::{
     StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
 };
 use serde_json::Value;
+
+use crate::graph_workers::GraphExecute;
 
 use std::time::Instant;
 
@@ -1833,6 +1836,17 @@ pub struct Agent {
     /// still being wired, and a planner over no graph must decide nothing rather than invent a
     /// frontier. Armed by [`Self::with_graph_journal`].
     graph_journal: Option<jack_graph::Journal>,
+    /// #612 Stage 3: the pool's executor — "run one subtask, report what it produced". `None`
+    /// (every build until the CLI arms it) keeps the pool unrun, which is what makes
+    /// `JACK_GRAPH_WORKERS=1` the unchanged path.
+    ///
+    /// Synchronous by construction: [`jack_graph::workers::Pool::run`] executes on OS threads, and
+    /// jack-core's lib carries no tokio on purpose. The CLI builds this closure over its own
+    /// runtime handle, so the awaiting stays on the side that owns a runtime.
+    graph_execute: Option<GraphExecute>,
+    /// #612 Stage 3: where the pool's claim files live. `None` disables the pool exactly as an
+    /// unarmed executor does — the pool refuses to run without somewhere to keep its claims.
+    graph_claims: Option<PathBuf>,
     /// #611 Stage 2: the gate that turns "the graph changed" into one [`crate::planner::Decision`].
     /// Leniently locked: it is advanced on `&self` from the turn loop, and a poisoned lock degrades
     /// to "skip", which is the safe direction for a feature that adds an inference.
@@ -1973,6 +1987,8 @@ impl Agent {
             criteria_deriver: None,
             planner_split: None,
             graph_journal: None,
+            graph_execute: None,
+            graph_claims: None,
             // #611 Stage 2: OFF unless `JACK_GRAPH_PLANNER` says otherwise, so construction
             // alone changes nothing. `with_planner_split` is what spends an inference.
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
@@ -2134,6 +2150,46 @@ impl Agent {
     pub fn with_graph_journal(mut self, journal: Option<jack_graph::Journal>) -> Self {
         self.graph_journal = journal;
         self
+    }
+
+    /// Arm the worker pool (#612 Stage 3): run each ready subtask as one sub-agent.
+    ///
+    /// `execute` runs one subtask synchronously and returns its
+    /// [`SubtaskRun`](crate::graph_workers::SubtaskRun); the CLI builds it
+    /// over the session's runtime so the async sub-agent dispatch is awaited where a runtime
+    /// exists. Until a caller arms this, the pool is off — which is the whole reason
+    /// `JACK_GRAPH_WORKERS=1` changes nothing. The pool size is read from that variable at call
+    /// time ([`crate::graph_workers::pool_workers`]), so this setter does not decide whether a
+    /// pool runs, only what one would run *through*.
+    #[must_use]
+    pub fn with_graph_workers(
+        mut self,
+        execute: GraphExecute,
+        claims_dir: impl Into<PathBuf>,
+    ) -> Self {
+        self.graph_execute = Some(execute);
+        self.graph_claims = Some(claims_dir.into());
+        self
+    }
+
+    /// #612 Stage 3: run the graph's ready subtasks through the pool, if it is armed and asked for.
+    ///
+    /// Returns the pool's report, or `None` when nothing ran — no executor, no journal, no claims
+    /// dir, or [`crate::graph_workers::pool_workers`] at its default of `1`. **That last case is
+    /// the load-bearing one:** at one worker this returns before touching the pool, so the loop's
+    /// own single worker inference stays the executor and the default path is byte-identical.
+    ///
+    /// A store fault is swallowed to `None` rather than propagated: the pool is an optimisation of
+    /// *how* work runs, and a claim-store fault must not end a turn that was otherwise fine.
+    fn run_graph_pool(&self) -> Option<jack_graph::workers::RunReport> {
+        // The default path, checked FIRST so the arming below is never reached at one worker.
+        if crate::graph_workers::pool_workers() <= 1 {
+            return None;
+        }
+        let execute = self.graph_execute.as_ref()?;
+        let journal = self.graph_journal.as_ref()?;
+        let claims = self.graph_claims.as_ref()?;
+        crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok()
     }
 
     /// Arm the reply-language guard (#515) with Hunch.
@@ -3086,6 +3142,10 @@ impl Agent {
             // so the linear loop is untouched by default. `turns` is passed so the seam can refuse
             // to fire on a run's FIRST request (see the arming check in `apply_planner_split`).
             self.apply_planner_split(&mut messages, turns);
+            // #612 Stage 3: offer the graph's ready subtasks to a worker pool. Returns before
+            // touching the pool unless `JACK_GRAPH_WORKERS` is above its default of 1, so the
+            // single-worker path is the one that ran before this line existed.
+            let _ = self.run_graph_pool();
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
