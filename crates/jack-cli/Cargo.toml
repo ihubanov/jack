@@ -45,6 +45,11 @@ jack-provider.workspace = true
 # A path dep like jack-sage: the crate joins the workspace via the `crates/*` glob, so the root
 # manifest needs no edit (and touching it would flip the m8 release-surface staleness gate).
 jack-tasks = { path = "../jack-tasks" }
+# #610 Stage 1: the persisted task graph. The launchers build the `Journal` a session's task state
+# lives in (`SessionStore::graph_path`) and hand it to `ToolSet::register_with_journal`, so the
+# write surface is wired here and jack-core never needs the type (no cycle: jack-graph depends on
+# nothing but serde_json). Path dep, like jack-tasks — the crate joins via the `crates/*` glob.
+jack-graph = { path = "../jack-graph" }
 jack-tools.workspace = true
 # The payload budget (#546): the composer expands a bracketed paste into the request, so the
 # expansion site is where an over-budget blob must be spilled and marked. The number and the

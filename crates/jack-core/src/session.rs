@@ -145,6 +145,21 @@ impl SessionStore {
         self.project_dir().join(format!("{id}.reports.ndjson"))
     }
 
+    /// `<config-home>/projects/<slug>/<id>.graph.ndjson` — this session's **persisted task graph**
+    /// (#610, RFC #609 §2/§5).
+    ///
+    /// Beside the transcript because the graph is this session's task state, and a resume must
+    /// find it without reading a config key.
+    ///
+    /// Deliberately **not** `<id>.graph.jsonl`, for the same reason the report log is not
+    /// `<id>.reports.jsonl`: [`Self::latest_session_id`] treats every `*.jsonl` as a transcript and
+    /// keys the id off `file_stem()`, which for `<id>.graph.jsonl` is `<id>.graph` — so
+    /// `--continue` would offer the graph as a session and could resume it as one.
+    #[must_use]
+    pub fn graph_path(&self, id: &str) -> PathBuf {
+        self.project_dir().join(format!("{id}.graph.ndjson"))
+    }
+
     /// Whether a transcript for `id` exists.
     #[must_use]
     pub fn exists(&self, id: &str) -> bool {

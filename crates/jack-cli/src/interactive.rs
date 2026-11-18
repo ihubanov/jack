@@ -977,6 +977,12 @@ pub async fn run_interactive(
     let report_wake = Arc::new(tokio::sync::Notify::new());
 
     let mut set = jack_tools::default_set_with_history(file_history.clone());
+    // #610 Stage 1 (RFC #609 §2/§5): the persisted task graph — same wiring as the `--print`
+    // launcher, so the TODO list survives a kill on the interactive path too. No journal for an
+    // unpersisted run: there is no session id to name the file after.
+    if plan.persist {
+        set.register_with_journal(jack_graph::Journal::new(store.graph_path(&plan.id)));
+    }
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
@@ -1715,6 +1721,14 @@ pub async fn run_interactive(
     // open, and "all" is what `--continue` implies.
     emit_messages(&*ui, &history, 0).await;
 
+    // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph, exactly as the
+    // `-p` and held drivers do. Pushed AFTER the restored history is rendered for the same reason
+    // the reminder below is: the restored plan is harness context for the next turn, not a prior
+    // user turn, so `--continue` must not replay it as one.
+    crate::turn::restore_todos_from_graph(
+        &mut history,
+        plan.persist.then(|| store.graph_path(&plan.id)).as_deref(),
+    );
     // #304: the `Agent` description is a static pointer; the agent-type list arrives once per
     // session as a meta `<system-reminder>` turn. Pushed AFTER the restored history is rendered
     // (it is harness context, not a prior user turn) and only when the transcript does not already
