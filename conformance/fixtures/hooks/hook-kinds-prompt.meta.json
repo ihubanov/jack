@@ -1,0 +1,12 @@
+{
+  "name": "hook-kinds-prompt",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "spec": "docs/spec/hooks/hook-kinds.md §2",
+  "payload": "hook-kinds-prompt.json",
+  "provenance": "docs/provenance/hooks/572-hook-kinds.md",
+  "reason": "Pending because Jack does not RUN a non-command hook kind: `crates/jack-hooks/src/lib.rs` pins `RUNNABLE_HOOK_KINDS = [\"command\"]`, so a `type:\"prompt\"` hook is parsed and then never executed. The payload below is a complete OBSERVED contract (the hook's own model request, its structured-output schema, the verdict semantics, and the fail-open defaults) but no Jack surface produces it yet, so the case is recorded here as a tracked, counted case rather than left as orphaned evidence — never silently dropped (both the umbrella #572 §5 and the conformance honesty rule require a listed pending case). PIN CAVEAT, stated plainly: `captured_against_commit` names `reference.lock`'s recorded pin, but the oracle that actually ran is the installed bundle `2.1.327 (Claude Code)`, which carries no git sha — `--version` prints `2.1.327 (Claude Code)` and the `cc_version=2.1.327.<n>` billing-header stamp is a build number, not a commit. So this field is NOT a claim that the run was that commit; it is the repo's declared oracle pin, and the pin has advanced. The observed identity is carried truthfully in the payload's `captured_against_version`. reference.lock needs a re-pin before anything captured here is graded — the same staleness escalated at the 2026-10-04 re-pin.",
+  "notes": "Activate this case when #572 §5 lands a runnable `prompt` kind: flip status to active and assert the block strings `Operation stopped by hook: <reason>` / `Operation stopped by hook` (no-suffix) verbatim. Two observed details are easy to get wrong and are pinned in the payload: (1) `ok:false` blocks even though `reason` is schema-required — a missing reason still blocks, with no suffix; (2) every failure mode (schema violation, non-JSON model reply) is FAIL-OPEN, so only an explicit `ok:false` may block."
+}
