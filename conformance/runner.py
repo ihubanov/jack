@@ -38,6 +38,26 @@ STATUSES = {"active", "pending"}
 SOURCES = {"reference", "jack-internal"}
 COMPARES = {"exact", "contains", "regex", "nonempty", "json_subset"}
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+# The reference oracle's identity has TWO accepted forms, recorded in `reference.lock`:
+#   * legacy — a git commit sha in `captured_against_commit`. This was correct while the bundle's
+#     `--version` still carried a `+g<sha>` stamp, and it stays valid so the fixtures captured in
+#     that era keep grading unchanged (they are NOT migrated).
+#   * bundle — the version string the bundle reports, in `captured_against_commit`, TOGETHER with
+#     `captured_against_bundle_sha256`, the sha256 of the bundle FILE. The installed `2.1.327`
+#     bundle exposes no git sha (`--version` prints `2.1.327 (Claude Code)`; no `+g<sha>` token
+#     exists in it), so a commit sha is no longer observable from the oracle. Naming a sha that
+#     cannot be observed is what forced a previous capture to write a claim it could not support.
+#     Neither half alone identifies a build: a version string is many builds, and a bare digest
+#     does not say what it digests.
+BUNDLE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# The bundle form's first half must actually BE a version string, not merely any non-hex text.
+# Without this the digest could be presented with a placeholder in the version slot and still pass
+# (the "half-pair" the supervisor asked to reject): `captured_against_commit: "n/a (bundle below)"`
+# plus a valid digest is one half of the pair, wearing a label that claims to be the second half.
+# The version is matched by its shape — a dotted numeric core, optionally followed by the suffix the
+# oracle prints (`-local+g<sha>.<date>`) or a parenthetical label (` (Claude Code)`) — so a hex sha,
+# a digest, a path or prose is not mistaken for it.
+VERSION_RE = re.compile(r"^\d+\.\d+[0-9A-Za-z.+-]*(?:\s.*)?$")
 
 # A `cli-cases` (multi-case) manifest points at a captured `cases` payload and activates
 # individual cases. Each per-case entry may set `status` (active|pending),
@@ -86,10 +106,46 @@ def validate_meta(meta: dict) -> list[str]:
         errs.append(f"`source` must be one of {sorted(SOURCES)}")
 
     cac = meta.get("captured_against_commit")
-    if not isinstance(cac, str) or not cac:
+    bundle_sha = meta.get("captured_against_bundle_sha256")
+    # Presence, not value: an explicit `null` (or `0`, or `""`) must be rejected just like a
+    # malformed digest, and the schema types both of these as `string`. Keying off `is not None`
+    # would silently accept `"captured_against_bundle_sha256": null`, and — more importantly —
+    # would let `"captured_against_commit": null` through entirely, since `meta.get` returns None
+    # for a key whose value is null just as it does for a missing key.
+    bundle_declared = "captured_against_bundle_sha256" in meta
+    bundle_well_formed = isinstance(bundle_sha, str) and bool(BUNDLE_SHA256_RE.match(bundle_sha))
+    if bundle_declared and not bundle_well_formed:
+        errs.append(
+            "`captured_against_bundle_sha256` must be a 64-character lowercase hex sha256 of the "
+            f"reference bundle file, got {bundle_sha!r}"
+        )
+    if "captured_against_commit" not in meta:
+        pass  # `need()` above already reported the missing key; do not report it twice
+    elif not isinstance(cac, str) or not cac:
         errs.append("`captured_against_commit` must be a non-empty string")
-    elif source == "reference" and not SHA_RE.match(cac):
-        errs.append("`captured_against_commit` must be a hex commit sha when source=reference")
+    elif source == "reference":
+        # The identity gate. Satisfying EITHER accepted form is valid; satisfying NEITHER is a
+        # rejection that names both, so the message states the fix and not only the fault. Note
+        # the half-pair shape lands here too: a version string with no digest is `legacy=False`,
+        # `bundle_form=False`, so it is rejected rather than read as a free-form identity.
+        legacy = bool(SHA_RE.match(cac))
+        # Both halves, and each half must be the thing it claims: a shaped version string AND a
+        # well-formed digest. A digest beside a placeholder is still half a pair.
+        bundle_form = bool(VERSION_RE.match(cac)) and (
+            isinstance(bundle_sha, str) and bool(BUNDLE_SHA256_RE.match(bundle_sha))
+        )
+        if not (legacy or bundle_form):
+            errs.append(
+                "`source: reference` requires an oracle identity and this manifest satisfies "
+                f"neither accepted form (`captured_against_commit` = {cac!r}, "
+                f"`captured_against_bundle_sha256` = {bundle_sha!r}). Provide EITHER a legacy hex "
+                "commit sha in `captured_against_commit` (7-40 hex chars, on its own), OR the "
+                "bundle identity, which needs BOTH halves: `captured_against_commit` set to the "
+                "reference's version string exactly as `--version` reports it, PLUS "
+                "`captured_against_bundle_sha256` set to the 64-hex sha256 of the reference bundle "
+                "file. The version alone does not identify a build and the digest alone does not "
+                "say what it digests."
+            )
 
     # `cli-cases` has its own shape (a payload + per-case activation), so it validates
     # separately and does not use the single-case `runner`/`expect` block.
@@ -1302,6 +1358,163 @@ def self_test(root: Path) -> int:
         print("self-test FAILED: an unknown normaliser was not rejected")
         return 1
 
+    # --- the reference identity gate: BOTH accepted forms validate, and every BROKEN shape is
+    # rejected. This is the load-bearing negative control for the `source: reference` rule — a
+    # lint whose only evidence is "the real fixtures pass" is satisfied by a lint that accepts
+    # everything. Each case below asserts the exact verdict, and the rejection cases assert the
+    # message NAMES BOTH accepted forms, because a rejection that only says "invalid" does not tell
+    # the next capture what to write. ---------------------------------------------------------
+    def identity_errors(**identity) -> list[str]:
+        # A probe that is valid in EVERY respect except its identity, so any error list is
+        # attributable to the identity rule alone. Without this, an unrelated complaint (say a
+        # missing `reason`) could satisfy a `if not errs` check and mask a lint that accepted the
+        # broken shape — which is exactly the vacuous pass this section exists to prevent.
+        probe = {"name": "selftest-identity", "kind": "cli", "status": "pending",
+                 "reason": "self-test probe", "source": "reference"}
+        probe.update(identity)
+        return validate_meta(probe)
+
+    def identity_ok(**identity) -> bool:
+        return not identity_errors(**identity)
+
+    legacy_sha = "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8"
+    bundle_digest = "343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9"
+
+    # 1. legacy hex form, nothing else — the shape all the un-migrated fixtures carry.
+    legacy_errs = identity_errors(captured_against_commit=legacy_sha)
+    if legacy_errs:
+        print(f"self-test FAILED: the legacy hex identity was rejected: {legacy_errs}")
+        return 1
+    # 2. bundle identity: version string + bundle sha256, together.
+    bundle_errs = identity_errors(captured_against_commit="2.1.327 (Claude Code)",
+                                  captured_against_bundle_sha256=bundle_digest)
+    if bundle_errs:
+        print(f"self-test FAILED: the version+bundle-sha256 identity was rejected: {bundle_errs}")
+        return 1
+    # 3. NEITHER: a free-form string that matches no accepted form and carries no digest.
+    neither = identity_errors(captured_against_commit="unknown")
+    if not neither:
+        print("self-test FAILED: source=reference with NEITHER identity form was ACCEPTED")
+        return 1
+    if len(neither) != 1:
+        print(f"self-test FAILED: the 'neither' probe raised more than the identity error, so it "
+              f"cannot isolate the rule: {neither}")
+        return 1
+    for phrase in ("neither accepted form", "legacy hex commit sha",
+                   "captured_against_bundle_sha256"):
+        if phrase not in neither[0]:
+            print(f"self-test FAILED: the 'neither' rejection never mentions {phrase!r}: "
+                  f"{neither[0]}")
+            return 1
+    # 4. HALF-PAIR, version string only — the exact shape a capture produces if it records what
+    # `--version` printed and forgets the digest. This is why the version alone cannot pass.
+    half_version = identity_errors(captured_against_commit="2.1.327 (Claude Code)")
+    if not half_version:
+        print("self-test FAILED: a version string with NO bundle sha256 (half-pair) was ACCEPTED")
+        return 1
+    if len(half_version) != 1 or "neither accepted form" not in half_version[0]:
+        print(f"self-test FAILED: the half-pair (version only) rejection was not the identity "
+              f"error naming both forms: {half_version}")
+        return 1
+    # 5. HALF-PAIR, digest only — a digest with no version saying what it digests. The commit
+    # field is still present as the required key, holding a non-hex placeholder.
+    half_digest = identity_errors(captured_against_commit="n/a (bundle below)",
+                                  captured_against_bundle_sha256=bundle_digest)
+    if not half_digest:
+        print("self-test FAILED: a bundle sha256 with NO version string (half-pair) was ACCEPTED")
+        return 1
+    if "neither accepted form" not in half_digest[0]:
+        print(f"self-test FAILED: the half-pair (digest only) rejection did not name both forms: "
+              f"{half_digest}")
+        return 1
+    # 6. A malformed digest must not pass merely because it is present: it is a digest or it is
+    # nothing. Each of these would otherwise sit beside a valid-looking manifest.
+    for bad_digest in ("343c744b", bundle_digest.upper(), "z" * 64, 12345):
+        bad = identity_errors(captured_against_commit="2.1.327 (Claude Code)",
+                              captured_against_bundle_sha256=bad_digest)
+        if not bad:
+            print(f"self-test FAILED: a malformed bundle sha256 {bad_digest!r} was ACCEPTED")
+            return 1
+    # 7. The gate is scoped to source=reference: `jack-internal` keeps its free-form convention,
+    # so the new rule cannot retro-fit identity requirements onto Jack-surface smoke cases.
+    if not identity_ok(captured_against_commit="n/a (jack-internal)",
+                       source="jack-internal"):
+        print("self-test FAILED: a jack-internal manifest with a free-form identity was rejected")
+        return 1
+
+    # --- schema/runner agreement. The schema is documentation AND validation, the runner is
+    # enforcement, and they drifted: three keys in live use (`wire`, `workspace`, `provenance`) were
+    # undeclared under the schema's top-level `additionalProperties: false`, so applying the schema
+    # rejected 9 manifests the runner accepted. Nothing compared the two, so no gate noticed. This
+    # asserts the invariant both ways: every declared key is one the runner tolerates (no dead
+    # declaration), and every key a live manifest uses is declared (no silent invalidity). Any NEW
+    # field — this migration's included — must land in both files or this check goes red. --------
+    schema_path = root / "meta.schema.json"
+    try:
+        schema = json.loads(schema_path.read_text())
+    except Exception as exc:  # noqa: BLE001
+        print(f"self-test FAILED: cannot read {schema_path}: {exc}")
+        return 1
+    declared = set(schema.get("properties", {}))
+    if schema.get("additionalProperties", True) is not False:
+        print("self-test FAILED: meta.schema.json no longer sets additionalProperties:false at the "
+              "top level, so an undeclared key would validate and this equality proves nothing")
+        return 1
+    required_by_schema = set(schema.get("required", []))
+    required_by_runner = {"name", "kind", "status", "captured_against_commit"}
+    if required_by_schema != required_by_runner:
+        print("self-test FAILED: required-key drift — schema requires "
+              f"{sorted(required_by_schema)}, runner requires {sorted(required_by_runner)}")
+        return 1
+    # The `kind` enum drifted too: the runner grew a `wire` driver and the schema's enum never
+    # listed it, so the one live `wire` manifest was invalid under the schema while the runner
+    # happily replayed it. Comparing the two sets makes the declaration follow the driver.
+    kinds_in_schema = set(schema["properties"]["kind"].get("enum", []))
+    if kinds_in_schema != KINDS:
+        print("self-test FAILED: `kind` enum drift — schema declares "
+              f"{sorted(kinds_in_schema)}, runner dispatches {sorted(KINDS)}")
+        return 1
+    # Fixed, not discovered: the self-test must not depend on the fixture tree it is run against,
+    # and a probe that reused live manifests could pass because they happen to be clean.
+    probe_shape = {
+        "name", "kind", "status", "source", "captured_against_commit",
+        "captured_against_bundle_sha256", "payload", "spec", "reason", "cases", "notes",
+        "invoke", "setup", "workspace", "wire", "provenance", "runner", "expect",
+    }
+    undeclared = probe_shape - declared
+    dead = declared - probe_shape
+    if undeclared:
+        print(f"self-test FAILED: the runner tolerates keys the schema does not declare "
+              f"{sorted(undeclared)} — a manifest using them is invalid under the schema")
+        return 1
+    if dead:
+        print(f"self-test FAILED: the schema declares keys the runner has no shape for "
+              f"{sorted(dead)}")
+        return 1
+    # Nested drift counts too: `expect` sets additionalProperties:false and the wire driver reads
+    # `expect.recalled_past_literal`, so an undeclared key there invalidates the manifest just as
+    # surely as at the top level. Compare the object-valued keys the runner reads against their
+    # declaration.
+    nested_expected = {
+        "expect": {"exit_code", "stdout", "stderr", "status", "content", "data",
+                   "current_ask_in_last_request", "recalled_past_literal"},
+        "runner": {"args", "stdin", "env"},
+        "invoke": {"tool", "input"},
+        "workspace": {"files"},
+        "wire": {"prompt", "seed_prompt", "tool_name", "tool_args", "tool_rounds", "read_bytes",
+                 "context_window", "final_text", "timeout_s"},
+    }
+    for key, used in nested_expected.items():
+        sub = schema["properties"].get(key, {})
+        if sub.get("additionalProperties", True) is not False:
+            print(f"self-test FAILED: schema does not close `{key}` with additionalProperties:false")
+            return 1
+        declared_sub = set(sub.get("properties", {}))
+        if declared_sub != used:
+            print(f"self-test FAILED: nested drift in `{key}` — schema declares "
+                  f"{sorted(declared_sub)}, the runner reads {sorted(used)}")
+            return 1
+
     # --- cli-cases setup (#251): the multi-case driver must materialize a manifest `setup` tree
     # (JACK_CONFIG_DIR/HOME + cwd) exactly as the single-case driver does. The probe binary reads
     # a file from the scratch config home and one from the scratch cwd, so the case can only pass
@@ -1486,7 +1699,9 @@ def self_test(root: Path) -> int:
 
     print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, "
           "cli-cases honours setup + `$CONFIG_HOME`, tool cases honour `workspace`, "
-          "the wire fold predicate is load-bearing")
+          "the wire fold predicate is load-bearing, "
+          "both reference identity forms validate while neither/half-pair are rejected, "
+          "and meta.schema.json agrees with the runner's accepted keys")
     return 0
 
 
@@ -1506,12 +1721,30 @@ def main(argv: list[str] | None = None) -> int:
         return self_test(root)
 
     if args.list:
+        # `--list` previously printed a manifest's status after parsing its JSON and nothing more,
+        # so a manifest could be listed as if it were fine while being invalid. The identity gate
+        # in particular was unreachable this way: the lint could only be seen through a full run,
+        # which needs a built binary. Listing now validates every manifest (validation is pure
+        # JSON, no binary) and reports the EXACT rejection the suite would report. Exit 1 on any
+        # malformed manifest so this is usable as a gate rather than as a hint.
+        bad = 0
         for meta_path in discover(fixtures_dir):
+            rel = _rel(meta_path, root)
             try:
                 meta = load_meta(meta_path)
-                print(f"{meta.get('status', '?'):>7}  {_rel(meta_path, root)}")
             except ValueError as exc:
-                print(f"  ERROR  {_rel(meta_path, root)}: {exc}")
+                bad += 1
+                print(f"  ERROR  {rel}: {exc}")
+                continue
+            errs = validate_meta(meta)
+            if errs:
+                bad += 1
+                print(f"  INVALID  {rel}: " + "; ".join(errs))
+            else:
+                print(f"{meta.get('status', '?'):>7}  {rel}")
+        if bad:
+            print(f"== {bad} manifest(s) invalid ==", file=sys.stderr)
+            return 1
         return 0
 
     print("== conformance: replaying golden fixtures ==")

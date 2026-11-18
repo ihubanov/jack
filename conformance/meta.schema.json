@@ -13,8 +13,8 @@
       "description": "Stable case name, unique within the fixture category (directory)."
     },
     "kind": {
-      "enum": ["cli", "cli-cases", "http", "socket", "tool"],
-      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`). `http`/`socket` drivers are not implemented yet."
+      "enum": ["cli", "cli-cases", "http", "socket", "tool", "wire"],
+      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`); `wire` = one `-p` turn against a recording stub gateway, asserted on the captured request bodies (see `wire`). `http`/`socket` drivers are not implemented yet."
     },
     "status": {
       "enum": ["active", "pending"],
@@ -28,7 +28,12 @@
     "captured_against_commit": {
       "type": "string",
       "minLength": 1,
-      "description": "The reference revision this was captured against (hex sha). Required for source=reference; free-form (e.g. `n/a (jack-internal)`) otherwise."
+      "description": "The reference identity this was captured against. `source: reference` accepts EITHER form, and the runner enforces both: (a) LEGACY — a hex commit sha (7-40 lowercase hex), valid while the oracle's `--version` carried a `+g<sha>` stamp; (b) BUNDLE — the version string exactly as the oracle's `--version` reports it (e.g. `2.1.327 (Claude Code)`), which MUST be accompanied by `captured_against_bundle_sha256`. A reference manifest satisfying neither form is rejected, as is one carrying only half of the bundle pair: the version alone names many builds, and a digest alone does not say what it digests. Free-form (e.g. `n/a (jack-internal)`) for source=jack-internal."
+    },
+    "captured_against_bundle_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "The sha256 of the reference bundle FILE, 64 lowercase hex characters. Required as the second half of the bundle identity form (see `captured_against_commit`), and rejected on its own: it is meaningless without the version string that says which build it digests. Measured as `sha256sum <oracle-bundle>`; for the installed 2.1.327 bundle that is 343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9, the value recorded in `reference.lock`."
     },
     "payload": {
       "type": "string",
@@ -109,6 +114,26 @@
         }
       }
     },
+    "wire": {
+      "type": "object",
+      "description": "For kind=wire: the prompt/tool-round script and limits for one `-p` turn replayed against a recording stub gateway, then asserted on the captured request bodies. All keys optional; see `fixtures/core/337-current-ask-on-last-request.meta.json`. Declared because the runner reads it — it was in live use before being declared here.",
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "description": "The user prompt for the turn." },
+        "seed_prompt": { "type": "string", "description": "An earlier prompt replayed first, so the captured requests show a continued session rather than a cold one." },
+        "tool_name": { "type": "string", "description": "Tool the stub replies with, e.g. `Read`." },
+        "tool_args": { "type": "object", "description": "Input object for the stubbed tool call." },
+        "tool_rounds": { "type": "integer", "description": "How many tool-use rounds to drive before letting the turn finish." },
+        "read_bytes": { "type": "integer", "description": "Size of the synthetic file body the stub serves for a `Read`." },
+        "context_window": { "type": "integer", "description": "Context window the stub advertises, so elision/fold behaviour is exercised at a known budget." },
+        "final_text": { "type": "string", "description": "Text of the stub's final assistant message." },
+        "timeout_s": { "type": "number", "description": "Wall-clock bound for the turn." }
+      }
+    },
+    "provenance": {
+      "type": "string",
+      "description": "Optional path to the `docs/provenance/` record this fixture's observation was written up in, so the evidence trail runs both ways (fixture -> write-up). Declared because manifests use it; the runner does not read it."
+    },
     "runner": {
       "type": "object",
       "description": "How to invoke the target. Required when status=active.",
@@ -146,7 +171,15 @@
           "description": "kind=tool: the required call status (ok/error/denied)."
         },
         "content": { "$ref": "#/definitions/match" },
-        "data": { "$ref": "#/definitions/match" }
+        "data": { "$ref": "#/definitions/match" },
+        "current_ask_in_last_request": {
+          "type": "boolean",
+          "description": "For kind=wire: asserts the live ask appears verbatim as a user-role text block in the LAST captured request. A declaration for readers; the wire driver derives the same fact from `wire.prompt`, so this key changes no comparison."
+        },
+        "recalled_past_literal": {
+          "type": "string",
+          "description": "For kind=wire (arm B, #337/#407): the marker the recalled-history block must carry. The driver checks BOTH directions — the live ask's own bullet must NOT carry this marker, and an older prompt's bullet must — so a run that labels the current instruction as history fails. Also arms the seeded two-session comparison when `wire.seed_prompt` is present."
+        }
       }
     }
   },

@@ -3,10 +3,11 @@
   "kind": "cli",
   "status": "pending",
   "source": "reference",
-  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_commit": "2.1.327 (Claude Code)",
+  "captured_against_bundle_sha256": "343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9",
   "spec": "docs/spec/hooks/hook-kinds.md §4",
   "payload": "hook-kinds-http.json",
   "provenance": "docs/provenance/hooks/572-hook-kinds.md",
-  "reason": "Pending because Jack does not RUN a non-command hook kind: `RUNNABLE_HOOK_KINDS = [\"command\"]` in `crates/jack-hooks/src/lib.rs`, so a `type:\"http\"` hook is parsed and never executed. The payload is the full OBSERVED contract (the POST the reference itself makes, the exact headers, the body, the status gate, the `decision`/`permissionDecision` verdict vocabulary, additionalContext injection, the timeout, and every fail-open default) but no Jack surface makes that request yet, so it is a tracked, counted case. PIN CAVEAT, stated plainly: `captured_against_commit` names `reference.lock`'s recorded pin, but the oracle that ran is the installed bundle `2.1.327 (Claude Code)`, which exposes no git sha. The field is the repo's declared pin, not the run's commit; the observed identity is carried in the payload's `captured_against_version`. reference.lock needs a re-pin before grading.",
+  "reason": "Pending because Jack does not RUN a non-command hook kind: `RUNNABLE_HOOK_KINDS = [\"command\"]` in `crates/jack-hooks/src/lib.rs`, so a `type:\"http\"` hook is parsed and never executed. The payload is the full OBSERVED contract (the POST the reference itself makes, the exact headers, the body, the status gate, the `decision`/`permissionDecision` verdict vocabulary, additionalContext injection, the timeout, and every fail-open default) but no Jack surface makes that request yet, so it is a tracked, counted case.",
   "notes": "The load-bearing observed finding for an implementer, and the one most likely to be guessed wrong: the http kind gates on `decision` (the `command` kind's vocabulary: approve|block, with `permissionDecision` also accepted), NOT on `ok` (the prompt/agent kind's vocabulary). A `{\"ok\":false}` body was IGNORED and the action proceeded; a non-2xx status is an ERROR that also fails open regardless of body; `{\"decision\":\"BLOCK\"}` is rejected as an invalid enum value and proceeds. Observed with a local recording server, so the request and the reply are both captured — the payload carries the method, path, default headers, verbatim bodies for two events, and the ~2s timeout behaviour."
 }

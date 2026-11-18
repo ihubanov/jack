@@ -4,10 +4,16 @@
   "pinned_at": "2026-10-04T00:00:00Z",
   "version_string": "1.0.0-local+g77c04285d.20261004",
   "policy": "behavioral-oracle",
+  "method": "bundle-version+sha256",
+  "reference_version": "2.1.327 (Claude Code)",
+  "reference_bundle_sha256": "343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9",
+  "reference_bundle_path": "/home/sniffski/.local/share/claude/versions/2.1.327",
   "note": "Fixtures under conformance/fixtures/ are captured against THIS commit. Jack is graded against it. If claude-local advances, re-capture the fixtures before grading. Sessions RUN this reference and OBSERVE its behavior; they must not READ its source.",
   "re_pin_note": "RE-PINNED 2026-10-04 by jack-spec while capturing issue #1 fixtures: the running reference had advanced past the previous pin. Observed HEAD = 77c04285d2e48c3cc1f7aa08d6bd65918097e9d8 (2026-10-04), and --version embeds +g77c04285d, confirming the running binary is this commit. Prior pin a0e912ac700eb07ab18261efa39f559af19d8a84 (2026-09-30) is now stale; any fixtures captured before 2026-10-04 are against the old commit and need re-capture before Jack is graded. ESCALATED to the Architect — the oracle moved for all sessions.",
+  "identity_note": "RESOLVED 2026-11-18 by jack-spec (supervisor decision). The escalation above is closed by a change of IDENTITY FORM, not by finding a commit. The installed reference bundle 2.1.327 exposes no git sha: `claude --version` prints exactly `2.1.327 (Claude Code)`, and no `+g<sha>` token exists in the binary. A commit sha is therefore no longer OBSERVABLE from the oracle, and continuing to demand one is what forced a capture to write a pin it could not support. The oracle identity is now the VERSION STRING plus the sha256 of the bundle FILE, recorded together — neither half alone identifies a build, since a version string spans many builds and a digest alone does not say what it digests. `method` names the form in force for NEW captures. `commit` is deliberately UNCHANGED at 77c04285… and remains the declared pin for the 70+ fixtures captured from the git-built oracle on 2026-10-04: that form stays VALID (the lint still accepts a bare hex sha) and those fixtures are NOT re-captured. Only fixtures whose true oracle is the 2.1.327 bundle carry the new pair. Re-measure the digest with `sha256sum <reference_bundle_path>` before trusting it; if the bundle advances, both fields move together.",
   "pin_history": [
     { "commit": "a0e912ac700eb07ab18261efa39f559af19d8a84", "pinned_at": "2026-09-30T14:54:23Z" },
-    { "commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8", "pinned_at": "2026-10-04T00:00:00Z" }
+    { "commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8", "pinned_at": "2026-10-04T00:00:00Z" },
+    { "method": "bundle-version+sha256", "reference_version": "2.1.327 (Claude Code)", "reference_bundle_sha256": "343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9", "pinned_at": "2026-11-18T00:00:00Z", "resolves": "the 2026-10-04 escalation — the oracle moved, and the commit-sha identity form is no longer observable from the installed bundle" }
   ]
 }
