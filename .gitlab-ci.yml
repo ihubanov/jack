@@ -1042,6 +1042,31 @@ arm-mrs:
     - bash ops/arm-eligible-mrs.sh --self-test
     - bash ops/arm-eligible-mrs.sh
 
+# Issue-board reconciler (operator ask 2026-11-18). MRs say "Relates to #N", so GitLab never
+# moves or closes an issue; this job recomputes every open issue's state:: label from the MRs on
+# each main push and on the schedule (rules in ops/board-sync.sh). It closes an issue ONLY when a
+# merged MR carries the explicit trailer `Completes #N`. The self-test runs first, so a broken
+# rulebook reds the job instead of silently mislabelling the board.
+board-sync:
+  image: rust:1-bookworm
+  stage: lint
+  interruptible: false
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
+  before_script: []
+  cache: { key: "board-sync", paths: [] }
+  variables:
+    GITLAB_API: "$CI_API_V4_URL"
+  script:
+    - bash ops/board-sync.sh --self-test
+    - |
+      if [ -z "${ARM_MRS_TOKEN:-}" ]; then
+        echo "ERROR: ARM_MRS_TOKEN (masked, api scope) is not set — cannot update the board." >&2
+        exit 1
+      fi
+    - GITLAB_TOKEN="$ARM_MRS_TOKEN" bash ops/board-sync.sh
+
 # M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
 # captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
 # structural fix, generalized). Evidence is committed DELIBERATELY under docs/evidence/ (#106):
