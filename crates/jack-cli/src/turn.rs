@@ -2395,10 +2395,10 @@ async fn prepare(
     // #611 Stage 2: arm the branch-triggered planner split — the settings switch, the graph it
     // reads its frontier from, and the inference it spends.
     //
-    // The journal is the SAME value Stage 3 arms below (a clone of one `Journal`, never a second
-    // `Journal::new`), so the planner reads exactly the graph `TodoWrite` writes. The contiguous
-    // `with_planner_*` / `with_graph_*` block is deliberate: the graph journal is what makes the
-    // planner meaningful, so a reader sees the three arms together.
+    // The journal is the SAME value Stage 3 arms below (one `Journal` cloned per holder, never a
+    // second `Journal::new`), so the planner reads exactly the graph `TodoWrite` writes. The
+    // contiguous `with_planner_*` / `with_graph_*` block is deliberate: the graph journal is what
+    // makes the planner meaningful, so a reader sees the three arms together.
     //
     // Every arm is gated on `JACK_GRAPH_PLANNER`, and the split additionally on a persisted session
     // (no graph on disk ⇒ nothing to plan over), so a default run builds the same `Agent` it built
