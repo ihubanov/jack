@@ -60,6 +60,18 @@
 //! what "done" means, so it has to win an A/B (the Terminal-Bench Flash cell plus a hold-out set
 //! that was not used to diagnose #600) before it becomes the default.
 //!
+//! **#609 §4 — evidence-gated termination (`prove_goal`).** The citation rules above answer *is the
+//! cited call real, successful and current?* They do not answer *is it evidence at all?* — a
+//! successful `Read` of the model's own notes is a valid citation and proves nothing. §4 closes
+//! that: a goal can be closed only by an [`Evidence::Artifact`] (a produced file) or an
+//! [`Evidence::Observation`] whose `confidence` is [`EvidenceConfidence::Observed`] and whose
+//! `source` is one of the four observing sources ([`EvidenceSource::is_observing`]) — a test
+//! runner, the compiler, CI, or an acceptance script. `source = model_assertion` is **never**
+//! acceptable, and a measurement below the goal's own quantitative bar is refused too
+//! ([`Bound`]). [`prove_goal`] is the one entry point: it **composes** [`check_citations`] rather
+//! than replacing or paralleling it, so there is still exactly one done-check and one place a
+//! criterion is judged.
+//!
 //! Everything here is synchronous and pure over its seams — a [`JudgeTransport`] for the axes, a
 //! [`CriteriaDeriver`] for #600's criteria; the agent forks the call onto an OS thread because the
 //! live judge blocks on its own runtime (the same reason [`crate::Agent::record_tier`] forks).
@@ -587,14 +599,297 @@ fn extract_artifacts(text: &str) -> Vec<String> {
 
 // --- #600: the general done-check — criteria from the request, citations checked by code -------
 
+// --- #609 §4: the evidence taxonomy `prove_goal` judges a goal-closing claim against ----------
+
+/// What a goal-closing claim rests on (#609 §4).
+///
+/// Two kinds are admissible and nothing else is: a **produced artifact** (a file the run wrote) or
+/// an **observation** — a measured result carrying whom it was measured *by*. This is deliberately
+/// a closed set of two rather than an open "any tool call", because §4's whole point is that a
+/// claim's *shape* can be checked by code without asking a model's opinion about it.
+///
+/// `PartialEq` only, never `Eq`: an observation may carry a measured [`f64`], and `f64` is not
+/// `Eq`. Nothing in this crate keys an `Evidence` (or a `DerivedCriterion`) in a `HashSet` or sorts
+/// one, so the weaker bound costs no capability.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Evidence {
+    /// Something **proved or produced**: a committed diff, a green build, a passing acceptance
+    /// script, a written file. Section §2's node kind of the same name.
+    Artifact {
+        /// What was produced, in the run's own words (a path, a diff summary).
+        what: String,
+        /// The [`ToolCall::id`] that produced it.
+        id: usize,
+    },
+    /// A **measured** result: build output, test result, command exit, file read. Section §2's node
+    /// kind of the same name. Admissible only when [`Self::qualifies`] says so.
+    Observation {
+        /// What was measured, in the run's own words.
+        what: String,
+        /// The [`ToolCall::id`] the observation came from.
+        id: usize,
+        /// How strongly the observer vouches for it (§4: `observed` only).
+        confidence: EvidenceConfidence,
+        /// Who did the observing (§4: never [`EvidenceSource::ModelAssertion`]).
+        source: EvidenceSource,
+        /// The number read **against the goal's own bar**, when the goal states one. `None` means
+        /// the claim is qualitative ("the suite is green"), which is admissible on the observer's
+        /// word alone.
+        measured: Option<Measurement>,
+    },
+}
+
+/// A quantitative goal's bar **and** the number actually read (#609 §4).
+///
+/// The two ride together on purpose: a bound with no reading cannot be checked, and a reading with
+/// no bound has nothing to be below. Keeping them in one value is what makes "a goal cannot be
+/// stamped below a measured threshold" a property of the type rather than a rule a caller has to
+/// remember to apply.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measurement {
+    /// The bar the goal states.
+    pub bound: Bound,
+    /// The number the observer actually reported.
+    pub reported: f64,
+}
+
+/// How strongly an observation's observer vouches for it (#609 §4).
+///
+/// The RFC names `observed` as the bar and `model_assertion` as the disallowed source; a third,
+/// weaker rung is included so a claim the model merely *inferred* has a name that is not
+/// `observed` — otherwise an inferred claim would have to masquerade as a measured one to be
+/// representable, and [`Self::Observed`] would stop meaning anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceConfidence {
+    /// Something actually ran and its result was read. The only admissible confidence.
+    Observed,
+    /// The model reasoned to it from something else it saw; nothing new was executed.
+    Inferred,
+}
+
+/// Who produced an observation (#609 §4).
+///
+/// Exactly four of these are **observing**: a test runner, the compiler, CI, an acceptance script.
+/// [`Self::ModelAssertion`] is the fifth and is **never** admissible — §4 says so in as many words,
+/// and it is the failure the whole stage exists to kill: the model closing a goal on its own say-so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceSource {
+    /// A test runner executed the suite and reported the result.
+    TestRunner,
+    /// The compiler (or a type checker) built the code and reported the result.
+    Compiler,
+    /// A CI job ran and reported.
+    Ci,
+    /// A task-owned acceptance script ran and reported.
+    AcceptanceScript,
+    /// The model said so. **Never admissible**, at any confidence. This is the false "done" (§1).
+    ModelAssertion,
+}
+
+impl EvidenceSource {
+    /// Whether this source actually **observed** something run, which is the §4 bar.
+    ///
+    /// `false` for [`Self::ModelAssertion`] and only for it: the four observing sources each ran a
+    /// thing and read a result. Written as an exhaustive match rather than an enum discriminant
+    /// test so adding a sixth source forces a decision here instead of silently defaulting to
+    /// "acceptable" — the safe direction for a gate is to have to be told a new source is observing.
+    #[must_use]
+    pub fn is_observing(&self) -> bool {
+        match self {
+            Self::TestRunner | Self::Compiler | Self::Ci | Self::AcceptanceScript => true,
+            Self::ModelAssertion => false,
+        }
+    }
+}
+
+/// A **quantitative** guard on a goal (#609 §4: "keep a quantitative guard where it applies … so a
+/// goal cannot be stamped below a measured threshold").
+///
+/// Two shapes cover the RFC's own examples: `0 failing tests` is [`Self::AtMost`] with
+/// `limit = 0`, and `coverage ≥ N` is [`Self::AtLeast`] with `N` a percentage. The comparison is
+/// deliberately one-way per variant — a bound exists to be *met*, so each variant carries exactly
+/// the direction its own example needs rather than a general operator a caller could invert.
+///
+/// `PartialEq` only, not `Eq`: the value is an [`f64`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bound {
+    /// The measurement must be **at least** this (the unit is the goal's own: `%` for coverage,
+    /// a count for `tests passing`).
+    AtLeast {
+        /// The floor.
+        value: f64,
+    },
+    /// The measurement must be **at most** this — `0 failing tests` is `AtMost { value: 0.0 }`.
+    AtMost {
+        /// The ceiling.
+        value: f64,
+    },
+}
+
+impl Bound {
+    /// Whether `measured` satisfies this bound. A `NaN` measurement never satisfies any bound
+    /// (`f64`'s own comparisons are false for `NaN`, so a file that reported `NaN` fails the gate
+    /// rather than sneaking through): the safe direction for a gate is to refuse.
+    #[must_use]
+    pub fn is_met_by(&self, measured: f64) -> bool {
+        match self {
+            Self::AtLeast { value } => measured >= *value,
+            Self::AtMost { value } => measured <= *value,
+        }
+    }
+
+    /// The human-readable form the refusal quotes, e.g. `at most 0` or `at least 90`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let (words, value) = match self {
+            Self::AtLeast { value } => ("at least", value),
+            Self::AtMost { value } => ("at most", value),
+        };
+        format!("{words} {}", trim_float(*value))
+    }
+}
+
+/// Render a bound's number without a trailing `.0` when it is integral, so a refusal reads
+/// `at most 0` and not `at most 0.0`. Only ever applied to a bound's own value.
+fn trim_float(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+impl Evidence {
+    /// The [`ToolCall::id`] this evidence points at — what [`check_citations`] looks up.
+    #[must_use]
+    pub fn id(&self) -> usize {
+        match self {
+            Self::Artifact { id, .. } | Self::Observation { id, .. } => *id,
+        }
+    }
+
+    /// **The §4 bar, in one place.** Whether this evidence may close a goal.
+    ///
+    /// An artifact always may — §4's first bullet, and an artifact is by construction something the
+    /// run produced rather than something it claimed. An observation may only when it is
+    /// [`EvidenceConfidence::Observed`] **and** its source [`EvidenceSource::is_observing`]; and
+    /// when the goal carries a quantitative bar, only when the bound is actually met. The bound is
+    /// checked here rather than at the call site so a caller cannot forget it — that is the "cannot
+    /// be stamped below a measured threshold" half of §4.
+    #[must_use]
+    pub fn qualifies(&self) -> bool {
+        match self {
+            Self::Artifact { .. } => true,
+            Self::Observation {
+                confidence,
+                source,
+                measured,
+                ..
+            } => {
+                // Both halves of §4's observation rule are required. A source that never observes
+                // cannot be rescued by a measured threshold below it.
+                if *confidence != EvidenceConfidence::Observed || !source.is_observing() {
+                    return false;
+                }
+                // `Some` means the goal states a bar, so the reading must meet it. A `NaN` reading
+                // fails every bound (`f64` comparison is false for `NaN`), which is the safe
+                // direction for a gate.
+                measured.is_none_or(|measurement| measurement.bound.is_met_by(measurement.reported))
+            }
+        }
+    }
+
+    /// Why this evidence does not qualify, when it does not — the refusal's own clause.
+    ///
+    /// `None` when the evidence does qualify. Split out from [`Self::qualifies`] so the refusal can
+    /// name the *specific* bar that failed (wrong source vs. below threshold) rather than a generic
+    /// "not acceptable": a model reads this as its correction instruction, and "the model's own
+    /// say-so is not evidence" says something very different from "coverage was 71%, below 90%".
+    #[must_use]
+    pub fn disqualification(&self) -> Option<String> {
+        if self.qualifies() {
+            return None;
+        }
+        let Self::Observation {
+            source, measured, ..
+        } = self
+        else {
+            // An artifact that fails `qualifies` cannot exist today (`Artifact` is unconditionally
+            // admissible); this arm keeps the method total rather than panicking on a future change.
+            return Some("it is not evidence of a produced result".to_string());
+        };
+        if !source.is_observing() {
+            return Some(format!(
+                "its source is the model's own assertion ({source:?}), and a model assertion is \
+                 never evidence of a measured result"
+            ));
+        }
+        match measured {
+            Some(measurement) => Some(format!(
+                "it was measured at {}, which is below the goal's bar of {}",
+                trim_float(measurement.reported),
+                measurement.bound.describe()
+            )),
+            // Observed + observing + no bar ⇒ qualifies, so this arm is unreachable today; it keeps
+            // the match exhaustive and the message honest if a confidence rung is added.
+            None => Some("it was not observed to a measured result".to_string()),
+        }
+    }
+
+    /// The plain-English name of what this evidence is, for a refusal that has to distinguish
+    /// "nothing was produced" from "something was observed by the wrong observer".
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Artifact { .. } => "artifact",
+            Self::Observation { .. } => "observation",
+        }
+    }
+}
+
 /// One acceptance criterion the deriver recovered from the original request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `PartialEq` only (not `Eq`) because [`Self::claim`] may carry a measured [`f64`]. Nothing in this
+/// crate keys a criterion or sorts one, so the weaker bound costs no capability.
+#[derive(Debug, Clone, PartialEq)]
 pub struct DerivedCriterion {
     /// The criterion in the deriver's own words, e.g. `hello.html is served over HTTP on :8080`.
     pub text: String,
     /// The [`ToolCall::id`] whose output shows the criterion holds, or `None` when the deriver
     /// found nothing in the log that shows it.
     pub evidence: Option<usize>,
+    /// **#609 §4**: what the goal-closing claim rests on, when the deriver classified it.
+    ///
+    /// `None` is the pre-#609 shape — a bare citation with no evidence kind — and it keeps the
+    /// #600 citation rules as the whole verdict, so every existing caller and test is unchanged and
+    /// the gate is inert until a deriver says what its evidence *is*. `Some` means the claim was
+    /// classified, and then [`prove_goal`] holds it to §4's bar as well.
+    pub claim: Option<Evidence>,
+}
+
+impl DerivedCriterion {
+    /// A criterion citing `evidence` with no evidence kind — the pre-#609 shape.
+    ///
+    /// Kept as a constructor so the many existing call sites read the same and so "no claim
+    /// classified" is a name rather than a bare `None` whose meaning a later reader has to infer.
+    #[must_use]
+    pub fn citing(text: impl Into<String>, evidence: Option<usize>) -> Self {
+        Self {
+            text: text.into(),
+            evidence,
+            claim: None,
+        }
+    }
+
+    /// A criterion whose claim rests on `claim` — the #609 shape, held to §4's bar.
+    #[must_use]
+    pub fn claiming(text: impl Into<String>, claim: Evidence) -> Self {
+        Self {
+            text: text.into(),
+            evidence: Some(claim.id()),
+            claim: Some(claim),
+        }
+    }
 }
 
 /// The character cap on one derived criterion's text.
@@ -666,6 +961,18 @@ pub enum Unverified {
         /// The cited id.
         id: usize,
     },
+    /// **#609 §4**: the claim's evidence does not meet the bar — it is not an artifact, or it is an
+    /// observation by a source that never observed the thing (a model assertion), or it was
+    /// measured below the goal's own threshold. The citation may be perfectly real, successful and
+    /// current and still fail here: a successful `Read` of the model's own notes is not proof.
+    NotEvidence {
+        /// The criterion's own wording.
+        text: String,
+        /// The cited id.
+        id: usize,
+        /// Why it does not qualify — the specific bar that failed.
+        detail: String,
+    },
 }
 
 impl Unverified {
@@ -676,7 +983,8 @@ impl Unverified {
             Self::NoEvidence { text }
             | Self::Missing { text, .. }
             | Self::Failed { text, .. }
-            | Self::Stale { text, .. } => text,
+            | Self::Stale { text, .. }
+            | Self::NotEvidence { text, .. } => text,
         }
     }
 
@@ -685,9 +993,10 @@ impl Unverified {
     pub fn id(&self) -> Option<usize> {
         match self {
             Self::NoEvidence { .. } => None,
-            Self::Missing { id, .. } | Self::Failed { id, .. } | Self::Stale { id, .. } => {
-                Some(*id)
-            }
+            Self::Missing { id, .. }
+            | Self::Failed { id, .. }
+            | Self::Stale { id, .. }
+            | Self::NotEvidence { id, .. } => Some(*id),
         }
     }
 
@@ -704,6 +1013,7 @@ impl Unverified {
             Self::Stale { id, .. } => {
                 format!("the cited call #{id} ran before the run's last change")
             }
+            Self::NotEvidence { detail, .. } => detail.clone(),
         }
     }
 }
@@ -771,6 +1081,128 @@ pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec
 
 /// The number of unverified criteria the steer renders before it summarizes the rest.
 pub const UNVERIFIED_SHOWN: usize = 4;
+
+// --- #609 §4: `prove_goal` — the evidence gate, COMPOSED onto the #600 done-check --------------
+//
+// This is deliberately not a second done-check. §1 of the RFC names exactly this rot ("two
+// competing done-checks"); so `prove_goal` is a total function that calls `check_citations` and adds
+// §4's bar on top of its verdict. There is still one place a criterion is judged, and the four #600
+// checks (existence, success, freshness, and the execution-evidence pre-checks) still apply.
+
+/// **May this goal be marked met?** (#609 §4 — `prove_goal`.)
+///
+/// Returns the [steer items](Unverified) for every criterion that does **not** meet the bar. Empty
+/// means every criterion is proved, which is the only state in which a goal may be closed. This is
+/// the one entry point the loop calls; [`check_citations`] is its first half rather than a
+/// parallel path, so #600's four rules and #609's evidence bar can never disagree.
+///
+/// The bar is §4's, and it is checked by **code** in this order per criterion:
+///
+/// 1. **[`check_citations`]** — the cited call exists, succeeded, and is not older than the run's
+///    last state-changing change. #600's rules, unchanged and not re-implemented.
+/// 2. **the evidence kind** — when the criterion classified its claim, [`Evidence::qualifies`] must
+///    hold: an [`Evidence::Artifact`], or an [`Evidence::Observation`] that is `observed` **and**
+///    from an observing source. A [`EvidenceSource::ModelAssertion`] is refused here, and so is any
+///    measurement below the goal's own [`Bound`].
+///
+/// A criterion with no classified claim (`claim: None`) is judged by (1) alone — the pre-#609 shape,
+/// which keeps the gate inert for every caller that has not started classifying evidence. A
+/// criterion whose claim cites a **different** call than the one it cites as `evidence` is refused
+/// outright, because two ids for one claim means the claim cannot be checked by code at all.
+#[must_use]
+pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
+    // (1) #600's rules, verbatim — one implementation, called not copied.
+    let mut unverified = check_citations(criteria, calls);
+    // (2) §4's evidence bar, only for the criteria #600 did not already refuse. Re-refusing them
+    // would report two reasons for one defect and make the steer longer than it needs to be.
+    //
+    // "Already refused" is matched on `(text, cited id)` — the same pair `unverified_reason` quotes
+    // to identify an item, and the pair `check_citations` copies straight off the criterion. If two
+    // criteria are identical in both, they are the same claim and refusing both is correct anyway.
+    for criterion in criteria {
+        let refused = unverified
+            .iter()
+            .any(|item| item.text() == criterion.text && item.id() == criterion.evidence);
+        if refused {
+            continue;
+        }
+        let Some(claim) = &criterion.claim else {
+            continue;
+        };
+        // The claim and the citation must be the same call: a claim naming one call while citing
+        // another is not machine-checkable, so it is refused rather than guessed at.
+        if criterion.evidence != Some(claim.id()) {
+            unverified.push(Unverified::NotEvidence {
+                text: criterion.text.clone(),
+                id: claim.id(),
+                detail: format!(
+                    "it names call #{} as its evidence but cites #{:?}, so the claim cannot be \
+                     checked against the run's log",
+                    claim.id(),
+                    criterion.evidence
+                ),
+            });
+            continue;
+        }
+        if let Some(detail) = claim.disqualification() {
+            unverified.push(Unverified::NotEvidence {
+                text: criterion.text.clone(),
+                id: claim.id(),
+                detail: format!("the {} cited cannot close the goal: {detail}", claim.kind()),
+            });
+        }
+    }
+    unverified
+}
+
+/// Whether **every** goal in `criteria` is proved — the `bool` form of [`prove_goal`].
+///
+/// A task auto-completes when its last open goal flips to met (§4), so this is the predicate that
+/// decision reads. Defined in terms of [`prove_goal`] rather than re-deriving anything, so the
+/// two can never answer differently.
+#[must_use]
+pub fn all_goals_proved(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> bool {
+    prove_goal(criteria, calls).is_empty()
+}
+
+/// The refusal line for a goal-close that §4 does not allow — the correction instruction the loop
+/// hands back, and the sentence the visible report shows.
+///
+/// Deliberately a *different* wording from [`unverified_reason`]: that one asks the model to check
+/// the criterion, which is right when the work was simply not done. Here the work may be "done" in
+/// the model's head and the problem is that nothing measured it, so the instruction has to say what
+/// would count. It names the four observing sources because the model's next move must be to *run*
+/// one of them.
+#[must_use]
+pub fn prove_goal_refusal(items: &[Unverified]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<String> = items
+        .iter()
+        .take(UNVERIFIED_SHOWN)
+        .map(|item| {
+            format!(
+                "Cannot mark done — {}: {}.",
+                one_line(item.text()),
+                item.explain()
+            )
+        })
+        .collect();
+    if items.len() > UNVERIFIED_SHOWN {
+        lines.push(format!(
+            "...and {} more goals are not proved.",
+            items.len() - UNVERIFIED_SHOWN
+        ));
+    }
+    lines.push(
+        "A goal closes only on a produced artifact, or on an observation by a test runner, the \
+         compiler, CI, or an acceptance script. Your own statement that it is done is not evidence. \
+         Run the check and show its output, then finish."
+            .to_string(),
+    );
+    lines.join("\n")
+}
 
 /// The single bounded steer (and the visible final report) for the criteria that are still
 /// unverified — the note's own wording shape: `Not verified yet: <criterion>. Check it now and show
@@ -1116,12 +1548,19 @@ pub fn derive_context(request: &str, task: &TaskStatement, calls: &[ToolCall]) -
 /// the supplied log** (an invented id is [`Unverified::Missing`], which costs the run a steer), and
 /// **do not invent requirements the request does not imply** (an invented criterion can steer a
 /// run that has already done the task — the over-blocking failure row 4 exists to forbid).
+///
+/// **#609 §4** adds the evidence classification. It asks the model to say what its citation *is*,
+/// and names `model_assertion` as a legitimate answer on purpose: the gate has to be able to REFUSE
+/// that answer, and a model that only has the words `artifact`/`observation` would be pushed to
+/// misdescribe an assertion as one of them — which is the exact failure §4 exists to stop. Telling
+/// it that `model_assertion` is honest-but-not-enough is what makes the refusal instructive.
 pub const DERIVE_INSTRUCTION: &str = "\
 You extract acceptance criteria from a software task. You are given the task's original request and \
 the list of tool calls a run has made, each with an `id`.\n\
 \n\
 Reply with ONE JSON object and nothing else:\n\
-{\"criteria\":[{\"text\":\"...\",\"evidence\":12}]}\n\
+{\"criteria\":[{\"text\":\"...\",\"evidence\":12,\"evidence_kind\":\"observation\",\"confidence\":\
+\"observed\",\"source\":\"test_runner\"}]}\n\
 \n\
 Rules:\n\
 - Each criterion is a check the request implies, in one short line. State the end-state the request \
@@ -1132,6 +1571,15 @@ holds. Use an id ONLY if it appears in the log. Use `null` when no call in the l
 criterion.\n\
 - If the request names a served endpoint or an output artifact, that is a criterion: it counts as \
 met only by a call that actually fetched or produced it.\n\
+- `evidence_kind` says what that call PRODUCED: `artifact` for something written or committed, \
+`observation` for something measured. Omit it only when `evidence` is null.\n\
+- For an `observation`, also give `confidence` (`observed` if something actually ran and its result \
+was read, `inferred` if the call only implies it) and `source`, exactly one of `test_runner`, \
+`compiler`, `ci`, `acceptance_script`, `model_assertion`. Use `model_assertion` when the call shows \
+only your own reasoning or the run's own say-so — it is an honest answer, and a goal cannot close \
+on it.\n\
+- If the criterion carries a numeric bar (\"0 failing tests\", \"coverage >= 90\"), add \
+`measured`: {\"bound\":{\"at_most\":0},\"reported\":<the number the call printed>}.\n\
 - Give at most 8 criteria, most important first. If the request implies none beyond what the log \
 already shows, reply {\"criteria\":[]}.";
 
@@ -1158,9 +1606,15 @@ pub fn parse_derived(reply: &str) -> Option<Vec<DerivedCriterion>> {
             if text.is_empty() {
                 return None;
             }
+            let evidence = item.get("evidence").and_then(citation_id);
             Some(DerivedCriterion {
                 text: one_line(text),
-                evidence: item.get("evidence").and_then(citation_id),
+                evidence,
+                // #609: a reply that also says WHAT its evidence is gets classified. A reply that
+                // does not (today's prompt) stays `None`, which `prove_goal` judges by the #600
+                // citation rules alone — so adding this cannot refuse a claim the deriver never
+                // made.
+                claim: evidence.and_then(|id| parse_claim(item, id, text)),
             })
         })
         .take(MAX_CRITERIA)
@@ -1176,6 +1630,66 @@ fn citation_id(value: &Value) -> Option<usize> {
         Value::String(text) => text.trim().parse::<usize>().ok(),
         _ => None,
     }
+}
+
+/// **#609**: read a criterion's own classification of what its evidence IS, from the same JSON item.
+///
+/// Tolerant on purpose, and **fail-closed in the gate's favour is not needed here** — an unreadable
+/// or absent classification answers `None`, which leaves the criterion judged by the #600 citation
+/// rules exactly as before. That asymmetry is deliberate: misreading a reply must never *invent* a
+/// claim kind, because an invented [`Evidence::Artifact`] would wave a goal through, while `None`
+/// only means "this reply did not classify", which is the pre-#609 status quo.
+///
+/// The one refusal that *must* survive is `model_assertion`: it is parsed rather than rejected so
+/// the gate can refuse it **by name** and quote the specific bar, instead of the model learning only
+/// that something was wrong.
+fn parse_claim(item: &Value, id: usize, text: &str) -> Option<Evidence> {
+    let what = one_line(text);
+    match item.get("evidence_kind").and_then(Value::as_str)?.trim() {
+        "artifact" => Some(Evidence::Artifact { what, id }),
+        "observation" => Some(Evidence::Observation {
+            what,
+            id,
+            confidence: match item.get("confidence").and_then(Value::as_str)?.trim() {
+                "observed" => EvidenceConfidence::Observed,
+                "inferred" => EvidenceConfidence::Inferred,
+                _ => return None,
+            },
+            source: match item.get("source").and_then(Value::as_str)?.trim() {
+                "test_runner" => EvidenceSource::TestRunner,
+                "compiler" => EvidenceSource::Compiler,
+                "ci" => EvidenceSource::Ci,
+                "acceptance_script" => EvidenceSource::AcceptanceScript,
+                "model_assertion" => EvidenceSource::ModelAssertion,
+                _ => return None,
+            },
+            measured: item.get("measured").and_then(parse_measurement),
+        }),
+        // An unrecognised kind is "no classification", not "an artifact".
+        _ => None,
+    }
+}
+
+/// Read a `{"bound":{"at_least"|"at_most":N},"reported":N}` measurement. Any missing or non-finite
+/// part is `None`, i.e. the claim states no quantitative bar — which cannot make a bad measurement
+/// look good, because the gate then asks only for `observed` + an observing source.
+fn parse_measurement(value: &Value) -> Option<Measurement> {
+    let number = |v: &Value| v.as_f64().filter(|n| n.is_finite());
+    let bound = value.get("bound")?;
+    // `at_least` is tried first: a goal that says both is read as its floor, which is the
+    // stricter of the two, so a malformed reply cannot lower the bar it is measured against.
+    let (bound, _) = match (
+        bound.get("at_least").and_then(number),
+        bound.get("at_most").and_then(number),
+    ) {
+        (Some(at_least), _) => (Bound::AtLeast { value: at_least }, ()),
+        (None, Some(at_most)) => (Bound::AtMost { value: at_most }, ()),
+        (None, None) => return None,
+    };
+    Some(Measurement {
+        bound,
+        reported: value.get("reported").and_then(number)?,
+    })
 }
 
 /// The balanced `{…}` spans in `text`, in order of appearance.
@@ -2092,10 +2606,7 @@ mod tests {
     }
 
     fn citing(text: &str, evidence: Option<usize>) -> DerivedCriterion {
-        DerivedCriterion {
-            text: text.to_string(),
-            evidence,
-        }
+        DerivedCriterion::citing(text, evidence)
     }
 
     #[test]
@@ -2263,6 +2774,278 @@ mod tests {
     }
 
     #[test]
+    fn a_model_assertion_never_closes_a_goal() {
+        // **#609 Stage 0, the heart of it.** The claim cites a call that is real, successful and
+        // fresh — #600 accepts ALL THREE and would wave this through. What it is not, is evidence:
+        // the source is the model's own say-so. So `prove_goal` refuses it by name.
+        let calls = vec![
+            ToolCall::new("Bash", false, "tests pass").with_effect(0, false),
+            ToolCall::new("Bash", false, "the parser fix is correct").with_effect(1, false),
+        ];
+        let criterion = DerivedCriterion::claiming(
+            "the parser bug is fixed",
+            Evidence::Observation {
+                what: "the parser bug is fixed".into(),
+                id: 1,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::ModelAssertion,
+                measured: None,
+            },
+        );
+        // #600 alone: the citation is valid, so nothing is unverified. This is the state that
+        // existed BEFORE Stage 0 and let the false "done" through — the test proves the gate is
+        // doing work, not merely agreeing with the old code.
+        assert_eq!(
+            check_citations(std::slice::from_ref(&criterion), &calls),
+            Vec::new(),
+            "the citation itself is real, successful and fresh"
+        );
+        let unverified = prove_goal(std::slice::from_ref(&criterion), &calls);
+        assert_eq!(unverified.len(), 1, "the model assertion is refused");
+        assert!(
+            matches!(unverified[0], Unverified::NotEvidence { .. }),
+            "refused on evidence grounds, not citation grounds: {:?}",
+            unverified[0]
+        );
+        assert!(
+            unverified[0].explain().contains("model's own assertion"),
+            "the refusal names what was wrong: {}",
+            unverified[0].explain()
+        );
+        assert!(
+            !all_goals_proved(std::slice::from_ref(&criterion), &calls),
+            "the goal stays open"
+        );
+    }
+
+    #[test]
+    fn an_observed_observation_by_an_observing_source_closes_a_goal() {
+        // The positive side: the gate must not refuse everything. Each of the four observing
+        // sources is exercised, because §4 names exactly four and a closed set is only correct if
+        // every member of it passes.
+        let calls = vec![ToolCall::new("Bash", false, "tests pass").with_effect(0, false)];
+        for source in [
+            EvidenceSource::TestRunner,
+            EvidenceSource::Compiler,
+            EvidenceSource::Ci,
+            EvidenceSource::AcceptanceScript,
+        ] {
+            let criterion = DerivedCriterion::claiming(
+                "the parser bug is fixed",
+                Evidence::Observation {
+                    what: "the parser bug is fixed".into(),
+                    id: 0,
+                    confidence: EvidenceConfidence::Observed,
+                    source,
+                    measured: None,
+                },
+            );
+            assert!(
+                all_goals_proved(std::slice::from_ref(&criterion), &calls),
+                "{source:?} observed the result and must close the goal"
+            );
+        }
+    }
+
+    #[test]
+    fn an_artifact_closes_a_goal() {
+        // §4's first bullet, and it does not care about a confidence or a source — a produced file
+        // is evidence by having been produced.
+        let calls = vec![ToolCall::new("Write", false, "ok").with_effect(0, true)];
+        let criterion = DerivedCriterion::claiming(
+            "results.csv was written",
+            Evidence::Artifact {
+                what: "results.csv".into(),
+                id: 0,
+            },
+        );
+        assert!(all_goals_proved(std::slice::from_ref(&criterion), &calls));
+
+        // And a claimed artifact whose call FAILED is still refused — evidence of the right KIND
+        // does not rescue evidence of a call that did not work. That is #600's rule and `prove_goal`
+        // composes it rather than overriding it.
+        let failed = vec![ToolCall::new("Write", true, "permission denied").with_effect(0, true)];
+        let unverified = prove_goal(std::slice::from_ref(&criterion), &failed);
+        assert!(
+            matches!(unverified[0], Unverified::Failed { .. }),
+            "{unverified:?}"
+        );
+    }
+
+    #[test]
+    fn an_inferred_observation_does_not_close_a_goal() {
+        // A source that did observe once is not enough on its own: §4 requires `confidence =
+        // observed`. Inferring from a test run what a different goal must be true is not observing
+        // THAT goal, and the gate says so rather than treating any test-runner citation as a pass.
+        let calls = vec![ToolCall::new("Bash", false, "tests pass").with_effect(0, false)];
+        let criterion = DerivedCriterion::claiming(
+            "the API is backwards compatible",
+            Evidence::Observation {
+                what: "the API is backwards compatible".into(),
+                id: 0,
+                confidence: EvidenceConfidence::Inferred,
+                source: EvidenceSource::TestRunner,
+                measured: None,
+            },
+        );
+        assert!(!all_goals_proved(std::slice::from_ref(&criterion), &calls));
+    }
+
+    #[test]
+    fn a_goal_cannot_be_stamped_below_its_measured_threshold() {
+        // §4's quantitative guard, both directions. The call is real, successful, fresh and from an
+        // observing source — the ONLY thing wrong is the number.
+        let calls = vec![ToolCall::new("Bash", false, "12 passed; 3 failed").with_effect(0, false)];
+        let failing = DerivedCriterion::claiming(
+            "0 tests fail",
+            Evidence::Observation {
+                what: "0 tests fail".into(),
+                id: 0,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::TestRunner,
+                measured: Some(Measurement {
+                    bound: Bound::AtMost { value: 0.0 },
+                    reported: 3.0,
+                }),
+            },
+        );
+        let unverified = prove_goal(std::slice::from_ref(&failing), &calls);
+        assert_eq!(unverified.len(), 1, "3 failing tests is below a bar of 0");
+        assert!(
+            unverified[0].explain().contains("at most 0"),
+            "the refusal quotes the bar it missed: {}",
+            unverified[0].explain()
+        );
+        assert!(
+            unverified[0].explain().contains("below the goal's bar"),
+            "and says the measurement fell short: {}",
+            unverified[0].explain()
+        );
+
+        // The same goal with a measurement that MEETS the bar closes, so the guard blocks only the
+        // shortfall and not the goal.
+        let passing = DerivedCriterion::claiming(
+            "0 tests fail",
+            Evidence::Observation {
+                what: "0 tests fail".into(),
+                id: 0,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::TestRunner,
+                measured: Some(Measurement {
+                    bound: Bound::AtMost { value: 0.0 },
+                    reported: 0.0,
+                }),
+            },
+        );
+        assert!(all_goals_proved(std::slice::from_ref(&passing), &calls));
+
+        // `coverage ≥ N` is the other direction, and the example §4 names.
+        let coverage = |reported: f64| {
+            DerivedCriterion::claiming(
+                "coverage is at least 90%",
+                Evidence::Observation {
+                    what: "coverage is at least 90%".into(),
+                    id: 0,
+                    confidence: EvidenceConfidence::Observed,
+                    source: EvidenceSource::Ci,
+                    measured: Some(Measurement {
+                        bound: Bound::AtLeast { value: 90.0 },
+                        reported,
+                    }),
+                },
+            )
+        };
+        assert!(!all_goals_proved(
+            std::slice::from_ref(&coverage(89.9)),
+            &calls
+        ));
+        assert!(all_goals_proved(
+            std::slice::from_ref(&coverage(90.0)),
+            &calls
+        ));
+        assert!(all_goals_proved(
+            std::slice::from_ref(&coverage(93.5)),
+            &calls
+        ));
+    }
+
+    #[test]
+    fn an_unclassified_criterion_keeps_the_600_verdict_unchanged() {
+        // Backwards compatibility, and the reason Stage 0 can ship flag-off safely: a deriver that
+        // has not started classifying evidence produces `claim: None`, and the gate is inert for
+        // it. The #600 verdict is the whole answer, exactly as before.
+        //
+        // The log is shaped so the two ids differ ONLY in freshness: the `Bash` is a read, the
+        // `Write` is the boundary. Citing the boundary itself is fresh (a call cannot invalidate
+        // itself); citing the read before it is stale. If the ids were the other way round this row
+        // would pass for the wrong reason.
+        let calls = vec![
+            ToolCall::new("Bash", false, "tests pass").with_effect(0, false),
+            ToolCall::new("Write", false, "ok").with_effect(1, true),
+        ];
+        let good = citing("tests pass", Some(1));
+        let bad = citing("tests pass", Some(0));
+        assert_eq!(prove_goal(std::slice::from_ref(&good), &calls), Vec::new());
+        assert_eq!(
+            prove_goal(std::slice::from_ref(&bad), &calls).len(),
+            1,
+            "an unclassified criterion is still held to #600's freshness rule"
+        );
+    }
+
+    #[test]
+    fn a_claim_that_names_one_call_and_cites_another_is_refused() {
+        // Two ids for one claim cannot be checked by code, so it is refused rather than guessed at:
+        // the safe direction for a gate.
+        let calls = vec![
+            ToolCall::new("Bash", false, "tests pass").with_effect(0, false),
+            ToolCall::new("Bash", false, "also fine").with_effect(1, false),
+        ];
+        let mut criterion = DerivedCriterion::claiming(
+            "tests pass",
+            Evidence::Artifact {
+                what: "tests pass".into(),
+                id: 0,
+            },
+        );
+        criterion.evidence = Some(1);
+        let unverified = prove_goal(std::slice::from_ref(&criterion), &calls);
+        assert_eq!(unverified.len(), 1);
+        assert!(
+            matches!(unverified[0], Unverified::NotEvidence { .. }),
+            "a self-contradicting claim is not checkable: {unverified:?}"
+        );
+    }
+
+    #[test]
+    fn the_609_refusal_names_what_would_count() {
+        // The steer is the model's correction instruction, so it has to say what evidence WOULD be
+        // acceptable — not merely that the claim was refused.
+        let items = vec![Unverified::NotEvidence {
+            text: "the parser bug is fixed".into(),
+            id: 3,
+            detail: "the observation cited cannot close the goal: its source is the model's own \
+                     assertion (ModelAssertion), and a model assertion is never evidence"
+                .into(),
+        }];
+        let refusal = prove_goal_refusal(&items);
+        assert!(refusal.contains("the parser bug is fixed"));
+        assert!(
+            refusal.contains("test runner, the compiler, CI, or an acceptance script"),
+            "it names the four observing sources: {refusal}"
+        );
+        assert!(
+            refusal.contains("Your own statement that it is done is not evidence"),
+            "it says the model's own word does not count: {refusal}"
+        );
+        assert_eq!(
+            prove_goal_refusal(&[]),
+            "",
+            "nothing to refuse renders empty"
+        );
+    }
+
+    #[test]
     fn a_report_names_why_each_criterion_is_unverified() {
         // The final report must distinguish "never tried" from "tried and failed" from "older than
         // the last change" — a silent or undifferentiated report is the outcome #600 forbids.
@@ -2396,14 +3179,8 @@ mod tests {
         assert_eq!(
             criteria,
             vec![
-                DerivedCriterion {
-                    text: "hello.html is served on :8080".to_string(),
-                    evidence: Some(12),
-                },
-                DerivedCriterion {
-                    text: "the sshd config is valid".to_string(),
-                    evidence: None,
-                },
+                DerivedCriterion::citing("hello.html is served on :8080", Some(12)),
+                DerivedCriterion::citing("the sshd config is valid", None),
             ]
         );
     }
@@ -2460,10 +3237,10 @@ mod tests {
         let reply = r#"{"criteria":[{"text":"the body is {\"ok\":true}","evidence":3}]}"#;
         assert_eq!(
             parse_derived(reply),
-            Some(vec![DerivedCriterion {
-                text: "the body is {\"ok\":true}".to_string(),
-                evidence: Some(3),
-            }])
+            Some(vec![DerivedCriterion::citing(
+                "the body is {\"ok\":true}",
+                Some(3)
+            )])
         );
     }
 
@@ -2501,10 +3278,10 @@ mod tests {
 
         assert_eq!(
             criteria,
-            vec![DerivedCriterion {
-                text: "hello.html is served on :8080".to_string(),
-                evidence: Some(0),
-            }],
+            vec![DerivedCriterion::citing(
+                "hello.html is served on :8080",
+                Some(0)
+            )],
             "the reply the model sent is what comes back, citation intact"
         );
 

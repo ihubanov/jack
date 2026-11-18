@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
-    CriteriaDeriver, DerivedCriterion, TaskStatement, ToolCall, AXIS_A_CHECK, AXIS_B_CHECK,
-    AXIS_C_CHECK, CONFIRM_CHECK,
+    CriteriaDeriver, DerivedCriterion, Evidence, EvidenceConfidence, EvidenceSource, TaskStatement,
+    ToolCall, AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK,
 };
 use jack_core::{
     Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, TurnOutcome,
@@ -111,10 +111,7 @@ fn meta_feedback(messages: &[Message]) -> Vec<String> {
 }
 
 fn criterion(text: &str, evidence: Option<usize>) -> DerivedCriterion {
-    DerivedCriterion {
-        text: text.to_string(),
-        evidence,
-    }
+    DerivedCriterion::citing(text, evidence)
 }
 
 // --- the two judges the gate needs, scripted so they never decide any of these rows -----------
@@ -802,6 +799,145 @@ async fn the_check_is_inert_with_its_flag_off() {
     );
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(result.turns, 2, "the claim concluded without a steer");
+}
+
+// --- #609 Stage 0: a model assertion can no longer close a goal ------------------------------
+
+#[tokio::test]
+async fn a_done_that_rests_on_a_model_assertion_is_now_blocked() {
+    // **The Stage 0 regression.** This is the false "done" §1 of #609 describes, driven through
+    // the real loop.
+    //
+    // The run edits the parser and then claims the bug is fixed. Its only "evidence" for that
+    // claim is its own say-so — the criterion cites a real, successful, fresh call (#600 accepts
+    // all three of those), and classifies it honestly as `model_assertion`. Before Stage 0 that
+    // combination closed the goal and the run ended `EndTurn` on an unverified claim; a `claim` with
+    // no evidence bar was a pass. Now the gate refuses it.
+    //
+    // The log is shaped so NOTHING else can block this run, which is what makes the row prove the
+    // §4 gate specifically:
+    //   * two *real actions* (`Edit` + `Bash`), because #600's `too_few_commands` check refuses a
+    //     claim resting on at most one — with only the `Edit` it would have fired first and this
+    //     row would have passed with the evidence gate removed entirely, i.e. vacuously;
+    //   * the last call succeeds, so `terminal_error` cannot fire;
+    //   * the cited call is the newest one, so it is fresh.
+    // Everything #600 checks is satisfied; only "is this evidence?" is not.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("git diff --stat src/parser.rs"),
+            ))
+            .with_script(text_turn("Done — the parser bug is fixed."))
+            // The steer is refused, the model claims done again with the same bare assertion, and
+            // the run is ended by the loop rather than concluding.
+            .with_script(text_turn("Done — the parser bug is fixed.")),
+    );
+    // Both claims classify their evidence as the model's own assertion: the log shows the edit and
+    // the diff, i.e. the *work*, and nothing that MEASURED the fix. It cites call #1 (the `Bash`),
+    // which is real, successful and fresh — so #600 accepts the citation and ONLY the §4 evidence
+    // bar refuses it. Citing a call that is not in the log would make this row pass for the wrong
+    // reason (a `Missing` citation), which is why the id is #1 and not something absent.
+    let assertion = || {
+        DerivedCriterion::claiming(
+            "the parser bug is fixed",
+            Evidence::Observation {
+                what: "the parser bug is fixed".into(),
+                id: 1,
+                confidence: EvidenceConfidence::Observed,
+                source: EvidenceSource::ModelAssertion,
+                measured: None,
+            },
+        )
+    };
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![assertion()]), Some(vec![assertion()])]);
+    let recorder = Recorder::default();
+    let result = agent(provider, deriver.clone(), done_check_settings())
+        .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let steers = steers(&recorder);
+    assert!(
+        !steers.is_empty(),
+        "the model-assertion close is REFUSED: {steers:?}"
+    );
+    assert!(
+        steers[0].contains("the parser bug is fixed"),
+        "the steer quotes the goal it will not close: {}",
+        steers[0]
+    );
+    assert!(
+        steers[0].contains("acceptance script"),
+        "the steer names the four sources that WOULD count: {}",
+        steers[0]
+    );
+    assert!(
+        !steers[0].contains("Not verified yet"),
+        "this is the §4 refusal, not the #600 steer — the model has to RUN a check, not do more \
+         of the task: {}",
+        steers[0]
+    );
+    assert_ne!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the run must NOT conclude on an unmeasured claim (got {:?})",
+        result.outcome
+    );
+    assert_eq!(
+        deriver.asked(),
+        2,
+        "re-asked after the refusal, so a satisfied criterion could still clear"
+    );
+}
+
+#[tokio::test]
+async fn a_done_that_rests_on_a_test_runner_observation_still_closes() {
+    // **The positive control for the row above.** Same task, same call log, same fresh citation —
+    // the only difference is that the evidence was MEASURED by a test runner instead of asserted.
+    // Without this row, `a_done_that_rests_on_a_model_assertion_is_now_blocked` would also pass if
+    // the gate simply refused everything, so the pair is what pins the gate's direction.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("cargo test -p parser 2>&1 | tail -5"),
+            ))
+            .with_script(text_turn(
+                "Done — the parser bug is fixed; the suite is green.",
+            )),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![DerivedCriterion::claiming(
+        "the parser bug is fixed",
+        Evidence::Observation {
+            what: "the parser bug is fixed".into(),
+            id: 1,
+            confidence: EvidenceConfidence::Observed,
+            source: EvidenceSource::TestRunner,
+            measured: None,
+        },
+    )])]);
+    let recorder = Recorder::default();
+    let result = agent(provider, deriver, done_check_settings())
+        .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let steers = steers(&recorder);
+    assert!(
+        steers.is_empty(),
+        "an observed test-runner result closes the goal, so nothing steers: {steers:?}"
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the measured claim concludes"
+    );
+    assert_eq!(result.turns, 3, "no steer, so no correction turn");
 }
 
 // --- the axes CONST the rows reference are the live ones ------------------------------------
