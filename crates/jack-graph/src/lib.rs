@@ -9,7 +9,8 @@
 //!
 //! ## Why a journal and not a rewritten document
 //!
-//! [`session`](crate::session) already carries the durability contract this needs: append,
+//! `Session::write_line` in `jack-core`'s `session` module (the sole writer of the session
+//! transcript) already carries the durability contract this needs: append,
 //! `flush`, `sync_data` **before the call returns** (`Session::write_line`). A journal can be
 //! appended to with the same discipline, and a torn write can cost only the final line, because
 //! replaying the records in file order reproduces the state exactly. There is no rewrite path

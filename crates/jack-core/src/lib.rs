@@ -58,10 +58,10 @@ pub mod deferred;
 // The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
 // agent with. The fold policy itself lives in `jack-dynmem`.
 pub mod dynmem;
-// #610 Stage 1 (#609 §2): the persisted task graph that replaces the in-context TODO — an
-// append-only journal beside the session transcript, its fold, and the findings-driven spawn
-// invariant. MR 1 is the store alone: nothing is wired to it yet, so no behaviour changes.
-pub mod graph;
+// #610 Stage 1 (#609 §2): the persisted task graph now lives in the `jack-graph` crate, so the
+// on-disk format has exactly one definition shared by this crate and `jack-tools` (RFC #609 §4).
+// Core depends on it and imports `jack_graph::{Graph, Journal, ...}` directly — there is no
+// re-export, so a reader looking for the format type finds it in one crate.
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
 // saved, and a wrong-language turn is redone once. The anchor states the language; this enforces it.
 pub mod language_guard;

@@ -38,6 +38,12 @@ publish = false
 # above is what admits new members, so this list stays short.
 jack-config = { path = "crates/jack-config" }
 jack-core = { path = "crates/jack-core" }
+# The persisted task graph (#610, RFC #609 §2/§5): ONE definition of the on-disk journal, the
+# fold and the claim/lease files. A dep-light leaf (serde_json only) precisely so both the crate
+# that produces records (`jack-tools`) and the crate that consumes them (`jack-core`) can name
+# the same types instead of two structs that happen to agree. One-way: jack-graph knows nothing
+# about agents, tools or turns.
+jack-graph = { path = "crates/jack-graph" }
 jack-mcp = { path = "crates/jack-mcp" }
 jack-peer = { path = "crates/jack-peer" }
 jack-perm = { path = "crates/jack-perm" }
