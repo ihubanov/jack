@@ -446,17 +446,23 @@ async fn evidence_that_predates_the_last_edit_is_continued() {
 async fn a_coding_task_needs_a_test_run_after_the_last_edit() {
     // No endpoint, no artifact — the case the regex extractor cannot see at all. The run edits the
     // parser and claims done without ever running the suite.
+    // #600: the run reads the file before editing it. That is ordinary work AND it matters here —
+    // the four execution-evidence pre-checks run ahead of the criteria gate, and a log holding a
+    // single `Edit` is refused by check (4) before this row's own criterion could ever be scored.
+    // Two real actions clears it, so the row still pins the criterion gate it was written for.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(text_turn("Done — the parser bug is fixed."))
-            // The steer lands and it runs the suite (call 1).
+            // The steer lands and it runs the suite (call 2).
             .with_script(tool_turn("c2", "Bash", bash("cargo test -p jack-core")))
             .with_script(text_turn("The suite passes.")),
     );
     let deriver = ScriptedDeriver::scripted(vec![
         Some(vec![criterion("the tests pass", None)]),
-        Some(vec![criterion("the tests pass", Some(1))]),
+        // Call 2 is the suite run — the id shifted by one when the leading read was added.
+        Some(vec![criterion("the tests pass", Some(2))]),
     ]);
     let recorder = Recorder::default();
     let result = agent(provider, deriver, done_check_settings())
@@ -541,9 +547,13 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
     // The shape it pins is `agent.rs:4047-4086`: the first block sets `blocked_once = true` and
     // continues; the second returns `TurnOutcome::StopGatePrevented` with `verified: false` after
     // recording `stop_gate_verdict(axis, "prevented", score, reason)`. The bound is ONE steer, never
-    // a loop — so a text-only run has exactly three model calls and then ends.
+    // a loop — so this run has exactly four model calls and then ends (read, edit, claim, claim).
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
+            // #600: read before edit, for the same reason as row 3 — a single-`Edit` log is refused
+            // by the execution-evidence check (4) ahead of the criteria gate, and this row is about
+            // the gate's BOUND, so it has to reach the gate. Two real actions clears check (4).
+            .with_script(tool_turn("c0", "Bash", bash("cat src/parser.rs")))
             .with_script(tool_turn("c1", "Edit", edit("src/parser.rs")))
             .with_script(text_turn("Done — the parser bug is fixed."))
             // The steer lands, and the model claims done AGAIN without running the suite.
@@ -595,12 +605,12 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
     );
     assert_eq!(
         provider.requests().len(),
-        3,
-        "one call for the work, one for the claim, one for the claim after the steer"
+        4,
+        "read, edit, claim, claim after the steer"
     );
     assert_eq!(
-        result.turns, 3,
-        "the loop asked three times and then stopped"
+        result.turns, 4,
+        "the loop asked four times and then stopped"
     );
 
     // The bound is REPORTED: the observer carries a `prevented` verdict on the done-check's axis,
