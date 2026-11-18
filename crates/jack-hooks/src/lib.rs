@@ -1160,8 +1160,19 @@ mod tests {
             ],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({"tool_name": "Bash"}), &dir);
+        // Only the `command` entry is this runner's to report. `prompt` is a *runnable* kind
+        // ([`RUNNABLE_HOOK_KINDS`]) dispatched by its own runner — `emit_with` reports it through
+        // [`prompt::skipped_in_emit`] and `decide_with` actually runs it — so this helper leaves it
+        // alone instead of attaching a second, false outcome to it. Before `prompt` was runnable it
+        // fell through to the `Skipped` arm here, which is what the old assertion counted.
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "a prompt hook belongs to its own runner, not this one: {outcomes:?}"
+        );
+        // The commandless `command` entry IS ours, and an entry with no `command` can never run —
+        // so it must be reported as skipped rather than silently ignored.
         assert!(matches!(outcomes[0], HookOutcome::Skipped { .. }));
-        assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
     }
 
     /// #572 §5: a hook that can never run must be REPORTED, not merely skipped.
