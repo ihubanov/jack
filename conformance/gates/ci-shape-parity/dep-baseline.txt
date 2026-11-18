@@ -75,6 +75,10 @@ msrv-floor jack-config
 msrv-floor jack-context
 msrv-floor jack-core
 msrv-floor jack-dynmem
+# #610's new crate enters the SAME already-baselined class as the other 18: msrv-floor's MR arm
+# is `.msrv-inputs` (declaration files only) by the #309 cost decision, so no crate SOURCE can
+# trigger it. Not new silent debt — the 19th crate under one recorded policy (#602).
+msrv-floor jack-graph
 msrv-floor jack-herdr
 msrv-floor jack-hooks
 msrv-floor jack-mcp
