@@ -661,6 +661,7 @@ worktree-gc-live:
   cache: { key: "worktree-gc-live", paths: [] }
   rules:
     - changes:
+        - "crates/jack-graph/**/*"
         - "crates/jack-cli/**/*"
         - "conformance/gates/worktree-gc/**/*"
         - "docs/spec/agents/worktree-gc.md"
@@ -1144,6 +1145,7 @@ peer-gate-two-jack:
   stage: test
   rules:
     - changes:
+        - "crates/jack-graph/**/*"
         - "ops/m6_peer_gate.py"
         - "ops/m6-peer-gate.sh"
         - "crates/jack-cli/src/peer.rs"
@@ -2069,8 +2071,8 @@ feature-live-transport:
     # with NO feature-live-transport job at all — which is how #596 merged green while
     # breaking the three background-relay tests. A gate that does not run cannot fail.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
-    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
+      changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "crates/jack-dynmem/**/*", "crates/jack-core/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
@@ -2133,7 +2135,7 @@ squire-stub-gate:
     # stdio MCP transport, which lives there: a change to that transport can break every arm here
     # without touching `jack-cli`. Without the path, a dead-child regression in the transport — the
     # #309 hang this row was narrowed to expose — would go ungraded by the only job that watches it.
-    - changes: ["crates/jack-cli/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-cli/**/*", "crates/jack-mcp/**/*", "conformance/tools/squire_stub_server.py", ".gitlab-ci.yml"]
   script:
     - python3 --version
     # The stub is the instrument; a syntax error in it would make the call arm fail for a reason
@@ -2159,7 +2161,7 @@ first-set-gate:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
   script:
     - bash ops/first-set-gate.sh --self-test
     - cargo build -p jack-cli --features live-transport
@@ -2292,7 +2294,7 @@ feature-tui:
   rules:
     # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
     # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
-    - changes: ["crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
+    - changes: ["crates/jack-graph/**/*", "crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
@@ -2555,6 +2557,7 @@ tui-parity:
   needs: []
   rules:
     - changes:
+        - "crates/jack-graph/**/*"
         - "crates/jack-tui/**/*"
         - "crates/jack-cli/**/*"
         - "crates/jack-core/**/*"
