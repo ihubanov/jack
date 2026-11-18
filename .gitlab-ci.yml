@@ -1057,6 +1057,8 @@ board-sync:
   # The runner has no direct egress: dial the API through the shared proxy anchor (the same text
   # `publish` runs). `before_script: []` dialled directly and the first fetch failed (job 258094).
   before_script: *egress-proxy-env
+  # Advisory until its first green live run: a board-sync outage must not red main.
+  allow_failure: true
   cache: { key: "board-sync", paths: [] }
   variables:
     GITLAB_API: "$CI_API_V4_URL"
