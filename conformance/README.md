@@ -8,7 +8,7 @@ graded by replaying them. `bash conformance/run.sh` is the CI gate.
 
 ```sh
 bash conformance/run.sh            # validate + replay; exit 0 iff green
-bash conformance/run.sh --list     # list discovered cases and their status
+bash conformance/run.sh --list     # validate + list discovered cases; exit 1 if any is invalid
 bash conformance/run.sh --self-test# prove the runner catches a mismatch
 JACK_BIN=target/debug/jack bash conformance/run.sh   # pin the binary
 ```
@@ -61,12 +61,13 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` \| `wire` (drivers exist for `cli`, `cli-cases`, `tool` and `wire`; `http`/`socket` are **reserved names in `KINDS` with no driver** — no fixture uses them, and an `active` case of either kind is not dispatched as http/socket) |
 | `status` | `active` (executed + compared) \| `pending` (listed, not failed) |
 | `source` | `reference` (clean-room oracle capture) \| `jack-internal` (Jack-surface smoke) |
-| `captured_against_commit` | reference revision (hex sha) for `reference`; required always |
+| `captured_against_commit` | the reference identity, required always. For `source: reference` TWO forms are accepted and enforced: **legacy** — a hex commit sha on its own (7-40 lowercase hex), still valid for every fixture captured while the oracle's `--version` carried a `+g<sha>` stamp; or **bundle** — the version string exactly as `--version` prints it, which REQUIRES the companion `captured_against_bundle_sha256`. A reference manifest with neither form, or with only half the bundle pair, is rejected. Free-form (e.g. `n/a (jack-internal)`) for `jack-internal` |
+| `captured_against_bundle_sha256` | 64 lowercase hex; the sha256 of the reference bundle FILE (`sha256sum <bundle>`). Second half of the bundle identity form, and rejected on its own — see `reference.lock` |
 | `runner` | `{ args, stdin?, env? }` — how to invoke the binary (required when `active`, not used by `wire`) |
-| `expect` | `{ exit_code?, stdout?, stderr? }`; each stream is a `match` (required when `active`) |
-| `wire` | `{ prompt, tool_rounds, tool_name?, tool_args?, read_bytes?, final_text?, timeout_s? }` — `kind: "wire"` runs one `-p` turn against a recording stub gateway and asserts on the captured request bodies (see `fixtures/core/337-current-ask-on-last-request.meta.json`) |
+| `expect` | `{ exit_code?, stdout?, stderr? }`; each stream is a `match` (required when `active`). `kind: "wire"` also reads `current_ask_in_last_request` and `recalled_past_literal` |
+| `wire` | `{ prompt, seed_prompt?, tool_rounds, tool_name?, tool_args?, read_bytes?, context_window?, final_text?, timeout_s? }` — `kind: "wire"` runs one `-p` turn against a recording stub gateway and asserts on the captured request bodies (see `fixtures/core/337-current-ask-on-last-request.meta.json`) |
 | `reason` | why a `pending` case is not yet reproducible (required when `pending`) |
-| `payload` / `notes` | optional, for humans |
+| `payload` / `notes` / `provenance` / `spec` / `workspace` / `setup` | optional, for humans or for the driver named in the table above |
 
 A `match` is `{ "compare": "exact"|"contains"|"regex"|"nonempty"|"json_subset", "value"?: str, "file"?: str }`.
 

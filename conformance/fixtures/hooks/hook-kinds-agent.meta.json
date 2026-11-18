@@ -3,10 +3,11 @@
   "kind": "cli",
   "status": "pending",
   "source": "reference",
-  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_commit": "2.1.327 (Claude Code)",
+  "captured_against_bundle_sha256": "343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9",
   "spec": "docs/spec/hooks/hook-kinds.md §3",
   "payload": "hook-kinds-agent.json",
   "provenance": "docs/provenance/hooks/572-hook-kinds.md",
-  "reason": "Pending because Jack does not RUN a non-command hook kind: `RUNNABLE_HOOK_KINDS = [\"command\"]` in `crates/jack-hooks/src/lib.rs`, so a `type:\"agent\"` hook is parsed and never executed. The payload is the full OBSERVED contract (the 10-tool sub-run, the `StructuredOutput` tool that carries the verdict, the per-event block text, and the fail-open default when no structured output arrives) but no Jack surface produces it yet, so it is a tracked, counted case. PIN CAVEAT, stated plainly: `captured_against_commit` names `reference.lock`'s recorded pin, but the oracle that ran is the installed bundle `2.1.327 (Claude Code)`, which exposes no git sha (`--version` prints the version only; `cc_version=2.1.327.<n>` is a build stamp). The field is therefore the repo's declared pin, not the run's commit; the observed identity is carried in the payload's `captured_against_version`. reference.lock needs a re-pin before grading.",
+  "reason": "Pending because Jack does not RUN a non-command hook kind: `RUNNABLE_HOOK_KINDS = [\"command\"]` in `crates/jack-hooks/src/lib.rs`, so a `type:\"agent\"` hook is parsed and never executed. The payload is the full OBSERVED contract (the 10-tool sub-run, the `StructuredOutput` tool that carries the verdict, the per-event block text, and the fail-open default when no structured output arrives) but no Jack surface produces it yet, so it is a tracked, counted case.",
   "notes": "The load-bearing observed default for an implementer: when the agent sub-run finishes WITHOUT calling `StructuredOutput`, the reference logs `Hooks: Agent hook did not return structured output` and the action PROCEEDS — a missing verdict is allow, not deny. Also pinned: the block text differs from the `prompt` kind (`UserPromptSubmit operation blocked by hook:\\nAgent hook condition was not met: <reason>\\n\\nOriginal prompt: …`), and the agent sub-run carries the reference's generic `<system-reminder>` decorations (date, attribution) in its single user message."
 }
