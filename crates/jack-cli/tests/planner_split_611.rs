@@ -1,0 +1,411 @@
+//! #611 Stage 2: the branch-triggered planner split actually fires in a SHIPPED CLI run.
+//!
+//! The unit tests in `jack-core` arm the seam through `#[cfg(test)]` setters, which proves the loop
+//! honours a planner but says nothing about whether production ever arms one — the exact gap that
+//! made a rerun preflight report the feature "not armed". These tests drive the real binary instead:
+//! a mock gateway scripts every turn, and the ONLY thing under test is whether a planner inference
+//! was actually requested by the running process.
+//!
+//! ## Why the first scripted turn is a TOOL round
+//!
+//! `apply_planner_split` refuses at `turns == 0` **by design**: a steer on the opening request would
+//! become the request itself and hijack the bootstrap chain. A test whose first turn is `EndTurn`
+//! therefore never completes a tool round, never reaches `turns > 0`, and would pass vacuously while
+//! proving nothing. Every arm here opens with a `TodoWrite` call (a tool round) and then observes
+//! the requests that follow.
+//!
+//! ## Why every arm has a NEGATIVE twin
+//!
+//! A gate that never fires is indistinguishable from a gate that fires correctly if the only
+//! assertion is "a planner turn was spent". The negative arms are what pin the discriminator:
+//!
+//! * `a_linear_frontier_spends_no_planner_turn` — the same scripted run with a ONE-item list, so the
+//!   frontier collapses. The planner must not be called, even though it is armed and the graph has a
+//!   seeded goal.
+//! * `without_the_switch_the_run_is_the_linear_one` — `JACK_GRAPH_PLANNER` unset. No planner call
+//!   and no goal node on disk: the default run is byte-identical to the pre-#611 one.
+#![cfg(feature = "live-transport")]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+/// The planner's own system prompt, from `jack_core::planner_spend`. Matching on it is how a test
+/// tells "a planner inference was spent" from "the lead was asked again" — both are POSTs to the
+/// same gateway, and only the system prompt separates them.
+const PLANNER_SYSTEM_MARKER: &str = "You are the planning half of an agent";
+
+/// What the planner replies. Distinctive so a steer in a later request is traceable to it.
+const PLAN_TEXT: &str = "PLAN-611: do the first row before the second";
+
+/// The two items a branching run writes. Two open subtasks off one goal is exactly the split trigger.
+const ITEM_ONE: &str = "PLANNER-611 row one";
+const ITEM_TWO: &str = "PLANNER-611 row two";
+
+/// A plain text turn.
+fn sse_text(reply: &str) -> String {
+    let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// A TOOL round: the model calls `TodoWrite` with the given items and stops on `tool_use`.
+///
+/// This is the shape `apply_planner_split` requires to reach `turns > 0` at all.
+fn todo_turn(items: &[&str]) -> String {
+    let todos: Vec<serde_json::Value> = items
+        .iter()
+        .map(|content| {
+            serde_json::json!({
+                "content": content,
+                "status": "pending",
+                "activeForm": format!("Doing {content}"),
+            })
+        })
+        .collect();
+    let input = serde_json::json!({ "todos": todos }).to_string();
+    let input_json = serde_json::to_string(&input).expect("input is JSON-encodable");
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"todo-a\",\"name\":\"TodoWrite\",\"input\":{{}}}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sock.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..sep]).to_lowercase();
+            let need = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= sep + 4 + need {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    buf
+}
+
+fn respond(sock: &mut std::net::TcpStream, body: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(response.as_bytes());
+    let _ = sock.flush();
+}
+
+/// A loopback gateway that records every request body and answers from a script.
+///
+/// `first` is the opening TOOL round (the `TodoWrite` call that gets the run past `turns == 0`).
+/// Every later request is answered by `later`: a planner request gets a plan, everything else gets
+/// plain text — so the lead cannot loop forever on tool calls, and a planner that IS called returns
+/// something a later request can be checked for.
+fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&bodies);
+    std::thread::spawn(move || {
+        let mut served = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let log = Arc::clone(&log);
+            let first = first.clone();
+            let n = served;
+            served += 1;
+            std::thread::spawn(move || {
+                let raw = read_full_request(&mut sock);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let body = text
+                    .find("\r\n\r\n")
+                    .map(|i| text[i + 4..].to_string())
+                    .unwrap_or_default();
+                // The planner request is answered with the plan; every other request gets an
+                // ordinary end-turn reply so the loop terminates.
+                let reply = if n == 0 {
+                    first
+                } else if body.contains(PLANNER_SYSTEM_MARKER) {
+                    sse_text(PLAN_TEXT)
+                } else {
+                    sse_text("PLANNER-611-ACK")
+                };
+                log.lock().unwrap().push(body);
+                respond(&mut sock, &reply);
+            });
+        }
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+/// A per-test scratch config home, trusted once so the turn is not refused by the workspace gate.
+fn scratch_home(label: &str) -> PathBuf {
+    let home =
+        std::env::temp_dir().join(format!("jack-planner-611-{}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+    home
+}
+
+/// Every `<id>.graph.ndjson` under the scratch home's project dirs.
+fn graph_journals(home: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(dirs) = std::fs::read_dir(home.join("projects")) else {
+        return found;
+    };
+    for entry in dirs.flatten() {
+        let Ok(files) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".graph.ndjson"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Drive one `--print` run over the mocked gateway and return every request body it sent, in order.
+///
+/// `planner` is the value `JACK_GRAPH_PLANNER` gets: `Some("1")` arms the feature, `None` leaves it
+/// unset (the default the shipped binary must keep), and any other value is passed through.
+fn drive(
+    label: &str,
+    items: &[&str],
+    planner: Option<&str>,
+    session_id: &str,
+) -> (Vec<String>, PathBuf) {
+    let home = scratch_home(label);
+    let (base_url, bodies) = serve(todo_turn(items));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
+    command
+        .args([
+            "--print",
+            "PLANNER-611: split the work",
+            "--session-id",
+            session_id,
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-611",
+            // The run must end even if the model keeps calling tools; the assertion is about the
+            // requests already sent.
+            "--max-turns",
+            "6",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        // #445: these scripted stubs have no judge, and the gate's default-on would fail closed.
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home);
+    match planner {
+        Some(value) => {
+            command.env("JACK_GRAPH_PLANNER", value);
+        }
+        None => {
+            command.env_remove("JACK_GRAPH_PLANNER");
+        }
+    }
+    let out = command
+        .output()
+        .expect("run jack --print over the mock gateway");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let rows = bodies.lock().unwrap().clone();
+    assert!(
+        !rows.is_empty(),
+        "the run made no request. status: {:?}\nstderr: {stderr}",
+        out.status
+    );
+    (rows, home)
+}
+
+/// How many planner inferences the run asked for.
+///
+/// This is the measurement, not a proxy: `ModelPlanner` is the only caller of the planner system
+/// prompt, and it is reached exactly once per spent planner turn.
+fn planner_requests(rows: &[String]) -> usize {
+    rows.iter()
+        .filter(|body| body.contains(PLANNER_SYSTEM_MARKER))
+        .count()
+}
+
+/// **The positive arm.** With `JACK_GRAPH_PLANNER=1`, a run whose graph branches spends a real
+/// planner inference — the planner request is on the wire, carries the branchy frontier, and its
+/// plan is folded into the turn that follows.
+#[test]
+fn a_branching_frontier_spends_a_planner_inference() {
+    let (rows, home) = drive(
+        "branch",
+        &[ITEM_ONE, ITEM_TWO],
+        Some("1"),
+        "44444444-4444-4444-8444-444444444444",
+    );
+
+    // The root goal was seeded from the task prompt — without it a frontier has no goals at all and
+    // the trigger can never fire. This is the precondition the caveat turned on, asserted directly.
+    let journals = graph_journals(&home);
+    assert_eq!(journals.len(), 1, "one graph journal: {journals:?}");
+    let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+    assert!(
+        journal_text.contains("\"goal\"") && journal_text.contains("PLANNER-611: split the work"),
+        "the root goal was not seeded from the task prompt; journal: {journal_text}"
+    );
+
+    let spent = planner_requests(&rows);
+    assert_eq!(
+        spent, 1,
+        "exactly one planner inference on a branchy frontier, got {spent}. requests: {rows:?}"
+    );
+
+    // The planner asked about THIS graph: two ready subtasks off the seeded goal.
+    let planner_body = rows
+        .iter()
+        .find(|body| body.contains(PLANNER_SYSTEM_MARKER))
+        .expect("a planner request");
+    assert!(
+        planner_body.contains("ready subtasks in total: 2"),
+        "the planner must see BOTH ready subtasks: {planner_body}"
+    );
+
+    // The plan came back and was folded into a subsequent request as the steer.
+    let steered = rows.iter().any(|body| body.contains(PLAN_TEXT));
+    assert!(
+        steered,
+        "the planner's plan never reached a later request; the inference was spent and discarded: {rows:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// **The negative arm that makes the positive one mean something.** The same scripted run, the same
+/// armed switch, the same seeded goal — but a ONE-item list, so the frontier collapses to a single
+/// ready subtask and §3's collapse rule says the worker inference advances the graph instead.
+#[test]
+fn a_linear_frontier_spends_no_planner_turn() {
+    let (rows, home) = drive(
+        "linear",
+        &[ITEM_ONE],
+        Some("1"),
+        "55555555-5555-4555-8555-555555555555",
+    );
+
+    // The goal IS seeded here too — so the absence of a planner call cannot be explained by an
+    // unseeded graph. That is what isolates the frontier shape as the discriminator.
+    let journals = graph_journals(&home);
+    let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+    assert!(
+        journal_text.contains("\"goal\""),
+        "the linear arm must still have its goal, or this proves nothing; journal: {journal_text}"
+    );
+
+    let spent = planner_requests(&rows);
+    assert_eq!(
+        spent, 0,
+        "a frontier of one ready subtask must not spend a planner turn, got {spent}: {rows:?}"
+    );
+    assert!(
+        rows.len() > 1,
+        "the run must reach at least a second request, else it never got past turns == 0: {rows:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// **The default arm.** With `JACK_GRAPH_PLANNER` unset the run is the pre-#611 one: no planner
+/// inference and — just as important — no goal node written, so an operator who never opted in gets
+/// a byte-identical graph.
+#[test]
+fn without_the_switch_the_run_is_the_linear_one() {
+    let (rows, home) = drive(
+        "off",
+        &[ITEM_ONE, ITEM_TWO],
+        None,
+        "66666666-6666-4666-8666-666666666666",
+    );
+
+    let spent = planner_requests(&rows);
+    assert_eq!(
+        spent, 0,
+        "the switch is unset, so no planner turn: {rows:?}"
+    );
+
+    // The branching list still wrote its subtasks (Stage 1's write-through is unconditional), but
+    // the goal seed is gated on the switch, so the default graph gains no record it did not have.
+    let journals = graph_journals(&home);
+    assert_eq!(journals.len(), 1, "one graph journal: {journals:?}");
+    let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+    assert!(
+        journal_text.contains(ITEM_ONE),
+        "the write-through arms regardless of the planner switch: {journal_text}"
+    );
+    assert!(
+        !journal_text.contains("\"kind\":\"goal\""),
+        "an unset switch must not write a goal node: {journal_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A falsy spelling is OFF, exactly like the other core switches — so an operator who exports
+/// `JACK_GRAPH_PLANNER=0` to pin the linear loop gets it.
+#[test]
+fn a_falsy_switch_is_off() {
+    let (rows, home) = drive(
+        "falsy",
+        &[ITEM_ONE, ITEM_TWO],
+        Some("0"),
+        "77777777-7777-4777-8777-777777777777",
+    );
+    assert_eq!(planner_requests(&rows), 0, "=0 is off: {rows:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}

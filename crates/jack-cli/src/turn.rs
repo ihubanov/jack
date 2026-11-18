@@ -498,6 +498,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // history that was resumed once does not accumulate a copy per resume; an absent/short journal
     // yields nothing, leaving a fresh session byte-identical.
     restore_todos_from_graph(&mut messages, prep.graph_path.as_deref());
+    // #611 Stage 2: anchor the root goal to this run's task prompt. Must precede the `TodoWrite`
+    // write-through — that is what makes the subtask `spawns` edges legal — and must precede the
+    // first turn, so the very first loop iteration already sees a frontier.
+    seed_planner_goal(prep.graph_path.as_deref(), prompt);
     // #304: the `Agent` description is a static pointer; the per-machine agent-type list arrives
     // here, once per session, as a meta `<system-reminder>` turn — so the tool schemas stay
     // cache-stable and a different agent set changes only this reminder. #388d: the `--plugin-dir`
@@ -1237,6 +1241,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         // record from the inbox thread, so persisting it again would duplicate the transcript.
         messages.extend(drain_peer_messages(&peer_inbox));
         let initial_len = messages.len();
+        // #611 Stage 2: seed the root goal from this session's task prompt, exactly as `-p` does.
+        // Idempotent, so a held session that answers several turns seeds once. Best-effort and
+        // gated on `JACK_GRAPH_PLANNER`, so a default held run writes nothing new.
+        seed_planner_goal(prep.graph_path.as_deref(), &text);
         messages.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.clone() }],
@@ -1582,6 +1590,42 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     });
 }
 
+/// #611 Stage 2: seed the session's root `goal` node from its task prompt.
+///
+/// RFC #609 §2 defines the goal as **the task prompt**, and the drivers are the only place that
+/// holds one — `prepare` builds the tools and the agent before any prompt is known, and the
+/// interactive host learns it only when the operator submits. So this is called from the driver,
+/// once, before the session's first turn.
+///
+/// This is what makes the branch trigger reachable at all. `Frontier::of` counts ready subtasks
+/// **per unsatisfied goal**, so a graph with no goal yields `ready_total() == 0`, `branches()` is
+/// false, and `decide` reports `Collapse` forever — the planner would be armed and structurally
+/// unable to fire. Worse, `TodoWrite`'s `write_through` only writes a `spawns` edge when a goal
+/// already exists (jack-tools/src/todo.rs), so without this the subtasks are never even anchored.
+///
+/// No-ops when:
+/// * the run is unpersisted (no journal, nothing to seed),
+/// * `JACK_GRAPH_PLANNER` is off — so a default run writes **nothing** it did not write before,
+///   which is the arming contract this MR is held to,
+/// * the journal already holds a goal (a resumed session — `seed_goal` replays first).
+///
+/// Best-effort: a journal that cannot record its goal leaves the planner declining, and a turn must
+/// never fail over an optional inference.
+pub(crate) fn seed_planner_goal(graph_path: Option<&Path>, prompt: &str) {
+    if !jack_core::planner::PlannerSettings::from_env().planner {
+        return;
+    }
+    let Some(path) = graph_path else {
+        return;
+    };
+    if let Err(err) = jack_graph::Journal::new(path).seed_goal(prompt, 0) {
+        eprintln!(
+            "warning: #611: could not seed the root goal at {}: {err}",
+            path.display()
+        );
+    }
+}
+
 /// Everything a session needs, wired once and reused across its turns.
 struct Prepared {
     agent: Agent,
@@ -1795,13 +1839,19 @@ async fn prepare(
     let mut set = jack_tools::default_set_with_history(file_history.clone());
     // #610 Stage 1 (RFC #609 §2/§5): the persisted task graph. A persisted session mirrors its TODO
     // list into this journal, so a kill no longer costs the plan and a resume reads the list straight
-    // back off disk instead of replaying the transcript. No journal for an unpersisted run: there is
-    // no session id to name the file after, and an in-memory list is already all such a run keeps.
+    // back off disk instead of replaying the transcript.
     //
     // Registered BEFORE the `--disallowed-tools` removal below, so `--disallowed-tools TodoWrite`
     // still wins — the same ordering `Monitor`'s sink relies on.
-    if plan.persist {
-        set.register_with_journal(jack_graph::Journal::new(store.graph_path(&plan.id)));
+    //
+    // The root goal is seeded by the DRIVER, not here: `prepare` has no task prompt (the `-p`
+    // driver holds it, and the interactive host only learns it when the operator submits). See
+    // `seed_planner_goal`, called at the top of each driver.
+    let graph_journal: Option<jack_graph::Journal> = plan
+        .persist
+        .then(|| jack_graph::Journal::new(store.graph_path(&plan.id)));
+    if let Some(journal) = graph_journal.as_ref() {
+        set.register_with_journal(journal.clone());
     }
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
@@ -2287,6 +2337,19 @@ async fn prepare(
         provider.clone(),
         agent_config.model.clone(),
     ));
+    // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
+    // below, and `None` unless `JACK_GRAPH_PLANNER` is truthy. Taking the model here rather than
+    // re-resolving it is what keeps the planner on the session's own model, so a planner turn can
+    // never be charged to a model the session was not configured to run.
+    let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
+        .is_some()
+        && jack_core::planner::PlannerSettings::from_env().planner)
+        .then(|| {
+            Arc::new(jack_core::planner_spend::ModelPlanner::new(
+                provider.clone(),
+                agent_config.model.clone(),
+            )) as Arc<dyn jack_core::planner::PlannerSplit>
+        });
     let agent = Agent::new(
         crate::subagents::shared_provider(provider.clone()),
         agent_config,
@@ -2329,6 +2392,18 @@ async fn prepare(
         verify_settings,
     )
     .with_task_registry(tasks.clone())
+    // #611 Stage 2: arm the branch-triggered planner split — the settings switch, the graph it
+    // reads its frontier from, and the inference it spends.
+    //
+    // The journal is the SAME value Stage 3 arms below (one `Journal` cloned per holder, never a
+    // second `Journal::new`), so the planner reads exactly the graph `TodoWrite` writes. The
+    // contiguous `with_planner_*` / `with_graph_*` block is deliberate: the graph journal is what
+    // makes the planner meaningful, so a reader sees the three arms together.
+    //
+    // Every arm is gated on `JACK_GRAPH_PLANNER`, and the split additionally on a persisted session
+    // (no graph on disk ⇒ nothing to plan over), so a default run builds the same `Agent` it built
+    // before: default settings, no planner, no inference, the linear loop.
+    .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
     // #612 Stage 3: give the agent the SAME journal the `TodoWrite` tool mirrors into (above) and
     // the SAME sub-agent dispatch the `Agent` tool uses, so the worker pool can run a ready
     // subtask as a normal child. Both are armed only for a persisted session: an unpersisted run
@@ -2337,14 +2412,12 @@ async fn prepare(
     // Arming changes nothing by itself — `run_graph_pool` returns immediately unless
     // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is the one that ran
     // before this MR.
-    .with_graph_journal(
-        plan.persist
-            .then(|| jack_graph::Journal::new(store.graph_path(&plan.id))),
-    )
+    .with_graph_journal(graph_journal.clone())
     .with_graph_workers(
         graph_spawner,
         store.graph_path(&plan.id).with_extension("claims"),
     )
+    .with_planner_split(planner_split)
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
     // changes nothing for a run that has not opted in.
     .with_criteria_deriver(Some(criteria_deriver));

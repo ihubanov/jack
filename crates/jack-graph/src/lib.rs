@@ -43,6 +43,14 @@ use std::path::{Path, PathBuf};
 /// reminder is recognised — so a run that resumes twice does not stack two copies.
 pub const RESTORED_TODOS_HEADER: &str = "Your task list, restored from the persisted graph:";
 
+/// The id of the session's root [`NodeKind::Goal`] node.
+///
+/// Fixed rather than derived from the prompt, because every reader addresses the root goal by id:
+/// [`Graph::resumable_todos`] names it, the `Frontier` counts a goal's ready children through it,
+/// `TodoWrite`'s `spawns` edge points at it, and [`Journal::seed_goal`] uses it to stay idempotent
+/// across resumes.
+pub const GOAL_ID: &str = "goal";
+
 use serde_json::{json, Value};
 
 // §5: claiming a subtask — the CAS that sets `running`, the lease that keeps it alive, and the
@@ -664,6 +672,40 @@ impl Journal {
         &self.path
     }
 
+    /// Establish the session's root `goal` node if the journal does not already hold one.
+    ///
+    /// RFC #609 §2 defines a goal as **the task prompt** — the acceptance criterion the run is
+    /// serving. Every other node kind has a writer in the loop (`TodoWrite` mirrors subtasks, a
+    /// graph worker yields observations, a resumed driver reads the list back), but the goal belongs
+    /// to the session, which is the only thing that knows the prompt. Without it a `spawns` edge is
+    /// illegal (see [`Graph::apply`]'s check) and a frontier of subtasks has no goal to count them
+    /// against, so the graph is a pile of unanchored rows and the branch trigger can never fire.
+    ///
+    /// Seeded under the fixed [`GOAL_ID`], which every reader already addresses the root by.
+    ///
+    /// Idempotent — a resumed session replays the goal and appends nothing — so a caller may run
+    /// this on every start without stacking goals. The prompt rides `summary`, the field the
+    /// planner reads to name the goal it is re-planning.
+    ///
+    /// Returns whether a goal was appended (`false` when one was already there).
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError`] from the replay or the append. A caller that cannot record the goal must see
+    /// that rather than run a planner over a rootless graph.
+    pub fn seed_goal(&self, prompt: &str, ts: u64) -> Result<bool, GraphError> {
+        if self.replay()?.nodes().any(|node| node.id == GOAL_ID) {
+            return Ok(false);
+        }
+        self.append(&GraphEvent::Node {
+            id: GOAL_ID.to_string(),
+            kind: NodeKind::Goal,
+            ts,
+            fields: json!({ "summary": prompt }),
+        })?;
+        Ok(true)
+    }
+
     /// Append one record and make it durable **before returning** — the same contract
     /// `Session::write_line` holds, so a kill after this returns cannot lose the record.
     ///
@@ -885,6 +927,62 @@ mod tests {
             "the last committed observation survives"
         );
         assert!(graph.node("o2").is_none(), "the torn record is dropped");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #611: seeding the root goal is what makes a frontier exist at all, and it must be
+    /// idempotent — a resumed session replays the goal it already has.
+    #[test]
+    fn seed_goal_writes_one_root_goal_and_never_a_second() {
+        let dir = scratch("seed");
+        let journal = Journal::new(dir.join("s.graph.jsonl"));
+
+        let first = journal.seed_goal("ship #611", 1).expect("seed");
+        assert!(first, "an empty journal gets its root goal");
+
+        let graph = journal.replay().expect("replay");
+        let goals: Vec<_> = graph.nodes().filter(|n| n.kind == NodeKind::Goal).collect();
+        assert_eq!(goals.len(), 1, "exactly one root goal: {goals:?}");
+        assert_eq!(goals[0].id, GOAL_ID);
+        assert_eq!(
+            goals[0].fields.get("summary").and_then(Value::as_str),
+            Some("ship #611"),
+            "the task prompt is the goal's summary (RFC #609 §2)"
+        );
+
+        // A second call — what every resume makes — appends nothing.
+        let again = journal.seed_goal("ship #611", 2).expect("re-seed");
+        assert!(
+            !again,
+            "a journal that already holds the goal gets no second"
+        );
+        assert_eq!(
+            journal
+                .replay()
+                .expect("replay")
+                .nodes()
+                .filter(|n| n.kind == NodeKind::Goal)
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The seed is what makes `TodoWrite`'s spawn edge legal, so a subtask written after it is
+    /// anchored to the goal rather than left floating.
+    #[test]
+    fn a_subtask_spawned_after_seeding_is_anchored_to_the_goal() {
+        let dir = scratch("anchor");
+        let journal = Journal::new(dir.join("s.graph.jsonl"));
+        journal.seed_goal("ship #611", 1).expect("seed");
+        journal
+            .append(&node("s1", NodeKind::Subtask))
+            .expect("subtask");
+        journal
+            .append(&edge(GOAL_ID, "s1", EdgeKind::Spawns))
+            .expect("the goal anchors the subtask");
+        let graph = journal.replay().expect("replay");
+        assert_eq!(graph.edges().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
