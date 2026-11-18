@@ -108,6 +108,12 @@ def pages(path):
         sep = "&" if "?" in path else "?"
         r = j.gl(f"{path}{sep}per_page=100&page={page}")
         if r is None:
+            # Say WHY (host, HTTP code, curl error; never the token or proxy credentials).
+            d = j.curl(["-m", "25", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                        f"{j.API}/projects/{j.PROJECT}{path}"])
+            print(f"diag: api_host={j.API_HOST} configured={j.API_CONFIGURED} "
+                  f"token_set={bool(j.token())} http={d.stdout.strip()!r} rc={d.returncode} "
+                  f"err={d.stderr.strip()[:200]!r}", file=sys.stderr)
             sys.exit(f"ERROR: fetch failed for {path} — refusing to act on a partial view")
         out += r
         if len(r) < 100:
