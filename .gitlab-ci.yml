@@ -1057,21 +1057,22 @@ board-sync:
   # The runner has no direct egress: dial the API through the shared proxy anchor (the same text
   # `publish` runs). `before_script: []` dialled directly and the first fetch failed (job 258094).
   before_script: *egress-proxy-env
-  # Advisory until its first green live run: a board-sync outage must not red main.
+  # Advisory: a board-sync outage must never red main (the board is bookkeeping, not a gate).
   allow_failure: true
   cache: { key: "board-sync", paths: [] }
   variables:
     GITLAB_API: "$CI_API_V4_URL"
   script:
     - bash ops/board-sync.sh --self-test
-    # The project's api-scope token is the protected+masked `GITLAB_TOKEN` variable (there is no
-    # ARM_MRS_TOKEN on this instance), available on main because main is protected.
+    # `BOARD_SYNC_TOKEN`: a project access token (api scope, Reporter, the least role that can edit
+    # issue labels and close issues), protected + masked. The shared GITLAB_TOKEN can read issues
+    # but every write returned 403 (job 258716), so the board job gets its own bot identity.
     - |
-      if [ -z "${GITLAB_TOKEN:-}" ]; then
-        echo "ERROR: GITLAB_TOKEN (protected, masked, api scope) is not set — cannot update the board." >&2
+      if [ -z "${BOARD_SYNC_TOKEN:-}" ]; then
+        echo "ERROR: BOARD_SYNC_TOKEN (protected, masked, api scope) is not set — cannot update the board." >&2
         exit 1
       fi
-    - bash ops/board-sync.sh
+    - GITLAB_TOKEN="$BOARD_SYNC_TOKEN" bash ops/board-sync.sh
 
 # M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
 # captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
