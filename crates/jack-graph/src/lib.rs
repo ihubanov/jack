@@ -44,6 +44,10 @@ use serde_json::{json, Value};
 // sweep that reclaims what a killed worker left behind. MR 2 of the Stage 1 sequence.
 pub mod claims;
 
+// §8 Stage 3: N workers over one graph — the loop that turns the CAS on, and the knob that sets
+// the pool size. One worker runs this same code, so there is no second "mode" behind a flag.
+pub mod workers;
+
 /// What a node *is* (§2's four kinds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {

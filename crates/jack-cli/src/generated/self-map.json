@@ -503,6 +503,10 @@
           "path": "crates/jack-core/src/planner.rs"
         },
         {
+          "name": "JACK_GRAPH_WORKERS",
+          "path": "crates/jack-graph/src/workers.rs"
+        },
+        {
           "name": "JACK_HUNCH_E2E",
           "path": "crates/jack-dynmem/tests/hunch_e2e.rs"
         },

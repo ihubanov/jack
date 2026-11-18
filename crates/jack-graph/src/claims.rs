@@ -268,10 +268,16 @@ impl Claims {
     /// `now_ms` is again the store's clock: heartbeating with the worker's own reading would let a
     /// fast clock hold a subtask for ever.
     ///
+    /// A lease that has **already lapsed** at `now_ms` is refused rather than renewed. Only
+    /// [`Self::sweep`] may reclaim an expired lease, and a holder that could extend one after it
+    /// expired would be undoing that decision: the sweep removes the file and the renewal's
+    /// `rename` creates it again, so the row would end up held by a worker whose lease the store
+    /// had already given away. Refusing here keeps "who may reclaim" in one place.
+    ///
     /// # Errors
     ///
-    /// [`ClaimError::NotHolder`] when `token` no longer holds it, and [`ClaimError::NotClaimed`]
-    /// when there is no claim file at all.
+    /// [`ClaimError::NotHolder`] when `token` no longer holds it **or the lease has expired**, and
+    /// [`ClaimError::NotClaimed`] when there is no claim file at all.
     pub fn heartbeat(
         &self,
         subtask: &str,
@@ -287,7 +293,7 @@ impl Claims {
             }
             Err(err) => return Err(err.into()),
         };
-        if current.token != token {
+        if current.token != token || current.is_expired(now_ms) {
             return Err(ClaimError::NotHolder {
                 subtask: subtask.to_string(),
                 token: token.to_string(),
