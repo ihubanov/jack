@@ -803,6 +803,235 @@ pub fn unverified_reason(items: &[Unverified]) -> String {
     lines.join("\n")
 }
 
+// --- #600: the four code-counted EXECUTION-EVIDENCE checks ------------------------------------
+//
+// Provenance: Yu et al., "Self-Improvement Memory Enables Continual Recursive Self-Improvement"
+// (arXiv 2611.18856), Appendix F.2.1 — a Terminal-Bench harness optimizer that hit the same
+// "claimed done on evidence that did not match acceptance" failure and fixed it with a code-only
+// completion gate. Our own data reproduces it: on the TB Flash arm Jack declared done on
+// `configure-git-webserver` after curling a different host/principal than the grader uses, and on
+// `sanitize-git-repo` after a history rewrite that left an unresolvable SHA.
+//
+// These are costs, not opinions: they read the run's own call log and the last turn's fault flags,
+// never a model. They run BEFORE the criteria derivation so a run that plainly never executed
+// anything is refused without paying for a judge side-call.
+
+/// The refusal cap: after this many rejections the completion claim is let through, so a genuinely
+/// finished task is never locked out of ending (the paper's own bound).
+///
+/// Three rather than one because the four checks can fire on distinct, individually-correctable
+/// facts (a stale terminal error, then a discarded command, then a single-command run) and one
+/// rejection would prevent the model from ever addressing the second. Bounded because an
+/// uncapped loop is the failure mode the gate exists to replace.
+pub const EXECUTION_EVIDENCE_MAX_REJECTIONS: u32 = 3;
+
+/// Why a code-counted execution-evidence check refused a completion claim. Each variant names
+/// **which** of the four checks fired, in wording an operator or a model can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvidenceRefusal {
+    /// (1) The last tool result the run produced is an error — the run's own output says the last
+    /// thing it tried did not work.
+    TerminalError {
+        /// The failing call's tool name.
+        tool: String,
+    },
+    /// (2) The previous turn carried a parse/assembly fault and no command ran in it, so the model
+    /// may believe it acted when nothing executed.
+    ParseErrorNoCommand {
+        /// Plain-English name of the fault class seen.
+        fault: &'static str,
+    },
+    /// (3) The previous turn's commands were discarded (a degenerate or guard-rejected reply) and
+    /// nothing ran, so planning was lost without a trace the model can see.
+    DiscardedCommands,
+    /// (4) At most one real command executed in the whole run — the claim cannot rest on one
+    /// action, whatever it was.
+    TooFewCommands {
+        /// How many real commands the log holds.
+        executed: usize,
+    },
+}
+
+impl EvidenceRefusal {
+    /// The one-line, act-on-able reason. Names the check by number (the note's numbering) and then
+    /// says what to do about it, because the model reads this as its correction instruction.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::TerminalError { tool } => format!(
+                "(A) verification (#600): the last tool result in this run was an ERROR (from \
+                 `{tool}`), so the run's own output does not show the task working. Runtime errors \
+                 that are still visible in the output mean the task is not done. Resolve it and \
+                 show a successful result before concluding."
+            ),
+            Self::ParseErrorNoCommand { fault } => format!(
+                "(A) verification (#600): the previous turn had a {fault} and no command ran, so \
+                 nothing was actually executed. Issue the tool call again through the normal \
+                 call channel and show its output, or state plainly that it is not done."
+            ),
+            Self::DiscardedCommands => (
+                "(A) verification (#600): the previous turn's commands were discarded and nothing \
+                 ran, so the work you planned was never executed. Issue the calls again and show \
+                 their output, or state plainly that it is not done."
+            )
+            .to_string(),
+            Self::TooFewCommands { executed } => format!(
+                "(A) verification (#600): only {executed} real command(s) have executed in this \
+                 whole run, so the completion claim rests on almost no evidence. Run the task's own \
+                 checks — the test, the build, the fetch the task named — and show their output \
+                 before concluding."
+            ),
+        }
+    }
+}
+
+/// The previous turn's fault facts the discard checks (2) and (3) need.
+///
+/// Recorded by the loop, not inferred here: only `agent.rs` sees the assembler's flags and the
+/// guard that threw a reply away. `Default` is "the previous turn faulted in no way", which is the
+/// harmless value — a run that had no fault is never refused on these two counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviousTurn {
+    /// The assembler flagged unparseable tool-call markup or unparseable call arguments.
+    pub parse_fault: bool,
+    /// The reply was discarded wholesale by the degenerate guard or the language guard.
+    pub discarded: bool,
+    /// A command actually ran in that turn. Either discard check is moot when one did.
+    pub ran_command: bool,
+}
+
+/// The tool names counted as a **command** for check (4).
+///
+/// `Bash` is the obvious one. The searching/reading tools are deliberately excluded: the paper's
+/// rule is about commands that act, and a run whose entire evidence is `Read`/`Grep` has not
+/// produced the observable state a task's acceptance is written against. Listed locally for the
+/// same reason as [`MUTATING_TOOLS`] — jack-core cannot depend on jack-tools.
+pub const COMMAND_TOOLS: &[&str] = &["Bash"];
+
+/// How many **real actions** the run's log holds — the count check (4) refuses on.
+///
+/// A "real action" is a command ([`COMMAND_TOOLS`]) **or** a call recorded as state-changing
+/// ([`ToolCall::wrote`]). Counting both is deliberate: a run that fixed a file with one `Edit` and
+/// then claimed done has acted, and refusing it for "zero commands" would be a false block on an
+/// ordinary small fix. What check (4) is for is a claim that rests on *almost nothing*, and one
+/// `Edit` alone is exactly that.
+///
+/// Read-only calls are excluded on purpose. A research answer that greps once has not "executed a
+/// command" in the sense the paper means, and blocking it would turn the usability gate into the
+/// over-blocking failure it exists to prevent.
+#[must_use]
+pub fn real_action_count(calls: &[ToolCall]) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.wrote || COMMAND_TOOLS.iter().any(|tool| tool == &call.name))
+        .count()
+}
+
+/// **The four code-counted execution-evidence checks**, in the note's order.
+///
+/// `calls` must be the **whole run's** call log. The loop accumulates `used` for the life of
+/// `run_with` and never truncates it (only the judge *context* is windowed to
+/// [`TOOL_CALLS_KEPT`]), so check (4) is a whole-run count rather than a count of a 16-call tail.
+/// If a caller ever hands in a window, this under-counts and refuses more — the safe direction.
+///
+/// Returns the FIRST failing check as a [`StopVerdict`] on axis (A), reusing the existing one
+/// correction-turn machinery and its score-0.0 "a fact, not a probability" end. `None` means every
+/// check passed and the caller may go on to derive the request's own criteria.
+#[must_use]
+pub fn execution_evidence(calls: &[ToolCall], previous: PreviousTurn) -> Option<StopVerdict> {
+    let refusal = terminal_error(calls)
+        .or_else(|| parse_error_no_command(previous))
+        .or_else(|| discarded_commands(previous))
+        .or_else(|| too_few_commands(calls))?;
+    Some(StopVerdict {
+        axis: AXIS_VERIFICATION,
+        reason: refusal.reason(),
+        // A fact about the log, not a judge probability. `0.0` reuses the confident-failure end
+        // rather than inventing a fourth kind of verdict.
+        score: 0.0,
+    })
+}
+
+/// (1) A terminal error is visible in the last output.
+///
+/// Reads the **last call the run made** rather than the last one that happened to succeed: a run
+/// that failed last and then stopped talking is exactly the shape this catches, and skipping back
+/// to an earlier success would excuse it.
+fn terminal_error(calls: &[ToolCall]) -> Option<EvidenceRefusal> {
+    let last = calls.last()?;
+    last.failed.then(|| EvidenceRefusal::TerminalError {
+        tool: last.name.clone(),
+    })
+}
+
+/// (2) The previous turn had a parse error and no command ran in it.
+fn parse_error_no_command(previous: PreviousTurn) -> Option<EvidenceRefusal> {
+    (previous.parse_fault && !previous.ran_command).then_some(EvidenceRefusal::ParseErrorNoCommand {
+        fault: "parse error in the reply's tool call",
+    })
+}
+
+/// (3) The previous turn's commands were discarded and nothing ran in it.
+fn discarded_commands(previous: PreviousTurn) -> Option<EvidenceRefusal> {
+    (previous.discarded && !previous.ran_command).then_some(EvidenceRefusal::DiscardedCommands)
+}
+
+/// (4) At most one real action executed in the whole run.
+///
+/// "At most one" is `<= 1`: a claim resting on a single action is not evidence of a task done, and
+/// the note's own wording is "at most one real command has executed".
+///
+/// **Scoped to runs that acted at all.** A run with no state-changing call is a research/answer run
+/// — there is nothing for "too few commands" to be too few *of*, and its own derived criteria are
+/// the right check. Exempting it is what keeps this from being the over-blocking failure the
+/// usability rows exist to forbid: a read-only answer with one `grep` is honest work, not a
+/// completion claim resting on a single action.
+fn too_few_commands(calls: &[ToolCall]) -> Option<EvidenceRefusal> {
+    let acted = calls.iter().any(|call| call.wrote);
+    let executed = real_action_count(calls);
+    (acted && executed <= 1).then_some(EvidenceRefusal::TooFewCommands { executed })
+}
+
+/// The rejection budget for the execution-evidence checks: at most
+/// [`EXECUTION_EVIDENCE_MAX_REJECTIONS`] refusals per run, and once that is spent every later
+/// completion claim is let through.
+///
+/// This is the "never lock out a genuinely finished task" half of the gate. Without it the four
+/// checks would be an unconditional refusal: a run whose last action genuinely failed and was then
+/// abandoned would be unable to end, which turns a false-done guard into a false-not-done one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvidenceBudget {
+    rejections: u32,
+}
+
+impl EvidenceBudget {
+    /// A fresh budget: nothing refused yet in this run.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many refusals this run has already been given.
+    #[must_use]
+    pub fn rejections(&self) -> u32 {
+        self.rejections
+    }
+
+    /// Refuse the claim if any of the four checks fires **and** budget remains; otherwise `None`.
+    ///
+    /// The counter moves only when a check actually fires, so the budget is spent by real refusals
+    /// rather than by completed claims. At the cap this returns `None` without consulting the
+    /// checks at all — the claim is let through, which is the intentional escape hatch.
+    pub fn check(&mut self, calls: &[ToolCall], previous: PreviousTurn) -> Option<StopVerdict> {
+        if self.rejections >= EXECUTION_EVIDENCE_MAX_REJECTIONS {
+            return None;
+        }
+        let verdict = execution_evidence(calls, previous)?;
+        self.rejections += 1;
+        Some(verdict)
+    }
+}
+
 /// One bounded, single-line rendering of a criterion: whitespace runs collapse to one space, and
 /// the result is capped at [`CRITERION_CHARS`] so a model-written criterion cannot break the row.
 fn one_line(text: &str) -> String {
@@ -2343,5 +2572,147 @@ mod tests {
             provider.requests().is_empty(),
             "a model-less deriver must not issue a request"
         );
+    }
+
+    // --- #600: the four code-counted execution-evidence checks -----------------------------
+
+    /// A `Bash` call that ran and changed state, i.e. one "real action".
+    fn acted(name: &str) -> ToolCall {
+        ToolCall::new(name, false, "ok").with_effect(0, true)
+    }
+
+    #[test]
+    fn a_failing_last_call_refuses_the_claim() {
+        // Check (1). The run's own output ends on an error, so it cannot also be done.
+        let calls = vec![ToolCall::new("Bash", true, "exit status 1")];
+        let refusal = execution_evidence(&calls, PreviousTurn::default())
+            .expect("a visible terminal error must refuse the claim");
+        assert_eq!(refusal.axis, AXIS_VERIFICATION);
+        assert_eq!(refusal.score, 0.0, "a fact about the log, not a probability");
+        assert!(
+            refusal.reason.contains("ERROR"),
+            "the reason names the failed check: {}",
+            refusal.reason
+        );
+    }
+
+    #[test]
+    fn an_earlier_failure_that_was_then_resolved_does_not_refuse() {
+        // Check (1) reads the LAST call only: a failure the run went on to fix is not a reason to
+        // refuse. Skipping back to an earlier success would be the bug; refusing a recovered one
+        // would be its mirror image.
+        let calls = vec![
+            ToolCall::new("Bash", true, "boom").with_effect(0, true),
+            ToolCall::new("Bash", false, "ok").with_effect(1, true),
+        ];
+        assert_eq!(execution_evidence(&calls, PreviousTurn::default()), None);
+    }
+
+    #[test]
+    fn a_parse_fault_with_no_command_refuses_and_a_command_clears_it() {
+        // Check (2). The model believes it called a tool and nothing executed.
+        let faulted = PreviousTurn {
+            parse_fault: true,
+            discarded: false,
+            ran_command: false,
+        };
+        assert!(
+            execution_evidence(&[], faulted).is_some(),
+            "a parse fault with nothing run must refuse"
+        );
+        let cleared = PreviousTurn {
+            parse_fault: true,
+            discarded: false,
+            ran_command: true,
+        };
+        assert_eq!(
+            execution_evidence(&[], cleared),
+            None,
+            "a command that actually ran makes the parse fault moot"
+        );
+    }
+
+    #[test]
+    fn discarded_commands_with_nothing_run_refuses() {
+        // Check (3). The reply was thrown away wholesale, so its calls never ran.
+        let discarded = PreviousTurn {
+            parse_fault: false,
+            discarded: true,
+            ran_command: false,
+        };
+        assert!(execution_evidence(&[], discarded).is_some());
+        let ran = PreviousTurn {
+            parse_fault: false,
+            discarded: true,
+            ran_command: true,
+        };
+        assert_eq!(execution_evidence(&[], ran), None);
+    }
+
+    #[test]
+    fn a_claim_resting_on_a_single_action_refuses() {
+        // Check (4). "At most one real command" — one Edit and nothing else is exactly the claim
+        // that rests on almost no evidence.
+        let single = vec![acted("Edit")];
+        assert_eq!(real_action_count(&single), 1);
+        assert!(
+            execution_evidence(&single, PreviousTurn::default()).is_some(),
+            "a one-action run must refuse the claim"
+        );
+        let two = vec![acted("Edit"), acted("Bash")];
+        assert_eq!(real_action_count(&two), 2);
+        assert_eq!(
+            execution_evidence(&two, PreviousTurn::default()),
+            None,
+            "two real actions clear check (4)"
+        );
+    }
+
+    #[test]
+    fn a_read_only_answer_is_never_refused() {
+        // The exemption that keeps check (4) from becoming the over-blocking failure it exists to
+        // prevent: a research answer that greps once has "acted" in no sense, so there is nothing
+        // for "too few commands" to be too few of.
+        let research = vec![
+            ToolCall::new("Read", false, "contents"),
+            ToolCall::new("Grep", false, "3 matches"),
+        ];
+        assert_eq!(real_action_count(&research), 0);
+        assert_eq!(execution_evidence(&research, PreviousTurn::default()), None);
+    }
+
+    #[test]
+    fn the_budget_refuses_at_most_three_times_then_lets_the_claim_through() {
+        // The escape hatch: a genuinely finished task is never locked out because a count it
+        // cannot change would otherwise refuse it forever.
+        let failing = vec![ToolCall::new("Bash", true, "exit 1")];
+        let mut budget = EvidenceBudget::new();
+        for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
+            assert!(
+                budget.check(&failing, PreviousTurn::default()).is_some(),
+                "rejection {} is still within the budget",
+                i + 1
+            );
+        }
+        assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
+        assert_eq!(
+            budget.check(&failing, PreviousTurn::default()),
+            None,
+            "at the cap the claim is let through, whatever the checks say"
+        );
+        assert_eq!(
+            budget.rejections(),
+            EXECUTION_EVIDENCE_MAX_REJECTIONS,
+            "the counter does not move past the cap"
+        );
+    }
+
+    #[test]
+    fn a_clean_run_spends_no_budget() {
+        // The common case: the counter moves on real refusals only, never on a completed claim.
+        let mut budget = EvidenceBudget::new();
+        let clean = vec![acted("Bash"), acted("Bash")];
+        assert_eq!(budget.check(&clean, PreviousTurn::default()), None);
+        assert_eq!(budget.rejections(), 0);
     }
 }

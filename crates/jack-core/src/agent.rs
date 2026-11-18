@@ -1598,6 +1598,11 @@ struct StopDecision {
     score: Option<f64>,
     /// The first-attempt trace word: `confirmed` or `unavailable`.
     decision: &'static str,
+    /// #600: this refusal came from the code-counted execution-evidence pre-checks rather than
+    /// from the judge. The caller allows these their own bounded continuation budget instead of
+    /// the single correction turn, so the cap of [`crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS`]
+    /// can actually be reached — one correction turn would spend the cap after the first refusal.
+    evidence_refusal: bool,
 }
 
 /// #577: the name of the tool whose successful call is a worker's **typed result**.
@@ -2858,6 +2863,17 @@ impl Agent {
         let mut used: Vec<crate::verify::ToolCall> = Vec::new();
         let mut blocked_once = false;
         let mut force_non_stream = false;
+        // #600: the fault facts the two discard checks read, and how many times the
+        // execution-evidence pre-checks have already refused this run.
+        //
+        // `previous` is carried ACROSS iterations rather than reset at the loop head, because the
+        // retry paths `continue` and would otherwise erase the very fault they record: a reply
+        // discarded in one iteration and a completion claim in the next is exactly the shape
+        // check (2)/(3) exists to catch. `ran_command` IS reset per turn (below), so "no command
+        // ran" always means "in this turn"; a command that does run clears the fault flags, since
+        // executed work supersedes whatever was thrown away.
+        let mut previous = crate::verify::PreviousTurn::default();
+        let mut evidence = crate::verify::EvidenceBudget::new();
         // #313: the provider-side facts of the last turn seen. The transcript cannot hold them,
         // so a run that ends on an empty message would otherwise have nothing to cite.
         let mut last_turn = LastTurnFacts::default();
@@ -2935,6 +2951,10 @@ impl Agent {
         let mut usage = UsageTotals::default();
 
         loop {
+            // #600: "no command ran" is always a statement about THIS turn, so the flag resets at
+            // each model call. The fault flags deliberately do NOT reset here — a fault that
+            // caused a `continue` must still be visible to the completion claim that follows it.
+            previous.ran_command = false;
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
@@ -3246,6 +3266,10 @@ impl Agent {
             // malformed assistant turn is NOT pushed — a retry replaces it.
             if turn.malformed_markup && !markup_retried {
                 markup_retried = true;
+                // #600 check (2): a reply was thrown away because its tool-call markup could not be
+                // parsed. If the run now claims done without ever executing a command, this fault is
+                // the reason: the model believes it acted, and nothing ran.
+                previous.parse_fault = true;
                 jack_provider::debug::log("malformed-tool-markup action=retry");
                 if let Some(obs) = observer {
                     obs.notice(
@@ -3268,6 +3292,10 @@ impl Agent {
             // `</calls>` — a vocabulary #398's parser does not recognise, so the text used to be
             // stored and surfaced as the answer. Retry the model ONCE; never store or show it.
             if turn.marker_only_reply {
+                // #600 check (2): the reply was an unparseable narrated invocation and is dropped
+                // without being stored. Same shape as `malformed_markup` — the model thinks it
+                // issued a call and nothing executed.
+                previous.parse_fault = true;
                 let marker_chars: usize = turn
                     .blocks
                     .iter()
@@ -3433,6 +3461,10 @@ impl Agent {
             // retry once, so claiming it here would double-retry one fault.
             .filter(|_| !turn.blocks.is_empty());
             if let Some(class) = degenerate {
+                // #600 check (3): the whole reply was discarded as unusable, so any call it staged
+                // never ran. If a completion claim follows without a command of its own, the close
+                // is unsupported.
+                previous.discarded = true;
                 // D6: the discarded reply is logged with its class and a bounded preview, so it
                 // can be post-mortemed. It is logged, never shown and never stored.
                 jack_provider::debug::log(&format!(
@@ -3540,6 +3572,9 @@ impl Agent {
                     jack_provider::debug::log(&trace);
                     if redo {
                         jack_provider::debug::log("language-guard action=redo cause=wrong-script");
+                        // #600 check (3): the reply is regenerated and never stored, so the calls it
+                        // carried are discarded without ever running.
+                        previous.discarded = true;
                         if let Some(obs) = observer {
                             obs.notice("the reply came back in another language — regenerating it");
                         }
@@ -3718,6 +3753,20 @@ impl Agent {
                     // the command line, so the read-only-`Bash` decision has to be made here rather
                     // than inferred in `verify` (see `call_changed_state`).
                     let position = used.len();
+                    // #600: a command actually executed, so the discard checks are moot for this
+                    // turn and the fault flags that would feed them no longer describe the run.
+                    // `is_error` is required: a call refused before execution (#378 read budget,
+                    // §11.5 dispatch guard) is not a command that ran, and counting it would let a
+                    // run that executed nothing clear check (2)/(3) on a refusal it was handed.
+                    if !out.is_error
+                        && crate::verify::COMMAND_TOOLS
+                            .iter()
+                            .any(|tool| tool == &name)
+                    {
+                        previous.ran_command = true;
+                        previous.parse_fault = false;
+                        previous.discarded = false;
+                    }
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), out.is_error, &out.content)
                             .with_input(&input.to_string())
@@ -4044,7 +4093,39 @@ impl Agent {
             // block is honored as prevent-continuation, so a stubborn model cannot loop. #445: an
             // unavailable judge is the same shape — one correction turn, then prevention — so a
             // turn that could never be judged is not recorded as verified.
-            if let Some(decision) = self.stop_verify(&used, &messages, blocked_once, observer) {
+            if let Some(decision) = self.stop_verify(
+                &used,
+                &messages,
+                blocked_once,
+                previous,
+                &mut evidence,
+                observer,
+            ) {
+                // #600: an execution-evidence refusal is a FACT about the call log, not a judge
+                // opinion, so it gets its own bounded budget of
+                // EXECUTION_EVIDENCE_MAX_REJECTIONS continuations instead of the judge's single
+                // correction turn. Without this the cap could never be reached: `blocked_once`
+                // would prevent continuation after the first refusal and the counter would stop
+                // at one. `stop_verify` has already refused to fire again once the cap is spent,
+                // so this arm terminates.
+                if decision.evidence_refusal {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\nThe turn continues: address this, then end the turn with \
+                                 the check satisfied.",
+                                decision.reason
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as the judge arm: a streamed retry can drop the tool call the
+                    // refusal is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
                 if !blocked_once {
                     let tail = if decision.decision == "unavailable" {
                         "The turn continues once. If the judge is still unavailable the \
@@ -6397,6 +6478,11 @@ impl Agent {
         used: &[crate::verify::ToolCall],
         messages: &[Message],
         blocked_once: bool,
+        // #600: the fault facts of the turn(s) since the last fault, for the two discard checks.
+        previous: crate::verify::PreviousTurn,
+        // #600: the refusal budget for the execution-evidence checks. Taken by reference so the
+        // refusal is counted where it is decided, not inferred by the caller.
+        evidence: &mut crate::verify::EvidenceBudget,
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
@@ -6425,6 +6511,7 @@ impl Agent {
                 reason,
                 score: None,
                 decision: "unavailable",
+                evidence_refusal: false,
             }
         };
         if crate::verify::is_handoff_turn(used) {
@@ -6460,6 +6547,41 @@ impl Agent {
         //
         // Forked onto an OS thread for the same reason as the judge: the live transport blocks on
         // its own runtime, and a panicked derivation thread is "no criteria known", never a block.
+        //
+        // #600: the four code-counted EXECUTION-EVIDENCE pre-checks. They run BEFORE the criteria
+        // derivation so a claim that plainly never executed anything is refused without paying for
+        // a judge side-call. Arming is the same flag as the general done-check, so with it off this
+        // block is not entered at all and the turn path is byte-identical to before.
+        //
+        // The cap is what makes this safe for a task that IS finished: once the rejections are
+        // spent the claim is let through and the ordinary gate below decides, so a genuinely
+        // complete run can never be locked out by a count it cannot change. The cap-reached case is
+        // EMITTED rather than silent, because the doc comment above requires a gate that stopped
+        // refusing to be distinguishable from a gate that passed.
+        if settings.done_check {
+            if evidence.rejections() >= crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS {
+                emit(
+                    crate::verify::AXIS_VERIFICATION,
+                    "skipped",
+                    None,
+                    "execution-evidence: rejection cap reached, letting the claim through",
+                );
+            } else if let Some(refusal) = evidence.check(used, previous) {
+                emit(
+                    refusal.axis,
+                    "block",
+                    Some(refusal.score),
+                    &refusal.reason,
+                );
+                return Some(StopDecision {
+                    axis: refusal.axis,
+                    reason: refusal.reason,
+                    score: Some(refusal.score),
+                    decision: "confirmed",
+                    evidence_refusal: true,
+                });
+            }
+        }
         let derived = if settings.done_check {
             self.criteria_deriver.as_ref().and_then(|deriver| {
                 std::thread::scope(|scope| {
@@ -6488,6 +6610,7 @@ impl Agent {
                     reason,
                     score: Some(0.0),
                     decision: "confirmed",
+                    evidence_refusal: false,
                 });
             }
             emit(
@@ -6517,6 +6640,7 @@ impl Agent {
                     reason: verdict.reason,
                     score: Some(verdict.score),
                     decision: "confirmed",
+                    evidence_refusal: false,
                 });
             }
         }
@@ -6592,6 +6716,7 @@ impl Agent {
             reason: verdict.reason,
             score: Some(verdict.score),
             decision: "confirmed",
+            evidence_refusal: false,
         })
     }
 
