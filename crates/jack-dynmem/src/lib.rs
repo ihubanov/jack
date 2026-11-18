@@ -76,6 +76,10 @@ pub mod judge_child;
 /// `JACK_JUDGE_PROVIDER_AUTO`, **default OFF**): pure classification, the (a)–(e) decision table,
 /// the provider body/env fragments, and the admission bound the transport consumes.
 pub mod judge_provider;
+/// #562 point 6 — the **opt-in "verify my judge"** seam: run the bundled Hunch's own `qualify`
+/// over the configured judge model and provider. Behind `JACK_JUDGE_PROVIDER_AUTO` and reached
+/// only from the explicit command, never the turn path.
+pub mod judge_qualify;
 /// #556 — the **open file**: a session's *unfinished* objectives survive a restart as live pins,
 /// while the done file keeps the finished ones context-only.
 pub mod open;

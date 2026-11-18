@@ -490,27 +490,74 @@ pub struct CommandProbe;
 
 impl ProbeChild for CommandProbe {
     fn probe(&self, request: &ProbeRequest) -> ProbeOutcome {
-        let Some(child_path) = request.child.as_deref() else {
-            return ProbeOutcome::Unsupported(Unsupported::NoChild);
-        };
-        let mut command = Command::new(child_path);
-        command
-            .args(PROBE_ARGS)
-            .env_remove("HUNCH_MODE")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (name, value) in &request.extra_env {
-            command.env(name, value);
+        match run_child(
+            request.child.as_deref(),
+            &PROBE_ARGS,
+            &request.extra_env,
+            request.timeout_ms,
+        ) {
+            ChildRun::NoChild => ProbeOutcome::Unsupported(Unsupported::NoChild),
+            ChildRun::Spawn(err) => ProbeOutcome::Unsupported(Unsupported::Spawn(err)),
+            ChildRun::Wait(err) => ProbeOutcome::Failed(format!("probe child: {err}")),
+            ChildRun::Output(output) => classify(&output),
         }
-        let child = match spawn_with_busy_retry(&mut command) {
-            Ok(child) => child,
-            Err(err) => return ProbeOutcome::Unsupported(Unsupported::Spawn(err.to_string())),
-        };
-        match wait_with_timeout(child, request.timeout_ms) {
-            Ok(output) => classify(&output),
-            Err(err) => ProbeOutcome::Failed(format!("probe child: {err}")),
-        }
+    }
+}
+
+/// What [`run_child`] produced: a finished child, or the reason there is none.
+#[derive(Debug)]
+pub enum ChildRun {
+    /// The child ran to completion (or was killed at the deadline) and its pipes were drained.
+    Output(Output),
+    /// No child path was configured.
+    NoChild,
+    /// The child exists but could not be started.
+    Spawn(String),
+    /// The child started but waiting on it failed (a `kill`/`wait` I/O error).
+    Wait(String),
+}
+
+/// Spawn a bundled Hunch child with one verb and collect its output — **the** spawn discipline for
+/// every caller that talks to the zipapp.
+///
+/// This is the single implementation of three things that are easy to get subtly wrong once and
+/// then forked wrong in a second copy: the `HUNCH_MODE` scrub (#454, see [`CommandProbe`]), the
+/// `ETXTBSY` retry (see [`spawn_with_busy_retry`]), and the **bounded** wait with concurrently
+/// drained pipes (see [`wait_with_timeout`] — the part that keeps a wedged child from stalling a
+/// turn).
+///
+/// [`CommandProbe`] drives `probe --json` through it and [`crate::judge_qualify`] drives `qualify`
+/// through it, so neither owns a spawn of its own and a fix here reaches both.
+///
+/// The child is spawned **directly** — `judge_child.rs` runs `Command::new(<jack-hunch>)` with no
+/// interpreter of its own, and the install shim `exec`s its arguments unmodified — so the verb
+/// reaches the zipapp as written. Never panics.
+pub fn run_child(
+    child: Option<&Path>,
+    args: &[&str],
+    extra_env: &[(String, String)],
+    timeout_ms: u64,
+) -> ChildRun {
+    let Some(child_path) = child else {
+        return ChildRun::NoChild;
+    };
+    let mut command = Command::new(child_path);
+    command
+        .args(args)
+        .env_remove("HUNCH_MODE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let child = match spawn_with_busy_retry(&mut command) {
+        Ok(child) => child,
+        Err(err) => return ChildRun::Spawn(err.to_string()),
+    };
+    match wait_with_timeout(child, timeout_ms) {
+        Ok(output) => ChildRun::Output(output),
+        Err(err) => ChildRun::Wait(err.to_string()),
     }
 }
 
