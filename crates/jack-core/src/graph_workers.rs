@@ -227,7 +227,11 @@ mod tests {
 
         let calls: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
         let report = run_ready(&journal, dir.join("claims"), |id| {
-            *calls.lock().expect("lock").entry(id.to_string()).or_insert(0) += 1;
+            *calls
+                .lock()
+                .expect("lock")
+                .entry(id.to_string())
+                .or_insert(0) += 1;
             Ok(Spent {
                 steps: 1,
                 ..Spent::default()
@@ -280,7 +284,11 @@ mod tests {
         let report = Pool::new(&Claims::new(dir.join("claims")), &journal)
             .with_workers(workers)
             .run(&ready_subtasks(&journal.replay().expect("replay")), |id| {
-                *calls.lock().expect("lock").entry(id.to_string()).or_insert(0) += 1;
+                *calls
+                    .lock()
+                    .expect("lock")
+                    .entry(id.to_string())
+                    .or_insert(0) += 1;
                 Ok(Spent::default())
             })
             .expect("no store fault");
