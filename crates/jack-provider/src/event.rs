@@ -175,6 +175,16 @@ pub struct Request {
     /// OpenAI wire). `None` means "not requested"; only meaningful when [`Self::logprobs`] is set.
     #[serde(default)]
     pub top_logprobs: Option<u32>,
+    /// **Structured output** (#572 §5): the `output_config.format` value the request carries, or
+    /// `None` for an ordinary turn.
+    ///
+    /// The `prompt` hook kind asks the model for a JSON verdict and pins its shape with
+    /// `output_config.format.json_schema` (spec `hook-kinds.md` §2). It is carried here rather than
+    /// hard-coded into the adapter because the shape belongs to the *caller* that needs it — an
+    /// adapter only knows how its wire spells a format. The Messages-wire adapter emits it
+    /// verbatim, alongside (never instead of) the session effort in the same `output_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<serde_json::Value>,
 }
 
 /// One token's log-probability plus its most-likely alternatives (#206/#208).

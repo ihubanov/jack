@@ -338,6 +338,7 @@ impl RedSquareProbe {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let mut stream = self.provider.stream(request).map_err(|e| e.to_string())?;
         let mut assembler = jack_provider::TurnAssembler::new();
@@ -494,6 +495,7 @@ fn build_request(model: &str, request: &SamplingRequest) -> Request {
         effort: None,
         logprobs: false,
         top_logprobs: None,
+        output_format: None,
     }
 }
 

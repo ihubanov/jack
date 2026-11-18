@@ -152,6 +152,17 @@ pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::Pro
 /// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
 /// `UserPromptSubmit`.
 ///
+/// # The refusal case (#572 §5)
+///
+/// `Ok(Some(text))` means a `UserPromptSubmit` hook **refused the turn**: the caller must emit
+/// `text` as the run's `result` with `num_turns: 0` and must NOT start the loop. That is the
+/// spec's observable (`hook-kinds.md` §2: `num_turns: 0`, `result` = `Operation stopped by
+/// hook[:
+/// <reason>]`), and it is only reachable because this event is now **decided** rather than merely
+/// emitted — a verdict nobody reads is not a refusal.
+///
+/// `Ok(None)` means proceed.
+///
 /// # Errors
 ///
 /// The session write error, surfaced to the caller as its `error: session:` line.
@@ -161,7 +172,7 @@ fn begin_turn(
     permission_mode: Option<&str>,
     prompt: &str,
     plan: &SessionPlan,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // The observed `source` is `"startup"` for a fresh session (fixture
     // `hooks/hook-payloads.json`). The resume/fork spellings are unobserved, so a resumed session
     // emits no `SessionStart` rather than inventing one (umbrella #256).
@@ -173,8 +184,11 @@ fn begin_turn(
             .record_prompt(prompt)
             .map_err(|err| err.to_string())?;
     }
-    hooks.user_prompt_submit(permission_mode, prompt);
-    Ok(())
+    let outcomes = hooks.user_prompt_submit(permission_mode, prompt);
+    // #572 §5: read the verdict with the `prompt` kind's OWN reader. `interpret_control` is
+    // command/http's vocabulary (`decision`/`permissionDecision`) and would never see this kind's
+    // `ok:false`, so reusing it would ship a hook that looks implemented and never fires.
+    Ok(jack_hooks::prompt::blocking_verdict(&outcomes))
 }
 
 /// Finish a `-p` turn: record its messages and last prompt, **then** fire `Stop`.
@@ -500,14 +514,31 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     } else {
         permission_mode.map(str::to_owned)
     };
-    if let Err(err) = begin_turn(
+    let refusal = match begin_turn(
         prep.session.as_mut(),
         &prep.hooks,
         hook_permission_mode.as_deref(),
         prompt,
         plan,
     ) {
-        eprintln!("error: session: {err}");
+        Ok(refusal) => refusal,
+        Err(err) => {
+            eprintln!("error: session: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    // #572 §5: a `UserPromptSubmit` hook refused the turn. The loop must NOT run — the observed
+    // contract is `num_turns: 0` with the verdict as this run's `result` — so the refusal IS the
+    // answer, emitted here rather than dressed up as a turn that ran and produced nothing.
+    if let Some(text) = refusal {
+        emit_hook_refusal(
+            &prep,
+            format,
+            hook_permission_mode.as_deref().unwrap_or("default"),
+            &text,
+            herdr_stream,
+        );
+        eprintln!("error: {text}");
         return ExitCode::from(1);
     }
     // #604 stage 2: the cwd baseline, taken right after `SessionStart` fired and BEFORE the model
@@ -2074,7 +2105,15 @@ async fn prepare(
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.
-    let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
+    // #572 §5: a `prompt` hook asks THIS session's own provider and model — there is no
+    // separate model setting (spec §7). Built here, where both are in scope.
+    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> =
+        Arc::new(jack_core::hooks_prompt::LivePromptTransport::new(
+            provider.clone(),
+            model.clone(),
+        ));
+    let hooks =
+        jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id, Some(hook_prompt));
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)
@@ -2682,6 +2721,72 @@ fn emit_result(
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
+    }
+}
+
+/// Emit a run that a `UserPromptSubmit` hook **refused** (#572 §5).
+///
+/// The observed contract (`docs/spec/hooks/hook-kinds.md` §2) is `num_turns: 0` and a `result`
+/// string that is the verdict itself — `Operation stopped by hook: <reason>`, or
+/// `Operation stopped by hook` with no colon and no suffix when the model gave no reason. No model
+/// call of the turn ever happened, so there are no `assistant` frames and no usage to report: zero
+/// is the honest count, not a guess.
+///
+/// Deliberately does NOT fabricate an `outcome`/`messages` pair for `--output-format json`: this
+/// run has no transcript, and inventing one would report a turn that never ran.
+fn emit_hook_refusal(
+    prep: &Prepared,
+    format: &str,
+    permission_mode: &str,
+    text: &str,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
+    match format {
+        "stream-json" => {
+            let mut seq: u64 = 0;
+            // The `system`/`init` preamble leads every turn group (the pinned frame order), then
+            // the terminal `result`. No `assistant` frame exists because no model was asked.
+            let mut init = build_init(prep, permission_mode);
+            init.uuid = next_event_id(&mut seq);
+            if let Ok(line) = stream_json::system_init(&init) {
+                emit_line(&line);
+                publish(&line, herdr_stream);
+            }
+            let terminal = ResultEvent::from_run(
+                prep.session_id.clone(),
+                text.to_string(),
+                StopReason::Error,
+                // The loop made zero round-trips.
+                0,
+                // No model call ran, so there is no elapsed API time to report.
+                0,
+                RunUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                next_event_id(&mut seq),
+            )
+            .with_subtype("error")
+            .with_language_guard(language_guard_counter(prep));
+            if let Ok(line) = serde_json::to_string(&terminal) {
+                emit_line(&line);
+                publish(&line, herdr_stream);
+            }
+        }
+        // `json`: the same facts, without the transcript this run does not have.
+        "json" => {
+            let record = serde_json::json!({
+                "type": "result",
+                "subtype": "error",
+                "is_error": true,
+                "session_id": prep.session_id,
+                "num_turns": 0,
+                "result": text,
+            });
+            emit_line(&record.to_string());
+        }
+        // `text`: the verdict is the answer, exactly as observed.
+        _ => emit_line(text),
     }
 }
 

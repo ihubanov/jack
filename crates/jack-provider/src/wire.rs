@@ -167,8 +167,21 @@ pub fn encode_request_with_thinking(
     // reference's observed translation (provenance `docs/provenance/core/167-effort-flag.md`).
     // `None` emits no `output_config`, keeping the neutral request model unchanged for callers
     // that do not set an effort.
+    //
+    // #572 §5: a caller that needs a STRUCTURED reply (the `prompt` hook kind) puts its
+    // `output_config.format` value on the request. The two are merged into the ONE `output_config`
+    // object the wire carries — never two objects, and never one replacing the other: an effort-only
+    // request is byte-identical to before, and a format-only request emits exactly the value the
+    // fixture pins (`{"format": {...}}`).
+    let mut output_config = serde_json::Map::new();
     if let Some(effort) = &request.effort {
-        body.insert("output_config".into(), json!({ "effort": effort }));
+        output_config.insert("effort".into(), json!(effort));
+    }
+    if let Some(format) = &request.output_format {
+        output_config.insert("format".into(), format.clone());
+    }
+    if !output_config.is_empty() {
+        body.insert("output_config".into(), Value::Object(output_config));
     }
     // #597: the gateway reasons unless told not to, and that hidden reasoning dominates generation
     // time. Emitted only when the operator sets `JACK_THINKING`, so the default wire is unchanged.
@@ -780,6 +793,7 @@ mod tests {
             effort: None,
             logprobs: true,
             top_logprobs: Some(5),
+            output_format: None,
         };
         let err = refuse_unmappable(&request).unwrap_err();
         assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
@@ -816,6 +830,7 @@ mod tests {
             effort: Some("high".into()),
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
 
         let unset_wire = encode_request_with_thinking("http://127.0.0.1:8789", &request, None);
@@ -993,6 +1008,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let wire = encode_request("http://127.0.0.1:8789", &request);
         assert_eq!(wire.method, "POST");
@@ -1078,6 +1094,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -1122,6 +1139,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -1201,6 +1219,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -1246,6 +1265,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let mut stream = wire.stream(request).unwrap();
         let mut asm = TurnAssembler::new();
@@ -1284,6 +1304,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         }
     }
 

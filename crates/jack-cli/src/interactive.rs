@@ -1469,7 +1469,15 @@ pub async fn run_interactive(
     // session's id, transcript path and cwd. #388: it is opened ONCE and cloned, because the lead's
     // per-turn observer needs it too — without that the interactive path fires no `PreToolUse`, so
     // a plugin guard that refuses a command is never consulted.
-    let hook_seam = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
+    // #572 §5: the interactive host asks this session's own provider and model for a
+    // `prompt` hook's verdict, exactly as `-p` does.
+    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> =
+        Arc::new(jack_core::hooks_prompt::LivePromptTransport::new(
+            provider.clone(),
+            model.clone(),
+        ));
+    let hook_seam =
+        jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id, Some(hook_prompt));
     // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
     // toggle is a later change and is not snapshotted into the payload.
     let hook_permission_mode = if skip_permissions || permission_mode == Some("bypassPermissions") {

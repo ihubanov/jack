@@ -4576,6 +4576,7 @@ impl Agent {
             effort: self.config.effort.clone(),
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         // #416: make an instruction-less turn diagnosable. The request body is never persisted
         // (`live.rs` records the status only), so a lane that answers as if no prompt arrived

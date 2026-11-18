@@ -1952,8 +1952,13 @@ mod tests {
         )
         .expect("plugin hooks.json");
 
-        let seam =
-            jack_core::hooks::open_session_seam(&home, &cwd, &[plugin.clone()], "session-585");
+        let seam = jack_core::hooks::open_session_seam(
+            &home,
+            &cwd,
+            &[plugin.clone()],
+            "session-585",
+            None,
+        );
 
         assert_eq!(
             run_guarded_background_child(Some(seam)).await,
