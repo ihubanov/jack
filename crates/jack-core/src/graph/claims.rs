@@ -173,15 +173,22 @@ impl Claims {
     /// The id comes from model output, so it is **encoded**, never interpolated: a subtask named
     /// `../../etc/x` must not be able to choose a path outside this directory, and `/` must not
     /// silently become a subdirectory. Every byte outside `[A-Za-z0-9._-]` becomes `%XX`, and a
-    /// leading `.` is escaped too so `..` cannot survive as a name.
+    /// dot is kept verbatim only when it sits between two non-dots. Escaping only a *leading* dot
+    /// was not enough: in `../../x` the second dot paired with the third byte's dot and a `..`
+    /// survived as a name. Requiring both neighbours also rules out a `..` formed at the ends —
+    /// a leading dot against the `.json` suffix, or a trailing one against it — so no encoded
+    /// name can contain one, for any input.
     #[must_use]
     pub fn path_for(&self, subtask: &str) -> PathBuf {
         let mut name = String::with_capacity(subtask.len());
-        for (i, byte) in subtask.bytes().enumerate() {
+        let bytes = subtask.as_bytes();
+        for (i, byte) in bytes.iter().copied().enumerate() {
+            let interior = i > 0 && i + 1 < bytes.len();
+            let spans_dot = interior && bytes[i - 1] != b'.' && bytes[i + 1] != b'.';
             let safe = byte.is_ascii_alphanumeric()
                 || byte == b'_'
                 || byte == b'-'
-                || (byte == b'.' && i > 0);
+                || (byte == b'.' && spans_dot);
             if safe {
                 name.push(char::from(byte));
             } else {
@@ -580,10 +587,29 @@ mod tests {
         );
         // And the encoding round-trips, so the sweep reports the id the caller knows.
         assert_eq!(decode_name(&path), "../../etc/passwd");
+        // Every shape a `..` could hide in is escaped, not just the leading one: a run of dots at
+        // either end, and a dot that only pairs because the name ends next to the `.json` suffix.
+        for hostile in ["..", "../x", "a..b", ".", "x.", "...", ".hidden"] {
+            let encoded = claims.path_for(hostile);
+            let name = encoded
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("a name");
+            assert!(
+                !name.trim_end_matches(".json").contains("..") && !name.contains("/"),
+                "{hostile:?} encoded to a traversal-capable name {name:?}"
+            );
+            assert_eq!(decode_name(&encoded), hostile, "round-trip for {hostile:?}");
+        }
         // A subtask named like an ordinary TODO still maps to a readable name.
         assert_eq!(
             claims.path_for("s1").file_name().and_then(|n| n.to_str()),
             Some("s1.json")
+        );
+        // An interior dot that cannot pair stays readable, so ordinary ids are not mangled.
+        assert_eq!(
+            claims.path_for("a.b").file_name().and_then(|n| n.to_str()),
+            Some("a.b.json")
         );
     }
 
