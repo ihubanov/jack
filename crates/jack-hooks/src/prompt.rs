@@ -588,7 +588,7 @@ mod tests {
             user.starts_with("HOOKPROMPT: decide\n\nARGUMENTS: "),
             "{user}"
         );
-        let serialized = crate::event_json_on_one_line(&event);
+        let serialized = one_line(&event);
         assert!(user.ends_with(&serialized), "{user}");
         // One line: the JSON half carries no newline of its own.
         let arguments = user.split(ARGUMENTS_SEPARATOR).nth(1).expect("separator");

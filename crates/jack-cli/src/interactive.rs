@@ -1325,7 +1325,9 @@ pub async fn run_interactive(
     // launch's own process cwd.
     ui.set_cwd(cwd.clone());
     let mut agent_config = AgentConfig {
-        model,
+        // Cloned, not moved: the `prompt` hook transport below names this same resolved model
+        // (#572 §5), and it is built after this struct.
+        model: model.clone(),
         max_turns: None,
         ..Default::default()
     };

@@ -24,10 +24,6 @@ use std::sync::Arc;
 
 use jack_hooks::prompt::PromptTransport;
 use jack_provider::{ContentBlock, Message, Provider, Request, Role};
-// `EventStream` is `Pin<Box<dyn Stream + Send>>`, so draining it means calling
-// `Stream::poll_next` — the trait must be in scope. `jack-provider` gets it from `futures-core`;
-// `jack-core` does not depend on that crate directly, and `futures-util` re-exports it.
-use futures_util::Stream;
 
 /// The `max_tokens` the observed request carried (spec §2 / fixture `model_request.max_tokens`).
 /// Declared from the capture, not measured as a constraint the model needs.
@@ -114,7 +110,10 @@ impl PromptTransport for LivePromptTransport {
         let mut cx = std::task::Context::from_waker(waker);
         let mut assembler = jack_provider::TurnAssembler::new();
         loop {
-            match stream.as_mut().poll_next(&mut cx) {
+            // Fully qualified: `EventStream` is `Pin<Box<dyn Stream + Send>>`, so this is a trait
+            // method. Naming the trait at the call site keeps it correct without relying on an
+            // import rustc flagged as redundant.
+            match futures_util::Stream::poll_next(stream.as_mut(), &mut cx) {
                 std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
                 std::task::Poll::Ready(Some(Err(err))) => return Err(err.to_string()),
                 std::task::Poll::Ready(None) => break,
