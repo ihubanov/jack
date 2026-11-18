@@ -6589,12 +6589,29 @@ impl Agent {
             None
         };
         if let Some(criteria) = &derived {
-            let unverified = crate::verify::check_citations(criteria, used);
+            // #609 §4: `prove_goal` is the ONE place a criterion is judged, and it is #600's
+            // `check_citations` plus the evidence bar — not a second path. A criterion #600 accepts
+            // but whose claim is a model assertion is refused here, and the steer says what would
+            // count instead (run the check and show its output).
+            let unverified = crate::verify::prove_goal(criteria, used);
             if !unverified.is_empty() {
                 // Not a probability: the criterion is the request's own, and the call it cites is
-                // absent, failed or older than the last write. `0.0` reuses the confident-failure
-                // end rather than inventing a fourth kind of verdict.
-                let reason = crate::verify::unverified_reason(&unverified);
+                // absent, failed or older than the last write, or the evidence it rests on cannot
+                // close a goal. `0.0` reuses the confident-failure end rather than inventing a
+                // fourth kind of verdict.
+                //
+                // The wording is chosen by the refusal kind: an ordinary unverified criterion gets
+                // `unverified_reason`'s "check it now", while an evidence-bar refusal gets the §4
+                // sentence naming the four observing sources — the model's next move differs (it
+                // has to *run* a check, not merely do more of the task).
+                let evidence_bar = unverified
+                    .iter()
+                    .any(|item| matches!(item, crate::verify::Unverified::NotEvidence { .. }));
+                let reason = if evidence_bar {
+                    crate::verify::prove_goal_refusal(&unverified)
+                } else {
+                    crate::verify::unverified_reason(&unverified)
+                };
                 emit(
                     crate::verify::AXIS_VERIFICATION,
                     "block",
@@ -6614,7 +6631,7 @@ impl Agent {
                 "ok",
                 None,
                 &format!(
-                    "all {} derived criteria cite valid evidence",
+                    "all {} derived criteria are proved by evidence that qualifies",
                     criteria.len()
                 ),
             );
