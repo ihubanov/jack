@@ -953,11 +953,7 @@ mod tests {
     #[test]
     fn resumable_todos_renders_the_list_in_priority_order_with_state() {
         let mut graph = Graph::default();
-        for (id, priority, content) in [
-            ("b", 1, "second"),
-            ("a", 0, "first"),
-            ("c", 2, "third"),
-        ] {
+        for (id, priority, content) in [("b", 1, "second"), ("a", 0, "first"), ("c", 2, "third")] {
             graph
                 .apply(&GraphEvent::Node {
                     id: id.to_string(),

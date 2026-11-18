@@ -124,6 +124,10 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
+            // The inner `move` closure owns everything it touches, so `first` would be moved on
+            // its FIRST connection and the loop could never serve a second (E0382). Clone it per
+            // connection: the fan-out is one SSE turn per request, so the copy is trivial.
+            let first = first.clone();
             let n = served;
             served += 1;
             std::thread::spawn(move || {
@@ -228,7 +232,9 @@ fn write_then_kill(home: &Path, session_id: &str) {
     let mut saw_item = false;
     while Instant::now() < deadline {
         if let Some(child_status) = child.try_wait().expect("try_wait") {
-            panic!("process 1 exited before the kill ({child_status:?}); the test means to SIGKILL it");
+            panic!(
+                "process 1 exited before the kill ({child_status:?}); the test means to SIGKILL it"
+            );
         }
         let journals = graph_journals(home);
         if journals.iter().any(|path| {
@@ -290,7 +296,11 @@ fn a_killed_session_resumes_from_the_persisted_graph() {
     // The kill happened, so the journal on disk IS the durability witness — check it before the
     // restart, exactly as the report-restart test checks the log before resuming.
     let journals = graph_journals(&home);
-    assert_eq!(journals.len(), 1, "one graph journal per session: {journals:?}");
+    assert_eq!(
+        journals.len(),
+        1,
+        "one graph journal per session: {journals:?}"
+    );
     let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
     assert!(
         journal_text.contains(ITEM_ONE) && journal_text.contains(ITEM_TWO),
@@ -306,8 +316,7 @@ fn a_killed_session_resumes_from_the_persisted_graph() {
     // The note is a meta turn, so it must appear ONCE, not once per resume.
     let carrying = rows.iter().filter(|body| body.contains(ITEM_TWO)).count();
     assert_eq!(
-        carrying,
-        1,
+        carrying, 1,
         "the restored list must ride exactly one request, not {}: {rows:?}",
         carrying
     );

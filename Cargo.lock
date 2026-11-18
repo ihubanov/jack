@@ -907,6 +907,7 @@ dependencies = [
  "jack-context",
  "jack-core",
  "jack-dynmem",
+ "jack-graph",
  "jack-herdr",
  "jack-hooks",
  "jack-mcp",
@@ -949,6 +950,7 @@ dependencies = [
  "jack-config",
  "jack-context",
  "jack-dynmem",
+ "jack-graph",
  "jack-hooks",
  "jack-provider",
  "libc",
@@ -967,6 +969,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "jack-graph"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -1094,6 +1103,7 @@ dependencies = [
  "jack-bridge",
  "jack-config",
  "jack-context",
+ "jack-graph",
  "jack-perm",
  "jack-provider",
  "jack-sandbox",

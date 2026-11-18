@@ -1551,9 +1551,7 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     let already = messages.iter().any(|message| {
         message.is_meta
             && message.content.iter().any(|block| match block {
-                ContentBlock::Text { text } => {
-                    text.contains(jack_graph::RESTORED_TODOS_HEADER)
-                }
+                ContentBlock::Text { text } => text.contains(jack_graph::RESTORED_TODOS_HEADER),
                 _ => false,
             })
     });
@@ -1567,7 +1565,10 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
     let restored = match jack_graph::Journal::new(path).replay() {
         Ok(graph) => graph.resumable_todos(),
         Err(err) => {
-            eprintln!("warning: #610: could not read the task graph at {}: {err}", path.display());
+            eprintln!(
+                "warning: #610: could not read the task graph at {}: {err}",
+                path.display()
+            );
             None
         }
     };
