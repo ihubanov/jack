@@ -21,9 +21,21 @@ description: The full work loop for a claimed issue — implement in Rust from t
    ask**; copying the expected diff in by hand is forbidden even when it is byte-identical —
    the artifact is evidence of what the tree produces, and a transcript of the diff is not.
    The `docs/provenance/<area>/` **fragments** are the source and are edited by hand as usual.
-5. Commit on your feature branch; push; **open the MR** with an explicit `-X POST`
-   (`POST /projects/:id/merge_requests`) and set `labels=by-jack` in that same request. Never
-   commit to `main`. Then leave it alone: **never arm it** (`merge_when_pipeline_succeeds`),
+5. Commit on your feature branch; push; **open the MR through `ops/mr-create.sh`** — never
+   hand-roll `glab mr create` or the `-o merge_request.create` push form:
+
+   ```
+   ops/mr-create.sh --source-branch <br> --title "Relates to #N: <what changed>" \
+                    --description-file /tmp/mr-body.md
+   ```
+
+   The helper sets `labels=by-jack` in the create POST, then **GETs the MR back and exits non-zero
+   unless GitLab stored the label** (5 = label missing, 4 = no open MR for the branch, 3 = the
+   read-back failed). Quote its output line when you report the MR open — "I created it" is not
+   evidence, the GET is. This is a hard-won rule, not ceremony: `glab mr create --fill` and the
+   `-o merge_request.create` push form both **exit 0 in silence** while sending no label, and the
+   MR then looks perfectly normal while sitting outside the supervisor's review path.
+   Never commit to `main`. Then leave it alone: **never arm it** (`merge_when_pipeline_succeeds`),
    never merge it, never close it, and never toggle its Draft flag. The supervisor reviews and
    merges; the Architect closes the issue. There is no arming step to remember and none to retry
    (the `405`-until-the-pipeline-registers dance is gone with the arm) — `mr-automerge` now runs
