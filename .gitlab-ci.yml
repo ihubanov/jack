@@ -1054,7 +1054,9 @@ board-sync:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"'
-  before_script: []
+  # The runner has no direct egress: dial the API through the shared proxy anchor (the same text
+  # `publish` runs). `before_script: []` dialled directly and the first fetch failed (job 258094).
+  before_script: *egress-proxy-env
   cache: { key: "board-sync", paths: [] }
   variables:
     GITLAB_API: "$CI_API_V4_URL"
