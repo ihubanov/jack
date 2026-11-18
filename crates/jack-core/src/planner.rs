@@ -113,6 +113,12 @@ impl Debounce {
         self.last_write = Some(at);
     }
 
+    /// The settling window this debouncer was built with.
+    #[must_use]
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
     /// Whether the window has gone quiet as of `now` — and if so, consume the pending burst so the
     /// next call answers `false` until another write arrives.
     ///
@@ -161,6 +167,13 @@ pub struct Frontier {
     /// For each goal that is **not** [`NodeState::Done`], the number of its spawned subtasks that
     /// are still work to do (neither `done` nor `exhausted`).
     pub ready_by_goal: BTreeMap<String, usize>,
+    /// Subtasks that came back [`NodeState::Blocked`] or [`NodeState::Exhausted`].
+    ///
+    /// These are counted separately because they are **not** ready work: a blocked subtask cannot
+    /// be executed, but it also will not go away on its own, so it is precisely the case that
+    /// needs a planner to re-plan around it (§3). Counting it as ready would collapse the frontier
+    /// to the worker inference and silently retry work that already failed.
+    pub stalled: usize,
 }
 
 impl Frontier {
@@ -171,18 +184,32 @@ impl Frontier {
     #[must_use]
     pub fn of(graph: &store::Graph) -> Self {
         // Ids of subtasks that are still work to do. An absent state reads as open, matching
-        // `Graph::state`.
+        // `Graph::state`. `blocked`/`exhausted` are excluded here and counted as `stalled`: they
+        // are not executable, but only a planner can dispose of them.
         let ready: Vec<&str> = graph
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
             .filter(|n| {
                 !matches!(
                     graph.state(&n.id),
-                    Some(store::NodeState::Done) | Some(store::NodeState::Exhausted)
+                    Some(store::NodeState::Done)
+                        | Some(store::NodeState::Exhausted)
+                        | Some(store::NodeState::Blocked)
                 )
             })
             .map(|n| n.id.as_str())
             .collect();
+
+        let stalled = graph
+            .nodes()
+            .filter(|n| n.kind == store::NodeKind::Subtask)
+            .filter(|n| {
+                matches!(
+                    graph.state(&n.id),
+                    Some(store::NodeState::Blocked) | Some(store::NodeState::Exhausted)
+                )
+            })
+            .count();
 
         let mut ready_by_goal: BTreeMap<String, usize> = BTreeMap::new();
         for goal in graph.nodes() {
@@ -197,7 +224,10 @@ impl Frontier {
                 .count();
             ready_by_goal.insert(goal.id.clone(), count);
         }
-        Self { ready_by_goal }
+        Self {
+            ready_by_goal,
+            stalled,
+        }
     }
 
     /// The total ready subtasks across every unsatisfied goal.
@@ -208,12 +238,13 @@ impl Frontier {
 
     /// Whether the frontier branches, which is the split trigger.
     ///
-    /// Any of these is a branch: more than one ready subtask in total, or an open goal that no
-    /// ready subtask serves (its work is not yet decomposed). A single goal with a single ready
-    /// subtask collapses to the worker inference — that is §3's frontier-collapse rule.
+    /// Any of these is a branch: more than one ready subtask in total, an open goal that no ready
+    /// subtask serves (its work is not yet decomposed), or a subtask left `blocked`/`exhausted`.
+    /// A single goal with a single ready subtask and nothing stalled collapses to the worker
+    /// inference — that is §3's frontier-collapse rule.
     #[must_use]
     pub fn branches(&self) -> bool {
-        self.ready_total() > 1 || self.ready_by_goal.values().any(|&n| n == 0)
+        self.ready_total() > 1 || self.ready_by_goal.values().any(|&n| n == 0) || self.stalled > 0
     }
 }
 
@@ -265,14 +296,27 @@ pub enum Decision {
     Planner,
 }
 
-/// Decide one evaluation. Pure: gates, guards, and the frontier, in that order.
+/// Decide one evaluation. Pure: gates, guards, stagnation, and the frontier, in that order.
 ///
 /// `enabled` is [`PlannerSettings::planner`]. A disabled planner still reports [`Decision::Skip`]
 /// rather than lying about a split it will not act on.
+///
+/// `stagnation` is the §6 signal for the loop's current subtask. A repeating summary forces one
+/// planner inference even when the frontier would collapse: the worker has stopped making
+/// progress, so spending another identical worker turn is the silent loop §6 exists to stop.
 #[must_use]
-pub fn decide(enabled: bool, guards: CheapGuards, quiet: bool, frontier: &Frontier) -> Decision {
+pub fn decide(
+    enabled: bool,
+    guards: CheapGuards,
+    quiet: bool,
+    frontier: &Frontier,
+    stagnation: Stagnation,
+) -> Decision {
     if !enabled || guards.short_circuits() || quiet {
         return Decision::Skip;
+    }
+    if stagnation == Stagnation::Repeating {
+        return Decision::Planner;
     }
     match Split::of(frontier) {
         Split::Collapse => Decision::Collapse,
@@ -381,6 +425,201 @@ pub fn evidence_count(graph: &store::Graph) -> usize {
         .count()
 }
 
+/// The sorted ids of goals that are not [`NodeState::Done`] — the fingerprint the
+/// [`quiet_check`] compares across an evaluation.
+#[must_use]
+pub fn open_goal_fingerprint(graph: &store::Graph) -> Vec<String> {
+    let mut open: Vec<String> = graph
+        .nodes()
+        .filter(|n| n.kind == store::NodeKind::Goal && !is_done(graph, &n.id))
+        .map(|n| n.id.clone())
+        .collect();
+    open.sort();
+    open
+}
+
+/// The summary of the subtask currently in hand, for the §6 detector.
+///
+/// A `running` subtask wins; failing that the first open subtask is the work in hand. Its
+/// `summary` field is used when present, else `content` (the `TodoWrite` mirror writes that), so a
+/// graph built by either writer feeds the same detector.
+#[must_use]
+pub fn current_subtask_summary(graph: &store::Graph) -> Option<String> {
+    let pick = |want: Option<store::NodeState>| {
+        graph
+            .nodes()
+            .find(|n| {
+                n.kind == store::NodeKind::Subtask
+                    && match want {
+                        Some(state) => graph.state(&n.id) == Some(state),
+                        None => !matches!(
+                            graph.state(&n.id),
+                            Some(store::NodeState::Done)
+                                | Some(store::NodeState::Exhausted)
+                                | Some(store::NodeState::Blocked)
+                        ),
+                    }
+            })
+            .cloned()
+    };
+    let node = pick(Some(store::NodeState::Running)).or_else(|| pick(None))?;
+    node.fields
+        .get("summary")
+        .or_else(|| node.fields.get("content"))
+        .and_then(|value| value.as_str())
+        .map(ToString::to_string)
+}
+
+/// The loop's one-call gate: settings, debounce, quiet-check, guards, stagnation, and the split,
+/// folded into a single [`Decision`] per evaluation.
+///
+/// This is what the execution loop holds. Keeping the fold here rather than in `agent.rs` is what
+/// makes "a burst of writes is one evaluation" testable without a turn loop.
+#[derive(Debug)]
+pub struct PlanGate {
+    settings: PlannerSettings,
+    debounce: Debounce,
+    detector: StagnationDetector,
+    fingerprint: Vec<String>,
+    /// Whether a worker turn is in flight. The loop sets it, so the quiet-check can tell "nothing
+    /// changed and work is already running" from "nothing changed and work is idle".
+    in_flight: bool,
+    stagnation: Stagnation,
+    /// The graph's change signature at the last evaluation, so a write is noted only when the graph
+    /// actually moved. Without this the debounce would restart on every loop iteration and never
+    /// fall due.
+    signature: Option<(usize, usize, usize, u64)>,
+}
+
+/// A cheap signature of what a graph says: node count, edge count, how many subtasks have left
+/// `open`, and the round counter. Any graph change worth evaluating moves at least one of these.
+fn change_signature(graph: &store::Graph) -> (usize, usize, usize, u64) {
+    let moved = graph
+        .nodes()
+        .filter(|n| !matches!(graph.state(&n.id), None | Some(store::NodeState::Open)))
+        .count();
+    (
+        graph.nodes().count(),
+        graph.edges().len(),
+        moved,
+        graph.round(),
+    )
+}
+
+impl PlanGate {
+    /// An armed gate. The caller has usually resolved `settings` from the environment.
+    #[must_use]
+    pub fn new(settings: PlannerSettings) -> Self {
+        Self {
+            settings,
+            debounce: Debounce::new(DEBOUNCE),
+            detector: StagnationDetector::new(),
+            fingerprint: Vec::new(),
+            in_flight: false,
+            stagnation: Stagnation::Progressing,
+            signature: None,
+        }
+    }
+
+    /// Whether the planner is switched on at all.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.settings.planner
+    }
+
+    /// Record that the graph changed, restarting the debounce window.
+    pub fn note_write(&mut self, at: Instant) {
+        self.debounce.note_write(at);
+    }
+
+    /// Request the next [`Self::evaluate`] outright, bypassing the settling window.
+    ///
+    /// This exists for one caller: the turn loop (#611 Stage 2). The loop calls `evaluate` at most
+    /// once per turn and bounds the total spend, so [`Debounce`] has nothing to protect there — and
+    /// [`Self::note_change`] is actively wrong for it, because it only re-arms when the graph's
+    /// signature *moves*. A stalled subtask or a repeating summary is precisely a graph whose
+    /// signature is not moving, so `note_change` left the gate evaluating once and then skipping
+    /// forever (measured: `NON_SKIP_EVALUATIONS = 1` over eight drives; pinned by
+    /// `a_static_graph_is_evaluated_only_once`). Back-dating the write by one window makes the next
+    /// `due` call true, so this evaluation happens; the burst-coalescing the window provides is not
+    /// needed because the loop cannot call here more than once per turn.
+    pub fn request_evaluation(&mut self, at: Instant) {
+        let window = self.debounce.window();
+        self.debounce
+            .note_write(at.checked_sub(window).unwrap_or(at));
+    }
+
+    /// Note a write **only if the graph actually changed** since the last evaluation, so the loop
+    /// can call this every iteration without restarting the debounce window.
+    ///
+    /// Returns whether a change was noted.
+    pub fn note_change(&mut self, graph: &store::Graph, at: Instant) -> bool {
+        let signature = change_signature(graph);
+        if self.signature == Some(signature) {
+            return false;
+        }
+        self.signature = Some(signature);
+        self.debounce.note_write(at);
+        true
+    }
+
+    /// Tell the gate whether a worker turn is in flight (the quiet-check's first argument).
+    pub fn set_in_flight(&mut self, in_flight: bool) {
+        self.in_flight = in_flight;
+    }
+
+    /// The last §6 signal this gate observed.
+    #[must_use]
+    pub fn stagnation(&self) -> Stagnation {
+        self.stagnation
+    }
+
+    /// Evaluate once. `now` is injected so the debounce is testable without sleeping.
+    ///
+    /// Returns the [`Decision`] the loop acts on. A disabled, still-settling, guarded or no-op
+    /// evaluation is [`Decision::Skip`] — and the detector is only advanced on a real evaluation,
+    /// so a debounced burst cannot inflate the repeat count.
+    pub fn evaluate(
+        &mut self,
+        graph: &store::Graph,
+        guards: CheapGuards,
+        now: Instant,
+    ) -> Decision {
+        if !self.settings.planner {
+            return Decision::Skip;
+        }
+        if !self.debounce.due(now) {
+            return Decision::Skip;
+        }
+        let after = open_goal_fingerprint(graph);
+        let quiet = quiet_check(self.in_flight, &self.fingerprint, &after);
+        self.fingerprint = after;
+        self.stagnation = self.detector.observe(
+            current_subtask_summary(graph).as_deref(),
+            evidence_count(graph),
+        );
+        decide(
+            self.settings.planner,
+            guards,
+            quiet,
+            &Frontier::of(graph),
+            self.stagnation,
+        )
+    }
+}
+
+/// The one planner inference the loop spends when [`Decision::Planner`] fires.
+///
+/// Core owns *when* a planner turn is spent (the gate above); this trait owns *what it does*. That
+/// split keeps the decision pure and testable while letting the real inference be a bounded model
+/// call — the same seam [`crate::verify::CriteriaDeriver`] uses for the #600 done-check, so no
+/// implementor is required for the loop to build or run.
+pub trait PlannerSplit: Send + Sync {
+    /// Re-plan the frontier: prioritise, prune, or spawn. The returned text is folded into the
+    /// turn as a steer. `None` declines to re-plan, and the loop continues as it would have.
+    fn plan(&self, graph: &store::Graph, frontier: &Frontier) -> Option<String>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +726,7 @@ mod tests {
     fn a_guard_short_circuits_the_evaluation() {
         let frontier = Frontier {
             ready_by_goal: [("g".to_string(), 5)].into_iter().collect(),
+            stalled: 0,
         };
         assert!(CheapGuards {
             paused_or_terminal: true,
@@ -508,7 +748,8 @@ mod tests {
                     budget_exhausted: false
                 },
                 false,
-                &frontier
+                &frontier,
+                Stagnation::Progressing
             ),
             Decision::Skip
         );
@@ -525,7 +766,13 @@ mod tests {
         // Nothing in flight → the change is real work to pick up.
         assert!(!quiet_check(false, &goals, &goals));
         assert_eq!(
-            decide(true, CheapGuards::default(), true, &Frontier::default()),
+            decide(
+                true,
+                CheapGuards::default(),
+                true,
+                &Frontier::default(),
+                Stagnation::Progressing
+            ),
             Decision::Skip
         );
     }
@@ -535,6 +782,7 @@ mod tests {
     fn the_split_fires_iff_the_frontier_branches() {
         let single = Frontier {
             ready_by_goal: [("g".to_string(), 1)].into_iter().collect(),
+            stalled: 0,
         };
         assert_eq!(
             Split::of(&single),
@@ -544,6 +792,7 @@ mod tests {
 
         let two_subtasks = Frontier {
             ready_by_goal: [("g".to_string(), 2)].into_iter().collect(),
+            stalled: 0,
         };
         assert_eq!(Split::of(&two_subtasks), Split::Planner);
 
@@ -551,12 +800,14 @@ mod tests {
             ready_by_goal: [("g1".to_string(), 1), ("g2".to_string(), 1)]
                 .into_iter()
                 .collect(),
+            stalled: 0,
         };
         assert_eq!(Split::of(&two_goals), Split::Planner);
 
         // An open goal with nothing ready is not yet decomposed — that is a branch too.
         let undecomposed = Frontier {
             ready_by_goal: [("g".to_string(), 0)].into_iter().collect(),
+            stalled: 0,
         };
         assert_eq!(Split::of(&undecomposed), Split::Planner);
 
@@ -675,14 +926,448 @@ mod tests {
     fn a_disabled_planner_always_skips() {
         let branchy = Frontier {
             ready_by_goal: [("g".to_string(), 9)].into_iter().collect(),
+            stalled: 0,
         };
         assert_eq!(
-            decide(false, CheapGuards::default(), false, &branchy),
+            decide(
+                false,
+                CheapGuards::default(),
+                false,
+                &branchy,
+                Stagnation::Progressing
+            ),
             Decision::Skip
         );
         assert_eq!(
-            decide(true, CheapGuards::default(), false, &branchy),
+            decide(
+                true,
+                CheapGuards::default(),
+                false,
+                &branchy,
+                Stagnation::Progressing
+            ),
             Decision::Planner
+        );
+    }
+
+    /// §3: a subtask that came back `blocked` is precisely the case a planner must re-plan around.
+    /// It is not executable, so it must NOT be counted as ready — the bug this pins is a blocked
+    /// subtask collapsing the frontier to the worker inference.
+    #[test]
+    fn a_blocked_subtask_branches_the_frontier() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            state("s1", store::NodeState::Blocked),
+        ]);
+        let frontier = Frontier::of(&graph);
+        assert_eq!(frontier.stalled, 1, "blocked is stalled, not ready");
+        assert_eq!(
+            frontier.ready_by_goal.get("g"),
+            Some(&0),
+            "a blocked subtask is not ready work"
+        );
+        assert_eq!(Split::of(&frontier), Split::Planner);
+    }
+
+    /// §6: a repeating summary forces a planner inference even when the frontier would collapse
+    /// to a single worker turn — that is the silent loop the detector exists to break.
+    #[test]
+    fn stagnation_forces_a_planner_turn_on_a_collapsed_frontier() {
+        let collapsed = Frontier {
+            ready_by_goal: [("g".to_string(), 1)].into_iter().collect(),
+            stalled: 0,
+        };
+        assert_eq!(
+            decide(
+                true,
+                CheapGuards::default(),
+                false,
+                &collapsed,
+                Stagnation::Progressing
+            ),
+            Decision::Collapse,
+            "not stagnating: one inference"
+        );
+        assert_eq!(
+            decide(
+                true,
+                CheapGuards::default(),
+                false,
+                &collapsed,
+                Stagnation::Repeating
+            ),
+            Decision::Planner,
+            "stagnating: re-plan instead of repeating the worker turn"
+        );
+    }
+
+    /// The trigger set from §3 exactly: planner iff the frontier branches, a subtask is stalled,
+    /// or the loop is stagnating — and never when the switch is off.
+    #[test]
+    fn every_trigger_fires_only_with_the_switch_on() {
+        let single_branch = Frontier {
+            ready_by_goal: [("g".to_string(), 2)].into_iter().collect(),
+            stalled: 0,
+        };
+        let stalled = Frontier {
+            ready_by_goal: BTreeMap::new(),
+            stalled: 1,
+        };
+        let flat = Frontier::default();
+        for (frontier, stagnation, expected) in [
+            (&single_branch, Stagnation::Progressing, Decision::Planner),
+            (&stalled, Stagnation::Progressing, Decision::Planner),
+            (&flat, Stagnation::Repeating, Decision::Planner),
+            (&flat, Stagnation::Progressing, Decision::Collapse),
+        ] {
+            assert_eq!(
+                decide(true, CheapGuards::default(), false, frontier, stagnation),
+                expected,
+                "switch on"
+            );
+            assert_eq!(
+                decide(false, CheapGuards::default(), false, frontier, stagnation),
+                Decision::Skip,
+                "switch off must never spend an inference"
+            );
+        }
+    }
+
+    /// The gate the loop holds: OFF means OFF, whatever the graph looks like.
+    #[test]
+    fn an_off_gate_never_evaluates() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            node("s2", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            edge("g", "s2", store::EdgeKind::Spawns),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings::install_default());
+        assert!(!gate.enabled());
+        gate.note_write(Instant::now());
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), Instant::now()),
+            Decision::Skip
+        );
+    }
+
+    /// §3 step 1 at the gate: a burst of writes is ONE evaluation, not one per write.
+    #[test]
+    fn a_burst_is_one_evaluation_at_the_gate() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            node("s2", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            edge("g", "s2", store::EdgeKind::Spawns),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let start = Instant::now();
+        for i in 0..10 {
+            gate.note_write(start + Duration::from_millis(i * 50));
+        }
+        // Still settling: every call inside the window skips, however many there are.
+        for offset in [100u64, 200, 300, 440] {
+            assert_eq!(
+                gate.evaluate(
+                    &graph,
+                    CheapGuards::default(),
+                    start + Duration::from_millis(offset)
+                ),
+                Decision::Skip
+            );
+        }
+        // Quiet: exactly one evaluation fires, and the next call is a no-op again.
+        assert_eq!(
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                start + Duration::from_millis(450 + 800)
+            ),
+            Decision::Planner,
+            "two ready subtasks branch"
+        );
+        assert_eq!(
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                start + Duration::from_millis(450 + 900)
+            ),
+            Decision::Skip,
+            "the burst was consumed"
+        );
+    }
+
+    /// §3 step 2 at the gate: in flight with no goal change is a no-op skip.
+    #[test]
+    fn the_gate_skips_when_in_flight_and_no_goal_changed() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            node("s2", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            edge("g", "s2", store::EdgeKind::Spawns),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        // First evaluation learns the fingerprint and branches.
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), t0 + DEBOUNCE),
+            Decision::Planner
+        );
+        // A second write with the SAME open goals while a worker is in flight is a no-op.
+        gate.set_in_flight(true);
+        gate.note_write(t0 + Duration::from_millis(2000));
+        assert_eq!(
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(2800)
+            ),
+            Decision::Skip
+        );
+    }
+
+    /// #611 regression: trigger 2 (§3) must survive the quiet-check.
+    ///
+    /// A `blocked` subtask adds no new open goal, so the fingerprint is unchanged on the second
+    /// evaluation — which is exactly the state the quiet-check suppresses *when a worker turn is in
+    /// flight*. With nothing in flight (the loop's real state at the top of a turn) the second
+    /// evaluation must still return `Planner`.
+    ///
+    /// **What this test does NOT prove.** It was written to pin the `agent.rs` call site, and it
+    /// does not: the negative control (reverting that call site to `set_in_flight(true)`) leaves
+    /// this test green, because the test supplies its own in-flight state. It pins [`decide`]'s
+    /// contract under `in_flight = false`; the call site needs an agent-level test.
+    #[test]
+    fn a_stalled_subtask_fires_through_the_gate_with_nothing_in_flight() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s1", store::NodeKind::Subtask),
+            edge("g", "s1", store::EdgeKind::Spawns),
+            state("s1", store::NodeState::Blocked),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), t0 + DEBOUNCE),
+            Decision::Planner,
+            "a blocked subtask branches the frontier"
+        );
+        // Same graph: no new open goal, so the fingerprint does not move. Nothing is in flight.
+        gate.set_in_flight(false);
+        gate.note_write(t0 + Duration::from_millis(2000));
+        assert_eq!(
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(2800)
+            ),
+            Decision::Planner,
+            "the quiet-check must not mask a stalled subtask"
+        );
+    }
+
+    /// #611 regression: trigger 3 (§6) must survive the quiet-check on an unchanged fingerprint.
+    ///
+    /// The repeating summary is the *defining* case of "nothing new": no evidence is added, so the
+    /// open-goal fingerprint never moves. That must still reach `Planner`, not `Skip`.
+    ///
+    /// **Scope, measured.** This drives `evaluate` with an explicit `note_write` before each call,
+    /// so it pins what the gate does *given an evaluation*. It does NOT prove the loop ever reaches
+    /// one: `PlanGate::note_change` only restarts the debounce when the graph's signature actually
+    /// moves, so a **static** graph is evaluated exactly once and never again — measured at
+    /// `NON_SKIP_EVALUATIONS = 1` over eight drives. See `a_static_graph_is_evaluated_only_once`
+    /// for that limit pinned as its own test.
+    #[test]
+    fn stagnation_fires_through_the_gate_with_an_unchanged_fingerprint() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        // Three evaluations of the SAME summary with a constant evidence count reach `Repeating`.
+        let mut seen = Vec::new();
+        for n in 1..=STAGNATION_REPEATS {
+            let at = t0 + DEBOUNCE * n as u32;
+            gate.note_write(at);
+            seen.push(gate.evaluate(&graph, CheapGuards::default(), at + DEBOUNCE));
+        }
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Repeating,
+            "three identical summaries with no new evidence stagnate"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(Decision::Planner),
+            "a repeating summary must re-plan, not repeat the worker turn"
+        );
+    }
+
+    /// The measured limit of the **`note_change`** path (#611 Stage 2): on a static graph,
+    /// `note_change` reports no change after the first drive, so the debounce is never restarted and
+    /// `evaluate` returns `Skip` forever. Measured over eight drives at 2× the debounce window
+    /// apart: exactly ONE non-skip evaluation, and `stagnation` never leaves `Progressing`.
+    ///
+    /// This is why the turn loop does NOT use `note_change`: a stalled subtask or a repeating
+    /// summary is precisely a graph whose signature is not moving, so `note_change` would leave
+    /// triggers 2 and 3 inert. The loop calls [`PlanGate::request_evaluation`] instead, which
+    /// [`a_requested_evaluation_repeats_on_a_static_graph`] pins from the other side. Keep this test
+    /// to characterise `note_change`; it is a property of that method, not of the wired path.
+    #[test]
+    fn a_static_graph_is_evaluated_only_once() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.set_in_flight(false);
+        let t0 = Instant::now();
+        let mut non_skip = 0;
+        for i in 0..8u32 {
+            let at = t0 + DEBOUNCE * (i * 2 + 1);
+            gate.note_change(&graph, at);
+            if gate.evaluate(&graph, CheapGuards::default(), at + DEBOUNCE) != Decision::Skip {
+                non_skip += 1;
+            }
+        }
+        assert_eq!(
+            non_skip, 1,
+            "a static graph is evaluated once and then never again"
+        );
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Progressing,
+            "the detector never advances, so stagnation cannot fire through the gate"
+        );
+    }
+
+    /// The wired path (#611 Stage 2): `request_evaluation` bypasses the settling window, so a
+    /// **static** graph keeps being evaluated — which is what makes triggers 2 and 3 reachable. The
+    /// per-run `PLANNER_TURNS_MAX` bound in `agent.rs`, not the debounce, is what stops the spend.
+    ///
+    /// This is the regression guard for the defect the negative control found: with `note_change`
+    /// the count below is 1 and the repeating summary is never observed.
+    #[test]
+    fn a_requested_evaluation_repeats_on_a_static_graph() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.set_in_flight(false);
+        let t0 = Instant::now();
+        let mut seen = Vec::new();
+        for n in 1..=STAGNATION_REPEATS {
+            let at = t0 + DEBOUNCE * (n as u32 * 2);
+            gate.request_evaluation(at);
+            seen.push(gate.evaluate(&graph, CheapGuards::default(), at));
+        }
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Repeating,
+            "a requested evaluation must reach the detector, so a stalled loop stagnates"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(Decision::Planner),
+            "a repeating summary on a collapsed frontier still re-plans"
+        );
+    }
+
+    /// The detector is only advanced on a real evaluation, so a settling burst cannot inflate the
+    /// repeat count and fake a stagnation signal.
+    #[test]
+    fn a_debounced_call_does_not_advance_the_detector() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        // Many calls inside the window: all skip, none observes.
+        for offset in [10u64, 20, 30, 40] {
+            gate.evaluate(
+                &graph,
+                CheapGuards::default(),
+                t0 + Duration::from_millis(offset),
+            );
+        }
+        assert_eq!(gate.stagnation(), Stagnation::Progressing);
+        assert_eq!(
+            gate.evaluate(&graph, CheapGuards::default(), t0 + DEBOUNCE),
+            Decision::Collapse,
+            "one running subtask collapses"
+        );
+    }
+
+    /// The fingerprint is the open goals only — a done goal leaves it, which is the change the
+    /// quiet-check must notice.
+    #[test]
+    fn the_fingerprint_tracks_open_goals() {
+        let graph = build(&[
+            node("g1", store::NodeKind::Goal),
+            node("g2", store::NodeKind::Goal),
+        ]);
+        assert_eq!(
+            open_goal_fingerprint(&graph),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+        let closed = build(&[
+            node("g1", store::NodeKind::Goal),
+            node("g2", store::NodeKind::Goal),
+            state("g2", store::NodeState::Done),
+        ]);
+        assert_eq!(open_goal_fingerprint(&closed), vec!["g1".to_string()]);
+    }
+
+    /// The subtask summary reads `summary`, else `content` — so the run said by a graph built by
+    /// the `TodoWrite` mirror feeds the detector the same way.
+    #[test]
+    fn the_current_subtask_summary_reads_either_field() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        // The test helper writes `{"summary": id}`.
+        assert_eq!(current_subtask_summary(&graph), Some("s".to_string()));
+
+        let mut mirror = store::Graph::default();
+        mirror
+            .apply(&store::Event::Node {
+                id: "t".to_string(),
+                kind: store::NodeKind::Subtask,
+                ts: 1,
+                fields: json!({"content": "fix the parser"}),
+            })
+            .expect("apply");
+        assert_eq!(
+            current_subtask_summary(&mirror),
+            Some("fix the parser".to_string())
+        );
+        assert_eq!(
+            current_subtask_summary(&store::Graph::default()),
+            None,
+            "no subtask, no summary"
         );
     }
 }
