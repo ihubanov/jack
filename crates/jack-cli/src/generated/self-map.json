@@ -168,6 +168,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/graph_resume_610.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
@@ -289,6 +293,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/graph_resume_610.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -896,6 +904,10 @@
         },
         {
           "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/graph_resume_610.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
@@ -974,6 +986,7 @@
           "path_deps": [
             "../jack-context",
             "../jack-dynmem",
+            "../jack-graph",
             "../jack-herdr",
             "../jack-hooks",
             "../jack-sage",

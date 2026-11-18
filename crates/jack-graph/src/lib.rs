@@ -38,6 +38,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+/// How [`Graph::resumable_todos`] opens the note a resumed session gets. A resumed driver
+/// recognises a history that already carries it by this header, the same way the #304 agent-type
+/// reminder is recognised — so a run that resumes twice does not stack two copies.
+pub const RESTORED_TODOS_HEADER: &str = "Your task list, restored from the persisted graph:";
+
 use serde_json::{json, Value};
 
 // §5: claiming a subtask — the CAS that sets `running`, the lease that keeps it alive, and the
@@ -523,6 +528,51 @@ impl Graph {
     pub fn round(&self) -> u64 {
         self.round
     }
+
+    /// The journal's live subtasks, rendered as the checklist a resumed session owes its model —
+    /// or `None` when there is nothing to restore.
+    ///
+    /// Stage 1's resumability promise is that a kill + restart recovers the task **from the
+    /// graph**, with no transcript replay. The list that was in the dead process's context is
+    /// exactly what a resume must read back, so this renders it in the shape `TodoWrite` prints:
+    /// one line per subtask, a state marker, then its content. Ordering is by the `priority` field
+    /// `TodoWrite` records, so the plan comes back in its own order, not hash-map order.
+    ///
+    /// `None` (rather than an empty string) is what tells the caller there is no note to inject: a
+    /// journal with no subtasks is indistinguishable from a fresh session, and must stay
+    /// byte-identical to one.
+    #[must_use]
+    pub fn resumable_todos(&self) -> Option<String> {
+        let mut rows: Vec<(u64, &Node)> = self
+            .nodes
+            .values()
+            .filter(|node| node.kind == NodeKind::Subtask)
+            .map(|node| {
+                // `priority` is a display concern, so a subtask written by something that omitted
+                // it sorts last rather than being dropped.
+                let priority = node.fields["priority"].as_u64().unwrap_or(u64::MAX);
+                (priority, node)
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        rows.sort_by_key(|(priority, _)| *priority);
+
+        let mut out = String::from(RESTORED_TODOS_HEADER);
+        out.push('\n');
+        for (_, node) in rows {
+            let marker = match self.state(&node.id).unwrap_or(NodeState::Open) {
+                NodeState::Done => "x",
+                NodeState::Running => "~",
+                NodeState::Blocked | NodeState::Exhausted => "!",
+                NodeState::Open => " ",
+            };
+            let content = node.fields["content"].as_str().unwrap_or(&node.id);
+            out.push_str(&format!("- [{marker}] {content}\n"));
+        }
+        Some(out)
+    }
 }
 
 /// What can go wrong folding or appending a graph record.
@@ -895,5 +945,48 @@ mod tests {
         graph.apply(&GraphEvent::Round { n: 1 }).expect("1");
         graph.apply(&GraphEvent::Round { n: 5 }).expect("5");
         assert_eq!(graph.round(), 5);
+    }
+
+    /// The restored list is what a resumed session owes its model: the same subtasks, in the
+    /// order the plan had them, with their states. Ordering by `priority` is what keeps a resume
+    /// from presenting the plan in hash-map order.
+    #[test]
+    fn resumable_todos_renders_the_list_in_priority_order_with_state() {
+        let mut graph = Graph::default();
+        for (id, priority, content) in [("b", 1, "second"), ("a", 0, "first"), ("c", 2, "third")] {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 1,
+                    fields: json!({ "priority": priority, "content": content }),
+                })
+                .expect("subtask");
+        }
+        graph
+            .apply(&GraphEvent::State {
+                id: "a".to_string(),
+                state: NodeState::Done,
+                ts: 2,
+            })
+            .expect("done");
+
+        let text = graph.resumable_todos().expect("a list to restore");
+        assert!(text.starts_with(RESTORED_TODOS_HEADER), "{text}");
+        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            vec!["- [x] first", "- [ ] second", "- [ ] third"],
+            "{text}"
+        );
+    }
+
+    /// A journal with no subtasks restores nothing — not an empty note. A fresh session must stay
+    /// byte-identical to what it was before this wiring.
+    #[test]
+    fn a_graph_without_subtasks_restores_nothing() {
+        let mut graph = Graph::default();
+        graph.apply(&GraphEvent::Round { n: 3 }).expect("round");
+        assert_eq!(graph.resumable_todos(), None);
     }
 }

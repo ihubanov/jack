@@ -9,7 +9,7 @@
 //! rustc-1.87 default build stays green without it.
 
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -492,6 +492,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     };
 
     let mut messages = history;
+    // #610 Stage 1 (RFC #609 §2/§5): recover the plan from the persisted graph. A resumed session
+    // gets its TODO list back as a meta turn, so the task continues from the graph on disk rather
+    // than from the dead process's context. Guarded on the history already holding the note, so a
+    // history that was resumed once does not accumulate a copy per resume; an absent/short journal
+    // yields nothing, leaving a fresh session byte-identical.
+    restore_todos_from_graph(&mut messages, prep.graph_path.as_deref());
     // #304: the `Agent` description is a static pointer; the per-machine agent-type list arrives
     // here, once per session, as a meta `<system-reminder>` turn — so the tool schemas stay
     // cache-stable and a different agent set changes only this reminder. #388d: the `--plugin-dir`
@@ -1177,6 +1183,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         None => Vec::new(),
     };
 
+    // #610 Stage 1: same graph-restored plan as `-p`, folded in before the session's first turn.
+    restore_todos_from_graph(&mut messages, prep.graph_path.as_deref());
     // #304: same session-start reminder as `-p` — a held session answers several turns, so it is
     // pushed once here, not per turn. A resumed transcript that already carries it is left alone.
     // #388d: the `--plugin-dir` agents join the same reminder.
@@ -1525,6 +1533,55 @@ mod teardown_tests {
     }
 }
 
+/// #610 Stage 1: fold a resumed session's TODO list back in from the persisted graph.
+///
+/// Stage 1's resumability promise is that a kill + restart recovers the task **from the graph**,
+/// with no transcript replay. The write half is `TodoWrite`'s journal (MR 3); this is the read
+/// half. The list arrives as a meta turn rather than a fabricated tool call, so a model sees it the
+/// same way it sees the #304 agent-type reminder.
+///
+/// Idempotent on purpose: a history that already carries the note is left alone. A resume that
+/// re-folds would otherwise append a copy per resume to a transcript that is itself growing.
+/// `None` (an unpersisted run) and an empty journal both inject nothing, so a fresh session stays
+/// byte-identical to what it was before this wiring.
+pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: Option<&Path>) {
+    let Some(path) = graph_path else {
+        return;
+    };
+    let already = messages.iter().any(|message| {
+        message.is_meta
+            && message.content.iter().any(|block| match block {
+                ContentBlock::Text { text } => text.contains(jack_graph::RESTORED_TODOS_HEADER),
+                _ => false,
+            })
+    });
+    if already {
+        return;
+    }
+    // A journal that cannot be read is not a failure of the resume: the transcript is still the
+    // record of what happened, and refusing the run over a hand-edited graph would make the
+    // recovery path less available than the thing it recovers. An unreadable graph therefore
+    // restores nothing and says so on stderr.
+    let restored = match jack_graph::Journal::new(path).replay() {
+        Ok(graph) => graph.resumable_todos(),
+        Err(err) => {
+            eprintln!(
+                "warning: #610: could not read the task graph at {}: {err}",
+                path.display()
+            );
+            None
+        }
+    };
+    let Some(text) = restored else {
+        return;
+    };
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text }],
+        is_meta: true,
+    });
+}
+
 /// Everything a session needs, wired once and reused across its turns.
 struct Prepared {
     agent: Agent,
@@ -1533,6 +1590,10 @@ struct Prepared {
     config_home: PathBuf,
     model: String,
     session_id: String,
+    /// #610 Stage 1: where this session's persisted task graph lives, or `None` for an unpersisted
+    /// run (no session id to name the file after). The drivers read it at session start to restore
+    /// a resumed plan; the `TodoWrite` journal points at the same path.
+    graph_path: Option<PathBuf>,
     tool_names: Vec<String>,
     /// This session's file-edit history (#232), shared with the `Edit`/`Write` tools (each edit
     /// snapshots the file's pre-edit bytes) and closed once per user turn by the driver, which
@@ -1732,6 +1793,16 @@ async fn prepare(
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
     let mut set = jack_tools::default_set_with_history(file_history.clone());
+    // #610 Stage 1 (RFC #609 §2/§5): the persisted task graph. A persisted session mirrors its TODO
+    // list into this journal, so a kill no longer costs the plan and a resume reads the list straight
+    // back off disk instead of replaying the transcript. No journal for an unpersisted run: there is
+    // no session id to name the file after, and an in-memory list is already all such a run keeps.
+    //
+    // Registered BEFORE the `--disallowed-tools` removal below, so `--disallowed-tools TodoWrite`
+    // still wins — the same ordering `Monitor`'s sink relies on.
+    if plan.persist {
+        set.register_with_journal(jack_graph::Journal::new(store.graph_path(&plan.id)));
+    }
     // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
     // capture talk through the same client.
     let sage_surface = crate::sage::session_surface();
@@ -2288,6 +2359,7 @@ async fn prepare(
         config_home,
         model,
         session_id: plan.id.clone(),
+        graph_path: plan.persist.then(|| store.graph_path(&plan.id)),
         tool_names,
         history: file_history,
         peer_identity,

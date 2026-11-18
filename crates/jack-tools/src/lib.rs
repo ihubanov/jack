@@ -379,6 +379,17 @@ impl ToolSet {
         self.tools.insert(tool.name().to_string(), tool);
     }
 
+    /// Point `TodoWrite` at `journal`, so the session's list is mirrored into the persisted graph
+    /// (#610, RFC #609 §2).
+    ///
+    /// A `ToolSet::register` is a replace-by-name, so this swaps the in-memory `TodoWrite` that
+    /// [`default_set_with_history_in`] put here for a journalling one while keeping this build's
+    /// captured description and schema — the same idiom the CLI already uses to wire `Monitor`'s
+    /// sink. Callers that never call this keep the purely in-memory tool, unchanged.
+    pub fn register_with_journal(&mut self, journal: jack_graph::Journal) {
+        self.register(Arc::new(TodoWrite::with_journal(journal)));
+    }
+
     /// Look up a tool by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {

@@ -96,6 +96,11 @@ msrv-tightness jack-config
 msrv-tightness jack-context
 msrv-tightness jack-core
 msrv-tightness jack-dynmem
+# #610: same class as the `msrv-floor jack-graph` entry above — msrv-tightness gates on
+# `*msrv-inputs`, the declaration-only set (#309), so no crate SOURCE can trigger it. Not new
+# silent debt; the 19th crate under one recorded policy (#602). The AUDIT below is what keeps
+# this honest: it asserts no source-sensitive job is silently skipped.
+msrv-tightness jack-graph
 msrv-tightness jack-herdr
 msrv-tightness jack-hooks
 msrv-tightness jack-mcp

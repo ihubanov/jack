@@ -33,13 +33,21 @@ ART="crates/jack-cli/src/generated/self-map.json"
 #   * Locally: build the same feature set (`--workspace --all-features`), then run it.
 # A plain `cargo run -p jack-cli` (default features) would look like a drift the moment the
 # gate ran, so it is deliberately not offered here.
+# NO LOCAL BUILD. `cargo` must never run on the operator's laptop (#412; a 2026-10-12 build took
+# the load average to 23). So there is no fallback to compile here: this REQUIRES JACK_BIN. The
+# previous `cargo build --quiet --workspace --all-features` fallback was the exact command that
+# ran on the laptop, hidden inside a script name the no-local-build hook cannot see.
+#   * CI supplies JACK_BIN from the job that already builds --workspace --all-features.
+#   * A lane without one builds on the Jetson and pulls the artifact back
+#     (.tmp-jack-trial/jetson-regen-self-map.sh).
 run_generator() {
-  if [ -n "${JACK_BIN:-}" ]; then
-    "$JACK_BIN" --dump-self-map
-    return
+  if [ -z "${JACK_BIN:-}" ]; then
+    echo "self-map: JACK_BIN is unset, and this script must NOT build locally (#412)." >&2
+    echo "  CI:      the job sets JACK_BIN to the --workspace --all-features build." >&2
+    echo "  Jetson:  bash .tmp-jack-trial/jetson-regen-self-map.sh (builds remotely, pulls back)" >&2
+    exit 3
   fi
-  cargo build --quiet --workspace --all-features
-  ./target/debug/jack --dump-self-map
+  "$JACK_BIN" --dump-self-map
 }
 
 # The mode is an EXACT match. An unknown option is a usage error (exit 2), never a silent WRITE: a
