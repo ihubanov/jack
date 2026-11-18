@@ -2107,13 +2107,16 @@ async fn prepare(
     // `-p` driver fires the turn-loop quartet over this one.
     // #572 §5: a `prompt` hook asks THIS session's own provider and model — there is no
     // separate model setting (spec §7). Built here, where both are in scope.
-    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> =
-        Arc::new(jack_core::hooks_prompt::LivePromptTransport::new(
-            provider.clone(),
-            model.clone(),
-        ));
-    let hooks =
-        jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id, Some(hook_prompt));
+    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
+        jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
+    );
+    let hooks = jack_core::hooks::open_session_seam(
+        &config_home,
+        &cwd,
+        plugin_dirs,
+        &plan.id,
+        Some(hook_prompt),
+    );
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
     let dynmem = jack_core::dynmem::DynmemStore::open(&config_home)

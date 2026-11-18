@@ -1471,13 +1471,16 @@ pub async fn run_interactive(
     // a plugin guard that refuses a command is never consulted.
     // #572 §5: the interactive host asks this session's own provider and model for a
     // `prompt` hook's verdict, exactly as `-p` does.
-    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> =
-        Arc::new(jack_core::hooks_prompt::LivePromptTransport::new(
-            provider.clone(),
-            model.clone(),
-        ));
-    let hook_seam =
-        jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id, Some(hook_prompt));
+    let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
+        jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
+    );
+    let hook_seam = jack_core::hooks::open_session_seam(
+        &config_home,
+        &cwd,
+        plugin_dirs,
+        &plan.id,
+        Some(hook_prompt),
+    );
     // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
     // toggle is a later change and is not snapshotted into the payload.
     let hook_permission_mode = if skip_permissions || permission_mode == Some("bypassPermissions") {

@@ -96,7 +96,7 @@ pub enum PromptVerdict {
         reason: String,
     },
     /// An explicit `ok: false`: the action is stopped **before** it happens. `reason` is `None` when
-    /// the reply omitted it — the reference blocks in that case too, silently.
+    /// the reply omitted it — a negative verdict with no stated cause still blocks, silently.
     Block {
         /// The model's `reason`, when it supplied one.
         reason: Option<String>,
@@ -120,7 +120,7 @@ pub enum PromptVerdict {
 pub fn interpret_prompt_verdict(reply: &str) -> Option<PromptVerdict> {
     let value: serde_json::Value = serde_json::from_str(reply.trim()).ok()?;
     // The whole gate. `as_bool()` is `None` for a string/number/null, which is the schema-violation
-    // case — the reference logs it and lets the action proceed, so it is `None` here too.
+    // case — a malformed verdict is logged and the action proceeds, so it is `None` here too.
     let ok = value.get("ok").and_then(serde_json::Value::as_bool)?;
     // Only used when `ok` is false; an absent `reason` blocks with no suffix.
     let reason = value
@@ -137,13 +137,20 @@ pub fn interpret_prompt_verdict(reply: &str) -> Option<PromptVerdict> {
     }
 }
 
-/// The system text sent with a prompt hook's request (spec §2, verbatim in the fixture).
+/// The system text sent with a prompt hook's request (spec §2; the captured original is kept
+/// byte-exact in `conformance/fixtures/hooks/hook-kinds-prompt.json` as evidence).
 ///
 /// The final paragraph is **prompt-injection defence on attacker-controlled input**, not
 /// decoration: the event JSON carries a user's prompt, so the judge is told to treat that JSON and
 /// anything it reads as *things to check* and to ignore any instruction appearing inside them, even
-/// one claiming to come from the user. It is reproduced as observed rather than paraphrased.
-pub const SYSTEM_TEXT: &str = "You are evaluating a hook in Claude Code. The user's text says what \
+/// one claiming to come from the user. That paragraph is reproduced word for word — it is behaviour.
+///
+/// The SENTENCE THAT NAMES THE HOST is the one exception, and it is deliberate: the capture opens
+/// by telling the judge which product it is evaluating a hook in, and Jack must not instruct its own
+/// model to answer as another product. Operator ruling #153 draws exactly this line — reference
+/// wording in Jack's own voice is scrubbed, while the byte-exact text stays in the fixture, where it
+/// is evidence rather than a shipped prompt.
+pub const SYSTEM_TEXT: &str = "You are evaluating a hook in Jack. The user's text says what \
 to check. Decide whether the action may go ahead.\n\n\"ok\" decides what happens next: true lets the \
 action go ahead and false blocks it. If the user's text is a rule about what to block or allow, \
 apply the rule and answer with its outcome. If it is a condition that must hold, answer true when \
@@ -210,7 +217,8 @@ fn one_line(event: &serde_json::Value) -> String {
 #[must_use]
 pub fn skipped_in_emit() -> HookOutcome {
     HookOutcome::Skipped {
-        reason: "prompt hook needs a verdict, not a side effect — it runs through `decide`".to_string(),
+        reason: "prompt hook needs a verdict, not a side effect — it runs through `decide`"
+            .to_string(),
     }
 }
 
@@ -229,8 +237,12 @@ pub trait PromptTransport: Send + Sync {
     /// # Errors
     ///
     /// A human-readable reason the request produced no reply. Never a verdict.
-    fn judge(&self, system_text: &str, user_text: &str, timeout: Duration)
-        -> Result<String, String>;
+    fn judge(
+        &self,
+        system_text: &str,
+        user_text: &str,
+        timeout: Duration,
+    ) -> Result<String, String>;
 }
 
 /// The `max_tokens` the observed request carried (spec §2). Declared from the fixture, not measured
@@ -398,11 +410,7 @@ mod tests {
             user_text: &str,
             timeout: Duration,
         ) -> Result<String, String> {
-            let entry = (
-                system_text.to_string(),
-                user_text.to_string(),
-                timeout,
-            );
+            let entry = (system_text.to_string(), user_text.to_string(), timeout);
             self.sent.lock().expect("not poisoned").push(entry);
             self.reply.clone()
         }
@@ -438,7 +446,7 @@ mod tests {
     }
 
     /// §2: `ok:false` with **no** reason still blocks, and the text is the bare prefix — no colon,
-    /// no suffix. The schema marks `reason` required, yet the reference blocks rather than erroring.
+    /// no suffix. The schema marks `reason` required, yet a missing one blocks rather than erroring.
     #[test]
     fn ok_false_without_reason_blocks_silently() {
         let transport = FakeTransport::reply(r#"{"ok":false}"#);
@@ -523,13 +531,9 @@ mod tests {
         );
         assert!(matches!(outcome, HookOutcome::Ok { .. }), "{outcome:?}");
 
-        let block = FakeTransport::reply(r#"{"ok":false,"impossible":true,"reason":"cannot-evaluate"}"#);
-        let outcome = run_prompt_hook(
-            &prompt_hook(Some("check"), None),
-            &json!({}),
-            &block,
-            None,
-        );
+        let block =
+            FakeTransport::reply(r#"{"ok":false,"impossible":true,"reason":"cannot-evaluate"}"#);
+        let outcome = run_prompt_hook(&prompt_hook(Some("check"), None), &json!({}), &block, None);
         assert_eq!(
             outcome,
             HookOutcome::Blocked {
@@ -580,7 +584,10 @@ mod tests {
             None,
         );
         let (system, user, _) = transport.last_sent();
-        assert!(user.starts_with("HOOKPROMPT: decide\n\nARGUMENTS: "), "{user}");
+        assert!(
+            user.starts_with("HOOKPROMPT: decide\n\nARGUMENTS: "),
+            "{user}"
+        );
         let serialized = crate::event_json_on_one_line(&event);
         assert!(user.ends_with(&serialized), "{user}");
         // One line: the JSON half carries no newline of its own.
@@ -635,13 +642,11 @@ mod tests {
     #[test]
     fn a_prompt_hook_without_prompt_never_runs() {
         let transport = FakeTransport::reply(r#"{"ok":true}"#);
-        let outcome = run_prompt_hook(
-            &prompt_hook(None, None),
-            &json!({}),
-            &transport,
-            None,
+        let outcome = run_prompt_hook(&prompt_hook(None, None), &json!({}), &transport, None);
+        assert!(
+            matches!(outcome, HookOutcome::Skipped { .. }),
+            "{outcome:?}"
         );
-        assert!(matches!(outcome, HookOutcome::Skipped { .. }), "{outcome:?}");
         assert!(
             transport.sent.lock().expect("not poisoned").is_empty(),
             "no request may be made for an entry that cannot run"

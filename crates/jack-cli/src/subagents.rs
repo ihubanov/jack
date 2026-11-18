@@ -2126,6 +2126,9 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            // This wrapper test pins no response schema — it asserts the attempt tag reaches the
+            // inner provider.
+            output_format: None,
         };
         let _ = shared.stream_attempt(request, 7);
         assert_eq!(

@@ -296,7 +296,8 @@ pub fn open_session_seam(
     // name ([`crate::hooks_prompt::NoPromptTransport`]) instead of asking some other model, and
     // the refusal surfaces as a failed `decide` outcome — visible, never a silent allow.
     let prompt = prompt.unwrap_or_else(|| {
-        Arc::new(crate::hooks_prompt::NoPromptTransport) as Arc<dyn jack_hooks::prompt::PromptTransport>
+        Arc::new(crate::hooks_prompt::NoPromptTransport)
+            as Arc<dyn jack_hooks::prompt::PromptTransport>
     });
     let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf(), prompt);
     SubagentHookSeam::new(
@@ -529,10 +530,10 @@ impl SubagentHookSeam {
     /// hook outcome.
     ///
     /// This event is **decided**, not merely emitted (#572 §5 ruling 2): a `prompt` hook can
-    /// refuse the turn, and a refusal that nobody reads is not a refusal. The reference's
-    /// observable is a turn that does not run (`num_turns: 0`, `result` =
-    /// `Operation stopped by hook…`), which a caller can only produce by seeing the outcome — so
-    /// this returns them and the caller decides whether the turn runs.
+    /// refuse the turn, and a refusal that nobody reads is not a refusal. The observable is a turn
+    /// that does not run (`num_turns: 0`, `result` = `Operation stopped by hook…`), which a caller
+    /// can only produce by seeing the outcome — so this returns them and the caller decides whether
+    /// the turn runs.
     ///
     /// `permission_mode` is the **effective** mode when the caller knows it; `None` omits the
     /// field rather than inventing one.

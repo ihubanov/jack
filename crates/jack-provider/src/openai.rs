@@ -1207,6 +1207,7 @@ mod tests {
             effort: Some("high".into()),
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
 
         // Default: untouched, so a caller that does not opt in sends exactly what it sent before.
@@ -1346,6 +1347,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let wire = encode_request("http://127.0.0.1:8789", &request).unwrap();
         assert_eq!(wire.method, "POST");
@@ -1413,6 +1415,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
@@ -1453,6 +1456,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
@@ -1516,6 +1520,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
@@ -1562,6 +1567,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
@@ -1592,6 +1598,7 @@ mod tests {
             effort: None,
             logprobs: true,
             top_logprobs: Some(3),
+            output_format: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)

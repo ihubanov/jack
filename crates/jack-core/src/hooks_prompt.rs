@@ -62,8 +62,8 @@ impl LivePromptTransport {
     /// A transport driven by `provider`, naming `model` on the request.
     ///
     /// `model` is the session's **own** resolved model (`crate::resolve_model`), not a second
-    /// setting: §7 records that no separate model config was observed, and the reference's hook
-    /// request named its session model (`claude-sonnet-4-5`).
+    /// setting: no separate model config exists for hooks, and the captured request named the
+    /// session's model rather than a hook-specific one.
     #[must_use]
     pub fn new(provider: Arc<dyn Provider>, model: impl Into<String>) -> Self {
         Self {
@@ -103,7 +103,10 @@ impl PromptTransport for LivePromptTransport {
             // that needs it, and the adapter emits it verbatim.
             output_format: Some(jack_hooks::prompt::output_format()),
         };
-        let mut stream = self.provider.stream(request).map_err(|err| err.to_string())?;
+        let mut stream = self
+            .provider
+            .stream(request)
+            .map_err(|err| err.to_string())?;
         // Both decoders are synchronous (`Poll::Ready` from an open reader), so the stream is
         // driven with a no-op waker — the same offline drive `replay_turn` uses. A `Pending` never
         // happens for them; stop rather than spin if it somehow does.

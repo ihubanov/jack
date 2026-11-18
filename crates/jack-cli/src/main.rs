@@ -209,6 +209,7 @@ fn provider_dump(name: &str) -> ExitCode {
         effort: None,
         logprobs: false,
         top_logprobs: None,
+        output_format: None,
     };
     let base_url = jack_config::env_first_set(jack_config::BASE_URL_KEYS)
         .unwrap_or_else(|| "http://localhost".into());

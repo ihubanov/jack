@@ -1199,9 +1199,8 @@ mod tests {
             4,
             "one per dead entry (see this test's doc): {lines:?}"
         );
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("PreToolUse:")
+        assert!(
+            lines.iter().any(|l| l.starts_with("PreToolUse:")
                 && l.contains("Invalid prompt hook")
                 && l.contains("expected string, received undefined")),
             "a prompt hook with no `prompt` must be named as such: {lines:?}"
