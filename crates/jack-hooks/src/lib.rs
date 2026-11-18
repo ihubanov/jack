@@ -1063,11 +1063,23 @@ mod tests {
         assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
     }
 
-    /// #572 §5: a hook kind that cannot run must be REPORTED, not merely skipped.
+    /// #572 §5: a hook that can never run must be REPORTED, not merely skipped.
     ///
     /// This is the failure the audit flags: the config parses, the matcher matches, and nothing
     /// happens — indistinguishable from a working guard. Revert arm: empty `inert_hooks` (or drop
     /// the kind check) and every assert here reds.
+    ///
+    /// The count is **4**, derived by hand from the config below, one line per dead entry:
+    ///
+    /// 1. `PreToolUse` `prompt` → its kind never runs;
+    /// 2. `PreToolUse` `http` with **no `url`** → a *url* complaint (an `http` hook needs no
+    ///    `command`, so the commandless arm must not claim it);
+    /// 3. `PreToolUse` the second `command` → genuinely has no `command`;
+    /// 4. `Stop` `agent` → its kind never runs.
+    ///
+    /// `command "exit 0"` reports nothing — that is what keeps this from being "one line per hook".
+    /// The number coincidentally stays 4 now that `http` is runnable, because one *kind* line
+    /// became one *url* line; the assertions below pin the composition, not just the count.
     #[test]
     fn every_inert_hook_is_named_with_its_event() {
         let cfg: HooksConfig = serde_json::from_value(json!({
@@ -1084,14 +1096,31 @@ mod tests {
         assert_eq!(
             lines.len(),
             4,
-            "three foreign kinds + one commandless: {lines:?}"
+            "one per dead entry (see this test's doc): {lines:?}"
         );
         assert!(lines
             .iter()
             .any(|l| l.starts_with("PreToolUse:") && l.contains("'prompt'")));
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("PreToolUse:") && l.contains("'http'")));
+        // `http` is no longer an inert KIND — it is reported for its missing url instead.
+        assert!(
+            lines.iter().any(|l| l.starts_with("PreToolUse:")
+                && l.contains("Invalid http hook")
+                && l.contains("url")
+                && l.contains("expected string, received undefined")),
+            "an http hook with no url must be named as such: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("hook type 'http' never runs")),
+            "http RUNS — a kind complaint about it would be false: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Invalid http hook") && l.contains("has no `command`")),
+            "an http hook legitimately has no command: {lines:?}"
+        );
         assert!(lines
             .iter()
             .any(|l| l.starts_with("Stop:") && l.contains("'agent'")));
@@ -1107,13 +1136,17 @@ mod tests {
         );
     }
 
-    /// The clean case: an ordinary command config reports NOTHING. Without this, a reporter that
-    /// emitted a line per hook would still satisfy the test above.
+    /// The clean case: an ordinarily runnable config reports NOTHING. Without this, a reporter
+    /// that emitted a line per hook would still satisfy the test above.
+    ///
+    /// The `http` entry is part of the point: it has **no `command`**, so if the commandless arm
+    /// were not gated on the kind, this config would produce a false warning and red here.
     #[test]
     fn a_fully_runnable_config_reports_nothing() {
         let cfg: HooksConfig = serde_json::from_value(json!({
             "PreToolUse": [{ "matcher": "Bash", "hooks": [
-                { "type": "command", "command": "exit 0" }
+                { "type": "command", "command": "exit 0" },
+                { "type": "http", "url": "http://127.0.0.1:8799/hook" }
             ]}]
         }))
         .expect("config parses");
