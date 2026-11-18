@@ -1,0 +1,51 @@
+{
+  "captured_against_version": "2.1.327 (Claude Code) — the running oracle's own `--version`. The binary exposes no git sha; `cc_version=2.1.327.<n>` in the billing header is a build stamp, not a commit.",
+  "issue": "#572 §5 (observed contract; NOT an implementation)",
+  "oracle": "The running reference CLI with a `type: \"http\"` hook under `hooks.UserPromptSubmit` via `--settings <file>`, one-prompt `-p` turn, `CLAUDE_CONFIG_DIR=/tmp/jhook572/cfg HOME=/tmp/jhook572/home`, cwd `/tmp/jhook572/cwd`. The hook target was a local recording HTTP server on 127.0.0.1 that logged the exact method, path, headers and body, and could answer with a chosen status and body. No reference source was read.",
+  "kind": "http",
+  "config_shape": {
+    "settings": {
+      "hooks": {
+        "UserPromptSubmit": [
+          { "hooks": [ { "type": "http", "url": "http://127.0.0.1:8799/hook", "headers": { "X-Jack-Probe": "hdr-572" }, "timeout": 10 } ] }
+        ]
+      }
+    },
+    "required_field": "`url` (an absolute URL string). Two validation errors were OBSERVED and both DISCARD the entry while the turn proceeds: missing => `Invalid http hook (url: Invalid input: expected string, received undefined); entry ignored.`; relative => `Invalid http hook (url: Invalid URL); entry ignored.` So a relative path is rejected, not resolved against anything.",
+    "headers_accepted": "an optional `headers` object. Observed to be sent VERBATIM, including `Authorization` (a `Bearer <token>` value arrived intact at the server).",
+    "timeout_accepted": "`timeout` in SECONDS; observed to be honoured (see `timeout` below).",
+    "grammar": "Same outer `{matcher, hooks:[…]}` element as `command`; a `PreToolUse` http hook under `{matcher:'Bash'}` fired on a Bash call."
+  },
+  "what_it_does": "The reference itself POSTs the event JSON to the configured URL and reads a JSON verdict from the response body. There is no child process: the 'hook' is an HTTP request the CLI makes, so a non-2xx status is an error, not an exit code.",
+  "request_observed": {
+    "method": "POST",
+    "path": "/hook (the configured URL used as-is; no path is appended, no query string added)",
+    "content_type": "application/json",
+    "user_agent": "axios/1.15.2",
+    "headers_default": ["Accept: application/json, text/plain, */*", "Content-Type: application/json", "User-Agent: axios/1.15.2", "Content-Length", "Accept-Encoding: gzip, compress, deflate, br", "Host", "Connection: keep-alive"],
+    "configured_headers_are_added": "a `headers` map merges in (observed: `X-Jack-Probe: hdr-572`, `Authorization: Bearer tok-572` both present)",
+    "body_verbatim_user_prompt_submit": "{\"session_id\":\"<uuid>\",\"transcript_path\":\"<cfg>/projects/<slug>/<uuid>.jsonl\",\"cwd\":\"/tmp/jhook572/cwd\",\"prompt_id\":\"<uuid>\",\"permission_mode\":\"default\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"say ok\"}",
+    "body_verbatim_pre_tool_use": "{\"session_id\":\"<uuid>\",\"transcript_path\":\"<cfg>/projects/<slug>/<uuid>.jsonl\",\"cwd\":\"/tmp/jhook572/cwd\",\"prompt_id\":\"<uuid>\",\"permission_mode\":\"bypassPermissions\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo pretool-marker\",\"description\":\"echo marker\"},\"tool_use_id\":\"<id>\"}",
+    "payload_identity": "The HTTP body is the SAME event object a `command` hook receives on stdin (docs/spec/hooks/hook-events.md §3) — byte-for-byte the same key set, just POSTed instead of piped."
+  },
+  "verdict_contract": {
+    "parsed_from": "the RESPONSE BODY as JSON",
+    "gate_field": "`decision` — NOT `ok`. This is the load-bearing finding: `{\"ok\":false,\"reason\":\"…\"}` was IGNORED (the action proceeded), while `{\"decision\":\"block\",\"reason\":\"…\"}` blocked. The http kind shares the `command` kind's decision vocabulary, not the prompt/agent kind's `ok` vocabulary.",
+    "block": "`{\"decision\":\"block\",\"reason\":\"<text>\"}` => blocked. On `UserPromptSubmit`: `num_turns = 0`, `result` = `UserPromptSubmit operation blocked by hook:\\n<reason>\\n\\nOriginal prompt: say ok`. On `PreToolUse`: the call is refused, `tool_result` is `is_error:true` with content `PreToolUse:Bash hook error: <reason>`, tool does not run.",
+    "block_without_reason": "`{\"decision\":\"block\"}` alone still blocks; the model-visible text is `UserPromptSubmit operation blocked by hook:\\nBlocked by hook\\n\\nOriginal prompt: say ok` — the reference substitutes the literal fallback `Blocked by hook`.",
+    "approve": "`{\"decision\":\"approve\"}` => the action proceeds.",
+    "permission_decision_also_works": "on `PreToolUse`, the nested form `{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"perm-denied\"}}` ALSO refuses the call (content `PreToolUse:Bash hook error: perm-denied`). So the http kind accepts both the flat `decision` and the nested `permissionDecision` shape, matching the `command` kind (§8).",
+    "context_injection": "`{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"CTXMARK572\"}}` on a 200 DID reach the model: the marker appeared in the turn's own next request. So additionalContext injection works for the http kind as it does for `command` (§8.2).",
+    "decision_enum_is_case_sensitive": "`{\"decision\":\"BLOCK\"}` is REJECTED, not treated as block: logged `Hook JSON output validation failed — decision: Invalid option: expected one of \"approve\"|\"block\"` and the action PROCEEDED. Exact lowercase only."
+  },
+  "failure_defaults": {
+    "principle": "FAIL-OPEN. Only a well-formed `decision:block` (or `permissionDecision:deny`) blocks.",
+    "non_2xx_status": "`404` and `500` are ERRORS and the action proceeds regardless of body. A `{\"decision\":\"block\"}` body delivered with a 404 or 500 did NOT block. Debug: `Hook UserPromptSubmit (UserPromptSubmit) error: status code 404\\nstderr:\\nHTTP 404 from <url>`. On `PreToolUse` a 500 likewise let the tool run. So the STATUS GATE is checked before the body is interpreted.",
+    "non_json_response_body": "not separately provoked; declared unobserved rather than inferred.",
+    "timeout": "honoured: with `timeout: 2` and a server sleeping 8s, the hook path waited ~2.16s (02:44:02.300 POST -> 02:44:04.461 next) and the turn PROCEEDED. A timeout is fail-open, like an error status.",
+    "network_failure": "not separately provoked (every probe had a live listener). Declared unobserved."
+  },
+  "stream_surface": {
+    "hook_started_hook_response": "EMITTED for the http kind — `system`/`hook_started` then `system`/`hook_response` under `--include-hook-events`, the same records a `command` hook produces. (Contrast: the `prompt` and `agent` kinds emit NEITHER.)"
+  }
+}
