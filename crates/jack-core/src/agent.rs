@@ -21030,6 +21030,96 @@ mod tests {
         );
     }
 
+    /// #548 (**the operator ruling's constraint, loop level**): the context-limit recovery
+    /// NARROWS — it never compacts, collapses or snips.
+    ///
+    /// `too_long::no_compaction_collapse_or_snip_is_reachable_from_this_path` scans the `too_long`
+    /// module alone, so it cannot see the loop that calls it. This asserts the property where the
+    /// contract actually lives: on the transcript the run RETURNS after a real rejection and a real
+    /// narrowing retry, in the same shape #543's `the_discard_path_does_not_compact_or_collapse`
+    /// asserts it on the degenerate path. If a future edit made the recovery fold part of the
+    /// request into a summary instead of replacing the oversized result with a marked head, a
+    /// substituted artefact would appear in `result.messages` and this fails.
+    ///
+    /// Non-vacuous in BOTH directions: the same transcript must carry the narrowing marker (so a
+    /// recovery that silently stopped happening fails here) and no fold artefact (so a recovery
+    /// that compacted fails here too). An empty or untouched transcript passes neither half.
+    #[tokio::test]
+    async fn the_too_long_recovery_narrows_without_compacting_or_collapsing() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // 1: rejected as too large. The stated limit is below Jack's ~51,000-token
+                // estimate of the 200 KiB result, so the gap is real and the narrowing runs.
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 400: prompt is too long: 60000 tokens > 50000 maximum".to_string(),
+                ))])
+                // 2: the narrowing retry succeeds and ends the turn.
+                .with_script(text_turn("done")),
+        );
+
+        let oversized = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-0".to_string(),
+                content: Value::String("HEAD\n".to_string() + &"x".repeat(200 * 1024)),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        };
+
+        let result = agent(provider.clone())
+            .run(vec![oversized])
+            .await
+            .expect("the narrowed retry succeeds, so the run returns a transcript");
+        let requests = provider.requests();
+        assert!(
+            requests.len() >= 2,
+            "a rejection plus its narrowing retry is at least two calls, got {}",
+            requests.len()
+        );
+
+        // Non-vacuous half 1, asserted on BOTH the wire and the returned transcript: the recovery
+        // RAN. The retry carried a marked, narrowed result (#544's head), and the transcript kept
+        // is that same narrowed request rather than the untouched 200 KiB payload. Without this
+        // half an empty or untouched transcript would satisfy the negative half for the wrong
+        // reason — an "empty pass" is exactly the failure this guard rules out.
+        //
+        // A `fn` item rather than a closure: it is higher-ranked over the borrow, so both
+        // `.iter().any` calls below typecheck without naming a lifetime.
+        fn carries_marker(message: &Message) -> bool {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolResult { content, .. }
+                    if content.as_str().is_some_and(|s| s.contains(crate::elide::ELIDED_TAG)))
+            })
+        }
+        assert!(
+            requests[1].messages.iter().any(carries_marker),
+            "the retry request must carry the narrowing marker — the recovery never ran"
+        );
+        let whole = format!("{:?}", result.messages);
+        assert!(
+            result.messages.iter().any(carries_marker),
+            "the recovered transcript must keep the narrowed request — the recovery did not run: \
+             {whole}"
+        );
+        // The negative half, identical in structure to #543's discard-path assertion: the
+        // codebase's actual fold artefact is `FOLD_MARKER`, so assert that literal is absent rather
+        // than trusting a word list to have guessed it. The prose words are a second net for a
+        // future summariser that does not reuse the marker.
+        assert!(
+            !whole.contains(FOLD_MARKER),
+            "no fold artefact may appear on the too-long recovery path: {whole}"
+        );
+        for fold_word in ["fold", "summar", "collaps", "condens", "truncated-context"] {
+            assert!(
+                !whole.to_lowercase().contains(fold_word),
+                "no compaction artefact may appear on the too-long recovery path ({fold_word}): \
+                 {whole}"
+            );
+        }
+    }
+
     /// #547: the load-bearing half of the contract (spec §4). When the fixed overhead — the parts
     /// every request carries before the conversation, which this turn cannot shrink — is alone
     /// over the window, **no request is sent at all**. The assertion is the provider's request
