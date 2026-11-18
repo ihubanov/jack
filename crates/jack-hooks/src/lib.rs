@@ -27,12 +27,16 @@
 //!   `{"hookSpecificOutput":{"permissionDecision":"deny"/"allow",…}}` → `Blocked`/`Approved`;
 //!   `hookSpecificOutput.additionalContext` → [`HookOutcome::ContextAdded`] (§8.2). The **turn
 //!   engine** acts on the outcome; this crate never aborts a tool call itself. The **ask/modify**
-//!   decision is **not** established (§7 / jack-spec #70) and is not parsed.
+//!   decision is **not** established and is not parsed. (The older note here — that the prompt
+//!   decision was "not established (§7 / jack-spec #70)" — was stale: the decision contract for
+//!   all four kinds is now specced in `docs/spec/hooks/hook-kinds.md`, and #70 was the
+//!   conformance-fixtures umbrella, which never covered hook kinds.)
 //! - **Matcher grammar beyond the supported forms** — absent matcher and `"*"` match every tool
 //!   (§2.3, measured); an exact tool name matches that tool (§8.1); `A|B` alternation is a
 //!   **declared extension** (the observed CLI's grammar beyond exact tool names is unmeasured —
 //!   §8.1 "not reproduced"). General wildcards/regex are not implemented.
-//! - **Hook types beyond `command`** (prompt/agent/http, §7/§8) — a non-`command` entry yields
+//! - **Hook types beyond `command` and `http`** — `prompt` and `agent` are parsed and preserved but
+//!   never run (they need a model request, a separate lane), so such an entry yields
 //!   [`HookOutcome::Skipped`] and is **named** by [`HooksConfig::inert_hooks`], so an inert guard
 //!   is reported once at config load rather than looking like a working one (#572 §5).
 //!
@@ -82,10 +86,17 @@ pub const PRE_COMPACT: &str = "PreCompact";
 /// #174). Carries `agent_id` + `agent_type`; see [`subagent_start_payload`].
 pub const SUBAGENT_START: &str = "SubagentStart";
 
-/// The hook **kinds** that execute. `type: "command"` was the only kind observed; `prompt`,
-/// `agent` and `http` are parsed and preserved but never run (§7), so a config carrying one is
-/// **inert** rather than silently ignored — see [`HooksConfig::inert_hooks`] (#572 §5).
-pub const RUNNABLE_HOOK_KINDS: [&str; 1] = ["command"];
+/// The hook **kinds** that execute: `command` and `http`.
+///
+/// `http` runs as of #572 §5 — the reference POSTs the event payload to the configured URL and
+/// gates on the `decision`/`permissionDecision` vocabulary, with the **status checked before the
+/// body** (`docs/spec/hooks/hook-kinds.md` §4/§6). It shares the `command` kind's verdict
+/// vocabulary and, deliberately, NOT the `prompt`/`agent` kind's `ok`.
+///
+/// `prompt` and `agent` are still parsed and preserved but never run (spec §7/§8 — they are a
+/// separate implementation lane), so a config carrying one of those is **inert** rather than
+/// silently ignored — see [`HooksConfig::inert_hooks`] (#572 §5).
+pub const RUNNABLE_HOOK_KINDS: [&str; 2] = ["command", "http"];
 
 /// The fired event order observed for a one-tool `-p` turn (§2).
 pub const FIRING_ORDER: &[&str] = &[
@@ -97,12 +108,15 @@ pub const FIRING_ORDER: &[&str] = &[
     SESSION_END,
 ];
 
-/// One hook entry (§1): a `type`, an optional `command`, and an optional `timeout` (seconds).
+/// One hook entry (§1): a `type`, plus the fields that kind needs, and an optional `timeout`
+/// (seconds).
 ///
-/// Only `type: "command"` was observed; other types are preserved but not run (§7).
+/// `command` and `http` run ([`RUNNABLE_HOOK_KINDS`]); `prompt` and `agent` are preserved but not
+/// run (spec §7/§8 — separate lane). An `http` entry's `url` is **required and absolute** (§4);
+/// `headers` is an optional map merged into the POST **verbatim**.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hook {
-    /// The hook type (`"command"` observed; `prompt`/`agent`/`http` not exercised).
+    /// The hook type (`"command"` and `"http"` run; `prompt`/`agent` are preserved).
     #[serde(rename = "type")]
     pub kind: String,
     /// The shell command a `command` hook runs.
@@ -149,12 +163,53 @@ impl HooksConfig {
         self.0.get(event).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// **Emit** an event on the bus: run its **command** hooks with `payload` (§3) on stdin,
-    /// fail-open (plan §5). The thin fire path used by the lifecycle seam — e.g. the subagent
-    /// spawn calls `emit(SUBAGENT_START, &subagent_start_payload(..), cwd)`.
+    /// **Emit** an event on the bus: run its **command** hooks with `payload` (§3) on stdin and its
+    /// **http** hooks with the same payload POSTed to their `url` (§4), fail-open (plan §5).
+    ///
+    /// This is the thin fire path used by the lifecycle seam — e.g. the subagent spawn calls
+    /// `emit(SUBAGENT_START, &subagent_start_payload(..), cwd)`. The http kind runs through the
+    /// built-in [`http::StdHttpTransport`]; a caller that needs a different client (a reqwest-backed
+    /// one, say) calls [`Self::emit_with`] instead. Both are **synchronous** and bounded by each
+    /// hook's configured timeout, which is why the transport seam in [`http`] is a sync trait.
     #[must_use]
     pub fn emit(&self, event: &str, payload: &Value, cwd: &Path) -> Vec<HookOutcome> {
-        run_command_hooks(self.for_event(event), payload, cwd)
+        self.emit_with(event, payload, cwd, &http::StdHttpTransport::new())
+    }
+
+    /// **Emit** an event, driving the `http` kind through `transport` rather than the built-in one.
+    ///
+    /// The seam exists so the http kind is testable without a live server, and so a caller already
+    /// holding an HTTP client (an async one, driven from its own runtime — the shape
+    /// `jack-provider`'s `ReqwestTransport` uses) can supply it without this crate taking a
+    /// dependency on it. Command hooks are unaffected by the choice.
+    #[must_use]
+    pub fn emit_with(
+        &self,
+        event: &str,
+        payload: &Value,
+        cwd: &Path,
+        transport: &dyn http::HttpTransport,
+    ) -> Vec<HookOutcome> {
+        let matchers = self.for_event(event);
+        // One ordered walk over the config, dispatching each hook to ITS kind's runner, so hooks
+        // keep their configured order within an event. Running all commands and then all http
+        // would fire them out of order and (before the skip in `run_command_hooks`) report each
+        // http hook twice.
+        let mut out = Vec::new();
+        let tool = payload.get("tool_name").and_then(Value::as_str);
+        for matcher in matchers {
+            if !matcher_matches(matcher.matcher.as_deref(), tool) {
+                continue;
+            }
+            for hook in &matcher.hooks {
+                out.push(if hook.kind == http::KIND {
+                    http::run_http_hook(hook, payload, transport, None)
+                } else {
+                    run_one(hook, payload, cwd)
+                });
+            }
+        }
+        out
     }
 
     /// The entries in this config that can **never run**, as operator-facing lines (#572 §5).
@@ -162,7 +217,13 @@ impl HooksConfig {
     /// Only [`RUNNABLE_HOOK_KINDS`] execute. Every other kind is preserved by the parser and then
     /// inert, so without this the silence is indistinguishable from a working guard: the config
     /// parses, the matcher matches, and nothing happens — the exact failure the `plugin` surface
-    /// exists to prevent. A `command` hook with no `command` is reported for the same reason.
+    /// exists to prevent.
+    ///
+    /// **Each kind is validated on its own required field.** A `command` hook with no `command`
+    /// cannot run, and an `http` hook with a missing or relative `url` is dropped at load (§4) —
+    /// being dropped silently is the same #572 §5 failure, so it is reported with the reference's
+    /// own wording. The two are separate arms: an `http` hook legitimately has **no** `command`,
+    /// so a shared "no `command`" arm would warn about a hook that now works.
     ///
     /// Reporting is per **config**, not per firing: a `prompt` hook on `PreToolUse` would
     /// otherwise print once per tool call, which is noise rather than a warning.
@@ -178,7 +239,14 @@ impl HooksConfig {
                             hook.kind,
                             RUNNABLE_HOOK_KINDS.join("/")
                         ));
-                    } else if hook.command.is_none() {
+                    } else if hook.kind == http::KIND {
+                        if let Err(reason) = http::validate_http_url(hook.url.as_deref()) {
+                            out.push(format!(
+                                "{event}: {}",
+                                http::invalid_http_entry("url", &reason)
+                            ));
+                        }
+                    } else if hook.kind == "command" && hook.command.is_none() {
                         out.push(format!(
                             "{event}: command hook has no `command` — it can never run (#572 §5)"
                         ));
@@ -493,13 +561,19 @@ pub enum HookOutcome {
 
 /// Run the **command** hooks of an event, feeding `payload` (§3) on stdin, **fail-open**.
 ///
-/// Every hook in each matcher container that matches the payload is attempted; each result is
-/// returned in order. A hook that is not a `command`, has no command, exits non-zero (**other than
-/// `2`**), or times out is reported as [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — it never
-/// blocks the calling turn (plan §5). A child that exits **`2`** (or prints a deny control object)
-/// yields [`HookOutcome::Blocked`]. The caller (the turn engine) holds the payload and decides what
-/// to do with the outcomes; each command's stdout is interpreted by [`interpret_control`] into a
-/// [`HookOutcome`], but this crate never aborts a tool call itself.
+/// Every `command` hook in each matcher container that matches the payload is attempted; each
+/// result is returned in order. A `command` hook that has no `command`, exits non-zero (**other
+/// than `2`**), or times out is reported as [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — it
+/// never blocks the calling turn (plan §5). A child that exits **`2`** (or prints a deny control
+/// object) yields [`HookOutcome::Blocked`]. The caller (the turn engine) holds the payload and
+/// decides what to do with the outcomes; each command's stdout is interpreted by
+/// [`interpret_control`] into a [`HookOutcome`], but this crate never aborts a tool call itself.
+///
+/// Two kinds are **left alone rather than reported**: a `prompt`/`agent` hook (never implemented —
+/// §7/§8) yields [`HookOutcome::Skipped`], and an `http` hook is **not touched at all**, because it
+/// is runnable and has its own runner ([`http::run_http_hooks`]) — reporting it as skipped here
+/// would attach a false "not implemented" outcome next to its real verdict. Use
+/// [`HooksConfig::emit`] to run **both** kinds for an event.
 pub fn run_command_hooks(
     matchers: &[HookMatcher],
     payload: &Value,
@@ -512,6 +586,14 @@ pub fn run_command_hooks(
             continue;
         }
         for hook in &matcher.hooks {
+            // A kind that RUNS but is not this runner's (today: `http`) is left to its own runner
+            // rather than reported as skipped. Without this, `emit` would attach a "not
+            // implemented" `Skipped` to every http hook next to the real verdict from
+            // [`http::run_http_hooks`] — two outcomes for one hook, one of them false. Kinds that
+            // are genuinely not implemented (`prompt`/`agent`) still fall through to `Skipped`.
+            if hook.kind != "command" && RUNNABLE_HOOK_KINDS.contains(&hook.kind.as_str()) {
+                continue;
+            }
             out.push(run_one(hook, payload, cwd));
         }
     }
