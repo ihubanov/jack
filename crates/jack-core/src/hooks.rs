@@ -184,6 +184,10 @@ fn worker_loop(inner: Arc<PoolInner>) {
 pub struct CommandHookEmitter {
     config: Arc<HooksConfig>,
     cwd: PathBuf,
+    /// #572 §5: the model a `prompt` hook asks. Held as a trait object so a session with no
+    /// provider can still arm this emitter ([`crate::hooks_prompt::NoPromptTransport`] fails the
+    /// request by name rather than asking some other model).
+    prompt: Arc<dyn jack_hooks::prompt::PromptTransport>,
     /// Built on the first event that actually has hooks, so a session with none (the common case)
     /// starts no worker threads at all. Clones share it.
     pool: Arc<OnceLock<HookPool>>,
@@ -191,11 +195,19 @@ pub struct CommandHookEmitter {
 
 impl CommandHookEmitter {
     /// Build an emitter over the resolved hooks config, running commands in `cwd`.
+    ///
+    /// `prompt` is the transport a `prompt` hook asks ([`crate::hooks_prompt`]); it is only ever
+    /// used by [`HookEmitter::decide`], because `emit` does not run that kind.
     #[must_use]
-    pub fn new(config: Arc<HooksConfig>, cwd: PathBuf) -> Self {
+    pub fn new(
+        config: Arc<HooksConfig>,
+        cwd: PathBuf,
+        prompt: Arc<dyn jack_hooks::prompt::PromptTransport>,
+    ) -> Self {
         Self {
             config,
             cwd,
+            prompt,
             pool: Arc::new(OnceLock::new()),
         }
     }
@@ -241,7 +253,11 @@ impl HookEmitter for CommandHookEmitter {
         // Synchronous by design: the caller (the PreToolUse gate) must have the verdict before the
         // tool runs. `jack-hooks` bounds each hook by its configured timeout, so this cannot wait
         // forever on a hung hook.
-        self.config.emit(event, payload, &self.cwd)
+        //
+        // #572 §5 ruling 3: this is the ONE path a `prompt` hook runs on. It needs its answer read,
+        // so it cannot be a fire-and-forget side effect — `emit` deliberately skips that kind.
+        self.config
+            .decide(event, payload, &self.cwd, self.prompt.as_ref())
     }
 }
 
@@ -266,6 +282,7 @@ pub fn open_session_seam(
     cwd: &Path,
     plugin_dirs: &[std::path::PathBuf],
     session_id: &str,
+    prompt: Option<Arc<dyn jack_hooks::prompt::PromptTransport>>,
 ) -> SubagentHookSeam {
     let config = session_hooks(config_home, cwd, plugin_dirs);
     // #572 §5: a hook kind this build cannot run is INERT, not absent. Say so once, where the
@@ -275,7 +292,14 @@ pub fn open_session_seam(
     }
     let store = crate::session::SessionStore::new(config_home.to_path_buf(), cwd.to_path_buf());
     let transcript = store.transcript_path(session_id);
-    let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf());
+    // #572 §5: a caller with no session provider passes `None`. The transport then REFUSES by
+    // name ([`crate::hooks_prompt::NoPromptTransport`]) instead of asking some other model, and
+    // the refusal surfaces as a failed `decide` outcome — visible, never a silent allow.
+    let prompt = prompt.unwrap_or_else(|| {
+        Arc::new(crate::hooks_prompt::NoPromptTransport)
+            as Arc<dyn jack_hooks::prompt::PromptTransport>
+    });
+    let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf(), prompt);
     SubagentHookSeam::new(
         Arc::new(emitter),
         session_id,
@@ -502,7 +526,22 @@ impl SubagentHookSeam {
     ///
     /// `permission_mode` is the **effective** mode when the caller knows it; `None` omits the
     /// field rather than inventing one.
-    pub fn user_prompt_submit(&self, permission_mode: Option<&str>, prompt: &str) {
+    /// Fire `UserPromptSubmit` when a user turn is submitted, carrying the prompt, and return every
+    /// hook outcome.
+    ///
+    /// This event is **decided**, not merely emitted (#572 §5 ruling 2): a `prompt` hook can
+    /// refuse the turn, and a refusal that nobody reads is not a refusal. The observable is a turn
+    /// that does not run (`num_turns: 0`, `result` = `Operation stopped by hook…`), which a caller
+    /// can only produce by seeing the outcome — so this returns them and the caller decides whether
+    /// the turn runs.
+    ///
+    /// `permission_mode` is the **effective** mode when the caller knows it; `None` omits the
+    /// field rather than inventing one.
+    pub fn user_prompt_submit(
+        &self,
+        permission_mode: Option<&str>,
+        prompt: &str,
+    ) -> Vec<HookOutcome> {
         let payload = jack_hooks::user_prompt_submit_payload(
             &self.session_id,
             &self.transcript_path,
@@ -510,7 +549,7 @@ impl SubagentHookSeam {
             permission_mode,
             prompt,
         );
-        self.emitter.emit(USER_PROMPT_SUBMIT, &payload);
+        self.emitter.decide(USER_PROMPT_SUBMIT, &payload)
     }
 
     /// Fire `PreToolUse` for a tool call that is about to run.
@@ -948,7 +987,13 @@ mod tests {
         let tool_marker = cwd.join("tool-ran");
         let config_home = cwd.join("config-home");
         std::fs::create_dir_all(&config_home).expect("config home");
-        let seam = open_session_seam(&config_home, &cwd, &[shipped_jack_dev_root()], SESSION_ID);
+        let seam = open_session_seam(
+            &config_home,
+            &cwd,
+            &[shipped_jack_dev_root()],
+            SESSION_ID,
+            None,
+        );
         let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
         let scripts = StubProvider::new(Quirks::VANILLA)
             .with_script(vec![
@@ -1246,7 +1291,11 @@ mod tests {
     }
 
     fn seam_with(config: HooksConfig, cwd: &Path) -> SubagentHookSeam {
-        let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf());
+        let emitter = CommandHookEmitter::new(
+            Arc::new(config),
+            cwd.to_path_buf(),
+            Arc::new(crate::hooks_prompt::NoPromptTransport),
+        );
         SubagentHookSeam::new(
             Arc::new(emitter),
             SESSION_ID,
@@ -1653,7 +1702,11 @@ mod tests {
             ] }]
         }))
         .expect("a command hook config parses");
-        let emitter = CommandHookEmitter::new(Arc::new(config), cwd);
+        let emitter = CommandHookEmitter::new(
+            Arc::new(config),
+            cwd,
+            Arc::new(crate::hooks_prompt::NoPromptTransport),
+        );
         let started = Instant::now();
         emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
         assert!(
@@ -1676,7 +1729,11 @@ mod tests {
             ] }]
         }))
         .expect("a command hook config parses");
-        let emitter = CommandHookEmitter::new(Arc::new(config), cwd);
+        let emitter = CommandHookEmitter::new(
+            Arc::new(config),
+            cwd,
+            Arc::new(crate::hooks_prompt::NoPromptTransport),
+        );
         emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1810,7 +1867,7 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388");
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388", None);
         let gate = seam.pre_tool_use_gate(
             None,
             "Bash",
@@ -1840,7 +1897,7 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail");
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail", None);
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-388-f");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: the call runs");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);

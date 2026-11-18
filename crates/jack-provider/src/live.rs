@@ -736,6 +736,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
 
         // The returned stream polls the channel reader synchronously, so a runtime drives it.
@@ -853,6 +854,7 @@ mod tests {
                 effort: None,
                 logprobs: false,
                 top_logprobs: None,
+                output_format: None,
             };
             let turn =
                 rt.block_on(async {
@@ -905,6 +907,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         };
         let err = match wire.stream(request) {
             Ok(_) => panic!("expected a setup error, got a stream"),
@@ -934,6 +937,7 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            output_format: None,
         }
     }
 

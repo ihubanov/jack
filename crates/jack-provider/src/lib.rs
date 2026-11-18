@@ -170,6 +170,7 @@ pub fn replay_turn(
         effort: None,
         logprobs: false,
         top_logprobs: None,
+        output_format: None,
     };
     let mut stream = provider.stream(request)?;
     let mut assembler = TurnAssembler::new();

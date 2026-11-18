@@ -48,6 +48,8 @@
 #![deny(missing_docs)]
 
 pub mod http;
+/// The **`prompt`** kind (#572 §5): one model request, gated on `ok`. See [`prompt`].
+pub mod prompt;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -86,17 +88,22 @@ pub const PRE_COMPACT: &str = "PreCompact";
 /// #174). Carries `agent_id` + `agent_type`; see [`subagent_start_payload`].
 pub const SUBAGENT_START: &str = "SubagentStart";
 
-/// The hook **kinds** that execute: `command` and `http`.
+/// The hook **kinds** that execute: `command`, `http` and `prompt`.
 ///
 /// `http` runs as of #572 §5 — the kind POSTs the event payload to the configured URL and
 /// gates on the `decision`/`permissionDecision` vocabulary, with the **status checked before the
 /// body** (`docs/spec/hooks/hook-kinds.md` §4/§6). It shares the `command` kind's verdict
-/// vocabulary and, deliberately, NOT the `prompt`/`agent` kind's `ok`.
+/// vocabulary and, deliberately, NOT the `prompt` kind's `ok`.
 ///
-/// `prompt` and `agent` are still parsed and preserved but never run (spec §7/§8 — they are a
-/// separate implementation lane), so a config carrying one of those is **inert** rather than
-/// silently ignored — see [`HooksConfig::inert_hooks`] (#572 §5).
-pub const RUNNABLE_HOOK_KINDS: [&str; 2] = ["command", "http"];
+/// `prompt` runs as of #572 §5 too ([`prompt`]): it issues **one** model request with no tools and
+/// gates on `ok`. It is only reachable through [`HooksConfig::decide_with`], never through
+/// [`HooksConfig::emit_with`] — a prompt hook needs a **verdict**, and `emit` has no way to return
+/// one (see [`prompt::skipped_in_emit`]).
+///
+/// `agent` is still parsed and preserved but never runs (spec §8 — a separate implementation lane),
+/// so a config carrying one is **inert** rather than silently ignored — see
+/// [`HooksConfig::inert_hooks`] (#572 §5).
+pub const RUNNABLE_HOOK_KINDS: [&str; 3] = ["command", "http", "prompt"];
 
 /// The fired event order observed for a one-tool `-p` turn (§2).
 pub const FIRING_ORDER: &[&str] = &[
@@ -111,12 +118,14 @@ pub const FIRING_ORDER: &[&str] = &[
 /// One hook entry (§1): a `type`, plus the fields that kind needs, and an optional `timeout`
 /// (seconds).
 ///
-/// `command` and `http` run ([`RUNNABLE_HOOK_KINDS`]); `prompt` and `agent` are preserved but not
-/// run (spec §7/§8 — separate lane). An `http` entry's `url` is **required and absolute** (§4);
-/// `headers` is an optional map merged into the POST **verbatim**.
+/// `command`, `http` and `prompt` run ([`RUNNABLE_HOOK_KINDS`]); `agent` is preserved but not run
+/// (spec §8 — a separate lane). An `http` entry's `url` is **required and absolute** (§4);
+/// `headers` is an optional map merged into the POST **verbatim**. A `prompt` entry's `prompt` is
+/// **required** (§2): omitting it discards the entry at load and [`HooksConfig::inert_hooks`]
+/// reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hook {
-    /// The hook type (`"command"` and `"http"` run; `prompt`/`agent` are preserved).
+    /// The hook type (`"command"`, `"http"` and `"prompt"` run; `agent` is preserved).
     #[serde(rename = "type")]
     pub kind: String,
     /// The shell command a `command` hook runs.
@@ -131,6 +140,11 @@ pub struct Hook {
     /// `Authorization` value arrives at the server intact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+    /// The natural-language instruction a **`prompt`** hook judges against (§2). Required for that
+    /// kind: the text becomes the first half of the hook's own model request, so an entry without
+    /// it has nothing to ask and is discarded at load rather than sent as a blank question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     /// Optional timeout in **seconds** (§1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
@@ -204,12 +218,82 @@ impl HooksConfig {
             for hook in &matcher.hooks {
                 out.push(if hook.kind == http::KIND {
                     http::run_http_hook(hook, payload, transport, None)
+                } else if hook.kind == prompt::KIND {
+                    // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
+                    // contract is a fire-and-forget side effect, but this kind exists to produce a
+                    // **verdict**, which `emit` cannot return — running it here would spend a model
+                    // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
+                    // skip says so rather than silently dropping the hook.
+                    prompt::skipped_in_emit()
                 } else {
                     run_one(hook, payload, cwd)
                 });
             }
         }
         out
+    }
+
+    /// **Decide** an event: run its `command`, `http` **and `prompt`** hooks in configured order
+    /// and return every outcome, so a caller can act on a control verdict.
+    ///
+    /// This is the synchronous counterpart of [`Self::emit`], and the only path on which the
+    /// `prompt` kind runs (#572 §5 ruling 3): a prompt hook needs its answer read, so it cannot be
+    /// a fire-and-forget side effect. A caller that has no model to ask passes a transport whose
+    /// [`prompt::PromptTransport::judge`] fails, which is reported (fail-open) rather than silently
+    /// running nothing.
+    ///
+    /// The walk is **shared with `emit_with` in shape**: one ordered pass over the config,
+    /// dispatching each hook to ITS kind's runner, so hooks keep their configured order within an
+    /// event. Only an explicit negative verdict from a kind blocks; everything else is returned for
+    /// the caller to interpret by its own rules.
+    #[must_use]
+    pub fn decide_with(
+        &self,
+        event: &str,
+        payload: &Value,
+        cwd: &Path,
+        http_transport: &dyn http::HttpTransport,
+        prompt_transport: &dyn prompt::PromptTransport,
+    ) -> Vec<HookOutcome> {
+        let matchers = self.for_event(event);
+        let mut out = Vec::new();
+        let tool = payload.get("tool_name").and_then(Value::as_str);
+        for matcher in matchers {
+            if !matcher_matches(matcher.matcher.as_deref(), tool) {
+                continue;
+            }
+            for hook in &matcher.hooks {
+                out.push(if hook.kind == http::KIND {
+                    http::run_http_hook(hook, payload, http_transport, None)
+                } else if hook.kind == prompt::KIND {
+                    prompt::run_prompt_hook(hook, payload, prompt_transport, None)
+                } else {
+                    run_one(hook, payload, cwd)
+                });
+            }
+        }
+        out
+    }
+
+    /// [`Self::decide_with`] over the built-in HTTP transport.
+    ///
+    /// The prompt transport is still required — there is no built-in *model* to ask — so this stays
+    /// explicit about the caller's responsibility rather than defaulting it to a silent no-op.
+    #[must_use]
+    pub fn decide(
+        &self,
+        event: &str,
+        payload: &Value,
+        cwd: &Path,
+        prompt_transport: &dyn prompt::PromptTransport,
+    ) -> Vec<HookOutcome> {
+        self.decide_with(
+            event,
+            payload,
+            cwd,
+            &http::StdHttpTransport,
+            prompt_transport,
+        )
     }
 
     /// The entries in this config that can **never run**, as operator-facing lines (#572 §5).
@@ -244,6 +328,16 @@ impl HooksConfig {
                             out.push(format!(
                                 "{event}: {}",
                                 http::invalid_http_entry("url", &reason)
+                            ));
+                        }
+                    } else if hook.kind == prompt::KIND {
+                        // §2: `prompt` is required. Reported in the spec's validator wording, and
+                        // as its OWN arm — a prompt hook legitimately has no `command`, so the
+                        // commandless arm below must stay gated on the kind.
+                        if let Err(reason) = prompt::validate_prompt(hook.prompt.as_deref()) {
+                            out.push(format!(
+                                "{event}: {}",
+                                prompt::invalid_prompt_entry("prompt", &reason)
                             ));
                         }
                     } else if hook.kind == "command" && hook.command.is_none() {
@@ -869,6 +963,7 @@ mod tests {
                 command: Some(cmd),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];
@@ -895,6 +990,7 @@ mod tests {
                 command: Some("exit 1".into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];
@@ -913,6 +1009,7 @@ mod tests {
                 command: Some("echo 'denied by guard' >&2; exit 2".into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];
@@ -931,6 +1028,7 @@ mod tests {
                 command: Some("exit 2".into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];
@@ -991,6 +1089,7 @@ mod tests {
             command: Some("true".into()),
             url: None,
             headers: None,
+            prompt: None,
             timeout: Some(5),
         };
         let with_matcher = |m: Option<&str>| {
@@ -1047,6 +1146,7 @@ mod tests {
                     command: None,
                     url: None,
                     headers: None,
+                    prompt: None,
                     timeout: None,
                 },
                 Hook {
@@ -1054,13 +1154,25 @@ mod tests {
                     command: None,
                     url: None,
                     headers: None,
+                    prompt: None,
                     timeout: None,
                 },
             ],
         }];
         let outcomes = run_command_hooks(&matchers, &json!({"tool_name": "Bash"}), &dir);
+        // Only the `command` entry is this runner's to report. `prompt` is a *runnable* kind
+        // ([`RUNNABLE_HOOK_KINDS`]) dispatched by its own runner — `emit_with` reports it through
+        // [`prompt::skipped_in_emit`] and `decide_with` actually runs it — so this helper leaves it
+        // alone instead of attaching a second, false outcome to it. Before `prompt` was runnable it
+        // fell through to the `Skipped` arm here, which is what the old assertion counted.
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "a prompt hook belongs to its own runner, not this one: {outcomes:?}"
+        );
+        // The commandless `command` entry IS ours, and an entry with no `command` can never run —
+        // so it must be reported as skipped rather than silently ignored.
         assert!(matches!(outcomes[0], HookOutcome::Skipped { .. }));
-        assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
     }
 
     /// #572 §5: a hook that can never run must be REPORTED, not merely skipped.
@@ -1098,9 +1210,19 @@ mod tests {
             4,
             "one per dead entry (see this test's doc): {lines:?}"
         );
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("PreToolUse:") && l.contains("'prompt'")));
+        assert!(
+            lines.iter().any(|l| l.starts_with("PreToolUse:")
+                && l.contains("Invalid prompt hook")
+                && l.contains("expected string, received undefined")),
+            "a prompt hook with no `prompt` must be named as such: {lines:?}"
+        );
+        // `prompt` is no longer an inert KIND — it is reported for its missing `prompt` instead.
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("hook type 'prompt' never runs")),
+            "prompt RUNS — a kind complaint about it would be false: {lines:?}"
+        );
         // `http` is no longer an inert KIND — it is reported for its missing url instead.
         assert!(
             lines.iter().any(|l| l.starts_with("PreToolUse:")
@@ -1167,6 +1289,7 @@ mod tests {
             command: Some("while :; do sleep 1; done".into()),
             url: None,
             headers: None,
+            prompt: None,
             timeout: Some(600),
         };
         let started = Instant::now();
@@ -1203,6 +1326,7 @@ mod tests {
                 command: Some(r#"printf '{"decision":"block","reason":"nope"}'"#.into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];
@@ -1239,6 +1363,7 @@ mod tests {
                 command: Some("true".into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: Some(5),
             }],
         }];

@@ -433,6 +433,7 @@ mod tests {
             command: None,
             url: url.map(str::to_owned),
             headers,
+            prompt: None,
             timeout: Some(10),
         }
     }
@@ -694,6 +695,7 @@ mod tests {
                 command: Some("exit 0".into()),
                 url: None,
                 headers: None,
+                prompt: None,
                 timeout: None,
             }],
         }];

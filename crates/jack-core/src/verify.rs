@@ -1294,6 +1294,9 @@ impl CriteriaDeriver for ProviderDeriver {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            // The derive call pins no response schema: its rule is the system instruction, and
+            // `output_format` is the `prompt`/`agent` kinds' structured-verdict seam (#572 §5).
+            output_format: None,
         };
         let mut stream = self.provider.stream(ask).ok()?;
         let mut assembler = jack_provider::TurnAssembler::new();

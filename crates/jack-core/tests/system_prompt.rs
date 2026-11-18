@@ -41,6 +41,7 @@ fn request_with(system: Option<String>) -> Request {
         effort: None,
         logprobs: false,
         top_logprobs: None,
+        output_format: None,
     }
 }
 

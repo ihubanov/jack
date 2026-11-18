@@ -1952,8 +1952,13 @@ mod tests {
         )
         .expect("plugin hooks.json");
 
-        let seam =
-            jack_core::hooks::open_session_seam(&home, &cwd, &[plugin.clone()], "session-585");
+        let seam = jack_core::hooks::open_session_seam(
+            &home,
+            &cwd,
+            &[plugin.clone()],
+            "session-585",
+            None,
+        );
 
         assert_eq!(
             run_guarded_background_child(Some(seam)).await,
@@ -2121,6 +2126,9 @@ mod tests {
             effort: None,
             logprobs: false,
             top_logprobs: None,
+            // This wrapper test pins no response schema — it asserts the attempt tag reaches the
+            // inner provider.
+            output_format: None,
         };
         let _ = shared.stream_attempt(request, 7);
         assert_eq!(
