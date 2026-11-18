@@ -138,6 +138,11 @@ mod worktree_gc;
 // a `git worktree list` parse, `git` subprocesses and `std::fs`, so the default build stays green.
 // It REPORTS by default and removes only with `--delete`.
 mod gc;
+// #562 point 6: `jack judge verify` — the opt-in check that the configured judge actually works,
+// by running the bundled Hunch's own `qualify`. UNCONDITIONAL like `gc` above: it spawns a
+// subprocess and prints, so the default build stays green. Gated at runtime behind
+// `JACK_JUDGE_PROVIDER_AUTO`, and never reached from the turn path.
+mod judge_verify_cmd;
 // #431: a `run_in_background` Bash job is supervised by the session's task registry, so the
 // dispatch seam is compiled with the turn that fills its cell.
 #[cfg(feature = "live-transport")]
@@ -974,6 +979,18 @@ enum TopSubcommand {
     /// Reclaim stale worktrees and scratch dirs (reports unless --delete)
     #[command(hide = true)]
     Gc(crate::gc::GcArgs),
+    // #562 point 6: `judge verify` ACTS — it runs the bundled Hunch's own `qualify` over the
+    // configured judge model and provider and reports what it measured. HIDDEN like
+    // `sage`/`herdr`/`worktree-gc`: diagnostic control surface, absent from `--help`, so the
+    // pinned 8-command surface is unchanged. It is additionally gated behind
+    // `JACK_JUDGE_PROVIDER_AUTO`, and it NEVER runs on the turn path — `qualify` spends minutes and
+    // hundreds of real requests, so only an explicit call runs it.
+    /// Verify the configured judge actually works (runs Hunch `qualify`)
+    #[command(hide = true)]
+    Judge {
+        #[command(subcommand)]
+        cmd: crate::judge_verify_cmd::JudgeCommand,
+    },
 }
 
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -1065,6 +1082,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // #604: `gc` is Jack's OWN command and it ACTS — `run()` handles it before this is
             // ever called. Reaching here means the dispatch order regressed.
             unreachable!("`gc` acts; refused_reason is never called with TopSubcommand::Gc")
+        }
+        TopSubcommand::Judge { .. } => {
+            // #562 point 6: `judge` is Jack's OWN command and it ACTS — `run()` handles it before
+            // this is ever called. Reaching here means the dispatch order regressed.
+            unreachable!("`judge` acts; refused_reason is never called with TopSubcommand::Judge")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -1324,6 +1346,14 @@ async fn run(cli: Cli) -> ExitCode {
     // and removes only with `--delete`, so an unqualified call is read-only by construction.
     if let Some(TopSubcommand::Gc(args)) = &cli.command {
         return gc::run(args);
+    }
+    // #562 point 6: Jack's OWN `judge verify` command ACTS — it runs the bundled Hunch's `qualify`
+    // and reports the result. Below the plugin-dir guard like every acting arm (#280) and before
+    // the bucket-D block, which would otherwise print a refusal for a command that works. It is
+    // additionally gated at runtime behind `JACK_JUDGE_PROVIDER_AUTO`, and nothing on the turn path
+    // reaches it: `qualify` is an expensive, explicit, user-requested check.
+    if let Some(TopSubcommand::Judge { cmd }) = &cli.command {
+        return judge_verify_cmd::run(cmd);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

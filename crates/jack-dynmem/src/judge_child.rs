@@ -288,6 +288,12 @@ fn write_managed_config(
 const HUNCH_BACKEND_URL_ENV: &str = "HUNCH_BACKEND_URL";
 const HUNCH_BACKEND_KEY_ENV: &str = "HUNCH_BACKEND_KEY";
 
+/// Hunch's own model name (#562 point 6). Read by the bundled `qualify` subcommand's ordinary
+/// settings loader, which is why [`crate::judge_qualify::qualify_env`] fills it rather than passing
+/// `--config` — that flag is the judge-child protocol on this zipapp, not a settings path for
+/// subcommands.
+pub(crate) const HUNCH_BACKEND_MODEL_ENV: &str = "HUNCH_BACKEND_MODEL";
+
 /// #562 piece B: the environment vector the spawn applies to the child, in the exact order it
 /// applies it.
 ///
@@ -355,7 +361,9 @@ fn emit_provider_line(sink: Option<&Path>, choice: &crate::judge_provider::Provi
 /// Only missing names are returned; the caller applies them with [`Command::env`], which leaves
 /// every inherited value — including an explicit `HUNCH_BACKEND_*` — untouched.
 #[must_use]
-fn inherited_backend_env(get: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+pub(crate) fn inherited_backend_env(
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
     let named = |key: &str| get(key).filter(|value| !value.trim().is_empty());
     let mut mapped = Vec::new();
     if named(HUNCH_BACKEND_URL_ENV).is_none() {
