@@ -4202,6 +4202,11 @@ test-macos-census:
         - "crates/jack-cli/tests/sage_setup.rs"
         - "crates/jack-cli/tests/sage_wipe_empties.rs"
         - "crates/jack-core/src/dynmem.rs"
+        # #611: jack-core now depends on jack-graph (!1597 moved the store out of core), so an
+        # edit there changes what this job builds. Rule D of ci-shape-parity (#602) reds without
+        # this entry — the job would compile jack-core against a jack-graph that just changed and
+        # never be scheduled for it.
+        - "crates/jack-graph/**/*"
         - ".gitlab-ci.yml"
   script:
     - sw_vers
