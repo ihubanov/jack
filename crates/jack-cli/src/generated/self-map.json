@@ -1007,6 +1007,12 @@
           "path_deps": []
         },
         {
+          "description": "The persisted task graph: append-only journal, fold, spawn invariant, and subtask claim/lease (RFC #609 §2/§5).",
+          "features": [],
+          "name": "jack-graph",
+          "path_deps": []
+        },
+        {
           "description": "Jack serves the `herdr-agent-stream/1` pane protocol: a newline-JSON AF_UNIX stream of a session's messages (plan §5/§7-M6, crown jewel).",
           "features": [],
           "name": "jack-herdr",
