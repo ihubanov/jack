@@ -162,6 +162,13 @@ pub struct Spent {
     /// What the executor was charged, in millionths of a currency unit — so the column stays
     /// integer arithmetic like the token counts beside it.
     pub cost_micros: u64,
+    /// Wall time the subtask took, in milliseconds.
+    ///
+    /// #612 §9 asks for tokens **and** wall time per row, and only the second half is reachable
+    /// from every executor: a sub-agent dispatch returns a `ToolOutput`, which carries no usage,
+    /// so an executor built on it can report time but not tokens. A field the caller always fills
+    /// is worth more than an honest `0`, and this one makes the §9 duration column real today.
+    pub wall_ms: u64,
 }
 
 impl Spent {
@@ -171,6 +178,7 @@ impl Spent {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.wall_ms = self.wall_ms.saturating_add(other.wall_ms);
     }
 }
 

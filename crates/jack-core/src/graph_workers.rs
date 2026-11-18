@@ -34,7 +34,7 @@ use std::path::PathBuf;
 
 use jack_graph::claims::{Claims, Failure};
 use jack_graph::workers::{Pool, PoolError, RunReport, Spent};
-use jack_graph::{Graph, Journal, NodeKind, NodeState};
+use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
 
 /// The subtask ids a run should offer: every subtask that is neither `done` nor `exhausted`.
 ///
@@ -92,6 +92,206 @@ where
     }
     let claims = Claims::new(claims_dir);
     Pool::new(&claims, journal).run(&ready, execute)
+}
+
+/// The pool size this process should use, read from `JACK_GRAPH_WORKERS`.
+///
+/// The one place the loop asks whether to run a pool at all. [`Pool::new`] reads the same variable
+/// through [`jack_graph::workers::workers_from`], so this is not a second interpretation of it —
+/// it is the same parse, surfaced to a caller that must decide *before* standing a pool up.
+///
+/// **A return of `1` is the default and means "do not run a pool".** The main loop's own single
+/// worker inference is then the executor, which is what keeps the default path byte-identical.
+#[must_use]
+pub fn pool_workers() -> usize {
+    jack_graph::workers::workers_from_env()
+}
+
+/// #612 Stage 3: the pool's executor — "run one subtask, report what it produced".
+///
+/// A named alias because clippy is right that the bare type is unreadable at every use site, and
+/// because two sides have to agree on it: jack-core stores it, the CLI builds it over its own
+/// runtime handle. Synchronous by construction — [`jack_graph::workers::Pool::run`] executes on OS
+/// threads and jack-core's lib carries no tokio on purpose, so the awaiting stays on the side that
+/// owns a runtime.
+pub type GraphExecute = std::sync::Arc<dyn Fn(&str, &str) -> SubtaskRun + Send + Sync>;
+
+/// What running one subtask produced, in the terms the pool needs.
+///
+/// The bridge between a sub-agent dispatch and the pool: dispatch is async and returns a
+/// [`ToolOutput`]; the pool is synchronous and wants a [`Spent`] or a [`Failure`]. This type is the
+/// settled answer the caller hands back, so **core never blocks on a runtime** — jack-core's lib
+/// deliberately carries no tokio dependency ("the lib itself stays runtime-agnostic", Cargo.toml),
+/// and the one place a `block_on` is *safe* (an OS thread the pool owns) is also the one place it
+/// cannot live. The caller that does own the runtime performs the await and constructs this.
+#[derive(Debug, Clone)]
+pub struct SubtaskRun {
+    /// The sub-agent's report — the text written back as the observation.
+    pub content: String,
+    /// How the run ended, in the pool's two-class vocabulary.
+    pub failure: Option<Failure>,
+    /// What it used.
+    pub spent: Spent,
+}
+
+impl SubtaskRun {
+    /// A finished run: its report text and its wall time.
+    #[must_use]
+    pub fn done(content: impl Into<String>, wall_ms: u64) -> Self {
+        Self {
+            content: content.into(),
+            failure: None,
+            // The dispatch seam returns a `ToolOutput`, which carries no usage, so the token
+            // columns stay 0 rather than being guessed. `steps` is the call itself.
+            spent: Spent {
+                steps: 1,
+                wall_ms,
+                ..Spent::default()
+            },
+        }
+    }
+
+    /// A failed run, classed as the pool should treat it.
+    #[must_use]
+    pub fn failed(failure: Failure, wall_ms: u64) -> Self {
+        Self {
+            content: String::new(),
+            failure: Some(failure),
+            spent: Spent {
+                steps: 1,
+                wall_ms,
+                ..Spent::default()
+            },
+        }
+    }
+}
+
+/// Pick the retry class for a failed sub-agent run.
+///
+/// The pool has exactly two: [`Failure::Transient`] puts the row back to `Open` for another
+/// attempt, and [`Failure::Hard`] marks it `Exhausted` so it is never offered again. `is_error`
+/// alone cannot tell them apart, so this is the conventional default and a caller with better
+/// information (a provider fault it recognised) uses [`SubtaskRun::failed`] directly.
+///
+/// An error maps to [`Failure::Hard`]: re-running a deterministic failure burns the same wall time
+/// to reach the same answer, and the pool retries only through its own `MAX_ATTEMPTS`.
+#[must_use]
+pub fn failure_for(is_error: bool) -> Option<Failure> {
+    if is_error {
+        Some(Failure::Hard)
+    } else {
+        None
+    }
+}
+
+/// The prompt a subtask's sub-agent starts from: its own summary plus the observations it derives
+/// from.
+///
+/// Both halves come off the graph, which is why this needs nothing but a [`Graph`]: the summary is
+/// the node's `summary` field (falling back to the id, so a node without one still reads as a
+/// task), and the antecedents are its `DerivedFrom` edges pointing at observation nodes. Only
+/// observations are named, in a stable order, so the same subtask builds the same prompt twice.
+#[must_use]
+pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
+    let summary = graph
+        .node(id)
+        .and_then(|node| node.fields.get("summary"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(id);
+    let mut derived: Vec<String> = graph
+        .edges()
+        .iter()
+        .filter(|edge| edge.from == id && edge.kind == EdgeKind::DerivedFrom)
+        .map(|edge| edge.to.clone())
+        .collect();
+    derived.sort_unstable();
+    derived.dedup();
+    let mut prompt = summary.to_string();
+    if !derived.is_empty() {
+        prompt.push_str("\n\nDerived from these observations:");
+        for antecedent in derived {
+            prompt.push_str("\n- ");
+            prompt.push_str(&antecedent);
+        }
+    }
+    prompt
+}
+
+/// Record a subtask's result as an observation node it `yields`.
+///
+/// Two appends, in this order: the node, then the edge — because a `Yields` edge whose target does
+/// not exist yet would be the one shape [`jack_graph::GraphEvent::apply`] refuses. The node id is
+/// derived from the subtask and carries the wall time, so a second run of the same subtask adds a
+/// second observation instead of overwriting the first: the graph is a log of what happened, and a
+/// retried row's earlier result is part of the record.
+///
+/// Best-effort by design: a subtask that ran was work that really happened, and a journal write
+/// failing afterwards must not turn that success into a retry. The pool's own contract already
+/// keeps a failed *claim* out of the report as a task failure.
+fn append_observation(journal: &Journal, subtask: &str, content: &str, wall_ms: u64) {
+    let id = format!("{subtask}#result-{wall_ms}");
+    let node = GraphEvent::Node {
+        id: id.clone(),
+        kind: NodeKind::Observation,
+        ts: wall_ms,
+        fields: serde_json::json!({
+            "summary": content.chars().take(280).collect::<String>(),
+            "source": "graph-worker",
+            "confidence": 1.0,
+        }),
+    };
+    let edge = GraphEvent::Edge {
+        from: subtask.to_string(),
+        to: id,
+        kind: EdgeKind::Yields,
+    };
+    let _ = journal.append(&node).and_then(|()| journal.append(&edge));
+}
+
+/// Run this session's ready subtasks through a pool, one sub-agent per subtask.
+///
+/// This is the arm the loop calls when [`pool_workers`] is greater than one. `execute` is the
+/// caller's own "run one subtask" — synchronous, because [`Pool::run`] executes on
+/// `std::thread::scope` OS threads and a future has nowhere to live on them. The caller that owns
+/// the session runtime is the one that awaits the sub-agent dispatch and hands back a
+/// [`SubtaskRun`]; see that type for why the bridge is not in core.
+///
+/// The prompt is the subtask's own summary plus the observations it yields from — the graph is the
+/// record, so the ground the sub-agent starts from is already on it. Each result is written back as
+/// an [`NodeKind::Observation`] node and a [`EdgeKind::Yields`] edge, which the graph requires to
+/// point at an observation ([`jack_graph::GraphError::YieldsNotObservation`] otherwise).
+///
+/// # Errors
+///
+/// [`PoolError`] when the claim store or journal faults — a store fault, not a task failure. A
+/// subtask that fails is an [`jack_graph::workers::Outcome`] row in the returned report.
+pub fn run_graph_workers(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf> + Send,
+    execute: impl Fn(&str, &str) -> SubtaskRun + Sync,
+) -> Result<RunReport, PoolError> {
+    let graph = journal.replay()?;
+    let claims_dir: PathBuf = claims_dir.into();
+    run_ready(journal, claims_dir, |id| {
+        let started = std::time::Instant::now();
+        let run = execute(id, &subtask_prompt(&graph, id));
+        let wall_ms = run
+            .spent
+            .wall_ms
+            .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        if let Some(failure) = run.failure {
+            return Err(failure);
+        }
+        // Record what the sub-agent produced as an observation the next subtask can derive from.
+        append_observation(journal, id, &run.content, wall_ms);
+        Ok(Spent {
+            steps: run.spent.steps,
+            input_tokens: run.spent.input_tokens,
+            output_tokens: run.spent.output_tokens,
+            cost_micros: run.spent.cost_micros,
+            wall_ms,
+        })
+    })
 }
 
 #[cfg(test)]
@@ -354,6 +554,145 @@ mod tests {
         assert!(
             ready_subtasks(&journal.replay().expect("replay")).is_empty(),
             "an exhausted row is not offered again"
+        );
+    }
+
+    // ---- #612 Stage 3: the wiring itself ----
+
+    // Every claim below is about the *wiring* — which rows are offered, what prompt they get, what
+    // is written back, and how a failure is classed — and none of it needs an inference. The
+    // executor is a plain closure, so these run on a machine with no provider (the Jetson, CI).
+
+    #[test]
+    fn the_default_worker_count_does_not_run_a_pool() {
+        // The load-bearing invariant (#612 ruling 7): at the default there is no pool, so the
+        // loop's own single worker inference stays the executor. `pool_workers` reads the same
+        // variable `Pool::new` reads, so this asserts the parse the loop gates on rather than a
+        // second interpretation of it.
+        assert_eq!(
+            jack_graph::workers::workers_from(None),
+            1,
+            "unset is one worker, and one worker means no pool"
+        );
+        assert!(
+            jack_graph::workers::workers_from(None) <= 1,
+            "the gate the loop checks must be closed by default"
+        );
+    }
+
+    #[test]
+    fn a_subtask_prompt_carries_its_summary_and_observations() {
+        let mut graph = graph_with("g", &["a"]);
+        graph
+            .apply(&GraphEvent::Node {
+                id: "seen".into(),
+                kind: NodeKind::Observation,
+                ts: 5,
+                fields: json!({ "summary": "the build was green" }),
+            })
+            .expect("apply");
+        graph
+            .apply(&GraphEvent::Edge {
+                from: "a".into(),
+                to: "seen".into(),
+                kind: EdgeKind::DerivedFrom,
+            })
+            .expect("apply");
+
+        let prompt = subtask_prompt(&graph, "a");
+        // `graph_with` writes no summary, so the id stands in for one — a node without a summary
+        // still has to read as a task rather than as an empty prompt.
+        assert!(prompt.contains('a'), "the subtask names itself: {prompt:?}");
+        assert!(
+            prompt.contains("seen"),
+            "the observation it derives from is named: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Derived from"),
+            "the observations are framed, not just appended: {prompt:?}"
+        );
+    }
+
+    #[test]
+    fn a_pooled_subtask_gets_its_prompt_and_yields_an_observation() {
+        let dir = scratch("pooled");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({ "summary": "do the thing" }),
+            })
+            .expect("append");
+        // What the executor saw, so the assertions are about the seam rather than a mock.
+        let prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt| {
+            prompts.lock().expect("lock").push(prompt.to_string());
+            SubtaskRun::done("the subtask finished", 7)
+        })
+        .expect("no store fault");
+
+        assert_eq!(report.claimed, 1, "the one ready row was claimed");
+        assert_eq!(report.done, 1, "and it succeeded");
+        assert_eq!(
+            prompts.into_inner().expect("lock"),
+            vec!["do the thing".to_string()],
+            "the sub-agent's prompt is the subtask's own summary"
+        );
+        assert_eq!(
+            report.spent().wall_ms,
+            7,
+            "the row reports the wall time its executor observed"
+        );
+        // The result is on the graph as an observation the subtask yields, which is what makes a
+        // later subtask able to derive from it.
+        let graph = journal.replay().expect("replay");
+        let observations: Vec<&jack_graph::Node> = graph
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Observation)
+            .collect();
+        assert_eq!(observations.len(), 1, "exactly one observation was written");
+        assert!(
+            graph.edges().iter().any(|edge| edge.from == "a"
+                && edge.kind == EdgeKind::Yields
+                && edge.to == observations[0].id),
+            "the subtask yields the observation it produced"
+        );
+    }
+
+    #[test]
+    fn a_failed_sub_agent_exhausts_its_row_and_writes_no_observation() {
+        let dir = scratch("pooled-fail");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("append");
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt| {
+            SubtaskRun::failed(Failure::Hard, 3)
+        })
+        .expect("a failing subtask is not a pool error");
+
+        assert_eq!(report.exhausted, 1, "a hard failure exhausts the row");
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("a"),
+            Some(NodeState::Exhausted),
+            "and it is never offered again"
+        );
+        assert_eq!(
+            graph
+                .nodes()
+                .filter(|node| node.kind == NodeKind::Observation)
+                .count(),
+            0,
+            "a failed run contributes no observation to derive from"
         );
     }
 }

@@ -2200,7 +2200,7 @@ async fn prepare(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    let runner = crate::subagents::agent_tool_runner(
+    let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
         cwd.clone(),
@@ -2329,6 +2329,22 @@ async fn prepare(
         verify_settings,
     )
     .with_task_registry(tasks.clone())
+    // #612 Stage 3: give the agent the SAME journal the `TodoWrite` tool mirrors into (above) and
+    // the SAME sub-agent dispatch the `Agent` tool uses, so the worker pool can run a ready
+    // subtask as a normal child. Both are armed only for a persisted session: an unpersisted run
+    // has no graph on disk and no id to name a claims dir after.
+    //
+    // Arming changes nothing by itself — `run_graph_pool` returns immediately unless
+    // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is the one that ran
+    // before this MR.
+    .with_graph_journal(
+        plan.persist
+            .then(|| jack_graph::Journal::new(store.graph_path(&plan.id))),
+    )
+    .with_graph_workers(
+        pool_execute,
+        store.graph_path(&plan.id).with_extension("claims"),
+    )
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
     // changes nothing for a run that has not opted in.
     .with_criteria_deriver(Some(criteria_deriver));

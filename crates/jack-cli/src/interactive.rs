@@ -1509,7 +1509,7 @@ pub async fn run_interactive(
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
     // continues, and nothing is recorded unless something can continue it.
     let spawned = Arc::new(jack_core::SpawnedAgents::new());
-    let runner = crate::subagents::agent_tool_runner(
+    let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
         cwd.clone(),
@@ -1677,6 +1677,19 @@ pub async fn run_interactive(
         verify_settings,
     )
     .with_task_registry(tasks.clone())
+    // #612 Stage 3: the SAME journal `TodoWrite` mirrors into (armed above) and the SAME sub-agent
+    // dispatch the `Agent` tool uses, so the worker pool runs a ready subtask as a normal child.
+    // Persisted sessions only — an unpersisted run has no graph on disk and no id to name a claims
+    // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless
+    // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is unchanged.
+    .with_graph_journal(
+        plan.persist
+            .then(|| jack_graph::Journal::new(store.graph_path(&plan.id))),
+    )
+    .with_graph_workers(
+        pool_execute,
+        store.graph_path(&plan.id).with_extension("claims"),
+    )
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
     .with_criteria_deriver(Some(criteria_deriver));
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
