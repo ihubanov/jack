@@ -852,10 +852,7 @@ async fn a_done_that_rests_on_a_model_assertion_is_now_blocked() {
             },
         )
     };
-    let deriver = ScriptedDeriver::scripted(vec![
-        Some(vec![assertion()]),
-        Some(vec![assertion()]),
-    ]);
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![assertion()]), Some(vec![assertion()])]);
     let recorder = Recorder::default();
     let result = agent(provider, deriver.clone(), done_check_settings())
         .run_with(vec![user(CODING_REQUEST)], Some(&recorder))
@@ -910,7 +907,9 @@ async fn a_done_that_rests_on_a_test_runner_observation_still_closes() {
                 "Bash",
                 bash("cargo test -p parser 2>&1 | tail -5"),
             ))
-            .with_script(text_turn("Done — the parser bug is fixed; the suite is green.")),
+            .with_script(text_turn(
+                "Done — the parser bug is fixed; the suite is green.",
+            )),
     );
     let deriver = ScriptedDeriver::scripted(vec![Some(vec![DerivedCriterion::claiming(
         "the parser bug is fixed",

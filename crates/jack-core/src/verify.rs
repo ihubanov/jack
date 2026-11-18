@@ -811,9 +811,7 @@ impl Evidence {
             return None;
         }
         let Self::Observation {
-            source,
-            measured,
-            ..
+            source, measured, ..
         } = self
         else {
             // An artifact that fails `qualifies` cannot exist today (`Artifact` is unconditionally
@@ -2868,7 +2866,10 @@ mod tests {
         // composes it rather than overriding it.
         let failed = vec![ToolCall::new("Write", true, "permission denied").with_effect(0, true)];
         let unverified = prove_goal(std::slice::from_ref(&criterion), &failed);
-        assert!(matches!(unverified[0], Unverified::Failed { .. }), "{unverified:?}");
+        assert!(
+            matches!(unverified[0], Unverified::Failed { .. }),
+            "{unverified:?}"
+        );
     }
 
     #[test]
@@ -2954,9 +2955,18 @@ mod tests {
                 },
             )
         };
-        assert!(!all_goals_proved(std::slice::from_ref(&coverage(89.9)), &calls));
-        assert!(all_goals_proved(std::slice::from_ref(&coverage(90.0)), &calls));
-        assert!(all_goals_proved(std::slice::from_ref(&coverage(93.5)), &calls));
+        assert!(!all_goals_proved(
+            std::slice::from_ref(&coverage(89.9)),
+            &calls
+        ));
+        assert!(all_goals_proved(
+            std::slice::from_ref(&coverage(90.0)),
+            &calls
+        ));
+        assert!(all_goals_proved(
+            std::slice::from_ref(&coverage(93.5)),
+            &calls
+        ));
     }
 
     #[test]
@@ -3028,7 +3038,11 @@ mod tests {
             refusal.contains("Your own statement that it is done is not evidence"),
             "it says the model's own word does not count: {refusal}"
         );
-        assert_eq!(prove_goal_refusal(&[]), "", "nothing to refuse renders empty");
+        assert_eq!(
+            prove_goal_refusal(&[]),
+            "",
+            "nothing to refuse renders empty"
+        );
     }
 
     #[test]
@@ -3264,7 +3278,10 @@ mod tests {
 
         assert_eq!(
             criteria,
-            vec![DerivedCriterion::citing("hello.html is served on :8080", Some(0))],
+            vec![DerivedCriterion::citing(
+                "hello.html is served on :8080",
+                Some(0)
+            )],
             "the reply the model sent is what comes back, citation intact"
         );
 
