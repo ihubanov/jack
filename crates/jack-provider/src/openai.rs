@@ -1235,7 +1235,10 @@ mod tests {
         // `thinking_from_env` resolves it — fail-safe to `disabled` — a typo produces exactly the
         // measured off-shape rather than a silent fail-open to reasoning.
         let (resolved, warning) = crate::wire::resolve_thinking(Some("disable"));
-        assert!(warning.is_some(), "the typo must be announced, not swallowed");
+        assert!(
+            warning.is_some(),
+            "the typo must be announced, not swallowed"
+        );
         let typo =
             encode_request_with_thinking("http://127.0.0.1:8789", &request, resolved).unwrap();
         let body: Value = serde_json::from_str(&typo.body).unwrap();
@@ -1256,7 +1259,10 @@ mod tests {
         let (mode, warning) = crate::wire::resolve_thinking(Some("disable"));
         assert_eq!(mode, Some("disabled"), "a typo must fail SAFE, i.e. OFF");
         let warning = warning.expect("an unknown mode must warn, never resolve silently");
-        assert!(warning.starts_with("warning: "), "must read as a warning: {warning}");
+        assert!(
+            warning.starts_with("warning: "),
+            "must read as a warning: {warning}"
+        );
         assert!(
             warning.contains("disable`"),
             "must name the value the operator actually typed: {warning}"
