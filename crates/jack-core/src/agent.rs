@@ -21355,12 +21355,14 @@ mod tests {
             },
         );
 
-        // Digits and punctuation only: no script signal, so nothing to state.
+        // Digits and punctuation only: no script signal, so nothing to state. "ok" would be
+        // two Latin letters and therefore real evidence — `language_pin`'s own no-signal test
+        // uses the same all-non-letter shape for this reason.
         let _ = agent
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: "1234 -- ok?".into(),
+                    text: "1234 -- ?!!".into(),
                 }],
                 is_meta: false,
             }])
