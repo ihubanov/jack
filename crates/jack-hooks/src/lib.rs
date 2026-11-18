@@ -281,8 +281,8 @@ impl HooksConfig {
                     // that owns an agent loop. `decide_with`'s signature carries only the prompt
                     // transport, so this path reports the entry `Failed` ("no agent loop is
                     // armed", fail-open) rather than judging it with something else. A caller that
-                    // can drive sub-runs uses [`runner::run_agent_hooks`] or
-                    // [`agent::run_agent_hook`] with its own [`agent::SubRun`].
+                    // can drive sub-runs calls [`agent::run_agent_hooks`] with its own
+                    // [`agent::SubRun`].
                     agent::run_agent_hook_unarmed(hook, payload)
                 } else {
                     run_one(hook, payload, cwd)
