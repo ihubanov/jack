@@ -2822,23 +2822,52 @@ fn sgr(button: u8, col: u16, row0: usize, release: bool) -> Vec<u8> {
 
 /// The first grid row containing `needle`, 0-based.
 fn row_of(sess: &Session, needle: &str) -> Option<usize> {
-    sess.grid_rows().iter().position(|row| row.contains(needle))
+    row_of_in(&sess.grid_text(), needle)
+}
+
+/// [`row_of`] on a frame already captured.
+///
+/// A gate that needs TWO coordinates of the same screen — the pane top and the row it presses, say
+/// — must read them from ONE sample. Two reads are two frames, and a repaint landing between them
+/// makes the pair describe a screen that never existed (#442, #614).
+fn row_of_in(grid: &str, needle: &str) -> Option<usize> {
+    grid.lines().position(|row| row.contains(needle))
 }
 
 /// The transcript pane's 0-based first and last grid rows. Row 0 is the header (the banner is gone
 /// once a turn has landed) and the composer's upper rule sits directly under the pane, so the pane
 /// ends two rows above the composer row; a finished turn leaves the #319 activity pane empty.
 fn pane_bounds(sess: &Session) -> (usize, usize) {
-    let composer = sess
-        .composer_row_index()
-        .expect("the composer row must be drawn");
-    (1, composer - 2)
+    pane_bounds_in(&sess.grid_text()).expect("the composer row must be drawn")
+}
+
+/// [`pane_bounds`] on a captured frame, `None` when the frame carries no composer row.
+fn pane_bounds_in(grid: &str) -> Option<(usize, usize)> {
+    let composer = composer_row_in(grid)?;
+    Some((1, composer.checked_sub(2)?))
+}
+
+/// The bottom-most row whose own first cell is the composer prompt, read from a captured frame —
+/// the text-level twin of [`Session::composer_row_index`]. `#319` gives a submitted turn's echo a
+/// speaker prefix, so a bare `contains` would read the echo back as the live composer.
+fn composer_row_in(grid: &str) -> Option<usize> {
+    // `Lines` is a `DoubleEndedIterator` but NOT an `ExactSizeIterator`, and `rposition` needs the
+    // latter: materialise first, exactly as `composer_row_index` does.
+    grid.lines()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rposition(|line| line.trim_start().starts_with('\u{276f}'))
 }
 
 /// True iff grid row `row` is blank.
 fn row_is_blank(sess: &Session, row: usize) -> bool {
-    sess.grid_rows()
-        .get(row)
+    row_is_blank_in(&sess.grid_text(), row)
+}
+
+/// [`row_is_blank`] on a captured frame.
+fn row_is_blank_in(grid: &str, row: usize) -> bool {
+    grid.lines()
+        .nth(row)
         .is_some_and(|line| line.trim().is_empty())
 }
 
@@ -2851,9 +2880,18 @@ fn row_is_blank(sess: &Session, row: usize) -> bool {
 /// the paint order, not the scroll; a tear still fails, because its labels are not consecutive.
 /// Gates that grade a scroll await this shape rather than a fixed sleep.
 fn selrow_frame_top(sess: &Session) -> Option<usize> {
-    let (top, bottom) = pane_bounds(sess);
+    selrow_frame_top_in(&sess.grid_text())
+}
+
+/// [`selrow_frame_top`] on a captured frame (#614).
+///
+/// A gate that needs the pane top AND a row position must take both from ONE frame. Read across two
+/// samples, the pair can straddle a repaint and describe a screen no single render produced — which
+/// is the whole failure this shape exists to exclude.
+fn selrow_frame_top_in(grid: &str) -> Option<usize> {
+    let (top, bottom) = pane_bounds_in(grid)?;
     let height = bottom.checked_sub(top)? + 1;
-    let text_rows = if row_is_blank(sess, bottom) {
+    let text_rows = if row_is_blank_in(grid, bottom) {
         height.checked_sub(1)?
     } else {
         height
@@ -2864,7 +2902,7 @@ fn selrow_frame_top(sess: &Session) -> Option<usize> {
     (0..=SEL_ROWS.checked_sub(text_rows)?).find(|n| {
         (0..text_rows).all(|k| {
             let label = format!("SELROW_{:02}", n + k);
-            row_of(sess, &label) == Some(top + k)
+            row_of_in(grid, &label) == Some(top + k)
         })
     })
 }
@@ -3090,22 +3128,38 @@ fn gate65_a_drag_past_the_bottom_edge_scrolls_and_spans_more_than_a_screen() {
 /// press must sit PAST the label or the anchor line copies as `│ ` trimmed to a bare border. The
 /// DRAG becomes the top end after the scroll and its row keeps its head, so the drag must sit ON the
 /// label's first text cell or the revealed row copies as an empty prefix.
+///
+/// **Every coordinate is read from ONE settled frame (#614).** This gate used to await only
+/// `selrow_frame_top(s) < top_before`, and a SINGLE wheel already satisfies that — it moves three
+/// rows. The wait therefore returned while the second wheel was still in the input queue, and the
+/// next sample graded a screen that had moved five rows instead of six. Reading `moved` on a
+/// second, separate sample added the mirror-image hazard: a repaint between the two reads pairs a
+/// pane top from one frame with a row position from another, which is a screen no render produced.
+/// The wait now names the gate's actual end state — the full `WHEEL_LINES` shift of BOTH the pane
+/// top and the anchored row, together, in one frame — and the assertions grade that same frame.
+/// The equality is unchanged: a wheel that scrolls one row too many, or too few, still fails.
 #[test]
 fn gate66_wheel_during_a_drag_extends_the_selection() {
     let _serial = pty_lock();
     let sess = boot_reply(&sel_reply());
     submit_sel_turn(&sess);
-    await_or_block!(
-        sess.wait_until(|s| selrow_frame_top(s).is_some()),
-        "the pane never held one complete SELROW frame before the wheel:\n{}",
-        sess.grid_text()
-    );
-    let top_before = selrow_frame_top(&sess).expect("the frame was just awaited");
+    // The pane top and the press row MUST come from one frame: an anchor measured across two
+    // samples can name the row above the one the press actually hits (#442, #614).
+    let before = match sess.wait_settled(|grid| {
+        selrow_frame_top_in(grid).is_some() && row_of_in(grid, "SELROW_30").is_some()
+    }) {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "the pane never held one complete SELROW frame before the wheel:\n{}",
+            sess.grid_text()
+        )),
+    };
+    let top_before = selrow_frame_top_in(&before).expect("the settled frame carries a frame top");
+    let start = row_of_in(&before, "SELROW_30").expect("the settled frame carries SELROW_30");
     assert!(
         top_before >= WHEEL_LINES,
         "the pane top is only {top_before} rows from SELROW_00 — the wheel would reveal nothing"
     );
-    let start = row_of(&sess, "SELROW_30").expect("SELROW_30 must be on screen at the live tail");
     sess.send(&sgr(0, 41, start, false)); // grid col 40: past the label — the bottom end
     tick(60);
     sess.send(&sgr(32, 3, start + 1, false)); // grid col 2: the label's first text cell
@@ -3114,17 +3168,24 @@ fn gate66_wheel_during_a_drag_extends_the_selection() {
         sess.send(&sgr(64, 10, start + 1, false));
         tick(40);
     }
-    await_or_block!(
-        sess.wait_until(|s| selrow_frame_top(s).is_some_and(|n| n < top_before)),
-        "the wheel never moved the pinned view — this gate would be vacuous:\n{}",
-        sess.grid_text()
-    );
-    let moved = row_of(&sess, "SELROW_30").expect("SELROW_30 must still be drawn");
+    // Await the WHOLE two-wheel outcome, not merely "something moved": `top_before - 1` would be
+    // satisfied by the first wheel alone and leave the equality below grading a half-applied queue.
+    let after = match sess.wait_settled(|grid| {
+        selrow_frame_top_in(grid) == Some(top_before - WHEEL_LINES)
+            && row_of_in(grid, "SELROW_30") == Some(start + WHEEL_LINES)
+    }) {
+        Some(frame) => frame,
+        None => fail_blocked(&format!(
+            "two wheel events did not scroll the pinned view by {WHEEL_LINES} rows (pane top was \
+             {top_before}, anchored row was {start}) — this gate would be vacuous:\n{}",
+            sess.grid_text()
+        )),
+    };
+    let moved = row_of_in(&after, "SELROW_30").expect("the settled frame carries SELROW_30");
     assert_eq!(
         moved,
         start + WHEEL_LINES,
-        "two wheel events scroll three lines each, so the anchored row moves exactly six:\n{}",
-        sess.grid_text()
+        "two wheel events scroll three lines each, so the anchored row moves exactly six:\n{after}"
     );
     sess.send(&sgr(0, 10, ROWS as usize - 1, true));
     let copied = await_copy(&sess);
