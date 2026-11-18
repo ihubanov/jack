@@ -2087,6 +2087,22 @@ impl Agent {
         self
     }
 
+    /// #611 Stage 2: arm the planner split over the session's graph, setting the
+    /// [`crate::planner::PlannerSettings`] switch that `JACK_GRAPH_PLANNER` otherwise supplies.
+    ///
+    /// This is the builder a caller with both halves uses; [`Self::with_planner_split`] alone arms
+    /// *what* a planner turn does and leaves the switch at its constructed default.
+    ///
+    /// It exists because the switch was reachable only through `from_env` inside [`Agent::new`],
+    /// unlike the sibling seams (`verify_settings`, `dispatch_settings`) which are constructor
+    /// parameters. Without it a test could not enable the gate without mutating the process
+    /// environment, so the armed path was untestable and only its inert twin was covered.
+    #[must_use]
+    pub fn with_planner_settings(mut self, settings: crate::planner::PlannerSettings) -> Self {
+        self.plan_gate = Mutex::new(crate::planner::PlanGate::new(settings));
+        self
+    }
+
     /// Give the planner split the persisted graph it reads its frontier from (#611 Stage 2).
     ///
     /// `None` keeps the loop byte-identical and the gate decides [`crate::planner::Decision::Skip`]:
@@ -9109,6 +9125,235 @@ mod tests {
                 .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
             "no planner steer may be folded in when nothing is armed"
         );
+    }
+
+    /// A `PlannerSplit` that records each time it is consulted, so a test can tell "the gate
+    /// declined" from "the gate fired and the plan was folded in".
+    struct RecordingSplit {
+        calls: std::sync::atomic::AtomicUsize,
+        reply: Option<String>,
+    }
+
+    impl RecordingSplit {
+        fn new(reply: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                reply: reply.map(str::to_string),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl crate::planner::PlannerSplit for RecordingSplit {
+        fn plan(
+            &self,
+            _graph: &jack_graph::Graph,
+            _frontier: &crate::planner::Frontier,
+        ) -> Option<String> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.reply.clone()
+        }
+    }
+
+    /// A tool round: the model acts, so the loop completes a turn and advances past `turns == 0`
+    /// (where `apply_planner_split` refuses, by design).
+    fn probe_tool_round() -> Vec<Event> {
+        vec![
+            Event::TextDelta {
+                text: "checking".into(),
+            },
+            Event::ToolCallDelta {
+                id: "probe-1".into(),
+                name: Some("Read".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// A runner for the probe round: reports success and runs nothing.
+    struct OkRunner;
+
+    #[async_trait]
+    impl ToolRunner for OkRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// Build a journal whose graph has one goal and `subtasks` ready subtasks under it. Two or more
+    /// branches the frontier; one does not.
+    fn journal_with_ready(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
+        let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
+        let node = |id: &str, kind: jack_graph::NodeKind| jack_graph::GraphEvent::Node {
+            id: id.to_string(),
+            kind,
+            ts: 1,
+            fields: serde_json::json!({ "summary": id }),
+        };
+        journal
+            .append(&node("goal", jack_graph::NodeKind::Goal))
+            .expect("goal");
+        for index in 0..subtasks {
+            let id = format!("s{index}");
+            journal
+                .append(&node(&id, jack_graph::NodeKind::Subtask))
+                .expect("subtask");
+            journal
+                .append(&jack_graph::GraphEvent::Edge {
+                    from: "goal".to_string(),
+                    to: id,
+                    kind: jack_graph::EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        journal
+    }
+
+    /// #611 Stage 2: the split is real — a **branching** frontier spends exactly one planner turn,
+    /// and that plan is folded into the turn as a steer.
+    ///
+    /// This is the test the Stage 2 wiring was missing. Before it, arming was only ever asserted to
+    /// be inert (`an_unarmed_agent_spends_no_planner_turn`), so a gate that could never fire looked
+    /// identical to one that fired correctly. The gap is closed the only way it can be: two ready
+    /// subtasks are written to a real journal, and the model is asked twice — once for the worker's
+    /// turn and once for the planner's.
+    #[tokio::test]
+    async fn a_branching_frontier_spends_exactly_one_planner_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-611-branch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_ready(2, &dir);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Turn 1 is a TOOL round so the loop actually completes a turn: `apply_planner_split`
+                // refuses at `turns == 0` by design, so a script whose first frame is `EndTurn`
+                // would end the run before the planner seam is ever reached — and the test would
+                // pass or fail for a reason unrelated to the split.
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("second worker turn")),
+        );
+        let split = RecordingSplit::new(Some("do s0 first, then s1"));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        // ON explicitly: the switch is otherwise resolved from `JACK_GRAPH_PLANNER` at construction
+        // (off by default), and a test that read the real environment would vary with the operator's
+        // shell. `with_planner_settings` is the seam that keeps this a unit test.
+        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+        .with_planner_split(Some(split.clone()));
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            split.calls(),
+            1,
+            "a branching frontier must consult the planner exactly once"
+        );
+        assert!(
+            run.messages.iter().any(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
+            "the plan must be folded into the turn as a steer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the contract: a **linear** frontier (one ready subtask) never spins a
+    /// planner. This is §3's frontier-collapse rule — the case that makes graph mode tie the linear
+    /// loop on a one-liner instead of costing an extra inference.
+    #[tokio::test]
+    async fn a_linear_frontier_spends_no_planner_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-611-linear-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_ready(1, &dir);
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("one worker turn")),
+        );
+        let split = RecordingSplit::new(Some("must not be used"));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        // The switch is ON here too, so the zero below is caused by the LINEAR frontier and not by
+        // a gate that was simply never enabled — otherwise this test would pass for the wrong
+        // reason and prove nothing about §3's frontier-collapse rule.
+        .with_planner_settings(crate::planner::PlannerSettings { planner: true })
+        .with_planner_split(Some(split.clone()));
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "do the task".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            split.calls(),
+            0,
+            "a frontier of <=1 ready subtask must not spend a planner inference"
+        );
+        assert!(
+            !run.messages.iter().any(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("[planner]")))),
+            "no steer on a linear frontier"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #313 follow-up: an empty turn that stopped on the output cap must be retried, not silently

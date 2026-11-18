@@ -63,11 +63,19 @@ pub mod dynmem;
 // Core depends on it and imports `jack_graph::{Graph, Journal, ...}` directly — there is no
 // re-export, so a reader looking for the format type finds it in one crate.
 // #611 Stage 2 (#609 §3, §6): the branch-triggered planner split, its debounce, the quiet-check,
-// and the stagnation detector. WIRED into `agent.rs`'s turn loop but ARMED-INERT: the loop can
-// decide when a planner inference would be spent, yet no `PlannerSplit` implementor and no
-// production `jack_graph::Journal` exist yet, so in production the gate decides nothing and spends
-// nothing. OFF by default behind `JACK_GRAPH_PLANNER` until its §9 A/B shows it wins.
+// and the stagnation detector. WIRED into `agent.rs`'s turn loop. The decision half here stays
+// pure; the spend half is `planner_spend`, the `PlannerSplit` implementor the loop needs.
+//
+// Stage 2 is COMPLETE as a seam but still INERT in production, and that is honest rather than a
+// gap in this crate: the loop needs a `jack_graph::Journal` to read a frontier from, and the one
+// production journal is #610 Stage 1's (`SessionStore::graph_path` + `register_with_journal`),
+// which installs and resumes the todo list. Until that lands, `with_graph_journal` is `None` in
+// production and the gate decides nothing. OFF by default behind `JACK_GRAPH_PLANNER` regardless,
+// until its §9 A/B shows it wins.
 pub mod planner;
+// #611 Stage 2: the real planner inference. `planner` owns *when* a planner turn is spent; this
+// owns *what it does* — one bounded, tool-less model call that re-plans a branched frontier.
+pub mod planner_spend;
 // #612 Stage 3 (#609 §5): offer the graph's ready subtasks to a worker pool. Same posture as
 // `planner` above — CALLABLE BUT UNWIRED: the pool size comes from `JACK_GRAPH_WORKERS` (unset =
 // one worker, the single-executor path), and the claim directory, journal and per-subtask executor
