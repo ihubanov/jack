@@ -277,6 +277,89 @@ impl AssistantEvent {
     }
 }
 
+/// #612 observability: a per-inference `system` frame, so a harness can COUNT planner firings
+/// without parsing the whole stream.
+///
+/// This is a **new `subtype` of the existing `system` frame kind**, not a new top-level `type`: the
+/// pinned vocabulary (§3) already carries `system`/`init`, `system`/`hook_started` and
+/// `system`/`hook_response`, so "a harness-level note about the run" is a shape a consumer already
+/// handles. The two pinned captures are unaffected — neither runs with the planner armed, so
+/// neither gains a line and their key sets stay byte-identical.
+///
+/// Why it exists (#592 note 33092): the graph trials could not tell whether the planner ever fired,
+/// because nothing was emitted when it did. One frame per inference actually SPENT makes that a
+/// count.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlannerEvent {
+    /// Always `"system"`.
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// `"planner_inference"` or `"planner_stagnation"` — see the two constructors.
+    subtype: &'static str,
+    /// Which condition forced the inference: `frontier_branch`, `blocked` or `stagnation`.
+    /// Absent on a stagnation frame, which reports a *signal* rather than a spend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
+    /// Ready subtasks across every unsatisfied goal at the evaluation that fired.
+    ready: usize,
+    /// `blocked`/`exhausted` subtasks — the work that cannot run and will not go away.
+    stalled: usize,
+    /// Present on a stagnation frame: consecutive no-evidence repeats that raised the signal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeats: Option<usize>,
+    session_id: String,
+    uuid: String,
+}
+
+impl PlannerEvent {
+    /// One planner inference was **spent**, with the trigger that caused it and the frontier counts.
+    ///
+    /// Emitted before the inference runs, so an inference killed mid-flight is still counted —
+    /// which is exactly the case a timed-out trial needs to be diagnosable.
+    pub fn inference(
+        trigger: impl Into<String>,
+        ready: usize,
+        stalled: usize,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "system",
+            subtype: "planner_inference",
+            trigger: Some(trigger.into()),
+            ready,
+            stalled,
+            repeats: None,
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+
+    /// The §6 `Stagnation::Repeating` **transition** was observed.
+    ///
+    /// Deliberately a distinct subtype from [`Self::inference`]: the transition is a signal, not a
+    /// spend. A stagnation the per-run bound suppresses spends no inference, and reporting it as
+    /// one would make `planner_inferences` count evaluations the planner never performed.
+    pub fn stagnation(
+        repeats: usize,
+        ready: usize,
+        stalled: usize,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "system",
+            subtype: "planner_stagnation",
+            trigger: None,
+            ready,
+            stalled,
+            repeats: Some(repeats),
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ServerToolUse {
     web_search_requests: u64,
@@ -335,7 +418,37 @@ pub struct ResultEvent {
     /// attaches it, object or not — a reader must be able to see `checked: 0` rather than infer it.
     #[serde(skip_serializing_if = "Option::is_none")]
     language_guard: Option<serde_json::Value>,
+    /// #612 observability: how many planner inferences this run actually spent, and how many worker
+    /// subtask runs its pool performed — the per-run summary the TB adapter counts.
+    ///
+    /// Attached by [`Self::with_graph_counts`]. Omitted until a caller attaches one, so every frame
+    /// from a path that does not know about the graph (a test fixture, a non-CLI embedder) stays
+    /// byte-identical to before — the pinned captures gain no key. The CLI always attaches it,
+    /// including `0`/`0`, because a reader must be able to SEE that no inference fired rather than
+    /// infer it from an absent field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_counts: Option<GraphCounts>,
     uuid: String,
+}
+
+/// The graph observability summary a terminal `result` frame carries (#612).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GraphCounts {
+    /// Planner inferences actually spent this run.
+    planner_inferences: u32,
+    /// Worker subtask runs this run's pool performed; `0` on the default single-worker path.
+    worker_runs: u32,
+}
+
+impl GraphCounts {
+    /// The counts as the run tallied them.
+    #[must_use]
+    pub fn new(planner_inferences: u32, worker_runs: u32) -> Self {
+        Self {
+            planner_inferences,
+            worker_runs,
+        }
+    }
 }
 
 impl ResultEvent {
@@ -384,6 +497,7 @@ impl ResultEvent {
             permission_denials: Vec::new(),
             fast_mode_state: "off".into(),
             language_guard: None,
+            graph_counts: None,
             uuid: uuid.into(),
         }
     }
@@ -392,6 +506,18 @@ impl ResultEvent {
     #[must_use]
     pub fn with_language_guard(mut self, counter: serde_json::Value) -> Self {
         self.language_guard = Some(counter);
+        self
+    }
+
+    /// #612 observability: attach the per-run graph summary — `planner_inferences` and
+    /// `worker_runs` — so the TB adapter can count both from the terminal frame alone.
+    ///
+    /// Always attached by the CLI, including `0`/`0`: a reader must be able to see that no planner
+    /// inference fired rather than infer it from an absent field (#592 note 33092 — the trials
+    /// could not tell "never fired" from "not reported").
+    #[must_use]
+    pub fn with_graph_counts(mut self, counts: GraphCounts) -> Self {
+        self.graph_counts = Some(counts);
         self
     }
 
@@ -540,5 +666,114 @@ mod tests {
         // M1 gaps: no pricing surface → null cost, omitted modelUsage (not fabricated 0).
         assert_eq!(v["total_cost_usd"], serde_json::Value::Null);
         assert!(v.get("modelUsage").is_none(), "modelUsage omitted in M1");
+    }
+
+    /// #612: one planner inference is one frame, carrying the trigger and both frontier counts —
+    /// the countable signal #592 note 33092 found missing.
+    #[test]
+    fn a_planner_inference_frame_names_its_trigger_and_counts() {
+        let ev = PlannerEvent::inference("frontier_branch", 2, 1, "sid", "u");
+        let v = serde_json::to_value(&ev).unwrap();
+        // A NEW SUBTYPE of the existing `system` kind, not a new top-level type.
+        assert_eq!(v["type"], "system");
+        assert_eq!(v["subtype"], "planner_inference");
+        assert_eq!(v["trigger"], "frontier_branch");
+        assert_eq!(v["ready"], 2);
+        assert_eq!(v["stalled"], 1);
+        assert!(
+            v.get("repeats").is_none(),
+            "a spend carries no repeat count"
+        );
+        assert_eq!(v["session_id"], "sid");
+        assert_eq!(v["uuid"], "u");
+    }
+
+    /// Every trigger spelling §3 names reaches the wire unchanged, so the adapter can match on it.
+    #[test]
+    fn every_planner_trigger_reaches_the_frame() {
+        for trigger in ["frontier_branch", "blocked", "stagnation"] {
+            let ev = PlannerEvent::inference(trigger, 1, 0, "sid", "u");
+            let v = serde_json::to_value(&ev).unwrap();
+            assert_eq!(v["trigger"], trigger);
+        }
+    }
+
+    /// A stagnation TRANSITION is a distinct subtype from a spend, and carries its repeat count —
+    /// so counting `planner_inference` frames counts inferences, never signals.
+    #[test]
+    fn a_stagnation_frame_is_a_distinct_subtype_from_a_spend() {
+        let ev = PlannerEvent::stagnation(3, 1, 0, "sid", "u");
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "system");
+        assert_eq!(v["subtype"], "planner_stagnation");
+        assert_eq!(v["repeats"], 3);
+        assert!(v.get("trigger").is_none(), "a signal forces no trigger");
+        assert_ne!(
+            v["subtype"], "planner_inference",
+            "a signal must not inflate the inference count"
+        );
+    }
+
+    /// #612: the terminal `result` frame carries the per-run summary when the CLI attaches it —
+    /// `0`/`0` included, so "the planner never fired" is visible rather than inferred.
+    #[test]
+    fn the_result_frame_reports_the_graph_counts() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            2,
+            10,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            "u",
+        )
+        .with_graph_counts(GraphCounts::new(3, 7));
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["graph_counts"]["planner_inferences"], 3);
+        assert_eq!(v["graph_counts"]["worker_runs"], 7);
+
+        // Zero is a REPORTED zero, not an absent key.
+        let idle = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            "u",
+        )
+        .with_graph_counts(GraphCounts::new(0, 0));
+        let iv = serde_json::to_value(&idle).unwrap();
+        assert_eq!(iv["graph_counts"]["planner_inferences"], 0);
+        assert_eq!(iv["graph_counts"]["worker_runs"], 0);
+    }
+
+    /// A caller that does not know about the graph emits a frame with no `graph_counts` key — this
+    /// is what keeps the pinned captures unchanged.
+    #[test]
+    fn an_unattached_result_frame_gains_no_graph_counts_key() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            5,
+            crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert!(
+            v.get("graph_counts").is_none(),
+            "an embedder that never attaches counts must not gain the key"
+        );
     }
 }
