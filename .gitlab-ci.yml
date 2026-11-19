@@ -4048,7 +4048,7 @@ sage-node:
   cache: { key: "sage-node", paths: [] }
   # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
   image:
-    name: amd64/golang:1.26.10-bookworm
+    name: amd64/golang:1.26.11-bookworm
     docker:
       platform: linux/amd64
   stage: build
@@ -4157,7 +4157,7 @@ sage-node-darwin:
   interruptible: false
   needs: []
   cache: { key: "sage-node-darwin", paths: [] }
-  image: golang:1.26.10-bookworm
+  image: golang:1.26.11-bookworm
   stage: build
   rules: *release-inputs
   script:
