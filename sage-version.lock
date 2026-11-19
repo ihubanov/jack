@@ -22,8 +22,8 @@
 # wrong commit, which the lock file alone cannot.
 
 SAGE_UPSTREAM=https://github.com/l33tdawg/sage
-SAGE_TAG=v11.25.4
-SAGE_SHA=dca0a1cd93cfa61633aad886ddfbe37e5b32aba3
+SAGE_TAG=v11.25.9
+SAGE_SHA=3344364f41ddb323f1fbfe294ac23a940e883d7d
 SAGE_LICENCE=Apache-2.0
-SAGE_PINNED_AT=2026-11-09
-SAGE_PIN_PREVIOUS=v11.25.2 (234cfdf7f5a40e9f4a635fe8ba8150f46dd5abc8) — bumped for #500's snapshot-retention bound (upstream PR #540)
+SAGE_PINNED_AT=2026-11-19
+SAGE_PIN_PREVIOUS=v11.25.4 (dca0a1cd93cfa61633aad886ddfbe37e5b32aba3) — bumped for the app-v25 legacy-adoption-worker park fix (upstream PR #561, first in release v11.25.9)
