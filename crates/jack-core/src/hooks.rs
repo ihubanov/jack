@@ -188,6 +188,11 @@ pub struct CommandHookEmitter {
     /// provider can still arm this emitter ([`crate::hooks_prompt::NoPromptTransport`] fails the
     /// request by name rather than asking some other model).
     prompt: Arc<dyn jack_hooks::prompt::PromptTransport>,
+    /// #572 §5: the driver an `agent` hook's **sub-run** needs. Same discipline as `prompt` — a
+    /// session with no agent loop still arms this emitter, and
+    /// [`crate::hooks_agent::NoAgentTransport`] refuses by name (fail-open, visible) rather than
+    /// judging the condition with a mechanism that is not what the entry asked for.
+    agent: Arc<dyn jack_hooks::agent::AgentTransport>,
     /// Built on the first event that actually has hooks, so a session with none (the common case)
     /// starts no worker threads at all. Clones share it.
     pool: Arc<OnceLock<HookPool>>,
@@ -196,18 +201,21 @@ pub struct CommandHookEmitter {
 impl CommandHookEmitter {
     /// Build an emitter over the resolved hooks config, running commands in `cwd`.
     ///
-    /// `prompt` is the transport a `prompt` hook asks ([`crate::hooks_prompt`]); it is only ever
-    /// used by [`HookEmitter::decide`], because `emit` does not run that kind.
+    /// `prompt` is the transport a `prompt` hook asks ([`crate::hooks_prompt`]); `agent` is the
+    /// driver an `agent` hook's sub-run uses. Both are only ever used by [`HookEmitter::decide`],
+    /// because `emit` does not run either kind.
     #[must_use]
     pub fn new(
         config: Arc<HooksConfig>,
         cwd: PathBuf,
         prompt: Arc<dyn jack_hooks::prompt::PromptTransport>,
+        agent: Arc<dyn jack_hooks::agent::AgentTransport>,
     ) -> Self {
         Self {
             config,
             cwd,
             prompt,
+            agent,
             pool: Arc::new(OnceLock::new()),
         }
     }
@@ -254,10 +262,16 @@ impl HookEmitter for CommandHookEmitter {
         // tool runs. `jack-hooks` bounds each hook by its configured timeout, so this cannot wait
         // forever on a hung hook.
         //
-        // #572 §5 ruling 3: this is the ONE path a `prompt` hook runs on. It needs its answer read,
-        // so it cannot be a fire-and-forget side effect — `emit` deliberately skips that kind.
-        self.config
-            .decide(event, payload, &self.cwd, self.prompt.as_ref())
+        // #572 §5 ruling 3: this is the ONE path a `prompt` hook runs on, and the one path an
+        // `agent` hook's sub-run runs on. Both need their answer read, so neither can be a
+        // fire-and-forget side effect — `emit` deliberately skips both kinds.
+        self.config.decide(
+            event,
+            payload,
+            &self.cwd,
+            self.prompt.as_ref(),
+            self.agent.as_ref(),
+        )
     }
 }
 
@@ -283,6 +297,7 @@ pub fn open_session_seam(
     plugin_dirs: &[std::path::PathBuf],
     session_id: &str,
     prompt: Option<Arc<dyn jack_hooks::prompt::PromptTransport>>,
+    agent: Option<Arc<dyn jack_hooks::agent::AgentTransport>>,
 ) -> SubagentHookSeam {
     let config = session_hooks(config_home, cwd, plugin_dirs);
     // #572 §5: a hook kind this build cannot run is INERT, not absent. Say so once, where the
@@ -299,7 +314,12 @@ pub fn open_session_seam(
         Arc::new(crate::hooks_prompt::NoPromptTransport)
             as Arc<dyn jack_hooks::prompt::PromptTransport>
     });
-    let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf(), prompt);
+    // Same discipline for the `agent` kind: no agent loop means a refusal that NAMES the cause, not
+    // the `prompt` kind's single completion answering a question it cannot see the evidence for.
+    let agent = agent.unwrap_or_else(|| {
+        Arc::new(crate::hooks_agent::NoAgentTransport) as Arc<dyn jack_hooks::agent::AgentTransport>
+    });
+    let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf(), prompt, agent);
     SubagentHookSeam::new(
         Arc::new(emitter),
         session_id,
@@ -993,6 +1013,7 @@ mod tests {
             &[shipped_jack_dev_root()],
             SESSION_ID,
             None,
+            None,
         );
         let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
         let scripts = StubProvider::new(Quirks::VANILLA)
@@ -1295,6 +1316,7 @@ mod tests {
             Arc::new(config),
             cwd.to_path_buf(),
             Arc::new(crate::hooks_prompt::NoPromptTransport),
+            Arc::new(crate::hooks_agent::NoAgentTransport),
         );
         SubagentHookSeam::new(
             Arc::new(emitter),
@@ -1706,6 +1728,7 @@ mod tests {
             Arc::new(config),
             cwd,
             Arc::new(crate::hooks_prompt::NoPromptTransport),
+            Arc::new(crate::hooks_agent::NoAgentTransport),
         );
         let started = Instant::now();
         emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
@@ -1733,6 +1756,7 @@ mod tests {
             Arc::new(config),
             cwd,
             Arc::new(crate::hooks_prompt::NoPromptTransport),
+            Arc::new(crate::hooks_agent::NoAgentTransport),
         );
         emitter.emit(PRE_TOOL_USE, &json!({"tool_name": "Bash"}));
 
@@ -1867,7 +1891,7 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388", None);
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388", None, None);
         let gate = seam.pre_tool_use_gate(
             None,
             "Bash",
@@ -1897,7 +1921,7 @@ mod tests {
         )
         .unwrap();
 
-        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail", None);
+        let seam = open_session_seam(&home, &cwd, &[plugin], "session-388-fail", None, None);
         let gate = seam.pre_tool_use_gate(None, "Bash", &json!({"command": "true"}), "call-388-f");
         assert_eq!(gate.deny, None, "exit 1 is fail-open: the call runs");
         assert_eq!(gate.notices.len(), 1, "{:?}", gate.notices);

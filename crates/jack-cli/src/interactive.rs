@@ -1495,12 +1495,24 @@ pub async fn run_interactive(
     let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
         jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
     );
+    // #572 §5: an `agent` hook runs a read-only sub-run on this session's own model and engine,
+    // exactly as `-p` does. Same seat as the prompt transport, for the same reason: this is where
+    // the provider, model, cwd, engine and trust are all still in scope.
+    let hook_agent: Arc<dyn jack_hooks::agent::AgentTransport> =
+        Arc::new(crate::hooks_agent_driver::AgentHookDriver::new(
+            provider.clone(),
+            model.clone(),
+            cwd.clone(),
+            engine.clone(),
+            trust,
+        ));
     let hook_seam = jack_core::hooks::open_session_seam(
         &config_home,
         &cwd,
         plugin_dirs,
         &plan.id,
         Some(hook_prompt),
+        Some(hook_agent),
     );
     // #388: the payload's `permission_mode` is the effective launch mode; the live `shift+tab`
     // toggle is a later change and is not snapshotted into the payload.

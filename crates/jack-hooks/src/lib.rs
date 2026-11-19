@@ -263,6 +263,7 @@ impl HooksConfig {
         cwd: &Path,
         http_transport: &dyn http::HttpTransport,
         prompt_transport: &dyn prompt::PromptTransport,
+        agent_transport: &dyn agent::AgentTransport,
     ) -> Vec<HookOutcome> {
         let matchers = self.for_event(event);
         let mut out = Vec::new();
@@ -277,13 +278,19 @@ impl HooksConfig {
                 } else if hook.kind == prompt::KIND {
                     prompt::run_prompt_hook(hook, payload, prompt_transport, None)
                 } else if hook.kind == agent::KIND {
-                    // #572 §5: an `agent` hook is a tool-using **sub-run**, so it needs a driver
-                    // that owns an agent loop. `decide_with`'s signature carries only the prompt
-                    // transport, so this path reports the entry `Failed` ("no agent loop is
-                    // armed", fail-open) rather than judging it with something else. A caller that
-                    // can drive sub-runs calls [`agent::run_agent_hooks`] with its own
-                    // [`agent::SubRun`].
-                    agent::run_agent_hook_unarmed(hook, payload)
+                    // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
+                    // the agent loop is supplied by the caller (it holds the provider and the tool
+                    // set); this crate only adapts it to the borrowed `Fn` shape the kind's
+                    // contract is written against. A caller with no agent loop passes
+                    // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
+                    // rather than judging the entry with a mechanism that is not what it asked
+                    // for.
+                    agent::run_agent_hook(
+                        hook,
+                        payload,
+                        &|hook, payload, timeout| agent_transport.sub_run(hook, payload, timeout),
+                        None,
+                    )
                 } else {
                     run_one(hook, payload, cwd)
                 });
@@ -294,8 +301,9 @@ impl HooksConfig {
 
     /// [`Self::decide_with`] over the built-in HTTP transport.
     ///
-    /// The prompt transport is still required — there is no built-in *model* to ask — so this stays
-    /// explicit about the caller's responsibility rather than defaulting it to a silent no-op.
+    /// The prompt and agent transports are still required — there is no built-in *model* to ask and
+    /// no built-in *agent loop* to drive — so this stays explicit about the caller's responsibility
+    /// rather than defaulting either to a silent no-op.
     #[must_use]
     pub fn decide(
         &self,
@@ -303,6 +311,7 @@ impl HooksConfig {
         payload: &Value,
         cwd: &Path,
         prompt_transport: &dyn prompt::PromptTransport,
+        agent_transport: &dyn agent::AgentTransport,
     ) -> Vec<HookOutcome> {
         self.decide_with(
             event,
@@ -310,6 +319,7 @@ impl HooksConfig {
             cwd,
             &http::StdHttpTransport,
             prompt_transport,
+            agent_transport,
         )
     }
 
