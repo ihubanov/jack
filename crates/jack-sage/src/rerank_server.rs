@@ -131,6 +131,25 @@ fn is_port_collision(reason: &str) -> bool {
     reason.starts_with("the reranker server exited before answering the probe")
 }
 
+/// `ETXTBSY` from `execve` — the write fd reaching the exec.
+const ETXTBSY: i32 = 26;
+
+/// How many times [`spawn`] retries a **transient** `ETXTBSY` before reporting it. With the
+/// doubling backoff below that is five sleeps (~155 ms) — far inside [`READY_GRACE`] (3 s) and
+/// [`STARTUP_TIMEOUT`] (120 s), so a busy binary can never eat the caller's readiness window.
+const ETXTBSY_RETRIES: u32 = 5;
+
+/// Whether a spawn error is the transient `ETXTBSY` ("Text file busy") of #575, and only that.
+///
+/// `execve` refuses a target that still has a write end open somewhere — an installer replacing
+/// the engine binary, or a sibling `fork` inheriting a write descriptor before its own `exec`. The
+/// refusal clears the moment that writer closes, so it is a retry signal and nothing else. Every
+/// other error (a missing binary, an absent interpreter, a permission denial) is a real answer
+/// about the engine and must surface on the FIRST attempt.
+fn is_transient_busy(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(ETXTBSY)
+}
+
 /// Layers offloaded for the GPU tier (all of them), mirroring the embedder's profile and the
 /// operator's measured MX130 run.
 pub const GPU_LAYERS: &str = "99";
@@ -1497,14 +1516,31 @@ fn spawn(engine: &RerankEngine, gguf: &Path, port: u16, log: &Path) -> Result<Ch
             });
         }
     }
-    command.spawn().map_err(|e| {
-        format!(
-            "could not start {} ({}/{} reranker tier): {e}",
-            bin.display(),
-            engine.tier().as_str(),
-            engine.label()
-        )
-    })
+    // #575: `execve` refuses a binary that still has a write end open — an installer replacing the
+    // engine, or a sibling `fork` inheriting a write descriptor for it before its own exec. That
+    // refusal clears the moment the writer closes, so retry it a bounded number of times and, when
+    // it does not clear, report it exactly like any other start failure. Only `ETXTBSY` is retried:
+    // a missing binary or a denied exec is a real answer and must surface on the FIRST attempt.
+    let mut delay = Duration::from_millis(5);
+    let mut attempt = 0_u32;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) => {
+                attempt += 1;
+                if !is_transient_busy(&e) || attempt > ETXTBSY_RETRIES {
+                    return Err(format!(
+                        "could not start {} ({}/{} reranker tier): {e}",
+                        bin.display(),
+                        engine.tier().as_str(),
+                        engine.label()
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(delay);
+        delay *= 2;
+    }
 }
 
 /// `kill` + `wait` one engine child. Used on every rejected/failed candidate.
@@ -1886,6 +1922,40 @@ mod tests {
         dir
     }
 
+    /// Install `body` at `path` as an executable WITHOUT ever holding a write fd for `path` (#575).
+    ///
+    /// Writing the path in place leaves it open for writing, and `execve` refuses a target with a
+    /// write end open (`ETXTBSY`). A `rename` alone does not close that window either: the rename
+    /// installs the staging INODE, so a staging write fd is a write fd for the executable the
+    /// moment the rename lands, and Rust opens files `O_CLOEXEC` — closed at `execve`, i.e. AFTER
+    /// the kernel's ETXTBSY check — so a sibling thread's `fork` copies it and poisons the exec.
+    /// This test binary runs its tests on parallel threads, so that fork is not hypothetical.
+    ///
+    /// The write therefore runs in a short-lived `sh` child that exits before this returns: the
+    /// test process never holds a write fd for the inode at `path` and a concurrent fork has
+    /// nothing to copy. Same discipline as `crates/jack-cli/tests/common/mod.rs` (`write_executable`,
+    /// job 73289) and `embed_server::tests::fake_server` (job 121158); `jack-sage` cannot import
+    /// the jack-cli test helper, so the shape is inlined here.
+    #[cfg(unix)]
+    fn install_executable(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        // The parent never opens `path` for writing at all: the staging file, the chmod and the
+        // rename all happen inside the short-lived `sh` child, which exits before this returns.
+        let staging = path.with_extension("tmp-install");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(body)
+            .arg(path)
+            .status()
+            .expect("install the fake llama-server stand-in");
+        assert!(status.success(), "the stand-in installer failed: {status}");
+    }
+
     /// The launch profile is the operator's measured one: the rank flags, the GPU offload and the
     /// 2048 context. A wrong flag here would start a server SAGE cannot route to.
     #[test]
@@ -2180,7 +2250,6 @@ mod tests {
     /// `delay_ms` for the ten-document warm probe so a test can make an engine miss the budget.
     #[cfg(unix)]
     fn fake_rerank_engine(dir: &Path, delay_ms: u64) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("llama-server");
         let body = r#"#!/usr/bin/env python3
@@ -2225,8 +2294,7 @@ while True:
     c.close()
 "#
         .replace("DELAY", &format!("{:.3}", delay_ms as f64 / 1000.0));
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_executable(&path, &body);
         path
     }
 
@@ -2359,7 +2427,6 @@ while True:
     #[cfg(unix)]
     #[test]
     fn a_child_that_dies_before_answering_is_retried_on_a_fresh_port() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = unique_scratch("port-collision");
         std::fs::create_dir_all(&dir).unwrap();
         let engine = dir.join("llama-server");
@@ -2408,8 +2475,7 @@ while True:
     c.close()
 "#
         .replace("MARKER", &marker_lit);
-        std::fs::write(&engine, body).unwrap();
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_executable(&engine, &body);
         let gguf = dir.join("bge.gguf");
         std::fs::write(&gguf, b"g").unwrap();
         let loc = RerankLocation {
@@ -2436,6 +2502,139 @@ while True:
             "the first launch must be the one that died before answering"
         );
         let _ = server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The retry keys on `ETXTBSY` alone: every other spawn error is a real answer about the engine
+    /// and must surface on the FIRST attempt instead of burning the budget.
+    #[test]
+    fn only_a_busy_binary_is_a_retry_signal() {
+        assert!(
+            is_transient_busy(&std::io::Error::from_raw_os_error(ETXTBSY)),
+            "ETXTBSY is the transient this retry exists for"
+        );
+        for permanent in [8_i32, 13, 20] {
+            assert!(
+                !is_transient_busy(&std::io::Error::from_raw_os_error(permanent)),
+                "errno {permanent} is a permanent answer about the engine: it must not be retried"
+            );
+        }
+        assert!(
+            !is_transient_busy(&std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not an os error"
+            )),
+            "an error with no OS errno carries no ETXTBSY and must not be retried"
+        );
+    }
+
+    /// #575: a spawn that meets a TRANSIENT `ETXTBSY` stays bounded, and when the writer never
+    /// closes it still reports the ORIGINAL diagnostic.
+    ///
+    /// This half pins the budget and the wording only. It would ALSO pass with the retry reverted —
+    /// a single failed `execve` returns the same `could not start ... reranker tier` text — so it
+    /// is not the gate. The retry itself is pinned by
+    /// `a_transiently_busy_engine_binary_spawns_once_the_writer_closes`, which cannot pass
+    /// without it.
+    ///
+    /// The failure is FORCED, not mocked: a real `O_WRONLY` descriptor on the engine binary is
+    /// what makes `execve` refuse it with `ETXTBSY`, the same planted control
+    /// `crates/jack-cli/tests/sage_wipe_empties.rs` uses.
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_engine_binary_is_retried_within_a_budget_then_reported() {
+        let dir = unique_scratch("busy-engine");
+        let engine = fake_rerank_engine(&dir.join("cpu"), 0);
+        let gguf = dir.join("bge.gguf");
+        std::fs::write(&gguf, b"g").unwrap();
+        let log = dir.join("jack-rerankd.log");
+        let spec = RerankEngine::Cpu(engine.clone());
+        let port = pick_rerank_port().unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&engine)
+            .expect("open the engine binary for writing");
+
+        let started = Instant::now();
+        match spawn(&spec, &gguf, port, &log) {
+            Err(err) => {
+                assert!(
+                    err.contains("could not start") && err.contains("reranker tier"),
+                    "an exhausted retry must keep the original wording: {err}"
+                );
+                assert!(
+                    err.contains("Text file busy") || err.contains("os error 26"),
+                    "the failure must still name ETXTBSY, not be rewritten: {err}"
+                );
+            }
+            // Some kernels permit exec despite the writer (darwin was measured to). Say so rather
+            // than assert a false negative: the bounded-budget clause below still holds.
+            Ok(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!(
+                    "note: this kernel allowed exec with a write handle open, so ETXTBSY was not forced"
+                );
+            }
+        }
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(2),
+            "the retry budget must be bounded, took {waited:?}"
+        );
+
+        drop(holder);
+        let port = pick_rerank_port().unwrap();
+        let mut child = spawn(&spec, &gguf, port, &log)
+            .expect("dropping the write handle must make the same spawn succeed");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #575, the gate that CANNOT pass with the retry reverted: the write handle closes WHILE the
+    /// spawn is backing off, and the same call then succeeds.
+    ///
+    /// This is the discriminating half. A single `execve` (the reverted code) is refused with
+    /// `ETXTBSY` in microseconds and returns `Err` before the releaser fires, so the `expect` below
+    /// fails. Only a bounded retry survives the refusal long enough to see the handle close.
+    ///
+    /// The release is timed inside the budget (`5+10+20+40+80` ms), on a thread rather than before
+    /// the call, so the transient -- not the final state -- is what is exercised. On a kernel that
+    /// does not enforce `ETXTBSY` (darwin was measured not to, #357) the first attempt succeeds and
+    /// the assertion still holds; it simply does not gate there, which is why
+    /// `a_busy_engine_binary_is_retried_within_a_budget_then_reported` pins the budget and the
+    /// paraphrase-free diagnostic as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_transiently_busy_engine_binary_spawns_once_the_writer_closes() {
+        let dir = unique_scratch("busy-transient");
+        let engine = fake_rerank_engine(&dir.join("cpu"), 0);
+        let gguf = dir.join("bge.gguf");
+        std::fs::write(&gguf, b"g").unwrap();
+        let log = dir.join("jack-rerankd.log");
+        let spec = RerankEngine::Cpu(engine.clone());
+        let port = pick_rerank_port().unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&engine)
+            .expect("open the engine binary for writing");
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(holder);
+        });
+
+        let spawned = spawn(&spec, &gguf, port, &log);
+        releaser.join().expect("the releaser thread must not panic");
+
+        let mut child = spawned.expect(
+            "a spawn refused only because the writer was still open must succeed once it closes",
+        );
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
