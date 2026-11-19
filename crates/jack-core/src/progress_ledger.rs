@@ -70,7 +70,7 @@ struct Action {
 /// Reads are excluded: they are the read ledger's business (see [`summary`]), and re-reading a file
 /// is already bounded by that separate mechanism.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ActionEvidence {
+pub struct ActionEvidence {
     /// The identity of the newest completed round: every `(name, args)` it issued, in order, joined.
     /// `None` when no round has a completed action — the `compile-compcert` shape (one 2400 s
     /// command in flight, nothing repeated) must read as *no observation*, never as a repeat of the

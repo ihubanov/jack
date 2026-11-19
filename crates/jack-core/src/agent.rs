@@ -82,6 +82,18 @@ pub struct AgentConfig {
     /// **no cap**: the loop ends when the model answers without a tool call (or on interrupt / a
     /// stop-gate). `Some(n)` is the opt-in `--max-turns n` safety cap for `-p` runs.
     pub max_turns: Option<u32>,
+    /// #606 §4.2 (Mechanism B): this **run's** wall-clock ceiling, declared by the caller exactly
+    /// as [`Self::max_turns`] is. `None` (the default) means **no signal** — the budget-exhaustion
+    /// mechanism is off, the same "unset is OFF" discipline `StagnationSettings::install_default`
+    /// uses, so a run that declares nothing is byte-identical to pre-#606.
+    ///
+    /// This is a per-**run** question and deliberately not one of the per-**call** clocks already in
+    /// the tree (`DEFAULT_STALL_SECS`, `DEFAULT_TTFB_SECS`): those bound one stream, while this
+    /// bounds the whole run, and the ceilings the harnesses impose are task-specific
+    /// (900/1200/1800/2400/3600 s), so an absolute default would be wrong for most tasks. The only
+    /// truthful source is the caller that owns the ceiling — for the `-p` path, the CLI's
+    /// `--timeout`, which is the same bound the stop monitor enforces.
+    pub run_budget: Option<std::time::Duration>,
     /// Output token cap passed to the provider. Defaults to
     /// [`DEFAULT_MAX_TOKENS`](Self::DEFAULT_MAX_TOKENS).
     pub max_tokens: u32,
@@ -195,6 +207,7 @@ impl Default for AgentConfig {
             model: String::new(),
             system: Some(JACK_SYSTEM_PROMPT.to_string()),
             max_turns: None,
+            run_budget: None,
             max_tokens: Self::DEFAULT_MAX_TOKENS,
             stream: true,
             effort: None,
@@ -601,6 +614,15 @@ const PLANNER_STEER_PREFIX: &str = "[planner] The task graph branched. Re-plan i
 /// file is bounded per run for the same reason: a graph that keeps reporting `Repeating` must not
 /// turn one stagnating run into an unbounded spend of planner turns.
 const PLANNER_TURNS_MAX: u32 = 4;
+
+/// #606 §4.2 (Mechanism B): the marker the ONE forced-deliverable steer is folded in under.
+///
+/// Mechanism B is not a re-plan. A run past [`crate::planner::BUDGET_FIRE_FRACTION`] of its declared
+/// ceiling has no clock left to work a *new* plan, so the instruction is to produce the deliverable
+/// the task asked for from the work already done. The distinct prefix is what lets an operator — and
+/// a test — tell that steer apart from `[planner]`, exactly as `Decision::Deliver` is distinct from
+/// `Decision::Planner`.
+const DELIVER_STEER_PREFIX: &str = "[deliver] The run is past two-thirds of its declared time budget and is not producing new results. Stop exploring: produce the deliverable the task asked for now, from the work already done, and state plainly what is complete and what is not. ";
 
 /// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
 /// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
@@ -5044,7 +5066,15 @@ impl Agent {
     /// The graph is **re-read per call** (`replay`) rather than cached: it is a few dozen records
     /// for a live task, and re-reading is what makes a resumed session see the work of the process
     /// before it (§2's resumability). Any read error is `None` — a planner must never fail a turn.
-    fn planner_steer(&self, observer: Option<&dyn TurnObserver>) -> Option<String> {
+    ///
+    /// `evidence` is #606's action ruler, read off the same transcript the progress ledger renders
+    /// from (`progress_ledger::action_evidence`), so the detector and the ledger cannot disagree
+    /// about what "the same action" is.
+    fn planner_steer(
+        &self,
+        evidence: crate::progress_ledger::ActionEvidence,
+        observer: Option<&dyn TurnObserver>,
+    ) -> Option<String> {
         let planner = self.planner_split.as_ref()?;
         let graph = self.graph_journal.as_ref()?.replay().ok()?;
         let evaluation = {
@@ -5066,6 +5096,9 @@ impl Agent {
             // exactly what a stalled or stagnating graph looks like — and `decide` would return
             // `Skip` on that before ever consulting `Stagnation`, killing triggers 2 and 3.
             gate.set_in_flight(false);
+            // #606: hand the detector this turn's observable. It is set on every call, armed or
+            // not, so the record stays truthful; whether the signal *acts* is the gate's switch.
+            gate.set_evidence(evidence);
             // #612 observability: the REPORTING evaluate, so the trigger the gate already knows
             // is surfaced instead of discarded. The decision is the same value `evaluate` returns
             // (`planner::tests::the_reported_evaluation_agrees_with_evaluate`), so this line
@@ -5159,7 +5192,12 @@ impl Agent {
         if self.planner_turns_spent() >= PLANNER_TURNS_MAX {
             return;
         }
-        if let Some(plan) = self.planner_steer(observer) {
+        // #606: the action ruler, read off the same transcript the progress ledger renders from.
+        // Computed here (once per turn, before the gate is consulted) so the observable is the
+        // live turn's, and so the detector and the ledger can never disagree about what "the same
+        // action" means. Cheap: it walks the turn's rounds once, as `summary` already does.
+        let evidence = crate::progress_ledger::action_evidence(messages);
+        if let Some(plan) = self.planner_steer(evidence, observer) {
             self.planner_turns.fetch_add(1, Ordering::Relaxed);
             messages.push(Message {
                 role: Role::User,
