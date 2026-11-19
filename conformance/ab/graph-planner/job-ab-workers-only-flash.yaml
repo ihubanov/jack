@@ -1,0 +1,50 @@
+# Arm 2 of 2 — "workers-only": the worker pool ON at two, the planner split OFF. STAGED, NOT
+# LAUNCHED.
+#
+# LAUNCH GATE (supervisor's condition, measured, currently UNMET): jack-lane's planner telemetry
+# must merge first. See job-ab-planner-only-flash.yaml for the measurement. It matters MORE for
+# this arm than for arm 1: with the planner off, a trial produces no planner inferences *by
+# design*, so "0 inferences" is the expected reading and only a per-trial counter can distinguish
+# "the planner correctly stayed off" from "the arm never armed". Without the counter this arm's
+# zero is not evidence.
+#
+# JACK_GRAPH_WORKERS is parsed at crates/jack-graph/src/workers.rs:102 (`workers_from_env`), default
+# DEFAULT_WORKERS = 1 (:88), clamped to 1..=64 (:94) with a bad value falling back to the default
+# rather than failing. The multi-worker path is reachable in production: .with_graph_workers at
+# crates/jack-cli/src/turn.rs:2416 (async fn prepare, :1712 — not cfg(test)), consumed by
+# run_graph_pool (agent.rs:2184) whose FIRST check is the guard
+#
+#     if crate::graph_workers::pool_workers() <= 1 { return None; }   // agent.rs:2185-2187
+#
+# so any value in 2..=64 unlocks the pool and 0/garbage is the unchanged single-worker path.
+#
+# What this arm does and does not claim: it gives the agent's already-mirrored TODO graph to a pool
+# of two executors (#612 Stage 3). It does NOT test the planner — JACK_GRAPH_PLANNER is left unset.
+# Set explicitly to "0" rather than omitted so an inherited environment cannot turn it on.
+job_name: ab-workers-only-flash
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      JACK_THINKING: ""
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_GRAPH_PLANNER: "0"
+      JACK_GRAPH_WORKERS: "2"
+datasets:
+  # TODO(resolved at launch): the 25-task hold-out subset — same note as arm 1, same requirement.
+  - path: tasks/terminal-bench-2
+environment:
+  type: docker
+  mounts:
+    # TO PIN AT LAUNCH — the SAME binary as arm 1, so the two arms differ only by env.
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/jack-<BUILD-WITH-611>
+      target: /usr/local/bin/jack
+      read_only: true
+n_attempts: 1
+n_concurrent_trials: 2
