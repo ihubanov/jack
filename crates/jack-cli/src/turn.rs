@@ -2760,6 +2760,39 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         // NOT pinned, so emitting one here would invent a frame kind. The call is already on the
         // wire as the `tool_use` block above; the run's answer rides the terminal `result` frame.
     }
+
+    /// #612 observability (#592 note 33092): one `system`/`planner_inference` frame per inference
+    /// actually SPENT, carrying the trigger and the frontier counts.
+    ///
+    /// Emitted as the loop commits to the inference, before it runs, so a trial killed at its
+    /// timeout still shows that the planner fired — the exact blind spot the graph trials hit.
+    fn planner_inference(&self, trigger: &str, ready: usize, stalled: usize) {
+        let ev = stream_json::PlannerEvent::inference(
+            trigger,
+            ready,
+            stalled,
+            &self.session_id,
+            self.next_id(),
+        );
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
+    }
+
+    /// #612: the §6 `Stagnation::Repeating` transition — a signal, not a spend, so it is its own
+    /// subtype and never inflates `planner_inferences`.
+    fn planner_stagnation(&self, repeats: usize, ready: usize, stalled: usize) {
+        let ev = stream_json::PlannerEvent::stagnation(
+            repeats,
+            ready,
+            stalled,
+            &self.session_id,
+            self.next_id(),
+        );
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
+    }
 }
 
 /// #605: layer the `stream-json` emitter over another observer (the lifecycle-hook adapter), so
@@ -2788,6 +2821,19 @@ impl jack_core::TurnObserver for TeeObserver<'_> {
 
     fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
         self.inner.tool_result(call_id, content, outcome, is_error);
+    }
+
+    /// #612: the stream emitter owns both planner callbacks. The lifecycle-hook adapter forwards
+    /// them to its own defaulted no-ops untouched (a hook has no `planner_inference` seam), so the
+    /// layering order stays: emit first, forward second, same as every callback above.
+    fn planner_inference(&self, trigger: &str, ready: usize, stalled: usize) {
+        self.stream.planner_inference(trigger, ready, stalled);
+        self.inner.planner_inference(trigger, ready, stalled);
+    }
+
+    fn planner_stagnation(&self, repeats: usize, ready: usize, stalled: usize) {
+        self.stream.planner_stagnation(repeats, ready, stalled);
+        self.inner.planner_stagnation(repeats, ready, stalled);
     }
 
     /// The hook adapter's gate CAN refuse a tool call, so it must stay the deciding one — a tee
@@ -2886,7 +2932,12 @@ fn emit_result(
     .with_subtype(terminal_subtype)
     // #515: the reply-language guard's counter rides the result line, so a session's drift rate
     // is a number a consumer can read rather than a pattern someone has to remember.
-    .with_language_guard(language_guard_counter(prep));
+    .with_language_guard(language_guard_counter(prep))
+    // #612 observability (#592 note 33092): the per-run graph summary. ALWAYS attached, `0`/`0`
+    // included — the trials could not tell "the planner never fired" from "nothing reported it",
+    // so a reader must be able to SEE the zero in the terminal frame rather than infer it from an
+    // absent key.
+    .with_graph_counts(graph_counts(prep));
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
@@ -3025,6 +3076,16 @@ fn language_guard_counter(prep: &Prepared) -> serde_json::Value {
         "skipped": stats.skipped,
         "drift_rate": stats.drift_rate(),
     })
+}
+
+/// #612: the per-run graph summary the terminal `result` frame carries.
+///
+/// Read off the agent's own tallies, so the number reported is the number spent — never a recount
+/// of the stream. `worker_runs` is `0` on the default single-worker path, which runs no pool: that
+/// is the honest answer, not a missing measurement.
+fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
+    let (planner_inferences, worker_runs) = prep.agent.graph_counts();
+    stream_json::GraphCounts::new(planner_inferences, worker_runs)
 }
 
 /// Publish one emitted `stream-json` line to the advertised herdr stream, when this session

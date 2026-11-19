@@ -335,6 +335,102 @@ pub enum Stagnation {
     Progressing,
 }
 
+/// Why the loop committed a planner inference (#612 observability).
+///
+/// The gate is the only place that knows this. [`PlanGate::evaluate`] consumes a [`Frontier`] and a
+/// [`Stagnation`], decides, and then discards which of them forced [`Decision::Planner`] — so from
+/// outside the gate an inference that fired is indistinguishable from one that never did. Naming
+/// the trigger is what makes an inference countable from a stream (#592 note 33092: the graph
+/// trials could not tell whether the planner ever fired, because nothing was logged when it did).
+///
+/// This is a *reporting* type. It does not influence [`decide`] and no caller may branch on it:
+/// the decision is already made by the time one is produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// The frontier had more than one ready subtask (or an open goal with none), so the split was
+    /// a real choice rather than a collapse.
+    FrontierBranch,
+    /// At least one subtask is `blocked`/`exhausted`: work that cannot run and will not go away,
+    /// which is the case [`Frontier`] counts separately for exactly this reason.
+    Blocked,
+    /// [`Stagnation::Repeating`] fired — the same normalised summary repeated with no new evidence.
+    Stagnation,
+}
+
+impl Trigger {
+    /// The wire spelling.
+    ///
+    /// Pinned by the `stream-json` planner event and the test that reads it, so a rename here is a
+    /// vocabulary change a reader can see rather than an internal refactor.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FrontierBranch => "frontier_branch",
+            Self::Blocked => "blocked",
+            Self::Stagnation => "stagnation",
+        }
+    }
+}
+
+/// One evaluation's full answer: what the loop should do, and — when an inference was committed —
+/// why, plus the frontier counts behind it.
+///
+/// `trigger` is `None` whenever no inference was committed to ([`Decision::Skip`] or
+/// [`Decision::Collapse`]), so "the planner did not fire" is reported as a fact rather than left as
+/// an absence a reader has to infer from a missing line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evaluation {
+    /// What the loop should do. Exactly what [`PlanGate::evaluate`] would return.
+    pub decision: Decision,
+    /// Why, when `decision` is [`Decision::Planner`].
+    pub trigger: Option<Trigger>,
+    /// Ready subtasks across every unsatisfied goal — [`Frontier::ready_total`].
+    pub ready: usize,
+    /// `blocked`/`exhausted` subtasks — [`Frontier::stalled`].
+    pub stalled: usize,
+    /// Whether *this* evaluation is the one that raised [`Stagnation::Repeating`] — the transition,
+    /// not the steady state. A run can sit stagnating across many evaluations without new
+    /// evidence; only the first is an event, or the count would grow with the loop.
+    pub stagnation_raised: bool,
+}
+
+impl Evaluation {
+    /// A no-op evaluation: skip, no trigger, nothing counted. Used by every early return.
+    fn skipped() -> Self {
+        Self {
+            decision: Decision::Skip,
+            trigger: None,
+            ready: 0,
+            stalled: 0,
+            stagnation_raised: false,
+        }
+    }
+}
+
+/// Which [`Trigger`] forced [`Decision::Planner`] for this frontier and signal.
+///
+/// The order mirrors [`decide`]'s: stagnation is consulted **before** the split, so a repeating
+/// summary is reported as such even when the frontier also branches. Between the two frontier
+/// cases `blocked` wins, because a stalled subtask is the condition a planner is most needed for —
+/// it can neither be executed nor left alone — and it is the case [`Frontier`] counts separately
+/// for that reason.
+///
+/// `None` means the frontier did not branch and nothing stagnated, which is exactly the
+/// [`Decision::Collapse`] case: there is no inference to attribute.
+fn trigger_for(frontier: &Frontier, stagnation: Stagnation) -> Option<Trigger> {
+    if stagnation == Stagnation::Repeating {
+        return Some(Trigger::Stagnation);
+    }
+    if !frontier.branches() {
+        return None;
+    }
+    if frontier.stalled > 0 {
+        Some(Trigger::Blocked)
+    } else {
+        Some(Trigger::FrontierBranch)
+    }
+}
+
 /// The stagnation detector (§6).
 ///
 /// It watches the **normalised summary** of the subtask in hand and the count of observations and
@@ -585,26 +681,66 @@ impl PlanGate {
         guards: CheapGuards,
         now: Instant,
     ) -> Decision {
+        self.evaluate_reporting(graph, guards, now).decision
+    }
+
+    /// [`Self::evaluate`], also reporting **why** an inference was committed and the frontier
+    /// counts behind it (#612 observability).
+    ///
+    /// The decision half is byte-identical: this was [#[Self::evaluate]]'s body moved down one
+    /// level, so there is one implementation and no chance of the two drifting. The extra return
+    /// values are read off the same `Frontier`/`Stagnation` the decision was made from, so a
+    /// reported trigger cannot disagree with the decision that fired it.
+    ///
+    /// `trigger` is `None` for `Skip` even when stagnation is repeating: a repeating signal that a
+    /// guard or the quiet-check short-circuited spent no inference, and reporting apparatus that
+    /// claims otherwise is exactly what this MR exists to prevent. `stagnation_raised` is
+    /// independent of that — it reports the §6 transition whether or not it was acted on, so a
+    /// stagnation suppressed by [`Self::enabled`] or the loop's per-run bound is still visible.
+    pub fn evaluate_reporting(
+        &mut self,
+        graph: &store::Graph,
+        guards: CheapGuards,
+        now: Instant,
+    ) -> Evaluation {
         if !self.settings.planner {
-            return Decision::Skip;
+            return Evaluation::skipped();
         }
         if !self.debounce.due(now) {
-            return Decision::Skip;
+            return Evaluation::skipped();
         }
         let after = open_goal_fingerprint(graph);
         let quiet = quiet_check(self.in_flight, &self.fingerprint, &after);
         self.fingerprint = after;
+        let previous = self.stagnation;
         self.stagnation = self.detector.observe(
             current_subtask_summary(graph).as_deref(),
             evidence_count(graph),
         );
-        decide(
+        // The transition, not the state: `Repeating` persists over every later evaluation with no
+        // new evidence, and an event per evaluation would make the count a function of loop length.
+        let stagnation_raised =
+            self.stagnation == Stagnation::Repeating && previous != Stagnation::Repeating;
+        let frontier = Frontier::of(graph);
+        let decision = decide(
             self.settings.planner,
             guards,
             quiet,
-            &Frontier::of(graph),
+            &frontier,
             self.stagnation,
-        )
+        );
+        Evaluation {
+            decision,
+            // Only a committed inference has a trigger. `decide` returns `Skip` before consulting
+            // stagnation, so `trigger_for` must not run unconditionally: reporting `stagnation`
+            // for a skipped evaluation would claim a spend that never happened.
+            trigger: (decision == Decision::Planner)
+                .then(|| trigger_for(&frontier, self.stagnation))
+                .flatten(),
+            ready: frontier.ready_total(),
+            stalled: frontier.stalled,
+            stagnation_raised,
+        }
     }
 }
 
@@ -632,6 +768,157 @@ mod tests {
             ts: 1,
             fields: json!({"summary": id}),
         }
+    }
+
+    /// #612 observability: build a graph from events, so a test states the shape it means.
+    fn graph_of(events: &[store::Event]) -> store::Graph {
+        let mut graph = store::Graph::default();
+        for event in events {
+            graph.apply(event).expect("apply");
+        }
+        graph
+    }
+
+    /// One goal with `ready` open subtasks (and `blocked` blocked ones), all spawned off it.
+    fn goal_with(ready: &[&str], blocked: &[&str]) -> store::Graph {
+        let mut events = vec![node("goal", store::NodeKind::Goal)];
+        for id in ready.iter().copied() {
+            events.push(node(id, store::NodeKind::Subtask));
+            events.push(edge("goal", id, store::EdgeKind::Spawns));
+        }
+        for id in blocked.iter().copied() {
+            events.push(node(id, store::NodeKind::Subtask));
+            events.push(edge("goal", id, store::EdgeKind::Spawns));
+            events.push(store::Event::State {
+                id: id.to_string(),
+                state: store::NodeState::Blocked,
+                ts: 2,
+            });
+        }
+        graph_of(&events)
+    }
+
+    fn armed_gate() -> PlanGate {
+        PlanGate::new(PlannerSettings { planner: true })
+    }
+
+    /// Drive one evaluation through the reported path, requesting it first so the debounce is due
+    /// (the loop's own drive does the same, `agent.rs::apply_planner_split`).
+    fn evaluate_once(gate: &mut PlanGate, graph: &store::Graph) -> Evaluation {
+        let now = Instant::now();
+        gate.request_evaluation(now);
+        gate.evaluate_reporting(graph, CheapGuards::default(), now)
+    }
+
+    #[test]
+    fn a_branching_frontier_reports_the_frontier_branch_trigger() {
+        let graph = goal_with(&["a", "b"], &[]);
+        let mut gate = armed_gate();
+        let evaluation = evaluate_once(&mut gate, &graph);
+        assert_eq!(evaluation.decision, Decision::Planner);
+        assert_eq!(
+            evaluation.trigger,
+            Some(Trigger::FrontierBranch),
+            "two ready subtasks is the `frontier_branch` case"
+        );
+        assert_eq!(evaluation.ready, 2, "the ready subtask count is reported");
+        assert_eq!(evaluation.stalled, 0);
+        assert!(!evaluation.stagnation_raised, "nothing stagnated here");
+    }
+
+    #[test]
+    fn a_stalled_subtask_reports_the_blocked_trigger() {
+        // One open subtask plus one blocked: the frontier still branches (a blocked row cannot be
+        // executed and will not go away), and the trigger names the stall rather than the branch.
+        let graph = goal_with(&["a"], &["stuck"]);
+        let mut gate = armed_gate();
+        let evaluation = evaluate_once(&mut gate, &graph);
+        assert_eq!(evaluation.decision, Decision::Planner);
+        assert_eq!(
+            evaluation.trigger,
+            Some(Trigger::Blocked),
+            "a blocked subtask is the `blocked` trigger, not a plain branch"
+        );
+        assert_eq!(evaluation.ready, 1);
+        assert_eq!(evaluation.stalled, 1, "the stalled count is reported");
+    }
+
+    #[test]
+    fn a_linear_frontier_collapses_and_reports_no_trigger() {
+        let graph = goal_with(&["only"], &[]);
+        let mut gate = armed_gate();
+        let evaluation = evaluate_once(&mut gate, &graph);
+        assert_eq!(evaluation.decision, Decision::Collapse);
+        assert_eq!(
+            evaluation.trigger, None,
+            "no inference is committed, so there is nothing to attribute"
+        );
+        assert_eq!(evaluation.ready, 1);
+    }
+
+    #[test]
+    fn a_disabled_planner_skips_and_reports_no_trigger() {
+        let graph = goal_with(&["a", "b"], &[]);
+        let mut gate = PlanGate::new(PlannerSettings::default());
+        let evaluation = evaluate_once(&mut gate, &graph);
+        assert_eq!(evaluation.decision, Decision::Skip);
+        assert_eq!(
+            evaluation.trigger, None,
+            "a disabled planner must not report a trigger: it never evaluated the frontier"
+        );
+    }
+
+    #[test]
+    fn a_repeating_summary_reports_the_stagnation_trigger() {
+        // One open subtask with no evidence: the SAME summary is observed once per evaluation and
+        // the evidence count never rises, so the §6 detector reaches `Repeating` on the third.
+        let graph = goal_with(&["a"], &[]);
+        let mut gate = armed_gate();
+        let mut last = None;
+        for _ in 0..STAGNATION_REPEATS {
+            last = Some(evaluate_once(&mut gate, &graph));
+        }
+        let evaluation = last.expect("three observations were driven");
+        assert_eq!(evaluation.decision, Decision::Planner);
+        assert_eq!(
+            evaluation.trigger,
+            Some(Trigger::Stagnation),
+            "a repeating summary forces the inference and names itself as the trigger"
+        );
+        assert!(evaluation.stagnation_raised);
+    }
+
+    #[test]
+    fn the_stagnation_transition_is_reported_once_not_every_evaluation() {
+        let graph = goal_with(&["a"], &[]);
+        let mut gate = armed_gate();
+        let mut raised = Vec::new();
+        for _ in 0..(STAGNATION_REPEATS + 2) {
+            raised.push(evaluate_once(&mut gate, &graph).stagnation_raised);
+        }
+        assert_eq!(
+            raised,
+            vec![false, false, true, false, false],
+            "the transition is one event; the steady state is not repeated as an event"
+        );
+    }
+
+    #[test]
+    fn the_reported_evaluation_agrees_with_evaluate() {
+        // The reported path must not become a second decision: for the same graph and gate order,
+        // `evaluate` and `evaluate_reporting` return the same `Decision`.
+        let graph = goal_with(&["a", "b"], &[]);
+        let mut plain = armed_gate();
+        let mut reported = armed_gate();
+        let now = Instant::now();
+        plain.request_evaluation(now);
+        reported.request_evaluation(now);
+        assert_eq!(
+            plain.evaluate(&graph, CheapGuards::default(), now),
+            reported
+                .evaluate_reporting(&graph, CheapGuards::default(), now)
+                .decision,
+        );
     }
 
     fn edge(from: &str, to: &str, kind: store::EdgeKind) -> store::Event {

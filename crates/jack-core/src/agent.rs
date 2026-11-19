@@ -393,6 +393,33 @@ pub trait TurnObserver: Send + Sync {
     /// the auto-dispatch gate's fail-open path, which must say that it stood down. Defaulted to a
     /// no-op.
     fn notice(&self, _text: &str) {}
+
+    /// #612 observability: a **planner inference was actually spent**, with the trigger that caused
+    /// it and the frontier counts behind it.
+    ///
+    /// `trigger` is [`crate::planner::Trigger`]'s wire spelling (`frontier_branch`, `blocked`,
+    /// `stagnation`); `ready`/`stalled` are the ready and stalled subtask counts at the evaluation
+    /// that fired. Fired **once per inference actually spent** — a planner that declined, or a gate
+    /// whose decision was suppressed by the per-run bound, fires nothing here.
+    ///
+    /// Why this exists (#592 note 33092): the graph trials could not tell whether the planner ever
+    /// fired, because nothing was reported when it did. A defaulted no-op keeps every existing
+    /// observer compiling and every unarmed build byte-identical.
+    fn planner_inference(&self, _trigger: &str, _ready: usize, _stalled: usize) {}
+
+    /// #612 observability: the §6 [`crate::planner::Stagnation::Repeating`] **transition** was
+    /// observed — the same normalised subtask summary repeated with no new evidence.
+    ///
+    /// `repeats` is the consecutive no-evidence count that raised it; `ready`/`stalled` are the
+    /// same frontier counts [`Self::planner_inference`] reports, so a reader can tell a stall of
+    /// live work from a stall of work that is already blocked.
+    ///
+    /// Deliberately a separate callback from [`Self::planner_inference`]: the transition is a
+    /// signal, not a spend, and a stagnation the per-run bound suppresses spends nothing while
+    /// still being exactly the event a stalled run needs to be diagnosed from. Fired once per
+    /// transition, never once per evaluation — the steady state is not news.
+    fn planner_stagnation(&self, _repeats: usize, _ready: usize, _stalled: usize) {}
+
     /// A sub-agent spawn has started (#319): `id` is the spawn id shared with its stop, `label` the
     /// short description, `kind` the selected agent type. Fired at the child boundary, before the
     /// child's first model call. Defaulted to a no-op.
@@ -1855,6 +1882,16 @@ pub struct Agent {
     /// [`PLANNER_TURNS_MAX`]. An `AtomicU32` rather than a `Mutex<u32>` because it is incremented
     /// on `&self` from the loop and never read under a second lock.
     planner_turns: AtomicU32,
+    /// #612 observability: how many planner inferences this run actually **spent**, and how many
+    /// worker subtask runs the pool performed. Separate from [`Self::planner_turns`], which counts
+    /// the gate's *decisions*: `planner_turns` is the spend bound's own tally and stops at
+    /// [`PLANNER_TURNS_MAX`], so it cannot answer "how many inferences fired" for a run that hit
+    /// the bound and was suppressed from then on. These two are the numbers the terminal `result`
+    /// frame reports (`planner_inferences=N`, `worker_runs=N`).
+    planner_inferences: AtomicU32,
+    /// #612 observability: worker runs -- subtask executions the pool performed this run. Zero is
+    /// the honest answer for the default single-worker path, which runs no pool at all.
+    worker_runs: AtomicU32,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -1995,6 +2032,8 @@ impl Agent {
                 crate::planner::PlannerSettings::from_env(),
             )),
             planner_turns: AtomicU32::new(0),
+            planner_inferences: AtomicU32::new(0),
+            worker_runs: AtomicU32::new(0),
             language_judge: None,
             language_stats: Mutex::new(crate::language_guard::GuardStats::default()),
             read_budget_nudged: AtomicBool::new(false),
@@ -2181,6 +2220,10 @@ impl Agent {
     ///
     /// A store fault is swallowed to `None` rather than propagated: the pool is an optimisation of
     /// *how* work runs, and a claim-store fault must not end a turn that was otherwise fine.
+    ///
+    /// #612 observability: a report that comes back is tallied into [`Self::worker_runs`] — one
+    /// count per subtask this run's workers executed, read off the report rather than guessed. A
+    /// row another worker held (`outcome: None`) is not a run of ours, so it is not counted.
     fn run_graph_pool(&self) -> Option<jack_graph::workers::RunReport> {
         // The default path, checked FIRST so the arming below is never reached at one worker.
         if crate::graph_workers::pool_workers() <= 1 {
@@ -2189,7 +2232,19 @@ impl Agent {
         let execute = self.graph_execute.as_ref()?;
         let journal = self.graph_journal.as_ref()?;
         let claims = self.graph_claims.as_ref()?;
-        crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok()
+        let report =
+            crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
+        if let Some(report) = report.as_ref() {
+            let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
+            if ran > 0 {
+                jack_provider::debug::log(&format!(
+                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={}",
+                    report.claimed, report.done, report.retried, report.exhausted, report.lost,
+                ));
+                self.worker_runs.fetch_add(ran, Ordering::Relaxed);
+            }
+        }
+        report
     }
 
     /// Arm the reply-language guard (#515) with Hunch.
@@ -2210,6 +2265,26 @@ impl Agent {
     #[must_use]
     pub fn language_stats(&self) -> crate::language_guard::GuardStats {
         *self.language_stats.lock_ok()
+    }
+
+    /// #612 observability: how many planner inferences this run actually SPENT, and how many
+    /// subtask runs its worker pool performed, as the terminal `result` frame reports them
+    /// (`planner_inferences=`, `worker_runs=`).
+    ///
+    /// The planner count is the number of times a [`crate::planner::Decision::Planner`] evaluation
+    /// committed to an inference — a planner that fired and then declined counts, because the
+    /// question #592 note 33092 left open was whether an inference fired at all. It is deliberately
+    /// NOT [`Self::planner_turns_spent`]: that is the spend bound's own tally and saturates at
+    /// `PLANNER_TURNS_MAX`, so it cannot report a run that hit the bound.
+    ///
+    /// The worker count is zero on the default single-worker path, which runs no pool: zero is the
+    /// honest answer, not a guess.
+    #[must_use]
+    pub fn graph_counts(&self) -> (u32, u32) {
+        (
+            self.planner_inferences.load(Ordering::Relaxed),
+            self.worker_runs.load(Ordering::Relaxed),
+        )
     }
 
     /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
@@ -3141,11 +3216,11 @@ impl Agent {
             // no-op unless the operator set `JACK_GRAPH_PLANNER` AND a graph and planner are armed,
             // so the linear loop is untouched by default. `turns` is passed so the seam can refuse
             // to fire on a run's FIRST request (see the arming check in `apply_planner_split`).
-            self.apply_planner_split(&mut messages, turns);
+            self.apply_planner_split(&mut messages, turns, observer);
             // #612 Stage 3: offer the graph's ready subtasks to a worker pool. Returns before
             // touching the pool unless `JACK_GRAPH_WORKERS` is above its default of 1, so the
             // single-worker path is the one that ran before this line existed.
-            let _ = self.run_graph_pool();
+            self.run_graph_pool();
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
@@ -4969,10 +5044,10 @@ impl Agent {
     /// The graph is **re-read per call** (`replay`) rather than cached: it is a few dozen records
     /// for a live task, and re-reading is what makes a resumed session see the work of the process
     /// before it (§2's resumability). Any read error is `None` — a planner must never fail a turn.
-    fn planner_steer(&self) -> Option<String> {
+    fn planner_steer(&self, observer: Option<&dyn TurnObserver>) -> Option<String> {
         let planner = self.planner_split.as_ref()?;
         let graph = self.graph_journal.as_ref()?.replay().ok()?;
-        let decision = {
+        let evaluation = {
             let mut gate = self.plan_gate.lock_ok();
             if !gate.enabled() {
                 return None;
@@ -4991,15 +5066,59 @@ impl Agent {
             // exactly what a stalled or stagnating graph looks like — and `decide` would return
             // `Skip` on that before ever consulting `Stagnation`, killing triggers 2 and 3.
             gate.set_in_flight(false);
-            gate.evaluate(
+            // #612 observability: the REPORTING evaluate, so the trigger the gate already knows
+            // is surfaced instead of discarded. The decision is the same value `evaluate` returns
+            // (`planner::tests::the_reported_evaluation_agrees_with_evaluate`), so this line
+            // changes what is reported, never what is decided.
+            gate.evaluate_reporting(
                 &graph,
                 crate::planner::CheapGuards::default(),
                 Instant::now(),
             )
         };
-        if decision != crate::planner::Decision::Planner {
+        // #612 observability: the §6 transition is reported whether or not it is acted on, and
+        // whether or not the per-run bound below suppresses the spend. A stagnation that spent
+        // nothing is still the event a stalled run has to be diagnosable from.
+        if evaluation.stagnation_raised {
+            jack_provider::debug::log(&format!(
+                "jack-planner: stagnation raised repeats={} ready={} stalled={}",
+                crate::planner::STAGNATION_REPEATS,
+                evaluation.ready,
+                evaluation.stalled,
+            ));
+            if let Some(observer) = observer {
+                observer.planner_stagnation(
+                    crate::planner::STAGNATION_REPEATS,
+                    evaluation.ready,
+                    evaluation.stalled,
+                );
+            }
+        }
+        if evaluation.decision != crate::planner::Decision::Planner {
             return None;
         }
+        // #612 observability (#592 note 33092): ONE line and ONE event per inference COMMITTED —
+        // before the call, so a planner whose inference hangs or is killed mid-flight is still
+        // visible. Counted here rather than at the accepted-plan site in `apply_planner_split`
+        // because the question the trials could not answer was "did a planner inference fire at
+        // all": a planner that fires and then declines spent one, and reporting only the accepted
+        // ones would reproduce that blind spot exactly.
+        let Some(trigger) = evaluation.trigger else {
+            // Unreachable by construction (`Decision::Planner` always carries a trigger), but not
+            // an inference to report if it ever were: an event with no trigger would be a claim
+            // this line cannot back.
+            return None;
+        };
+        jack_provider::debug::log(&format!(
+            "jack-planner: inference trigger={} ready={} stalled={}",
+            trigger.as_str(),
+            evaluation.ready,
+            evaluation.stalled,
+        ));
+        if let Some(observer) = observer {
+            observer.planner_inference(trigger.as_str(), evaluation.ready, evaluation.stalled);
+        }
+        self.planner_inferences.fetch_add(1, Ordering::Relaxed);
         let frontier = crate::planner::Frontier::of(&graph);
         // Defaulted, not propagated: a planner that fails declines to re-plan, and the loop
         // continues as it would have. A re-plan is an improvement, never a requirement.
@@ -5022,7 +5141,12 @@ impl Agent {
     /// steer ahead of the bootstrap would become the turn's request and inflate the bootstrap
     /// chain. Refusing at `turns == 0` is what makes that unrepresentable: the earliest a planner
     /// turn can be spent is after one worker turn has actually completed.
-    fn apply_planner_split(&self, messages: &mut Vec<Message>, turns: u32) {
+    fn apply_planner_split(
+        &self,
+        messages: &mut Vec<Message>,
+        turns: u32,
+        observer: Option<&dyn TurnObserver>,
+    ) {
         if self.planner_split.is_none() || self.graph_journal.is_none() {
             return;
         }
@@ -5035,7 +5159,7 @@ impl Agent {
         if self.planner_turns_spent() >= PLANNER_TURNS_MAX {
             return;
         }
-        if let Some(plan) = self.planner_steer() {
+        if let Some(plan) = self.planner_steer(observer) {
             self.planner_turns.fetch_add(1, Ordering::Relaxed);
             messages.push(Message {
                 role: Role::User,
