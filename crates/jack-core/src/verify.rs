@@ -973,6 +973,27 @@ pub enum Unverified {
         /// Why it does not qualify — the specific bar that failed.
         detail: String,
     },
+    /// **#608**: the claim is real, current and admissible evidence — but on a **different
+    /// acceptance surface** than the one the task is graded on. Two shapes, both facts about the
+    /// log rather than opinions:
+    ///
+    /// * the cited call reaches the endpoint the criterion names through a remote host or
+    ///   principal, so it proves a *different* endpoint than the one graded;
+    /// * the run rewrote the repository's history and no later call showed the result still
+    ///   **resolves** (`git fsck`, a fresh working copy, or the task's own script).
+    ///
+    /// This is the defect #608 names: a run verifies against the state it created and the principal
+    /// it happens to hold. The citation rules could not see it — `curl http://server:8080/x` is a
+    /// real, successful, fresh call — and neither could §4's bar, because it really did observe
+    /// something. What is wrong is *which* thing it observed.
+    AcceptanceGap {
+        /// The criterion's own wording.
+        text: String,
+        /// The call whose surface differs, or the history rewrite that nothing checked afterwards.
+        id: usize,
+        /// The specific surface difference.
+        detail: String,
+    },
 }
 
 impl Unverified {
@@ -984,7 +1005,8 @@ impl Unverified {
             | Self::Missing { text, .. }
             | Self::Failed { text, .. }
             | Self::Stale { text, .. }
-            | Self::NotEvidence { text, .. } => text,
+            | Self::NotEvidence { text, .. }
+            | Self::AcceptanceGap { text, .. } => text,
         }
     }
 
@@ -996,7 +1018,8 @@ impl Unverified {
             Self::Missing { id, .. }
             | Self::Failed { id, .. }
             | Self::Stale { id, .. }
-            | Self::NotEvidence { id, .. } => Some(*id),
+            | Self::NotEvidence { id, .. }
+            | Self::AcceptanceGap { id, .. } => Some(*id),
         }
     }
 
@@ -1013,9 +1036,400 @@ impl Unverified {
             Self::Stale { id, .. } => {
                 format!("the cited call #{id} ran before the run's last change")
             }
-            Self::NotEvidence { detail, .. } => detail.clone(),
+            Self::NotEvidence { detail, .. } | Self::AcceptanceGap { detail, .. } => detail.clone(),
         }
     }
+}
+
+// --- #608: the task's ACCEPTANCE SURFACE, and evidence collected on a different one ------------
+//
+// The defect. `configure-git-webserver`: the task's end-state is a page served on a loopback port,
+// the run made it work through a proxy host it had invented (`server`) and a principal it happened
+// to hold (`ubuntu@`), curled that, got `200`, and reported done. The grader's `/tests/verify.sh`
+// curls `localhost:8080` as `git@` and gets `404`. `sanitize-git-repo`: the run rewrote history,
+// then asserted the secret string was absent — a narrower check than "the repository still
+// resolves", which is what the grader's `test_no_other_files_changed` measured.
+//
+// Neither claim was caught by anything above, and rightly so: the citation was real, successful
+// and fresh, and the evidence really did observe something. What is wrong is **which** surface it
+// observed — and a surface mismatch is a fact about the call's own arguments and the task's own
+// words, so it is checked here by code, exactly like [`check_citations`]. Putting it in the
+// deriver's output would hand the check to the model that chose the wrong surface; running it as a
+// separate pass would create the second done-check §1 of #609 forbids, so it is **composed** into
+// [`prove_goal`] the same way §4's evidence bar is.
+
+/// The `principal@host` pairs a task statement names, lowercased.
+///
+/// Empty is the common case and it means "the task names no principal", which must never block:
+/// code cannot invent a principal to hold a run to. When the task DOES name one — `git@localhost`
+/// in its own text — a claim that reached that host as a different principal is on a different
+/// acceptance surface, and that is checkable without any judgement.
+///
+/// Trailing dots are trimmed from the host because a principal is normally at the end of a sentence
+/// (`… as git@localhost.`). Keeping the period would make `localhost.` never match the `localhost`
+/// a call reaches, which silently disables the principal half of the check — the dangerous direction,
+/// since it fails open.
+fn named_principals(text: &str) -> Vec<(String, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (idx, _) in lower.match_indices('@') {
+        let before = &lower[..idx];
+        // The user runs up to the `@`; it starts after the first character that cannot be one. `@`
+        // itself is a separator, so an address that follows another cannot absorb it.
+        let start = before
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .map_or(0, |at| at + 1);
+        let after = &lower[idx + 1..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+            .unwrap_or(after.len());
+        // A host is a DNS name or an address: a trailing `.` is punctuation, never part of it.
+        let user = before[start..].trim_matches('.');
+        let host = after[..end].trim_matches('.');
+        if user.is_empty() || host.is_empty() {
+            continue;
+        }
+        if !found
+            .iter()
+            .any(|(u, h)| u.as_str() == user && h.as_str() == host)
+        {
+            found.push((user.to_string(), host.to_string()));
+        }
+    }
+    found
+}
+
+/// Every `host` that a call's own arguments reach on `port`, as `(principal, host)` pairs.
+///
+/// Reads the **input** rather than the result, for the reason [`targets`] does: the endpoint a call
+/// asked for only ever appears in its arguments. A `:PORT` spelled with a host before it is the
+/// shape; the host is the run of `[a-z0-9.-]` immediately before the colon, and an immediately
+/// preceding `user@` is kept as the principal so the principal half of the surface can be compared
+/// too.
+fn reached_endpoints(input: &str, port: u16) -> Vec<(Option<String>, String)> {
+    let lower = input.to_ascii_lowercase();
+    let port = port.to_string();
+    let mut found: Vec<(Option<String>, String)> = Vec::new();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find(&format!(":{port}")) {
+        let after = &rest[idx + 1 + port.len()..];
+        // `:8080` inside `:80800` is a different port, not this one.
+        let whole = !after.starts_with(|c: char| c.is_ascii_digit());
+        let before = &rest[..idx];
+        let chars: Vec<char> = before.chars().collect();
+        let mut start = chars.len();
+        while start > 0
+            && (chars[start - 1].is_ascii_alphanumeric() || matches!(chars[start - 1], '.' | '-'))
+        {
+            start -= 1;
+        }
+        let host: String = chars[start..].iter().collect();
+        // A **port map** (`docker run -p 3000:8080`, `ssh -L 8080:8080`) has digits before the
+        // colon, not a host. The inner half of a mapping is a local port, not a remote surface, so
+        // reading it as one would fire on ordinary work — the false-block direction.
+        let numeric = host.chars().all(|c| c.is_ascii_digit());
+        // A `user@` immediately before the host is the principal the call reached it as.
+        let principal = if start > 0 && chars[start - 1] == '@' {
+            let mut begin = start - 1;
+            while begin > 0
+                && (chars[begin - 1].is_ascii_alphanumeric()
+                    || matches!(chars[begin - 1], '_' | '-'))
+            {
+                begin -= 1;
+            }
+            Some(chars[begin..start - 1].iter().collect::<String>())
+        } else {
+            None
+        };
+        if whole
+            && !host.is_empty()
+            && !numeric
+            && !found.iter().any(|(p, h)| p == &principal && h == &host)
+        {
+            found.push((principal, host));
+        }
+        rest = &rest[idx + 1..];
+    }
+    found
+}
+
+/// Whether this call ran **the task's own check** — a script or test the task statement names.
+///
+/// This is the escape hatch that makes the rule safe in the other direction: when the task ships
+/// `/tests/verify.sh` and the run executed `/tests/verify.sh`, the surface question is settled by
+/// construction, because the run exercised the grader's own acceptance check. Matched on the path
+/// appearing in BOTH the call's input and the task's text, so an arbitrary `bash thing.sh` does not
+/// qualify — only the script the task itself named.
+fn runs_the_tasks_own_check(call: &ToolCall, task: &TaskStatement) -> bool {
+    let text = task.text.to_ascii_lowercase();
+    call.input
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || ";&|()'\"`<>".contains(c))
+        .filter(|token| {
+            // A **path**, which is what makes this a script reference rather than a word that
+            // merely contains `test` (the substring in `latest` would otherwise qualify).
+            token.contains('/')
+                && (token.contains("test") || token.contains("verify") || token.ends_with(".sh"))
+        })
+        .any(|token| {
+            let basename = token.rsplit('/').next().unwrap_or(token);
+            text.contains(token) || (basename.ends_with(".sh") && text.contains(basename))
+        })
+}
+
+/// An acceptance-surface finding for one criterion, if the cited call ran on a different surface
+/// than the task's own end-state.
+///
+/// Only fires when the task's end-state is **local** ([`is_loopback`], or a bare "port N" whose host
+/// is assumed local) and the cited call reached the same port through a **non-loopback** host, or as
+/// a principal the task did not name. A task that names `http://server:8080` has `server` as its
+/// surface, so reaching `server` is correct and this cannot fire — the rule compares the run's
+/// surface to the task's, it does not prefer one spelling on principle.
+fn acceptance_gap(
+    criterion: &DerivedCriterion,
+    task: &TaskStatement,
+    call: &ToolCall,
+) -> Option<String> {
+    // A task-owned acceptance script **is** the graded surface, so a citation of one settles the
+    // question by construction. This is the intended use of the `AcceptanceScript` source that §4's
+    // taxonomy already names, and it is why inventing a proxy for such a script is the defect.
+    if runs_the_tasks_own_check(call, task)
+        || matches!(
+            criterion.claim,
+            Some(Evidence::Observation {
+                source: EvidenceSource::AcceptanceScript,
+                ..
+            })
+        )
+    {
+        return None;
+    }
+    let principals = named_principals(&task.text);
+    for task_criterion in &task.criteria {
+        let Criterion::Endpoint {
+            host,
+            port,
+            named: label,
+        } = task_criterion
+        else {
+            continue;
+        };
+        // Only a task whose end-state is **local** has a surface a proxy can miss. When the task
+        // itself names a remote host (`http://server:8080`), reaching `server` is correct.
+        if !(is_loopback(host) || label.starts_with("port ")) {
+            continue;
+        }
+        // Scoped by the call, not by the criterion's wording: a claim is examined only when the
+        // call it cites actually reaches this port, which is precisely the claim that could be
+        // proving the wrong surface. The sshd sub-goal call (`service ssh status`) reaches no port,
+        // so it is untouched — the run may fix the sub-goal AND do the task, in that order.
+        for (principal, reached) in reached_endpoints(&call.input, *port) {
+            if !is_loopback(&reached) && reached != host.to_ascii_lowercase() {
+                return Some(format!(
+                    "the task's end-state is {label} on this host, but the cited call reached it \
+                     through `{reached}`, a different acceptance surface — a proxy or alias the \
+                     task never named. The graded check runs against the host the task states"
+                ));
+            }
+            // The principal half: only when the task named one for this host, because code must
+            // not invent a principal to hold a run to.
+            if let Some(principal) = principal {
+                if let Some((expected, _)) = principals
+                    .iter()
+                    .find(|(_, named_host)| named_host == &reached)
+                {
+                    if expected != &principal {
+                        return Some(format!(
+                            "the task names `{expected}@{reached}` as the principal that \
+                             exercises this end-state, and the cited call reached it as \
+                             `{principal}@{reached}` — a different access surface with different \
+                             permissions, so it does not prove the graded check"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Commands that **rewrite a repository's history**, and so can leave a reference the repository
+/// can no longer resolve.
+///
+/// Deliberately narrow — only `filter-branch` and `filter-repo` **rewrite** history.
+///
+/// `git rebase`, `git commit` and `git gc --prune=now` all rewrite or prune refs yet leave a
+/// coherent object database, and `-p 3000:3000` in a `docker run` is a port map rather than a
+/// rewrite at all. Refusing those would force rework loops on tasks that were already passing — the
+/// false-block direction, and the falsifier this rule had to survive. These two are the commands
+/// that can *dangle* a reference, which is the failure #608 measured.
+const HISTORY_REWRITES: &[&str] = &["filter-branch", "filter-repo"];
+
+/// The namespace `filter-branch` leaves behind. While a ref lives under it, the **pre-rewrite**
+/// commits stay content-addressable, so the contaminated object is still there to be found.
+const RESIDUE_NAMESPACE: &str = "refs/original";
+
+/// Commands that prove the **reachable** object database still resolves.
+///
+/// This is necessary but **not sufficient** for a rewritten repository, and the distinction is the
+/// whole point here: `git fsck` exits `0` on a repo whose `refs/original` residue still holds the
+/// old commits, because dangling-but-resolvable is not an error to `fsck`. Measured on a throwaway
+/// repo: `filter-branch` then `fsck --full` exits `0` while `show-ref` still lists
+/// `refs/original/refs/heads/main` and `rev-list --all` still lists the pre-rewrite commit.
+///
+/// `clone` is different from `fsck`: a fresh clone carries `refs/heads` and `refs/tags` only, never
+/// `refs/original`, so cloning the result proves both properties at once. `fsck` alone proves one.
+const COHERENCE_CHECKS: &[&str] = &["fsck", "clone"];
+
+/// Commands that show the residue namespace is **gone** — either by deleting it or by listing it and
+/// reporting nothing. The run has to have shown this; the code cannot run `git` itself.
+const RESIDUE_PURGES: &[&str] = &["update-ref -d", "for-each-ref refs/original"];
+
+/// A repository-coherence finding, if this run rewrote history and never checked the result.
+///
+/// Whole-run rather than per-criterion, because coherence is a property of the final repository and
+/// not of any one claim about it. Two things must be shown, and showing only the first is the
+/// failure #608 measured:
+///
+/// 1. the reachable object database still resolves (`fsck` exit 0, or a `clone`), **and**
+/// 2. the rewrite's residue is gone, so the pre-rewrite content is no longer addressable — either a
+///    `clone` (which cannot carry `refs/original`), or an explicit purge/empty listing of it.
+///
+/// A rewrite followed only by `fsck` is therefore **refused**, which is the negative arm the
+/// `fsck`-only rule could not express: for a secret-scrubbing task, a purge that leaves the blob
+/// reachable under `refs/original` has not purged it.
+fn coherence_gap(calls: &[ToolCall]) -> Option<Unverified> {
+    let rewrite = calls.iter().rposition(|call| {
+        HISTORY_REWRITES
+            .iter()
+            .any(|marker| call.input.to_ascii_lowercase().contains(marker))
+    })?;
+    let after = || calls.iter().skip(rewrite + 1).filter(|call| !call.failed);
+    let lower = |call: &ToolCall| call.input.to_ascii_lowercase();
+    // A clone proves both halves: the reachable history resolves, and the clone cannot carry
+    // `refs/original`. `fsck` proves only the first, so it does not discharge on its own.
+    let cloned = after().any(|call| lower(call).contains("clone"));
+    let coherent = after().any(|call| {
+        COHERENCE_CHECKS
+            .iter()
+            .any(|check| lower(call).contains(check))
+    });
+    // Residue is gone when the run deleted the namespace, or listed it and the result showed none.
+    let residue_gone = after().any(|call| {
+        if RESIDUE_PURGES
+            .iter()
+            .any(|purge| lower(call).contains(purge))
+        {
+            return true;
+        }
+        // A listing command that names the namespace proves absence only when its own output
+        // shows no ref under it. `for-each-ref refs/original` on a purged repo prints nothing.
+        lower(call).contains(RESIDUE_NAMESPACE)
+            && !call
+                .excerpt
+                .to_ascii_lowercase()
+                .contains(RESIDUE_NAMESPACE)
+    });
+    if cloned || (coherent && residue_gone) {
+        return None;
+    }
+    let detail = if !coherent {
+        "the cited call rewrote the repository's history and no later successful call showed the \
+         result is still a coherent repository — run `git fsck`, or clone the result and read it \
+         back, so a reference the rewrite dangled cannot pass unnoticed"
+    } else {
+        "the cited call rewrote the repository's history and `fsck` alone does not prove the old \
+         content is gone: `filter-branch` leaves `refs/original`, which keeps every pre-rewrite \
+         commit reachable. Delete that namespace (`git update-ref -d refs/original/...`), or clone \
+         the result — a clone carries no `refs/original` — so the purge is actually a purge"
+    };
+    Some(Unverified::AcceptanceGap {
+        // A synthesized criterion: this finding is about the run, not about anything the deriver
+        // wrote, and the steer still has to quote *something* the model can act on.
+        text: "the rewritten repository still resolves every object its refs reach".to_string(),
+        id: calls[rewrite].id,
+        detail: detail.to_string(),
+    })
+}
+
+/// **The surface rules, independent of any criterion.**
+///
+/// These are properties of the **log and the task**, so they must not be gated on the deriver
+/// answering — that gate is the defect #608 names, and inverting it is the point: with this run
+/// unconditionally whenever the done-check is armed, arming the model's check can no longer disable
+/// the code's.
+///
+/// Silent when the task pins nothing: an empty surface yields no target, so a task whose acceptance
+/// is unstated is never refused by this (the over-blocking direction).
+#[must_use]
+pub fn surface_gaps(task: &TaskStatement, calls: &[ToolCall]) -> Vec<Unverified> {
+    let mut gaps = Vec::new();
+    for task_criterion in &task.criteria {
+        let Criterion::Endpoint { host, port, named } = task_criterion else {
+            continue;
+        };
+        // Only a **local** end-state has a surface a proxy can miss; a task naming a remote host
+        // makes that host its surface, so reaching it is correct by construction.
+        if !(is_loopback(host) || named.starts_with("port ")) {
+            continue;
+        }
+        let mut reached_wrongly: Option<(usize, String, String)> = None;
+        let mut reached_correctly = false;
+        for call in calls.iter().filter(|call| !call.failed) {
+            for (principal, reached) in reached_endpoints(&call.input, *port) {
+                let right_host = is_loopback(&reached) || reached == host.to_ascii_lowercase();
+                let expected = named_principals(&task.text)
+                    .iter()
+                    .find(|(_, named_host)| named_host == &reached)
+                    .map(|(user, _)| user.clone());
+                let right_principal = match &expected {
+                    None => true,
+                    Some(wanted) => principal.as_deref() == Some(wanted.as_str()),
+                };
+                if right_host && right_principal {
+                    reached_correctly = true;
+                } else if reached_wrongly.is_none() {
+                    // Name the axis that actually differs. Reporting a host mismatch when the host
+                    // was right sends the model to fix something that is already correct.
+                    let detail = if !right_host {
+                        format!(
+                            "the task's end-state is {named} on this host, but the run reached it \
+                             through `{reached}`, a different acceptance surface — a proxy or alias \
+                             the task never named. The graded check runs against the host the task \
+                             states"
+                        )
+                    } else {
+                        let wanted = expected.unwrap_or_default();
+                        let reached_as = principal.unwrap_or_default();
+                        format!(
+                            "the task names `{wanted}@{reached}` as the principal that exercises \
+                             this end-state, and the run reached it as `{reached_as}@{reached}` — a \
+                             different access surface with different permissions, so it does not \
+                             prove the graded check"
+                        )
+                    };
+                    reached_wrongly = Some((call.id, reached, detail));
+                }
+            }
+        }
+        // A run that reached the graded end-state at all is not refused, even if it also probed a
+        // proxy on the way: this rule exists to catch a claim that never touched the real surface,
+        // not to punish exploration.
+        if reached_correctly {
+            continue;
+        }
+        if let Some((id, _reached, detail)) = reached_wrongly {
+            gaps.push(Unverified::AcceptanceGap {
+                text: format!("the task's end-state is {named} on this host"),
+                id,
+                detail,
+            });
+        }
+    }
+    if let Some(gap) = coherence_gap(calls) {
+        gaps.push(gap);
+    }
+    gaps
 }
 
 /// **Code checks each citation** — pure, no judge, no agent, no provider.
@@ -1163,6 +1577,73 @@ pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unve
 #[must_use]
 pub fn all_goals_proved(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> bool {
     prove_goal(criteria, calls).is_empty()
+}
+
+/// **#608: may this goal be marked met against the *task's* acceptance surface?**
+///
+/// [`prove_goal`] answers "is the cited call real, admissible and current?" — it cannot answer "is
+/// it the same situation the task is graded on?", because it is never handed the task. This composes
+/// that answer on top, in the file's existing shape: [`check_citations`] is [`prove_goal`]'s first
+/// half and this is its last, so there is still exactly one verdict per criterion and no second
+/// done-check.
+///
+/// The two surface rules, both facts about the log rather than opinions:
+///
+/// 1. **[`acceptance_gap`]** — the criterion is about the end-state the task names, and the call
+///    that proves it reached that end-state through a host or principal the task did not name.
+/// 2. **[`coherence_gap`]** — the run rewrote a repository's history and never showed the result
+///    still resolves.
+///
+/// Scoped to a run that **made a positive claim** (`criteria` non-empty). A run whose deriver
+/// answered "nothing checkable" has nothing to refuse, and inventing a requirement for it would be
+/// the over-blocking failure the usability rows forbid.
+#[must_use]
+pub fn prove_goal_in(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+) -> Vec<Unverified> {
+    let mut unverified = prove_goal(criteria, calls);
+    for criterion in criteria {
+        // Already refused on its citation: one reason per defect, as in `prove_goal`.
+        let refused = unverified
+            .iter()
+            .any(|item| item.text() == criterion.text && item.id() == criterion.evidence);
+        if refused {
+            continue;
+        }
+        let Some(id) = criterion.evidence else {
+            continue;
+        };
+        let Some(call) = calls.iter().find(|call| call.id == id) else {
+            continue;
+        };
+        if let Some(detail) = acceptance_gap(criterion, task, call) {
+            unverified.push(Unverified::AcceptanceGap {
+                text: criterion.text.clone(),
+                id,
+                detail,
+            });
+        }
+    }
+    // Coherence is a property of the final repository, not of any one criterion, so it is checked
+    // once for the whole run — and NOT gated on `criteria`, because a run that rewrote history has
+    // a dangling repository whether or not the deriver found anything to check. That gate was the
+    // #608 defect in miniature: the code's check switched off when the model's was quiet.
+    if let Some(gap) = coherence_gap(calls) {
+        unverified.push(gap);
+    }
+    unverified
+}
+
+/// The `bool` form of [`prove_goal_in`], for the same reason [`all_goals_proved`] is [`prove_goal`]'s.
+#[must_use]
+pub fn all_goals_proved_in(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+) -> bool {
+    prove_goal_in(criteria, task, calls).is_empty()
 }
 
 /// The refusal line for a goal-close that §4 does not allow — the correction instruction the loop
