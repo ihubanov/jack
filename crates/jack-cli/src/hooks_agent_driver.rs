@@ -1,5 +1,5 @@
-//! The **real** [`AgentTransport`] (#572 §5): a tool-using, read-only sub-run on the session's own
-//! model.
+//! The **real** [`jack_hooks::agent::AgentTransport`] (#572 §5): a tool-using, read-only sub-run
+//! on the session's own model.
 //!
 //! The kind's contract — the system text, the forced `StructuredOutput` call, the fact that a
 //! missing verdict **allows** — lives in [`jack_hooks::agent`], which is deliberately
@@ -10,13 +10,14 @@
 //!
 //! ## Why a separate OS thread
 //!
-//! [`AgentTransport::sub_run`] is **synchronous** because its caller is: the `PreToolUse` gate runs
-//! on the turn's thread and must answer before the tool call executes, and `UserPromptSubmit` runs
-//! on the same path. The sub-run is async (it drives the agent loop). Blocking an async executor
-//! thread would deadlock a current-thread runtime and is refused outright by `block_on` when
-//! called from inside a runtime context — which is exactly where the gate runs. So the sub-run gets
-//! its own OS thread with its own current-thread runtime: no nesting, no thread-local runtime
-//! context to violate, and the joined thread is the natural place for the timeout to fire.
+//! [`jack_hooks::agent::AgentTransport::sub_run`] is **synchronous** because its caller is: the
+//! `PreToolUse` gate runs on the turn's thread and must answer before the tool call executes, and
+//! `UserPromptSubmit` runs on the same path. The sub-run is async (it drives the agent loop).
+//! Blocking an async executor thread would deadlock a current-thread runtime and is refused
+//! outright by `block_on` when called from inside a runtime context — which is exactly where the
+//! gate runs. So the sub-run gets its own OS thread with its own current-thread runtime: no
+//! nesting, no thread-local runtime context to violate, and the joined thread is the natural place
+//! for the timeout to fire.
 //!
 //! ## Read-only, by the operator ruling on #601
 //!
@@ -24,8 +25,8 @@
 //! command. It never means editing, and a hook that could mutate the tree while deciding whether an
 //! action may proceed would be a strictly larger blast radius than the action it gates. So the tool
 //! surface is the read-only subset (`Bash`, `Read`, `Glob`, `Grep`) with `Bash` constrained by
-//! [`jack_perm::ReadOnlyBashEngine`] and no nested Jack. The observed reference advertises
-//! `Edit`/`Write` in its ten-tool list; Jack deliberately advertises fewer, and
+//! [`jack_perm::ReadOnlyBashEngine`] and no nested Jack. The agent fixture's ten-tool list
+//! includes `Edit`/`Write`; Jack deliberately advertises fewer, and
 //! `docs/spec/hooks/hook-kinds.md` records that as a declared narrowing rather than an oversight.
 
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jack_core::{Agent, AgentConfig};
-use jack_hooks::agent::{AgentTransport, AgentVerdict, VerdictSlot};
+use jack_hooks::agent::{AgentVerdict, VerdictSlot};
 use jack_hooks::Hook;
 use jack_perm::{NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
@@ -175,11 +176,13 @@ impl jack_hooks::agent::AgentTransport for AgentHookDriver {
         let runtime = ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
         let cwd = self.cwd.clone();
 
-        let mut config = AgentConfig::default();
-        config.model = self.model.clone();
-        config.system = Some(jack_hooks::agent::SYSTEM_TEXT.to_string());
-        config.max_tokens = HOOK_SUBRUN_MAX_TOKENS;
-        config.stream = true;
+        let config = AgentConfig {
+            model: self.model.clone(),
+            system: Some(jack_hooks::agent::SYSTEM_TEXT.to_string()),
+            max_tokens: HOOK_SUBRUN_MAX_TOKENS,
+            stream: true,
+            ..AgentConfig::default()
+        };
 
         let agent = Agent::new(
             crate::subagents::shared_provider(Arc::clone(&self.provider)),
