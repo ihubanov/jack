@@ -2528,16 +2528,18 @@ while True:
         );
     }
 
-    /// #575: a spawn that meets a TRANSIENT `ETXTBSY` is retried, stays bounded, and still reports
-    /// the original diagnostic when the writer never closes.
+    /// #575: a spawn that meets a TRANSIENT `ETXTBSY` stays bounded, and when the writer never
+    /// closes it still reports the ORIGINAL diagnostic.
     ///
-    /// The failure is FORCED, not mocked. This holds a real `O_WRONLY` descriptor on the engine
-    /// binary — exactly what makes `execve` refuse it with `ETXTBSY` ("Text file busy"); the same
-    /// planted control `crates/jack-cli/tests/sage_wipe_empties.rs` uses. Held across the whole
-    /// call, no retry can succeed, so the loop must run out its budget and return the UNCHANGED
-    /// `could not start ... reranker tier` line (CI log greps still match). Dropping the descriptor
-    /// then makes the identical call succeed, which pins the descriptor — not the file's mode or
-    /// contents — as the cause, and proves the refusal was transient.
+    /// This half pins the budget and the wording only. It would ALSO pass with the retry reverted —
+    /// a single failed `execve` returns the same `could not start ... reranker tier` text — so it
+    /// is not the gate. The retry itself is pinned by
+    /// `a_transiently_busy_engine_binary_spawns_once_the_writer_closes`, which cannot pass
+    /// without it.
+    ///
+    /// The failure is FORCED, not mocked: a real `O_WRONLY` descriptor on the engine binary is
+    /// what makes `execve` refuse it with `ETXTBSY`, the same planted control
+    /// `crates/jack-cli/tests/sage_wipe_empties.rs` uses.
     #[cfg(unix)]
     #[test]
     fn a_busy_engine_binary_is_retried_within_a_budget_then_reported() {
@@ -2586,6 +2588,51 @@ while True:
         let port = pick_rerank_port().unwrap();
         let mut child = spawn(&spec, &gguf, port, &log)
             .expect("dropping the write handle must make the same spawn succeed");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #575, the gate that CANNOT pass with the retry reverted: the write handle closes WHILE the
+    /// spawn is backing off, and the same call then succeeds.
+    ///
+    /// This is the discriminating half. A single `execve` (the reverted code) is refused with
+    /// `ETXTBSY` in microseconds and returns `Err` before the releaser fires, so the `expect` below
+    /// fails. Only a bounded retry survives the refusal long enough to see the handle close.
+    ///
+    /// The release is timed inside the budget (`5+10+20+40+80` ms), on a thread rather than before
+    /// the call, so the transient -- not the final state -- is what is exercised. On a kernel that
+    /// does not enforce `ETXTBSY` (darwin was measured not to, #357) the first attempt succeeds and
+    /// the assertion still holds; it simply does not gate there, which is why
+    /// `a_busy_engine_binary_is_retried_within_a_budget_then_reported` pins the budget and the
+    /// paraphrase-free diagnostic as well.
+    #[cfg(unix)]
+    #[test]
+    fn a_transiently_busy_engine_binary_spawns_once_the_writer_closes() {
+        let dir = unique_scratch("busy-transient");
+        let engine = fake_rerank_engine(&dir.join("cpu"), 0);
+        let gguf = dir.join("bge.gguf");
+        std::fs::write(&gguf, b"g").unwrap();
+        let log = dir.join("jack-rerankd.log");
+        let spec = RerankEngine::Cpu(engine.clone());
+        let port = pick_rerank_port().unwrap();
+
+        let holder = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&engine)
+            .expect("open the engine binary for writing");
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(holder);
+        });
+
+        let spawned = spawn(&spec, &gguf, port, &log);
+        releaser.join().expect("the releaser thread must not panic");
+
+        let mut child = spawned.expect(
+            "a spawn refused only because the writer was still open must succeed once it closes",
+        );
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
