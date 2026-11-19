@@ -201,6 +201,16 @@ Three separate places install signal handlers, and they do not compose by defaul
    for a held session, and whose documentation at `crates/jack-cli/src/turn.rs:895-896` states that
    tokio's registration goes through `signal_hook_registry`, which **chains** to
    `record_fatal_signal`.
+4. **`turn::run_turn`** — the plain `-p` driver, which per `#621` now owns **SIGTERM as well as
+   SIGINT** for a print run. It arms `tokio::signal::unix` listeners for both and hands each to the
+   driver via `sage_node::yield_sigterm_to_print_driver` /
+   `yield_sigint_to_print_driver` (both set the same `PEER_OWNS_*` flags
+   [`signal_is_peer_owned`] reads). **This reverses the `#329` arrangement for SIGTERM on the `-p`
+   path**: the signal used to stay with the watcher, which detached the node and re-raised, so the
+   run died OF the signal. It now trips the driver's `CancelToken`, the turn loop returns, and the
+   run writes a terminal `result` frame carrying `graph_counts`, usage and an honest
+   `stop_reason: "interrupted"`, then exits **143**. Without that, half the trials in a benchmark
+   A/B (the timeouts) reported no per-run summary at all.
 
 **Open question — to be settled BY TEST, not by argument.** The chaining premise in (3) was written
 about a world where `sage_node`'s handler was the one in force. After `Screen::enter` replaces the
@@ -211,11 +221,16 @@ cleanup's "owns, not assumed" guarantee is the thing `#557` asks to prove**, and
 deliberately does not resolve it: the answer depends on `signal_hook_registry`'s re-raise behaviour
 under a replaced handler, which is a runtime property. `gate6` does not test it. **A test must.**
 
-| Signal | `sage_node` arms | `interactive` arms | Peer cleanup claims | Restore actually runs |
-|---|---|---|---|---|
-| SIGTERM | yes (`:702`) | yes, replaces (`:380`) | yes (`#329`) | `restore_on_signal` |
-| SIGINT | yes (`:702`) | yes, replaces (`:384`) | yes (`sage_node.rs:680`) | `restore_on_signal` |
-| SIGHUP | yes (`:702`) | **no** | no | **nothing** |
+| Signal | `sage_node` arms | `interactive` arms | Peer cleanup claims | `-p` driver (`#621`) | Restore actually runs |
+|---|---|---|---|---|---|
+| SIGTERM | yes (`:702`) | yes, replaces (`:380`) | yes (`#329`) | **yes** (`yield_sigterm_to_print_driver`) | `restore_on_signal` |
+| SIGINT | yes (`:702`) | yes, replaces (`:384`) | yes (`sage_node.rs:680`) | **yes** (`yield_sigint_to_print_driver`) | `restore_on_signal` |
+| SIGHUP | yes (`:702`) | **no** | no | **no** — stays with the watcher | **nothing** |
+
+The `-p` column is per-path state, not process-wide: the handoffs are permanent for the process
+once a print run arms them, but a held session (`--input-format stream-json`) hands SIGTERM to the
+**peer arm** instead (`yield_termination_to_peer`), so the two owners never both act on one run.
+
 
 ---
 

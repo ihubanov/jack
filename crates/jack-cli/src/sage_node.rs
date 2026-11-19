@@ -732,6 +732,25 @@ pub(crate) fn yield_sigint_to_print_driver() {
     PEER_OWNS_SIGINT.store(true, Ordering::SeqCst);
 }
 
+/// #621: hand a plain `-p` run's SIGTERM to the same print driver that owns its SIGINT.
+///
+/// This is the second half of the #329 handoff above, and it exists for a different reason: a
+/// harness timeout delivers `SIGTERM`, and the print path must REPORT a stopped run — its
+/// `graph_counts`, usage and stop reason — instead of dying of the signal with nothing written.
+/// The driver therefore arms its own SIGTERM listener, and exactly as for SIGINT the watcher must
+/// stand down: tokio's registration CHAINS to the recorded-signal handler (see
+/// [`PEER_OWNS_SIGTERM`]), so without this handoff the watcher would `detach` and re-raise while
+/// the driver is still writing its terminal frame, and whichever thread won would decide whether
+/// the harness ever saw a count.
+///
+/// The comment on [`yield_sigint_to_print_driver`] ("SIGTERM/SIGHUP stay with the watcher") was
+/// true of #329 and is false on the `-p` path now — that is the deliberate semantics change #621
+/// makes, and `docs/spec/tui/terminal-restore.md` §5 records the new ownership.
+#[cfg(feature = "live-transport")]
+pub(crate) fn yield_sigterm_to_print_driver() {
+    PEER_OWNS_SIGTERM.store(true, Ordering::SeqCst);
+}
+
 /// Whether a peer arm owns `sig`, and so runs the teardown for it itself (#329).
 ///
 /// ONE definition, because two callers must agree and a disagreement is a hang: the watcher stands
