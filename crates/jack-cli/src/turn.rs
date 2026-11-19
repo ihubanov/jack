@@ -1602,11 +1602,12 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
 /// interactive host learns it only when the operator submits. So this is called from the driver,
 /// once, before the session's first turn.
 ///
-/// This is what makes the branch trigger reachable at all. `Frontier::of` counts ready subtasks
-/// **per unsatisfied goal**, so a graph with no goal yields `ready_total() == 0`, `branches()` is
-/// false, and `decide` reports `Collapse` forever — the planner would be armed and structurally
-/// unable to fire. Worse, `TodoWrite`'s `write_through` only writes a `spawns` edge when a goal
-/// already exists (jack-tools/src/todo.rs), so without this the subtasks are never even anchored.
+/// This is what makes the branch trigger reachable at all. `Frontier::of` counts in-flight
+/// subtasks **per unsatisfied goal**, so a graph with no goal yields `ready_total() == 0`,
+/// `branches()` is false, and `decide` reports `Collapse` forever — the planner would be armed and
+/// structurally unable to fire. Worse, `TodoWrite`'s `write_through` only writes a `spawns` edge
+/// when a goal already exists (jack-tools/src/todo.rs), so without this the subtasks are never even
+/// anchored.
 ///
 /// No-ops when:
 /// * the run is unpersisted (no journal, nothing to seed),
@@ -3015,7 +3016,12 @@ fn emit_hook_refusal(
                 next_event_id(&mut seq),
             )
             .with_subtype("error")
-            .with_language_guard(language_guard_counter(prep));
+            .with_language_guard(language_guard_counter(prep))
+            // #592 note 33092: attach the graph summary on this path too. The trials could not
+            // tell "the planner never fired" from "this frame omitted the key", and a refused run
+            // that reports nothing is indistinguishable from one that reported zero. `0`/`0` here
+            // is a measurement (no loop ran), not an absence.
+            .with_graph_counts(graph_counts(prep));
             if let Ok(line) = serde_json::to_string(&terminal) {
                 emit_line(&line);
                 publish(&line, herdr_stream);
