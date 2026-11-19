@@ -734,7 +734,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     130
                 }
                 Some(Stopped::Sigterm) => {
-                    eprintln!("error: terminated; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}");
+                    eprintln!(
+                        "error: terminated; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}"
+                    );
                     143
                 }
                 _ => {
