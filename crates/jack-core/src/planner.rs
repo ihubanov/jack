@@ -954,6 +954,26 @@ impl PlanGate {
         } else {
             Stagnation::Progressing
         };
+        // Mechanism B is consulted BEFORE the frontier: a run nearly out of clock must produce its
+        // deliverable rather than spend its last inference re-planning a frontier it will not have
+        // time to work through. `take_deliver` carries the once-per-run latch and the "no fresh
+        // evidence / provider answering / budget declared" clauses, so this is one call, not four.
+        //
+        // Reported as an `Evaluation` like every other answer rather than an early `Decision`
+        // (#612 keeps ONE reporting shape): a `Deliver` commits no planner inference, so it
+        // carries no trigger — the same reason `Skip` and `Collapse` do not.
+        if self.take_deliver(now) {
+            return Evaluation {
+                decision: Decision::Deliver,
+                trigger: None,
+                ready: 0,
+                stalled: 0,
+                // Not a §6 event: the forced deliverable is reporting's `Trigger`-less sibling,
+                // and claiming a stagnation transition here would fire the #612 line for a
+                // signal that did not raise.
+                stagnation_raised: false,
+            };
+        }
         let frontier = Frontier::of(graph);
         let decision = decide(self.settings.planner, guards, quiet, &frontier, signal);
         Evaluation {

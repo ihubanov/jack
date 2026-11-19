@@ -615,15 +615,6 @@ const PLANNER_STEER_PREFIX: &str = "[planner] The task graph branched. Re-plan i
 /// turn one stagnating run into an unbounded spend of planner turns.
 const PLANNER_TURNS_MAX: u32 = 4;
 
-/// #606 §4.2 (Mechanism B): the marker the ONE forced-deliverable steer is folded in under.
-///
-/// Mechanism B is not a re-plan. A run past [`crate::planner::BUDGET_FIRE_FRACTION`] of its declared
-/// ceiling has no clock left to work a *new* plan, so the instruction is to produce the deliverable
-/// the task asked for from the work already done. The distinct prefix is what lets an operator — and
-/// a test — tell that steer apart from `[planner]`, exactly as `Decision::Deliver` is distinct from
-/// `Decision::Planner`.
-const DELIVER_STEER_PREFIX: &str = "[deliver] The run is past two-thirds of its declared time budget and is not producing new results. Stop exploring: produce the deliverable the task asked for now, from the work already done, and state plainly what is complete and what is not. ";
-
 /// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
 /// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
 /// Without it the run ends on an empty assistant message: nothing is reported, and a live session
