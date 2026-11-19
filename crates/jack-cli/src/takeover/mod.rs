@@ -208,7 +208,6 @@ impl Outcome {
 }
 
 /// Run `takeover` and map the outcome to an exit code (§3.3).
-#[must_use]
 pub fn run(args: &TakeoverArgs) -> std::process::ExitCode {
     let mut streams = Streams::Stdio;
     dispatch(args, &mut streams).code()
