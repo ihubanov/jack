@@ -615,6 +615,15 @@ const PLANNER_STEER_PREFIX: &str = "[planner] The task graph branched. Re-plan i
 /// turn one stagnating run into an unbounded spend of planner turns.
 const PLANNER_TURNS_MAX: u32 = 4;
 
+/// #606 §4.2 (Mechanism B): the marker the ONE forced-deliverable steer is folded in under.
+///
+/// Mechanism B is not a re-plan. A run past [`crate::planner::BUDGET_FIRE_FRACTION`] of its declared
+/// ceiling has no clock left to work a *new* plan, so the instruction is to produce the deliverable
+/// the task asked for from the work already done. The distinct prefix is what lets an operator — and
+/// a test — tell that steer apart from `[planner]`, exactly as `Decision::Deliver` is distinct from
+/// `Decision::Planner`.
+const DELIVER_STEER_PREFIX: &str = "[deliver] The run is past two-thirds of its declared time budget and is not producing new results. Stop exploring: produce the deliverable the task asked for now, from the work already done, and state plainly what is complete and what is not. ";
+
 /// #313: the ONE continuation the loop injects when a turn stopped on the output cap with **zero
 /// content blocks** — the reasoning-model shape where hidden thinking consumed the whole budget.
 /// Without it the run ends on an empty assistant message: nothing is reported, and a live session
@@ -3094,6 +3103,16 @@ impl Agent {
             None => self.tools.clone(),
         };
         let mut turns = 0u32;
+        // #606 §4.2 (Mechanism B): declare THIS run's ceiling and clock origin before the first
+        // request. `self.config.run_budget` is the caller's own bound — for `-p` it is the CLI's
+        // `--timeout`, the same number its stop monitor enforces — and `None` means the mechanism
+        // is OFF, so an undeclared run is byte-identical to pre-#606. Reset per run, not per agent:
+        // one `Agent` serves several user turns, and a deliver fired in one must not suppress the
+        // next. The window this opens cannot be observed, since Jack's own clock starts here.
+        {
+            let mut gate = self.plan_gate.lock_ok();
+            gate.begin_run(self.config.run_budget, Instant::now());
+        }
         // #252: the peek keys already surfaced THIS run — uuid-else-text, so a prompt with no id
         // still surfaces, and the same prompt never double-surfaces across the run's tool rounds.
         let mut surfaced: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3224,6 +3243,12 @@ impl Agent {
                     usage,
                 });
             }
+            // #606 §4.2 (Mechanism B): produce the deliverable rather than spend the run's last
+            // clock on exploring. Ordered BEFORE the planner seam on purpose — a run past
+            // two-thirds of its declared budget has no time to work a *new* plan, so the forced
+            // deliverable takes precedence over a re-plan. A no-op unless the caller declared a
+            // ceiling (`--timeout`), and latched to fire at most once per run.
+            self.apply_deliver_steer(&mut messages, turns);
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
             // no-op unless the operator set `JACK_GRAPH_PLANNER` AND a graph and planner are armed,
@@ -3316,7 +3341,13 @@ impl Agent {
                 return Ok(aborted_result(messages, turns, last_turn, usage));
             };
             let mut turn = match primary {
-                Ok(turn) => turn,
+                // #606 §4.2: the call was ANSWERED, so the run's stall (if any) is not a dead wire.
+                // Recorded here rather than assumed, because counter-example 4 is exactly a run that
+                // looks stuck only because the provider stopped answering.
+                Ok(turn) => {
+                    self.plan_gate.lock_ok().set_provider_answering(true);
+                    turn
+                }
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
@@ -5194,6 +5225,42 @@ impl Agent {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: format!("{PLANNER_STEER_PREFIX}{plan}"),
+                }],
+                is_meta: true,
+            });
+        }
+    }
+
+    /// #606 §4.2 (Mechanism B): fold the ONE forced-deliverable steer into the turn, if it is due.
+    ///
+    /// Unlike [`Self::apply_planner_split`] this needs **no** graph and no planner: the signal is
+    /// the caller-declared clock, not the frontier, and it is exactly the runs that have stopped
+    /// producing graph changes that most need it. Requiring a graph would turn Mechanism B off on
+    /// the default path, which is the defect this seam fixes.
+    ///
+    /// Rides the same meta-`User` channel as the planner steer and the report-back nudge — harness
+    /// feedback rather than the user's words, so it is never read as a cue or a pin (#228).
+    ///
+    /// The arming check mirrors the planner's: a steer on the run's first request (`turns == 0`)
+    /// would *become* the request, since `turn_request_text` reads the last user message. The
+    /// once-per-run latch lives in [`crate::planner::PlanGate::take_deliver`], so a steer repeated
+    /// every turn — which the model would learn to ignore — is unrepresentable.
+    fn apply_deliver_steer(&self, messages: &mut Vec<Message>, turns: u32) {
+        if turns == 0 {
+            return;
+        }
+        // Keep the observable truthful for the gate's evidence baseline even when nothing fires.
+        let evidence = crate::progress_ledger::action_evidence(messages);
+        let decision = {
+            let mut gate = self.plan_gate.lock_ok();
+            gate.set_evidence(evidence);
+            gate.evaluate_deliver(Instant::now())
+        };
+        if decision == crate::planner::Decision::Deliver {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: DELIVER_STEER_PREFIX.to_string(),
                 }],
                 is_meta: true,
             });
@@ -9551,6 +9618,43 @@ mod tests {
                 stop_reason: StopReason::ToolUse,
             },
         ]
+    }
+
+    /// A round that runs one **action** (not a read), for the Mechanism B wire tests.
+    ///
+    /// `id` must differ per round: the transcript pairs a call to its result by id, and a reused id
+    /// would make the second round's evidence indistinguishable from the first on the wire.
+    fn repeating_action_round(id: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta {
+                text: "running it".into(),
+            },
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some("Bash".into()),
+                arguments_json: r#"{"command":"cargo test"}"#.into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// Whether a request body carries Mechanism B's forced-deliverable steer.
+    ///
+    /// One predicate for both arms: a positive and a negative that disagreed about what "carries the
+    /// steer" means could not falsify each other.
+    fn carries_deliver_steer(request: &jack_provider::Request) -> bool {
+        request.messages.iter().any(|message| {
+            message.is_meta
+                && message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Text { text }
+                            if text.contains(DELIVER_STEER_PREFIX.trim())
+                    )
+                })
+        })
     }
 
     /// A runner for the probe round: reports success and runs nothing.
@@ -22940,5 +23044,107 @@ mod tests {
             call_changed_state("Bash", &serde_json::json!({ "cmd": "cargo test" })),
             "a `Bash` call whose arguments cannot be read is assumed to write"
         );
+    }
+
+    /// #606 §4.2 (Mechanism B), the **wire-level positive**: a run that declared a budget already
+    /// past `BUDGET_FIRE_FRACTION` and has stopped producing new observations folds the
+    /// forced-deliverable steer into a later request.
+    ///
+    /// This is the test the gate-level arm cannot give: it proves `apply_deliver_steer` is actually
+    /// called on the loop's path and that what it appends is a meta user message carrying
+    /// [`DELIVER_STEER_PREFIX`] — visible on the wire the model receives, not merely a decision the
+    /// gate returned into a void.
+    ///
+    /// **The shape is the point.** Two rounds that ran the *same action* and got the same answer
+    /// back: that is §4.1's repeating round, so `distinct_observations` stays flat and the evidence
+    /// clause is what holds the steer off until the count proves flat. A `Read`-only round would
+    /// NOT work here — reads are excluded from the action ruler by design
+    /// (`progress_ledger::completed_rounds`), so it would report zero observations and the test
+    /// would fire on the very first eligible turn for a reason unrelated to stagnation. The
+    /// declared budget is `1 ns`, so the run is past 2/3 of it immediately.
+    #[tokio::test]
+    async fn a_run_past_its_declared_budget_sends_the_deliver_steer() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // A TOOL round first, on purpose: `apply_deliver_steer` refuses at `turns == 0` by
+                // design (a steer there would BE the request), and a first script that ended the
+                // turn would end the run before the seam is reached.
+                .with_script(repeating_action_round("c1"))
+                // The same action again: the same `(name, args, outcome)`, so no new observation.
+                .with_script(repeating_action_round("c2"))
+                .with_script(end_turn_script("the deliverable")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // Already past the fraction: 1 ns of a 1 ns ceiling.
+                run_budget: Some(std::time::Duration::from_nanos(1)),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner));
+
+        // A real ask, not an empty history: `action_evidence` starts from
+        // `dynmem::live_ask_index`, so with no user turn it returns the default (0 observations)
+        // and the steer would fire on the first eligible turn — passing for a reason unrelated to a
+        // stalled run.
+        agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the run ends on its own");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "three model calls: {requests:?}");
+        // Turn 1: the first observation is a legitimate rise against a baseline of 0 — the
+        // `mteb-leaderboard` clause (counter-example 2) still working.
+        assert!(
+            !carries_deliver_steer(&requests[1]),
+            "the first completed action is new evidence, so nothing is forced yet: {:?}",
+            requests[1].messages
+        );
+        // Turn 2: the same action, the same answer — flat evidence, past 2/3, provider answering.
+        assert!(
+            carries_deliver_steer(&requests[2]),
+            "a flat repeating round past the budget must force the deliverable: {:?}",
+            requests[2].messages
+        );
+    }
+
+    /// **The negative that makes the positive mean something.** The same scripted run and the same
+    /// `Agent`, but no declared budget: not one request carries the steer, so the mechanism is OFF
+    /// exactly as an absent `--timeout` leaves the stop monitor unarmed.
+    #[tokio::test]
+    async fn an_undeclared_budget_sends_no_deliver_steer() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(repeating_action_round("c1"))
+                .with_script(repeating_action_round("c2"))
+                .with_script(end_turn_script("the answer")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Bash")], Box::new(OkRunner));
+
+        // The same history as the positive arm, so the only difference between the two tests is the
+        // declared budget — that is what makes this a falsification of the positive.
+        agent
+            .run(vec![budget_ask()])
+            .await
+            .expect("the run ends on its own");
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 3, "the same three calls ran: {requests:?}");
+        for (i, request) in requests.iter().enumerate() {
+            assert!(
+                !carries_deliver_steer(request),
+                "request {i} carried a deliver steer with no budget declared"
+            );
+        }
     }
 }

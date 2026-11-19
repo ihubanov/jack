@@ -831,18 +831,28 @@ impl PlanGate {
         self.stagnation
     }
 
-    /// Declare this **run's** wall-clock budget and the instant the run started (#606 §4.2).
+    /// Declare this **run's** wall-clock budget and the instant it started, resetting the run's
+    /// Mechanism-B state (#606 §4.2). Called once at the top of the loop.
     ///
     /// `started` is supplied by the caller because the loop owns no clock of its own — that absence
     /// is §4.2's whole point ("nothing inside Jack could have known it was near the ceiling"). The
-    /// CLI hands the same instant it starts the run at, so the fraction is measured against the
-    /// operator's ceiling rather than a number this module invented.
+    /// CLI hands the instant it starts the run at, so the fraction is measured against the
+    /// operator's own ceiling rather than a number this module invented.
     ///
     /// `None` is the shipped default and means **no signal**: `budget_pressure` is then `false`
-    /// whatever the elapsed time, so an undeclared run is byte-identical to pre-#606.
-    pub fn set_run_budget(&mut self, budget: Option<Duration>, started: Instant) {
+    /// whatever the elapsed time, so an undeclared run is byte-identical to pre-#606. The latch and
+    /// the evidence baseline are reset here rather than in `new` because one `Agent` serves several
+    /// runs (each user turn), and a deliver fired in one turn must not suppress the next one.
+    pub fn begin_run(&mut self, budget: Option<Duration>, started: Instant) {
         self.budget = budget;
         self.started = Some(started);
+        // Zero, not the previous run's count: the evidence count is cumulative over *this* run's
+        // transcript, so a fresh run has no previous evaluation to compare against. Carrying the
+        // old value would make a short run look like it had produced nothing new until it exceeded
+        // the previous run's total.
+        self.last_evidence = 0;
+        self.provider_answering = true;
+        self.delivered = false;
     }
 
     /// Record whether the **previous** model call was answered (#606 §4.2 counter-example 4).
@@ -886,6 +896,22 @@ impl PlanGate {
             self.delivered = true;
         }
         due
+    }
+
+    /// Mechanism B's decision for one turn, **without** a graph (#606 §4.2).
+    ///
+    /// [`Self::evaluate`] is the frontier's decision point and requires a `&Graph`; but Mechanism B
+    /// must fire on precisely the runs that stopped moving the graph, so routing it through
+    /// `evaluate` would switch it off on the default path — the defect this seam exists to fix.
+    /// Both entry points consume the same [`Self::take_deliver`] latch, so a steer folded in here
+    /// can never be repeated by a later `evaluate`.
+    #[must_use]
+    pub fn evaluate_deliver(&mut self, now: Instant) -> Decision {
+        if self.take_deliver(now) {
+            Decision::Deliver
+        } else {
+            Decision::Skip
+        }
     }
 
     /// Evaluate once. `now` is injected so the debounce is testable without sleeping.
@@ -1955,5 +1981,196 @@ mod tests {
             state("g2", store::NodeState::Done),
         ]);
         assert_eq!(open_goal_fingerprint(&closed), vec!["g1".to_string()]);
+    }
+
+    /// #606 §4.2 (Mechanism B), the **positive arm**: a run past `BUDGET_FIRE_FRACTION` of a
+    /// **declared** budget, with no fresh observation and an answering provider, takes exactly ONE
+    /// forced-deliverable step — and never a second.
+    ///
+    /// The first `take_deliver` is spent establishing the evidence baseline: `last_evidence` starts
+    /// at 0, so the first observation legitimately reads as a rise. That is the `mteb-leaderboard`
+    /// clause working (counter-example 2), not a defect, so the test asserts it explicitly rather
+    /// than stepping around it.
+    #[test]
+    fn a_run_past_two_thirds_of_a_declared_budget_delivers_exactly_once() {
+        let t0 = Instant::now();
+        let budget = Duration::from_secs(900);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(budget), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+
+        // Well inside the budget, the first observation is a legitimate rise → no signal.
+        assert!(
+            !gate.take_deliver(t0 + Duration::from_secs(100)),
+            "an early fresh observation is progress, not a stall"
+        );
+        // Past 2/3 (600 s) with the count flat and the provider answering → the ONE deliver.
+        assert!(
+            gate.take_deliver(t0 + Duration::from_secs(700)),
+            "past two-thirds with no new evidence must force the deliverable"
+        );
+        // The latch holds: a steer every turn would be a command the model learns to ignore.
+        assert!(
+            !gate.take_deliver(t0 + Duration::from_secs(800)),
+            "the forced step is one per run, not one per turn"
+        );
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(890)));
+    }
+
+    /// Negative (a): **no budget declared** is no signal, whatever the elapsed time. `None` is the
+    /// shipped default, so this is the arm that keeps the mechanism off for every run that did not
+    /// pass `--timeout` — "unset is OFF", the same discipline the stagnation switch uses.
+    #[test]
+    fn an_undeclared_budget_never_delivers() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(None, t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        for secs in [700u64, 5_000, 100_000] {
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(secs)),
+                "no declared budget means no fraction, so no signal at {secs}s"
+            );
+        }
+        // A zero budget is the same statement spelled numerically, and must not divide by zero.
+        gate.begin_run(Some(Duration::ZERO), t0);
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(700)));
+    }
+
+    /// Negative (b): a task making **real progress** at a third of its budget must not be cut off.
+    /// The evidence count rising every turn is the `mteb-leaderboard` shape (154 steps, still
+    /// working), and it stays silent at any fraction — including past 2/3.
+    #[test]
+    fn rising_evidence_never_delivers_even_past_two_thirds() {
+        let t0 = Instant::now();
+        let budget = Duration::from_secs(900);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(budget), t0);
+        // A third of the budget: nothing is near exhaustion anyway.
+        for (n, observations) in (1..=6).enumerate() {
+            gate.set_evidence(ActionEvidence {
+                last_round: Some(format!("Bash step {n}")),
+                distinct_observations: observations,
+            });
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(300)),
+                "progress at 1/3 of the budget must never be interrupted"
+            );
+        }
+        // And the same, past the fire fraction: a rise is still a rise wherever it lands.
+        for observations in 7..=10 {
+            gate.set_evidence(ActionEvidence {
+                last_round: Some(format!("Bash step {observations}")),
+                distinct_observations: observations,
+            });
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(700)),
+                "a rising count past 2/3 is still progress, not a stall"
+            );
+        }
+    }
+
+    /// Negative (c): a **dead provider** is not a wrong plan. Past the fire fraction with flat
+    /// evidence, a call that failed in the transport must still produce no steer — the run has
+    /// nothing to deliver from and no one to deliver to (the `HTTP 500` / no-response trials).
+    ///
+    /// **Scope, stated rather than implied.** This is a property of the rule, driven here through
+    /// the gate's public setters. On today's live path a transport failure ends the run — every
+    /// error arm in `Agent::run_with_inner` returns `Err` rather than continuing the loop — so the
+    /// loop cannot currently reach a next-turn evaluation with `provider_answering == false`. The
+    /// clause is kept because it is what makes the rule correct *if* a retry seam ever continues
+    /// the loop, and pinning it here keeps that from silently regressing. It is not evidence that a
+    /// live transport failure suppresses a steer, because today there is no steer to suppress.
+    #[test]
+    fn a_dead_provider_never_delivers() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(Duration::from_secs(900)), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        // Establish the baseline, then kill the wire.
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        gate.set_provider_answering(false);
+        for secs in [700u64, 800, 899] {
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(secs)),
+                "a provider that is not answering must not buy a steer at {secs}s"
+            );
+        }
+        // The wire comes back: the same run now delivers, so the negative was the wire, not the
+        // clock — this is what stops the test passing for the wrong reason.
+        gate.set_provider_answering(true);
+        assert!(
+            gate.take_deliver(t0 + Duration::from_secs(890)),
+            "once the provider answers again, the due step fires"
+        );
+    }
+
+    /// The four-clause rule stated as the pure predicate it is, so each clause is pinned
+    /// independently of the gate. `deliver_due` spends no planner inference and needs no graph.
+    #[test]
+    fn deliver_due_requires_all_four_clauses() {
+        let budget = Some(Duration::from_secs(900));
+        let past = Duration::from_secs(700);
+        let early = Duration::from_secs(300);
+        assert!(deliver_due(past, budget, false, true), "all four hold");
+        assert!(!deliver_due(past, budget, true, true), "evidence rose");
+        assert!(!deliver_due(past, budget, false, false), "provider dead");
+        assert!(!deliver_due(early, budget, false, true), "before 2/3");
+        assert!(
+            !deliver_due(past, None, false, true),
+            "no declared budget is no signal"
+        );
+        // The boundary itself is inclusive: exactly 2/3 fires.
+        assert!(deliver_due(
+            Duration::from_secs(600),
+            budget,
+            false,
+            true
+        ));
+        assert!(!deliver_due(Duration::from_secs(599), budget, false, true));
+    }
+
+    /// A new run resets the latch and the evidence baseline. One `Agent` serves several user turns;
+    /// a deliver fired in one must not suppress the next, and the previous turn's observation count
+    /// must not make a short new run look stagnant before it has done anything.
+    #[test]
+    fn begin_run_resets_the_latch_and_the_evidence_baseline() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(Duration::from_secs(900)), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 5,
+        });
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        assert!(gate.take_deliver(t0 + Duration::from_secs(700)), "fired");
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(750)), "latched");
+
+        // A second run starts: fresh latch, fresh clock, fresh baseline.
+        let t1 = t0 + Duration::from_secs(1_000);
+        gate.begin_run(Some(Duration::from_secs(900)), t1);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        assert!(
+            !gate.take_deliver(t1 + Duration::from_secs(100)),
+            "the new run's first observation is a rise against a baseline of 0, not the old run's 5"
+        );
+        assert!(
+            gate.take_deliver(t1 + Duration::from_secs(700)),
+            "the latch was reset, so the new run can deliver its own once"
+        );
     }
 }

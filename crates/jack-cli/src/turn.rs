@@ -472,6 +472,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         fallback_model,
         resident_stats,
         max_turns,
+        timeout,
         plugin_dirs,
     )
     .await
@@ -1084,6 +1085,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         fallback_model,
         resident_stats,
         max_turns,
+        // Held sessions do not arm `--timeout` (the flag's own contract: a held session ends when
+        // its stdin closes, not on a wall clock), so they declare no run budget either — Mechanism
+        // B stays off here exactly as the stop monitor does.
+        None,
         plugin_dirs,
     )
     .await
@@ -1726,6 +1731,12 @@ async fn prepare(
     fallback_model: Option<&str>,
     resident_stats: Option<usize>,
     max_turns: Option<u32>,
+    /// `--timeout <secs>` (#606 §4.2): the run's declared wall-clock ceiling, in seconds. This is
+    /// the ONLY truthful source for that number — it is the same bound the `-p` stop monitor
+    /// enforces, so the budget the loop measures its `BUDGET_FIRE_FRACTION` against is the ceiling
+    /// the operator actually set. `None` leaves Mechanism B off, exactly as the flag being absent
+    /// leaves the stop monitor unarmed.
+    timeout: Option<u32>,
     plugin_dirs: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
@@ -2121,6 +2132,11 @@ async fn prepare(
         // `docs/provenance/core/277-unbounded-turn-bound.md`.
         max_turns,
         resident_stats_kib: resident_stats,
+        // #606 §4.2: the run's declared ceiling, from the operator's own `--timeout`. `None` (the
+        // default) leaves Mechanism B off — "unset is OFF", the same discipline `max_turns` uses
+        // beside it. Declared here, at the ONE place a run's ceiling is known, rather than guessed
+        // from a stall/TTFB constant: those bound a single call, this bounds the whole run.
+        run_budget: timeout.map(|secs| std::time::Duration::from_secs(u64::from(secs))),
         ..Default::default()
     };
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
