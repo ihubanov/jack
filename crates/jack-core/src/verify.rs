@@ -1157,13 +1157,9 @@ pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unve
 
 /// Whether **every** goal in `criteria` is proved — the `bool` form of [`prove_goal`].
 ///
-/// §4 words this as "a task auto-completes when its last open goal flips to met", and a
-/// task-graph close would be the natural reader of this predicate. Nothing in this tree does that
-/// close today: there is no goal or task-graph type here, and the only production caller of the
-/// evidence bar is the turn loop in `agent`, which asks [`prove_goal`] about the request's derived
-/// criteria. So this is the `bool` form for a close that does not yet exist rather than a predicate
-/// a shipped decision already reads — written that way, and defined in terms of [`prove_goal`]
-/// rather than re-deriving anything, so the two can never answer differently.
+/// A task auto-completes when its last open goal flips to met (§4), so this is the predicate that
+/// decision reads. Defined in terms of [`prove_goal`] rather than re-deriving anything, so the
+/// two can never answer differently.
 #[must_use]
 pub fn all_goals_proved(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> bool {
     prove_goal(criteria, calls).is_empty()
