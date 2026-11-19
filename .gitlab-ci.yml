@@ -1289,7 +1289,11 @@ no-local-build-selftest:
 # checkers, and the two files whose order/preflight the arm asserts.
 bundle-install-gate-selftest:
   cache: { key: "bundle-install-gate-selftest", paths: [] }
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: lint
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -4042,7 +4046,11 @@ sage-node:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
   cache: { key: "sage-node", paths: [] }
-  image: golang:1.26.10-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/golang:1.26.10-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   rules: *release-inputs
   script:
@@ -4075,7 +4083,11 @@ hunch-zipapp:
   interruptible: false
   needs: []
   cache: { key: "hunch-zipapp", paths: [] }
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   rules: *release-inputs
   script:
@@ -4510,7 +4522,11 @@ sage-bundle:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
   cache: { key: "sage-bundle", paths: [] }
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
@@ -4530,7 +4546,11 @@ sage-bundle:
 # out-of-band run in a container that never had a toolchain at all; this job keeps that from
 # regressing between gates. Same pre-pulled image (no risky image pull).
 install-smoke:
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   # #204: this said "same rules as `build`" and was a COPY of build's list, which had already
@@ -4702,7 +4722,11 @@ bundle-session-smoke:
 # `build` does, via `needs: [build]` + the shared *release-inputs. A per-gate list is one more
 # thing that can be narrowed until the job silently stops running.
 .artifact-gate:
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
@@ -4833,7 +4857,11 @@ vendor-voice-gate:
 # this. If it proves too slow, bring a MEASUREMENT — do not give it a `changes:` list of its own,
 # because a second list is a second thing to narrow (the #204 defect in `install-smoke`).
 kanban-e2e:
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
@@ -4970,7 +4998,11 @@ plugin-confinement:
 # either runs this job (ci-needs-coherence enforces the subset). NOT interruptible
 # (artifact-chain evidence, #156/#154): a cancelled gate is indistinguishable from an absent one.
 plugin-payload-kinds:
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
@@ -5132,7 +5164,11 @@ fresh-node-activation-gate:
 # So the falsification check (git axes) and the staleness check (artifact trio) are two jobs, each
 # scoping `--check` with `--only`, so each can carry a boolean `allow_failure`.
 .evidence-shared: &evidence-shared
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   # The derivation reads shas from git history (`git log -1 --no-merges -- <paths>`). A shallow
   # (depth-20) clone can cut the traversal off before the newest axis commit, so these jobs need the
@@ -5248,7 +5284,11 @@ m8-evidence-staleness:
 # real tag. (#429 re-audit: this comment previously said publish "has never executed, so no
 # tags/releases/packages exist yet" — measured false at 00c13fc3.) Tags-only.
 publish:
-  image: rust:1-bookworm
+  # amd64 pin: this job produces or consumes the shipped x86_64 Linux bundle (see `build`).
+  image:
+    name: amd64/rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   # The artifact gate is a NEED, not a report: on a tag `m8-evidence-staleness` is BLOCKING
   # (`allow_failure: false`) and, with `--only artifact`, asserts the tag's own artifact (name,
