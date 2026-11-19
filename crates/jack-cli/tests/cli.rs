@@ -733,8 +733,10 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
             "---\nname: probe-skill\n---\nbody\n",
         )],
     );
-    // `.mcp.json` is the spec's own example of a kind this loader does not consume (§4.4); an
-    // unexpected directory is the shape no reader looks for at all.
+    // `.mcp.json` used to be the spec's own example of a kind this loader does not consume (§4.4)
+    // and is a consumed kind now (#572) — so it must NOT appear in this census any more, which is
+    // what this assertion used to encode. The empty `mcpServers` map keeps the root from
+    // contributing a server, so the ONLY unconsumed entry left is the unexpected directory.
     std::fs::write(root.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
     std::fs::create_dir_all(root.join("vendor-notes")).unwrap();
     let r = root.to_str().unwrap();
@@ -745,15 +747,15 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
     let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-skills is JSON");
     assert_eq!(
         parsed["plugin_unconsumed"],
-        serde_json::json!(["oddplug:.mcp.json", "oddplug:vendor-notes"]),
-        "both unconsumed entries must be reported: {stdout}"
+        serde_json::json!(["oddplug:vendor-notes"]),
+        "only the entry no kind consumes is reported: {stdout}"
     );
     assert_eq!(
         parsed["plugin"],
         serde_json::json!(["oddplug:probe-skill"]),
         "the consumed kind still reports normally: {stdout}"
     );
-    assert_eq!(parsed["counts"]["plugin_unconsumed"], 2, "{stdout}");
+    assert_eq!(parsed["counts"]["plugin_unconsumed"], 1, "{stdout}");
 
     // Negative control: a root with nothing extra reports an EMPTY list, not an absent key — so a
     // reader can tell "nothing extra" from "this surface did not answer".
@@ -778,12 +780,141 @@ fn plugin_payload_unconsumed_entries_are_reported_572() {
     let (code, text, err) = run(&["--plugin-dir", r, "--dump-skills"]);
     assert_eq!(code, Some(0), "{err:?}");
     assert!(
-        text.contains("unconsumed\toddplug:.mcp.json"),
-        "the text form must name the unconsumed file: {text}"
-    );
-    assert!(
         text.contains("unconsumed\toddplug:vendor-notes"),
         "the text form must name the unconsumed directory: {text}"
+    );
+    assert!(
+        !text.contains(".mcp.json"),
+        "a consumed kind must not be reported as a gap in the text form either: {text}"
+    );
+}
+
+#[test]
+fn plugin_root_mcp_servers_are_discovered_572() {
+    // #572: a plugin root's `.mcp.json` is a DISCOVERY POINT, not a gap. `discover_servers` read
+    // four sources and no plugin root, so a root's declared servers were unreachable from every
+    // listing surface. The dump must now name them, under the qualified `plugin_<plugin>_<server>`
+    // spelling a session registers, from the documented `plugin-mcp-file` source label.
+    let root = scratch("mcp-plugin-root");
+    plugin_payload_root(&root, "srvplug", &[]);
+    std::fs::write(
+        root.join(".mcp.json"),
+        r#"{"mcpServers":{"probe":{"command":"python3","args":["s.py"]}}}"#,
+    )
+    .unwrap();
+    let r = root.to_str().unwrap();
+
+    // `run_isolated`: an installed plugin on the machine's own config home would otherwise add a
+    // discovered server and make the exact counts below unattributable to this root.
+    let (code, stdout, err) = run_isolated(&["--plugin-dir", r, "--dump-mcp", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-mcp is JSON");
+    let servers = parsed.as_array().expect("an array of servers");
+    assert_eq!(
+        servers.len(),
+        1,
+        "the root's declaration is discovered exactly once: {stdout}"
+    );
+    assert_eq!(
+        servers[0]["name"], "plugin_srvplug_probe",
+        "the name is the PLUGIN-QUALIFIED spelling a session bridges under: {stdout}"
+    );
+    assert_eq!(servers[0]["source"], "plugin-mcp-file", "{stdout}");
+    assert_eq!(servers[0]["command"], "python3", "{stdout}");
+    assert_eq!(servers[0]["args"][0], "s.py", "{stdout}");
+
+    // Baseline control: the SAME tree without `--plugin-dir` discovers nothing, so the entry is
+    // attributable to the plugin root and not to the surface always reporting one.
+    let (code, stdout, err) = run_isolated(&["--dump-mcp", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(
+        !stdout.contains("plugin_srvplug_probe"),
+        "a launch without --plugin-dir must not invent a plugin server: {stdout}"
+    );
+
+    // `--strict-mcp-config` means `--mcp-config` ALONE (#168 S6). A plugin file is a file source,
+    // so it must drop with the other file sources rather than survive as the one exception.
+    let (code, stdout, err) = run_isolated(&[
+        "--plugin-dir",
+        r,
+        "--strict-mcp-config",
+        "--dump-mcp",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(
+        !stdout.contains("plugin_srvplug_probe"),
+        "--strict-mcp-config must drop the plugin source too: {stdout}"
+    );
+}
+
+#[test]
+fn a_plugin_server_cannot_take_over_a_configured_one() {
+    // #572 precedence: a plugin is input the session opted into, so it may ADD a server but must
+    // never take over one the user configured by name. `discover_servers` resolves first-wins, and
+    // a plugin is appended LAST — so if a plugin's declaration could claim a configured server's
+    // name it would be the one silently dropped, or worse the configured one would be. The
+    // qualified spelling is what makes the question never arise: both names survive, each with its
+    // own source, so nothing vanishes without a trace.
+    let root = scratch("mcp-plugin-loses");
+    plugin_payload_root(&root, "srvplug", &[]);
+    // The SAME user-facing server name the `--mcp-config` below declares. The collision is the
+    // point: qualification is what keeps them apart.
+    std::fs::write(
+        root.join(".mcp.json"),
+        r#"{"mcpServers":{"probe":{"command":"from-plugin"}}}"#,
+    )
+    .unwrap();
+    let r = root.to_str().unwrap();
+
+    // `--mcp-config` is the highest-precedence source, and the root is the lowest, so this is the
+    // worst case for the rule: the closest a plugin can get to displacing a configured server.
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        r,
+        "--mcp-config",
+        r#"{"mcpServers":{"probe":{"command":"from-cli"}}}"#,
+        "--dump-mcp",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("dump-mcp is JSON");
+    let names: Vec<&str> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"probe"),
+        "the user's own server must be present: {stdout}"
+    );
+    assert!(
+        names.contains(&"plugin_srvplug_probe"),
+        "the plugin's server is QUALIFIED, so it coexists rather than displacing: {stdout}"
+    );
+    let by_name = |want: &str| {
+        parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == want)
+            .map(|s| s["source"].as_str().unwrap_or("").to_string())
+    };
+    // Both entries survive, and each keeps its OWN source: the plugin did not become `cli`, and
+    // the configured server did not become `plugin-mcp-file`. A precedence bug shows up here as a
+    // mislabelled survivor, which a name-only assertion would miss.
+    assert_eq!(by_name("probe").as_deref(), Some("cli"), "{stdout}");
+    assert_eq!(
+        by_name("plugin_srvplug_probe").as_deref(),
+        Some("plugin-mcp-file"),
+        "{stdout}"
+    );
+    assert_eq!(
+        names.len(),
+        2,
+        "exactly the two declarations, nothing dropped: {stdout}"
     );
 }
 

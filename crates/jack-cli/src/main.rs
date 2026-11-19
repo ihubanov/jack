@@ -1308,9 +1308,17 @@ async fn run(cli: Cli) -> ExitCode {
         };
     }
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
+    // #572: it reads the SAME `roots` the `--dump-mcp` surface and a session read, so `mcp list`
+    // and `--dump-mcp` cannot disagree about a plugin's servers.
     #[cfg(feature = "live-transport")]
     if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
-        return mcp_cmd::run(cmd, cli.mcp_config.as_deref(), cli.strict_mcp_config).await;
+        return mcp_cmd::run(
+            cmd,
+            cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
+            &roots,
+        )
+        .await;
     }
     // #172: the `plugin` surface is PRESENCE + REFUSAL. Dispatch it BEFORE the bucket-D block so
     // each leaf prints its OWN sentence (naming the operation) rather than one generic reason.
@@ -1582,7 +1590,12 @@ async fn run(cli: Cli) -> ExitCode {
         );
     }
     if cli.dump_mcp {
-        return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);
+        return dump::dump_mcp(
+            cli.json,
+            cli.mcp_config.as_deref(),
+            cli.strict_mcp_config,
+            &roots,
+        );
     }
     // These five read the SAME `roots` a session loads: a `--dump-*` surface answers "what would a
     // session see", so if it read only `--plugin-dir` it would contradict the session for every

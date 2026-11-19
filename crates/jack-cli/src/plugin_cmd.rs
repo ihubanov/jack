@@ -398,9 +398,9 @@ pub struct PluginPayloads {
     /// (§2.8, E12). Parsed as JSON only; the schema semantics are `jack-hooks`'.
     pub hooks: Vec<(String, serde_json::Value)>,
     /// Top-level entries under a root that **no payload kind consumed** — `(plugin, entry name)`
-    /// (#572). A `.mcp.json`, an unexpected directory or a stray file lands here instead of
-    /// vanishing, so a root's coverage is reported rather than assumed complete. Reporting only:
-    /// nothing listed here is loaded, parsed or run.
+    /// (#572). An unexpected directory or a stray file lands here instead of vanishing, so a root's
+    /// coverage is reported rather than assumed complete. Reporting only: nothing listed here is
+    /// loaded, parsed or run.
     pub unconsumed: Vec<(String, String)>,
 }
 
@@ -522,15 +522,16 @@ fn command_body(path: &std::path::Path) -> Option<String> {
 }
 
 /// The top-level names a plugin root may carry that the loader CONSUMES: the five payload kinds
-/// (§2.7–§2.8) plus the manifest directory (§2). Every other top-level entry is reported as
-/// unconsumed (#572).
-const CONSUMED_ENTRIES: [&str; 6] = [
+/// (§2.7–§2.8), the MCP declaration (§4.4), plus the manifest directory (§2). Every other top-level
+/// entry is reported as unconsumed (#572).
+const CONSUMED_ENTRIES: [&str; 7] = [
     crate::plugin_ident::MANIFEST_DIR,
     "agents",
     "skills",
     "commands",
     "output-styles",
     "hooks",
+    crate::plugin_ident::MCP_FILE,
 ];
 
 /// Top-level entries under one root that no payload kind consumed, sorted by name (#572).
@@ -541,9 +542,10 @@ const CONSUMED_ENTRIES: [&str; 6] = [
 /// are reported: a file inside a consumed directory that the kind's own reader skipped (say
 /// `commands/README.txt`) is not listed, so this does not restate each reader's filter.
 ///
-/// A `.mcp.json` appears here because **the payload loader** does not read it. `turn.rs` bridges a
-/// root's MCP servers separately when the build enables them, so this is a statement about loader
-/// coverage, not a claim that the binary ignores the file.
+/// `.mcp.json` is NOT listed any more: this loader reads it, so it is a consumed kind like the
+/// other six. A file that is present but will not parse is likewise not listed — the same
+/// fail-open posture the other kinds take, where a malformed payload contributes nothing rather
+/// than being reported as coverage.
 fn unconsumed_entries(root: &std::path::Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -564,6 +566,50 @@ fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(root.join("hooks").join("hooks.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get("hooks").cloned()
+}
+
+/// `(plugin, its declared servers)` for every root that declares any (#572).
+///
+/// This is the discovery point `--dump-mcp` was missing: a plugin root's `.mcp.json` is data the
+/// loader must read, not an entry it silently drops. It stands beside [`plugin_payloads`] rather
+/// than inside [`PluginPayloads`] for two reasons — MCP discovery wants only this kind, so parsing
+/// a root's agents and skills to reach its servers would be work no consumer can see; and jack-cli
+/// is a binary, so a payload field with no non-test reader is `dead_code` under `-D warnings`.
+///
+/// A root contributes only when it has a readable manifest AND a non-empty `mcpServers` map: no
+/// manifest means it is not a plugin at all (the E4 shape), and an empty map declares no server, so
+/// naming it would put a plugin in the listing that adds nothing to the discovered set. Reading is
+/// side-effect free — nothing is spawned or approved here (spec §8.4).
+pub(crate) fn plugin_mcp_servers(
+    roots: &[std::path::PathBuf],
+) -> Vec<(
+    String,
+    std::collections::BTreeMap<String, serde_json::Value>,
+)> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let plugin = plugin_name(root)?;
+            Some((plugin, read_mcp_servers(root)?))
+        })
+        .filter(|(_, servers)| !servers.is_empty())
+        .collect()
+}
+
+/// The `mcpServers` map of `<root>/.mcp.json` — the plugin's MCP declaration (§4.4).
+///
+/// A root without the file, or with an unreadable/malformed one, contributes nothing: the same
+/// fail-open posture as [`plugin_hooks`], and the one the session's own bridging already takes for
+/// a plugin whose declaration will not parse (spec §8.5: skipped, never fatal).
+///
+/// The parse is `jack_config::read_mcp_servers` — the SAME leaf the settings/`.mcp.json` discovery
+/// path uses, so this adds a discovery point and not a second parser of the `mcpServers` shape.
+fn read_mcp_servers(
+    root: &std::path::Path,
+) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+    jack_config::read_mcp_servers(&root.join(crate::plugin_ident::MCP_FILE))
+        .ok()
+        .flatten()
 }
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
@@ -948,20 +994,24 @@ mod tests {
         );
         root.write(&manifest, r#"{"name":"oddplug"}"#);
         root.write("agents/helper.md", HELPER_MD);
+        // #572: `.mcp.json` is a consumed kind now, so it must NOT be listed as unconsumed — this
+        // is the assertion that used to encode the gap. It carries an empty `mcpServers` map, so it
+        // is also not a server-contributing root (asserted below).
         root.write(crate::plugin_ident::MCP_FILE, r#"{"mcpServers":{}}"#);
         root.write("vendor-notes/README.txt", "notes\n");
 
         let payloads = plugin_payloads(std::slice::from_ref(&root.0));
         assert_eq!(
             payloads.unconsumed,
-            vec![
-                (
-                    "oddplug".to_string(),
-                    crate::plugin_ident::MCP_FILE.to_string()
-                ),
-                ("oddplug".to_string(), "vendor-notes".to_string()),
-            ],
-            "both unconsumed entries must be named, sorted, under the plugin namespace"
+            vec![("oddplug".to_string(), "vendor-notes".to_string())],
+            "only the entry no kind consumes is reported, sorted, under the plugin namespace"
+        );
+        assert!(
+            !payloads
+                .unconsumed
+                .iter()
+                .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
+            "the MCP declaration is consumed by this loader and must not be reported as a gap"
         );
         // Reporting is add-only: the consumed kinds are unchanged, and being LISTED as unconsumed
         // never means being loaded — the unexpected directory contributes no payload of any kind.
@@ -970,6 +1020,53 @@ mod tests {
         assert!(payloads.commands.is_empty());
         assert!(payloads.output_styles.is_empty());
         assert!(payloads.hooks.is_empty());
+        assert!(
+            plugin_mcp_servers(std::slice::from_ref(&root.0)).is_empty(),
+            "an EMPTY mcpServers map declares no server, so the root contributes nothing"
+        );
+    }
+
+    /// #572: a root whose `.mcp.json` declares servers contributes them under the plugin namespace,
+    /// and the file is consumed rather than reported as a gap. The negative control is the sibling
+    /// test above: the same file with an EMPTY map contributes nothing, so a non-empty `mcp` is
+    /// attributable to the declared servers and not to the file merely existing.
+    #[test]
+    fn a_plugin_root_contributes_its_mcp_servers() {
+        let root = ScratchRoot::new("mcp-servers");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"srvplug"}"#);
+        root.write(
+            crate::plugin_ident::MCP_FILE,
+            r#"{"mcpServers":{"squire":{"command":"python3","args":["s.py"]},"probe":{"command":"probe"}}}"#,
+        );
+
+        let roots = std::slice::from_ref(&root.0);
+        let found = plugin_mcp_servers(roots);
+        assert_eq!(found.len(), 1, "one declared root: {found:?}");
+        let (plugin, servers) = &found[0];
+        assert_eq!(plugin, "srvplug");
+        assert_eq!(
+            servers.keys().cloned().collect::<Vec<_>>(),
+            vec!["probe".to_string(), "squire".to_string()],
+            "both declared servers, in the map's own sorted order"
+        );
+        assert_eq!(
+            servers["probe"]["command"], "probe",
+            "each entry is handed on verbatim — the shape is MCP discovery's to interpret"
+        );
+        let payloads = plugin_payloads(roots);
+        assert!(
+            !payloads
+                .unconsumed
+                .iter()
+                .any(|(_, entry)| entry == crate::plugin_ident::MCP_FILE),
+            "a root that declares servers is still a CONSUMED root: {:?}",
+            payloads.unconsumed
+        );
     }
 
     /// #572 negative control: a root carrying ONLY consumed entries reports nothing unconsumed, so

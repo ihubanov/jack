@@ -36,6 +36,7 @@
 //! (parity requires the exact observed name) or a Jack-voice rename. Jack therefore implements
 //! **7 of the 8** `mcp` subcommands.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
@@ -112,11 +113,17 @@ pub enum McpCommand {
 
 /// Dispatch `jack mcp <cmd>` (#170). `mcp_config`/`strict` are the top-level `--mcp-config` /
 /// `--strict-mcp-config` values, so `mcp list`/`get` discover from the same locations the turn
-/// path does.
-pub async fn run(cmd: &McpCommand, mcp_config: Option<&str>, strict: bool) -> ExitCode {
+/// path does. `plugin_dirs` is that same location set's #572 half: the session's plugin roots, so
+/// `mcp list` and `--dump-mcp` cannot disagree about which servers a plugin contributes.
+pub async fn run(
+    cmd: &McpCommand,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> ExitCode {
     match cmd {
-        McpCommand::List => list(mcp_config, strict).await,
-        McpCommand::Get { name } => get(name, mcp_config, strict),
+        McpCommand::List => list(mcp_config, strict, plugin_dirs).await,
+        McpCommand::Get { name } => get(name, mcp_config, strict, plugin_dirs),
         McpCommand::Add { extra } => add(extra),
         McpCommand::ResetProjectChoices => reset_project_choices(),
         McpCommand::Remove { .. } | McpCommand::AddJson { .. } | McpCommand::Serve { .. } => {
@@ -128,11 +135,11 @@ pub async fn run(cmd: &McpCommand, mcp_config: Option<&str>, strict: bool) -> Ex
 }
 
 /// `mcp list` — the observed runtime: header, a blank line, then one health line per server.
-async fn list(mcp_config: Option<&str>, strict: bool) -> ExitCode {
+async fn list(mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
     };
-    let servers = match dump::discover_servers(&ctx, mcp_config, strict) {
+    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
         Ok(servers) => servers,
         Err(code) => return code,
     };
@@ -181,11 +188,11 @@ fn command_line(server: &dump::DiscoveredServer) -> String {
 }
 
 /// `mcp get <name>` — an unknown name is the observed refusal; a found server prints [`describe`].
-fn get(name: &str, mcp_config: Option<&str>, strict: bool) -> ExitCode {
+fn get(name: &str, mcp_config: Option<&str>, strict: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = dump::context() else {
         return ExitCode::from(2);
     };
-    let servers = match dump::discover_servers(&ctx, mcp_config, strict) {
+    let servers = match dump::discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
         Ok(servers) => servers,
         Err(code) => return code,
     };

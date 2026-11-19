@@ -28,9 +28,10 @@ pub const PLUGIN_FILE: &str = "plugin.json";
 
 /// A plugin root's MCP-server declaration, beside [`MANIFEST_DIR`] (spec §4.4).
 ///
-/// Gated `any(live-transport, test)` because both of its users are: the reader in
-/// `plugin_interop` and the install test that asserts nothing is registered. jack-cli is a binary,
-/// so a `pub const` with no user is dead code to this compiler, not an external API — an ungated
-/// constant REDs the default `-D warnings` build.
-#[cfg(any(feature = "live-transport", test))]
+/// **Not feature-gated.** It used to be, while both of its users were: the reader in
+/// `plugin_interop` (behind `live-transport`) and the install test (behind `test`). jack-cli is a
+/// binary, so a `pub const` with no reader is dead code to this compiler. The discovery list in
+/// [`crate::dump`] now names it on **every** build — a default build has to know which file a
+/// plugin root's servers live in, or `--dump-mcp` cannot report them — so the gate would now be the
+/// dead-code arm it existed to prevent.
 pub const MCP_FILE: &str = ".mcp.json";

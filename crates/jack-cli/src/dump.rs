@@ -184,10 +184,26 @@ pub(crate) struct DiscoveredServer {
 ///
 /// #168 S6: `--strict-mcp-config` restricts discovery to `--mcp-config` alone, ignoring the
 /// settings layers and `.mcp.json`. The file sources are dropped; `--mcp-config` is still read.
+///
+/// #572: `plugin_dirs` are the session's plugin roots — the SAME set `--dump-skills` and the turn
+/// path read, so an inspection cannot disagree with what a session loads. Each root's own
+/// `.mcp.json` contributes servers under the source label `plugin-mcp-file`.
+///
+/// **Precedence position for a plugin root: lowest.** A plugin is input the session opted into, so
+/// it may ADD a server but must never displace one the user configured by name — a plugin whose
+/// declaration happens to use the name of a settings server would otherwise silently take it over.
+/// `--strict-mcp-config` drops plugin roots along with the other file sources: the flag's contract
+/// is "`--mcp-config` alone", and a plugin file is a file source.
+///
+/// **Names are qualified** as `plugin_<plugin>_<server>`, the same spelling `turn.rs` bridges a
+/// plugin server under. The prefix is load-bearing twice over: it keeps the dump's naming equal to
+/// what a session registers, and it stops two plugins that both declare `squire` from colliding on
+/// the first-wins rule below, which would make one of them vanish without a trace.
 pub(crate) fn discover_servers(
     ctx: &Context,
     mcp_config: Option<&str>,
     strict: bool,
+    plugin_dirs: &[PathBuf],
 ) -> Result<Vec<DiscoveredServer>, ExitCode> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
@@ -231,6 +247,21 @@ pub(crate) fn discover_servers(
         append_servers(&mut found, &mut seen, source, map);
     }
 
+    // #572: plugin roots LAST — lowest precedence, and dropped by `--strict-mcp-config` with the
+    // other file sources. A root contributes its servers under `plugin_<plugin>_<server>`, the
+    // spelling a session registers, and only the root's own `.mcp.json` is read (no nested walk).
+    // This reads the MCP half only: parsing a root's agents and skills to reach its servers would
+    // make `--dump-mcp` do work no consumer of its output can see.
+    if !strict {
+        for (plugin, servers) in crate::plugin_cmd::plugin_mcp_servers(plugin_dirs) {
+            let qualified = servers
+                .into_iter()
+                .map(|(server, entry)| (format!("plugin_{plugin}_{server}"), entry))
+                .collect();
+            append_servers(&mut found, &mut seen, "plugin-mcp-file", Some(qualified));
+        }
+    }
+
     found.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(found)
 }
@@ -240,11 +271,20 @@ pub(crate) fn discover_servers(
 /// Discover `mcpServers` from the spec-established locations and print them. With `--json` the
 /// output is a JSON array of `{name, source, command, args}`; without it, one tab-separated line
 /// per server. Exit 2 on a malformed `--mcp-config`.
-pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitCode {
+///
+/// #572: `plugin_dirs` are the session's plugin roots, the same set every other `--dump-*` payload
+/// surface reads — so this dump now answers "what would a session see" for a plugin's servers too,
+/// rather than reporting the root's `.mcp.json` as an unconsumed entry.
+pub fn dump_mcp(
+    json_out: bool,
+    mcp_config: Option<&str>,
+    strict: bool,
+    plugin_dirs: &[PathBuf],
+) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
-    let found = match discover_servers(&ctx, mcp_config, strict) {
+    let found = match discover_servers(&ctx, mcp_config, strict, plugin_dirs) {
         Ok(found) => found,
         Err(code) => return code,
     };
