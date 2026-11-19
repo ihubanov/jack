@@ -407,6 +407,16 @@ pub trait TurnObserver: Send + Sync {
     /// no-op.
     fn notice(&self, _text: &str) {}
 
+    /// #515 gap 1: the turn's reply was **already streamed to the renderer** and is now being
+    /// discarded, so the renderer must take it back off the screen. `cause` is a short phrase for
+    /// the marker row (`wrong language`).
+    ///
+    /// A separate callback rather than a [`Self::notice`] call: a notice lands *beside* the answer
+    /// and leaves it visible, which is exactly the defect — the guard logged `action=redo` while
+    /// the operator still read the Chinese text (issue #515 note 32922). Defaulted to a no-op, so
+    /// every observer that does not draw the turn (headless, a sub-agent) is unchanged.
+    fn assistant_discarded(&self, _cause: &str) {}
+
     /// #612 observability: a **planner inference was actually spent**, with the trigger that caused
     /// it and the frontier counts behind it.
     ///
@@ -3862,6 +3872,11 @@ impl Agent {
                         // carried are discarded without ever running.
                         previous.discarded = true;
                         if let Some(obs) = observer {
+                            // #515 gap 1: the draft is ALREADY on screen — it streamed out as
+                            // `text_delta`s while it was being generated, and the guard only runs
+                            // once the call ends. So this must say the ANSWER is void, not merely
+                            // annotate it: the renderer un-paints those rows and leaves one marker.
+                            obs.assistant_discarded("wrong language");
                             obs.notice("the reply came back in another language — regenerating it");
                         }
                         // Harness feedback, never the user's own words (#228): a SEPARATE meta
@@ -13494,6 +13509,94 @@ mod tests {
         assert_eq!(stats.mismatches, 1, "one drifted turn was caught");
         assert_eq!(stats.redos, 1, "it was redone once");
         assert_eq!(stats.marked, 0);
+    }
+
+    /// #515 gap 1, the core half: the guard must TELL the renderer the draft is void.
+    ///
+    /// The discarded text has already been streamed to the observer as `text_delta` calls before
+    /// the guard classifies the reply — that is the whole reason the operator saw it (issue #515
+    /// note 32922). So a signal that merely annotates the answer is not enough; the observer has
+    /// to be told the ANSWER is gone. This asserts both halves: the draft did reach the renderer,
+    /// and exactly one discard was signalled, naming the cause.
+    #[tokio::test]
+    async fn a_redo_signals_the_renderer_that_the_streamed_draft_is_void() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct DraftObserver {
+            deltas: Mutex<String>,
+            discards: Mutex<Vec<String>>,
+        }
+
+        impl TurnObserver for DraftObserver {
+            fn text_delta(&self, text: &str) {
+                self.deltas.lock_ok().push_str(text);
+            }
+            fn text_done(&self) {}
+            fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+            fn tool_result(
+                &self,
+                _call_id: &str,
+                _content: &Value,
+                _outcome: Option<&Value>,
+                _is_error: bool,
+            ) {
+            }
+            fn assistant_discarded(&self, cause: &str) {
+                self.discards.lock_ok().push(cause.to_string());
+            }
+        }
+
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "The fix is deployed.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = agent(SharedStub::new(provider))
+            .with_language_guard(Some(Arc::new(LanguageJudge(1.0))));
+        let observer = DraftObserver::default();
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "Deploy the fix now.".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+        // The premise of gap 1: the draft was rendered while it streamed, BEFORE the guard ran.
+        // If it had not been, there would be nothing on screen to take back and this seam would be
+        // the wrong one.
+        let deltas = observer.deltas.lock_ok().clone();
+        assert!(
+            deltas.contains('\u{4fee}'),
+            "the draft must have reached the renderer before the guard could reject it: {deltas}"
+        );
+        // ...and the renderer was then told the answer is void, exactly once, naming the cause.
+        let discards = observer.discards.lock_ok().clone();
+        assert_eq!(
+            discards,
+            vec!["wrong language".to_string()],
+            "the redo must signal the discard once, so the renderer can un-paint the draft"
+        );
     }
 
     /// #515: the redo FAILS the same way, so the second attempt is shown — with the marker. The

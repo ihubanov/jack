@@ -255,6 +255,21 @@ pub enum UiEvent {
         /// The turn this belongs to.
         turn: TurnId,
     },
+    /// #515 gap 1: this turn's draft was **rejected after it had already been painted**, and the
+    /// turn is being streamed again from scratch. The live renderer must un-paint what it drew and
+    /// leave one marker row: the operator must never be left reading an answer the harness threw
+    /// away.
+    ///
+    /// Deliberately NOT [`Self::Notice`]. A notice lands *beside* the answer and leaves it on
+    /// screen, which is precisely the defect (issue #515 note 32922: the operator saw the
+    /// wrong-language text even though the guard logged `action=redo`). This event says the answer
+    /// itself is void, so its rows go.
+    AssistantDiscarded {
+        /// The turn whose draft was discarded.
+        turn: TurnId,
+        /// Why, in the guard's own words (`wrong language`), for the marker row.
+        cause: String,
+    },
     /// Provider-reported token accounting for the turn's **current model call** (T-09, #295-U2).
     ///
     /// A turn with tool rounds makes several model calls, so this may arrive more than once per

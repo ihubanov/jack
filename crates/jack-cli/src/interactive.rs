@@ -3741,6 +3741,12 @@ impl jack_core::TurnObserver for AgentTreeObserver {
         });
     }
 
+    /// #515 gap 1: a child's own draft lives in its per-agent transcript (#387), never in main's
+    /// conversation — only the child's finished report is folded into main. There is therefore no
+    /// draft row on the pane this observer draws, so nothing to un-paint. The `notice` above still
+    /// tells the operator the child's reply came back wrong and was regenerated.
+    fn assistant_discarded(&self, _cause: &str) {}
+
     fn subagent_tool(&self, id: &str, call_id: &str, name: &str, input: &Value) {
         self.send(UiEvent::AgentToolCall {
             agent_id: id.to_string(),
@@ -3934,6 +3940,18 @@ impl jack_core::TurnObserver for LiveObserver {
         self.send(UiEvent::Notice {
             level: jack_tui::NoticeLevel::Warn,
             message: format!("model call failed ({detail}); retrying — attempt {attempt} of {max}"),
+        });
+    }
+
+    /// #515 gap 1: the lead's reply streamed onto the pane as it was generated, so by the time the
+    /// language guard rejects it the operator is already reading it. Tell the renderer the answer
+    /// is void — it un-paints those rows and leaves one marker. Without this, `notice` (which the
+    /// guard also emits) put a line BESIDE the rejected draft and left the draft on screen, which
+    /// is the reported defect.
+    fn assistant_discarded(&self, cause: &str) {
+        self.send(UiEvent::AssistantDiscarded {
+            turn: self.turn,
+            cause: cause.to_string(),
         });
     }
 

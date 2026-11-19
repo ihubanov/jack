@@ -225,6 +225,10 @@ impl HeadlessUi {
             // `AgentFinished`.
             | UiEvent::AgentSettled { .. }
             | UiEvent::Notice { .. }
+            // #515 gap 1: a discard is a retraction of rows already painted, and stream-json has
+            // no un-send; the replacement reply arrives as ordinary text deltas, which IS the
+            // frame a consumer acts on.
+            | UiEvent::AssistantDiscarded { .. }
             // #433: `TurnSettled` is the interactive working-row seam; the stream-json
             // vocabulary has no per-turn settle frame, so a `-p` run invents none.
             | UiEvent::TurnSettled { .. }
@@ -310,6 +314,10 @@ impl HeadlessUi {
             | UiEvent::BackgroundTasksChanged { .. }
             // #295 gap 5: no header in the plain-text sink either.
             | UiEvent::HistoryFolded { .. }
+            // #515 gap 1: the plain-text sink writes a delta straight to stdout, so a draft it
+            // already printed cannot be retracted here; the `[note]` the guard emits beside this
+            // names the discard, and the redone answer follows it. Only a live pane has rows.
+            | UiEvent::AssistantDiscarded { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()

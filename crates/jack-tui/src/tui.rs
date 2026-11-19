@@ -1032,6 +1032,12 @@ pub struct TuiUi<B: Backend> {
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
     assistant_start: Mutex<usize>,
+    /// #515 gap 1: the `(start, end)` transcript rows of the assistant block this turn last
+    /// **sealed**, while that block is still a DRAFT the language guard may reject. Set only by
+    /// [`TuiUi::seal_assistant_block`]; cleared by every other seal (a notice, an error, a user
+    /// turn, a tool row), because those rows are not a draft of anything the guard can reject.
+    /// Read and consumed by [`TuiUi::seal_discarded_draft`].
+    draft_span: Mutex<Option<(usize, usize)>>,
     /// Buffered reasoning text for the current thinking block (**T-24**). Re-rendered in place as
     /// each delta arrives, exactly like [`TuiUi::assistant_buf`] — but drawn dimmed and, when the
     /// user collapsed it, as one summary row. Empty means no live block.
@@ -1263,6 +1269,7 @@ impl<B: Backend> TuiUi<B> {
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
+            draft_span: Mutex::new(None),
             thinking_buf: Mutex::new(String::new()),
             thinking_start: Mutex::new(0),
             thinking_len: Mutex::new(0),
@@ -2871,7 +2878,53 @@ impl<B: Backend> TuiUi<B> {
         // is cleared, or the streamed text would be sealed away unrendered.
         self.flush_stream_render();
         self.assistant_buf.lock().unwrap().clear();
-        *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+        // Never two of these held at once: `seal_thinking_block` takes transcript → assistant_start,
+        // so holding assistant_start across the transcript lock here would invert that order.
+        let start = *self.assistant_start.lock().unwrap();
+        let end = self.transcript.lock().unwrap().len();
+        *self.assistant_start.lock().unwrap() = end;
+        // #515 gap 1: the rows just sealed are the answer's DRAFT until something else ends this
+        // block, and a draft is what the language guard can still reject. Remembering the range
+        // here — and only here — is what lets the rejection take those exact rows back; by the
+        // time the guard classifies the reply, `assistant_start` has already moved PAST them, so
+        // the anchor alone could never find them.
+        *self.draft_span.lock().unwrap() = (start < end).then_some((start, end));
+    }
+
+    /// #515 gap 1: take a rejected draft's rows back off the screen and leave ONE marker row.
+    ///
+    /// The draft is already painted twice over when the guard rejects it: it streamed out in
+    /// `AssistantTextDelta`s, and `AssistantTextDone` sealed it, so it is committed rows of the
+    /// transcript. `assistant_start` sits *after* them, which is why the anchor cannot be used to
+    /// remove them — [`TuiUi::seal_assistant_block`] remembered the range instead (`draft_span`).
+    /// Both the committed rows and any still-streaming buffer go, so the operator is never left
+    /// reading an answer the harness threw away (issue #515 note 32922).
+    fn seal_discarded_draft(&self, cause: &str) {
+        // The live buffer first: a draft still in flight has no committed span yet, and clearing
+        // it here also makes `seal_assistant_block`'s owed flush a no-op instead of a re-paint of
+        // the very text being discarded.
+        self.assistant_buf.lock().unwrap().clear();
+        let span = self.draft_span.lock().unwrap().take();
+        let mut from = None;
+        {
+            let mut t = self.transcript.lock().unwrap();
+            let mut fr = self.fold_rows.lock().unwrap();
+            if let Some((start, end)) = span {
+                // Only a range still inside the transcript is this draft; a rewind or a splice may
+                // have moved the tail out from under the anchor since it was recorded.
+                let end = end.min(t.len());
+                if start <= end {
+                    drop(t.splice(start..end, Vec::new()));
+                    drop(fr.splice(start..end, Vec::new()));
+                    from = Some(start);
+                }
+            }
+        }
+        if let Some(start) = from {
+            self.bump_transcript_from(start);
+        }
+        self.push_line(format!("[discarded] {cause} — redoing the answer"));
+        self.seal_assistant_block();
     }
 
     /// Render the **live** thinking block in place (**T-24**): truncate back to
@@ -6999,6 +7052,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_line(String::new());
                 self.seal_assistant_block();
             }
+            UiEvent::AssistantDiscarded { cause, .. } => {
+                // #515 gap 1: the draft reached the pane before the language guard could reject it
+                // (the text streams while it is generated; the guard runs when the call ends). It
+                // is on screen already, so un-paint it and leave one marker in its place.
+                self.seal_thinking_block();
+                self.seal_discarded_draft(&cause);
+            }
             // #295-U2: the provider's accounting for the turn's current model call feeds the live
             // status row. Only the counts are stored — `draw` recomputes the elapsed column from
             // `turn_started` on every redraw, so the row keeps ticking between usage frames. A
@@ -9494,6 +9554,104 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// #515 gap 1: a reply that the language guard rejects AFTER it streamed onto the pane must
+    /// not be left there as a rendered answer.
+    ///
+    /// This is the renderer half of the defect in issue #515 note 32922: the guard logged
+    /// `action=redo` and the operator still read the wrong-language text, because the draft had
+    /// already been painted twice over — once by the `AssistantTextDelta`s that streamed it and
+    /// again by `AssistantTextDone`, which SEALS it as committed rows. `assistant_start` sits past
+    /// those rows by then, so the reject arrives with the draft already outside the live block.
+    ///
+    /// Asserted on the MAIN transcript (the rows the operator reads), not on a frame: a frame is a
+    /// viewport and could pass by simply scrolled past the offending row.
+    #[tokio::test]
+    async fn a_discarded_wrong_language_draft_leaves_no_answer_row() {
+        const DRAFT: &str = "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}";
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Exactly the order the driver produces: stream the reply, then its done — which seals the
+        // block — and only then the guard's verdict, because the guard runs when the call ends.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: DRAFT.into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+
+        // The negative control: before the discard the draft IS a rendered answer row, so the
+        // assertion below can only pass because of the discard and not because nothing was drawn.
+        let before = main_transcript_text(&ui);
+        assert!(
+            before.contains(DRAFT),
+            "precondition: the rejected draft streamed onto the pane before the guard saw it:\n{before}"
+        );
+
+        ui.emit(UiEvent::AssistantDiscarded {
+            turn: 1,
+            cause: "wrong language".into(),
+        })
+        .await;
+
+        let after = main_transcript_text(&ui);
+        assert!(
+            !after.contains(DRAFT),
+            "the discarded draft is still a rendered answer row:\n{after}"
+        );
+        assert!(
+            after.contains("[discarded] wrong language"),
+            "the discard must leave a one-line marker in its place:\n{after}"
+        );
+    }
+
+    /// #515 gap 1: the redone reply still renders, and it renders UNDER the marker rather than
+    /// replacing it. Truncating the draft must not leave the block anchor pointing into rows that
+    /// no longer exist, or the next answer streams into the void.
+    #[tokio::test]
+    async fn the_redone_answer_renders_below_the_discard_marker() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "\u{4fee}\u{590d}\u{5df2}\u{90e8}\u{7f72}\u{3002}".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantDiscarded {
+            turn: 1,
+            cause: "wrong language".into(),
+        })
+        .await;
+
+        // The redo: the model's second answer, in the user's language.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "The fix is deployed.".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+
+        let text = main_transcript_text(&ui);
+        assert!(
+            text.contains("The fix is deployed."),
+            "the redone answer must reach the pane:\n{text}"
+        );
+        assert!(
+            text.contains("[discarded] wrong language"),
+            "the marker stays above the redone answer:\n{text}"
+        );
+        let marker = text.find("[discarded]").unwrap();
+        let redone = text.find("The fix is deployed.").unwrap();
+        assert!(
+            marker < redone,
+            "the marker must precede the answer it introduced:\n{text}"
+        );
+        assert!(
+            !text.contains("\u{4fee}\u{590d}"),
+            "the rejected draft came back:\n{text}"
+        );
     }
 
     /// #387 slice 1: a child's text, reasoning and tool output are captured in that agent's OWN
