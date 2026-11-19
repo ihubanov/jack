@@ -1144,11 +1144,18 @@ mod tests {
     }
 
     #[test]
-    fn a_repeating_summary_reports_the_stagnation_trigger() {
-        // One open subtask with no evidence: the SAME summary is observed once per evaluation and
-        // the evidence count never rises, so the §6 detector reaches `Repeating` on the third.
+    fn a_repeating_action_reports_the_stagnation_trigger() {
+        // #606: the ruler is the newest completed ROUND (its `(name, args)`), not the subtask
+        // summary text. A gate that never receives evidence has `last_round: None`, which reads as
+        // *no observation* (§4.1 counter-example 2), so it can never reach `Repeating` — the
+        // evidence below is what makes this a repeat rather than an absence.
         let graph = goal_with(&["a"], &[]);
-        let mut gate = armed_gate();
+        let mut gate =
+            armed_gate().with_stagnation_settings(StagnationSettings { stagnation: true });
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let mut last = None;
         for _ in 0..STAGNATION_REPEATS {
             last = Some(evaluate_once(&mut gate, &graph));
@@ -1158,7 +1165,7 @@ mod tests {
         assert_eq!(
             evaluation.trigger,
             Some(Trigger::Stagnation),
-            "a repeating summary forces the inference and names itself as the trigger"
+            "a repeating action forces the inference and names itself as the trigger"
         );
         assert!(evaluation.stagnation_raised);
     }
@@ -1166,7 +1173,14 @@ mod tests {
     #[test]
     fn the_stagnation_transition_is_reported_once_not_every_evaluation() {
         let graph = goal_with(&["a"], &[]);
-        let mut gate = armed_gate();
+        // #606: the switch is ON so the signal reaches `decide` at all, and the same round is fed
+        // every evaluation so the detector has a repeat to find.
+        let mut gate =
+            armed_gate().with_stagnation_settings(StagnationSettings { stagnation: true });
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let mut raised = Vec::new();
         for _ in 0..(STAGNATION_REPEATS + 2) {
             raised.push(evaluate_once(&mut gate, &graph).stagnation_raised);
