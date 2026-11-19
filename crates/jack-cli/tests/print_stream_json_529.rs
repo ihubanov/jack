@@ -21,7 +21,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Serve one scripted text answer on every connection until the test process exits.
 fn serve_one_answer(reply: &str) -> String {
@@ -239,6 +240,42 @@ fn serve_then_hang(reply: &str) -> String {
     format!("http://{addr}")
 }
 
+/// A gateway that accepts a request and NEVER answers, plus a flag that flips once one has ARRIVED.
+///
+/// [`serve_then_hang`] is wrong for the #621 arm: it answers the first request with a complete
+/// `message_stop`/`end_turn`, so the agent loop has its final answer, issues no second request, and
+/// the run finishes in ~37 ms. A SIGTERM sent after that lands on a process that is already
+/// exiting, and the frame it then reads is the ordinary success one — which is precisely how the
+/// first version of the #621 test passed its own assertions on the wrong code path.
+///
+/// Holding the socket with no response parks the run waiting for response HEADERS, the one state
+/// only the run's own cancel token can interrupt (same shape as `print_sigint_329`'s
+/// `serve_silent_gateway`). The returned flag makes the signal PROVABLY mid-flight rather than
+/// merely late: it flips when a request has actually landed, so a signal is never sent blind.
+fn serve_silent_gateway() -> (String, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent gateway");
+    let addr = listener.local_addr().expect("silent gateway addr");
+    let arrived = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&arrived);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                if sock.read(&mut buf).unwrap_or(0) > 0 {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                // Never answer, never close: park with the socket held.
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), arrived)
+}
+
 /// #605 acceptance — frames reach a PIPED stdout WHILE the run is going, so a kill mid-run loses at
 /// most the line in flight.
 ///
@@ -353,11 +390,12 @@ fn frames_reach_the_pipe_before_the_run_is_killed() {
 /// `graph_counts`. "The planner never fired" and "nothing reported it" were indistinguishable, which
 /// is exactly what #612 set out to fix and could not, because the frame was missing rather than zero.
 ///
-/// The discrimination here is the SIGNAL, not a clean exit: the gateway answers once and then holds
-/// the second request open, the harness times the trial out, and the child is `SIGTERM`ed. A run
-/// that dies of the signal writes no `result` line and fails this test; a run that returns through
-/// the driver reports its counts and exits **143**. `SIGKILL` is deliberately NOT used — it cannot be
-/// caught, so no implementation could pass, and #605's test already pins that arm.
+/// The discrimination here is the SIGNAL, not a clean exit: the gateway holds the first request
+/// open without ever answering, so the run parks waiting for response headers — the one state only
+/// the run's own cancel token can interrupt. The child is `SIGTERM`ed while provably parked there.
+/// A run that dies of the signal writes no `result` line and fails this test; a run that returns
+/// through the driver reports its counts and exits **143**. `SIGKILL` is deliberately NOT used — it
+/// cannot be caught, so no implementation could pass, and #605's test already pins that arm.
 #[cfg(unix)]
 #[test]
 fn a_sigtermed_run_still_reports_its_graph_counts() {
@@ -365,7 +403,7 @@ fn a_sigtermed_run_still_reports_its_graph_counts() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let base_url = serve_then_hang("working");
+    let (base_url, arrived) = serve_silent_gateway();
     let home = scratch_home("sigterm");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -405,27 +443,26 @@ fn a_sigtermed_run_still_reports_its_graph_counts() {
         }
     });
 
-    // Wait until the run is genuinely MID-FLIGHT: the `assistant` frame has been written, so the
-    // gateway is holding the SECOND request — precisely the state a harness times out.
+    // Wait until the run is PROVABLY MID-FLIGHT: a request has reached the silent gateway, so the
+    // child is parked waiting for response headers. An `assistant` frame is NOT waited for — this
+    // gateway never answers, so none can arrive; the `arrived` flag is the real in-flight witness
+    // and is why the signal is never sent blind (the bug that made the first version read a
+    // naturally-written success frame).
     let mut seen: Vec<String> = Vec::new();
-    let mut saw_assistant = false;
     let deadline = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(line) => {
-                saw_assistant = line.contains(r#""type":"assistant""#);
-                seen.push(line);
-                if saw_assistant {
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    while Instant::now() < deadline && !arrived.load(Ordering::SeqCst) {
+        // Drain the pipe so the frames that DO arrive stay available to the assertions below, but
+        // do not block on them.
+        while let Ok(line) = rx.try_recv() {
+            seen.push(line);
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    // The beat the loop needs to issue the SECOND (held) request. Signalling before it is issued
-    // would still exercise the arm, but stopping in startup would not prove the mid-run case.
-    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        arrived.load(Ordering::SeqCst),
+        "no request reached the gateway within 60s, so the run never left startup — a signal here \
+         would not prove the mid-run case. Frames seen: {seen:?}"
+    );
 
     let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "kill(SIGTERM) failed");
