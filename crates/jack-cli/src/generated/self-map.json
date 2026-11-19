@@ -851,6 +851,10 @@
           "path": "crates/jack-perm/src/ssh_guard.rs"
         },
         {
+          "name": "JACK_STAGNATION",
+          "path": "crates/jack-core/src/planner.rs"
+        },
+        {
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
