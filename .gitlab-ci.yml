@@ -4388,9 +4388,12 @@ test-macos-census:
 build:
   # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
   # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
-  # runs under emulation there; on an x86 runner the pin is a no-op.
+  # runs under emulation there; on an x86 runner the pin is a no-op. The arch-specific repository
+  # `amd64/rust` is named on purpose: with the multi-arch `rust:1-bookworm` tag the runner pulled
+  # "for platform linux/amd64" yet the container still ran the host's arm64 variant (pipeline
+  # 10701, same `-m64` failure), so the tag itself must be single-arch.
   image:
-    name: rust:1-bookworm
+    name: amd64/rust:1-bookworm
     docker:
       platform: linux/amd64
   extends: .cargo-job
@@ -4860,9 +4863,12 @@ kanban-e2e:
 sage-url-ownership:
   # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
   # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
-  # runs under emulation there; on an x86 runner the pin is a no-op.
+  # runs under emulation there; on an x86 runner the pin is a no-op. The arch-specific repository
+  # `amd64/rust` is named on purpose: with the multi-arch `rust:1-bookworm` tag the runner pulled
+  # "for platform linux/amd64" yet the container still ran the host's arm64 variant (pipeline
+  # 10701, same `-m64` failure), so the tag itself must be single-arch.
   image:
-    name: rust:1-bookworm
+    name: amd64/rust:1-bookworm
     docker:
       platform: linux/amd64
   stage: build
@@ -4912,9 +4918,12 @@ sage-url-ownership:
 plugin-confinement:
   # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
   # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
-  # runs under emulation there; on an x86 runner the pin is a no-op.
+  # runs under emulation there; on an x86 runner the pin is a no-op. The arch-specific repository
+  # `amd64/rust` is named on purpose: with the multi-arch `rust:1-bookworm` tag the runner pulled
+  # "for platform linux/amd64" yet the container still ran the host's arm64 variant (pipeline
+  # 10701, same `-m64` failure), so the tag itself must be single-arch.
   image:
-    name: rust:1-bookworm
+    name: amd64/rust:1-bookworm
     docker:
       platform: linux/amd64
   stage: build
