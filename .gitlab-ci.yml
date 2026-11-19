@@ -4386,6 +4386,13 @@ test-macos-census:
     expire_in: 2 weeks
 
 build:
+  # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
+  # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
+  # runs under emulation there; on an x86 runner the pin is a no-op.
+  image:
+    name: rust:1-bookworm
+    docker:
+      platform: linux/amd64
   extends: .cargo-job
   stage: build
   # `hunch-zipapp` is a NEED, not a dependency: a bundle missing its judge must never build
@@ -4851,7 +4858,13 @@ kanban-e2e:
 # lesson — never a copied `changes:` list), so `needs: [build]` is always creatable, and the anchor
 # carries this gate's path so editing it runs the job (ci-needs-coherence enforces the subset).
 sage-url-ownership:
-  image: rust:1-bookworm
+  # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
+  # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
+  # runs under emulation there; on an x86 runner the pin is a no-op.
+  image:
+    name: rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
@@ -4897,7 +4910,13 @@ sage-url-ownership:
 # proxy, and apt then fails DNS while exiting 0 — this job installs `strace`, so it inherits the
 # default before_script and asserts the dependency after installing it.
 plugin-confinement:
-  image: rust:1-bookworm
+  # x86_64-musl needs an x86 C toolchain (`musl-gcc -m64` for `ring`). On the arm64 Mac runner the
+  # native `musl-gcc` rejects `-m64` (job in pipeline 10700), so this job pins the amd64 image and
+  # runs under emulation there; on an x86 runner the pin is a no-op.
+  image:
+    name: rust:1-bookworm
+    docker:
+      platform: linux/amd64
   stage: build
   needs: [build]
   rules: *release-inputs
