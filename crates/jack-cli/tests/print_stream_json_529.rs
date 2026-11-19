@@ -342,3 +342,147 @@ fn frames_reach_the_pipe_before_the_run_is_killed() {
             .unwrap_or_else(|e| panic!("a frame reached the pipe torn ({e}): {line}"));
     }
 }
+
+/// #621 acceptance — a **SIGTERM**-killed `-p` run still writes a terminal `result` frame, with the
+/// per-run graph summary attached.
+///
+/// The defect: half the trials in the planner-only A/B are TIMEOUTS, and a harness timeout sends
+/// `SIGTERM`. That signal belonged to the `sage_node` watcher, which detached the node and
+/// re-raised, so the turn loop never unwound and `emit_result` never ran. The trial's log held the
+/// `system`/`init` and `assistant` frames (#605) and then simply stopped — no `result`, therefore no
+/// `graph_counts`. "The planner never fired" and "nothing reported it" were indistinguishable, which
+/// is exactly what #612 set out to fix and could not, because the frame was missing rather than zero.
+///
+/// The discrimination here is the SIGNAL, not a clean exit: the gateway answers once and then holds
+/// the second request open, the harness times the trial out, and the child is `SIGTERM`ed. A run
+/// that dies of the signal writes no `result` line and fails this test; a run that returns through
+/// the driver reports its counts and exits **143**. `SIGKILL` is deliberately NOT used — it cannot be
+/// caught, so no implementation could pass, and #605's test already pins that arm.
+#[cfg(unix)]
+#[test]
+fn a_sigtermed_run_still_reports_its_graph_counts() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let base_url = serve_then_hang("working");
+    let home = scratch_home("sigterm");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "do the thing",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "99999999-9999-4999-8999-999999999999",
+            "--model",
+            "stub-621",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-621")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn jack --print --output-format stream-json");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait until the run is genuinely MID-FLIGHT: the `assistant` frame has been written, so the
+    // gateway is holding the SECOND request — precisely the state a harness times out.
+    let mut seen: Vec<String> = Vec::new();
+    let mut saw_assistant = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                saw_assistant = line.contains(r#""type":"assistant""#);
+                seen.push(line);
+                if saw_assistant {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // The beat the loop needs to issue the SECOND (held) request. Signalling before it is issued
+    // would still exercise the arm, but stopping in startup would not prove the mid-run case.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+
+    // THE assertion: the terminal frame must now arrive on the pipe, AFTER the signal, while the
+    // process is unwinding. A run that dies of SIGTERM produces no `result` line at all.
+    let mut terminal: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains(r#""type":"result""#) {
+                    terminal = Some(line);
+                    break;
+                }
+                seen.push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let status = child.wait().expect("wait jack");
+    let _ = std::fs::remove_dir_all(&home);
+
+    let Some(terminal) = terminal else {
+        panic!(
+            "a SIGTERMed `-p` run wrote no terminal `result` frame, so a timed-out trial reports no \
+             `graph_counts` at all — the #621 defect. Frames seen: {seen:?}"
+        );
+    };
+    let frame: serde_json::Value = serde_json::from_str(&terminal)
+        .unwrap_or_else(|e| panic!("the terminal frame is torn ({e}): {terminal}"));
+
+    // The summary is what the ticket is about: present, with both counts, on a KILLED run.
+    let counts = frame
+        .get("graph_counts")
+        .unwrap_or_else(|| panic!("the terminal frame carries no `graph_counts`: {terminal}"));
+    assert!(
+        counts.get("planner_inferences").is_some() && counts.get("worker_runs").is_some(),
+        "`graph_counts` must carry both counts (zeros included), got: {counts}"
+    );
+
+    // …and it must not read as an answer. A truncated turn is an error, never a success.
+    assert_eq!(
+        frame.get("subtype").and_then(|v| v.as_str()),
+        Some("error"),
+        "a SIGTERMed run must report an error subtype, not a verdict: {terminal}"
+    );
+    assert_eq!(
+        frame.get("stop_reason").and_then(|v| v.as_str()),
+        Some("interrupted"),
+        "a SIGTERMed run must report `interrupted`: {terminal}"
+    );
+    // 143 = 128+SIGTERM, the conventional signal-death code, symmetric with SIGINT's 130.
+    assert_eq!(
+        status.code(),
+        Some(143),
+        "a SIGTERMed `-p` run must exit 143 (got {status:?})"
+    );
+}

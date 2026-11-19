@@ -231,6 +231,12 @@ fn finish_turn(
 enum Stopped {
     /// Ctrl-C. Exits 130 (128+SIGINT), the conventional code for a signal death.
     Sigint,
+    /// #621: SIGTERM — what a harness timeout (`timeout`, a killed pane) actually sends. Exits 143
+    /// (128+SIGTERM), symmetric with [`Stopped::Sigint`]'s 130. Before this, SIGTERM belonged to
+    /// the `sage_node` watcher alone, which detached the node and RE-RAISED: the run never
+    /// unwound, so the terminal `result` frame was never written and a timed-out trial reported
+    /// nothing at all.
+    Sigterm,
     /// The opt-in `--timeout` bound elapsed. Exits 1: a deadline is a failure, never an answer.
     Timeout,
 }
@@ -255,6 +261,12 @@ fn stop_exit(stopped: Option<Stopped>, timeout: Option<u32>) -> Option<ExitCode>
         Stopped::Sigint => {
             eprintln!("error: interrupted; the run was stopped before it finished");
             Some(ExitCode::from(130))
+        }
+        // #621: 143 = 128+SIGTERM — the conventional code for a signal death, symmetric with the
+        // SIGINT arm above. The run was stopped from outside, so it produced no answer.
+        Stopped::Sigterm => {
+            eprintln!("error: terminated; the run was stopped before it finished");
+            Some(ExitCode::from(143))
         }
         Stopped::Timeout => {
             eprintln!(
@@ -617,10 +629,14 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     {
         use tokio::signal::unix::{signal, SignalKind};
         if let Ok(mut sigint) = signal(SignalKind::interrupt()) {
-            // Stand the watcher down for SIGINT — and only SIGINT: SIGTERM/SIGHUP stay with it, so a
-            // `timeout`/killed pane behaves exactly as before. Without this handoff BOTH owners act
-            // (tokio's registration CHAINS to the recorded-signal handler) and the loser of that
-            // race decides the exit status — the `held_sigint_329` flake, in this path.
+            // Stand the watcher down for SIGINT. Without this handoff BOTH owners act (tokio's
+            // registration CHAINS to the recorded-signal handler) and the loser of that race
+            // decides the exit status — the `held_sigint_329` flake, in this path.
+            //
+            // #621 changed what the next comment can claim: SIGTERM used to stay with the watcher
+            // here. It now has its own arm below, for the same reason SIGINT does, so a `timeout`
+            // or a killed pane RETURNS through this driver and reports its counts instead of dying
+            // of the signal. SIGHUP alone still stays with the watcher.
             //
             // This handoff is PERMANENT for the process, so the listener below must live for the
             // WHOLE run (the relay loop included): aborting it after the first turn would leave
@@ -642,6 +658,32 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     let _ = tokio::task::spawn_blocking(crate::sage_node::detach_on_exit).await;
                     std::process::exit(130);
                 }
+            });
+        }
+        // #621: SIGTERM — the signal a harness TIMEOUT actually sends. Same handoff, same single
+        // cancellation path, same bounded backstop as Ctrl-C above; only the exit code (143) and
+        // the `Stopped` variant differ.
+        //
+        // Before this arm, SIGTERM belonged to the `sage_node` watcher alone: it detached the node
+        // and RE-RAISED, so the turn loop never unwound and the terminal `result` frame was never
+        // written. Half the trials in the planner-only A/B are timeouts, so half the arm reported
+        // no `graph_counts` at all — the number was absent, not zero. Handing the signal to this
+        // driver lets the run RETURN, which is what re-enables the frame (#605's flush then does
+        // the rest).
+        //
+        // Deliberately no second-signal escalation here: a harness sends one SIGTERM and then
+        // escalates to SIGKILL itself, which is uncatchable. A wedged transport is covered by the
+        // shared 5 s backstop below, which exits non-zero rather than hanging.
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            // Stand the watcher down BEFORE the socket/run can outlive this registration — the
+            // same "registered and handed over cannot drift apart" rule the SIGINT arm follows.
+            crate::sage_node::yield_sigterm_to_print_driver();
+            let cancel = cancel.clone();
+            let stopped = stopped.clone();
+            tokio::spawn(async move {
+                let _ = sigterm.recv().await;
+                let _ = stopped.set(Stopped::Sigterm);
+                cancel.cancel();
             });
         }
     }
@@ -681,10 +723,19 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // (which kills the shell groups, #396) is past a `block_on` this process never leaves.
             // Name the stop first — an exit code alone leaves a driven caller guessing which of the
             // two stops fired.
+            //
+            // #621: no terminal frame is written from HERE. Reaching this arm means the transport
+            // never reached a cancellation boundary, so the loop never returned a `RunResult` and
+            // there is no honest count to report; the frame is written on the returned path above
+            // instead. This is the residue #621 does not close.
             let code = match stopped.get().copied() {
                 Some(Stopped::Sigint) => {
                     eprintln!("error: interrupted; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}");
                     130
+                }
+                Some(Stopped::Sigterm) => {
+                    eprintln!("error: terminated; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}");
+                    143
                 }
                 _ => {
                     eprintln!("error: the run exceeded the --timeout bound and did not stop within {STOP_TEARDOWN_DEADLINE:?}");
@@ -718,7 +769,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // #329: a run that was stopped from outside did NOT produce an answer, so it must not fall
     // through to the ordinary verdict — which judges only the FINAL MESSAGE and would let a
     // truncated turn read as success.
+    //
+    // #621: and it must still REPORT. `stop_exit` returns before `emit_result`, so without the
+    // emit below a harness timeout received no terminal frame at all — the counts were not zero,
+    // they were absent. The loop did return here, so its tallies are real and are what we write.
     if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+        emit_stopped_result(
+            &prep,
+            run_result.as_ref().ok(),
+            started,
+            "error",
+            format,
+            &stream_seq,
+            herdr_stream,
+        );
         return code;
     }
 
@@ -843,6 +907,18 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                         _ = cancel.cancelled() => {}
                     }
                     if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                        // #621: no `RunResult` is in hand on this arm — the loop parked to await a
+                        // report and was signalled instead — so the emit reports the honest minimum
+                        // (zero turns) rather than inventing a count.
+                        emit_stopped_result(
+                            &prep,
+                            None,
+                            started,
+                            "error",
+                            format,
+                            &stream_seq,
+                            herdr_stream,
+                        );
                         return code;
                     }
                     continue;
@@ -859,6 +935,17 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                         // #329: a stop that races a provider error is still a STOP — the error is
                         // the symptom of the cancelled transport, not a separate failure to report.
                         if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                            // #621: the failed call returned no `RunResult`, so nothing about this
+                            // relay turn is countable — report the minimum, not a guess.
+                            emit_stopped_result(
+                                &prep,
+                                None,
+                                started,
+                                "error",
+                                format,
+                                &stream_seq,
+                                herdr_stream,
+                            );
                             return code;
                         }
                         eprintln!("error: provider: {err}");
@@ -868,6 +955,16 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // The relay turn itself can be the one interrupted, so check before its output is
                 // treated as an answer.
                 if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
+                    // #621: `relay` DID return, so its tallies are real — report them.
+                    emit_stopped_result(
+                        &prep,
+                        Some(&relay),
+                        started,
+                        "error",
+                        format,
+                        &stream_seq,
+                        herdr_stream,
+                    );
                     return code;
                 }
                 // An autonomous turn has no user prompt to record (`record_prompt`), so only its
@@ -2966,6 +3063,76 @@ fn emit_result(
     // included — the trials could not tell "the planner never fired" from "nothing reported it",
     // so a reader must be able to SEE the zero in the terminal frame rather than infer it from an
     // absent key.
+    .with_graph_counts(graph_counts(prep));
+    if let Ok(line) = serde_json::to_string(&terminal) {
+        emit_line(&line);
+        publish(&line, herdr_stream);
+    }
+}
+
+/// #621: emit the terminal `result` frame for a run stopped from OUTSIDE (SIGTERM, Ctrl-C, or an
+/// elapsed `--timeout`).
+///
+/// Why this exists at all: `emit_result` is reached only on the ordinary verdict path, and a
+/// stopped run returns from [`stop_exit`] BEFORE it. So a killed run wrote `system`/`init` and
+/// whatever `assistant`/tool frames it got through (#605) and then simply stopped — no terminal
+/// frame, therefore no `graph_counts`. In the planner-only A/B half the trials are timeouts, and
+/// "the planner never fired" and "nothing reported it" were indistinguishable, which is the whole
+/// defect #612 set out to remove. This closes it for the largest remaining class.
+///
+/// **Honest numbers only.** `run_result` is `Ok` on this path — the loop DID return — so the turn
+/// count, the accumulated usage and the graph tallies are the real figures for the part of the run
+/// that happened. The frame is deliberately not a verdict: `subtype: "error"` and
+/// `stop_reason: "interrupted"` say the run was cut short, so a consumer can never read a truncated
+/// trial as a completed one. `Err` (the transport failed instead of returning) reports what is
+/// genuinely known — zero turns — rather than a count invented to fill the field.
+fn emit_stopped_result(
+    prep: &Prepared,
+    run_result: Option<&RunResult>,
+    started: Instant,
+    terminal_subtype: &str,
+    format: &str,
+    stream_seq: &Arc<AtomicU64>,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
+    // Only `stream-json` has a frame vocabulary; the other formats keep their pre-#621 stop
+    // behaviour exactly (a named failure on stderr and a non-zero exit).
+    if format != "stream-json" {
+        return;
+    }
+    // Share the observer's counter so event ids stay monotonic across the frames it already wrote
+    // and this terminal one — the same rule the ordinary `emit_result` call follows.
+    let mut seq = stream_seq.load(Ordering::Relaxed);
+    let (num_turns, usage, text) = match run_result {
+        Some(result) => (
+            result.turns,
+            RunUsage {
+                input_tokens: result.usage.input_tokens,
+                output_tokens: result.usage.output_tokens,
+            },
+            final_text(&result.messages),
+        ),
+        None => (
+            0,
+            RunUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+            String::new(),
+        ),
+    };
+    let terminal = ResultEvent::from_run(
+        prep.session_id.clone(),
+        text,
+        StopReason::Interrupted,
+        num_turns,
+        started.elapsed().as_millis() as u64,
+        usage,
+        next_event_id(&mut seq),
+    )
+    .with_subtype(terminal_subtype)
+    .with_language_guard(language_guard_counter(prep))
+    // The point of the ticket: the summary is present on a killed run too, `0`/`0` included.
     .with_graph_counts(graph_counts(prep));
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
