@@ -28,6 +28,18 @@
 //! and jack stays alive, with a live node, long enough to be signalled. No real SAGE node is needed,
 //! and no provider/trust is involved — `--dump-tasks` attaches a node before either.
 //!
+//! **Scope — this suite pins the WATCHER route, not every route to the same teardown.** Every arm
+//! here spawns `jack --dump-tasks`, which never enters `turn::run_turn`, so on these invocations
+//! SIGTERM reaches `sage_node::install_shutdown_teardown`'s watcher exactly as #239 describes, and
+//! the contracts above are unchanged. Since #621 a plain `-p` run is different: it arms its own
+//! SIGTERM listener and hands the watcher down (`yield_sigterm_to_print_driver`), so the run RETURNS
+//! through the driver, `main`'s epilogue runs this same `detach_on_exit`, and the process exits 143
+//! instead of dying of the signal. That route is asserted in `print_stream_json_529`
+//! (`a_sigtermed_run_still_reports_its_graph_counts`) — **not** here, and deliberately so: a `-p`
+//! run attaches no node (the attach at `sage.rs:884` is inside the sage tool's `call`), so a node
+//! teardown assertion written against `-p` in this file could only pass vacuously. Read the two
+//! together when changing signal ownership: this file guards the node, that one guards the report.
+//!
 //! Unix-only: every arm delivers a POSIX signal (`libc::kill` with SIGTERM/SIGKILL/SIGINT), and
 //! the socket-inbox teardown has no MSVC counterpart. Declared rather than left to a CI filter so
 //! the Windows test-target compile (#376) builds every target it claims to build; a Job-object
