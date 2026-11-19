@@ -1994,6 +1994,7 @@ mod tests {
             &[plugin.clone()],
             "session-585",
             None,
+            None,
         );
 
         assert_eq!(

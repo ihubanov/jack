@@ -47,6 +47,9 @@
 
 #![deny(missing_docs)]
 
+/// The **`agent`** kind (#572 §5): a tool-using sub-run, gated on a `StructuredOutput` call. See
+/// [`agent`].
+pub mod agent;
 pub mod http;
 /// The **`prompt`** kind (#572 §5): one model request, gated on `ok`. See [`prompt`].
 pub mod prompt;
@@ -100,10 +103,11 @@ pub const SUBAGENT_START: &str = "SubagentStart";
 /// [`HooksConfig::emit_with`] — a prompt hook needs a **verdict**, and `emit` has no way to return
 /// one (see [`prompt::skipped_in_emit`]).
 ///
-/// `agent` is still parsed and preserved but never runs (spec §8 — a separate implementation lane),
-/// so a config carrying one is **inert** rather than silently ignored — see
-/// [`HooksConfig::inert_hooks`] (#572 §5).
-pub const RUNNABLE_HOOK_KINDS: [&str; 3] = ["command", "http", "prompt"];
+/// `agent` runs as of #572 §5 too ([`agent`]): it spawns a **tool-using sub-run** whose verdict
+/// arrives as a `StructuredOutput` tool call — never as the reply text, and never through
+/// [`interpret_control`]. Like `prompt` it is reachable only through [`HooksConfig::decide_with`],
+/// because a fire-and-forget `emit` has nowhere to put a verdict.
+pub const RUNNABLE_HOOK_KINDS: [&str; 4] = ["command", "http", "prompt", "agent"];
 
 /// The fired event order observed for a one-tool `-p` turn (§2).
 pub const FIRING_ORDER: &[&str] = &[
@@ -118,14 +122,14 @@ pub const FIRING_ORDER: &[&str] = &[
 /// One hook entry (§1): a `type`, plus the fields that kind needs, and an optional `timeout`
 /// (seconds).
 ///
-/// `command`, `http` and `prompt` run ([`RUNNABLE_HOOK_KINDS`]); `agent` is preserved but not run
-/// (spec §8 — a separate lane). An `http` entry's `url` is **required and absolute** (§4);
+/// `command`, `http`, `prompt` and `agent` all run ([`RUNNABLE_HOOK_KINDS`]). An `http` entry's
+/// `url` is **required and absolute** (§4);
 /// `headers` is an optional map merged into the POST **verbatim**. A `prompt` entry's `prompt` is
 /// **required** (§2): omitting it discards the entry at load and [`HooksConfig::inert_hooks`]
 /// reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hook {
-    /// The hook type (`"command"`, `"http"` and `"prompt"` run; `agent` is preserved).
+    /// The hook type (`"command"`, `"http"`, `"prompt"` and `"agent"` run).
     #[serde(rename = "type")]
     pub kind: String,
     /// The shell command a `command` hook runs.
@@ -225,6 +229,11 @@ impl HooksConfig {
                     // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
                     // skip says so rather than silently dropping the hook.
                     prompt::skipped_in_emit()
+                } else if hook.kind == agent::KIND {
+                    // Same ruling for `agent`, and a stronger version of the same waste: this kind
+                    // spends a whole tool-using sub-run. `emit` has nowhere to put its verdict, so
+                    // it is dispatched by [`Self::decide_with`] and skipped here by name.
+                    agent::skipped_in_emit()
                 } else {
                     run_one(hook, payload, cwd)
                 });
@@ -254,6 +263,7 @@ impl HooksConfig {
         cwd: &Path,
         http_transport: &dyn http::HttpTransport,
         prompt_transport: &dyn prompt::PromptTransport,
+        agent_transport: &dyn agent::AgentTransport,
     ) -> Vec<HookOutcome> {
         let matchers = self.for_event(event);
         let mut out = Vec::new();
@@ -267,6 +277,20 @@ impl HooksConfig {
                     http::run_http_hook(hook, payload, http_transport, None)
                 } else if hook.kind == prompt::KIND {
                     prompt::run_prompt_hook(hook, payload, prompt_transport, None)
+                } else if hook.kind == agent::KIND {
+                    // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
+                    // the agent loop is supplied by the caller (it holds the provider and the tool
+                    // set); this crate only adapts it to the borrowed `Fn` shape the kind's
+                    // contract is written against. A caller with no agent loop passes
+                    // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
+                    // rather than judging the entry with a mechanism that is not what it asked
+                    // for.
+                    agent::run_agent_hook(
+                        hook,
+                        payload,
+                        &|hook, payload, timeout| agent_transport.sub_run(hook, payload, timeout),
+                        None,
+                    )
                 } else {
                     run_one(hook, payload, cwd)
                 });
@@ -277,8 +301,9 @@ impl HooksConfig {
 
     /// [`Self::decide_with`] over the built-in HTTP transport.
     ///
-    /// The prompt transport is still required — there is no built-in *model* to ask — so this stays
-    /// explicit about the caller's responsibility rather than defaulting it to a silent no-op.
+    /// The prompt and agent transports are still required — there is no built-in *model* to ask and
+    /// no built-in *agent loop* to drive — so this stays explicit about the caller's responsibility
+    /// rather than defaulting either to a silent no-op.
     #[must_use]
     pub fn decide(
         &self,
@@ -286,6 +311,7 @@ impl HooksConfig {
         payload: &Value,
         cwd: &Path,
         prompt_transport: &dyn prompt::PromptTransport,
+        agent_transport: &dyn agent::AgentTransport,
     ) -> Vec<HookOutcome> {
         self.decide_with(
             event,
@@ -293,6 +319,7 @@ impl HooksConfig {
             cwd,
             &http::StdHttpTransport,
             prompt_transport,
+            agent_transport,
         )
     }
 
@@ -338,6 +365,16 @@ impl HooksConfig {
                             out.push(format!(
                                 "{event}: {}",
                                 prompt::invalid_prompt_entry("prompt", &reason)
+                            ));
+                        }
+                    } else if hook.kind == agent::KIND {
+                        // §3/§7: `agent` requires `prompt` by the same rule, but reports it with
+                        // its OWN wording — the two kinds are deliberately not normalised, here as
+                        // in their block texts.
+                        if let Err(reason) = agent::validate_prompt(hook.prompt.as_deref()) {
+                            out.push(format!(
+                                "{event}: {}",
+                                agent::invalid_agent_entry("prompt", &reason)
                             ));
                         }
                     } else if hook.kind == "command" && hook.command.is_none() {
@@ -683,8 +720,9 @@ pub fn run_command_hooks(
             // A kind that RUNS but is not this runner's (today: `http`) is left to its own runner
             // rather than reported as skipped. Without this, `emit` would attach a "not
             // implemented" `Skipped` to every http hook next to the real verdict from
-            // [`http::run_http_hooks`] — two outcomes for one hook, one of them false. Kinds that
-            // are genuinely not implemented (`prompt`/`agent`) still fall through to `Skipped`.
+            // [`http::run_http_hooks`] — two outcomes for one hook, one of them false. The model
+            // kinds (`prompt`/`agent`) take the same path: they are runnable, so this runner must
+            // not claim them; their own dispatchers report them.
             if hook.kind != "command" && RUNNABLE_HOOK_KINDS.contains(&hook.kind.as_str()) {
                 continue;
             }
@@ -1183,15 +1221,18 @@ mod tests {
     ///
     /// The count is **4**, derived by hand from the config below, one line per dead entry:
     ///
-    /// 1. `PreToolUse` `prompt` → its kind never runs;
+    /// 1. `PreToolUse` `prompt` with no `prompt` → a *prompt* complaint (the kind runs, the entry
+    ///    cannot: `prompt` is required);
     /// 2. `PreToolUse` `http` with **no `url`** → a *url* complaint (an `http` hook needs no
     ///    `command`, so the commandless arm must not claim it);
     /// 3. `PreToolUse` the second `command` → genuinely has no `command`;
-    /// 4. `Stop` `agent` → its kind never runs.
+    /// 4. `Stop` `agent` with no `prompt` → an *agent* complaint, in the `agent` kind's **own**
+    ///    wording (`Invalid agent hook (...)`), not the `prompt` kind's.
     ///
     /// `command "exit 0"` reports nothing — that is what keeps this from being "one line per hook".
-    /// The number coincidentally stays 4 now that `http` is runnable, because one *kind* line
-    /// became one *url* line; the assertions below pin the composition, not just the count.
+    /// The number has stayed 4 across three kinds becoming runnable by coincidence: each dead entry
+    /// still yields exactly one line, and what changed is *which* arm names it. The assertions below
+    /// pin that composition, not just the count.
     #[test]
     fn every_inert_hook_is_named_with_its_event() {
         let cfg: HooksConfig = serde_json::from_value(json!({
@@ -1243,9 +1284,21 @@ mod tests {
                 .any(|l| l.contains("Invalid http hook") && l.contains("has no `command`")),
             "an http hook legitimately has no command: {lines:?}"
         );
-        assert!(lines
-            .iter()
-            .any(|l| l.starts_with("Stop:") && l.contains("'agent'")));
+        // `agent` is no longer an inert KIND — it is reported for its missing `prompt` instead,
+        // in its own wording (never the `prompt` kind's, the same non-normalisation rule the block
+        // texts follow).
+        assert!(
+            lines.iter().any(|l| l.starts_with("Stop:")
+                && l.contains("Invalid agent hook")
+                && l.contains("expected string, received undefined")),
+            "an agent hook with no `prompt` must be named as such: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("hook type 'agent' never runs")),
+            "agent RUNS — a kind complaint about it would be false: {lines:?}"
+        );
         assert!(
             lines
                 .iter()

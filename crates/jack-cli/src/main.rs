@@ -123,6 +123,11 @@ mod herdr_launch;
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
 mod subagents;
+// #572 §5: the `agent` hook kind's real driver — a read-only, tool-using sub-run on the session's
+// own model. Gated with the turn it serves: it is built beside the prompt transport in both live
+// launches, and it borrows their provider, engine and cwd.
+#[cfg(feature = "live-transport")]
+mod hooks_agent_driver;
 // #431: `EnterWorktree` / `ExitWorktree`. Built on `subagents::Worktree` — one worktree convention
 // on the machine, not two — and wired by the interactive host, which is the only path with a
 // session cwd to move. `tui` — not `live-transport` — because the only host that wires them is

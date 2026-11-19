@@ -2252,12 +2252,24 @@ async fn prepare(
     let hook_prompt: Arc<dyn jack_hooks::prompt::PromptTransport> = Arc::new(
         jack_core::hooks_prompt::LivePromptTransport::new(provider.clone(), model.clone()),
     );
+    // #572 §5: an `agent` hook runs a tool-using, *read-only* sub-run on this session's own model
+    // and engine (#601 ruling). Built here beside the prompt transport, where provider, model,
+    // cwd, engine and trust are all in scope — the driver needs every one of them.
+    let hook_agent: Arc<dyn jack_hooks::agent::AgentTransport> =
+        Arc::new(crate::hooks_agent_driver::AgentHookDriver::new(
+            provider.clone(),
+            model.clone(),
+            cwd.clone(),
+            engine.clone(),
+            trust,
+        ));
     let hooks = jack_core::hooks::open_session_seam(
         &config_home,
         &cwd,
         plugin_dirs,
         &plan.id,
         Some(hook_prompt),
+        Some(hook_agent),
     );
     // #346: one store handle for the session — the lead arms the write seam, each spawned child
     // gets a clone as a **recall source only**, so a long sub-agent run folds like the lead.
