@@ -980,7 +980,7 @@ pub enum Unverified {
     /// * the cited call reaches the endpoint the criterion names through a remote host or
     ///   principal, so it proves a *different* endpoint than the one graded;
     /// * the run rewrote the repository's history and no later call showed the result still
-    ///   **resolves** (`git fsck`, a clone of the result, or the task's own script).
+    ///   **resolves** (`git fsck`, a fresh working copy, or the task's own script).
     ///
     /// This is the defect #608 names: a run verifies against the state it created and the principal
     /// it happens to hold. The citation rules could not see it — `curl http://server:8080/x` is a
