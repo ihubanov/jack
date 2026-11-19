@@ -7163,12 +7163,56 @@ impl Agent {
         } else {
             None
         };
+        // #608: the ACCEPTANCE-SURFACE check is **never retired by the deriver**. The old wiring
+        // only code-checked an end-state when `derived.is_none()`, so a model that answered something
+        // plausible permanently switched off the extractor looking at the same endpoint — and the
+        // model's answer had been conditioned on that log. The two arms below are disjoint and
+        // together cover every case, which is what inverts that: a surface gap is refused whether or
+        // not the deriver answered.
+        //
+        // Silent on an empty surface: a task naming no endpoint and no rewrite yields no gap, so a
+        // task whose acceptance is unstated is never refused by this. Still inert with `done_check`
+        // off — nothing here is entered, so the turn path is unchanged.
+        if settings.done_check {
+            let no_criteria = match &derived {
+                None => true,
+                Some(criteria) => criteria.is_empty(),
+            };
+            // With no per-criterion claim to carry the check, the whole-run form runs here.
+            // `prove_goal_in` below covers the non-empty case, so this is a disjoint arm, not a gate.
+            let surface = if no_criteria {
+                crate::verify::surface_gaps(&task, used)
+            } else {
+                Vec::new()
+            };
+            if !surface.is_empty() {
+                let reason = crate::verify::prove_goal_refusal(&surface);
+                emit(
+                    crate::verify::AXIS_VERIFICATION,
+                    "block",
+                    Some(0.0),
+                    &reason,
+                );
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_VERIFICATION,
+                    reason,
+                    score: Some(0.0),
+                    decision: "confirmed",
+                    evidence_refusal: true,
+                });
+            }
+        }
         if let Some(criteria) = &derived {
             // #609 §4: `prove_goal` is the ONE place a criterion is judged, and it is #600's
             // `check_citations` plus the evidence bar — not a second path. A criterion #600 accepts
             // but whose claim is a model assertion is refused here, and the steer says what would
             // count instead (run the check and show its output).
-            let unverified = crate::verify::prove_goal(criteria, used);
+            //
+            // #608: `prove_goal_in` is the same call with the task passed in, so the acceptance
+            // SURFACE can be compared too — the run proved a real, fresh, admissible thing, but on
+            // a host or principal the task never named, or it rewrote history and never showed the
+            // result still resolves. Still one verdict per criterion, still this one place.
+            let unverified = crate::verify::prove_goal_in(criteria, &task, used);
             if !unverified.is_empty() {
                 // Not a probability: the criterion is the request's own, and the call it cites is
                 // absent, failed or older than the last write, or the evidence it rests on cannot
@@ -7178,10 +7222,15 @@ impl Agent {
                 // The wording is chosen by the refusal kind: an ordinary unverified criterion gets
                 // `unverified_reason`'s "check it now", while an evidence-bar refusal gets the §4
                 // sentence naming the four observing sources — the model's next move differs (it
-                // has to *run* a check, not merely do more of the task).
-                let evidence_bar = unverified
-                    .iter()
-                    .any(|item| matches!(item, crate::verify::Unverified::NotEvidence { .. }));
+                // has to *run* a check, not merely do more of the task). #608's surface refusal
+                // takes the same sentence: its fix is also to run the graded check.
+                let evidence_bar = unverified.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::verify::Unverified::NotEvidence { .. }
+                            | crate::verify::Unverified::AcceptanceGap { .. }
+                    )
+                });
                 let reason = if evidence_bar {
                     crate::verify::prove_goal_refusal(&unverified)
                 } else {
