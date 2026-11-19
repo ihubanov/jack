@@ -30,6 +30,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::progress_ledger::ActionEvidence;
+
 /// The graph store, reached through one seam so this module never names the crate's path itself —
 /// the move to `jack-graph` (!1597) is a one-line edit here and nothing else.
 pub mod store {
@@ -40,7 +42,66 @@ pub mod store {
 pub const DEBOUNCE: Duration = Duration::from_millis(800);
 
 /// The repeat count with no new observation that raises `stagnation` (§6).
+///
+/// **`3` is a design value with no measured basis.** The recovered #606 corpus carries no
+/// repeat-run distribution at all: the timed-out trials left no turn record (`docs/spec/core/timeout-detection.md`
+/// §2.3), so no percentile of "the same action repeated ≥ N times" exists to set this from — and
+/// #605 only recently made measuring one possible, by flushing `stream-json` per event so a rerun
+/// can produce the record the timeouts never had. What makes 3 defensible *as a design value*:
+///
+/// - a repeat count of 2 is indistinguishable from an honest retry, and the corpus contains 15
+///   provider `HTTP 500` and 4 no-response-in-600 s trials where re-running the same action after
+///   an infrastructure fault is correct behaviour;
+/// - [`crate::agent`]'s `PLANNER_TURNS_MAX = 4` tolerates one wasted planner turn, so firing at 3
+///   still leaves room to re-plan more than once;
+/// - the **3rd** observation is the earliest point at which "this is a loop" describes the run
+///   rather than one unlucky call.
+///
+/// §4.1 says what measurement would replace it: the #605-unblocked rerun, grouped exactly as the
+/// progress ledger groups, threshold above the passing trials' maximum run length and at or below
+/// the median of the failing trials'. Until that exists, do not tune this number from the corpus.
 pub const STAGNATION_REPEATS: usize = 3;
+
+/// The switch for the #606 detection: [`StagnationDetector`]'s action ruler and the budget signal.
+///
+/// **Unset is OFF**, the same discipline as [`PlannerSettings`]. A sibling struct rather than a
+/// second field on that one on purpose: `PlannerSettings { planner: true }` is a struct literal at
+/// seven test sites, and adding a field there breaks every one of them for no gain.
+///
+/// `JACK_STAGNATION` is the operator's switch. Off, the detector still runs (it is one comparison
+/// per turn) but its signal never reaches a decision, so an install that sets nothing behaves
+/// exactly as it did before #606: no forced re-plan, no budget steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StagnationSettings {
+    /// Whether the loop acts on a repeated-action loop or a spent budget at all.
+    pub stagnation: bool,
+}
+
+impl StagnationSettings {
+    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+    #[must_use]
+    pub fn install_default() -> Self {
+        Self { stagnation: false }
+    }
+
+    /// Resolve from the environment. An explicit `JACK_STAGNATION` wins over the install default;
+    /// a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_get(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::from_env`] over an injected lookup, so the parsing is testable without touching the
+    /// process environment.
+    #[must_use]
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
+        let mut settings = Self::install_default();
+        if let Some(value) = get("JACK_STAGNATION") {
+            settings.stagnation = truthy(&value);
+        }
+        settings
+    }
+}
 
 /// The switches for this module, resolved from the environment.
 ///
@@ -140,6 +201,67 @@ impl Debounce {
     pub fn pending(&self) -> bool {
         self.last_write.is_some()
     }
+}
+
+/// Mechanism B's threshold (§4.2): the fraction of a **caller-declared** budget whose consumption
+/// fires a forced deliverable step.
+///
+/// **`2/3` is a design value**, like [`STAGNATION_REPEATS`]: no trial in the recovered corpus
+/// records a wall-clock-versus-progress trace, so there is no measured fraction to cite. It is
+/// chosen to leave one planner attempt plus a worker turn before exhaustion, mirroring why
+/// `PLANNER_TURNS_MAX` is 4 rather than 1.
+///
+/// Deliberately **not** `DEFAULT_STALL_SECS` or `DEFAULT_TTFB_SECS` (`crate::tasks`): those answer
+/// per-call questions (mid-stream idle, time-to-first-byte). This answers a per-**run** one —
+/// how much of the operator's own wall-clock ceiling has been spent — and the ceilings are
+/// task-specific (900/1200/1800/2400/3600 s), so an absolute duration is wrong for most tasks.
+/// The budget is declared by the caller exactly as `max_turns` is.
+pub const BUDGET_FIRE_FRACTION: f64 = 2.0 / 3.0;
+
+/// Whether a run has spent enough of its **declared** budget for Mechanism B to act (§4.2).
+///
+/// `None` means no budget was declared, and that must mean **no signal** — the fraction is
+/// undefined, so the mechanism is off, the same "unset is OFF" discipline
+/// [`StagnationSettings::install_default`] uses. `elapsed` is supplied by the caller from its own
+/// clock (the loop has none of its own — §4.2's whole point is that Jack could not see the harness's
+/// 900 s ceiling), which is also what makes this testable with an injected clock.
+#[must_use]
+pub fn budget_pressure(elapsed: Duration, budget: Option<Duration>) -> bool {
+    let Some(budget) = budget else {
+        return false;
+    };
+    if budget.is_zero() {
+        return false;
+    }
+    elapsed.as_secs_f64() >= budget.as_secs_f64() * BUDGET_FIRE_FRACTION
+}
+
+/// Mechanism B's **deliver** rule (§4.2), stated as one pure predicate.
+///
+/// All four of §4.2's conditions must hold at once, and each one is a counter-example in the spec:
+///
+/// - [`budget_pressure`] — past `BUDGET_FIRE_FRACTION` of a **declared** budget. Undeclared ⇒
+///   `false`, so a run that declared nothing is untouched (negative 1).
+/// - `!evidence_rose` — no new observation/artifact in the recent window. A task making real
+///   progress at 2/3 of a generous budget must not be interrupted: `mteb-leaderboard` passed at 154
+///   steps, and this clause is what keeps it silent (counter-example 2).
+/// - `provider_answering` — the previous call was answered. A dead provider is not a wrong plan,
+///   and spending the run's remaining clock on a steer nobody can serve is the `HTTP 500` /
+///   no-response case (counter-example 4).
+///
+/// Kept separate from [`budget_pressure`] so each clause is testable on its own, and separate from
+/// [`decide`] because this is not a frontier question — it spends **no** planner inference.
+#[must_use]
+pub fn deliver_due(
+    elapsed: Duration,
+    budget: Option<Duration>,
+    evidence_rose: bool,
+    provider_answering: bool,
+) -> bool {
+    if !provider_answering || evidence_rose {
+        return false;
+    }
+    budget_pressure(elapsed, budget)
 }
 
 /// The conditions that skip an evaluation outright, checked before any model call (§3 step 2).
@@ -294,6 +416,12 @@ pub enum Decision {
     Collapse,
     /// The frontier branched; run one planner inference.
     Planner,
+    /// Mechanism B (#606 §4.2): the declared budget is past [`BUDGET_FIRE_FRACTION`] with no new
+    /// evidence, and the provider is answering. Force the **deliverable** — fold a "produce the
+    /// deliverable now" instruction into the turn — rather than spending a planner re-plan on a run
+    /// that is nearly out of clock. Distinct from [`Self::Planner`] on purpose: this one spends no
+    /// planner inference, and an operator reading a debug log must be able to tell which fired.
+    Deliver,
 }
 
 /// Decide one evaluation. Pure: gates, guards, stagnation, and the frontier, in that order.
@@ -327,7 +455,7 @@ pub fn decide(
 /// The signal §6 raises instead of looping silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stagnation {
-    /// The same normalised summary repeated with no new observation between: force a re-plan or
+    /// The same round was re-issued with no new distinct observation between: force a re-plan or
     /// escalate.
     Repeating,
     /// Progress is being made, or the count has not reached
@@ -431,16 +559,34 @@ fn trigger_for(frontier: &Frontier, stagnation: Stagnation) -> Option<Trigger> {
     }
 }
 
-/// The stagnation detector (§6).
+/// The stagnation detector (§6), on the **action ruler**.
 ///
-/// It watches the **normalised summary** of the subtask in hand and the count of observations and
-/// artifacts. A repeat is the same summary appearing again while that count has not risen — the
-/// §6 predicate "the same normalised subtask summary repeats ≥3× with no new observation/artifact
-/// in between". A new observation/artifact resets the run, so honest retries are not punished.
+/// It folds the progress ledger's observable — see
+/// [`crate::progress_ledger::action_evidence`] — rather than the subtask summary text. The two
+/// inputs are:
+///
+/// - `round`: the identity of the newest completed round (every `(name, args)` it issued, in
+///   order). `None` means no round completed an action, and must read as *no observation* — the
+///   `compile-compcert` shape (§4.1 counter-example 2) is one 2400 s command in flight and must
+///   never look like a repeat of the round before it.
+/// - `observations`: how many **distinct** `(name, args, outcome)` triples this turn has produced.
+///   It rises when the model learns something it did not know, and stays flat when a loop re-runs
+///   the same action and gets the same answer back.
+///
+/// A repeat is the same round appearing again with that count unchanged — the §6 predicate, with
+/// §4.1's ruler substitution. The summary text was the wrong identity twice over: a loop that
+/// re-issues the same command while the model rewords its todo is invisible to a summary
+/// comparison (§4.1 counter-example 3), and a graph's evidence count is permanently 0 on the
+/// default path (§6.1), so an honest retry counted as a repeat.
+///
+/// Anything that changes the observation count — a rise (new information, including an honest
+/// retry whose result finally differs) or a *drop* (a fresh user ask opened a new window) — resets
+/// the run to 1, so neither the provider-fault retry (§4.1 counter-example 1) nor a new turn
+/// inherits the previous run's count.
 #[derive(Debug, Clone, Default)]
 pub struct StagnationDetector {
-    last_summary: Option<String>,
-    last_evidence: usize,
+    last_round: Option<String>,
+    last_observations: usize,
     repeats: usize,
 }
 
@@ -451,30 +597,31 @@ impl StagnationDetector {
         Self::default()
     }
 
-    /// Fold one step: the subtask summary in hand (`None` when no subtask is active) and the count
-    /// of observation + artifact nodes in the graph.
+    /// Fold one step: the newest completed round's identity (`None` when no round completed an
+    /// action) and the turn's count of distinct observations.
     ///
-    /// Returns the signal. New evidence always resets the run, and starting a different subtask
-    /// starts a fresh one.
-    pub fn observe(&mut self, summary: Option<&str>, evidence: usize) -> Stagnation {
-        let Some(summary) = summary else {
+    /// Returns the signal. A changed observation count always resets the run, and a different
+    /// round starts a fresh one.
+    pub fn observe(&mut self, round: Option<&str>, observations: usize) -> Stagnation {
+        let Some(round) = round else {
             self.reset();
             return Stagnation::Progressing;
         };
-        let normalised = normalise(summary);
-        if evidence > self.last_evidence {
-            self.last_summary = Some(normalised);
-            self.last_evidence = evidence;
+        // Any movement in the observation count is not a repeat: a rise is new information (the
+        // honest-retry arm), and a drop is a fresh window (a new user ask resets the ledger's
+        // count). Either way the run restarts, so a new turn cannot inherit the old count.
+        if observations != self.last_observations {
+            self.last_round = Some(round.to_string());
+            self.last_observations = observations;
             self.repeats = 1;
             return Stagnation::Progressing;
         }
-        if self.last_summary.as_deref() == Some(normalised.as_str()) {
+        if self.last_round.as_deref() == Some(round) {
             self.repeats += 1;
         } else {
-            self.last_summary = Some(normalised);
+            self.last_round = Some(round.to_string());
             self.repeats = 1;
         }
-        self.last_evidence = evidence;
         if self.repeats >= STAGNATION_REPEATS {
             Stagnation::Repeating
         } else {
@@ -489,36 +636,9 @@ impl StagnationDetector {
     }
 
     fn reset(&mut self) {
-        self.last_summary = None;
+        self.last_round = None;
         self.repeats = 0;
     }
-}
-
-/// Normalise a subtask summary for repeat comparison: collapse whitespace, trim, and lowercase.
-///
-/// Case and spacing are not differences — "Fix the parser" and "fix  the parser" are the same work
-/// being proposed twice, which is exactly the loop §6 is about.
-#[must_use]
-pub fn normalise(summary: &str) -> String {
-    summary
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-/// Count the evidence nodes (§6's "new observation/artifact") in a graph.
-#[must_use]
-pub fn evidence_count(graph: &store::Graph) -> usize {
-    graph
-        .nodes()
-        .filter(|n| {
-            matches!(
-                n.kind,
-                store::NodeKind::Observation | store::NodeKind::Artifact
-            )
-        })
-        .count()
 }
 
 /// The sorted ids of goals that are not [`NodeState::Done`] — the fingerprint the
@@ -534,38 +654,6 @@ pub fn open_goal_fingerprint(graph: &store::Graph) -> Vec<String> {
     open
 }
 
-/// The summary of the subtask currently in hand, for the §6 detector.
-///
-/// A `running` subtask wins; failing that the first open subtask is the work in hand. Its
-/// `summary` field is used when present, else `content` (the `TodoWrite` mirror writes that), so a
-/// graph built by either writer feeds the same detector.
-#[must_use]
-pub fn current_subtask_summary(graph: &store::Graph) -> Option<String> {
-    let pick = |want: Option<store::NodeState>| {
-        graph
-            .nodes()
-            .find(|n| {
-                n.kind == store::NodeKind::Subtask
-                    && match want {
-                        Some(state) => graph.state(&n.id) == Some(state),
-                        None => !matches!(
-                            graph.state(&n.id),
-                            Some(store::NodeState::Done)
-                                | Some(store::NodeState::Exhausted)
-                                | Some(store::NodeState::Blocked)
-                        ),
-                    }
-            })
-            .cloned()
-    };
-    let node = pick(Some(store::NodeState::Running)).or_else(|| pick(None))?;
-    node.fields
-        .get("summary")
-        .or_else(|| node.fields.get("content"))
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string)
-}
-
 /// The loop's one-call gate: settings, debounce, quiet-check, guards, stagnation, and the split,
 /// folded into a single [`Decision`] per evaluation.
 ///
@@ -574,13 +662,47 @@ pub fn current_subtask_summary(graph: &store::Graph) -> Option<String> {
 #[derive(Debug)]
 pub struct PlanGate {
     settings: PlannerSettings,
+    /// #606: the operator's switch. The detector runs regardless (one comparison per turn), but
+    /// when this is off its signal reaches [`decide`] as [`Stagnation::Progressing`], so an install
+    /// that sets nothing behaves exactly as it did before #606.
+    stagnation_settings: StagnationSettings,
     debounce: Debounce,
     detector: StagnationDetector,
+    /// The turn's progress-ledger observable, set by the loop each turn before [`Self::evaluate`].
+    /// Defaults to "no round completed an action", which the detector reads as *no observation* —
+    /// the right answer for a loop that has not acted yet.
+    evidence: ActionEvidence,
     fingerprint: Vec<String>,
     /// Whether a worker turn is in flight. The loop sets it, so the quiet-check can tell "nothing
     /// changed and work is already running" from "nothing changed and work is idle".
     in_flight: bool,
     stagnation: Stagnation,
+    /// Mechanism B (#606 §4.2): the **caller-declared** run budget and the clock origin it is
+    /// measured from — the two halves of "fraction of the declared budget consumed". Held as a
+    /// pair because neither means anything alone: a budget with no origin has no numerator, and an
+    /// origin with no budget has no denominator. `None` on either means no signal, so a run that
+    /// declared nothing is untouched.
+    ///
+    /// They live on the gate rather than being threaded through [`Self::evaluate`] because the
+    /// loop is the caller that owns both, and passing them per evaluation would make the budget a
+    /// property of one call instead of of the run.
+    budget: Option<Duration>,
+    started: Option<Instant>,
+    /// Mechanism B: the graph's evidence count as of the last deliver evaluation, so "no new
+    /// evidence in the recent window" is a comparison against the previous turn rather than a
+    /// guess. §4.2's counter-example 2 (`mteb-leaderboard`: 154 steps, evidence rising) is what
+    /// this field exists to keep silent.
+    last_evidence: usize,
+    /// Mechanism B: whether the **previous** model call was answered. `false` after a call that
+    /// failed in the transport, because §4.2's counter-example 4 is a dead provider: the run is not
+    /// stuck because the plan is wrong, and spending a re-plan to learn nothing is exactly what the
+    /// 15 `HTTP 500` and 4 no-response trials show. The loop sets it, so this stays a fact about the
+    /// wire rather than a guess.
+    provider_answering: bool,
+    /// Mechanism B: whether this run has already been forced to the deliverable. §4.2 allows ONE,
+    /// and it is a per-run latch rather than a per-turn one: a steer repeated every turn is a
+    /// command, not a correction, and the model would stop acting on it.
+    delivered: bool,
     /// The graph's change signature at the last evaluation, so a write is noted only when the graph
     /// actually moved. Without this the debounce would restart on every loop iteration and never
     /// fall due.
@@ -604,17 +726,45 @@ fn change_signature(graph: &store::Graph) -> (usize, usize, usize, u64) {
 
 impl PlanGate {
     /// An armed gate. The caller has usually resolved `settings` from the environment.
+    ///
+    /// #606's switch is read from the environment here rather than added as a parameter: the gate is
+    /// constructed at seven test sites and in two `Agent` builders, and threading a second struct
+    /// through all of them to reach a flag whose only production source IS the environment would be
+    /// churn. [`Self::with_stagnation_settings`] is the seam a test uses instead.
     #[must_use]
     pub fn new(settings: PlannerSettings) -> Self {
         Self {
             settings,
+            stagnation_settings: StagnationSettings::from_env(),
             debounce: Debounce::new(DEBOUNCE),
             detector: StagnationDetector::new(),
+            evidence: ActionEvidence::default(),
             fingerprint: Vec::new(),
             in_flight: false,
             stagnation: Stagnation::Progressing,
+            // Mechanism B: nothing declared and nothing observed, so a gate built and never armed
+            // by the loop has no budget, no origin, and a provider that has not failed — which is
+            // exactly the pre-#606 state.
+            budget: None,
+            started: None,
+            last_evidence: 0,
+            provider_answering: true,
+            delivered: false,
             signature: None,
         }
+    }
+
+    /// Set #606's switch without touching the process environment, for tests.
+    #[must_use]
+    pub fn with_stagnation_settings(mut self, settings: StagnationSettings) -> Self {
+        self.stagnation_settings = settings;
+        self
+    }
+
+    /// Whether the loop acts on a stagnation signal at all (#606).
+    #[must_use]
+    pub fn stagnation_enabled(&self) -> bool {
+        self.stagnation_settings.stagnation
     }
 
     /// Whether the planner is switched on at all.
@@ -664,10 +814,104 @@ impl PlanGate {
         self.in_flight = in_flight;
     }
 
+    /// Set this turn's progress-ledger observable (#606).
+    ///
+    /// The loop calls this once per turn, before [`Self::evaluate`], from
+    /// [`crate::progress_ledger::action_evidence`] over the live transcript. Passing the value in
+    /// rather than having the gate reach for a transcript keeps this module pure (it names no
+    /// `Message`) and keeps the two readers of that transcript identical, since it is the same
+    /// function the ledger renders from.
+    pub(crate) fn set_evidence(&mut self, evidence: ActionEvidence) {
+        self.evidence = evidence;
+    }
+
     /// The last §6 signal this gate observed.
     #[must_use]
     pub fn stagnation(&self) -> Stagnation {
         self.stagnation
+    }
+
+    /// Declare this **run's** wall-clock budget and the instant it started, resetting the run's
+    /// Mechanism-B state (#606 §4.2). Called once at the top of the loop.
+    ///
+    /// `started` is supplied by the caller because the loop owns no clock of its own — that absence
+    /// is §4.2's whole point ("nothing inside Jack could have known it was near the ceiling"). The
+    /// CLI hands the instant it starts the run at, so the fraction is measured against the
+    /// operator's own ceiling rather than a number this module invented.
+    ///
+    /// `None` is the shipped default and means **no signal**: `budget_pressure` is then `false`
+    /// whatever the elapsed time, so an undeclared run is byte-identical to pre-#606. The latch and
+    /// the evidence baseline are reset here rather than in `new` because one `Agent` serves several
+    /// runs (each user turn), and a deliver fired in one turn must not suppress the next one.
+    pub fn begin_run(&mut self, budget: Option<Duration>, started: Instant) {
+        self.budget = budget;
+        self.started = Some(started);
+        // Zero, not the previous run's count: the evidence count is cumulative over *this* run's
+        // transcript, so a fresh run has no previous evaluation to compare against. Carrying the
+        // old value would make a short run look like it had produced nothing new until it exceeded
+        // the previous run's total.
+        self.last_evidence = 0;
+        self.provider_answering = true;
+        self.delivered = false;
+    }
+
+    /// Record whether the **previous** model call was answered (#606 §4.2 counter-example 4).
+    ///
+    /// The loop sets `false` after a call whose failure was a transport fault. A dead provider is
+    /// not a wrong plan: the 15 `HTTP 500` and 4 no-response trials are this case, and firing a
+    /// re-plan into them spends a turn to learn nothing.
+    pub fn set_provider_answering(&mut self, answering: bool) {
+        self.provider_answering = answering;
+    }
+
+    /// Take this run's **one** forced-deliverable step (#606 §4.2), if it is due.
+    ///
+    /// Returns `true` exactly once per run: the first evaluation at which the declared budget is
+    /// past [`BUDGET_FIRE_FRACTION`] with no fresh observation and an answering provider. The
+    /// latch is what makes it a correction rather than a repeated command — a steer fired every
+    /// turn is one the model stops reading.
+    ///
+    /// `now` is injected, exactly as [`Self::evaluate`]'s is, so the budget axis is testable
+    /// without waiting out a real ceiling.
+    pub fn take_deliver(&mut self, now: Instant) -> bool {
+        if self.delivered {
+            return false;
+        }
+        // "No new evidence in the recent window" is measured against the previous turn's count, so
+        // a task making real progress at 2/3 of its budget (the `mteb-leaderboard` shape) stays
+        // silent rather than being interrupted.
+        let observations = self.evidence.distinct_observations;
+        let rose = observations > self.last_evidence;
+        self.last_evidence = observations;
+        let Some(started) = self.started else {
+            return false;
+        };
+        let due = deliver_due(
+            now.saturating_duration_since(started),
+            self.budget,
+            rose,
+            self.provider_answering,
+        );
+        if due {
+            self.delivered = true;
+        }
+        due
+    }
+
+    /// Mechanism B's decision for one turn, **without** a graph (#606 §4.2).
+    ///
+    /// [`Self::evaluate`] is the frontier's decision point and requires a `&Graph`; but Mechanism B
+    /// must fire on precisely the runs that stopped moving the graph, so routing it through
+    /// `evaluate` would switch it off on the default path — the defect this seam exists to fix.
+    /// Both entry points consume the same [`Self::take_deliver`] latch, so a steer folded in here
+    /// can never be repeated by a later `evaluate`.
+    #[must_use]
+    pub fn evaluate_deliver(&mut self, now: Instant) -> Decision {
+        if self.take_deliver(now) {
+            Decision::Deliver
+        } else {
+            Decision::Skip
+        }
     }
 
     /// Evaluate once. `now` is injected so the debounce is testable without sleeping.
@@ -675,6 +919,11 @@ impl PlanGate {
     /// Returns the [`Decision`] the loop acts on. A disabled, still-settling, guarded or no-op
     /// evaluation is [`Decision::Skip`] — and the detector is only advanced on a real evaluation,
     /// so a debounced burst cannot inflate the repeat count.
+    ///
+    /// #606: the detector always advances (one comparison per turn), but the signal it produces
+    /// reaches [`decide`] only when [`StagnationSettings::stagnation`] is on. So the record of what
+    /// the run was doing stays visible to an operator and to [`Self::stagnation`] even with the
+    /// switch off, while the *decision* is byte-identical to pre-#606 when nothing is set.
     pub fn evaluate(
         &mut self,
         graph: &store::Graph,
@@ -714,28 +963,54 @@ impl PlanGate {
         self.fingerprint = after;
         let previous = self.stagnation;
         self.stagnation = self.detector.observe(
-            current_subtask_summary(graph).as_deref(),
-            evidence_count(graph),
+            self.evidence.last_round.as_deref(),
+            self.evidence.distinct_observations,
         );
         // The transition, not the state: `Repeating` persists over every later evaluation with no
         // new evidence, and an event per evaluation would make the count a function of loop length.
+        // Read from the RAW signal, not the gated one: #612 wants a stagnation reported even when
+        // `JACK_STAGNATION` is off and no decision acts on it, which is exactly how an operator
+        // sees the signal exists before turning it on.
         let stagnation_raised =
             self.stagnation == Stagnation::Repeating && previous != Stagnation::Repeating;
+        // #606: the switch decides whether the signal REACHES a decision. Off ⇒ `Progressing`, so
+        // `decide` falls through to the frontier exactly as it did before #606.
+        let signal = if self.stagnation_settings.stagnation {
+            self.stagnation
+        } else {
+            Stagnation::Progressing
+        };
+        // Mechanism B is consulted BEFORE the frontier: a run nearly out of clock must produce its
+        // deliverable rather than spend its last inference re-planning a frontier it will not have
+        // time to work through. `take_deliver` carries the once-per-run latch and the "no fresh
+        // evidence / provider answering / budget declared" clauses, so this is one call, not four.
+        //
+        // Reported as an `Evaluation` like every other answer rather than an early `Decision`
+        // (#612 keeps ONE reporting shape): a `Deliver` commits no planner inference, so it
+        // carries no trigger — the same reason `Skip` and `Collapse` do not.
+        if self.take_deliver(now) {
+            return Evaluation {
+                decision: Decision::Deliver,
+                trigger: None,
+                ready: 0,
+                stalled: 0,
+                // Not a §6 event: the forced deliverable is reporting's `Trigger`-less sibling,
+                // and claiming a stagnation transition here would fire the #612 line for a
+                // signal that did not raise.
+                stagnation_raised: false,
+            };
+        }
         let frontier = Frontier::of(graph);
-        let decision = decide(
-            self.settings.planner,
-            guards,
-            quiet,
-            &frontier,
-            self.stagnation,
-        );
+        let decision = decide(self.settings.planner, guards, quiet, &frontier, signal);
         Evaluation {
             decision,
             // Only a committed inference has a trigger. `decide` returns `Skip` before consulting
             // stagnation, so `trigger_for` must not run unconditionally: reporting `stagnation`
-            // for a skipped evaluation would claim a spend that never happened.
+            // for a skipped evaluation would claim a spend that never happened. The GATED signal
+            // is what attributes the spend — naming `stagnation` here when the switch was off
+            // would credit the frontier's branch to a signal that never reached the decision.
             trigger: (decision == Decision::Planner)
-                .then(|| trigger_for(&frontier, self.stagnation))
+                .then(|| trigger_for(&frontier, signal))
                 .flatten(),
             ready: frontier.ready_total(),
             stalled: frontier.stalled,
@@ -869,11 +1144,18 @@ mod tests {
     }
 
     #[test]
-    fn a_repeating_summary_reports_the_stagnation_trigger() {
-        // One open subtask with no evidence: the SAME summary is observed once per evaluation and
-        // the evidence count never rises, so the §6 detector reaches `Repeating` on the third.
+    fn a_repeating_action_reports_the_stagnation_trigger() {
+        // #606: the ruler is the newest completed ROUND (its `(name, args)`), not the subtask
+        // summary text. A gate that never receives evidence has `last_round: None`, which reads as
+        // *no observation* (§4.1 counter-example 2), so it can never reach `Repeating` — the
+        // evidence below is what makes this a repeat rather than an absence.
         let graph = goal_with(&["a"], &[]);
-        let mut gate = armed_gate();
+        let mut gate =
+            armed_gate().with_stagnation_settings(StagnationSettings { stagnation: true });
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let mut last = None;
         for _ in 0..STAGNATION_REPEATS {
             last = Some(evaluate_once(&mut gate, &graph));
@@ -883,7 +1165,7 @@ mod tests {
         assert_eq!(
             evaluation.trigger,
             Some(Trigger::Stagnation),
-            "a repeating summary forces the inference and names itself as the trigger"
+            "a repeating action forces the inference and names itself as the trigger"
         );
         assert!(evaluation.stagnation_raised);
     }
@@ -891,7 +1173,14 @@ mod tests {
     #[test]
     fn the_stagnation_transition_is_reported_once_not_every_evaluation() {
         let graph = goal_with(&["a"], &[]);
-        let mut gate = armed_gate();
+        // #606: the switch is ON so the signal reaches `decide` at all, and the same round is fed
+        // every evaluation so the detector has a repeat to find.
+        let mut gate =
+            armed_gate().with_stagnation_settings(StagnationSettings { stagnation: true });
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let mut raised = Vec::new();
         for _ in 0..(STAGNATION_REPEATS + 2) {
             raised.push(evaluate_once(&mut gate, &graph).stagnation_raised);
@@ -1127,85 +1416,117 @@ mod tests {
         assert!(Frontier::of(&graph).ready_by_goal.is_empty());
     }
 
-    /// §6's criterion: a ≥3-repeat with no new observation forces a re-plan.
+    /// §6's criterion on the **action ruler** (§4.1), the positive arm: a round re-issued verbatim
+    /// for [`STAGNATION_REPEATS`] rounds with no new distinct observation between raises
+    /// `Repeating`.
+    ///
+    /// The identity is the progress ledger's round, not the subtask summary text — this is the
+    /// substitution #606 makes, and the reason a loop that rewords its todo while re-running the
+    /// same command (§4.1 counter-example 3) is now visible.
     #[test]
-    fn three_repeats_with_no_new_observation_raise_stagnation() {
+    fn three_identical_rounds_with_no_new_observation_raise_stagnation() {
         let mut detector = StagnationDetector::new();
-        // One observation arrives, then the same summary three times with no new evidence.
-        assert_eq!(
-            detector.observe(Some("fix the parser"), 0),
-            Stagnation::Progressing
-        );
-        assert_eq!(
-            detector.observe(Some("fix the parser"), 0),
-            Stagnation::Progressing
-        );
-        assert_eq!(
-            detector.observe(Some("fix the parser"), 0),
-            Stagnation::Repeating
-        );
+        let round = "Bash cargo test --all";
+        // One observation exists and never rises: the same round, the same answer back.
+        assert_eq!(detector.observe(Some(round), 1), Stagnation::Progressing);
+        assert_eq!(detector.observe(Some(round), 1), Stagnation::Progressing);
+        assert_eq!(detector.observe(Some(round), 1), Stagnation::Repeating);
         assert_eq!(detector.repeats(), STAGNATION_REPEATS);
     }
 
-    /// Normalisation is part of the predicate: case and spacing are not differences.
+    /// Negative (a): the same round replayed but with a NEW distinct observation between is
+    /// progress, not a loop — the model learned something it did not know, so the run restarts.
+    /// This must hold for **any** count, which is why the rise is what resets rather than a
+    /// threshold on it.
     #[test]
-    fn repeats_are_matched_after_normalisation() {
+    fn a_new_distinct_observation_between_identical_rounds_stays_progressing() {
         let mut detector = StagnationDetector::new();
-        detector.observe(Some("Fix  the Parser"), 0);
-        detector.observe(Some("fix the parser"), 0);
-        assert_eq!(
-            detector.observe(Some("FIX THE PARSER "), 0),
-            Stagnation::Repeating
-        );
-        assert_eq!(normalise("  Fix  the\tparser \n"), "fix the parser");
+        let round = "Bash cargo test --all";
+        for observations in 1..=(STAGNATION_REPEATS + 3) {
+            assert_eq!(
+                detector.observe(Some(round), observations),
+                Stagnation::Progressing,
+                "observation {observations} rose, so the run restarts"
+            );
+        }
     }
 
-    /// A new observation resets the run, so an honest retry is not punished.
+    /// Negative (b): an honest retry after an infrastructure fault replays the same round, but the
+    /// result finally differs — a new distinct observation — so it never stagnates. This is §4.1's
+    /// counter-example 1, the 15 `HTTP 500` trials, and the arm §6.1 found unrepresentable when the
+    /// evidence counter was the graph's node count (permanently 0 on the default path).
     #[test]
-    fn new_evidence_resets_the_repeat_run() {
+    fn an_honest_retry_after_a_provider_fault_never_stagnates() {
         let mut detector = StagnationDetector::new();
-        detector.observe(Some("fix the parser"), 0);
-        detector.observe(Some("fix the parser"), 0);
+        let round = "Bash cargo build";
+        // The first attempt fails with the provider fault; each retry returns a different answer.
+        for observations in 1..=(STAGNATION_REPEATS + 2) {
+            assert_eq!(
+                detector.observe(Some(round), observations),
+                Stagnation::Progressing,
+                "the retry returned a new result, so the count rose"
+            );
+        }
+    }
+
+    /// Negative (c): fewer repeats than the threshold stay silent.
+    #[test]
+    fn fewer_than_the_threshold_never_stagnates() {
+        let mut detector = StagnationDetector::new();
+        detector.observe(Some("Bash git status"), 0);
         assert_eq!(
-            detector.observe(Some("fix the parser"), 1),
+            detector.observe(Some("Bash git status"), 0),
             Stagnation::Progressing
         );
-        assert_eq!(detector.repeats(), 1);
-    }
-
-    /// Different work is not the same work repeated.
-    #[test]
-    fn a_changed_summary_starts_a_fresh_run() {
-        let mut detector = StagnationDetector::new();
-        detector.observe(Some("fix the parser"), 0);
-        detector.observe(Some("fix the parser"), 0);
-        assert_eq!(
-            detector.observe(Some("fix the lexer"), 0),
-            Stagnation::Progressing
+        assert!(
+            detector.repeats() < STAGNATION_REPEATS,
+            "two runs is below the threshold"
         );
-        assert_eq!(detector.repeats(), 1);
     }
 
-    /// No active subtask clears the detector.
+    /// Negative (d): no round completed an action clears the run. This is the `compile-compcert`
+    /// shape (§4.1 counter-example 2) — one 2400 s command in flight, nothing to repeat — and it
+    /// must read as *no observation*, never as a repeat of the round before it.
     #[test]
-    fn no_active_subtask_clears_the_run() {
+    fn no_completed_round_clears_the_run() {
         let mut detector = StagnationDetector::new();
-        detector.observe(Some("fix the parser"), 0);
-        detector.observe(Some("fix the parser"), 0);
+        detector.observe(Some("Bash make"), 0);
+        detector.observe(Some("Bash make"), 0);
         assert_eq!(detector.observe(None, 0), Stagnation::Progressing);
         assert_eq!(detector.repeats(), 0);
     }
 
-    /// The evidence count is the observation + artifact nodes the detector compares against.
+    /// Two genuinely different rounds are not one round repeated — the reverse direction of §4.1
+    /// counter-example 3, and why the observable is `(name, args)` rather than the summary.
     #[test]
-    fn the_evidence_count_reads_observations_and_artifacts() {
-        let graph = build(&[
-            node("g", store::NodeKind::Goal),
-            node("s", store::NodeKind::Subtask),
-            node("o", store::NodeKind::Observation),
-            node("a", store::NodeKind::Artifact),
-        ]);
-        assert_eq!(evidence_count(&graph), 2);
+    fn a_different_round_starts_a_fresh_run() {
+        let mut detector = StagnationDetector::new();
+        detector.observe(Some("Bash cargo test"), 0);
+        detector.observe(Some("Bash cargo test"), 0);
+        assert_eq!(
+            detector.observe(Some("Bash cargo build"), 0),
+            Stagnation::Progressing
+        );
+        assert_eq!(detector.repeats(), 1);
+    }
+
+    /// #606: the switch is **OFF** when nothing is set, on every falsy spelling, so an install that
+    /// configures nothing behaves exactly as it did before.
+    #[test]
+    fn the_stagnation_switch_is_off_when_nothing_is_set() {
+        assert!(!StagnationSettings::install_default().stagnation);
+        assert!(
+            !StagnationSettings::from_get(|_| None).stagnation,
+            "unset must be OFF, not ON"
+        );
+        for value in ["0", "false", "no", "off", "disabled", "", "  "] {
+            let settings = StagnationSettings::from_get(|_| Some(value.to_string()));
+            assert!(!settings.stagnation, "{value:?} must read as off");
+        }
+        for value in ["1", "true", "yes", "on"] {
+            let settings = StagnationSettings::from_get(|_| Some(value.to_string()));
+            assert!(settings.stagnation, "{value:?} must read as on");
+        }
     }
 
     /// A disabled planner never claims a split it will not act on.
@@ -1462,8 +1783,8 @@ mod tests {
 
     /// #611 regression: trigger 3 (§6) must survive the quiet-check on an unchanged fingerprint.
     ///
-    /// The repeating summary is the *defining* case of "nothing new": no evidence is added, so the
-    /// open-goal fingerprint never moves. That must still reach `Planner`, not `Skip`.
+    /// The repeating round is the *defining* case of "nothing new": no distinct observation is
+    /// added, so the open-goal fingerprint never moves. That must still reach `Planner`, not `Skip`.
     ///
     /// **Scope, measured.** This drives `evaluate` with an explicit `note_write` before each call,
     /// so it pins what the gate does *given an evaluation*. It does NOT prove the loop ever reaches
@@ -1479,10 +1800,17 @@ mod tests {
             edge("g", "s", store::EdgeKind::Spawns),
             state("s", store::NodeState::Running),
         ]);
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        // #606: the signal is gated, so this test must switch it on explicitly — the gate's default
+        // is OFF. That is the point of the sibling test below.
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
+        // The same round, the same distinct-observation count: the loop is re-running one action.
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let t0 = Instant::now();
         gate.note_write(t0);
-        // Three evaluations of the SAME summary with a constant evidence count reach `Repeating`.
         let mut seen = Vec::new();
         for n in 1..=STAGNATION_REPEATS {
             let at = t0 + DEBOUNCE * n as u32;
@@ -1492,12 +1820,51 @@ mod tests {
         assert_eq!(
             gate.stagnation(),
             Stagnation::Repeating,
-            "three identical summaries with no new evidence stagnate"
+            "three identical rounds with no new observation stagnate"
         );
         assert_eq!(
             seen.last().copied(),
             Some(Decision::Planner),
-            "a repeating summary must re-plan, not repeat the worker turn"
+            "a repeating round must re-plan, not repeat the worker turn"
+        );
+    }
+
+    /// #606: with the switch at its **default (OFF)**, the same three identical rounds produce the
+    /// same `stagnation` record but do NOT reach the decision — the loop behaves exactly as it did
+    /// before #606. This is the "unset env changes nothing" arm, at the gate rather than at the
+    /// parser.
+    #[test]
+    fn the_default_off_switch_records_stagnation_without_acting_on_it() {
+        let graph = build(&[
+            node("g", store::NodeKind::Goal),
+            node("s", store::NodeKind::Subtask),
+            edge("g", "s", store::EdgeKind::Spawns),
+            state("s", store::NodeState::Running),
+        ]);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings::install_default());
+        assert!(!gate.stagnation_enabled(), "unset must be OFF");
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        let t0 = Instant::now();
+        gate.note_write(t0);
+        let mut seen = Vec::new();
+        for n in 1..=STAGNATION_REPEATS {
+            let at = t0 + DEBOUNCE * n as u32;
+            gate.note_write(at);
+            seen.push(gate.evaluate(&graph, CheapGuards::default(), at + DEBOUNCE));
+        }
+        assert_eq!(
+            gate.stagnation(),
+            Stagnation::Repeating,
+            "the detector still runs, so the record is visible to an operator"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(Decision::Collapse),
+            "but the signal never reaches the decision: one running subtask collapses, as before #606"
         );
     }
 
@@ -1546,7 +1913,7 @@ mod tests {
     /// per-run `PLANNER_TURNS_MAX` bound in `agent.rs`, not the debounce, is what stops the spend.
     ///
     /// This is the regression guard for the defect the negative control found: with `note_change`
-    /// the count below is 1 and the repeating summary is never observed.
+    /// the count below is 1 and the repeating round is never observed.
     #[test]
     fn a_requested_evaluation_repeats_on_a_static_graph() {
         let graph = build(&[
@@ -1555,8 +1922,13 @@ mod tests {
             edge("g", "s", store::EdgeKind::Spawns),
             state("s", store::NodeState::Running),
         ]);
-        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        let mut gate = PlanGate::new(PlannerSettings { planner: true })
+            .with_stagnation_settings(StagnationSettings { stagnation: true });
         gate.set_in_flight(false);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
         let t0 = Instant::now();
         let mut seen = Vec::new();
         for n in 1..=STAGNATION_REPEATS {
@@ -1572,7 +1944,7 @@ mod tests {
         assert_eq!(
             seen.last().copied(),
             Some(Decision::Planner),
-            "a repeating summary on a collapsed frontier still re-plans"
+            "a repeating round on a collapsed frontier still re-plans"
         );
     }
 
@@ -1625,36 +1997,189 @@ mod tests {
         assert_eq!(open_goal_fingerprint(&closed), vec!["g1".to_string()]);
     }
 
-    /// The subtask summary reads `summary`, else `content` — so the run said by a graph built by
-    /// the `TodoWrite` mirror feeds the detector the same way.
+    /// #606 §4.2 (Mechanism B), the **positive arm**: a run past `BUDGET_FIRE_FRACTION` of a
+    /// **declared** budget, with no fresh observation and an answering provider, takes exactly ONE
+    /// forced-deliverable step — and never a second.
+    ///
+    /// The first `take_deliver` is spent establishing the evidence baseline: `last_evidence` starts
+    /// at 0, so the first observation legitimately reads as a rise. That is the `mteb-leaderboard`
+    /// clause working (counter-example 2), not a defect, so the test asserts it explicitly rather
+    /// than stepping around it.
     #[test]
-    fn the_current_subtask_summary_reads_either_field() {
-        let graph = build(&[
-            node("g", store::NodeKind::Goal),
-            node("s", store::NodeKind::Subtask),
-            edge("g", "s", store::EdgeKind::Spawns),
-            state("s", store::NodeState::Running),
-        ]);
-        // The test helper writes `{"summary": id}`.
-        assert_eq!(current_subtask_summary(&graph), Some("s".to_string()));
+    fn a_run_past_two_thirds_of_a_declared_budget_delivers_exactly_once() {
+        let t0 = Instant::now();
+        let budget = Duration::from_secs(900);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(budget), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
 
-        let mut mirror = store::Graph::default();
-        mirror
-            .apply(&store::Event::Node {
-                id: "t".to_string(),
-                kind: store::NodeKind::Subtask,
-                ts: 1,
-                fields: json!({"content": "fix the parser"}),
-            })
-            .expect("apply");
-        assert_eq!(
-            current_subtask_summary(&mirror),
-            Some("fix the parser".to_string())
+        // Well inside the budget, the first observation is a legitimate rise → no signal.
+        assert!(
+            !gate.take_deliver(t0 + Duration::from_secs(100)),
+            "an early fresh observation is progress, not a stall"
         );
-        assert_eq!(
-            current_subtask_summary(&store::Graph::default()),
-            None,
-            "no subtask, no summary"
+        // Past 2/3 (600 s) with the count flat and the provider answering → the ONE deliver.
+        assert!(
+            gate.take_deliver(t0 + Duration::from_secs(700)),
+            "past two-thirds with no new evidence must force the deliverable"
+        );
+        // The latch holds: a steer every turn would be a command the model learns to ignore.
+        assert!(
+            !gate.take_deliver(t0 + Duration::from_secs(800)),
+            "the forced step is one per run, not one per turn"
+        );
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(890)));
+    }
+
+    /// Negative (a): **no budget declared** is no signal, whatever the elapsed time. `None` is the
+    /// shipped default, so this is the arm that keeps the mechanism off for every run that did not
+    /// pass `--timeout` — "unset is OFF", the same discipline the stagnation switch uses.
+    #[test]
+    fn an_undeclared_budget_never_delivers() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(None, t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        for secs in [700u64, 5_000, 100_000] {
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(secs)),
+                "no declared budget means no fraction, so no signal at {secs}s"
+            );
+        }
+        // A zero budget is the same statement spelled numerically, and must not divide by zero.
+        gate.begin_run(Some(Duration::ZERO), t0);
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(700)));
+    }
+
+    /// Negative (b): a task making **real progress** at a third of its budget must not be cut off.
+    /// The evidence count rising every turn is the `mteb-leaderboard` shape (154 steps, still
+    /// working), and it stays silent at any fraction — including past 2/3.
+    #[test]
+    fn rising_evidence_never_delivers_even_past_two_thirds() {
+        let t0 = Instant::now();
+        let budget = Duration::from_secs(900);
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(budget), t0);
+        // A third of the budget: nothing is near exhaustion anyway.
+        for (n, observations) in (1..=6).enumerate() {
+            gate.set_evidence(ActionEvidence {
+                last_round: Some(format!("Bash step {n}")),
+                distinct_observations: observations,
+            });
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(300)),
+                "progress at 1/3 of the budget must never be interrupted"
+            );
+        }
+        // And the same, past the fire fraction: a rise is still a rise wherever it lands.
+        for observations in 7..=10 {
+            gate.set_evidence(ActionEvidence {
+                last_round: Some(format!("Bash step {observations}")),
+                distinct_observations: observations,
+            });
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(700)),
+                "a rising count past 2/3 is still progress, not a stall"
+            );
+        }
+    }
+
+    /// Negative (c): a **dead provider** is not a wrong plan. Past the fire fraction with flat
+    /// evidence, a call that failed in the transport must still produce no steer — the run has
+    /// nothing to deliver from and no one to deliver to (the `HTTP 500` / no-response trials).
+    ///
+    /// **Scope, stated rather than implied.** This is a property of the rule, driven here through
+    /// the gate's public setters. On today's live path a transport failure ends the run — every
+    /// error arm in `Agent::run_with_inner` returns `Err` rather than continuing the loop — so the
+    /// loop cannot currently reach a next-turn evaluation with `provider_answering == false`. The
+    /// clause is kept because it is what makes the rule correct *if* a retry seam ever continues
+    /// the loop, and pinning it here keeps that from silently regressing. It is not evidence that a
+    /// live transport failure suppresses a steer, because today there is no steer to suppress.
+    #[test]
+    fn a_dead_provider_never_delivers() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(Duration::from_secs(900)), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        // Establish the baseline, then kill the wire.
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        gate.set_provider_answering(false);
+        for secs in [700u64, 800, 899] {
+            assert!(
+                !gate.take_deliver(t0 + Duration::from_secs(secs)),
+                "a provider that is not answering must not buy a steer at {secs}s"
+            );
+        }
+        // The wire comes back: the same run now delivers, so the negative was the wire, not the
+        // clock — this is what stops the test passing for the wrong reason.
+        gate.set_provider_answering(true);
+        assert!(
+            gate.take_deliver(t0 + Duration::from_secs(890)),
+            "once the provider answers again, the due step fires"
+        );
+    }
+
+    /// The four-clause rule stated as the pure predicate it is, so each clause is pinned
+    /// independently of the gate. `deliver_due` spends no planner inference and needs no graph.
+    #[test]
+    fn deliver_due_requires_all_four_clauses() {
+        let budget = Some(Duration::from_secs(900));
+        let past = Duration::from_secs(700);
+        let early = Duration::from_secs(300);
+        assert!(deliver_due(past, budget, false, true), "all four hold");
+        assert!(!deliver_due(past, budget, true, true), "evidence rose");
+        assert!(!deliver_due(past, budget, false, false), "provider dead");
+        assert!(!deliver_due(early, budget, false, true), "before 2/3");
+        assert!(
+            !deliver_due(past, None, false, true),
+            "no declared budget is no signal"
+        );
+        // The boundary itself is inclusive: exactly 2/3 fires.
+        assert!(deliver_due(Duration::from_secs(600), budget, false, true));
+        assert!(!deliver_due(Duration::from_secs(599), budget, false, true));
+    }
+
+    /// A new run resets the latch and the evidence baseline. One `Agent` serves several user turns;
+    /// a deliver fired in one must not suppress the next, and the previous turn's observation count
+    /// must not make a short new run look stagnant before it has done anything.
+    #[test]
+    fn begin_run_resets_the_latch_and_the_evidence_baseline() {
+        let t0 = Instant::now();
+        let mut gate = PlanGate::new(PlannerSettings { planner: true });
+        gate.begin_run(Some(Duration::from_secs(900)), t0);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 5,
+        });
+        gate.take_deliver(t0 + Duration::from_secs(100));
+        assert!(gate.take_deliver(t0 + Duration::from_secs(700)), "fired");
+        assert!(!gate.take_deliver(t0 + Duration::from_secs(750)), "latched");
+
+        // A second run starts: fresh latch, fresh clock, fresh baseline.
+        let t1 = t0 + Duration::from_secs(1_000);
+        gate.begin_run(Some(Duration::from_secs(900)), t1);
+        gate.set_evidence(ActionEvidence {
+            last_round: Some("Bash cargo test".to_string()),
+            distinct_observations: 1,
+        });
+        assert!(
+            !gate.take_deliver(t1 + Duration::from_secs(100)),
+            "the new run's first observation is a rise against a baseline of 0, not the old run's 5"
+        );
+        assert!(
+            gate.take_deliver(t1 + Duration::from_secs(700)),
+            "the latch was reset, so the new run can deliver its own once"
         );
     }
 }

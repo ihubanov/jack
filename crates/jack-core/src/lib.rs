@@ -130,7 +130,8 @@ mod read_budget;
 // #339: the per-turn read ledger — the record of ranges read this turn that survives the fold.
 mod read_ledger;
 // #434 cause 2: the per-turn progress ledger — the commands and writes this turn already ran,
-// surviving the same fold.
+// surviving the same fold. #606's stagnation detector folds the same `ActionEvidence` the ledger
+// renders, so the detector and the ledger can never disagree about what "the same action" means.
 mod progress_ledger;
 // #547: the fixed-overhead preflight — what every request carries before the conversation, summed
 // and compared against the model window BEFORE the request is sent, so an overhead that alone
