@@ -2132,12 +2132,7 @@ mod tests {
             "no declared budget is no signal"
         );
         // The boundary itself is inclusive: exactly 2/3 fires.
-        assert!(deliver_due(
-            Duration::from_secs(600),
-            budget,
-            false,
-            true
-        ));
+        assert!(deliver_due(Duration::from_secs(600), budget, false, true));
         assert!(!deliver_due(Duration::from_secs(599), budget, false, true));
     }
 
