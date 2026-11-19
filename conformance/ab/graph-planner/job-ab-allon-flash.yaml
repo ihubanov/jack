@@ -1,0 +1,34 @@
+# "all-on" arm — Flash via the API.
+# PREPARED, NOT LAUNCHED. See README.md in this directory before running:
+#   * JACK_GRAPH_PLANNER is a NO-OP (the variable does not exist in the tree or the
+#     binary). It is carried as a literal to record the intent, not because it acts.
+#   * "Stage 0 gate on" IS JACK_VERIFY_DONE_CHECK=1 — there is no separate Stage 0 switch.
+#   * Replace the mount source with the real staged binary and record its sha256.
+job_name: ab-allon-flash
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      JACK_THINKING: ""
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_GRAPH_PLANNER: "1"   # NO-OP: parsed nowhere. Kept to record intent.
+datasets:
+  - path: tasks/terminal-bench-2
+environment:
+  type: docker
+  mounts:
+    # PINNED: CI artifact for main @ 144331f7 (pipeline 10613, build job 257284).
+    # binary sha256=4a672ecc5d74e7e86913edb137cf057849593ad124026f4e5b6c317e2dfee98d
+    # tarball sha256=38fa0509dfcefd0a2c9e216e2586a500f304883cfc2f7971d883b963c308cd66 (verified OK)
+    # Staged on disk on the Mac (never /tmp). Contains #609 Stage 0 and #610 graph.
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/jack-144331f7
+      target: /usr/local/bin/jack
+      read_only: true
+n_attempts: 1
+n_concurrent_trials: 2

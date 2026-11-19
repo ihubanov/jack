@@ -1,0 +1,58 @@
+# Arm 1 of 2 — "planner-only": the branch-triggered planner split ON, the worker pool at its
+# default of one. STAGED, NOT LAUNCHED.
+#
+# LAUNCH GATE (supervisor's condition, measured, currently UNMET): jack-lane's planner telemetry
+# must merge first, so each trial records how many planner inferences fired. As of origin/main
+# a2056d98f there is no runtime planner-inference counter — `planner_inference` occurs only as a
+# test-fn name (crates/jack-cli/tests/planner_split_611.rs:286), and `inferences_fired` /
+# `planner_inferences` / `inference_count` have 0 hits on origin/main and on the 611/612/610
+# jack-dev refs. `planner_turns: AtomicU32` exists (agent.rs:1857) but its accessor is private and
+# never logged. Until that lands, a trial cannot say "N planner inferences fired", so this arm
+# would produce a pass count with no activation witness — the #604 inert-arm failure mode.
+#
+# Both switches are real and wired as of origin/main (the old "NO-OP, parsed nowhere" label is
+# false): JACK_GRAPH_PLANNER is parsed at crates/jack-core/src/planner.rs:75, default OFF, and
+# consumed via .with_planner_settings at crates/jack-cli/src/turn.rs:2406 inside async fn prepare
+# (:1712, production — turn.rs's first cfg(test) is :3939).
+#
+# Preconditions this yaml depends on, all verified:
+#   * a persisted session. Both planner arms are gated on it (turn.rs:1851, 2409) and `jack --print`
+#     IS persisted — main.rs:2217 `persist: !cli.no_session_persistence`, default on, and the TB
+#     adapter forwards no --no-session-persistence.
+#   * a binary that contains #611 wiring. The previously pinned jack-144331f7 does NOT: `git grep
+#     JACK_GRAPH_PLANNER 144331f7` = 0 files. Pin a build at or after 9372eede5 / 7e6ded7d8.
+job_name: ab-planner-only-flash
+jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
+agents:
+  - name: jack
+    import_path: "jack_agent:JackAgent"
+    model_name: "nvidia/DeepSeek-V4.1-Flash-NVFP4"
+    base_url: "http://172.30.40.9:9510"
+    model_api_format: openai_chat_completions
+    model_api_key_name: JACK_API_KEY
+    env:
+      JACK_THINKING: ""
+      JACK_VERIFY_DONE_CHECK: "1"
+      JACK_GRAPH_PLANNER: "1"
+      # Redundant (DEFAULT_WORKERS = 1, jack-graph/src/workers.rs:88) but self-documenting: this
+      # arm isolates the planner by holding the pool shut.
+      JACK_GRAPH_WORKERS: "1"
+datasets:
+  # TODO(resolved at launch): the 25-task hold-out subset. The closed ab4 arms were scored on it,
+  # but no subset selector appears in this repo's yamls and harbor is not importable here, so this
+  # stays the full dataset path rather than an invented key. The subset must be applied with
+  # whatever mechanism the closed ab4 launcher used, and the resulting task count recorded in the
+  # run row — a run whose denominator is 89 is not paired with the 25-task baseline.
+  - path: tasks/terminal-bench-2
+environment:
+  type: docker
+  mounts:
+    # TO PIN AT LAUNCH. Must contain #611. The old placeholder /tmp/jshare2/jack-<BUILD> is still
+    # forbidden (no /tmp, and a literal placeholder does not resolve under set -euo pipefail).
+    # Staged on disk under ~/Documents/jack592/binaries/ and sha256 recorded in the run row.
+    - type: bind
+      source: /Users/sniffski/Documents/jack592/binaries/jack-<BUILD-WITH-611>
+      target: /usr/local/bin/jack
+      read_only: true
+n_attempts: 1
+n_concurrent_trials: 2
