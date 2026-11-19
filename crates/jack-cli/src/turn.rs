@@ -1731,11 +1731,11 @@ async fn prepare(
     fallback_model: Option<&str>,
     resident_stats: Option<usize>,
     max_turns: Option<u32>,
-    /// `--timeout <secs>` (#606 §4.2): the run's declared wall-clock ceiling, in seconds. This is
-    /// the ONLY truthful source for that number — it is the same bound the `-p` stop monitor
-    /// enforces, so the budget the loop measures its `BUDGET_FIRE_FRACTION` against is the ceiling
-    /// the operator actually set. `None` leaves Mechanism B off, exactly as the flag being absent
-    /// leaves the stop monitor unarmed.
+    // `--timeout <secs>` (#606 §4.2): the run's declared wall-clock ceiling, in seconds. This is
+    // the ONLY truthful source for that number — it is the same bound the `-p` stop monitor
+    // enforces, so the budget the loop measures its `BUDGET_FIRE_FRACTION` against is the ceiling
+    // the operator actually set. `None` leaves Mechanism B off, exactly as the flag being absent
+    // leaves the stop monitor unarmed.
     timeout: Option<u32>,
     plugin_dirs: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
