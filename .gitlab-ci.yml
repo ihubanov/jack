@@ -122,7 +122,11 @@ default:
       # fail and then `cargo fmt` fail with "cargo-fmt is not installed" — the real cause
       # of the fmt-clippy failures. Credentials come from project CI variables, matching
       # the working claude-local pipeline.
-      if [ -n "$CI_EGRESS_PROXY_HOST" ]; then
+      # A runner with its own direct route (the fdef-mac-mini runner, where Jack CI moved off the
+      # shared KAI prod box on 2026-11-19) sets JACK_CI_DIRECT_EGRESS=1 in its config.toml
+      # `environment`. Through the proxy from that host, rustup downloads broke and the GitLab API
+      # answered `CONNECT tunnel failed, response 403` (pipeline 10699), so it must dial directly.
+      if [ -n "$CI_EGRESS_PROXY_HOST" ] && [ "${JACK_CI_DIRECT_EGRESS:-}" != "1" ]; then
         export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
         export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
       fi
@@ -156,12 +160,18 @@ default:
 .egress-proxy-env:
   before_script: &egress-proxy-env
     - |
-      if [ -z "$CI_EGRESS_PROXY_HOST" ]; then
-        echo "egress: CI_EGRESS_PROXY_HOST is unset — refusing to dial with no route" >&2
-        exit 1
+      if [ "${JACK_CI_DIRECT_EGRESS:-}" = "1" ]; then
+        # The runner declares a direct route (see `default: before_script`): no proxy at all.
+        unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+        echo "egress: direct route declared by the runner (JACK_CI_DIRECT_EGRESS=1)"
+      else
+        if [ -z "$CI_EGRESS_PROXY_HOST" ]; then
+          echo "egress: CI_EGRESS_PROXY_HOST is unset — refusing to dial with no route" >&2
+          exit 1
+        fi
+        export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
+        export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
       fi
-      export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
-      export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
       export NO_PROXY="localhost,127.0.0.1"
       export no_proxy="$NO_PROXY"
 
@@ -5289,6 +5299,13 @@ publish-route-probe:
         exit 1
       fi
       echo "publish-route-probe: GET /projects/$CI_PROJECT_ID/packages -> HTTP 200 (content-type: ${ct:-?})"
+      # A runner that declares a direct route has no proxy to discriminate: the positive arm above
+      # already proved the route this runner publishes over, and the red control below would (by
+      # design) fail on it. Say so and stop, rather than certify a proxy that is not in the path.
+      if [ "${JACK_CI_DIRECT_EGRESS:-}" = "1" ]; then
+        echo "publish-route-probe: direct-route runner (JACK_CI_DIRECT_EGRESS=1) — 200 over the direct route; proxy red control not applicable"
+        exit 0
+      fi
       # RED CONTROL — the tag's bad env: no proxy exports, the $CI_SERVER_HOST bypass restored.
       set +e
       neg=$(env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
