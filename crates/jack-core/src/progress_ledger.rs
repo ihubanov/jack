@@ -49,6 +49,52 @@ struct Action {
     steps: Vec<usize>,
 }
 
+/// What the #606 stagnation detector reads off the live transcript: the *action* ruler, at the same
+/// granularity this module already groups on.
+///
+/// The detector used to watch the subtask **summary text** and reset on a rise in the graph's
+/// evidence-node count. Both halves of that were wrong for the failure #606 measures: a loop that
+/// re-issues the same command while the model rewords its todo is invisible to a summary comparison,
+/// and the graph's evidence count is permanently 0 on the default path (no worker pool, and nothing
+/// writes an `Artifact` node at all), so an honest retry counted as a repeat. Spec
+/// `docs/spec/core/timeout-detection.md` §4.1 and §6.1.
+///
+/// So the observable is a repeated `(tool name, canonicalised arguments)` per assistant round, and
+/// the evidence counter is a quantity the live loop actually produces: the number of **distinct
+/// observations** in this turn, where one observation is `(name, args, outcome)`. It rises when the
+/// model gets information it did not have before — including when an honest retry of the *same*
+/// action finally returns a different result, which is exactly the provider-fault case the spec's
+/// §4.1 counter-example (1) names — and it stays flat when a loop re-runs the same action and gets
+/// the same answer back. See §6.1 for why the graph's evidence count could not serve this purpose.
+///
+/// Reads are excluded: they are the read ledger's business (see [`summary`]), and re-reading a file
+/// is already bounded by that separate mechanism.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ActionEvidence {
+    /// The identity of the newest completed round: every `(name, args)` it issued, in order, joined.
+    /// `None` when no round has a completed action — the `compile-compcert` shape (one 2400 s
+    /// command in flight, nothing repeated) must read as *no observation*, never as a repeat of the
+    /// round before it.
+    pub last_round: Option<String>,
+    /// Distinct `(name, args, outcome)` triples completed in this turn. Monotone within a turn; it
+    /// drops only when a new user ask starts a fresh window.
+    pub distinct_observations: usize,
+}
+
+/// One completed action in a round: what ran, whether it failed, and what came back.
+struct Completed {
+    name: String,
+    args: String,
+    failed: bool,
+    /// The result text, collapsed and bounded — the "outcome" half of an observation identity. Only
+    /// the first [`RESULT_CHARS`] characters participate, so a timing line in a long log does not by
+    /// itself make a repeat look like new evidence.
+    result: String,
+}
+
+/// How much of an action's result participates in the observation identity.
+const RESULT_CHARS: usize = 200;
+
 /// Render the progress text. Public-in-crate for the request assembler's tests.
 pub(crate) fn summary(messages: &[Message]) -> Option<String> {
     let start = jack_dynmem::live_ask_index(messages)?;
@@ -56,41 +102,20 @@ pub(crate) fn summary(messages: &[Message]) -> Option<String> {
     let results = read_ledger::result_index(turn);
     let mut actions: Vec<Action> = Vec::new();
     let mut step = 0usize;
-    for message in turn {
-        // A step is one assistant round that issued at least one tool call — the same ruler the
-        // read ledger uses, so a line in either ledger names the same step.
-        if message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
-        {
-            step += 1;
-        }
-        for block in &message.content {
-            let ContentBlock::ToolUse { id, name, input } = block else {
-                continue;
-            };
-            // A call whose result never came back has not completed; it is not evidence of an
-            // action, the same rule the read ledger applies to a failed read.
-            let Some((_, failed)) = results.get(id.as_str()) else {
-                continue;
-            };
-            // Reads are the read ledger's business — never restate them here.
-            if read_ledger::is_read_tool(name) || read_ledger::shell_read(input).is_some() {
-                continue;
-            }
-            let args = args_of(input);
+    for round in completed_rounds(turn, &results) {
+        step += 1;
+        for done in round.completed {
             if let Some(action) = actions
                 .iter_mut()
-                .find(|action| action.name.as_str() == name.as_str() && action.args == args)
+                .find(|action| action.name == done.name && action.args == done.args)
             {
                 action.steps.push(step);
-                action.failed |= *failed;
+                action.failed |= done.failed;
             } else {
                 actions.push(Action {
-                    name: name.clone(),
-                    args,
-                    failed: *failed,
+                    name: done.name,
+                    args: done.args,
+                    failed: done.failed,
                     steps: vec![step],
                 });
             }
@@ -100,6 +125,111 @@ pub(crate) fn summary(messages: &[Message]) -> Option<String> {
         return None;
     }
     Some(render(&actions))
+}
+
+/// The action ruler (§4.1) read off the live transcript: the newest completed round's action
+/// identity, and how many distinct observations this turn has produced.
+///
+/// This is the observable the stagnation detector consumes. It is built here, beside the grouping
+/// that already renders the ledger, so the detector and the ledger can never disagree about what
+/// "the same action" means.
+pub(crate) fn action_evidence(messages: &[Message]) -> ActionEvidence {
+    let Some(start) = jack_dynmem::live_ask_index(messages) else {
+        return ActionEvidence::default();
+    };
+    let turn = &messages[start..];
+    let results = read_ledger::result_index(turn);
+    let rounds = completed_rounds(turn, &results);
+    let mut distinct: Vec<(String, String, bool, String)> = Vec::new();
+    for round in &rounds {
+        for done in &round.completed {
+            let key = (
+                done.name.clone(),
+                done.args.clone(),
+                done.failed,
+                done.result.clone(),
+            );
+            if !distinct.contains(&key) {
+                distinct.push(key);
+            }
+        }
+    }
+    // The newest round with a completed action. A round still in flight observed nothing: the
+    // `compile-compcert` shape (one 2400 s command) must read as "no observation", never as a
+    // repetition of the round before it.
+    let last_round = rounds
+        .iter()
+        .rev()
+        .find(|round| !round.completed.is_empty())
+        .map(Round::identity);
+    ActionEvidence {
+        last_round,
+        distinct_observations: distinct.len(),
+    }
+}
+
+/// One assistant round that issued at least one tool call.
+struct Round {
+    /// The actions in the round whose result came back. A call whose result has not arrived is not
+    /// an action — the same rule the read ledger applies to a failed read, and the rule that makes
+    /// the long-build `compile-compcert` case silent.
+    completed: Vec<Completed>,
+}
+
+impl Round {
+    /// The round's identity for repeat comparison: its completed actions, in issue order. Two
+    /// rounds with the same identity ran the same thing.
+    fn identity(&self) -> String {
+        self.completed
+            .iter()
+            .map(|done| format!("{} {}", done.name, done.args))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Group one turn into assistant rounds, keeping only the completed **actions** — a read stays the
+/// read ledger's business, and a call with no result is not an action.
+fn completed_rounds(
+    turn: &[Message],
+    results: &std::collections::HashMap<&str, (String, bool)>,
+) -> Vec<Round> {
+    let mut rounds: Vec<Round> = Vec::new();
+    for message in turn {
+        let issues_tool_call = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse { .. }));
+        if !issues_tool_call {
+            continue;
+        }
+        let mut round = Round {
+            completed: Vec::new(),
+        };
+        for block in &message.content {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            let Some((result, failed)) = results.get(id.as_str()) else {
+                continue;
+            };
+            // Reads are the read ledger's business — never restate them here.
+            if read_ledger::is_read_tool(name) || read_ledger::shell_read(input).is_some() {
+                continue;
+            }
+            round.completed.push(Completed {
+                name: name.clone(),
+                args: args_of(input),
+                failed: *failed,
+                result: read_ledger::truncate_chars(
+                    &result.split_whitespace().collect::<Vec<_>>().join(" "),
+                    RESULT_CHARS,
+                ),
+            });
+        }
+        rounds.push(round);
+    }
+    rounds
 }
 
 /// The compact argument an action line quotes, from the first recognised key. A command keeps its
