@@ -87,7 +87,9 @@ impl ModelPlanner {
                     .and_then(|node| node.fields.get("summary"))
                     .and_then(|value| value.as_str())
                     .unwrap_or(goal.as_str());
-                text.push_str(&format!("  - goal {goal} ({summary}): {ready} in progress\n"));
+                text.push_str(&format!(
+                    "  - goal {goal} ({summary}): {ready} in progress\n"
+                ));
             }
         }
         text.push_str(&format!(
