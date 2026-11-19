@@ -2667,8 +2667,8 @@ pub async fn run_interactive(
                     // #611 Stage 2: the root goal, seeded from the FIRST prompt this session was
                     // given — RFC #609 §2 makes the goal the task prompt, and on this path the
                     // operator is the one who supplies it, so this is the earliest instant one
-                    // exists. Without it a frontier has no goals, `Frontier::of` reports a ready
-                    // total of zero, and the branch trigger collapses forever.
+                    // exists. Without it a frontier has no goals, `Frontier::of` reports an
+                    // in-flight total of zero, and the branch trigger collapses forever.
                     //
                     // Idempotent (`Journal::seed_goal` replays before it appends), so a long
                     // session seeds once and later turns are no-ops. Gated on `JACK_GRAPH_PLANNER`

@@ -41,9 +41,21 @@ const PLANNER_SYSTEM_MARKER: &str = "You are the planning half of an agent";
 /// What the planner replies. Distinctive so a steer in a later request is traceable to it.
 const PLAN_TEXT: &str = "PLAN-611: do the first row before the second";
 
-/// The two items a branching run writes. Two open subtasks off one goal is exactly the split trigger.
+/// The two items a branching run writes. Two subtasks **in progress** off one goal is the split
+/// trigger; two merely `pending` rows are a queue and collapse.
 const ITEM_ONE: &str = "PLANNER-611 row one";
 const ITEM_TWO: &str = "PLANNER-611 row two";
+
+/// The rows a genuinely multi-step LINEAR run writes: several queued items, exactly one in
+/// progress — a `TodoWrite` list as the pinned tool contract actually allows it ("Exactly ONE task
+/// must be in_progress at any time"). This is the shape the A/B lost on: before the fix its four
+/// queued rows counted as four competing choices and bought a planner inference on every turn.
+const LINEAR_ROWS: [(&str, &str); 4] = [
+    ("PLANNER-611 step one", "in_progress"),
+    ("PLANNER-611 step two", "pending"),
+    ("PLANNER-611 step three", "pending"),
+    ("PLANNER-611 step four", "pending"),
+];
 
 /// A plain text turn.
 fn sse_text(reply: &str) -> String {
@@ -64,16 +76,22 @@ fn sse_text(reply: &str) -> String {
     )
 }
 
-/// A TOOL round: the model calls `TodoWrite` with the given items and stops on `tool_use`.
+/// A TOOL round: the model calls `TodoWrite` with the given `(content, status)` rows and stops on
+/// `tool_use`.
+///
+/// The status is part of the fixture rather than always `pending`, because the frontier counts rows
+/// that are **in progress** — the pinned tool contract is "Exactly ONE task must be in_progress at
+/// any time". A list of all-`pending` rows is a serial chain and collapses regardless of its length,
+/// so an arm that means "this branches" has to write the two `in_progress` rows it claims to have.
 ///
 /// This is the shape `apply_planner_split` requires to reach `turns > 0` at all.
-fn todo_turn(items: &[&str]) -> String {
+fn todo_turn(items: &[(&str, &str)]) -> String {
     let todos: Vec<serde_json::Value> = items
         .iter()
-        .map(|content| {
+        .map(|(content, status)| {
             serde_json::json!({
                 "content": content,
-                "status": "pending",
+                "status": status,
                 "activeForm": format!("Doing {content}"),
             })
         })
@@ -220,7 +238,7 @@ fn graph_journals(home: &Path) -> Vec<PathBuf> {
 /// unset (the default the shipped binary must keep), and any other value is passed through.
 fn drive(
     label: &str,
-    items: &[&str],
+    items: &[(&str, &str)],
     planner: Option<&str>,
     session_id: &str,
 ) -> (Vec<String>, PathBuf) {
@@ -286,7 +304,7 @@ fn planner_requests(rows: &[String]) -> usize {
 fn a_branching_frontier_spends_a_planner_inference() {
     let (rows, home) = drive(
         "branch",
-        &[ITEM_ONE, ITEM_TWO],
+        &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
         Some("1"),
         "44444444-4444-4444-8444-444444444444",
     );
@@ -307,14 +325,14 @@ fn a_branching_frontier_spends_a_planner_inference() {
         "exactly one planner inference on a branchy frontier, got {spent}. requests: {rows:?}"
     );
 
-    // The planner asked about THIS graph: two ready subtasks off the seeded goal.
+    // The planner asked about THIS graph: two subtasks in progress off the seeded goal.
     let planner_body = rows
         .iter()
         .find(|body| body.contains(PLANNER_SYSTEM_MARKER))
         .expect("a planner request");
     assert!(
-        planner_body.contains("ready subtasks in total: 2"),
-        "the planner must see BOTH ready subtasks: {planner_body}"
+        planner_body.contains("subtasks in progress in total: 2"),
+        "the planner must see BOTH in-progress subtasks: {planner_body}"
     );
 
     // The plan came back and was folded into a subsequent request as the steer.
@@ -334,7 +352,7 @@ fn a_branching_frontier_spends_a_planner_inference() {
 fn a_linear_frontier_spends_no_planner_turn() {
     let (rows, home) = drive(
         "linear",
-        &[ITEM_ONE],
+        &[(ITEM_ONE, "in_progress")],
         Some("1"),
         "55555555-5555-4555-8555-555555555555",
     );
@@ -361,6 +379,56 @@ fn a_linear_frontier_spends_no_planner_turn() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// **The case #611 actually lost on.** A genuinely multi-step linear task — four rows, the first in
+/// progress and the rest queued — must spend ZERO planner inferences, even though it is "multi-step"
+/// and the switch is armed and the goal is seeded.
+///
+/// This is the arm the A/B evidence demanded (note 33216: 13–45 planner inferences per task). The
+/// one-item arm above could never have caught it: it collapses because there is only one row at all,
+/// so it passes for a reason that has nothing to do with serial work. Here the row count is four,
+/// which under the old "not-yet-done counts as ready" rule read as four competing subtasks and
+/// bought an inference on every turn. The distinction being pinned is exactly TodoWrite's: a queue
+/// is not a choice.
+#[test]
+fn a_multi_step_linear_task_spends_no_planner_turn() {
+    let (rows, home) = drive(
+        "multistep",
+        &LINEAR_ROWS,
+        Some("1"),
+        "88888888-8888-4888-8888-888888888888",
+    );
+
+    // The goal was seeded, so a collapse here is the frontier's doing and not a missing graph: the
+    // precondition that makes this arm mean something.
+    let journals = graph_journals(&home);
+    assert_eq!(journals.len(), 1, "one graph journal: {journals:?}");
+    let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+    assert!(
+        journal_text.contains("\"goal\""),
+        "the goal must be seeded or the collapse proves nothing; journal: {journal_text}"
+    );
+
+    // All four rows reached the graph, so the collapse is not explained by a short list.
+    for (content, _) in LINEAR_ROWS {
+        assert!(
+            journal_text.contains(content),
+            "row `{content}` was not written to the graph: {journal_text}"
+        );
+    }
+
+    let spent = planner_requests(&rows);
+    assert_eq!(
+        spent, 0,
+        "a serial multi-step task must spend NO planner inference, got {spent}: {rows:?}"
+    );
+    assert!(
+        rows.len() > 1,
+        "the run must get past turns == 0, else the zero is vacuous: {rows:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// **The default arm.** With `JACK_GRAPH_PLANNER` unset the run is the pre-#611 one: no planner
 /// inference and — just as important — no goal node written, so an operator who never opted in gets
 /// a byte-identical graph.
@@ -368,7 +436,7 @@ fn a_linear_frontier_spends_no_planner_turn() {
 fn without_the_switch_the_run_is_the_linear_one() {
     let (rows, home) = drive(
         "off",
-        &[ITEM_ONE, ITEM_TWO],
+        &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
         None,
         "66666666-6666-4666-8666-666666666666",
     );
@@ -402,7 +470,7 @@ fn without_the_switch_the_run_is_the_linear_one() {
 fn a_falsy_switch_is_off() {
     let (rows, home) = drive(
         "falsy",
-        &[ITEM_ONE, ITEM_TWO],
+        &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
         Some("0"),
         "77777777-7777-4777-8777-777777777777",
     );

@@ -14,10 +14,11 @@
 //! 1. [`Debounce`] coalesces a burst of writes into **one** evaluation.
 //! 2. [`CheapGuards`] run first, pure code, no model call: paused/terminal, budget exhausted, and
 //!    the [`quiet_check`] — if work is in flight and the open-goal fingerprint is unchanged, skip.
-//! 3. [`Split::of`] makes the split decision: a frontier of **≤1 ready subtask** does NOT get
-//!    a planner turn; the worker inference that executes the ready subtask also advances the graph.
-//!    A frontier that **branches** (>1 ready subtask, or an open goal with no subtask to serve it)
-//!    spends a dedicated planner inference.
+//! 3. [`Split::of`] makes the split decision: a frontier of **≤1 subtask in progress** does NOT
+//!    get a planner turn; the worker inference that executes it also advances the graph. A
+//!    frontier that **branches** (>1 in progress, or a subtask left blocked) spends a dedicated
+//!    planner inference. "In progress" — not "not yet done" — is the measure: a serial TODO list
+//!    is one row in progress plus a queue, and a queue is not a choice (#611 note 33216).
 //!
 //! The split is a runtime property of the frontier, never a mode.
 //!
@@ -300,25 +301,48 @@ pub struct Frontier {
 
 impl Frontier {
     /// Count the ready frontier from the graph: every non-done goal, and how many of its `spawns`
-    /// children are open.
+    /// children are **being worked right now**.
     ///
-    /// A `None` state reads as open, matching [`store::Graph::state`].
+    /// ## What "ready" means, and why it is not "not yet done"
+    ///
+    /// This used to count every subtask that was neither `done` nor `exhausted` — i.e. `open` as
+    /// well as `running`. That is the right question for "how much work is left" and the wrong one
+    /// for §3's split, because a `TodoWrite` list is **serial by contract**: the pinned tool
+    /// description says "Exactly ONE task must be in_progress at any time (not less, not more)".
+    /// A thirteen-item list therefore wrote thirteen `open` subtasks and the gate read that as
+    /// thirteen subtasks *competing for the next turn* — a frontier that had never branched. That
+    /// is the measured bug in #611 note 33216: 13–45 planner inferences on a linear task.
+    ///
+    /// So ready means [`store::NodeState::Running`] — one task, in progress. It is the signal the
+    /// graph actually carries that separates "these compete for my next turn" from "these are
+    /// queued in order":
+    ///
+    /// * a serial `TodoWrite` list has exactly one `running` row (its `in_progress`) → 1, collapse;
+    /// * a list where nothing has been started yet has 0 → collapse, and the worker is what starts
+    ///   the first one. This is the zero-ready case that used to branch and is the loop this fix
+    ///   closes.
+    ///
+    /// `open` is still work — it is the queue — but it is not a frontier *choice*, and §3 spends a
+    /// planner inference only on a choice. Backlog is deliberately not reported here: this struct
+    /// answers "what can be decided now", not "how much is left".
+    ///
+    /// **Known limit, not hidden:** `TodoWrite` is today's only production writer of `running`, so
+    /// on the current binary no graph reaches `>1` ready and the branch trigger cannot fire. That is
+    /// the correct outcome for a serial plan, and it is the one the A/B asked for (0 inferences on a
+    /// linear task). A concurrent writer — the Stage 3 pool claims several subtasks at once but
+    /// records only `done`/`blocked`/`exhausted`, never `running` — would need to write `running` for
+    /// its claims before parallel work could reach this trigger. Until it does, this correctly
+    /// reports no branch rather than inventing one from queue depth.
     #[must_use]
     pub fn of(graph: &store::Graph) -> Self {
-        // Ids of subtasks that are still work to do. An absent state reads as open, matching
-        // `Graph::state`. `blocked`/`exhausted` are excluded here and counted as `stalled`: they
-        // are not executable, but only a planner can dispose of them.
+        // Ids of subtasks in progress: `running` is the "being worked" state. An absent state
+        // reads as `open` (matching `Graph::state`), which is queued, not ready.
+        // `blocked`/`exhausted` are excluded here and counted as `stalled`: they are not
+        // executable, but only a planner can dispose of them.
         let ready: Vec<&str> = graph
             .nodes()
             .filter(|n| n.kind == store::NodeKind::Subtask)
-            .filter(|n| {
-                !matches!(
-                    graph.state(&n.id),
-                    Some(store::NodeState::Done)
-                        | Some(store::NodeState::Exhausted)
-                        | Some(store::NodeState::Blocked)
-                )
-            })
+            .filter(|n| matches!(graph.state(&n.id), Some(store::NodeState::Running)))
             .map(|n| n.id.as_str())
             .collect();
 
@@ -352,7 +376,11 @@ impl Frontier {
         }
     }
 
-    /// The total ready subtasks across every unsatisfied goal.
+    /// The total subtasks in progress across every unsatisfied goal.
+    ///
+    /// Named for the frontier it counts rather than for the graph's `open` state: a subtask is
+    /// counted only when it is `running`, because that is the one competitors-for-the-next-turn
+    /// signal. See [`Self::of`] for why queue depth is deliberately not included.
     #[must_use]
     pub fn ready_total(&self) -> usize {
         self.ready_by_goal.values().sum()
@@ -360,13 +388,19 @@ impl Frontier {
 
     /// Whether the frontier branches, which is the split trigger.
     ///
-    /// Any of these is a branch: more than one ready subtask in total, an open goal that no ready
-    /// subtask serves (its work is not yet decomposed), or a subtask left `blocked`/`exhausted`.
-    /// A single goal with a single ready subtask and nothing stalled collapses to the worker
-    /// inference — that is §3's frontier-collapse rule.
+    /// This is §3's rule verbatim: more than one **ready** subtask, or one left
+    /// `blocked`/`exhausted` that only a planner can dispose of. What changed is what "ready"
+    /// means — see [`Self::of`]. A serial chain is one ready subtask and collapses; several
+    /// subtasks written `running` at once would branch.
+    ///
+    /// The open-goal-with-no-ready-subtask case used to count as a branch. That was both contrary
+    /// to §3's "≤1 ready subtask → do NOT spin a separate planner" and the cause of an unbounded
+    /// loop: the gate said `Planner` while [`crate::planner_spend::ModelPlanner`] declined for free
+    /// without a model call, so the spend bound never advanced and the reported count grew every
+    /// turn (#611 note 33216: 13–45 "inferences" on a linear task, far past `PLANNER_TURNS_MAX`).
     #[must_use]
     pub fn branches(&self) -> bool {
-        self.ready_total() > 1 || self.ready_by_goal.values().any(|&n| n == 0) || self.stalled > 0
+        self.ready_total() > 1 || self.stalled > 0
     }
 }
 
@@ -378,8 +412,8 @@ fn is_done(graph: &store::Graph, id: &str) -> bool {
 /// The split decision (§3 step 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Split {
-    /// The frontier has ≤1 ready subtask: spend **no** planner turn. The worker inference that
-    /// executes the ready subtask advances the graph.
+    /// The frontier has ≤1 subtask in progress: spend **no** planner turn. The worker inference that
+    /// executes it advances the graph.
     Collapse,
     /// The frontier branches: spend one dedicated planner inference to prioritise/prune/spawn.
     Planner,
@@ -475,8 +509,9 @@ pub enum Stagnation {
 /// the decision is already made by the time one is produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// The frontier had more than one ready subtask (or an open goal with none), so the split was
-    /// a real choice rather than a collapse.
+    /// The frontier had more than one subtask in progress, so the split was a real choice rather
+    /// than a collapse. An open goal with nothing in progress is NOT this trigger: it is work the
+    /// worker has not started, and counting it as a branch is the #611 loop.
     FrontierBranch,
     /// At least one subtask is `blocked`/`exhausted`: work that cannot run and will not go away,
     /// which is the case [`Frontier`] counts separately for exactly this reason.
@@ -1054,12 +1089,22 @@ mod tests {
         graph
     }
 
-    /// One goal with `ready` open subtasks (and `blocked` blocked ones), all spawned off it.
+    /// One goal with `ready` **in-flight** subtasks (and `blocked` blocked ones), all spawned off
+    /// it.
+    ///
+    /// A ready subtask is written `running`, because that is what [`Frontier::of`] counts: a
+    /// `running` row is claimed work competing for the next turn, while an `open` row is queued
+    /// behind it. A serial TODO list is exactly one `running` row plus its queue.
     fn goal_with(ready: &[&str], blocked: &[&str]) -> store::Graph {
         let mut events = vec![node("goal", store::NodeKind::Goal)];
         for id in ready.iter().copied() {
             events.push(node(id, store::NodeKind::Subtask));
             events.push(edge("goal", id, store::EdgeKind::Spawns));
+            events.push(store::Event::State {
+                id: id.to_string(),
+                state: store::NodeState::Running,
+                ts: 2,
+            });
         }
         for id in blocked.iter().copied() {
             events.push(node(id, store::NodeKind::Subtask));
@@ -1103,8 +1148,9 @@ mod tests {
 
     #[test]
     fn a_stalled_subtask_reports_the_blocked_trigger() {
-        // One open subtask plus one blocked: the frontier still branches (a blocked row cannot be
-        // executed and will not go away), and the trigger names the stall rather than the branch.
+        // One in-progress subtask plus one blocked: the frontier branches (a blocked row cannot
+        // be executed and will not go away), and the trigger names the stall rather than the
+        // branch.
         let graph = goal_with(&["a"], &["stuck"]);
         let mut gate = armed_gate();
         let evaluation = evaluate_once(&mut gate, &graph);
@@ -1380,37 +1426,83 @@ mod tests {
         };
         assert_eq!(Split::of(&two_goals), Split::Planner);
 
-        // An open goal with nothing ready is not yet decomposed — that is a branch too.
+        // An open goal with nothing in flight has no competing choice to plan: the worker is what
+        // starts the first subtask. This used to branch, and that inverted §3's "≤1 ready subtask
+        // → do NOT spin a separate planner" — while `ModelPlanner` declined the call for free, so
+        // the spend bound never advanced. Pinned here so the loop cannot come back.
         let undecomposed = Frontier {
             ready_by_goal: [("g".to_string(), 0)].into_iter().collect(),
             stalled: 0,
         };
-        assert_eq!(Split::of(&undecomposed), Split::Planner);
+        assert_eq!(
+            Split::of(&undecomposed),
+            Split::Collapse,
+            "nothing in flight is not a branch: it is work the worker has not started"
+        );
 
         // No frontier at all (everything done) is not a branch.
         assert_eq!(Split::of(&Frontier::default()), Split::Collapse);
     }
 
-    /// The frontier is read off the graph: only open subtasks count, and only on unsatisfied goals.
+    /// The frontier is read off the graph: it counts subtasks that are **in flight**, and only on
+    /// unsatisfied goals.
+    ///
+    /// The regression this pins is the serial-chain one: a queued (`open`) subtask is work, but it
+    /// is not competing for the next turn, so it must not inflate the frontier. That is what made a
+    /// flat `TodoWrite` list look like a branch.
     #[test]
-    fn the_frontier_counts_open_subtasks_on_open_goals() {
+    fn the_frontier_counts_in_flight_subtasks_on_open_goals() {
         let graph = build(&[
             node("g", store::NodeKind::Goal),
             node("s1", store::NodeKind::Subtask),
             node("s2", store::NodeKind::Subtask),
             edge("g", "s1", store::EdgeKind::Spawns),
             edge("g", "s2", store::EdgeKind::Spawns),
+            state("s1", store::NodeState::Running),
             state("s2", store::NodeState::Done),
         ]);
         let frontier = Frontier::of(&graph);
-        assert_eq!(frontier.ready_by_goal.get("g"), Some(&1), "s2 is done");
+        assert_eq!(
+            frontier.ready_by_goal.get("g"),
+            Some(&1),
+            "s1 is in flight; s2 is done"
+        );
         assert_eq!(Split::of(&frontier), Split::Collapse);
+    }
 
-        // A finished goal contributes nothing, even with work still open under it.
+    /// The serial-chain case, stated on the graph rather than on a hand-built `Frontier`: one goal,
+    /// many queued subtasks, exactly one in flight — a `TodoWrite` list as the tool actually writes
+    /// it ("Exactly ONE task must be in_progress at any time") — collapses to the worker inference.
+    #[test]
+    fn a_serial_chain_of_queued_subtasks_collapses() {
+        let mut events = vec![node("g", store::NodeKind::Goal)];
+        for id in ["a", "b", "c", "d", "e"] {
+            events.push(node(id, store::NodeKind::Subtask));
+            events.push(edge("g", id, store::EdgeKind::Spawns));
+        }
+        // The one row the model is working; the rest are queued behind it.
+        events.push(state("a", store::NodeState::Running));
+        let frontier = Frontier::of(&graph_of(&events));
+        assert_eq!(
+            frontier.ready_by_goal.get("g"),
+            Some(&1),
+            "four queued rows are not four competing choices"
+        );
+        assert_eq!(
+            Split::of(&frontier),
+            Split::Collapse,
+            "a serial chain spends no planner inference (#611 note 33216)"
+        );
+    }
+
+    /// A finished goal contributes nothing, even with work still open under it.
+    #[test]
+    fn a_finished_goal_is_not_a_frontier() {
         let graph = build(&[
             node("g", store::NodeKind::Goal),
             node("s1", store::NodeKind::Subtask),
             edge("g", "s1", store::EdgeKind::Spawns),
+            state("s1", store::NodeState::Running),
             state("g", store::NodeState::Done),
         ]);
         assert!(Frontier::of(&graph).ready_by_goal.is_empty());
@@ -1671,6 +1763,11 @@ mod tests {
             node("s2", store::NodeKind::Subtask),
             edge("g", "s1", store::EdgeKind::Spawns),
             edge("g", "s2", store::EdgeKind::Spawns),
+            // Both in progress, so the frontier genuinely branches and the burst is what the
+            // assertion below isolates. Queued rows would collapse for an unrelated reason and the
+            // coalescing would never be exercised.
+            state("s1", store::NodeState::Running),
+            state("s2", store::NodeState::Running),
         ]);
         let mut gate = PlanGate::new(PlannerSettings { planner: true });
         let start = Instant::now();
@@ -1718,6 +1815,11 @@ mod tests {
             node("s2", store::NodeKind::Subtask),
             edge("g", "s1", store::EdgeKind::Spawns),
             edge("g", "s2", store::EdgeKind::Spawns),
+            // In progress, so the frontier branches and the FIRST evaluation below can be
+            // `Planner` — otherwise the skip assertion would be satisfied by a collapse and the
+            // quiet-check would never be exercised.
+            state("s1", store::NodeState::Running),
+            state("s2", store::NodeState::Running),
         ]);
         let mut gate = PlanGate::new(PlannerSettings { planner: true });
         let t0 = Instant::now();

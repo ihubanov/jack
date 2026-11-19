@@ -69,22 +69,25 @@ impl ModelPlanner {
     }
 
     /// The user turn: the frontier, stated as the decision it poses.
+    ///
+    /// "In progress" rather than "ready", because that is what the gate counted: a serial TODO list
+    /// has one row in progress and a queue behind it, and only the former is a competing choice.
     fn ask(frontier: &Frontier, graph: &store::Graph) -> String {
         let mut text = format!(
-            "The work graph's frontier:\n- ready subtasks in total: {}\n",
+            "The work graph's frontier:\n- subtasks in progress in total: {}\n",
             frontier.ready_total()
         );
         if frontier.ready_by_goal.is_empty() {
-            text.push_str("- no goal currently has a ready subtask\n");
+            text.push_str("- no goal currently has a subtask in progress\n");
         } else {
-            text.push_str("- ready subtasks by goal:\n");
+            text.push_str("- subtasks in progress by goal:\n");
             for (goal, ready) in &frontier.ready_by_goal {
                 let summary = graph
                     .node(goal)
                     .and_then(|node| node.fields.get("summary"))
                     .and_then(|value| value.as_str())
                     .unwrap_or(goal.as_str());
-                text.push_str(&format!("  - goal {goal} ({summary}): {ready} ready\n"));
+                text.push_str(&format!("  - goal {goal} ({summary}): {ready} in progress\n"));
             }
         }
         text.push_str(&format!(
@@ -97,10 +100,14 @@ impl ModelPlanner {
 
 impl PlannerSplit for ModelPlanner {
     fn plan(&self, graph: &store::Graph, frontier: &Frontier) -> Option<String> {
-        // A frontier that does not actually branch has nothing to re-plan. `Split` already
-        // collapses that case to the worker inference; this keeps the spend honest even if the
-        // gate is armed differently from what the frontier says.
-        if frontier.ready_total() <= 1 && frontier.stalled == 0 {
+        // A frontier that does not actually branch has nothing to re-plan. This is the SAME
+        // predicate the gate's `Split::of` uses — deliberately, because when the two disagreed
+        // they disagreed in the worst possible way: the gate said `Planner` for the zero-ready
+        // case (an open goal with no subtask yet) while this declined here *without making a
+        // model call*, so the spend bound in `Agent::apply_planner_split` never advanced and the
+        // reported `planner_inferences` grew every turn without bound (#611 note 33216).
+        // Sharing `branches()` makes that divergence unrepresentable rather than merely fixed.
+        if !frontier.branches() {
             return None;
         }
         let request = Request {
@@ -222,6 +229,14 @@ mod tests {
         }
     }
 
+    fn state(id: &str, state: store::NodeState) -> store::Event {
+        store::Event::State {
+            id: id.to_string(),
+            state,
+            ts: 2,
+        }
+    }
+
     fn build(events: &[store::Event]) -> store::Graph {
         let mut graph = store::Graph::default();
         for event in events {
@@ -230,7 +245,11 @@ mod tests {
         graph
     }
 
-    /// One goal with two ready subtasks: the frontier branches.
+    /// One goal with two subtasks **in flight**: two claims competing for the next turn.
+    ///
+    /// Both rows are `running` because that is what `Frontier::of` counts as ready. Two `open` rows
+    /// would be a queue, not a branch — and reading a queue as a branch is the bug #611's A/B
+    /// measured, so the fixture has to state the distinction it depends on.
     fn branching_graph() -> store::Graph {
         build(&[
             node("goal", store::NodeKind::Goal),
@@ -238,16 +257,47 @@ mod tests {
             node("b", store::NodeKind::Subtask),
             edge("goal", "a", store::EdgeKind::Spawns),
             edge("goal", "b", store::EdgeKind::Spawns),
+            state("a", store::NodeState::Running),
+            state("b", store::NodeState::Running),
         ])
     }
 
-    /// One goal with one ready subtask: the frontier does not branch.
+    /// One goal with one subtask in flight: a serial chain, so the frontier does not branch.
     fn linear_graph() -> store::Graph {
         build(&[
             node("goal", store::NodeKind::Goal),
             node("a", store::NodeKind::Subtask),
             edge("goal", "a", store::EdgeKind::Spawns),
+            state("a", store::NodeState::Running),
         ])
+    }
+
+    /// The case #611's A/B actually lost on: a serial TODO list — several queued rows, one in
+    /// flight — must spend nothing. Before the fix, every `open` row counted as a competitor.
+    #[test]
+    fn a_serial_todo_list_spends_nothing() {
+        let provider = RecordingProvider::new("should not be called");
+        let planner = ModelPlanner::new(provider.clone(), "stub-model");
+        let graph = build(&[
+            node("goal", store::NodeKind::Goal),
+            node("a", store::NodeKind::Subtask),
+            node("b", store::NodeKind::Subtask),
+            node("c", store::NodeKind::Subtask),
+            node("d", store::NodeKind::Subtask),
+            edge("goal", "a", store::EdgeKind::Spawns),
+            edge("goal", "b", store::EdgeKind::Spawns),
+            edge("goal", "c", store::EdgeKind::Spawns),
+            edge("goal", "d", store::EdgeKind::Spawns),
+            // One row in progress, the rest queued behind it.
+            state("a", store::NodeState::Running),
+        ]);
+        let frontier = Frontier::of(&graph);
+        assert_eq!(frontier.ready_total(), 1, "one row is in flight");
+        assert!(planner.plan(&graph, &frontier).is_none());
+        assert!(
+            provider.requests().is_empty(),
+            "a serial chain must not spend an inference"
+        );
     }
 
     #[test]

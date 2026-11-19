@@ -1910,16 +1910,15 @@ pub struct Agent {
     /// Leniently locked: it is advanced on `&self` from the turn loop, and a poisoned lock degrades
     /// to "skip", which is the safe direction for a feature that adds an inference.
     plan_gate: Mutex<crate::planner::PlanGate>,
-    /// #611 Stage 2: how many planner turns this agent has spent, bounded by
-    /// [`PLANNER_TURNS_MAX`]. An `AtomicU32` rather than a `Mutex<u32>` because it is incremented
-    /// on `&self` from the loop and never read under a second lock.
-    planner_turns: AtomicU32,
-    /// #612 observability: how many planner inferences this run actually **spent**, and how many
-    /// worker subtask runs the pool performed. Separate from [`Self::planner_turns`], which counts
-    /// the gate's *decisions*: `planner_turns` is the spend bound's own tally and stops at
-    /// [`PLANNER_TURNS_MAX`], so it cannot answer "how many inferences fired" for a run that hit
-    /// the bound and was suppressed from then on. These two are the numbers the terminal `result`
-    /// frame reports (`planner_inferences=N`, `worker_runs=N`).
+    /// #612 observability: how many planner inferences this run actually **committed**, and how
+    /// many worker subtask runs the pool performed. These two are the numbers the terminal
+    /// `result` frame reports (`planner_inferences=N`, `worker_runs=N`).
+    ///
+    /// `planner_inferences` is ALSO the [`PLANNER_TURNS_MAX`] spend bound, and that is the fix for
+    /// #611's unbounded loop: there used to be a second tally (`planner_turns`) that advanced only
+    /// when the planner returned a plan, so an inference that was committed and then declined cost
+    /// a model call but left the bound untouched. Bounding the number the run actually reports is
+    /// what makes the two impossible to disagree.
     planner_inferences: AtomicU32,
     /// #612 observability: worker runs -- subtask executions the pool performed this run. Zero is
     /// the honest answer for the default single-worker path, which runs no pool at all.
@@ -2063,7 +2062,6 @@ impl Agent {
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
                 crate::planner::PlannerSettings::from_env(),
             )),
-            planner_turns: AtomicU32::new(0),
             planner_inferences: AtomicU32::new(0),
             worker_runs: AtomicU32::new(0),
             language_judge: None,
@@ -2305,9 +2303,9 @@ impl Agent {
     ///
     /// The planner count is the number of times a [`crate::planner::Decision::Planner`] evaluation
     /// committed to an inference — a planner that fired and then declined counts, because the
-    /// question #592 note 33092 left open was whether an inference fired at all. It is deliberately
-    /// NOT [`Self::planner_turns_spent`]: that is the spend bound's own tally and saturates at
-    /// `PLANNER_TURNS_MAX`, so it cannot report a run that hit the bound.
+    /// question #592 note 33092 left open was whether an inference fired at all. It is the same
+    /// counter [`Self::planner_turns_spent`] bounds, so the number reported is the number the bound
+    /// counts: a run can no longer report more inferences than it was allowed to spend.
     ///
     /// The worker count is zero on the default single-worker path, which runs no pool: zero is the
     /// honest answer, not a guess.
@@ -5086,11 +5084,16 @@ impl Agent {
         }
     }
 
-    /// #611 Stage 2: how many times this run has already spent a planner turn. Bounded, like every
-    /// other retry seam in this file: a planner that keeps asking for a re-plan must not turn a
-    /// stagnating run into an unbounded one.
+    /// #611 Stage 2: how many planner inferences this run has already committed. Bounded, like
+    /// every other retry seam in this file: a planner that keeps asking for a re-plan must not turn
+    /// a stagnating run into an unbounded one.
+    ///
+    /// This reads the count the run REPORTS rather than a private tally, so "the bound was reached"
+    /// and "N inferences fired" are the same fact. The old private tally advanced only on an
+    /// accepted plan, which let a committed-then-declined inference spend a model call while the
+    /// bound stood still.
     fn planner_turns_spent(&self) -> u32 {
-        self.planner_turns.load(Ordering::Relaxed)
+        self.planner_inferences.load(Ordering::Relaxed)
     }
 
     /// #611 Stage 2: the one planner inference the loop may spend at this point in the turn.
@@ -5235,7 +5238,6 @@ impl Agent {
         // action" means. Cheap: it walks the turn's rounds once, as `summary` already does.
         let evidence = crate::progress_ledger::action_evidence(messages);
         if let Some(plan) = self.planner_steer(evidence, observer) {
-            self.planner_turns.fetch_add(1, Ordering::Relaxed);
             messages.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -9737,8 +9739,14 @@ mod tests {
         }
     }
 
-    /// Build a journal whose graph has one goal and `subtasks` ready subtasks under it. Two or more
-    /// branches the frontier; one does not.
+    /// Build a journal whose graph has one goal and `subtasks` subtasks **in progress** under it.
+    /// Two or more branches the frontier; one does not.
+    ///
+    /// The rows are written `running` because that is what `Frontier::of` counts: a `running`
+    /// subtask is one being worked, while an `open` one is merely queued. Writing them stateless
+    /// (which reads as `open`) would make this helper build a serial chain, and the branching test
+    /// below would pass for the wrong reason — or fail, once the frontier stops treating queue
+    /// depth as a branch.
     fn journal_with_ready(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
         let journal = jack_graph::Journal::new(dir.join("witness.graph.jsonl"));
         let node = |id: &str, kind: jack_graph::NodeKind| jack_graph::GraphEvent::Node {
@@ -9758,10 +9766,17 @@ mod tests {
             journal
                 .append(&jack_graph::GraphEvent::Edge {
                     from: "goal".to_string(),
-                    to: id,
+                    to: id.clone(),
                     kind: jack_graph::EdgeKind::Spawns,
                 })
                 .expect("edge");
+            journal
+                .append(&jack_graph::GraphEvent::State {
+                    id,
+                    state: jack_graph::NodeState::Running,
+                    ts: 2,
+                })
+                .expect("state");
         }
         journal
     }
