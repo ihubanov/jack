@@ -428,6 +428,16 @@ pub struct ResultEvent {
     /// infer it from an absent field.
     #[serde(skip_serializing_if = "Option::is_none")]
     graph_counts: Option<GraphCounts>,
+    /// #646: how many of this turn's `Bash`/`Monitor` commands named a verification-gate switch in a
+    /// write position. The gate itself is fixed for the run and no command can move it, so this is
+    /// the operator's measure of how often a model TRIES — the number that separates "the behaviour
+    /// went away" from "the behaviour went quiet".
+    ///
+    /// Attached by [`Self::with_gate_attempts`], same rule as `graph_counts`: omitted until a caller
+    /// attaches one, so a pinned capture or a non-CLI embedder stays byte-identical, while the CLI
+    /// always attaches it, `0` included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate_attempts: Option<u32>,
     uuid: String,
 }
 
@@ -515,6 +525,7 @@ impl ResultEvent {
             fast_mode_state: "off".into(),
             language_guard: None,
             graph_counts: None,
+            gate_attempts: None,
             uuid: uuid.into(),
         }
     }
@@ -523,6 +534,17 @@ impl ResultEvent {
     #[must_use]
     pub fn with_language_guard(mut self, counter: serde_json::Value) -> Self {
         self.language_guard = Some(counter);
+        self
+    }
+
+    /// #646: attach this turn's gate-switch attempt count.
+    ///
+    /// Always attached by the CLI, `0` included, for the same reason `graph_counts` is: a reader
+    /// must be able to SEE that no command tried to move the gate rather than infer it from an
+    /// absent key.
+    #[must_use]
+    pub fn with_gate_attempts(mut self, attempts: u32) -> Self {
+        self.gate_attempts = Some(attempts);
         self
     }
 

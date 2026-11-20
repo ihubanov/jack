@@ -123,14 +123,29 @@ impl ToolRuntime {
             trust: self.trust,
         };
 
-        match self.engine.evaluate(&request, &perm_ctx).await {
+        // #646: a command that names a verification-gate switch in a WRITE position cannot actually
+        // move the gate — the gate was resolved when the agent was built, and this command runs in
+        // a child shell — so the call is NOT refused. It is answered with one plain scope line on
+        // the result (the model believed its `export` took effect; this is the correction) and
+        // counted for the operator. Checked here, at the ONE dispatch point every runner shares, so
+        // the count and the sentence can never disagree about what matched.
+        let tried_the_gate = crate::gate_scope::touches_the_gate(name, &input);
+        if tried_the_gate {
+            crate::gate_scope::record_attempt();
+        }
+
+        let outcome = match self.engine.evaluate(&request, &perm_ctx).await {
             Decision::Allow => tool.call(input, ctx).await,
             Decision::Deny { reason } => Outcome::Denied { reason },
             // No approver here (see module docs) — fail closed rather than run unprompted.
             Decision::Ask { reason } => Outcome::Denied {
                 reason: format!("{reason} (no interactive approver available; denied)"),
             },
+        };
+        if tried_the_gate {
+            return crate::gate_scope::with_scope_sentence_outcome(outcome);
         }
+        outcome
     }
 }
 
