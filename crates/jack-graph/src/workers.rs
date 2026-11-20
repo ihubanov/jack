@@ -482,15 +482,8 @@ impl<'a> Pool<'a> {
                                 // phantom worker counted.
                                 let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                                 peak.fetch_max(concurrent, Ordering::SeqCst);
-                                let ran = work(
-                                    id,
-                                    claims,
-                                    pace,
-                                    lease_ms,
-                                    heartbeat_ms,
-                                    &lease,
-                                    execute,
-                                );
+                                let ran =
+                                    work(id, claims, pace, lease_ms, heartbeat_ms, &lease, execute);
                                 in_flight.fetch_sub(1, Ordering::SeqCst);
                                 let (outcome, spent) = ran?;
                                 // #609: a transient failure is provider pressure (429/503,
@@ -821,11 +814,19 @@ mod tests {
         assert_eq!(max_width_from(None), DEFAULT_MAX_WORKERS);
         assert_eq!(max_width_from(Some("1")), 1);
         assert_eq!(max_width_from(Some("4")), 4);
-        assert_eq!(max_width_from(Some(" 8 ")), 8, "surrounding space is trimmed");
+        assert_eq!(
+            max_width_from(Some(" 8 ")),
+            8,
+            "surrounding space is trimmed"
+        );
         // Zero is not a pool, and the cap may not be lower than one worker.
         assert_eq!(max_width_from(Some("0")), DEFAULT_MAX_WORKERS, "zero");
         assert_eq!(max_width_from(Some("-3")), DEFAULT_MAX_WORKERS, "negative");
-        assert_eq!(max_width_from(Some("many")), DEFAULT_MAX_WORKERS, "not a number");
+        assert_eq!(
+            max_width_from(Some("many")),
+            DEFAULT_MAX_WORKERS,
+            "not a number"
+        );
         assert_eq!(max_width_from(Some("")), DEFAULT_MAX_WORKERS, "empty");
         assert_eq!(
             max_width_from(Some("9999")),

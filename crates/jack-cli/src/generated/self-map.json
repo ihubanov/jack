@@ -531,24 +531,24 @@
           "path": "crates/jack-core/src/planner.rs"
         },
         {
-          "name": "JACK_GRAPH_PLANNER",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_GRAPH_PLANNER",
-          "path": "crates/jack-core/src/planner.rs"
-        },
-        {
-          "name": "JACK_GRAPH_WORKERS",
-          "path": "crates/jack-cli/tests/planner_split_611.rs"
-        },
-        {
-          "name": "JACK_GRAPH_WORKERS",
-          "path": "crates/jack-core/src/planner.rs"
-        },
-        {
-          "name": "JACK_GRAPH_WORKERS",
+          "name": "JACK_GRAPH_MAX_WORKERS",
           "path": "crates/jack-graph/src/workers.rs"
+        },
+        {
+          "name": "JACK_GRAPH_PLANNER",
+          "path": "crates/jack-cli/tests/planner_split_611.rs"
+        },
+        {
+          "name": "JACK_GRAPH_PLANNER",
+          "path": "crates/jack-core/src/planner.rs"
+        },
+        {
+          "name": "JACK_GRAPH_WORKERS",
+          "path": "crates/jack-cli/tests/planner_split_611.rs"
+        },
+        {
+          "name": "JACK_GRAPH_WORKERS",
+          "path": "crates/jack-core/src/planner.rs"
         },
         {
           "name": "JACK_HUNCH_E2E",

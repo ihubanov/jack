@@ -772,10 +772,7 @@ mod tests {
         // both write `shared.rs`, so at most one of them may be counted beside a peer.
         let graph = graph_with_write_sets(
             "g",
-            &[
-                ("a", &["shared.rs", "a.rs"]),
-                ("b", &["shared.rs", "b.rs"]),
-            ],
+            &[("a", &["shared.rs", "a.rs"]), ("b", &["shared.rs", "b.rs"])],
         );
         let ready = ready_subtasks(&graph);
         let chosen = independent_ready(&graph, &ready);
