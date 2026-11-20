@@ -428,3 +428,75 @@ Every number in this page appears above with a tag from this list. Nothing is re
 - **Numbers.** Each figure carries a §8 tag; no figure is quoted from memory. Two figures are
   deliberately **absent** because they are not recoverable (§2.3): the repeated-action rate and any
   percentile of repeat-run length. Their absence is stated, not filled.
+
+---
+
+## 10. #645 amendment — the done-check fixes must not trade wrong-done for timeouts
+
+This page's §2 census is the reason this section exists. **55 of 84 failed-valid trials (65.5%) were
+the ceiling, not a wrong answer**, so a fix that makes Jack refuse to declare done must be read
+against that population or it can move losses rather than remove them. The design lives in
+`docs/spec/core/task-acceptance-surface.md` §#645 (A.1–A.5); this section fixes only the
+**measurement** the design has to satisfy.
+
+### 10.1 The trade, stated as a predicate
+
+For a paired run (same tasks, fix off vs fix on):
+
+- **the fix works** when declared-done-but-failing falls **and** ceiling endings do not rise by more
+  than that fall;
+- **the fix is a wash** when declared-done falls and ceiling endings rise by the same amount — the
+  wrong-done moved into the timeout column, and the pass rate cannot tell them apart;
+- **the fix is a regression** when ceiling endings rise with no fall in declared-done.
+
+Neither column exists today as a number a paired run can read, which is why both changes below are
+required. This is a measurement defect, not a behaviour defect.
+
+### 10.2 Jack side — the cause is already known and is being thrown away
+
+`TurnOutcome::failure_detail` (`crates/jack-core/src/stop.rs:60`) already produces a distinct
+plain-English sentence per non-`EndTurn` outcome — turn limit (`:63`), gate prevention (`:67`),
+verification budget (`:71`), child bound (`:79`, tagged `child-bound:`), degenerate reply. That
+sentence is emitted on the UI/transcript path.
+
+The `--print` / stream-json terminal frame does **not** carry it. `emit_result`
+(`crates/jack-cli/src/turn.rs:3175`) maps four different outcomes into one token: `MaxTurns`,
+`StopCondition`, `StopGatePrevented`, `BudgetExhausted` and `ChildBound` all become
+`StopReason::Error` (`turn.rs:3189`–`:3196`). So a trial record cannot distinguish "ran out of turns"
+from "the gate gave up" from "the verification run spent its budget" — exactly the collapse that
+made the `ab-donecheck-on` arm's loss unreadable in `conformance/ab/harness-ledger.md`.
+
+**Fix, and it needs no new outcome:** carry the existing `failure_detail` on the terminal frame,
+under its existing plain-English tagging convention (the `child-bound:` precedent, `stop.rs:79`). The
+stop-reason vocabulary stays as it is — the #145 rule forbids wire spellings in displayed text, and
+this is a *cause* field beside the reason, not a replacement for it. Then a paired run counts ceiling
+endings by cause without a schema change, and the existing arms become re-readable retroactively.
+
+**Test.** Four runs ending for four different causes (turn limit, gate prevention, verification
+budget, child bound) each emit a terminal frame whose cause is distinct and whose stop reason is
+unchanged; and a run that ends `EndTurn` emits none. The negative arm: revert the carry and four
+causes collapse to one, which is the current defect, asserted as the failing shape.
+
+### 10.3 Harness side — one record is genuinely new
+
+`AgentTimeoutError` is raised by the benchmark harness when the trial's own wall clock expires. It
+is **outside Jack**: no field Jack emits can carry it, and a run killed mid-turn may emit no terminal
+frame at all (the pre-#621 shape, `turn.rs:3245`–`:3252`). So the trial record must carry it, and the
+harness ledger must distinguish, per trial:
+
+| value | meaning | who can report it |
+|---|---|---|
+| `declared_done` | Jack ended `EndTurn` and the graded check failed | the harness (it grades) |
+| `judge_unreachable` | the done-check refused because no judge answered (acceptance page A.2) | Jack's cause field, 10.2 |
+| `ceiling` | the trial's wall clock expired | the harness only |
+| `stopped_early` | Jack ended `EndTurn` with no proving artifact while budget remained (acceptance page A.4) | Jack's cause field, 10.2 |
+
+`judge_unreachable` and `stopped_early` are Jack's; `declared_done` and `ceiling` are the harness's.
+Stating which side owns each value is the point: a run cannot be scored on a fact only the other side
+observed, and the earlier arms tried to.
+
+### 10.4 What this page does not change
+
+No detector, no threshold, no turn limit (§1's scope survives). §2's census is not re-derived here.
+The one claim §3.2's "steps/turns not determinable" clause affects is unchanged: this section
+measures **endings**, not step counts.

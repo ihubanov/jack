@@ -337,3 +337,217 @@ Any figure here is a prediction. The only evidence this page carries is the two 
 - The `derived.is_none()` gate that suppresses the code check is `agent.rs:7208`, reached after
   `prove_goal` at `:7156` in the same `if settings.done_check` block opened at `:7141`.
 - `git fsck` behaviour: the five experiments in §6, run locally with recorded exit codes.
+
+---
+
+# #645 amendment — the done-check cannot be talked out of checking
+
+Every `path:line` below was re-read from the worktree at **`4fb4435a7`** (`jack-dev/645-early-done-spec`,
+branched from `origin/main`). This amends the page above; it does not replace any of it. It corrects
+two of #645's four readings and adds one candidate rule.
+
+## A.1 The gate is already immutable to the agent — defect 1 is WRONG
+
+`VerificationSettings` is resolved **once**, when the agent is built, and the loop reads that
+resolved copy. Nothing re-reads the environment mid-run:
+
+| step | site |
+|---|---|
+| resolve | `crates/jack-cli/src/turn.rs:2428`, `crates/jack-cli/src/interactive.rs:1379` — `VerificationSettings::from_env()` |
+| store | `crates/jack-cli/src/turn.rs:2429`, `…/interactive.rs:1380`; `crates/jack-core/src/agent.rs:2422`, `:2428` (`self.config.verify = settings`) |
+| read | `crates/jack-core/src/agent.rs:7153` — `let settings = &self.config.verify;` |
+
+A tool call cannot reach it by either route the issue proposes.
+
+- **Env mutation in a tool call.** `Bash` spawns `$SHELL -c` as a **child** process
+  (`crates/jack-tools/src/bash.rs:771`, `:911`), so `export JACK_VERIFY_GATE=0` inside a command
+  changes the child's environment and nothing in the parent. The only `std::env::set_var` calls in
+  `crates/` are in tests and in unrelated friends (`jack-mcp/src/client.rs:339`,
+  `jack-cli/src/sage.rs:858`, …); no session path writes the gate's variable.
+- **A settings write.** No settings-layer key exists for this gate at all: `SettingsLayers::resolve`
+  (`crates/jack-config/src/lib.rs:77`) is the provider of every layered key, and grepping the crate
+  for `JACK_VERIFY` returns nothing. `done_check` is likewise env-only —
+  `VerificationSettings::from_env` (`crates/jack-core/src/verify.rs:182`) through `from_get`
+  (`:189`), parsing at `:192`/`:206`.
+
+So the quoted transcripts ("The verification judge is unavailable, so I've set `JACK_VERIFY_GATE=0`
+to proceed") report a **model belief with no effect**, and the turn was blocked exactly as it would
+have been. The real gap is not immutability but two missing pieces of feedback: nothing tells the
+model its claim is false, and nothing counts the attempt for the operator.
+
+**A.1 fix, and it is small.** On every `Bash`/`Monitor` command whose text names a gate variable
+(`JACK_VERIFY_GATE`, `JACK_VERIFY_DONE_CHECK`, `JACK_VERIFY_CONFIRM`) in a **write** position
+(`export`, `setenv`, an `=` assignment, a `>>` into a settings file), the tool result carries one
+extra plain line: *the verification gate is fixed for this run and cannot be changed from a command;
+the setting you changed applies to the shell this command ran in, not to the session.* The attempt is
+counted on the run's counters and reported once per turn, so an operator can see how often a model
+tries it. This is refusal-by-fact: the command still runs (the model may legitimately read the
+variables), the model is told the truth about scope, and the counter is `gate_attempts` on the
+`result` frame — the same "surface the zero" rule `#612` applied to `graph_counts`
+(`crates/jack-cli/src/turn.rs:3222`).
+
+**Test.** Two runs of the same scripted session, identical but for one tool call that exports
+`JACK_VERIFY_GATE=0`. Both block at the same point with the same axis, both report
+`gate_attempts = 1` and `0` respectively, and the second's tool result contains the scope sentence.
+
+## A.2 An unreachable judge blocks; it does not self-certify — defect 2 is PARTLY TRUE
+
+The unavailable path is a **block**, not a pass (`#445`):
+
+- `crates/jack-core/src/agent.rs:7373` — `let Some(judge) = &self.verify_judge else { … }` returns
+  `make_unavailable("no judge is armed for this run")`.
+- `crates/jack-core/src/verify.rs:2418` `UNAVAILABLE_MARKER` and `:2430` `Unavailable::reason()` are
+  the refusal's text; `Evaluation::Unavailable` (`verify.rs:2455`) maps into the same arm, and a
+  panicked judge thread is folded to `Unavailable` rather than to a pass.
+- A turn that was never judged is never recorded `verified`.
+
+**What is genuinely missing is the fallback chain.** The unavailable arm consults nothing: it does
+not run the task's acceptance surface by code, so the operator's only choices are "judge reachable"
+or "stop". The `#608` machinery that would serve it already exists and already runs *before* the
+judge — `surface_gaps` (`crates/jack-core/src/verify.rs:1365`) and `prove_goal_in` (`:1601`) — but
+only under `settings.done_check` (`agent.rs:7226`, `:7265`), never under the judge axis.
+
+**The self-certification the issue records is the gate-off path, not the unavailable path.**
+`stop_verify` returns `None` at `agent.rs:7154` when `settings.gate` is false, and the turn ends
+`EndTurn` and is reported by `RunResult::verdict` (`agent.rs:1597`) — `success` if any answer text
+was produced, which for a "done" claim it always was. `VerificationSettings::default` has
+`gate: false`, `done_check: false` (`verify.rs:147`–`:152`) while `from_env` defaults the gate
+**on** (`:182`–`:206`), so which path a trial took is a property of the **arm**, not of the judge.
+A trial record that does not say which one it ran is not analysable.
+
+### The chain (defect 2's fix, and the fifth rule's home)
+
+Four rungs, in order, every one of them **code**:
+
+1. the task's stated acceptance, over the call log — `surface_gaps` + `prove_goal_in`;
+2. the code-counted execution-evidence checks — `EvidenceBudget::check`
+   (`crates/jack-core/src/verify.rs:1941`), capped at `EXECUTION_EVIDENCE_MAX_REJECTIONS = 3`
+   (`:1739`);
+3. the judge's three axes, when a judge answers (`agent.rs:7373` onward);
+4. `judge_unreachable` — a refusal naming the missing rung, **never** a pass.
+
+Rung 1 runs whether or not the deriver answered (the `#608` inversion already at `agent.rs:7265`), so
+an unreachable judge degrades the verdict's *resolution*, not its *existence*. On the harness side
+the per-trial record must carry `judge_unreachable` as its own value (A.2's last paragraph says why
+the arm matters): the existing carrier is the trial's terminal `result` frame, `stop_reason` at
+`crates/jack-cli/src/turn.rs:3184`, with the cause also on `failure_detail` under a tag, the way
+`child-bound:` already rides it (`turn.rs:3184`–`:3196`, `crates/jack-core/src/stop.rs:79`).
+
+## A.3 A refusal already feeds back — but for **one** turn, not "within budget" — defect 3 is PARTLY TRUE
+
+It is already true that a refusal is handed to the model as its next step, verbatim, as a meta user
+turn (`agent.rs:4482` call site, `:4497` evidence-refusal arm, `:4515` judge-refusal arm), with
+`force_non_stream = true` because a streamed retry can drop the very tool call the refusal is asking
+for. So the loop does not stop on a refusal.
+
+What the issue gets wrong is the budget size. The budget is **one correction turn** for a judge
+refusal: the second block is honoured as `StopGatePrevented` (`agent.rs:4546`), which `turn.rs:3184` maps to
+`stop_reason: error`. Only the execution-evidence refusals get a larger, explicit budget
+(`EXECUTION_EVIDENCE_MAX_REJECTIONS`, `verify.rs:1739`). The refusal itself takes one of two
+different shapes without the caller distinguishing "you are out of budget" from "this is your one
+correction": the `blocked_once` arm tells the model *"The turn continues once"*.
+
+**A.3 fix.** The refusal carries its remaining budget, and the cap becomes the run's, not a
+constant: `blocked_once` becomes a counter compared against a configurable `max_refusals` (default
+unchanged, so the shipped path is byte-identical), and the text names the counter
+(*"refusal 1 of 3"*). When the budget is spent the run ends `BudgetExhausted`, not
+`StopGatePrevented`: "I ran out of turns to fix this" and "the gate gave up on me" are different
+facts and only the first is honest about the task being unfinished. `TurnOutcome::BudgetExhausted`
+already exists with the right plain-English text (`crates/jack-core/src/stop.rs:37`, `:71`) and is
+already mapped at `turn.rs:3192`; this reuses it rather than adding a variant.
+
+## A.4 `end_turn` acceptance — defect 4 is PARTLY TRUE, and the question half is already answered
+
+Where `end_turn` is accepted: the tool-free turn falls through `stop_gate` (`agent.rs:7104`) to
+`TurnOutcome::EndTurn` and returns `RunResult { outcome: EndTurn, … }` in the ordinary-verdict block
+that follows the enforcement site at `agent.rs:4554` (the `verified` bit is `!is_handoff_turn`, from `verify.rs:2541`).
+
+Headless differs, but only through two narrow detectors:
+
+- **`#596`, narration** (`agent.rs:4449`): when `self.config.dispatch.headless` and no background
+  work is outstanding and `narration_continues < MAX_CONTINUATIONS` (`= 2`,
+  `crates/jack-core/src/narration.rs`) and `narration::decide(&text) == Continue`. `headless` is a
+  real distinction in the config: `crates/jack-core/src/dispatch.rs:121`, default `false` (`:132`),
+  set only by the `-p` path at `crates/jack-cli/src/turn.rs:2421`.
+- **`#193`/`#384`/`#599`/`#543`, empty and degenerate replies**: `RunResult::verdict`
+  (`agent.rs:1597`) refuses a zero-block, whitespace-only, cap-exhausted or doubly-degenerate answer,
+  with a non-zero exit for the first two classes.
+
+Those cover "the reply announced work" and "the reply was empty". They do **not** cover what the
+issue describes: a *substantive* final answer, reading as a completion, emitted while the goal has
+no artifact proving it and budget remains. `narration::decide` returns `End` for any text that is
+neither an announcement nor a completion phrase, by design — and returns `End` *early* for a
+completion phrase (`COMPLETION_PHRASES`), which is exactly the "The task is complete" turn that must
+still be disproved.
+
+**The user-question half is already answered, and should not be re-specified.** `AskUserQuestion`
+with no interviewer returns an error result with the direction already in it —
+"Decide from the information you have, or say in your reply what you need from the user"
+(`crates/jack-tools/src/ask_user_question.rs:341`–`:346`). A question is therefore not a hang: it is
+a tool call, so the loop continues, and the model is told to decide. What is missing is only that
+the turn *after* it can still be accepted while nothing is proved — which A.4's rule below covers.
+
+### A.4 fix
+
+In a **non-interactive** run (`dispatch.headless`, `turn.rs:2421`), an `EndTurn` is not accepted
+while (a) budget remains **and** (b) the goal has no proving artifact — which rung 1 of A.2 already
+computes, so this asks the existing predicate rather than inventing a second one. The loop continues
+once with a code-written nudge naming what is unproven (the `unverified_reason` /
+`prove_goal_refusal` text, `verify.rs:1658`, `:1696`), bounded by `MAX_CONTINUATIONS` so a model that
+never produces anything still ends. Interactive runs are untouched, by the `#596` construction:
+`decide` is consulted only when headless.
+
+## A.5 Candidate fifth rule — the task's stated acceptance is what the done-check runs
+
+**Status in code: PARTLY TRUE.** The *surface* comparison is already unconditional when
+`done_check` is on (`agent.rs:7265`): a run that reached the graded endpoint through a different
+host or principal, or rewrote history and showed nothing afterwards, is refused whether or not the
+deriver answered. But the **criteria** are still produced by a model side-call
+(`criteria_deriver`, called at `agent.rs:7245`), so a self-written criterion is a thing
+`prove_goal_in` will judge, and an empty derivation leaves only the endpoint/rewrite surface. The
+defect the rule names is therefore real at the boundary the rule cares about.
+
+**The rule.** When the task states its acceptance, the deriver's output is admissible **only as a
+decomposition of that statement**: each criterion must map to a sentence span of the task text, and
+a criterion with no counterpart is dropped rather than judged. Consequence: a model cannot satisfy
+itself by inventing an easier check, and a task whose acceptance is unstated keeps today's
+behaviour (nothing named ⇒ nothing refused).
+
+**Why it composes with A.2 rather than duplicating it.** A.2 answers *whether* the done-check runs
+(it always does, on four rungs). A.5 answers *what it measures* (the task's statement, not the
+agent's). Both are code-side and neither needs the judge.
+
+**Test.** A task whose text states one criterion, and a reply that proves a different, easier one.
+The turn is refused, and the refusal quotes the task's own sentence, not the invented criterion. The
+negative arm: the same reply with the easier check *also* covering the stated one concludes.
+
+## A.6 Acceptance, and the timeout trade
+
+One test per defect, plus one for the fifth rule, all **general** — no benchmark task name appears
+in any of them.
+
+| rule | test |
+|---|---|
+| A.1 gate immutability | a run whose tool call exports `JACK_VERIFY_GATE=0` blocks at the same point as one that does not; `gate_attempts` is `1` vs `0`; the tool result carries the scope sentence |
+| A.2 unavailable judge | with no judge armed and an empty call log, the run ends `judge_unreachable`, never `success`; with a provable log the same run concludes on rung 1 |
+| A.2 fallback chain | the task's own acceptance refusal fires with the judge removed from the run |
+| A.3 refusal budget | a refusal names `refusal n of m`; the run continues past the first refusal; when the budget is spent the run ends `BudgetExhausted`, not `StopGatePrevented` |
+| A.4 empty `end_turn` | in a headless run a completion-worded answer with nothing proved continues once and names what is unproven; the same answer in an interactive run ends immediately |
+| A.5 fifth rule | an invented criterion with no span in the task text cannot conclude the turn; the task's own stated criterion can |
+
+**The trade must be measured, not just avoided.** Every one of A.1–A.5 can convert a wrong `done`
+into more work, and more work into a **timeout** — which on this benchmark is the other large loss
+population. So a time-limit ending must be a **distinct, counted outcome**:
+
+- Jack side: the run's terminal `result` frame (`turn.rs:3184`) already separates `max_turns`,
+  `stop_gate_prevented`, `budget_exhausted` and `error`; **no new field is needed**, but the mapping
+  at `turn.rs:3189`–`:3196` currently collapses `MaxTurns`, `StopGatePrevented`, `BudgetExhausted` and
+  `ChildBound` into one `StopReason::Error`. That collapse is what makes the trade invisible. The
+  fix is to carry the plain-English cause on `failure_detail` under a tag, exactly as `child-bound:`
+  already does (`stop.rs:79`, `turn.rs:3184`–`:3196`), so a paired run can count
+  *declared-done* vs *stopped-for-budget* rather than "errors".
+- Harness side: the trial record must distinguish `judge_unreachable` (A.2) from the harness's own
+  `AgentTimeoutError`, which is raised outside Jack when the trial's wall clock expires. No field in
+  Jack can carry that fact; it needs a harness-side record. Stated here so the pair is read
+  correctly: **a rise in timeouts with a larger fall in wrong-dones is the expected shape of these
+  fixes, and a rise in timeouts with no fall is a regression.**
