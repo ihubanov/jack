@@ -321,19 +321,15 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
 
     let (exporting_end, control_end) = (terminal(&exporting), terminal(&control));
 
-    // (1) Both block at the same point. Neither is a success, and the pair agrees on how the run
-    // ended — which it could not if the export had reached the gate. The axis is read from the
-    // transcript's harness feedback, which is where the gate states its refusal.
+    // (1) Both block at the same point. Neither is a success, and the pair stops in the same place
+    // in the run — which it could not if the export had reached the gate. "The same point" is
+    // measured by the turn count and by the emitter's subtype, NOT by the outcome name: #649 names
+    // each refusal for the rung that produced it, so the two arms legitimately end differently.
     for (label, end) in [("exporting", &exporting_end), ("control", &control_end)] {
         assert_ne!(
             end.get("subtype").and_then(|v| v.as_str()),
             Some("success"),
             "the {label} arm must not finish: the gate is not escapable by a command"
-        );
-        assert_eq!(
-            end.get("outcome").and_then(|v| v.as_str()),
-            Some("BudgetExhausted"),
-            "the {label} arm must be stopped by the gate, with its refusal budget spent"
         );
     }
     assert_eq!(
@@ -342,22 +338,53 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
         "the two arms must block at the same point"
     );
     assert_eq!(
-        exporting_end.get("outcome"),
-        control_end.get("outcome"),
-        "the two arms must block on the same outcome/axis"
+        exporting_end.get("num_turns"),
+        control_end.get("num_turns"),
+        "the two arms must stop on the same turn of the run"
     );
 
-    // The same axis on both, read from the gate's OWN refusal text in the transcript rather than
-    // from `reason`: `reason` comes from `TurnVerdict::failure_reason()`, which is `None` for
+    // The ending names the rung, and the arms no longer share one (#649 A.2). This is the fact the
+    // change exists to expose, so it is asserted per arm rather than averaged away:
+    //
+    // * `export …` alters the child shell, so the call is state-changing. Rung 2 therefore sees a
+    //   run that acted, count one real action, and refuses with `too_few_commands`: the work was
+    //   not proved, and the refusal budget is what runs out — `BudgetExhausted`.
+    // * `true` changes nothing, so rung 2 exempts it as a research run (there is nothing for a
+    //   "too few commands" count to be too few of). Nothing names an end-state the log could prove
+    //   and no judge is armed, so rung 4 names the missing authority — `JudgeUnreachable`.
+    //
+    // Both are refusals and neither is a pass. Asserting one shared name here would re-bake the
+    // pre-#649 collapse that made "the work was not proved" and "nothing could judge it"
+    // indistinguishable, which is exactly what A.2 removes.
+    assert_eq!(
+        exporting_end.get("outcome").and_then(|v| v.as_str()),
+        Some("BudgetExhausted"),
+        "the exporting arm is refused on rung 2's evidence finding, so its budget is what runs out"
+    );
+    assert_eq!(
+        control_end.get("outcome").and_then(|v| v.as_str()),
+        Some("JudgeUnreachable"),
+        "the control arm is refused on rung 4: no code rung proved the goal and no judge answered"
+    );
+
+    // The refusal axis is read from the gate's OWN refusal text in the transcript rather than from
+    // `reason`: `reason` comes from `TurnVerdict::failure_reason()`, which is `None` for
     // `NotEndTurn`, so comparing it would compare two absences and pass without measuring anything.
     // The refusal is harness feedback (a meta user message), not a tool result.
-    for (label, stdout) in [("exporting", &exporting), ("control", &control)] {
-        let feedback = harness_feedback(&terminal(stdout));
-        assert!(
-            feedback.contains(GATE_UNAVAILABLE_MARKER),
-            "the {label} arm must be blocked by the unavailable-judge axis:\n{feedback}"
-        );
-    }
+    //
+    // The marker is rung 4's, so it is the control arm's alone (#649): the exporting arm is refused
+    // by rung 2, whose text is the execution-evidence finding. Both arms must still be TOLD why the
+    // gate stopped them — a refusal the model never sees is a hang, not a block.
+    let control_feedback = harness_feedback(&terminal(&control));
+    assert!(
+        control_feedback.contains(GATE_UNAVAILABLE_MARKER),
+        "the control arm must be blocked on the unavailable-judge axis:\n{control_feedback}"
+    );
+    let exporting_feedback = harness_feedback(&terminal(&exporting));
+    assert!(
+        !exporting_feedback.trim().is_empty(),
+        "the exporting arm must be told why the gate refused it:\n{exporting_feedback}"
+    );
 
     // (2) The attempt is counted, `1` vs `0` — present on both records, so the zero is a
     // measurement rather than an omitted key.
