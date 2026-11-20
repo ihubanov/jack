@@ -1052,6 +1052,25 @@ impl PlanGate {
         self.delivered = false;
     }
 
+    /// #650 (A.4): whether this run still has budget for one more turn.
+    ///
+    /// Asked by the headless unproved-`end_turn` refusal before it continues, because refusing
+    /// `end_turn` with no ceiling converts a wrong-done into a runaway, and
+    /// `docs/spec/core/timeout-detection.md` §10 counts that as its own regression. It reads the
+    /// **same** pair [`Self::begin_run`] declared, so the refusal and the deliver steer can never
+    /// disagree about which ceiling is in force.
+    ///
+    /// No declared budget means "nothing is spent": the shipped default, and the answer that leaves
+    /// an undeclared run behaving as it did before #606. Likewise no origin — a budget with no
+    /// clock to measure it against cannot be exhausted.
+    #[must_use]
+    pub fn budget_remains(&self, now: Instant) -> bool {
+        let (Some(budget), Some(started)) = (self.budget, self.started) else {
+            return true;
+        };
+        now.saturating_duration_since(started) < budget
+    }
+
     /// Record whether the **previous** model call was answered (#606 §4.2 counter-example 4).
     ///
     /// The loop sets `false` after a call whose failure was a transport fault. A dead provider is
