@@ -383,14 +383,12 @@ pub fn run_graph_workers(
     execute: impl Fn(&str, &str) -> SubtaskRun + Sync,
 ) -> Result<RunReport, PoolError> {
     let graph = journal.replay()?;
-    // #609: the width is decided HERE, from this frontier, before any claim file is touched. At a
-    // width of one there is no pool to stand up: the caller's own single inference is the executor,
-    // and returning the empty report is how it learns nothing was claimed. That is the linear/undeclared
-    // case, so a plan with no disjoint write sets keeps exactly the single-executor path it had.
-    let ready = ready_subtasks(&graph);
-    if planned_width(&graph, &ready, max_width()) <= 1 {
-        return Ok(RunReport::default());
-    }
+    // #609: the width is decided per frontier inside `run_ready` (`planned_width`), never here.
+    // There is deliberately NO early return at width one: a pool of one is still a pool, it claims
+    // and executes the row, and that is exactly what this function did before the width existed.
+    // Returning an empty report here instead would leave the row unclaimed, which is a different
+    // thing from "run it on one worker" — and it is the caller (`agent.rs`, via `pool_workers`)
+    // that decides whether a frontier goes through the loop's own inference or through a pool.
     let claims_dir: PathBuf = claims_dir.into();
     run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
@@ -806,38 +804,6 @@ mod tests {
             planned_width(&undeclared, &ready_subtasks(&undeclared), 8),
             1,
             "no `write_set` at all is the same answer"
-        );
-    }
-
-    #[test]
-    fn the_graph_pool_returns_before_touching_claims_at_width_one() {
-        // The single-executor path must stay untouched: at width one no claim directory is created,
-        // so an undeclared linear plan behaves exactly as it did before the pool existed.
-        let dir = scratch("width-one");
-        let journal = Journal::new(dir.join("g.ndjson"));
-        for (id, kind) in [("g", NodeKind::Goal), ("a", NodeKind::Subtask)] {
-            journal
-                .append(&GraphEvent::Node {
-                    id: id.into(),
-                    kind,
-                    ts: 1,
-                    fields: json!({}),
-                })
-                .expect("node");
-        }
-        let claims = dir.join("claims");
-        let seen = AtomicUsize::new(0);
-        let report = run_graph_workers(&journal, claims.clone(), |_id, _prompt| {
-            seen.fetch_add(1, Ordering::Relaxed);
-            SubtaskRun::done("unused", 0)
-        })
-        .expect("no store fault");
-        assert_eq!(report.claimed, 0, "nothing was claimed");
-        assert_eq!(report.max_width_used, 0, "and nothing ran");
-        assert_eq!(
-            seen.load(Ordering::Relaxed),
-            0,
-            "the executor was never called"
         );
     }
 

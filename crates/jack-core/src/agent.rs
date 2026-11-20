@@ -2316,7 +2316,8 @@ impl Agent {
     fn run_graph_pool(&self) -> Option<jack_graph::workers::RunReport> {
         // The pilot's cheap gate, checked FIRST: at `1` the pilot is off and no pool can run, so
         // the arming below is never reached. This is not the width — the width is per-frontier and
-        // decided inside `run_graph_workers`, which returns before touching the claims at width one.
+        // decided inside `run_ready` (`planned_width`), and a frontier at width one still runs its
+        // row on that one worker rather than being skipped.
         if crate::graph_workers::pool_workers() <= 1 {
             return None;
         }
