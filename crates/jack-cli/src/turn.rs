@@ -1312,7 +1312,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             emit_line(&line);
             publish(&line, herdr_stream);
         }
-        StreamJsonObserver::new(stream_seq.clone(), prep.session_id.clone(), prep.model.clone())
+        StreamJsonObserver::new(
+            stream_seq.clone(),
+            prep.session_id.clone(),
+            prep.model.clone(),
+        )
     };
     // #621: the counters the terminal frame reports, read through a handle so the session's signal
     // thread can write that same frame without borrowing `prep` (which it cannot do from its task).
@@ -1498,11 +1502,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         //
         // No hook adapter is armed on this surface (the held path never built one), so the
         // observer is passed directly rather than teed.
-        match prep
-            .agent
-            .run_with(messages, Some(&stream_observer))
-            .await
-        {
+        match prep.agent.run_with(messages, Some(&stream_observer)).await {
             Ok(result) => {
                 // #306: settle this turn's background work before the next stdin turn. The stream
                 // observer is not reused for a relay turn (a relay is not the turn the caller asked

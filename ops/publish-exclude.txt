@@ -51,6 +51,7 @@ conformance/
 # path is absent (#304), so the exported test binaries embed no fixture and still compile (#242).
 crates/jack-sage/tests/wire.rs
 crates/jack-cli/tests/held_session.rs
+crates/jack-cli/tests/held_sigterm_621.rs
 crates/jack-cli/tests/m1_gate.rs
 crates/jack-cli/tests/sage_turn.rs
 crates/jack-cli/tests/cli_disposition.rs
