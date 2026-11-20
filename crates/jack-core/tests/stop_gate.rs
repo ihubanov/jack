@@ -164,6 +164,8 @@ fn gate(confirm: bool) -> VerificationSettings {
         confirm,
         pregate_tools: Vec::new(),
         done_check: false,
+        // #647: the shipped refusal budget — one correction turn, then the run stops.
+        max_refusals: jack_core::verify::DEFAULT_MAX_REFUSALS,
     }
 }
 
@@ -285,7 +287,7 @@ async fn a_confirmed_block_gets_one_correction_turn_then_concludes() {
 }
 
 #[tokio::test]
-async fn a_second_confident_failure_prevents_continuation() {
+async fn a_second_confident_failure_spends_the_budget() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
             .with_script(text_turn("done — fixed it"))
@@ -304,10 +306,12 @@ async fn a_second_confident_failure_prevents_continuation() {
         .await
         .expect("the run terminates");
 
+    // #647: the second refusal finds the run's budget (one, the shipped default) spent, so the run
+    // ends `BudgetExhausted` — the task is unfinished — rather than the anonymous prevention.
     assert_eq!(
         result.outcome,
-        TurnOutcome::StopGatePrevented,
-        "a second confident failure is honoured as prevent-continuation"
+        TurnOutcome::BudgetExhausted,
+        "a second confident failure spends the refusal budget"
     );
     assert_eq!(result.turns, 2, "the loop does not ask a third time");
     assert!(!result.verified, "a prevented turn is never verified");
@@ -319,9 +323,70 @@ async fn a_second_confident_failure_prevents_continuation() {
         Some(("A", "prevented")),
         "the observer records the prevention"
     );
-    witness(
-        "WITNESS #303-S3 block=confirmed twice=true outcome=stop-gate-prevented verified=false",
+    witness("WITNESS #647 block=confirmed twice=true outcome=budget-exhausted verified=false");
+    witness("WITNESS #303-S3 block=confirmed twice=true outcome=budget-exhausted verified=false");
+}
+
+#[tokio::test]
+async fn a_refusal_names_its_remaining_budget() {
+    // #647 (§A.3): the refusal is a counter, not a vague "once". With a budget of two, the model is
+    // told which refusal it is looking at, each refusal still forces one more turn, and the block
+    // after the last one ends the run because the budget is spent.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — fixed it"))
+            .with_script(text_turn("done — still fixed, I think"))
+            .with_script(text_turn("done — and again"))
+            .with_script(text_turn("checked: the suite passes")),
     );
+    let failing = probs(&[
+        (AXIS_A_CHECK, 0.05),
+        (AXIS_B_CHECK, 0.95),
+        (AXIS_C_CHECK, 0.95),
+    ]);
+    // One scripted answer, repeated: every claim is refused until the budget runs out.
+    let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
+    let settings = VerificationSettings {
+        max_refusals: 2,
+        ..gate(true)
+    };
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), judge, settings)
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    // Select the gate's refusal steers specifically: other harness meta turns exist, and this row is
+    // about the refusal text, not about how many meta turns a run carries.
+    let refusals_seen: Vec<String> = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .map(text_of)
+        .filter(|text| text.contains("refusal "))
+        .collect();
+    assert_eq!(refusals_seen.len(), 2, "one steer per correction turn");
+    assert!(
+        refusals_seen[0].contains("refusal 1 of 2"),
+        "the first refusal names its count and the budget: {}",
+        refusals_seen[0]
+    );
+    assert!(
+        refusals_seen[1].contains("refusal 2 of 2"),
+        "the second refusal names the last of the budget: {}",
+        refusals_seen[1]
+    );
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::BudgetExhausted,
+        "the block after the last allowed refusal finds the budget spent"
+    );
+    assert_eq!(
+        result.turns, 3,
+        "two correction turns, then the ending: the fourth script is never requested"
+    );
+    assert_eq!(provider.requests().len(), 3);
+    witness("WITNESS #647 refusal=counted budget=2 outcome=budget-exhausted turns=3");
 }
 
 #[tokio::test]
@@ -490,10 +555,13 @@ async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
 
     assert_eq!(
         result.outcome,
-        TurnOutcome::StopGatePrevented,
-        "an unjudgeable turn is prevented, never silently passed"
+        TurnOutcome::BudgetExhausted,
+        "an unjudgeable turn is refused, never silently passed; the second refusal spends the budget"
     );
-    assert_eq!(result.turns, 2, "one correction turn, then prevention");
+    assert_eq!(
+        result.turns, 2,
+        "one correction turn, then the budget is spent"
+    );
     assert!(!result.verified, "a turn no judge saw is never verified");
     assert_eq!(provider.requests().len(), 2);
 
@@ -522,7 +590,7 @@ async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
         ],
         "both attempts trace the non-answer, then the prevention"
     );
-    witness("WITNESS #445 judge=unavailable outcome=stop-gate-prevented turns=2 verified=false");
+    witness("WITNESS #445 judge=unavailable outcome=budget-exhausted turns=2 verified=false");
 }
 
 #[tokio::test]
@@ -540,7 +608,7 @@ async fn a_gate_on_without_a_judge_is_not_a_silent_pass() {
         .await
         .expect("the run terminates");
 
-    assert_eq!(result.outcome, TurnOutcome::StopGatePrevented);
+    assert_eq!(result.outcome, TurnOutcome::BudgetExhausted);
     assert_eq!(result.turns, 2);
     assert!(!result.verified);
     let text = result
@@ -725,12 +793,13 @@ async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
         .await
         .expect("the run terminates");
 
+    // #647: the second refusal spends the run's budget, so the ending says the task is unfinished.
     assert_eq!(
         blocked.outcome,
-        TurnOutcome::StopGatePrevented,
-        "a second confident failure is honoured as prevent-continuation"
+        TurnOutcome::BudgetExhausted,
+        "a second confident failure spends the refusal budget"
     );
-    assert!(!blocked.verified, "a prevented turn is never verified");
+    assert!(!blocked.verified, "a refused turn is never verified");
     assert_eq!(
         blocked.turns, 3,
         "one tool round, the claim, and its one correction turn"
@@ -763,7 +832,7 @@ async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
     );
     witness(
         "WITNESS #303-M2 arm=blocked verified=false committed=0 staged_dropped=0 \
-         outcome=stop-gate-prevented",
+         outcome=budget-exhausted",
     );
 
     // --- negative control: same shape, green tool + passing judge ⇒ the turn commits. ---

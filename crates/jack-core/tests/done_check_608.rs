@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
     CriteriaDeriver, DerivedCriterion, TaskStatement, ToolCall, AXIS_A_CHECK, AXIS_B_CHECK,
-    AXIS_C_CHECK, CONFIRM_CHECK,
+    AXIS_C_CHECK, CONFIRM_CHECK, DEFAULT_MAX_REFUSALS,
 };
 use jack_core::{
     Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, TurnOutcome,
@@ -214,6 +214,8 @@ fn done_check_settings() -> VerificationSettings {
         pregate_tools: Vec::new(),
         // The flag under test — the SAME flag as #600. #608 adds no new switch.
         done_check: true,
+        // #647: the shipped refusal budget, so these rows keep their one-correction shape.
+        max_refusals: DEFAULT_MAX_REFUSALS,
     }
 }
 

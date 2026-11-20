@@ -35,7 +35,7 @@ cause:
 | `MaxTurns` | `stopped after {turns} turns (turn limit reached)` |
 | `StopCondition` | the condition's `plain_english()` |
 | `StopGatePrevented` | `the turn was ended by the verification gate (it blocked the turn twice)` |
-| `BudgetExhausted` | `the verification run spent its tool budget; anything it did not check is unverified` |
+| `BudgetExhausted` | `a budget this run needed was spent, so anything it did not check is unverified` |
 
 The provider arm is the one that had been dropping it: `provider_failure_finished`
 (`crates/jack-cli/src/interactive.rs:3330`) now emits `detail: Some(detail)` (reached at `:3018`).

@@ -332,8 +332,8 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
         );
         assert_eq!(
             end.get("outcome").and_then(|v| v.as_str()),
-            Some("StopGatePrevented"),
-            "the {label} arm must be stopped BY THE GATE"
+            Some("BudgetExhausted"),
+            "the {label} arm must be stopped by the gate, with its refusal budget spent"
         );
     }
     assert_eq!(
