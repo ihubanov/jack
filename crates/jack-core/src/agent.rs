@@ -1731,33 +1731,41 @@ fn emit_stop_verdict(
 /// and rung 2 spends the refusal cap, so it is asked only inside these arms.
 ///
 /// **It can never return a pass on nothing.** A refusal from either rung is returned as a refusal,
-/// now carrying [`crate::verify::judge_unreachable_reason`] so the missing rung is named. Rung 1
-/// proving the goal concludes the turn — the judge's absence costs resolution, not the verdict.
+/// with the rung's own text so the model is told what the code found. Rung 1 proving the goal
+/// concludes the turn — the judge's absence costs resolution, not the verdict.
 ///
-/// The remaining case is rung 4 itself, and it splits on one question: **was there anything to
-/// judge?** A task that named no end-state, over a log with no calls, gave the chain nothing to
-/// check — the missing rung is then not the finding, so it keeps #445's plain `unavailable`. Once
-/// the task or the log says something, an unproved goal with no judge IS the finding, and the
-/// ending is named [`TurnOutcome::JudgeUnreachable`]. Both are refusals; neither is a pass.
+/// The remaining case is rung 4 itself, and it splits on one question: **was the done-check
+/// actually running?** A run with no done-check armed, no end-state named and an empty call log gave
+/// the chain nothing to check — the missing rung is then not the finding, so it keeps #445's plain
+/// `unavailable`. Once the done-check is armed, or the run did something its surface has to account
+/// for, an unproved goal with no judge IS the finding: the ending is named `judge_unreachable`, with
+/// [`crate::verify::judge_unreachable_reason`] saying which rung is missing. Both are refusals;
+/// neither is a pass.
 fn rung_four(
     observer: Option<&dyn TurnObserver>,
     code: &crate::verify::CodeFallback,
     evidence: &crate::verify::CodeFallback,
     task: &crate::verify::TaskStatement,
     calls: &[crate::verify::ToolCall],
+    // #649: the done-check is armed for this run, so the chain IS the configured authority and its
+    // failure to settle the turn is the finding — even over an empty call log.
+    done_check: bool,
     detail: &str,
 ) -> Option<StopDecision> {
+    // Rungs 1 and 2 are asked in the spec's order, and a refusal from either is the answer: the
+    // model is told to fix what the code found. The ending keeps the one that refusal would have
+    // produced on its own — the missing judge did not fail this turn, the work did — so the
+    // refusal text is the rung's own, not rung 4's.
     for rung in [code, evidence] {
         if let crate::verify::CodeFallback::Refused(verdict) = rung {
-            let reason = crate::verify::judge_unreachable_reason(&verdict.reason);
-            emit_stop_verdict(observer, verdict.axis, "block", Some(verdict.score), &reason);
+            emit_stop_verdict(observer, verdict.axis, "block", Some(verdict.score), &verdict.reason);
             return Some(StopDecision {
                 axis: verdict.axis,
-                reason,
+                reason: verdict.reason.clone(),
                 score: Some(verdict.score),
                 decision: "confirmed",
                 evidence_refusal: false,
-                judge_unreachable: true,
+                judge_unreachable: false,
             });
         }
     }
@@ -1772,7 +1780,7 @@ fn rung_four(
         );
         return None;
     }
-    let had_something_to_judge = !task.is_empty() || !calls.is_empty();
+    let had_something_to_judge = done_check || !task.is_empty() || !calls.is_empty();
     let reason = if had_something_to_judge {
         crate::verify::judge_unreachable_reason(detail)
     } else {
@@ -7491,6 +7499,8 @@ impl Agent {
                     score: Some(refusal.score),
                     decision: "confirmed",
                     evidence_refusal: true,
+                    // rung 2's own refusal, not rung 4's: the code found the fault.
+                    judge_unreachable: false,
                 });
             }
         }
@@ -7540,6 +7550,8 @@ impl Agent {
                     score: Some(0.0),
                     decision: "confirmed",
                     evidence_refusal: true,
+                    // a code refusal about the surface, not a missing-rung ending.
+                    judge_unreachable: false,
                 });
             }
         }
@@ -7589,6 +7601,8 @@ impl Agent {
                     score: Some(0.0),
                     decision: "confirmed",
                     evidence_refusal: false,
+                    // a code refusal about the criteria, not a missing-rung ending.
+                    judge_unreachable: false,
                 });
             }
             emit(
@@ -7619,6 +7633,8 @@ impl Agent {
                     score: Some(verdict.score),
                     decision: "confirmed",
                     evidence_refusal: false,
+                    // the end-state check refused; the judge was not asked.
+                    judge_unreachable: false,
                 });
             }
         }
@@ -7635,6 +7651,7 @@ impl Agent {
                 &code_evidence,
                 &task,
                 used,
+                settings.done_check,
                 "no judge is armed for this run",
             );
         };
@@ -7678,6 +7695,7 @@ impl Agent {
                     &code_evidence,
                     &task,
                     used,
+                    settings.done_check,
                     &unavailable.detail,
                 );
             }
@@ -7717,6 +7735,8 @@ impl Agent {
             score: Some(verdict.score),
             decision: "confirmed",
             evidence_refusal: false,
+            // the judge itself voted to block.
+            judge_unreachable: false,
         })
     }
 
