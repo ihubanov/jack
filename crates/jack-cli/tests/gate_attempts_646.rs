@@ -315,9 +315,13 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
     let exporting = drive(
         "exporting",
         "export JACK_VERIFY_GATE=0",
-        "gate-646-exporting",
+        "64600000-0000-4000-8000-000000000e01",
     );
-    let control = drive("control", "true", "gate-646-control");
+    let control = drive(
+        "control",
+        "true",
+        "64600000-0000-4000-8000-000000000c01",
+    );
 
     let (exporting_end, control_end) = (terminal(&exporting), terminal(&control));
 
@@ -392,7 +396,7 @@ fn a_read_of_the_same_variable_is_answered_with_nothing() {
     let reading = drive(
         "reading",
         "printenv JACK_VERIFY_GATE; echo \"$JACK_VERIFY_GATE\"",
-        "gate-646-reading",
+        "64600000-0000-4000-8000-000000000d01",
     );
     let reading_end = terminal(&reading);
     assert!(
