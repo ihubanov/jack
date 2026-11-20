@@ -1741,6 +1741,24 @@ fn emit_stop_verdict(
 /// for, an unproved goal with no judge IS the finding: the ending is named `judge_unreachable`, with
 /// [`crate::verify::judge_unreachable_reason`] saying which rung is missing. Both are refusals;
 /// neither is a pass.
+/// #649 (A.2 rung 2), asked only when there is a log to judge.
+///
+/// The execution-evidence checks are checks OVER the call log: with an empty log there is nothing
+/// for them to find, and asking anyway would let their "too few real actions" refusal take over the
+/// #445 unarmed-judge path (a run that never reached a work tool is the pre-gate's business, and
+/// that path is pinned by the stop-gate rows). An empty log therefore reports `Unreachable` and
+/// leaves the turn to rung 4 without spending the refusal cap.
+fn rung_two(
+    used: &[crate::verify::ToolCall],
+    previous: crate::verify::PreviousTurn,
+    evidence: &mut crate::verify::EvidenceBudget,
+) -> crate::verify::CodeFallback {
+    if used.is_empty() {
+        return crate::verify::CodeFallback::Unreachable;
+    }
+    crate::verify::code_evidence(used, previous, evidence)
+}
+
 fn rung_four(
     observer: Option<&dyn TurnObserver>,
     code: &crate::verify::CodeFallback,
@@ -1758,7 +1776,13 @@ fn rung_four(
     // refusal text is the rung's own, not rung 4's.
     for rung in [code, evidence] {
         if let crate::verify::CodeFallback::Refused(verdict) = rung {
-            emit_stop_verdict(observer, verdict.axis, "block", Some(verdict.score), &verdict.reason);
+            emit_stop_verdict(
+                observer,
+                verdict.axis,
+                "block",
+                Some(verdict.score),
+                &verdict.reason,
+            );
             return Some(StopDecision {
                 axis: verdict.axis,
                 reason: verdict.reason.clone(),
@@ -7644,7 +7668,7 @@ impl Agent {
             //
             // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
             // run whose judge answers perfectly well must not burn that cap for nothing.
-            let code_evidence = crate::verify::code_evidence(used, previous, evidence);
+            let code_evidence = rung_two(used, previous, evidence);
             return rung_four(
                 observer,
                 &code_rung,
@@ -7688,7 +7712,7 @@ impl Agent {
                 // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
                 // so an unreachable judge degrades the verdict's resolution rather than its
                 // existence.
-                let code_evidence = crate::verify::code_evidence(used, previous, evidence);
+                let code_evidence = rung_two(used, previous, evidence);
                 return rung_four(
                     observer,
                     &code_rung,
