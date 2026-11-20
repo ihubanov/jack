@@ -3547,6 +3547,9 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::BudgetExhausted
         | TurnOutcome::ChildBound(_)
+        // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn is
+        // not a finish. The cause travels in `failure_detail`.
+        | TurnOutcome::JudgeUnreachable
         // §4.4 (#543): the reply was discarded as degenerate and its one retry was too, so the turn
         // has no answer at all. The plain-English cause travels in `failure_detail`.
         | TurnOutcome::Degenerate(_) => StopReason::Error,

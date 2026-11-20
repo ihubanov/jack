@@ -421,6 +421,14 @@ fn stop_section() -> Value {
             TurnOutcome::Aborted => "aborted",
             TurnOutcome::StopGatePrevented => "stop_gate_prevented",
             TurnOutcome::BudgetExhausted => "budget_exhausted",
+            // #649 (A.2 rung 4): its own name, so a record can count "no judge answered and no
+            // code rung proved the goal" separately from a gate that blocked twice. Deliberately
+            // NOT added to the `outcomes` array below, for the same reason as `Degenerate`: that
+            // array is read back into the committed generated artifact, which this branch cannot
+            // regenerate (no local cargo — #412). The arm exists so the compiler forces this
+            // site; the row follows when the map is next regenerated with
+            // `ops/self-map-regen.sh --write`.
+            TurnOutcome::JudgeUnreachable => "judge_unreachable",
             // #441: the child progress bound. No payload in the map — the tag/counters are on the
             // report note, not part of the outcome vocabulary.
             TurnOutcome::ChildBound(_) => "child_bound",

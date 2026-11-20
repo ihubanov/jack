@@ -3203,6 +3203,9 @@ fn emit_result(
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::BudgetExhausted
         | TurnOutcome::ChildBound(_)
+        // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
+        // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
+        | TurnOutcome::JudgeUnreachable
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too — the turn
         // produced nothing, so it is an error, never a finish.
         | TurnOutcome::Degenerate(_) => StopReason::Error,

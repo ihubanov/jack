@@ -48,6 +48,16 @@ pub enum TurnOutcome {
     /// **retry's** class — the last thing that went wrong — so the visible error names what the
     /// second reply did; the first discard is in the debug log.
     Degenerate(crate::degenerate::DegenerateClass),
+    /// #649 (A.2 rung 4): the done-check could not settle the turn in **code** — the task's own
+    /// acceptance surface does not prove the goal from this run's call log — and no judge answered
+    /// either. The missing rung is named, so "the judge never voted" is a fact the operator and a
+    /// harness can count instead of an undifferentiated "not verified".
+    ///
+    /// Deliberately distinct from [`Self::StopGatePrevented`], which means *the gate blocked twice*:
+    /// here the gate may not have blocked at all, and what failed was the only authority that could
+    /// have decided. **Never a pass** — an unproved goal with no judge is a refusal, not a
+    /// self-certification.
+    JudgeUnreachable,
 }
 
 impl TurnOutcome {
@@ -90,6 +100,13 @@ impl TurnOutcome {
                  produced no answer",
                 class.plain_english()
             )),
+            // #649 (A.2 rung 4): says the missing rung, not merely "not verified" — the code chain
+            // looked at the task's own acceptance surface and the log does not reach it.
+            TurnOutcome::JudgeUnreachable => Some(
+                "no judge answered and the task's own acceptance surface does not prove the goal \
+                 from this run (judge_unreachable); the turn is not verified"
+                    .to_string(),
+            ),
         }
     }
 }

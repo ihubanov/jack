@@ -1695,6 +1695,107 @@ struct StopDecision {
     /// the single correction turn, so the cap of [`crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS`]
     /// can actually be reached — one correction turn would spend the cap after the first refusal.
     evidence_refusal: bool,
+    /// #649 (A.2 rung 4): this block came from the code chain, not from the judge, and the judge
+    /// could not settle it either. The caller ends the run `judge_unreachable` instead of
+    /// `StopGatePrevented`, because the two name different failures: *the gate blocked twice* and
+    /// *the only authority that could have decided never answered*. It is a refusal either way —
+    /// this field can never turn a block into a pass.
+    judge_unreachable: bool,
+}
+
+/// Report one stop-gate decision to the observer and the debug trace.
+///
+/// A free function rather than a closure over `stop_verify`'s locals because the #649 code chain
+/// below reports from outside that function's body, and both halves must emit the same shape: a
+/// gate that never fires must be distinguishable from one that passed, whichever rung decided it.
+fn emit_stop_verdict(
+    observer: Option<&dyn TurnObserver>,
+    axis: &str,
+    decision: &str,
+    score: Option<f64>,
+    reason: &str,
+) {
+    if let Some(observer) = observer {
+        observer.stop_gate_verdict(axis, decision, score, reason);
+    }
+    let score = score.map_or_else(|| "-".to_string(), |p| format!("{p:.2}"));
+    jack_provider::debug::log(&format!(
+        "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
+    ));
+}
+
+/// #649 (A.2 rung 4): the code chain's answer, for the arms where the judge could not give one.
+///
+/// `code` is rung 1 (the task's own acceptance surface, over the call log) and `evidence` is rung 2
+/// (the code-counted execution-evidence checks). Both are computed by the caller: rung 1 is pure,
+/// and rung 2 spends the refusal cap, so it is asked only inside these arms.
+///
+/// **It can never return a pass on nothing.** A refusal from either rung is returned as a refusal,
+/// now carrying [`crate::verify::judge_unreachable_reason`] so the missing rung is named. Rung 1
+/// proving the goal concludes the turn — the judge's absence costs resolution, not the verdict.
+///
+/// The remaining case is rung 4 itself, and it splits on one question: **was there anything to
+/// judge?** A task that named no end-state, over a log with no calls, gave the chain nothing to
+/// check — the missing rung is then not the finding, so it keeps #445's plain `unavailable`. Once
+/// the task or the log says something, an unproved goal with no judge IS the finding, and the
+/// ending is named [`TurnOutcome::JudgeUnreachable`]. Both are refusals; neither is a pass.
+fn rung_four(
+    observer: Option<&dyn TurnObserver>,
+    code: &crate::verify::CodeFallback,
+    evidence: &crate::verify::CodeFallback,
+    task: &crate::verify::TaskStatement,
+    calls: &[crate::verify::ToolCall],
+    detail: &str,
+) -> Option<StopDecision> {
+    for rung in [code, evidence] {
+        if let crate::verify::CodeFallback::Refused(verdict) = rung {
+            let reason = crate::verify::judge_unreachable_reason(&verdict.reason);
+            emit_stop_verdict(observer, verdict.axis, "block", Some(verdict.score), &reason);
+            return Some(StopDecision {
+                axis: verdict.axis,
+                reason,
+                score: Some(verdict.score),
+                decision: "confirmed",
+                evidence_refusal: false,
+                judge_unreachable: true,
+            });
+        }
+    }
+    if matches!(code, crate::verify::CodeFallback::Proven) {
+        emit_stop_verdict(
+            observer,
+            crate::verify::AXIS_VERIFICATION,
+            "ok",
+            None,
+            "rung 1: the task's own acceptance surface is proved by this run's call log, so no \
+             judge is needed",
+        );
+        return None;
+    }
+    let had_something_to_judge = !task.is_empty() || !calls.is_empty();
+    let reason = if had_something_to_judge {
+        crate::verify::judge_unreachable_reason(detail)
+    } else {
+        crate::verify::Unavailable {
+            detail: detail.to_string(),
+        }
+        .reason()
+    };
+    emit_stop_verdict(
+        observer,
+        crate::verify::AXIS_UNAVAILABLE,
+        "unavailable",
+        None,
+        &reason,
+    );
+    Some(StopDecision {
+        axis: crate::verify::AXIS_UNAVAILABLE,
+        reason,
+        score: None,
+        decision: "unavailable",
+        evidence_refusal: false,
+        judge_unreachable: had_something_to_judge,
+    })
 }
 
 /// #577: the name of the tool whose successful call is a worker's **typed result**.
@@ -4602,9 +4703,23 @@ impl Agent {
                     "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent",
                     decision.axis, refusals
                 ));
+                // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
+                // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
+                // prevent-continuation. That is the ending whenever the model HAD something to fix.
+                //
+                // #649 (A.2 rung 4) narrows that one case: when the block came from the code chain
+                // with no judge able to settle it, the correction turn could not have helped, so
+                // "the budget ran out" misdescribes it and the ending is named for the missing
+                // authority instead. Both are refusals; neither is a pass. They differ in WHICH
+                // cause ended the run, which is the fact a per-trial record has to count.
+                let outcome = if decision.judge_unreachable {
+                    TurnOutcome::JudgeUnreachable
+                } else {
+                    TurnOutcome::BudgetExhausted
+                };
                 return Ok(RunResult {
                     messages,
-                    outcome: TurnOutcome::BudgetExhausted,
+                    outcome,
                     turns,
                     verified: false,
                     last_turn,
@@ -7300,29 +7415,7 @@ impl Agent {
             return None;
         }
         let emit = |axis: &str, decision: &str, score: Option<f64>, reason: &str| {
-            if let Some(observer) = observer {
-                observer.stop_gate_verdict(axis, decision, score, reason);
-            }
-            let score = score.map_or_else(|| "-".to_string(), |p| format!("{p:.2}"));
-            jack_provider::debug::log(&format!(
-                "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
-            ));
-        };
-        let make_unavailable = |detail: String| {
-            let reason = crate::verify::Unavailable { detail }.reason();
-            emit(
-                crate::verify::AXIS_UNAVAILABLE,
-                "unavailable",
-                None,
-                &reason,
-            );
-            StopDecision {
-                axis: crate::verify::AXIS_UNAVAILABLE,
-                reason,
-                score: None,
-                decision: "unavailable",
-                evidence_refusal: false,
-            }
+            emit_stop_verdict(observer, axis, decision, score, reason);
         };
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
@@ -7345,6 +7438,20 @@ impl Agent {
         // The regex extractor over that same text is the deriver's **hint**, never a verdict:
         // `from_text` bounds the copy it keeps, so the deriver is handed the full `request`.
         let task = crate::verify::TaskStatement::from_text(&request);
+        // #649 (A.2): rungs 1–2 of the four-rung fallback chain are asked HERE, by code, before
+        // rung 3 (the judge) can fail to answer. They already ran earlier when their own axis was
+        // armed; what was missing is that the unavailable path consulted nothing, so the operator's
+        // only options were "restore the judge" or "stop".
+        //
+        // Asked before the judge rather than inside the unavailable arm so the ordering is the
+        // spec's (1, 2, 3, 4) and not "the judge first, the code as a consolation". A code rung that
+        // proves the goal does not skip the judge: with a judge armed the axes still vote, and only
+        // an unavailable one falls back to what these rungs already computed.
+        //
+        // **They can never certify a pass on nothing.** `code_acceptance` returns `Proven` only when
+        // the task NAMES an end-state and the log exercises it; a task that names nothing, or a log
+        // that does not reach what it names, lands on a refusal or on rung 4.
+        let code_rung = crate::verify::code_acceptance(&task, used);
         // #600: the GENERAL done-check. When armed, the request's own acceptance criteria are
         // derived by a bounded model side-call and each cited call is then checked by CODE
         // ([`crate::verify::check_citations`]): it exists, it succeeded, and it ran after the run's
@@ -7516,9 +7623,20 @@ impl Agent {
             }
         }
         let Some(judge) = &self.verify_judge else {
-            return Some(make_unavailable(
-                "no judge is armed for this run".to_string(),
-            ));
+            // #649 (A.2): the judge axis never votes, so the code rungs decide — and when they
+            // cannot, the ending is rung 4's `judge_unreachable`, never a pass.
+            //
+            // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
+            // run whose judge answers perfectly well must not burn that cap for nothing.
+            let code_evidence = crate::verify::code_evidence(used, previous, evidence);
+            return rung_four(
+                observer,
+                &code_rung,
+                &code_evidence,
+                &task,
+                used,
+                "no judge is armed for this run",
+            );
         };
         let request = messages
             .iter()
@@ -7550,7 +7668,18 @@ impl Agent {
                 return None;
             }
             crate::verify::Evaluation::Unavailable(unavailable) => {
-                return Some(make_unavailable(unavailable.detail))
+                // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
+                // so an unreachable judge degrades the verdict's resolution rather than its
+                // existence.
+                let code_evidence = crate::verify::code_evidence(used, previous, evidence);
+                return rung_four(
+                    observer,
+                    &code_rung,
+                    &code_evidence,
+                    &task,
+                    used,
+                    &unavailable.detail,
+                );
             }
             crate::verify::Evaluation::Blocked(verdict) => verdict,
         };
