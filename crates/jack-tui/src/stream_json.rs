@@ -442,16 +442,28 @@ pub struct GraphCounts {
     /// worker count asked for (#609). `1` is the single-executor path and `0` means no pool ran, so
     /// a linear plan reports `1` in every trial — the invariant the width change predicts.
     max_width_used: u32,
+    /// #609 (3): writes a worker attempted outside the set its own graph node declared.
+    ///
+    /// Refused at the child's dispatch — its tool runtime is what knows the paths — and tallied
+    /// here so a plan that widened on a false claim is visible rather than merely slower. `0` for
+    /// a plan that declared nothing (no claim exists to violate) and for one that kept its word.
+    write_set_violations: u32,
 }
 
 impl GraphCounts {
     /// The counts as the run tallied them.
     #[must_use]
-    pub fn new(planner_inferences: u32, worker_runs: u32, max_width_used: u32) -> Self {
+    pub fn new(
+        planner_inferences: u32,
+        worker_runs: u32,
+        max_width_used: u32,
+        write_set_violations: u32,
+    ) -> Self {
         Self {
             planner_inferences,
             worker_runs,
             max_width_used,
+            write_set_violations,
         }
     }
 }
@@ -735,7 +747,7 @@ mod tests {
             },
             "u",
         )
-        .with_graph_counts(GraphCounts::new(3, 7, 2));
+        .with_graph_counts(GraphCounts::new(3, 7, 2, 0));
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["graph_counts"]["planner_inferences"], 3);
         assert_eq!(v["graph_counts"]["worker_runs"], 7);
@@ -757,7 +769,7 @@ mod tests {
             },
             "u",
         )
-        .with_graph_counts(GraphCounts::new(0, 0, 0));
+        .with_graph_counts(GraphCounts::new(0, 0, 0, 0));
         let iv = serde_json::to_value(&idle).unwrap();
         assert_eq!(iv["graph_counts"]["planner_inferences"], 0);
         assert_eq!(iv["graph_counts"]["worker_runs"], 0);

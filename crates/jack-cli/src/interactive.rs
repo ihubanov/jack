@@ -1529,6 +1529,9 @@ pub async fn run_interactive(
     // as `-p` does it (#420): a spawn recorded by `Agent` is what `SendMessage {to: <name>}`
     // continues, and nothing is recorded unless something can continue it.
     let spawned = Arc::new(jack_core::SpawnedAgents::new());
+    // #609 (3): ONE cell for this session's write-set violations, shared by the lead and every
+    // graph subtask's guard, so a refusal inside a child is counted where the frame reads it.
+    let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -1569,6 +1572,8 @@ pub async fn run_interactive(
         // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
         // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
         Some(judges.transport()),
+        // #609 (3): the same counter the session reports from — the child's guard increments it.
+        Arc::clone(&write_set_violations),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -1735,6 +1740,9 @@ pub async fn run_interactive(
         store.graph_path(&plan.id).with_extension("claims"),
     )
     .with_planner_split(planner_split)
+    // #609 (3): the counter the children's guards increment — the same cell this session reports
+    // through `graph_counts`, so a refused write is visible in the terminal frame.
+    .with_write_set_violations(Arc::clone(&write_set_violations))
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above).
     .with_criteria_deriver(Some(criteria_deriver));
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live

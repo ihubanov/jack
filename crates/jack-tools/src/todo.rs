@@ -8,7 +8,10 @@
 //! (`descriptions/TodoWrite.txt`), so the definition Jack advertises matches the pinned one.
 //!
 //! Schema: a single required `todos` array; each item is `{content, status, activeForm}` with
-//! `status ∈ {pending, in_progress, completed}` and `additionalProperties: false`.
+//! `status ∈ {pending, in_progress, completed}` and `additionalProperties: false`. Each item may
+//! also carry an OPTIONAL `files` array (#609) naming the repo-relative paths it will write; it is
+//! additive — `required` is unchanged, so a caller sending only the captured three fields still
+//! validates.
 //!
 //! ## Behavior
 //!
@@ -42,6 +45,13 @@ struct TodoItem {
     status: String,
     #[serde(rename = "activeForm")]
     active_form: String,
+    /// #609: the files this item will write, already normalised by code.
+    ///
+    /// `None` is "the model did not say", which the width reads as serialise; `Some(empty)` is a
+    /// positive claim that the item writes nothing, which is independent of every peer. The
+    /// distinction is the whole basis of the dynamic width, so it is preserved here rather than
+    /// flattened.
+    files: Option<Vec<String>>,
 }
 
 /// The `TodoWrite` tool: session task list behind the [`Tool`] trait.
@@ -64,6 +74,13 @@ pub struct TodoWrite {
     /// `None` keeps every pre-#610 path byte-identical (an embedder, a test, a session that never
     /// resolved a journal).
     journal: Option<Journal>,
+    /// #609: whether this surface may write at all.
+    ///
+    /// When set, CODE supplies the empty write set for every item and the model's `files` is never
+    /// consulted. That is the "the model judges, code counts" rule applied to a read-only surface:
+    /// an investigation item cannot talk itself into being a writer, because on this path the
+    /// writer claim is not the model's to make.
+    read_only: bool,
 }
 
 impl TodoWrite {
@@ -80,6 +97,14 @@ impl TodoWrite {
             journal: Some(journal),
             ..Self::default()
         }
+    }
+
+    /// #609: a `TodoWrite` on a surface that cannot write, so every item's write set is the empty
+    /// set supplied by code.
+    #[must_use]
+    pub fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Mirror `items` into the journal, appending only what the journal does not already say.
@@ -115,15 +140,25 @@ impl TodoWrite {
             let state = state_for(&item.status);
 
             if graph.node(&id).is_none() {
+                // #609: the declared write set rides the node the FIRST time it is written,
+                // because `Graph::apply` refuses a duplicate id — "amend it later" is not a thing
+                // the journal supports, so the claim has to be on the creating record. An item
+                // that declared nothing omits the key entirely, which is what makes it serialise;
+                // a declared empty array is persisted as such, which is what makes a read-only
+                // item independent of every peer.
+                let mut fields = json!({
+                    "priority": index,
+                    "content": item.content,
+                    "active_form": item.active_form,
+                });
+                if let Some(files) = &item.files {
+                    fields["write_set"] = json!(files);
+                }
                 journal.append(&GraphEvent::Node {
                     id: id.clone(),
                     kind: NodeKind::Subtask,
                     ts,
-                    fields: json!({
-                        "priority": index,
-                        "content": item.content,
-                        "active_form": item.active_form,
-                    }),
+                    fields,
                 })?;
                 if let Some(goal) = &goal {
                     journal.append(&GraphEvent::Edge {
@@ -267,7 +302,22 @@ impl Tool for TodoWrite {
                         "properties": {
                             "content": { "type": "string", "minLength": 1 },
                             "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
-                            "activeForm": { "type": "string", "minLength": 1 }
+                            "activeForm": { "type": "string", "minLength": 1 },
+                            // #609: OPTIONAL, and the only divergence from the captured item
+                            // schema. Additive by construction: `required` is unchanged and
+                            // `additionalProperties: false` still holds, so a caller that sends
+                            // only the captured three fields validates exactly as before. It is
+                            // declared here because the width needs every subtask to be able to
+                            // state what it will write — an unadvertised input the model cannot
+                            // validly send would leave the mechanism inert (the defect #1637
+                            // found).
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string", "minLength": 1 },
+                                "description": "Repo-relative paths this item will write. Omit if \
+                                                unknown (it will run alone); send an empty array to \
+                                                state that it writes nothing."
+                            }
                         }
                     }
                 }
@@ -275,7 +325,7 @@ impl Tool for TodoWrite {
         })
     }
 
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(todos) = input.get("todos").and_then(Value::as_array) else {
             return Outcome::error("TodoWrite: missing required `todos` array");
         };
@@ -296,10 +346,37 @@ impl Tool for TodoWrite {
                     "TodoWrite: todos[{i}].status must be one of pending|in_progress|completed"
                 ));
             }
+            // #609: the declared write set. Absent means the model did not say, which the width
+            // reads as "serialise"; a present, empty array is the model's claim that the item
+            // writes nothing. A read-only surface never consults the model at all — code supplies
+            // the empty set — so an item cannot talk its way into being a writer.
+            let files = if self.read_only {
+                Some(Vec::new())
+            } else {
+                match item.get("files") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => {
+                        let Some(list) = raw.as_array() else {
+                            return Outcome::error(format!(
+                                "TodoWrite: todos[{i}].files must be an array of repo-relative paths"
+                            ));
+                        };
+                        match normalise_files(list, &ctx.workspace_root) {
+                            Ok(files) => Some(files),
+                            Err(err) => {
+                                return Outcome::error(format!(
+                                    "TodoWrite: todos[{i}].files: {err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
             parsed.push(TodoItem {
                 content: content.to_string(),
                 status: status.to_string(),
                 active_form: active_form.to_string(),
+                files,
             });
         }
 
@@ -342,6 +419,77 @@ fn todo_id(content: &str, occurrence: usize) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("todo-{hash:016x}-{occurrence}")
+}
+
+/// #609: normalise the `files` a model declared for one todo item.
+///
+/// "The model judges, code counts" — so the model may name paths and this decides what the claim
+/// means. Three rules, all enforced here rather than in a prompt:
+///
+/// * **Repo-relative.** An absolute path, a `~`, or a `..` that climbs out is refused: the width
+///   compares these strings to decide what may run together, and two spellings of one file that do
+///   not compare equal is exactly the collision the guard exists to prevent.
+/// * **Inside the project.** A normalised path is joined onto the workspace root and refused if it
+///   leaves it, so the same string can never mean two different files in two sessions.
+/// * **No globs wider than a directory.** `src/*.rs` names no discoverable set, and a wildcard that
+///   could match anything serialises the plan for free; a trailing `/**` under a named directory is
+///   accepted because it does denote one subtree. Anything else containing a glob is refused.
+///
+/// Duplicates are collapsed so one file named twice cannot look like a wider claim than it is.
+fn normalise_files(
+    list: &[Value],
+    workspace_root: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in list {
+        let Some(path) = raw.as_str() else {
+            return Err("every entry must be a string path".to_string());
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("an entry is empty".to_string());
+        }
+        if std::path::Path::new(path).is_absolute() || path.starts_with('~') {
+            return Err(format!(
+                "`{path}` must be relative to the project root, not absolute"
+            ));
+        }
+        let normalised = std::path::Path::new(path)
+            .components()
+            .try_fold(
+                std::path::PathBuf::new(),
+                |acc, component| match component {
+                    std::path::Component::Normal(part) => Ok(acc.join(part)),
+                    _ => Err(()),
+                },
+            )
+            .map_err(|()| format!("`{path}` must not contain `..` or `.` components"))?;
+        // Joined onto the root and checked back: a path that normalises outside the project is
+        // refused even though every component was `Normal` (e.g. on a symlinked root).
+        let joined = workspace_root.join(&normalised);
+        if !joined.starts_with(workspace_root) {
+            return Err(format!("`{path}` escapes the project root"));
+        }
+        let key = normalised.to_string_lossy().to_string();
+        // A trailing `/**` (or `/*`) directly under a NAMED directory is a subtree claim and is
+        // accepted; anything else carrying a glob names no discoverable set, and accepting it would
+        // serialise the plan for free. Checked by suffix, not by slicing at the first wildcard:
+        // `crates/core/**` must be read as the directory `crates/core`.
+        let subtree = key
+            .strip_suffix("/**")
+            .or_else(|| key.strip_suffix("/*"))
+            .filter(|dir| !dir.is_empty() && !dir.contains(['*', '?', '[', ']', '{', '}']));
+        if subtree.is_none() && key.contains(['*', '?', '[', ']', '{', '}']) {
+            return Err(format!(
+                "`{path}` is a glob wider than a directory; name a directory and use `dir/**` \
+                 or name the files exactly"
+            ));
+        }
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    Ok(out)
 }
 
 /// The graph state a pinned `TodoWrite` status maps onto.

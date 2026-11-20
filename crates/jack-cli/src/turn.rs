@@ -2530,6 +2530,9 @@ async fn prepare(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
+    // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
+    // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
+    let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let (runner, graph_spawner) = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -2567,6 +2570,8 @@ async fn prepare(
         // #445: the same §10.2 judge the lead holds, so a spawned child's gate can actually
         // judge its own tool-free turn instead of reporting `unjudged` (and now blocking).
         Some(judges.transport()),
+        // #609 (3): the same counter the lead reports from — the child's guard increments it.
+        Arc::clone(&write_set_violations),
         Box::new(runner),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
@@ -2700,6 +2705,9 @@ async fn prepare(
         store.graph_path(&plan.id).with_extension("claims"),
     )
     .with_planner_split(planner_split)
+    // #609 (3): the counter the children's guards increment — the same cell this agent reports
+    // through `graph_counts`, so a refused write is visible in the terminal frame.
+    .with_write_set_violations(Arc::clone(&write_set_violations))
     // #600: the general done-check's deriver. Inert until `done_check` is on (see above), so this
     // changes nothing for a run that has not opted in.
     .with_criteria_deriver(Some(criteria_deriver));
@@ -3455,8 +3463,14 @@ fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
 /// #621: the same summary, from a [`jack_core::RunCounters`] handle — see
 /// [`language_guard_counter_of`].
 fn graph_counts_of(counters: &jack_core::RunCounters) -> stream_json::GraphCounts {
-    let (planner_inferences, worker_runs, max_width_used) = counters.graph_counts();
-    stream_json::GraphCounts::new(planner_inferences, worker_runs, max_width_used)
+    let (planner_inferences, worker_runs, max_width_used, write_set_violations) =
+        counters.graph_counts();
+    stream_json::GraphCounts::new(
+        planner_inferences,
+        worker_runs,
+        max_width_used,
+        write_set_violations,
+    )
 }
 
 /// Publish one emitted `stream-json` line to the advertised herdr stream, when this session

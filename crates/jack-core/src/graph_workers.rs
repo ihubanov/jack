@@ -18,9 +18,9 @@
 //!
 //! [`pool_workers`] is the gate: it asks [`crate::planner::GraphSwitch`] first, so a pilot that is
 //! off (`JACK_GRAPH=0`, or a falsy deprecated alias) never stands a pool up no matter what size was
-//! asked for. When the pilot is on, the **width is computed, not configured** — see
-//! [`planned_width`]: it is the number of ready subtasks that are mutually independent, bounded by
-//! the operator's cap (`JACK_GRAPH_MAX_WORKERS`, default and ceiling
+//! asked for. When the pilot is on, the **width is computed, not configured** — see [`safe_round`]:
+//! it is the number of ready subtasks that may safely share one checkout, bounded by the operator's
+//! cap (`JACK_GRAPH_MAX_WORKERS`, default and ceiling
 //! [`jack_graph::workers::MAX_WORKERS`]).
 //!
 //! So "the pilot is on by default" opens the gate; it does not, by itself, start a second executor.
@@ -28,13 +28,19 @@
 //! means the loop's own single inference stays the executor, which is the state the f2474f74 re-run
 //! measured (workers=1 in both arms, 15 and 17 of 25 against a 17 baseline).
 //!
-//! ## Independence is declared, and counted in code
+//! ## Who may share a round: readers many, writers one
 //!
-//! The model judges the decomposition; code counts the width. A subtask declares the files it
-//! writes in its `write_set` node field, and two subtasks are independent only when those sets are
-//! disjoint. A subtask that declares nothing is **not** independent of anything — the rule is
-//! "unknown means serialise", because running two executors over the same file is how a parallel
-//! plan loses work, and silence is not evidence of disjointness.
+//! The model judges the decomposition; code counts the round. A subtask declares the files it writes
+//! in its `write_set` node field, and that declaration classifies it. A subtask that declares an
+//! **empty** set is a reader — it has promised to write nothing — so any number of readers may run
+//! together. A subtask that declares a **non-empty** set is a writer, and a declared set is *not*
+//! enough to make two writers safe in one checkout: `Bash` writes anywhere (redirects, `sed -i`,
+//! `git checkout`, formatters, build outputs) and no code can know those paths. So at most **one**
+//! non-isolated writer runs per round; two concurrent writers require each to declare
+//! `isolation: "worktree"` (#397), which gives each its own checkout. A subtask that declares
+//! **nothing** is undetermined and serialises the whole round — "unknown means serialise", because
+//! silence is not evidence, and running two executors over the same file is how a parallel plan
+//! loses work.
 //!
 //! ## Why this is UNWIRED
 //!
@@ -77,13 +83,14 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
     ready
 }
 
-/// Work every ready subtask in `journal`'s graph with a pool whose width is this frontier's
-/// independent count, bounded by the operator's cap (#609).
+/// Work every ready subtask in `journal`'s graph, one round at a time, with a pool sized per round
+/// by [`safe_round`] and bounded by the operator's cap (#609).
 ///
 /// `claims_dir` is where the CAS files live; `execute` runs one subtask and reports what it spent.
-/// The width is [`planned_width`] — computed from the ready set, never configured — so a plan whose
-/// subtasks declare no `write_set` gets one worker and takes exactly the single-executor path it
-/// took before this width existed. Whether to call this at all is the graph pilot's switch, checked
+/// A round is the set of ready subtasks that may safely share one checkout: any number of readers,
+/// plus at most one non-isolated writer. When the frontier needs more than one round — three writers
+/// in one turn — they run in succession, so every ready row is still executed in this call. Each row
+/// is offered at most once per call; whether to call this at all is the graph pilot's switch, checked
 /// by [`pool_workers`].
 ///
 /// # Errors
@@ -109,13 +116,60 @@ where
         return Ok(RunReport::default());
     }
     let claims = Claims::new(claims_dir);
-    let width = planned_width(&graph, &ready, max_width());
-    Pool::new(&claims, journal)
-        .with_workers(width)
-        .run(&ready, execute)
+    // #609: the pool is sized for a round and OFFERED exactly that round. Sizing from one set and
+    // offering another is how two writers could still collide: a worker count is only a ceiling, and
+    // `Pool` hands every worker the whole slice to CAS-claim from. So the round is what goes in.
+    //
+    // A frontier can need more than one round — three writers at width one are three rounds — and
+    // every row must still be executed in this call, because the caller runs the pool once per turn
+    // and a row left behind would wait for a turn that may never come. Each round is claimed and
+    // executed, then the graph is re-read so the completed rows are no longer ready.
+    let mut total = RunReport::default();
+    // Each subtask is offered at most ONCE per call. A `Transient` failure returns its row to `Open`
+    // (`retry_state_for`) and `ready_subtasks` filters only `Done` / `Exhausted`, so re-reading the
+    // graph would offer that same row again — spinning until it happened to succeed. The pool's own
+    // contract is that a row is never re-run inside one run, so the frontier is filtered here rather
+    // than trusted to come back smaller.
+    let mut attempted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let graph = journal.replay()?;
+        let ready_now: Vec<String> = ready_subtasks(&graph)
+            .into_iter()
+            .filter(|id| !attempted.contains(id))
+            .collect();
+        if ready_now.is_empty() {
+            break;
+        }
+        let round = safe_round(&graph, &ready_now);
+        if round.is_empty() {
+            // Nothing can be offered this round; the remaining rows wait for a later frontier.
+            break;
+        }
+        // `max(1)` on both sides: `clamp` PANICS when its upper bound is below its lower one, and a
+        // cap of zero is a configuration mistake, not a reason to abort a turn.
+        let width = round.len().clamp(1, max_width().max(1));
+        let report = Pool::new(&claims, journal)
+            .with_workers(width)
+            .run(&round, &execute)?;
+        total.claimed += report.claimed;
+        total.done += report.done;
+        total.retried += report.retried;
+        total.exhausted += report.exhausted;
+        total.already_claimed += report.already_claimed;
+        total.lost += report.lost;
+        total.swept += report.swept;
+        total.max_width_used = total.max_width_used.max(report.max_width_used);
+        total.tasks.extend(report.tasks);
+        // A round that claimed nothing would re-read the same frontier forever.
+        if report.claimed == 0 {
+            break;
+        }
+        attempted.extend(round);
+    }
+    Ok(total)
 }
 
-/// The width this round should run at: the independent ready count, bounded by `cap` (#609).
+/// The width this round should run at: the round's size, bounded by `cap` (#609).
 ///
 /// Split out from [`run_ready`] so the number is testable on its own — the invariant "a linear plan
 /// runs one worker" is a property of this function, not of a thread schedule, and pinning it here
@@ -123,7 +177,7 @@ where
 #[must_use]
 pub fn planned_width(graph: &Graph, ready: &[String], cap: usize) -> usize {
     // At least one: a single ready subtask is one executor, and `Pool` treats zero as one anyway.
-    independent_ready(graph, ready).len().clamp(1, cap.max(1))
+    safe_round(graph, ready).len().clamp(1, cap.max(1))
 }
 
 /// The widest a pool may be: the operator's cap, lowerable by `JACK_GRAPH_MAX_WORKERS` and never
@@ -133,59 +187,83 @@ pub fn max_width() -> usize {
     jack_graph::workers::max_width_from_env()
 }
 
-/// How many workers this frontier supports — **computed, not configured** (#609).
+/// The set of ready subtasks that may **share a round** — safe to run together in one checkout.
 ///
-/// `min(the largest set of ready subtasks that are mutually independent, `cap`)`. This is the whole
-/// of "the model judges, code counts": nothing here asks a model anything, and nothing here trusts a
-/// configured size.
+/// ## The rule
 ///
-/// ## What independence means
+/// A subtask's declared write set classifies it, and the class decides whether it may overlap a peer:
 ///
-/// Two subtasks are independent when the sets of files they will write are **disjoint**. Each
-/// subtask declares its files in the `write_set` field of its node, as an array of path strings. A
-/// subtask that declares nothing is independent of nothing, so it is never counted beside a peer —
-/// "unknown means serialise". This is the guard the design puts in **code** rather than in a
-/// prompt: a prompt can be ignored, and this cannot.
+/// * **declares an empty set** — a *reader*. It writes nothing, so it is independent of everything and
+///   any number of readers may run together.
+/// * **declares a non-empty set** — a *writer*. A declared set is **not** enough to make two writers
+///   safe in a shared checkout. `WRITE_TOOL_NAMES` covers `Write` / `Edit` / `MultiEdit` /
+///   `NotebookEdit`, but `Bash` is a complete write path (redirects, `sed -i`, `git checkout`,
+///   formatters, build outputs) whose target paths no code can know. Two writers whose *declared*
+///   sets are disjoint can still overwrite each other through the shell, so disjointness is not a
+///   licence to pair them: at most **one** non-isolated writer runs per round.
+/// * **declares nothing** — *undetermined*. It could write anything, so it cannot be vouched for
+///   beside any peer; it serialises the round.
+/// * **declares `isolation: "worktree"`** — each writer gets its own checkout (#397), so writers may
+///   overlap; that is the only path to two concurrent writers, and it is opt-in per subtask.
 ///
-/// A single ready subtask independently supports a width of one. Zero ready subtasks support zero,
-/// which the caller reads as "no pool" and which keeps a linear plan on the single-executor path.
+/// ## Why the width comes from here and not from disjointness alone
 ///
-/// ## Why greedy is the right answer here
+/// The pre-review rule counted mutually-disjoint writers as independent, so a plan could widen to N
+/// writers in one checkout on the strength of a declaration the shell can bypass. This is the case the
+/// review found: before the width existed nothing could collide, so the rule was never exercised. The
+/// guard that actually holds is structural — readers many, writers one — so that is what is counted.
 ///
-/// Choosing the largest set of pairwise-disjoint sets is a maximum-independent-set problem, which is
-/// NP-hard in general; a greedy pass in a fixed order is not. That is acceptable because this number
-/// is a **guard**, not an optimum: any set of mutually disjoint subtasks is safe to run together, and
-/// a smaller set is only slower, never wrong. Taking them in sorted-id order also makes the answer
-/// reproducible, which is worth more than a better packing — the decision has to be the same on two
-/// runs of the same graph or a report cannot be compared.
+/// Taking subtasks in `ready` order keeps the answer reproducible: the same graph must decide the same
+/// round on two runs, or two reports cannot be compared.
 #[must_use]
-pub fn independent_ready(graph: &Graph, ready: &[String]) -> Vec<String> {
-    let mut chosen: Vec<String> = Vec::new();
-    // Every file claimed by a subtask already chosen for this round.
-    let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
+    let mut readers: Vec<String> = Vec::new();
+    let mut isolated_writers: Vec<String> = Vec::new();
+    let mut shared_writers: Vec<String> = Vec::new();
+    let mut undetermined = false;
     for id in ready {
         let Some(node) = graph.node(id) else { continue };
-        let Some(files) = write_set_of(&node.fields) else {
-            // Undeclared: it runs alone. Not an error — the plan simply did not say, and silence
-            // must never be read as "disjoint from everything".
-            continue;
-        };
-        if files.is_empty() {
-            continue;
+        match write_set_of(&node.fields) {
+            // Silence is not evidence of independence: it runs alone.
+            None => undetermined = true,
+            Some(files) if files.is_empty() => readers.push(id.clone()),
+            Some(_) if declares_worktree(&node.fields) => isolated_writers.push(id.clone()),
+            Some(_) => shared_writers.push(id.clone()),
         }
-        if files.iter().any(|f| taken.contains(f)) {
-            continue;
-        }
-        taken.extend(files.iter().cloned());
-        chosen.push(id.clone());
     }
-    chosen
+    if undetermined {
+        // An undeclared peer could write anything, so nothing may overlap it — not even a reader,
+        // whose promise only covers the tools this guard can see. Exactly ONE subtask goes in the
+        // round: returning the whole frontier here would run undeclared peers in parallel on the
+        // strength of silence, which is the case the rule exists to prevent.
+        return ready.first().cloned().into_iter().collect();
+    }
+    let mut round = readers;
+    round.extend(isolated_writers);
+    // AT MOST ONE non-isolated writer: the structural half of the rule.
+    round.extend(shared_writers.into_iter().take(1));
+    round
+}
+
+/// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
+///
+/// Read off the node because that is where a plan's claims live: the pool spawns every subtask with
+/// the same spec, so the decision has to be data on the node rather than a property of the call site.
+fn declares_worktree(fields: &serde_json::Value) -> bool {
+    fields
+        .get("isolation")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::agents::Isolation::parse)
+        .is_some()
 }
 
 /// The files a subtask declares it will write, or `None` when it declares nothing.
 ///
-/// `None` and `Some(empty)` mean the same thing to [`independent_ready`] — serialise — but they are
-/// kept distinct here so the reader can tell "the field is absent" from "the field says no paths".
+/// `None` and `Some(empty)` are **not** the same to [`safe_round`], and keeping them distinct is what
+/// makes the width reachable at all: an absent field means "the plan did not say", which must
+/// serialise, while an empty array is a positive claim — "I write nothing" — which makes the subtask a
+/// reader that any number of peers may run beside. Collapsing the two left every read-only subtask
+/// un-vouchable, so no real plan could ever declare independence (#609).
 fn write_set_of(fields: &serde_json::Value) -> Option<std::collections::BTreeSet<String>> {
     let raw = fields.get("write_set")?.as_array()?;
     Some(
@@ -202,10 +280,10 @@ fn write_set_of(fields: &serde_json::Value) -> Option<std::collections::BTreeSet
 ///
 /// This is the cheap, graph-free gate the loop checks before it touches the store: if it returns
 /// `1`, no pool can ever run this turn and nothing more needs reading. It is deliberately **not**
-/// the width — the width is per-frontier and is decided by [`planned_width`] inside
-/// [`run_graph_workers`]. Returning the cap here is what lets a plan with declared, disjoint write
-/// sets reach a pool at all; a plan that declares none is still stopped one layer down, at width
-/// one, exactly as before.
+/// the width — the width is per-frontier and is decided by [`safe_round`] inside
+/// [`run_graph_workers`]. Returning the cap here is what lets a frontier of READERS reach a pool at
+/// all; a frontier of writers is still stopped one layer down, at one writer per round, because a
+/// declared write set cannot bind the shell. See [`safe_round`] for the rule.
 ///
 /// Since #609 the pilot is one switch, so this asks [`crate::planner::GraphSwitch`] rather than
 /// reading an on/off variable of its own, and the cap comes from `JACK_GRAPH_MAX_WORKERS`. The
@@ -226,7 +304,14 @@ pub fn pool_workers() -> usize {
 /// runtime handle. Synchronous by construction — [`jack_graph::workers::Pool::run`] executes on OS
 /// threads and jack-core's lib carries no tokio on purpose, so the awaiting stays on the side that
 /// owns a runtime.
-pub type GraphExecute = std::sync::Arc<dyn Fn(&str, &str) -> SubtaskRun + Send + Sync>;
+///
+/// #609 (3): the third argument is the subtask's **declared write set**, read off the node by
+/// [`run_graph_workers`] — the one place that already has the replayed graph. `None` means the plan
+/// declared nothing (so no claim exists to enforce against); `Some(empty)` is a positive claim that
+/// the subtask writes nothing, which makes every write a violation. Carrying it here is what lets
+/// the executor hand it to the child and refuse a write outside it, rather than trusting a prompt.
+pub type GraphExecute =
+    std::sync::Arc<dyn Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Send + Sync>;
 
 /// What running one subtask produced, in the terms the pool needs.
 ///
@@ -380,19 +465,35 @@ fn append_observation(journal: &Journal, subtask: &str, content: &str, wall_ms: 
 pub fn run_graph_workers(
     journal: &Journal,
     claims_dir: impl Into<PathBuf> + Send,
-    execute: impl Fn(&str, &str) -> SubtaskRun + Sync,
+    execute: impl Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Sync,
 ) -> Result<RunReport, PoolError> {
-    let graph = journal.replay()?;
-    // #609: the width is decided per frontier inside `run_ready` (`planned_width`), never here.
+    let claims_dir: PathBuf = claims_dir.into();
+    // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
     // There is deliberately NO early return at width one: a pool of one is still a pool, it claims
     // and executes the row, and that is exactly what this function did before the width existed.
     // Returning an empty report here instead would leave the row unclaimed, which is a different
     // thing from "run it on one worker" — and it is the caller (`agent.rs`, via `pool_workers`)
     // that decides whether a frontier goes through the loop's own inference or through a pool.
-    let claims_dir: PathBuf = claims_dir.into();
     run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
-        let run = execute(id, &subtask_prompt(&graph, id));
+        // Replayed per execution, not captured once: `run_ready` runs successive ROUNDS, and a round
+        // that starts after an earlier one finished must see the observations the earlier round
+        // appended. A snapshot taken before the first round would hand a later writer a prompt
+        // missing its predecessor's findings — exactly the "the next subtask derives from it"
+        // contract this function exists to keep. A replay per subtask is the honest cost of that.
+        //
+        // An unreadable journal here is `Hard`, not a store fault: the closure speaks the pool's
+        // `Failure` vocabulary, and a row that cannot be replayed will not replay on a retry either.
+        let Ok(graph) = journal.replay() else {
+            return Err(Failure::Hard);
+        };
+        // #609 (3): the declared set, read off the replayed node — this is the one place that has
+        // the graph, so the executor never has to re-open the journal to learn its own claim.
+        let declared = graph
+            .node(id)
+            .and_then(|node| write_set_of(&node.fields))
+            .map(|files| files.into_iter().collect::<Vec<_>>());
+        let run = execute(id, &subtask_prompt(&graph, id), declared);
         let wall_ms = run
             .spent
             .wall_ms
@@ -709,7 +810,11 @@ mod tests {
     /// Declared in the `Node` event itself rather than by re-applying a second `Node` for the same
     /// id: `Graph::apply` refuses a duplicate id, so "amend the node later" is not a thing the
     /// journal supports — the first record is the node.
-    fn graph_with_write_sets(goal: &str, sets: &[(&str, &[&str])]) -> Graph {
+    ///
+    /// `None` omits the field entirely, which is a different claim from `Some(&[])`: the first says
+    /// nothing, the second says "I write nothing". A helper that could only write the key could not
+    /// express the distinction the width turns on.
+    fn graph_with_write_sets(goal: &str, sets: &[(&str, Option<&[&str]>)]) -> Graph {
         let mut graph = Graph::default();
         graph
             .apply(&GraphEvent::Node {
@@ -720,12 +825,16 @@ mod tests {
             })
             .expect("goal");
         for (i, (id, files)) in sets.iter().enumerate() {
+            let fields = match files {
+                Some(files) => json!({ "write_set": files }),
+                None => json!({}),
+            };
             graph
                 .apply(&GraphEvent::Node {
                     id: (*id).to_string(),
                     kind: NodeKind::Subtask,
                     ts: 2 + i as u64,
-                    fields: json!({ "write_set": files }),
+                    fields,
                 })
                 .expect("subtask");
             graph
@@ -740,14 +849,18 @@ mod tests {
     }
 
     #[test]
-    fn subtasks_with_disjoint_write_sets_are_independent_up_to_the_cap() {
+    fn readers_run_wide_up_to_the_cap() {
+        // #609 review finding (1): the width comes from a subtask's ROLE, not from whether two
+        // declared sets happen to be disjoint. A subtask that declares an empty set is a reader — it
+        // writes nothing — so any number of readers may share a round.
+        let nothing: &[&str] = &[];
         let graph = graph_with_write_sets(
             "g",
             &[
-                ("a", &["x.rs"]),
-                ("b", &["y.rs"]),
-                ("c", &["z.rs"]),
-                ("d", &["w.rs"]),
+                ("a", Some(nothing)),
+                ("b", Some(nothing)),
+                ("c", Some(nothing)),
+                ("d", Some(nothing)),
             ],
         );
         let ready = ready_subtasks(&graph);
@@ -755,7 +868,7 @@ mod tests {
         assert_eq!(
             planned_width(&graph, &ready, 3),
             3,
-            "four disjoint subtasks, capped at three"
+            "four read-only subtasks, capped at three"
         );
         assert_eq!(
             planned_width(&graph, &ready, 8),
@@ -765,45 +878,154 @@ mod tests {
     }
 
     #[test]
-    fn two_subtasks_sharing_a_file_never_share_a_round() {
-        // The code-side guard the design asks for: a shared file is not a shared round. `a` and `b`
-        // both write `shared.rs`, so at most one of them may be counted beside a peer.
-        let graph = graph_with_write_sets(
+    fn two_writers_never_share_a_round_however_disjoint_their_sets() {
+        // The review's finding. `Bash` writes anywhere — redirects, `sed -i`, `git checkout`,
+        // formatters, build outputs — and no code can know those paths, so a DECLARED set cannot
+        // make two writers safe in one shared checkout. Disjointness is not a licence to pair them.
+        let shared = graph_with_write_sets(
             "g",
-            &[("a", &["shared.rs", "a.rs"]), ("b", &["shared.rs", "b.rs"])],
+            &[
+                ("a", Some(&["shared.rs", "a.rs"][..])),
+                ("b", Some(&["shared.rs", "b.rs"][..])),
+            ],
         );
-        let ready = ready_subtasks(&graph);
-        let chosen = independent_ready(&graph, &ready);
+        let ready = ready_subtasks(&shared);
         assert_eq!(
-            chosen.len(),
+            safe_round(&shared, &ready).len(),
             1,
-            "a shared file means they cannot run together: {chosen:?}"
+            "a shared file means they cannot run together"
+        );
+
+        // The case the old rule got wrong: perfectly disjoint claims, still two writers in one tree.
+        let disjoint = graph_with_write_sets(
+            "g",
+            &[("a", Some(&["x.rs"][..])), ("b", Some(&["y.rs"][..]))],
+        );
+        let ready = ready_subtasks(&disjoint);
+        assert_eq!(
+            safe_round(&disjoint, &ready).len(),
+            1,
+            "disjoint sets do not make two shell-capable writers safe in a shared checkout"
+        );
+    }
+
+    /// A subtask that asks for its own worktree is the ONE way two writers may overlap (#397): each
+    /// gets a separate checkout, so neither can see the other's tree.
+    #[test]
+    fn isolated_writers_may_overlap_and_readers_run_beside_one_writer() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, fields)) in [
+            (
+                "w1",
+                json!({ "write_set": ["a.rs"], "isolation": "worktree" }),
+            ),
+            (
+                "w2",
+                json!({ "write_set": ["b.rs"], "isolation": "worktree" }),
+            ),
+            ("reader", json!({ "write_set": [] })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields,
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        let ready = ready_subtasks(&graph);
+        let round = safe_round(&graph, &ready);
+        assert_eq!(
+            round.len(),
+            3,
+            "two worktree-isolated writers plus a reader may share a round: {round:?}"
+        );
+
+        // Without the isolation claim, only one of the two writers may enter the round.
+        let shared = graph_with_write_sets(
+            "g",
+            &[
+                ("w1", Some(&["a.rs"][..])),
+                ("w2", Some(&["b.rs"][..])),
+                ("reader", Some(&[][..])),
+            ],
+        );
+        let round = safe_round(&shared, &ready_subtasks(&shared));
+        assert_eq!(
+            round.len(),
+            2,
+            "a reader plus AT MOST ONE non-isolated writer: {round:?}"
         );
     }
 
     #[test]
-    fn an_undeclared_subtask_is_not_paired_with_a_declared_one() {
-        // "Unknown means serialise", and the two ways of being unknown both serialise: a subtask
-        // with NO `write_set` field at all (`silent`) and one whose field is an empty array
-        // (`empty`). Either may write anything, so neither may be counted beside a peer.
-        let graph = graph_with_write_sets(
+    fn a_declared_empty_set_is_independent_but_an_absent_one_serialises() {
+        // The distinction the width turns on (#609). A subtask whose field is present but empty has
+        // made a claim — "I write nothing" — so it is independent of every peer and is always
+        // counted. A subtask with NO field has claimed nothing, so it may write anything and must
+        // never be counted beside a peer. This used to be one behaviour, which made every real plan
+        // serial no matter how it was decomposed.
+        let nothing: &[&str] = &[];
+        let empty = graph_with_write_sets(
             "g",
-            &[("declared", &["known.rs"]), ("empty", &[]), ("silent", &[])],
+            &[
+                ("a", Some(nothing)),
+                ("b", Some(nothing)),
+                ("c", Some(nothing)),
+            ],
         );
-        let ready = ready_subtasks(&graph);
+        let ready = ready_subtasks(&empty);
         assert_eq!(ready.len(), 3, "three ready subtasks");
         assert_eq!(
-            planned_width(&graph, &ready, 8),
-            1,
-            "one declared + two silent is a width of one, not three"
+            planned_width(&empty, &ready, 8),
+            3,
+            "three subtasks that write nothing are independent of everything"
         );
-        // And the field being absent and the field being empty agree, which is the property that
-        // lets `write_set_of` treat them the same rather than growing two code paths.
-        let undeclared = graph_with("g", &["a", "b"]);
+
+        // An empty subtask does not COLLIDE with a declared one either: it claims no file, so it
+        // can never be the reason a peering is refused.
+        let mixed = graph_with_write_sets(
+            "g",
+            &[
+                ("declared", Some(&["known.rs"][..])),
+                ("empty", Some(&[][..])),
+            ],
+        );
         assert_eq!(
-            planned_width(&undeclared, &ready_subtasks(&undeclared), 8),
+            planned_width(&mixed, &ready_subtasks(&mixed), 8),
+            2,
+            "a read-only subtask is independent of a writer"
+        );
+
+        // Silence is the case that still serialises, and it serialises ALL peers — the declared
+        // one included, because an undeclared subtask could write `known.rs` itself.
+        let silent = graph_with_write_sets(
+            "g",
+            &[("declared", Some(&["known.rs"][..])), ("silent", None)],
+        );
+        assert_eq!(
+            planned_width(&silent, &ready_subtasks(&silent), 8),
             1,
-            "no `write_set` at all is the same answer"
+            "one undeclared subtask caps the whole frontier at one"
         );
     }
 
@@ -855,7 +1077,7 @@ mod tests {
         // What the executor saw, so the assertions are about the seam rather than a mock.
         let prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt| {
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt, _declared| {
             prompts.lock().expect("lock").push(prompt.to_string());
             SubtaskRun::done("the subtask finished", 7)
         })
@@ -901,7 +1123,7 @@ mod tests {
                 fields: json!({}),
             })
             .expect("append");
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt| {
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
             SubtaskRun::failed(Failure::Hard, 3)
         })
         .expect("a failing subtask is not a pool error");
@@ -920,6 +1142,142 @@ mod tests {
                 .count(),
             0,
             "a failed run contributes no observation to derive from"
+        );
+    }
+
+    /// #609 (4) / review finding (1): the end-to-end proof that the computed width is REAL — readers
+    /// actually reach the pool at more than one worker, and writers stay at one.
+    ///
+    /// Every earlier test pins `planned_width`, which is a pure function of the graph: it proves the
+    /// arithmetic and nothing about execution. This drives the same journal through
+    /// [`run_graph_workers`] and reads `max_width_used`, which the pool measures by bracketing each
+    /// execution with an in-flight counter. If the width were computed and then ignored, the plan
+    /// would still run one-at-a-time and this is the assertion that would notice.
+    ///
+    /// The executor holds every worker that enters until all expected peers have arrived (bounded,
+    /// so a genuine serialisation fails the test instead of hanging it). That makes "they overlapped"
+    /// an observation rather than a hope about thread timing.
+    #[test]
+    fn readers_run_wide_and_writers_run_one_at_a_time_through_the_pool() {
+        // WIDE: three READERS — each declares an empty set, so each has promised it writes nothing.
+        // Readers are independent of everything, so the frontier supports three and the pool may be
+        // inside three executions at once (or fewer, if the operator lowered the cap).
+        let expected = max_width().clamp(1, 3);
+        let dir = scratch("pool-wide");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": [] }),
+                })
+                .expect("subtask");
+            journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+
+        // Every worker that enters announces itself and waits until as many peers as the cap allows
+        // have arrived, so the executions genuinely overlap or the wait times out and the test
+        // fails. The bound is the computed width, not a fixed three: under a lowered cap a serial
+        // run is the CORRECT behaviour and must not be reported as a failure.
+        let met = (AtomicUsize::new(0), Mutex::new(()));
+        let wide = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, declared| {
+            assert_eq!(
+                declared.as_ref().map(Vec::len),
+                Some(0),
+                "a reader's declared set rides into its worker as the empty claim it made"
+            );
+            let arrived = met.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while met.0.load(Ordering::SeqCst) < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "only {arrived} worker(s) ever overlapped, expected {expected}: the pool ran serial"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _guard = met.1.lock().expect("lock");
+            SubtaskRun::done("done", 1)
+        })
+        .expect("no store fault");
+        assert_eq!(wide.done, 3, "all three readers finished");
+        assert_eq!(
+            wide.max_width_used, expected,
+            "readers ran at the computed width, measured by the pool"
+        );
+
+        // NARROW: three WRITERS with perfectly DISJOINT declared sets. Under the review's rule that
+        // is still one writer per shared checkout, because `Bash` can write anywhere and no code can
+        // know those paths. The pool must therefore never have two of them in flight, and all three
+        // still have to finish — which is what makes this a test of the round loop as well.
+        let dir = scratch("pool-narrow");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, file)) in [("a", "a.rs"), ("b", "b.rs"), ("c", "c.rs")]
+            .iter()
+            .enumerate()
+        {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": [file] }),
+                })
+                .expect("subtask");
+            journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        // Watch the peak concurrency from inside each execution, so the claim "no two writers were
+        // ever in flight together" is measured where it matters rather than inferred from a count.
+        let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let narrow = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            live.fetch_sub(1, Ordering::SeqCst);
+            SubtaskRun::done("done", 1)
+        })
+        .expect("no store fault");
+        assert_eq!(
+            narrow.done, 3,
+            "all three writers still ran — in successive rounds, not at once"
+        );
+        assert_eq!(
+            narrow.max_width_used, 1,
+            "disjoint claims do not let two shell-capable writers share a checkout"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "no two writers were ever executing at the same instant"
         );
     }
 }
