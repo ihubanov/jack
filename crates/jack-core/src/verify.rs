@@ -3050,9 +3050,8 @@ mod tests {
         // unconditionally would let a run whose judge answers perfectly well burn that cap for
         // nothing. This row pins the split.
         let task = TaskStatement::from_text("stand up the app on localhost:3000");
-        let calls = [ToolCall::new("Bash", false, "ok").with_input(
-            "{\"command\":\"curl -sS http://localhost:3000/\"}",
-        )];
+        let calls = [ToolCall::new("Bash", false, "ok")
+            .with_input("{\"command\":\"curl -sS http://localhost:3000/\"}")];
         let mut budget = EvidenceBudget::new();
         let _ = code_acceptance(&task, &calls);
         assert_eq!(

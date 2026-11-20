@@ -593,7 +593,10 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
             vec![tool_definition("Bash"), tool_definition("Edit")],
             Box::new(StubToolRunner::returning("ok")),
         )
-        .run_with(vec![user("look into the flaky release gate")], Some(&recorder))
+        .run_with(
+            vec![user("look into the flaky release gate")],
+            Some(&recorder),
+        )
         .await
         .expect("the run terminates");
 
