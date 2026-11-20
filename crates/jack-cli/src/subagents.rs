@@ -1136,29 +1136,31 @@ pub fn agent_tool_runner(
     let handle = tokio::runtime::Handle::current();
     let pool_execute: jack_core::graph_workers::GraphExecute = {
         let shared = Arc::clone(&shared);
-        Arc::new(move |id: &str, prompt: &str, declared: Option<Vec<String>>| {
-            let spec = jack_core::SubagentSpec {
-                description: format!("graph subtask {id}"),
-                prompt: prompt.to_string(),
-                subagent_type: None,
-                model: None,
-                run_in_background: false,
-                name: None,
-                team_name: None,
-                mode: None,
-                isolation: None,
-                // #609 (3): the node's own claim rides into the child, which is where the
-                // enforcement can actually see the paths a write names.
-                write_set: declared,
-            };
-            let started = std::time::Instant::now();
-            let output = handle.block_on(shared.spawn(spec));
-            let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            match jack_core::graph_workers::failure_for(output.is_error) {
-                Some(failure) => jack_core::graph_workers::SubtaskRun::failed(failure, wall_ms),
-                None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
-            }
-        })
+        Arc::new(
+            move |id: &str, prompt: &str, declared: Option<Vec<String>>| {
+                let spec = jack_core::SubagentSpec {
+                    description: format!("graph subtask {id}"),
+                    prompt: prompt.to_string(),
+                    subagent_type: None,
+                    model: None,
+                    run_in_background: false,
+                    name: None,
+                    team_name: None,
+                    mode: None,
+                    isolation: None,
+                    // #609 (3): the node's own claim rides into the child, which is where the
+                    // enforcement can actually see the paths a write names.
+                    write_set: declared,
+                };
+                let started = std::time::Instant::now();
+                let output = handle.block_on(shared.spawn(spec));
+                let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match jack_core::graph_workers::failure_for(output.is_error) {
+                    Some(failure) => jack_core::graph_workers::SubtaskRun::failed(failure, wall_ms),
+                    None => jack_core::graph_workers::SubtaskRun::done(output.content, wall_ms),
+                }
+            },
+        )
     };
     (
         Box::new(AgentToolRunner::new(Arc::clone(&shared), inner)),

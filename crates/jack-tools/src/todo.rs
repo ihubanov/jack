@@ -364,7 +364,9 @@ impl Tool for TodoWrite {
                         match normalise_files(list, &ctx.workspace_root) {
                             Ok(files) => Some(files),
                             Err(err) => {
-                                return Outcome::error(format!("TodoWrite: todos[{i}].files: {err}"));
+                                return Outcome::error(format!(
+                                    "TodoWrite: todos[{i}].files: {err}"
+                                ));
                             }
                         }
                     }
@@ -434,7 +436,10 @@ fn todo_id(content: &str, occurrence: usize) -> String {
 ///   accepted because it does denote one subtree. Anything else containing a glob is refused.
 ///
 /// Duplicates are collapsed so one file named twice cannot look like a wider claim than it is.
-fn normalise_files(list: &[Value], workspace_root: &std::path::Path) -> Result<Vec<String>, String> {
+fn normalise_files(
+    list: &[Value],
+    workspace_root: &std::path::Path,
+) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for raw in list {
         let Some(path) = raw.as_str() else {
@@ -451,10 +456,13 @@ fn normalise_files(list: &[Value], workspace_root: &std::path::Path) -> Result<V
         }
         let normalised = std::path::Path::new(path)
             .components()
-            .try_fold(std::path::PathBuf::new(), |acc, component| match component {
-                std::path::Component::Normal(part) => Ok(acc.join(part)),
-                _ => Err(()),
-            })
+            .try_fold(
+                std::path::PathBuf::new(),
+                |acc, component| match component {
+                    std::path::Component::Normal(part) => Ok(acc.join(part)),
+                    _ => Err(()),
+                },
+            )
             .map_err(|()| format!("`{path}` must not contain `..` or `.` components"))?;
         // Joined onto the root and checked back: a path that normalises outside the project is
         // refused even though every component was `Normal` (e.g. on a symlinked root).

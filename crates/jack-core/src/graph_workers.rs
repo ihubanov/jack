@@ -821,7 +821,11 @@ mod tests {
         let nothing: &[&str] = &[];
         let empty = graph_with_write_sets(
             "g",
-            &[("a", Some(nothing)), ("b", Some(nothing)), ("c", Some(nothing))],
+            &[
+                ("a", Some(nothing)),
+                ("b", Some(nothing)),
+                ("c", Some(nothing)),
+            ],
         );
         let ready = ready_subtasks(&empty);
         assert_eq!(ready.len(), 3, "three ready subtasks");
@@ -835,7 +839,10 @@ mod tests {
         // can never be the reason a peering is refused.
         let mixed = graph_with_write_sets(
             "g",
-            &[("declared", Some(&["known.rs"][..])), ("empty", Some(&[][..]))],
+            &[
+                ("declared", Some(&["known.rs"][..])),
+                ("empty", Some(&[][..])),
+            ],
         );
         assert_eq!(
             planned_width(&mixed, &ready_subtasks(&mixed), 8),

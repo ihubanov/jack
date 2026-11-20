@@ -186,15 +186,14 @@ pub use agents::{
     ensure_agent_types_reminder_with, is_agent_types_reminder, is_read_only_subagent,
     is_read_only_subagent_resolved, plugin_agent, render_tool_allowlist, subagent_definition,
     subagent_own_prompt, subagent_system_prompt, subagent_system_prompt_resolved, subagent_trailer,
-    tool_allowlist_resolved, write_set_violation, AdoptedJob, AgentToolRunner, BackgroundDispatcher,
-    BackgroundJob,
-    ChildAgentFactory, ChildToolObserver, DispatchError, Isolation, ModelChoice, PermissionMode,
-    PluginAgent, SpawnedAgents, SubagentDefinition, SubagentRunner, SubagentSpawner, SubagentSpec,
-    SubagentSpecError, ToolAllowlist, AGENT_TYPES_POINTER, AGENT_TYPES_REMINDER_HEADER,
-    BACKGROUND_RELAY_PROMPT, EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT,
-    GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT, STATUSLINE_SETUP_SUBAGENT_PROMPT,
-    STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT,
-    VERIFICATION_WHEN_TO_USE,
+    tool_allowlist_resolved, write_set_violation, AdoptedJob, AgentToolRunner,
+    BackgroundDispatcher, BackgroundJob, ChildAgentFactory, ChildToolObserver, DispatchError,
+    Isolation, ModelChoice, PermissionMode, PluginAgent, SpawnedAgents, SubagentDefinition,
+    SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist,
+    AGENT_TYPES_POINTER, AGENT_TYPES_REMINDER_HEADER, BACKGROUND_RELAY_PROMPT,
+    EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT, GENERAL_PURPOSE_SUBAGENT_PROMPT,
+    PLAN_SUBAGENT_PROMPT, STATUSLINE_SETUP_SUBAGENT_PROMPT, STATUSLINE_SETUP_WHEN_TO_USE,
+    SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT, VERIFICATION_WHEN_TO_USE,
 };
 pub use deferred::{ToolSelection, ToolSelector};
 pub use dispatch::{

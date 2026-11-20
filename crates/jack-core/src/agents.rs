@@ -3197,7 +3197,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
-        write_set: None,
+            write_set: None,
         };
         for ty in ["Explore", "Plan"] {
             let refusal = read_only_dispatch_refusal(&spec(ty))
@@ -5906,14 +5906,24 @@ mod tests {
         let cwd = std::path::Path::new("/work/repo");
         let declared = vec!["src/main.rs".to_string()];
         assert_eq!(
-            write_set_violation(&declared, "Write", &serde_json::json!({"file_path": "/work/repo/src/main.rs"}), cwd),
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+                cwd
+            ),
             None,
             "an exact path in the set is the case the claim exists for"
         );
         // The same file spelled relatively resolves against the cwd, so the two spellings agree —
         // the reason the comparison happens after both are normalised to repo-relative.
         assert_eq!(
-            write_set_violation(&declared, "Edit", &serde_json::json!({"file_path": "src/main.rs"}), cwd),
+            write_set_violation(
+                &declared,
+                "Edit",
+                &serde_json::json!({"file_path": "src/main.rs"}),
+                cwd
+            ),
             None,
             "a relative path is resolved against the subtask's own cwd"
         );
@@ -5930,7 +5940,10 @@ mod tests {
             cwd,
         )
         .expect("a file outside the set is a violation");
-        assert!(refusal.contains("src/other.rs"), "the refusal names the path");
+        assert!(
+            refusal.contains("src/other.rs"),
+            "the refusal names the path"
+        );
         assert!(refusal.contains("src/main.rs"), "and the claim it broke");
     }
 
@@ -5958,8 +5971,13 @@ mod tests {
         let cwd = std::path::Path::new("/work/repo");
         let declared = vec!["src/**".to_string()];
         assert!(
-            write_set_violation(&declared, "Write", &serde_json::json!({"file_path": "/etc/passwd"}), cwd)
-                .is_some(),
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/etc/passwd"}),
+                cwd
+            )
+            .is_some(),
             "a subtask that promised a set cannot write outside the project it exists in"
         );
     }
@@ -5997,7 +6015,12 @@ mod tests {
     fn a_read_tool_is_never_a_violation() {
         let cwd = std::path::Path::new("/work/repo");
         assert_eq!(
-            write_set_violation(&[], "Read", &serde_json::json!({"file_path": "/work/repo/src/main.rs"}), cwd),
+            write_set_violation(
+                &[],
+                "Read",
+                &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+                cwd
+            ),
             None,
             "a read is not a write, whatever the set claims"
         );
