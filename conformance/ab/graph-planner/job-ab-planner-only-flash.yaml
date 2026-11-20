@@ -1,26 +1,34 @@
-# Arm 1 of 2 — "planner-only": the branch-triggered planner split ON, the worker pool at its
-# default of one. STAGED, NOT LAUNCHED.
+# Arm 1 of 2 — the graph pilot ON at ONE executor, so the branch-triggered planner split is the only
+# extra inference available. STAGED, NOT LAUNCHED.
+#
+# ## #609: this is no longer "planner-only"
+#
+# The old label said "planner split ON, worker pool at its default of one", as if the two halves were
+# independent opt-ins. They are not any more. Since #609 the graph pilot is ONE switch (`JACK_GRAPH`,
+# ON by default) covering the planner split and the worker pool together, and there is deliberately
+# no reachable state with one on and the other off.
+#
+# What this arm still is: the pilot ON with a pool size of one, which is the shipped default and the
+# configuration the f2474f74 re-run measured (workers=1 in both arms; 15 and 17 of 25 against a 17
+# baseline). Against arm 2 (same pilot, two executors) it isolates pool WIDTH. It does not isolate
+# "planner versus workers" — that decomposition is no longer expressible, and the report must not
+# claim it.
 #
 # LAUNCH GATE (supervisor's condition, measured, currently UNMET): jack-lane's planner telemetry
-# must merge first, so each trial records how many planner inferences fired. As of origin/main
-# a2056d98f there is no runtime planner-inference counter — `planner_inference` occurs only as a
-# test-fn name (crates/jack-cli/tests/planner_split_611.rs:286), and `inferences_fired` /
-# `planner_inferences` / `inference_count` have 0 hits on origin/main and on the 611/612/610
-# jack-dev refs. `planner_turns: AtomicU32` exists (agent.rs:1857) but its accessor is private and
-# never logged. Until that lands, a trial cannot say "N planner inferences fired", so this arm
-# would produce a pass count with no activation witness — the #604 inert-arm failure mode.
+# must merge first, so each trial records how many planner inferences fired. Without a per-trial
+# counter this arm produces a pass count with no activation witness — the #604 inert-arm failure
+# mode.
 #
-# Both switches are real and wired as of origin/main (the old "NO-OP, parsed nowhere" label is
-# false): JACK_GRAPH_PLANNER is parsed at crates/jack-core/src/planner.rs:75, default OFF, and
-# consumed via .with_planner_settings at crates/jack-cli/src/turn.rs:2406 inside async fn prepare
-# (:1712, production — turn.rs's first cfg(test) is :3939).
+# Both halves are real and wired (the old "NO-OP, parsed nowhere" label is false): `JACK_GRAPH` is
+# resolved once in crates/jack-core/src/planner.rs (`GraphSwitch`), consumed by
+# `.with_planner_settings` in both CLI drivers (turn.rs / interactive.rs, production paths), and the
+# pool gate in `jack-core`'s `graph_workers::pool_workers`.
 #
 # Preconditions this yaml depends on, all verified:
-#   * a persisted session. Both planner arms are gated on it (turn.rs:1851, 2409) and `jack --print`
-#     IS persisted — main.rs:2217 `persist: !cli.no_session_persistence`, default on, and the TB
+#   * a persisted session. Both pilot halves are gated on it, and `jack --print`
+#     IS persisted — main.rs `persist: !cli.no_session_persistence`, default on, and the TB
 #     adapter forwards no --no-session-persistence.
-#   * a binary that contains #611 wiring. The previously pinned jack-144331f7 does NOT: `git grep
-#     JACK_GRAPH_PLANNER 144331f7` = 0 files. Pin a build at or after 9372eede5 / 7e6ded7d8.
+#   * a binary that contains the #609 single switch. The previously pinned jack-144331f7 does NOT.
 job_name: ab-planner-only-flash
 jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
 agents:
@@ -33,9 +41,11 @@ agents:
     env:
       JACK_THINKING: ""
       JACK_VERIFY_DONE_CHECK: "1"
-      JACK_GRAPH_PLANNER: "1"
-      # Redundant (DEFAULT_WORKERS = 1, jack-graph/src/workers.rs:88) but self-documenting: this
-      # arm isolates the planner by holding the pool shut.
+      # The pilot's ONE switch. Explicit rather than omitted: ON is the default since #609, and an
+      # inherited environment must not be able to flip it.
+      JACK_GRAPH: "1"
+      # The pool SIZE, not a switch — redundant with DEFAULT_WORKERS = 1 but self-documenting: this
+      # arm holds the pool at one executor so pool width is the only thing arm 2 changes.
       JACK_GRAPH_WORKERS: "1"
 datasets:
   # TODO(resolved at launch): the 25-task hold-out subset. The closed ab4 arms were scored on it,

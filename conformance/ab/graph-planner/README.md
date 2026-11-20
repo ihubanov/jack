@@ -23,8 +23,23 @@ mechanism from harness noise.
 
 ## The gate mapping the plan's wording implies, measured against the tree
 
+> **Superseded for the switch name by #609 (2026-11-20). Read this box before the table.**
+>
+> The table below is a *historical measurement at `144331f7`* and is left intact because its
+> numbers were true at that sha. The name it calls non-existent has since been replaced: the graph
+> pilot is now **ONE switch, `JACK_GRAPH`, ON by default**, covering the planner split and the
+> worker pool together. `JACK_GRAPH_PLANNER` and `JACK_GRAPH_WORKERS` are no longer product knobs —
+> they survive only as deprecated aliases (a falsy value turns the whole pilot off, with a
+> one-line debug note; a truthy value does nothing), and `JACK_GRAPH_WORKERS` additionally still
+> sets pool *size* (1 by default). There is deliberately no reachable state with one half on and
+> the other off.
+>
+> **Consequence for every arm in this directory:** you can no longer isolate planner from workers.
+> The only contrast left is pool WIDTH with the pilot on. Any older text here that says an arm
+> "turns the planner on with the pool shut" is describing a configuration that no longer exists.
+
 The plan names three switches: `JACK_VERIFY_DONE_CHECK=1`, `JACK_GRAPH_PLANNER=1`,
-"Stage 0 gate on". Only the first exists. Measured at `144331f7` (`origin/main` as of
+"Stage 0 gate on". At `144331f7` only the first existed. Measured at `144331f7` (`origin/main` as of
 12:23Z 2026-11-18) and on the A/B binaries (`94051a4e` sha `db35f236d2c8b736`;
 `de0bed0d` sha `6fd23f98…`):
 
@@ -34,16 +49,17 @@ The plan names three switches: `JACK_VERIFY_DONE_CHECK=1`, `JACK_GRAPH_PLANNER=1
 > ancestry rows in "What is merged vs. what is wired" are, and have been corrected. The
 > `agent.rs` line reference was also wrong (6578 → **6581**).
 
-| plan's switch | real variable | evidence |
+| plan's switch | real variable | evidence (as measured at `144331f7`) |
 |---|---|---|
 | `JACK_VERIFY_DONE_CHECK=1` | **exists**, opt-in default **OFF** | `crates/jack-core/src/verify.rs:205`; present in binary strings |
-| `JACK_GRAPH_PLANNER=1` | **does not exist** — 0 occurrences in source, 0 in binary | binary exposes only `JACK_VERIFY_{DONE_CHECK,CONFIRM,PREGATE_TOOLS,GATE}` |
+| `JACK_GRAPH_PLANNER=1` | at that sha: **did not exist**. **Now:** deprecated alias for the pilot | since #609 the product switch is `JACK_GRAPH` (ON by default) resolved once in `crates/jack-core/src/planner.rs` (`GraphSwitch`); a falsy alias turns the pilot off, a truthy one does nothing |
 | "Stage 0 gate on" | **no separate flag** — Stage 0 is gated by the same done-check | `agent.rs:6581` `let derived = if settings.done_check {…}`; `prove_goal` (`agent.rs:6596`) runs only on those derived criteria |
 
-So "all-on" as the repo currently stands **is** `JACK_VERIFY_DONE_CHECK=1`. The
-`JACK_GRAPH_PLANNER` line below is carried as a literal so the intent is recorded, but it
-is a **no-op**: it changes no behaviour. It must not be read as evidence that the planner
-split ran.
+So at `144331f7` "all-on" **was** `JACK_VERIFY_DONE_CHECK=1`, and the `JACK_GRAPH_PLANNER` line in
+the yamls was a **no-op**. That is no longer the situation: `JACK_GRAPH` is a real, wired switch and
+it is ON unless told otherwise, so an "all-on" arm and an unconfigured run are now the *same*
+configuration. A meaningful arm has to vary pool width (`JACK_GRAPH_WORKERS`) or opt out
+(`JACK_GRAPH=0`); setting `JACK_GRAPH=1` alone buys nothing but explicitness.
 
 ## What is merged vs. what is wired
 
@@ -96,10 +112,10 @@ binaries, verified by `file`: both are `ELF 64-bit LSB pie executable, x86-64, s
 `4a672ecc5d74e7e86913edb137cf057849593ad124026f4e5b6c317e2dfee98d` (verified byte-identical
 by re-hashing on the Mac after transfer). Artifacts expire 2026-11-25T12:43Z.
 
-**Measured on that binary, and it settles the naming question:** `JACK_VERIFY_DONE_CHECK`
-= 1 occurrence, **`JACK_GRAPH_PLANNER` = 0**. So even on a binary that *does* contain
-#609 Stage 0, "all-on" is still only the done-check flag. The graph/planner attribution
-caveat above is unaffected by the new binary.
+**Measured on that binary, and it settled the naming question for that sha:** `JACK_VERIFY_DONE_CHECK`
+= 1 occurrence, **`JACK_GRAPH_PLANNER` = 0**. So on `jack-144331f7`, "all-on" was only the
+done-check flag. **`jack-144331f7` therefore must not be the mount for a graph/planner arm** — mount
+a build at or after #609's single switch, or the arm is inert (#604).
 
 Concurrency matches each model's existing configs: Flash `2`, Qwen `1` (the Qwen endpoint
 has 8 slots shared with other lanes).

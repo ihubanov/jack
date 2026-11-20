@@ -1665,7 +1665,8 @@ pub async fn run_interactive(
         agent_config.model.clone(),
     ));
     // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
-    // below, and `None` unless `JACK_GRAPH_PLANNER` is truthy. Taking the model here rather than
+    // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
+    // truthy. Taking the model here rather than
     // re-resolving it keeps the planner on the session's own model, so a planner turn is never
     // charged to a model the session was not configured to run.
     let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
@@ -1718,15 +1719,16 @@ pub async fn run_interactive(
     // prompt. The turn loop seeds it at the first submitted prompt, via
     // `turn::seed_planner_goal` — the same helper the `-p` driver calls.
     //
-    // Every arm is gated on `JACK_GRAPH_PLANNER`, and the split additionally on a persisted session
-    // (no graph on disk ⇒ nothing to plan over), so a default launch builds the same `Agent` it
-    // built before: default settings, no planner, no inference, the linear loop.
+    // Every arm is gated on the graph pilot's one switch (`JACK_GRAPH`, ON by default since #609),
+    // and the split additionally on a persisted session
+    // (no graph on disk ⇒ nothing to plan over), so a launch with nothing to plan over builds the
+    // linear loop: no planner, no inference.
     .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
     // #612 Stage 3: the SAME journal `TodoWrite` mirrors into (armed above) and the SAME sub-agent
     // dispatch the `Agent` tool uses, so the worker pool runs a ready subtask as a normal child.
     // Persisted sessions only — an unpersisted run has no graph on disk and no id to name a claims
-    // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless
-    // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is unchanged.
+    // dir after. Arming is inert on its own: `run_graph_pool` returns immediately unless the switch
+    // is on AND the deprecated size parse is above its default of 1.
     .with_graph_journal(graph_journal.clone())
     .with_graph_workers(
         graph_spawner,
@@ -2672,8 +2674,9 @@ pub async fn run_interactive(
                     // in-flight total of zero, and the branch trigger collapses forever.
                     //
                     // Idempotent (`Journal::seed_goal` replays before it appends), so a long
-                    // session seeds once and later turns are no-ops. Gated on `JACK_GRAPH_PLANNER`
-                    // so a default launch writes nothing it did not write before, and best-effort
+                    // session seeds once and later turns are no-ops. Gated on the graph pilot's one
+                    // switch (`JACK_GRAPH`, ON by default since #609) so a launch that opted out
+                    // writes nothing it did not write before, and best-effort
                     // because a turn must never fail over an optional inference.
                     if let (Some(journal), true) = (
                         graph_journal.as_ref(),

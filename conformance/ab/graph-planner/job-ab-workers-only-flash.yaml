@@ -1,26 +1,31 @@
-# Arm 2 of 2 — "workers-only": the worker pool ON at two, the planner split OFF. STAGED, NOT
-# LAUNCHED.
+# Arm 2 of 2 — the worker pool at two executors, with the graph pilot ON. STAGED, NOT LAUNCHED.
+#
+# ## #609 changed what this arm can be
+#
+# This file used to be "workers-only": pool of two, planner OFF. **That arm no longer exists.** Since
+# #609 the graph pilot is ONE switch (`JACK_GRAPH`, ON by default) governing the planner split and
+# the worker pool together, so every configuration that runs a pool also runs the planner split —
+# there is deliberately no state where one is on and the other off. An arm that turns the planner
+# off must now turn the pool off with it, which is the single-executor baseline, not a workers arm.
+#
+# What survives is the *size* knob: `JACK_GRAPH_WORKERS` is a deprecated size parse (default 1,
+# clamped 1..=64) and never an on/off switch. So the reachable contrast is "pilot on, one executor"
+# (arm 1) against "pilot on, two executors" (this arm). It is a pool-width comparison, not a
+# planner-vs-workers decomposition, and the report must say so.
 #
 # LAUNCH GATE (supervisor's condition, measured, currently UNMET): jack-lane's planner telemetry
-# must merge first. See job-ab-planner-only-flash.yaml for the measurement. It matters MORE for
-# this arm than for arm 1: with the planner off, a trial produces no planner inferences *by
-# design*, so "0 inferences" is the expected reading and only a per-trial counter can distinguish
-# "the planner correctly stayed off" from "the arm never armed". Without the counter this arm's
-# zero is not evidence.
+# must merge first. See job-ab-planner-only-flash.yaml for the measurement. It still matters here:
+# the planner is ON in this arm, so a trial's planner-inference count is the activation witness that
+# the pilot armed at all.
 #
-# JACK_GRAPH_WORKERS is parsed at crates/jack-graph/src/workers.rs:102 (`workers_from_env`), default
-# DEFAULT_WORKERS = 1 (:88), clamped to 1..=64 (:94) with a bad value falling back to the default
-# rather than failing. The multi-worker path is reachable in production: .with_graph_workers at
-# crates/jack-cli/src/turn.rs:2416 (async fn prepare, :1712 — not cfg(test)), consumed by
-# run_graph_pool (agent.rs:2184) whose FIRST check is the guard
+# JACK_GRAPH_WORKERS is parsed at crates/jack-graph/src/workers.rs (`workers_from_env`), default
+# DEFAULT_WORKERS = 1, clamped to 1..=64 with a bad value falling back to the default rather than
+# failing. Whether a pool may run at all is `jack-core`'s `graph_workers::pool_workers`, which asks
+# `planner::GraphSwitch` FIRST and returns 1 when the pilot is off; the loop then checks
 #
-#     if crate::graph_workers::pool_workers() <= 1 { return None; }   // agent.rs:2185-2187
+#     if crate::graph_workers::pool_workers() <= 1 { return None; }   // agent.rs, run_graph_pool
 #
-# so any value in 2..=64 unlocks the pool and 0/garbage is the unchanged single-worker path.
-#
-# What this arm does and does not claim: it gives the agent's already-mirrored TODO graph to a pool
-# of two executors (#612 Stage 3). It does NOT test the planner — JACK_GRAPH_PLANNER is left unset.
-# Set explicitly to "0" rather than omitted so an inherited environment cannot turn it on.
+# so a size in 2..=64 unlocks the pool only while the pilot is on.
 job_name: ab-workers-only-flash
 jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
 agents:
@@ -33,7 +38,11 @@ agents:
     env:
       JACK_THINKING: ""
       JACK_VERIFY_DONE_CHECK: "1"
-      JACK_GRAPH_PLANNER: "0"
+      # Explicit rather than omitted: the pilot is ON by default since #609, and an inherited
+      # environment must not be able to flip it. `0` here would collapse this arm into the
+      # single-executor baseline.
+      JACK_GRAPH: "1"
+      # The size, not a switch. Deprecated name kept until the parse is retired.
       JACK_GRAPH_WORKERS: "2"
 datasets:
   # TODO(resolved at launch): the 25-task hold-out subset — same note as arm 1, same requirement.

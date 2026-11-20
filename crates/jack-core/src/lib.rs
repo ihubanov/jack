@@ -70,15 +70,17 @@ pub mod dynmem;
 // gap in this crate: the loop needs a `jack_graph::Journal` to read a frontier from, and the one
 // production journal is #610 Stage 1's (`SessionStore::graph_path` + `register_with_journal`),
 // which installs and resumes the todo list. Until that lands, `with_graph_journal` is `None` in
-// production and the gate decides nothing. OFF by default behind `JACK_GRAPH_PLANNER` regardless,
-// until its §9 A/B shows it wins.
+// production and the gate decides nothing. Its switch is the graph pilot's, `JACK_GRAPH`, which
+// is ON by default (#609); `JACK_GRAPH=0` turns the whole pilot off.
 pub mod planner;
 // #611 Stage 2: the real planner inference. `planner` owns *when* a planner turn is spent; this
 // owns *what it does* — one bounded, tool-less model call that re-plans a branched frontier.
 pub mod planner_spend;
 // #612 Stage 3 (#609 §5): offer the graph's ready subtasks to a worker pool. Same posture as
-// `planner` above — CALLABLE BUT UNWIRED: the pool size comes from `JACK_GRAPH_WORKERS` (unset =
-// one worker, the single-executor path), and the claim directory, journal and per-subtask executor
+// `planner` above — CALLABLE BUT UNWIRED: the size comes from the deprecated `JACK_GRAPH_WORKERS`
+// (default one worker, the single-executor path), and whether a pool runs at all is the SAME one
+// switch the planner uses, so the two halves can never disagree (#609). The claim directory,
+// journal and per-subtask executor
 // are parameters, so the loop that calls it is `#610` MR 5's to land.
 pub mod graph_workers;
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or

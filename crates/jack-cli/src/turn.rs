@@ -1458,7 +1458,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         let initial_len = messages.len();
         // #611 Stage 2: seed the root goal from this session's task prompt, exactly as `-p` does.
         // Idempotent, so a held session that answers several turns seeds once. Best-effort and
-        // gated on `JACK_GRAPH_PLANNER`, so a default held run writes nothing new.
+        // gated on the graph pilot's switch (`JACK_GRAPH`, ON by default since #609), so a held run
+        // that opted out writes nothing new.
         seed_planner_goal(prep.graph_path.as_deref(), &text);
         messages.push(Message {
             role: Role::User,
@@ -1861,8 +1862,8 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
 ///
 /// No-ops when:
 /// * the run is unpersisted (no journal, nothing to seed),
-/// * `JACK_GRAPH_PLANNER` is off — so a default run writes **nothing** it did not write before,
-///   which is the arming contract this MR is held to,
+/// * the graph pilot is off (`JACK_GRAPH=0`, or a falsy pre-#609 alias) — a run that opted out
+///   writes **nothing** it did not write before,
 /// * the journal already holds a goal (a resumed session — `seed_goal` replays first).
 ///
 /// Best-effort: a journal that cannot record its goal leaves the planner declining, and a turn must
@@ -2617,7 +2618,8 @@ async fn prepare(
         agent_config.model.clone(),
     ));
     // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
-    // below, and `None` unless `JACK_GRAPH_PLANNER` is truthy. Taking the model here rather than
+    // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
+    // truthy. Taking the model here rather than
     // re-resolving it is what keeps the planner on the session's own model, so a planner turn can
     // never be charged to a model the session was not configured to run.
     let planner_split: Option<Arc<dyn jack_core::planner::PlannerSplit>> = (graph_journal
@@ -2679,18 +2681,19 @@ async fn prepare(
     // contiguous `with_planner_*` / `with_graph_*` block is deliberate: the graph journal is what
     // makes the planner meaningful, so a reader sees the three arms together.
     //
-    // Every arm is gated on `JACK_GRAPH_PLANNER`, and the split additionally on a persisted session
-    // (no graph on disk ⇒ nothing to plan over), so a default run builds the same `Agent` it built
-    // before: default settings, no planner, no inference, the linear loop.
+    // Every arm is gated on the graph pilot's one switch (`JACK_GRAPH`, ON by default since #609),
+    // and the split additionally on a persisted session
+    // (no graph on disk ⇒ nothing to plan over), so the switch on with nothing to plan over builds
+    // the linear loop: no planner, no inference.
     .with_planner_settings(jack_core::planner::PlannerSettings::from_env())
     // #612 Stage 3: give the agent the SAME journal the `TodoWrite` tool mirrors into (above) and
     // the SAME sub-agent dispatch the `Agent` tool uses, so the worker pool can run a ready
     // subtask as a normal child. Both are armed only for a persisted session: an unpersisted run
     // has no graph on disk and no id to name a claims dir after.
     //
-    // Arming changes nothing by itself — `run_graph_pool` returns immediately unless
-    // `JACK_GRAPH_WORKERS` is above its default of 1, so the default path is the one that ran
-    // before this MR.
+    // Arming changes nothing by itself — `run_graph_pool` returns immediately unless the switch is
+    // on AND the deprecated size parse is above its default of 1, so the shipped path is the one
+    // that ran before this MR.
     .with_graph_journal(graph_journal.clone())
     .with_graph_workers(
         graph_spawner,

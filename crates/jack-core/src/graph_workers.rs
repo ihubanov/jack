@@ -14,12 +14,17 @@
 //! an architecture that is still in flight, and it is why no file this module touches is one of
 //! MR 5's.
 //!
-//! ## Size comes from `JACK_GRAPH_WORKERS`, default 1
+//! ## Whether a pool runs is the graph pilot's one switch (#609)
 //!
-//! `Pool::new` already resolves the pool size from that variable and clamps it to
-//! `1..=MAX_WORKERS` ([`jack_graph::workers::workers_from_env`]), so unset — or unparseable — is
-//! one worker, which is the same single-executor path the loop has today. This module adds no
-//! second interpretation of the variable.
+//! [`pool_workers`] is the gate: it asks [`crate::planner::GraphSwitch`] first, so a pilot that is
+//! off (`JACK_GRAPH=0`, or a falsy deprecated alias) never stands a pool up no matter what size was
+//! asked for. The size itself still comes from the pre-#609 `JACK_GRAPH_WORKERS` name, default one
+//! — [`jack_graph::workers::workers_from_env`] clamps it to `1..=MAX_WORKERS` — and one worker
+//! means the loop's own single inference stays the executor.
+//!
+//! So "the pilot is on by default" opens the gate; it does not, by itself, start a second executor.
+//! That is deliberate: the f2474f74 re-run measured workers=1 in both arms, 15 and 17 of 25 against
+//! a 17 baseline, so the measured ON state is the one with no extra pool.
 //!
 //! ## Why this is UNWIRED
 //!
@@ -62,11 +67,11 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
     ready
 }
 
-/// Work every ready subtask in `journal`'s graph with a pool of `JACK_GRAPH_WORKERS` workers.
+/// Work every ready subtask in `journal`'s graph with a pool of [`pool_workers`] workers.
 ///
 /// `claims_dir` is where the CAS files live; `execute` runs one subtask and reports what it spent.
-/// The pool size comes from the environment, so an unset variable is today's single worker and
-/// the caller passes no knob.
+/// The size is the deprecated `JACK_GRAPH_WORKERS` parse, defaulting to today's single worker;
+/// whether to call this at all is the graph pilot's switch, checked by [`pool_workers`].
 ///
 /// # Errors
 ///
@@ -94,16 +99,27 @@ where
     Pool::new(&claims, journal).run(&ready, execute)
 }
 
-/// The pool size this process should use, read from `JACK_GRAPH_WORKERS`.
+/// The pool size this process should use — `1` unless the graph pilot is on and a size was set.
 ///
-/// The one place the loop asks whether to run a pool at all. [`Pool::new`] reads the same variable
-/// through [`jack_graph::workers::workers_from`], so this is not a second interpretation of it —
-/// it is the same parse, surfaced to a caller that must decide *before* standing a pool up.
+/// The one place the loop asks whether to run a pool at all. Since #609 the pilot is one switch,
+/// so this asks [`crate::planner::GraphSwitch`] rather than reading the environment itself: there
+/// is one resolution point, and `jack-graph` no longer parses an on/off variable of its own (its
+/// [`jack_graph::workers::DEFAULT_WORKERS`] is the size for a pool someone constructed directly).
 ///
-/// **A return of `1` is the default and means "do not run a pool".** The main loop's own single
-/// worker inference is then the executor, which is what keeps the default path byte-identical.
+/// **A return of `1` means "do not run a pool".** The main loop's own single worker inference is
+/// then the executor. That is the shipped state: the pilot is ON by default but the pool size
+/// defaults to one, which is exactly the configuration the f2474f74 re-run measured — workers=1 in
+/// both arms, 15 and 17 of 25 against a 17 baseline — so "on by default" opens the gate without
+/// standing up a second executor.
+///
+/// The size still comes from the deprecated `JACK_GRAPH_WORKERS` name, because retiring that parse
+/// would leave no way to run a pool at all; a falsy value there is the pilot's off-alias, which
+/// [`crate::planner::GraphSwitch`] handles.
 #[must_use]
 pub fn pool_workers() -> usize {
+    if !crate::planner::GraphSwitch::from_env().enabled {
+        return 1;
+    }
     jack_graph::workers::workers_from_env()
 }
 

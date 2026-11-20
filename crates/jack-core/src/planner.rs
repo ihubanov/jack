@@ -3,8 +3,16 @@
 //!
 //! This module is **pure and unwired**. It decides *when* a planner inference would be spent and
 //! *when* a loop is stagnating; it spends nothing, calls no model, and mutates no graph. Stage 2's
-//! wiring into `agent.rs`'s execution loop and the §9 A/B land after this, so with
-//! [`PlannerSettings::install_default`] (OFF) this module cannot change behaviour.
+//! wiring into `agent.rs`'s execution loop and the §9 A/B land after this.
+//!
+//! ## One switch, on by default (#609)
+//!
+//! The planner split is no longer a knob of its own. It is one half of the **graph pilot**, whose
+//! single switch is [`GRAPH_SWITCH`] (`JACK_GRAPH`) and whose default is ON;
+//! [`GraphSwitch`] is the one resolution point both this gate and
+//! [`crate::graph_workers::pool_workers`] ask, so no configuration can arm one half and disarm the
+//! other. `JACK_GRAPH=0` turns the whole pilot off. The pre-#609 names are read only by
+//! [`GraphSwitch`]'s deprecation shim and can only ever subtract.
 //!
 //! ## The rule (§3)
 //!
@@ -104,40 +112,192 @@ impl StagnationSettings {
     }
 }
 
-/// The switches for this module, resolved from the environment.
+/// The graph pilot's **one** switch (#609): the planner split and the worker pool, together.
+pub const GRAPH_SWITCH: &str = "JACK_GRAPH";
+
+/// The pre-#609 planner knob. **No longer a product knob** — read only by
+/// [`GraphSwitch::from_get`]'s deprecation shim, and only ever able to turn the pilot OFF.
+const PLANNER_ALIAS: &str = "JACK_GRAPH_PLANNER";
+
+/// The pre-#609 worker-pool knob. Same posture as [`PLANNER_ALIAS`]: a deprecated alias the shim
+/// understands, never a size.
+const WORKERS_ALIAS: &str = "JACK_GRAPH_WORKERS";
+
+/// The graph pilot — planner AND workers — is ONE thing, and it is ON unless
+/// [`GRAPH_SWITCH`] says otherwise.
 ///
-/// **Unset is OFF**, like the #600 done-check and unlike the verify gate: this changes when an
-/// inference is spent, so it stays opt-in until Stage 2's §9 A/B shows it wins. `JACK_GRAPH_PLANNER`
-/// is the operator's switch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PlannerSettings {
-    /// Whether the loop consults the planner split at all.
-    pub planner: bool,
+/// ## Why default-ON does not move the pass rate
+///
+/// The default-ON decision rests on the f2474f74 re-run, not on an argument: that run had
+/// `workers=1` in **both** arms and scored 15 and 17 of 25 against a 17 baseline, and the planner
+/// fired **0** times on linear tasks. So the pilot's ON state is the configuration that was
+/// measured, and arming it by default is a no-behaviour-change claim for a linear run.
+///
+/// The worker half of that sentence is load-bearing and is decided in
+/// [`crate::graph_workers::pool_workers`]: the pilot's ON pool size is one worker, which is the
+/// same single-executor path the A/B ran. See that function for the consequence.
+///
+/// ## One resolution point
+///
+/// Everything that needs to know whether the pilot runs — [`PlannerSettings`], which feeds
+/// `agent.rs`'s gate, and [`crate::graph_workers::pool_workers`], which decides whether a pool
+/// stands up — asks *this* type. There is deliberately no second parse, so no reachable state has
+/// the planner armed and the workers off: one boolean governs both.
+///
+/// ## Precedence, exhaustively
+///
+/// | environment | pilot |
+/// |---|---|
+/// | nothing set | **ON** (the default) |
+/// | `JACK_GRAPH=1` (or any truthy spelling) | ON |
+/// | `JACK_GRAPH=0` (or any falsy spelling) | OFF |
+/// | unset + `JACK_GRAPH_PLANNER=0` | OFF, with a note naming the alias |
+/// | unset + `JACK_GRAPH_WORKERS=0` | OFF, with a note naming the alias |
+/// | unset + either alias truthy | ON (an alias can never turn it *on*; it already is) |
+/// | `JACK_GRAPH` set + either alias set | **`JACK_GRAPH` wins outright** |
+///
+/// The last row is the invariant: an alias can only **subtract**, and only while the product knob
+/// is silent. An alias beside an explicit `JACK_GRAPH` is reported and then ignored, so the two
+/// old variables can never split the pilot into "planner on, workers off" or the reverse.
+///
+/// The falsy spellings are [`truthy`]'s — `""`, `0`, `false`, `no`, `off`, `disabled`, trimmed and
+/// case-folded — so one vocabulary still governs every switch in this crate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphSwitch {
+    /// Whether the graph pilot runs at all.
+    pub enabled: bool,
+    /// One line per deprecated variable this resolution had to interpret, ready for
+    /// [`Self::emit_deprecation_notes`]. Empty in the ordinary case.
+    pub notes: Vec<String>,
 }
 
-impl PlannerSettings {
-    /// The install policy: **OFF**, so an install that sets nothing behaves exactly as before.
+impl GraphSwitch {
+    /// The install policy: **ON**. An install that sets nothing runs the graph pilot.
     #[must_use]
     pub fn install_default() -> Self {
-        Self { planner: false }
+        Self {
+            enabled: true,
+            notes: Vec::new(),
+        }
     }
 
-    /// Resolve from the environment. An explicit `JACK_GRAPH_PLANNER` wins over the install
-    /// default; a falsy value (`0`, `false`, `no`, `off`, `disabled`, empty) leaves it off.
+    /// Resolve from the process environment. Emits nothing — [`Self::emit_deprecation_notes`] is
+    /// the caller's, so a resolution that never reaches a debug sink stays side-effect free.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
     }
 
-    /// [`Self::from_env`] over an injected lookup, so the parsing is testable without touching the
-    /// process environment.
+    /// [`Self::from_env`] over an injected lookup, so the parse is testable without touching the
+    /// process environment (which every test in the binary shares).
     #[must_use]
     pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
-        let mut settings = Self::install_default();
-        if let Some(value) = get("JACK_GRAPH_PLANNER") {
-            settings.planner = truthy(&value);
+        let mut notes = Vec::new();
+        // The product knob, when present, decides alone. Reporting the old names and then ignoring
+        // them is what stops a leftover `JACK_GRAPH_PLANNER=0` from contradicting a deliberate
+        // `JACK_GRAPH=1` — and the reverse.
+        if let Some(value) = get(GRAPH_SWITCH) {
+            for alias in [PLANNER_ALIAS, WORKERS_ALIAS] {
+                if let Some(old) = get(alias) {
+                    notes.push(format!(
+                        "jack-graph: {alias}=`{old}` is deprecated and IGNORED because \
+                         {GRAPH_SWITCH} is set; {alias} has no meaning of its own any more \
+                         (use {GRAPH_SWITCH}=0 to turn the graph pilot off)"
+                    ));
+                }
+            }
+            return Self {
+                enabled: truthy(&value),
+                notes,
+            };
         }
-        settings
+        // Nothing but aliases: the default is ON, and a falsy alias is an operator asking for the
+        // old opt-out. Any one falsy alias turns the WHOLE pilot off, which is the only way two
+        // independent-looking variables could otherwise disagree — and they must not.
+        let mut enabled = true;
+        for alias in [PLANNER_ALIAS, WORKERS_ALIAS] {
+            let Some(old) = get(alias) else { continue };
+            if truthy(&old) {
+                notes.push(format!(
+                    "jack-graph: {alias}=`{old}` is deprecated and no longer a knob; the graph \
+                     pilot is ON by default (use {GRAPH_SWITCH}=0 to turn it off)"
+                ));
+            } else {
+                enabled = false;
+                notes.push(format!(
+                    "jack-graph: {alias}=`{old}` is deprecated and turned the graph pilot OFF; \
+                     set {GRAPH_SWITCH}=0 instead"
+                ));
+            }
+        }
+        Self { enabled, notes }
+    }
+
+    /// Write this resolution's deprecation notes to the debug channel — **once per process**.
+    ///
+    /// `PlannerSettings::from_env` is called from several construction sites (the agent, both CLI
+    /// drivers, the goal seeder), so a caller-unguarded note would repeat the same line per site.
+    /// The once-guard is process-wide for the reason the debug sink is: one run, one notice.
+    ///
+    /// A no-op when debug mode is off, because `jack_provider::debug::log` has no sink to write
+    /// to — a diagnostic, never a precondition.
+    pub fn emit_deprecation_notes(&self) {
+        static EMITTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if self.notes.is_empty() || EMITTED.set(()).is_err() {
+            return;
+        }
+        for note in &self.notes {
+            jack_provider::debug::log(note);
+        }
+    }
+}
+
+/// The planner's downstream seam: whether the loop consults the planner split at all.
+///
+/// Kept as a one-field struct because `agent.rs`'s gate is constructed at several sites and every
+/// one of them passes this type; the *source* of the boolean is [`GraphSwitch`], so the planner can
+/// never be enabled while the pilot is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannerSettings {
+    /// Whether the loop consults the planner split at all.
+    pub planner: bool,
+}
+
+impl Default for PlannerSettings {
+    /// The product default — [`Self::install_default`], which is ON. Implemented rather than
+    /// derived so `PlannerSettings::default()` cannot silently mean "off" while the shipped policy
+    /// is on, which is exactly the kind of disagreement this switch collapsed.
+    fn default() -> Self {
+        Self::install_default()
+    }
+}
+
+impl PlannerSettings {
+    /// The install policy: **ON**, from [`GraphSwitch::install_default`].
+    #[must_use]
+    pub fn install_default() -> Self {
+        Self {
+            planner: GraphSwitch::install_default().enabled,
+        }
+    }
+
+    /// Resolve from the environment through the ONE switch, and emit any deprecation note.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let switch = GraphSwitch::from_env();
+        switch.emit_deprecation_notes();
+        Self {
+            planner: switch.enabled,
+        }
+    }
+
+    /// [`Self::from_env`] over an injected lookup, so the parsing is testable without touching the
+    /// process environment. This resolves the same [`GraphSwitch`] the pool size does.
+    #[must_use]
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            planner: GraphSwitch::from_get(get).enabled,
+        }
     }
 }
 
@@ -1180,7 +1340,9 @@ mod tests {
     #[test]
     fn a_disabled_planner_skips_and_reports_no_trigger() {
         let graph = goal_with(&["a", "b"], &[]);
-        let mut gate = PlanGate::new(PlannerSettings::default());
+        // OFF named explicitly, not via `default()`: since #609 the install default is ON, so this
+        // arm has to construct the opt-out it is about or it would test the armed path by mistake.
+        let mut gate = PlanGate::new(PlannerSettings { planner: false });
         let evaluation = evaluate_once(&mut gate, &graph);
         assert_eq!(evaluation.decision, Decision::Skip);
         assert_eq!(
@@ -1280,25 +1442,75 @@ mod tests {
         graph
     }
 
-    /// The install default is OFF: an install that sets nothing keeps today's linear loop.
+    /// #609: the graph pilot is ONE thing and it is ON. This asserts the shipped policy, which is
+    /// now the pilot running unless `JACK_GRAPH` says otherwise.
     #[test]
-    fn the_planner_is_off_when_nothing_is_set() {
-        assert!(!PlannerSettings::install_default().planner);
-        let off = PlannerSettings::from_get(|_| None);
-        assert!(!off.planner, "unset must be OFF, not ON");
+    fn the_pilot_is_on_when_nothing_is_set() {
+        assert!(PlannerSettings::install_default().planner);
+        let unset = PlannerSettings::from_get(|_| None);
+        assert!(unset.planner, "unset must be ON, not OFF");
     }
 
-    /// …and every falsy spelling is off, exactly like the other core switches.
+    /// `JACK_GRAPH` alone decides, and every falsy spelling is off — the same vocabulary the rest
+    /// of core uses.
     #[test]
-    fn a_falsy_switch_leaves_the_planner_off() {
+    fn the_graph_switch_alone_decides_and_falsy_is_off() {
         for value in ["0", "false", "no", "off", "disabled", "", "  "] {
-            let settings = PlannerSettings::from_get(|_| Some(value.to_string()));
-            assert!(!settings.planner, "{value:?} must read as off");
+            let switch = GraphSwitch::from_get(|k| (k == GRAPH_SWITCH).then(|| value.to_string()));
+            assert!(!switch.enabled, "{value:?} must read as off");
+            assert!(
+                switch.notes.is_empty(),
+                "the product knob is not deprecated"
+            );
         }
         for value in ["1", "true", "yes", "on"] {
-            let settings = PlannerSettings::from_get(|_| Some(value.to_string()));
-            assert!(settings.planner, "{value:?} must read as on");
+            let switch = GraphSwitch::from_get(|k| (k == GRAPH_SWITCH).then(|| value.to_string()));
+            assert!(switch.enabled, "{value:?} must read as on");
         }
+    }
+
+    /// The deprecated aliases can only ever **subtract**: a falsy one turns the whole pilot off and
+    /// says so, and a truthy one changes nothing because it is already on.
+    #[test]
+    fn a_falsy_deprecated_alias_turns_the_pilot_off_with_a_note() {
+        for alias in [PLANNER_ALIAS, WORKERS_ALIAS] {
+            let switch = GraphSwitch::from_get(|k| (k == alias).then(|| "0".to_string()));
+            assert!(!switch.enabled, "{alias}=0 must turn the pilot off");
+            assert_eq!(switch.notes.len(), 1, "one note, naming the alias");
+            assert!(
+                switch.notes[0].contains(alias),
+                "the note must name the variable it interpreted: {:?}",
+                switch.notes
+            );
+            // A truthy alias is not a way to turn the pilot ON; it is already on.
+            let on = GraphSwitch::from_get(|k| (k == alias).then(|| "1".to_string()));
+            assert!(on.enabled, "{alias}=1 leaves it on");
+            assert_eq!(on.notes.len(), 1, "still reported as deprecated");
+        }
+    }
+
+    /// The invariant #609 exists for: no environment can leave the planner on and the workers off,
+    /// or the reverse. An explicit `JACK_GRAPH` wins outright and the aliases are reported, so a
+    /// leftover `JACK_GRAPH_PLANNER=0` cannot contradict a deliberate `JACK_GRAPH=1`.
+    #[test]
+    fn no_environment_splits_the_pilot() {
+        let both = |graph: Option<&str>, old: Option<&str>| {
+            GraphSwitch::from_get(|k| match k {
+                GRAPH_SWITCH => graph.map(str::to_string),
+                PLANNER_ALIAS | WORKERS_ALIAS => old.map(str::to_string),
+                _ => None,
+            })
+        };
+        // The product knob wins, and the contradiction is reported rather than obeyed.
+        let on = both(Some("1"), Some("0"));
+        assert!(on.enabled, "JACK_GRAPH=1 must win over a falsy alias");
+        assert_eq!(on.notes.len(), 2, "both aliases are called out");
+        let off = both(Some("0"), Some("1"));
+        assert!(!off.enabled, "JACK_GRAPH=0 must win over a truthy alias");
+        // Nothing set is the shipped default, and it is a single state: one boolean, both halves.
+        let unset = both(None, None);
+        assert!(unset.enabled);
+        assert!(unset.notes.is_empty(), "the ordinary case says nothing");
     }
 
     /// §3 step 1: a burst of writes coalesces into ONE evaluation.
@@ -1745,7 +1957,9 @@ mod tests {
             edge("g", "s1", store::EdgeKind::Spawns),
             edge("g", "s2", store::EdgeKind::Spawns),
         ]);
-        let mut gate = PlanGate::new(PlannerSettings::install_default());
+        // OFF named explicitly: `install_default()` is ON since #609, so the gate under test has to
+        // be constructed in the state the test is about.
+        let mut gate = PlanGate::new(PlannerSettings { planner: false });
         assert!(!gate.enabled());
         gate.note_write(Instant::now());
         assert_eq!(

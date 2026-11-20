@@ -1,11 +1,20 @@
 #!/bin/bash
 # #611/#612 split arms on binary 3f4ff8af (planner/stagnation telemetry, !1619).
 #
-# Two SEPARATE arms on the same 25-task TB2 hold-out and the same binary, paired against
-# base-11d598d1 (the paired control via `Pair against 3f4ff8af's base`: binary 11d598d1 with
-# JACK_GRAPH_PLANNER and JACK_GRAPH_WORKERS omitted):
-#   A planner-only: JACK_GRAPH_PLANNER=1, JACK_GRAPH_WORKERS=1
-#   B workers-only: JACK_GRAPH_PLANNER=0, JACK_GRAPH_WORKERS=2
+# ## #609 made the pilot ONE switch — read before choosing an arm
+#
+# This script used to launch "planner-only" and "workers-only" arms, each turning ONE half of the
+# graph pilot on. Those arms no longer exist. Since #609 the pilot (planner split + worker pool) is
+# a single switch, `JACK_GRAPH`, ON by default, and the two old names are deprecated aliases: a
+# falsy value on either turns the WHOLE pilot off, a truthy value does nothing. There is
+# deliberately no reachable state with one half on and the other off.
+#
+# The only meaningful contrast left is pool WIDTH with the pilot on:
+#   A: JACK_GRAPH=1, JACK_GRAPH_WORKERS=1   — pilot on, one executor (the shipped default)
+#   B: JACK_GRAPH=1, JACK_GRAPH_WORKERS=2   — pilot on, two executors
+# Arm B previously pinned JACK_GRAPH_PLANNER=0 to isolate the planner. That combination is now
+# impossible: a falsy alias turns the pilot off, `pool_workers` then returns 1, and B collapses
+# into the single-executor baseline. Do not reintroduce it.
 #
 # One arm at a time: the 15% memory guard is checked before EACH arm, and two in-flight all-on
 # lanes already hold capacity, so A launches alone and B follows if the guard still allows it.
@@ -29,12 +38,13 @@ bsha=$(shasum -a 256 "$BIN" | cut -d' ' -f1)
 [ "$bsha" = "$EXPECT_SHA" ] || { log "ABORT: sha256 $bsha != pinned $EXPECT_SHA"; exit 1; }
 log "binary sha256 OK: $bsha"
 
-# The knobs must exist in the build under test, or the arm is inert (#604).
-for f in JACK_GRAPH_PLANNER JACK_GRAPH_WORKERS; do
+# The knobs must exist in the build under test, or the arm is inert (#604). `JACK_GRAPH` is the
+# product switch; if it is absent the build predates #609 and neither arm means anything.
+for f in JACK_GRAPH JACK_GRAPH_WORKERS; do
   c=$(strings "$BIN" 2>/dev/null | grep -c "$f")
   [ "$c" -gt 0 ] || { log "ABORT: $f absent from the binary"; exit 1; }
 done
-log "knobs present in binary: JACK_GRAPH_PLANNER JACK_GRAPH_WORKERS"
+log "knobs present in binary: JACK_GRAPH JACK_GRAPH_WORKERS"
 
 wait_for_capacity() {
   while true; do
@@ -147,7 +157,7 @@ EOF
 COMMON="JACK_VERIFY_DONE_CHECK=1 JACK_SAGE_MEMORY_GATE=1"
 
 case "${1:-}" in
-  A) run_arm "ab611-planner-only" $COMMON JACK_GRAPH_PLANNER=1 JACK_GRAPH_WORKERS=1 ;;
-  B) run_arm "ab611-workers-only" $COMMON JACK_GRAPH_PLANNER=0 JACK_GRAPH_WORKERS=2 ;;
+  A) run_arm "ab611-planner-only" $COMMON JACK_GRAPH=1 JACK_GRAPH_WORKERS=1 ;;
+  B) run_arm "ab611-workers-only" $COMMON JACK_GRAPH=1 JACK_GRAPH_WORKERS=2 ;;
   *) echo "usage: $0 A|B" >&2; exit 2 ;;
 esac
