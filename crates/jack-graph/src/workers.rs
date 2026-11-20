@@ -448,6 +448,9 @@ impl<'a> Pool<'a> {
                 let in_flight = &in_flight;
                 let peak = &peak;
                 let backoff = &backoff;
+                // Copied rather than read through `self` inside the closure: back-off is scoped to
+                // a pool with width to lose, and the closure must not borrow `self` to decide it.
+                let pool_width = self.workers;
                 let (lease_ms, heartbeat_ms) = (self.lease_ms, self.heartbeat_ms);
                 let execute = &execute;
                 handles.push(scope.spawn(move || -> Result<WorkerOutcome, PoolError> {
@@ -468,10 +471,17 @@ impl<'a> Pool<'a> {
                     let stride = worker % subtasks.len().max(1);
                     let order = subtasks.iter().cycle().skip(stride).take(subtasks.len());
                     for id in order {
-                        // #609: once any worker has seen provider pressure, this worker stops
-                        // taking NEW work. The rows it does not take stay `Open` for a later round;
-                        // nothing is lost, and the pool stops widening a refusal it cannot fix.
-                        if backoff.load(Ordering::SeqCst) {
+                        // #609: provider pressure must not be WIDENED. Once any worker sees a
+                        // `Transient` failure (429/503, timeout), the peers that have not claimed
+                        // yet stop taking new rows, so the pool does not push more concurrent
+                        // requests at a provider that is already refusing them.
+                        //
+                        // Scoped to `> 1` on purpose: backing off is a reduction in WIDTH, and a
+                        // pool of one has no width to reduce. Stopping there would not be a smaller
+                        // pool, it would be a pool that abandons the rest of its frontier — the rows
+                        // behind a retried one are still work to do, and a single executor is
+                        // exactly the case that must keep going.
+                        if pool_width > 1 && backoff.load(Ordering::SeqCst) {
                             break;
                         }
                         match claims.claim(id, pace.now_ms(), lease_ms) {
@@ -1021,19 +1031,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// #609: provider pressure stops the pool widening it. A transient failure is the class that
-    /// covers 429/503 and timeouts, so once one row retries, no worker takes NEW work.
+    /// #609: a single executor does NOT abandon its frontier when one row's provider refuses.
     ///
-    /// Deterministic by construction: at ONE worker the failing row is executed first, which sets
-    /// the flag, and every later row is skipped by the guard rather than raced against it. The rows
-    /// it skips stay `Open` with no claim file — they are not lost, they are simply not this round's
-    /// — so a later round can still run them.
+    /// Backing off is a reduction in width, so it is meaningless at width one — a pool of one has no
+    /// concurrency to shed. The rows behind a retried one are still work to do, and this is exactly
+    /// the case that must keep going: this test asserts the same contract as the pre-existing
+    /// `the_two_retry_classes_end_in_different_states`, which a pool-wide `break` used to break.
     #[test]
-    fn a_transient_failure_stops_the_pool_taking_new_work() {
-        let dir = scratch("backoff");
+    fn a_single_executor_keeps_working_after_a_transient_failure() {
+        let dir = scratch("backoff-one");
         let claims = Claims::new(dir.join("claims"));
         let journal = Journal::new(dir.join("graph.jsonl"));
-        seed(&journal, &["pressured", "never", "never2"]);
+        seed(&journal, &["pressured", "behind", "behind2"]);
 
         let clock = Arc::new(VirtualClock::new(1_000));
         let pool = Pool::new(&claims, &journal)
@@ -1044,8 +1053,8 @@ mod tests {
             .run(
                 &[
                     "pressured".to_string(),
-                    "never".to_string(),
-                    "never2".to_string(),
+                    "behind".to_string(),
+                    "behind2".to_string(),
                 ],
                 |id| match id {
                     "pressured" => Err(Failure::Transient),
@@ -1056,29 +1065,85 @@ mod tests {
 
         assert_eq!(report.retried, 1, "the pressure was observed");
         assert_eq!(
-            report.claimed, 1,
-            "the pool stopped claiming once it saw pressure"
+            report.claimed, 3,
+            "one worker has no width to shed, so it keeps taking rows"
         );
-        assert_eq!(report.done, 0, "and it did not run the rows behind it");
+        assert_eq!(report.done, 2, "and the rows behind it still ran");
 
-        // The skipped rows are still work to do: no claim file, and their state untouched.
         let graph = journal.replay().expect("replay");
-        for id in ["never", "never2"] {
+        assert_eq!(
+            graph.state("pressured"),
+            Some(NodeState::Open),
+            "transient → Open, so a later round can retry it"
+        );
+        for id in ["behind", "behind2"] {
+            assert_eq!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "{id} was executed despite the refusal beside it"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #609: at a real width, pressure stops the peers that have not claimed yet.
+    ///
+    /// The exact `claimed` count is a race — a peer may win its row before the failing one reports —
+    /// so this asserts the INVARIANT that holds whatever the schedule: no row is lost. Every offered
+    /// row ends up either executed (`Done`) or back on offer (`Open`) with no lease still held, which
+    /// is what makes "back off this round" safe rather than "drop this work".
+    #[test]
+    fn pressure_at_a_real_width_loses_no_row() {
+        let dir = scratch("backoff-many");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["pressured", "peer", "peer2", "peer3"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(2)
+            .with_pace(clock.as_ref());
+
+        let report = pool
+            .run(
+                &[
+                    "pressured".to_string(),
+                    "peer".to_string(),
+                    "peer2".to_string(),
+                    "peer3".to_string(),
+                ],
+                |id| match id {
+                    "pressured" => Err(Failure::Transient),
+                    _ => Ok(Spent::default()),
+                },
+            )
+            .expect("the pool must run");
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("pressured"),
+            Some(NodeState::Open),
+            "the refusal is retryable, never exhausted"
+        );
+        for id in ["peer", "peer2", "peer3"] {
+            // `None` is the never-recorded state, and it reads as open — a row the back-off left
+            // alone was never written to, which is the "still offered" case, not a lost one.
+            let state = graph.state(id);
+            assert!(
+                matches!(state, None | Some(NodeState::Done) | Some(NodeState::Open)),
+                "{id} must be either finished or still offered, never lost: got {state:?}"
+            );
             assert_eq!(
                 claims.holder(id).expect("read"),
                 None,
-                "{id} was never claimed, so nothing holds it"
-            );
-            assert_ne!(
-                graph.state(id),
-                Some(NodeState::Done),
-                "{id} must not be recorded as finished by a round that never ran it"
-            );
-            assert!(
-                claims.claim(id, 2_000, DEFAULT_LEASE_MS).is_ok(),
-                "{id} is available to a later round"
+                "{id} holds no lease once the pool has returned"
             );
         }
+        assert!(
+            (1..=4).contains(&report.claimed),
+            "every claim is one of the four rows: {}",
+            report.claimed
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
