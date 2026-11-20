@@ -5685,11 +5685,14 @@ def main(argv):
     try:
         import pyte  # noqa: F401
     except ImportError:
-        py = os.environ.get("PTYENV_PY", "/tmp/ptyenv/bin/python")
+        py = os.environ.get(
+            "PTYENV_PY", os.path.join(tempfile.gettempdir(), "ptyenv", "bin", "python")
+        )
         if os.path.exists(py) and py != sys.executable:
             os.execv(py, [py, os.path.abspath(__file__)] + argv)
-        sys.exit("tui_parity_gate: pyte missing — python3 -m venv /tmp/ptyenv && "
-                 "/tmp/ptyenv/bin/pip install pyte")
+        sys.exit("tui_parity_gate: pyte missing — python3 -m venv "
+                 f"{os.path.join(tempfile.gettempdir(), 'ptyenv')} && "
+                 f"{os.path.join(tempfile.gettempdir(), 'ptyenv', 'bin', 'pip')} install pyte")
 
     steps = parse_script(script)
     cwd = fixture_cwd()

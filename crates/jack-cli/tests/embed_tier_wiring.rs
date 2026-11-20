@@ -173,11 +173,121 @@ with open(os.environ["EMBED_TEST_REMOTE_PORT"], "w") as f:
 server.serve_forever()
 "#;
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("jack227-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+/// A per-test scratch dir that is removed on EVERY exit path, and every child it started.
+///
+/// #644: the old `fn scratch` removed the directory only at the END of a passing test — a failed
+/// assertion (or any `panic!` before that last line) left a ~795 MB `jack227-*` dir behind carrying
+/// a copy of the embed model. On the Jetson `/tmp` IS the root filesystem, so hundreds of those
+/// filled it. The directory is now owned by a guard whose `Drop` runs during unwinding too, and the
+/// same guard owns every spawned `Child`, so a panicking test leaves neither a directory nor an
+/// orphaned process behind.
+///
+/// Which exit path is covered by what, stated exactly:
+/// * **normal return** — the test's own teardown still runs first (it asserts on the exit!), then
+///   `Drop` finds each child already reaped and removes the directory;
+/// * **panicking assertion** — `Drop` runs while unwinding: `SIGTERM` to each live child, wait
+///   bounded by [`SIGTERM_EXIT_SECS`], then `SIGKILL`, then remove the directory. `SIGTERM` first
+///   because that is the product's graceful path, the one that stops the node AND the
+///   `llama-server` the node owns — a bare `SIGKILL` would strand the grandchildren;
+/// * **`SIGKILL` of this test binary** — no `Drop` runs, so the directory and any child DO survive.
+///   That residue is now small in the only place it matters: the build host points `TMPDIR` at its
+///   data volume, off the root disk, and the pre-clean in [`Scratch::new`] reuses the name so the
+///   next run overwrites rather than accumulates. A guard cannot cover an uncatchable signal;
+///   moving the residue off the filling partition is the only thing that can, and it is done there.
+///
+/// `Deref<Target = Path>` keeps every call site reading as before (`dir.join(..)`, `&dir` for a
+/// `&Path` parameter). The children sit behind a `RefCell` because a test hands `&dir` and
+/// `&mut dir.child(slot)` to the same helper at once; `RefCell` lets the shared path view and the
+/// mutable child view coexist without threading a second `PathBuf` through every function.
+struct Scratch {
+    root: PathBuf,
+    /// Owned so `Drop` can reap them. A bare pid would not do: `kill` on a handle the test already
+    /// reaped is refused by std (ECHILD) and can never re-signal a recycled pid, and `try_wait`
+    /// distinguishes "still running" from "already reaped" without a race.
+    children: std::cell::RefCell<Vec<Child>>,
+}
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        // Kept SHORT: `herdr_launch.rs::the_test_socket_path_fits_the_sun_path_budget` measures the
+        // socket-path budget for the tests that bind one, so the name is a fixed prefix plus the tag
+        // and the pid — never a deep path.
+        let root = std::env::temp_dir().join(format!("jack227-{tag}-{}", std::process::id()));
+        // Belt-and-braces against a dir left by a previous SIGKILLed run (which no `Drop` can
+        // reach). Not the fix, and nothing downstream relies on it for teardown.
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scratch dir");
+        Self {
+            root,
+            children: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Spawn `what` from `cmd` and take ownership of the child. Returns the slot
+    /// [`Scratch::child`] hands back, so a test never keeps the `Child` in a local it owns — a
+    /// local is exactly what made the orphans: nothing tied it to a cleanup path.
+    ///
+    /// Takes `&mut Command` because every call site builds one inline (`base_command(..).env(..)`),
+    /// and that chain is a `&mut Command` borrowing a statement temporary. The temporary outlives
+    /// this call, so the spawn still sees the fully-configured command.
+    fn spawn(&self, what: &str, cmd: &mut Command) -> usize {
+        let child = cmd
+            .spawn()
+            .unwrap_or_else(|err| panic!("spawn {what}: {err}"));
+        self.adopt(child)
+    }
+
+    /// Take ownership of an already-spawned child (the remote stub is started by a helper).
+    fn adopt(&self, child: Child) -> usize {
+        let mut children = self.children.borrow_mut();
+        children.push(child);
+        children.len() - 1
+    }
+
+    /// The child in `slot`, as the `&mut Child` every wait/signal helper here takes.
+    fn child(&self, slot: usize) -> std::cell::RefMut<'_, Child> {
+        std::cell::RefMut::map(self.children.borrow_mut(), |children| &mut children[slot])
+    }
+
+    /// The child's pid, for the `signal(pid, ..)` helper, which takes a number rather than a handle.
+    fn pid(&self, slot: usize) -> u64 {
+        u64::from(self.children.borrow()[slot].id())
+    }
+
+    /// Stop the child in `slot` and reap it now, so a passing test does not leave the reaping (and
+    /// its grace window) to `Drop`.
+    fn stop(&self, slot: usize) {
+        let mut children = self.children.borrow_mut();
+        let _ = children[slot].kill();
+        let _ = children[slot].wait();
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // `get_mut` (not `borrow_mut`): `Drop` has `&mut self`, so no runtime borrow check is owed
+        // here even if a `RefMut` outlived its statement (it cannot, but this needs no argument).
+        for child in self.children.get_mut() {
+            // Signal only a child that is still RUNNING. A passing test has already driven this
+            // teardown itself, so the wait below is a no-op there and the graceful grace is only
+            // paid by a panicking one.
+            if matches!(child.try_wait(), Ok(None)) {
+                signal(u64::from(child.id()), libc::SIGTERM);
+                let _ = wait_child_exit(child, SIGTERM_EXIT_SECS);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 /// Serialise the tests in this binary.
@@ -328,7 +438,7 @@ fn signal(pid: u64, sig: libc::c_int) {
 #[test]
 fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     let _serial = serial();
-    let dir = scratch("gpu");
+    let dir = Scratch::new("gpu");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -339,19 +449,18 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     // at once — the prompt, bounded "did not answer" case that must fall back to the local tier.
     let remote_url = "http://127.0.0.1:1/v1/embeddings".to_string();
 
-    let mut jack = base_command(&dir, &node)
-        // #452 control arm: with the gate OFF neither SAGE's judge nor the CPU pin is configured;
-        // the embedder keeps the shipped GPU → CPU order like it does with the gate on.
-        .env(GATE_ENV, "off")
+    let mut cmd = base_command(&dir, &node);
+    // #452 control arm: with the gate OFF neither SAGE's judge nor the CPU pin is configured; the
+    // embedder keeps the shipped GPU → CPU order like it does with the gate on.
+    cmd.env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("JACK_EMBED_URL", &remote_url)
         .env("EMBED_TEST_ARGV", &argv_file)
-        .env("EMBED_TEST_NODE_ENV", &env_file)
-        .spawn()
-        .expect("spawn jack");
+        .env("EMBED_TEST_NODE_ENV", &env_file);
+    let jack = dir.spawn("jack", &mut cmd);
 
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
@@ -406,9 +515,9 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
     );
 
     // The last attacher's teardown stops the server WITH the node.
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     assert!(
@@ -419,8 +528,6 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
         !sentinel(&dir).exists(),
         "the teardown must remove the node sentinel"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// No local install: the explicitly configured remote is the FIRST tier and serves the session,
@@ -428,18 +535,20 @@ fn the_binary_starts_the_local_server_and_stops_it_with_the_node() {
 #[test]
 fn the_configured_remote_is_the_first_tier_from_the_binary() {
     let _serial = serial();
-    let dir = scratch("remote");
+    let dir = Scratch::new("remote");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let (mut remote, remote_url) = start_remote(&dir);
+    // The stub is spawned by a helper, so it is adopted rather than spawned through the guard —
+    // either way `Drop` reaps it if an assertion fails before the explicit stop below.
+    let (remote, remote_url) = start_remote(&dir);
+    let remote_slot = dir.adopt(remote);
 
-    let mut jack = base_command(&dir, &node)
-        .env("JACK_EMBED_URL", &remote_url)
+    let mut cmd = base_command(&dir, &node);
+    cmd.env("JACK_EMBED_URL", &remote_url)
         .env("EMBED_TEST_ARGV", dir.join("argv"))
-        .env("EMBED_TEST_REMOTE_HITS", dir.join("remote.hits"))
-        .spawn()
-        .expect("spawn jack");
+        .env("EMBED_TEST_REMOTE_HITS", dir.join("remote.hits"));
+    let jack = dir.spawn("jack", &mut cmd);
 
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
@@ -465,14 +574,13 @@ fn the_configured_remote_is_the_first_tier_from_the_binary() {
         "no local server may be spawned when no install exists"
     );
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
-    let _ = remote.kill();
-    let _ = remote.wait();
-    let _ = std::fs::remove_dir_all(&dir);
+    // The stub is reaped by the guard; stopping it here keeps the passing path explicit.
+    dir.stop(remote_slot);
 }
 
 /// #505: every local model goes on the GPU when it fits, per model — the embedder at `-ngl 99`
@@ -485,7 +593,7 @@ fn the_configured_remote_is_the_first_tier_from_the_binary() {
 #[test]
 fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
     let _serial = serial();
-    let dir = scratch("judge-cpu");
+    let dir = Scratch::new("judge-cpu");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -493,16 +601,15 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
     let argv_file = dir.join("argv");
     let env_file = dir.join("node.env");
 
-    let mut jack = base_command(&dir, &node)
-        .env(GATE_ENV, "on")
+    let mut cmd = base_command(&dir, &node);
+    cmd.env(GATE_ENV, "on")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
         .env("EMBED_TEST_ARGV", &argv_file)
-        .env("EMBED_TEST_NODE_ENV", &env_file)
-        .spawn()
-        .expect("spawn jack");
+        .env("EMBED_TEST_NODE_ENV", &env_file);
+    let jack = dir.spawn("jack", &mut cmd);
 
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let embed = snap.get("embed").expect("embed record");
     let tier = embed.get("tier").and_then(serde_json::Value::as_str);
     let report = embed
@@ -564,16 +671,15 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
         .expect("a local tier records the child's pid");
     assert!(pid_alive(server_pid), "the embedding server must be live");
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
     assert!(
         wait_gone(server_pid, 5),
         "the local embedding server (pid {server_pid}) outlived the node"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #505: the SIGNAL teardown names every step it ran with its elapsed milliseconds, so the next
@@ -587,14 +693,14 @@ fn everything_fitting_puts_the_embedder_and_the_judge_on_the_gpu() {
 #[test]
 fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
     let _serial = serial();
-    let dir = scratch("teardown-marker");
+    let dir = Scratch::new("teardown-marker");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
-    let mut jack = base_command(&dir, &node).spawn().expect("spawn jack");
-    let _snap = wait_attached_with_embed(&dir, &mut jack);
+    let jack = dir.spawn("jack", &mut base_command(&dir, &node));
+    let _snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
 
@@ -619,7 +725,6 @@ fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
         step_ms(line, "vote_settle").is_some_and(|ms| ms >= 2_500),
         "the node never answers /ready, so the vote-settle poll must dominate: {line}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #448, the darwin shape: no local engine, no remote, and the gate at its default (ON) — exactly
@@ -633,11 +738,11 @@ fn the_signal_teardown_names_each_step_with_elapsed_milliseconds() {
 #[test]
 fn a_keyword_only_install_skips_memory_stack_provisioning() {
     let _serial = serial();
-    let dir = scratch("keyword-only");
+    let dir = Scratch::new("keyword-only");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
-    let mut jack = base_command(&dir, &node).spawn().expect("spawn jack");
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let jack = dir.spawn("jack", &mut base_command(&dir, &node));
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
@@ -665,12 +770,11 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
         "the skip must be named, not silent; jack.err:\n{err}"
     );
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #448: a keyword-only install must not START the reranker's first-time downloads. The status
@@ -682,18 +786,17 @@ fn a_keyword_only_install_skips_memory_stack_provisioning() {
 #[test]
 fn a_keyword_only_install_never_starts_the_reranker_downloads() {
     let _serial = serial();
-    let dir = scratch("keyword-rerank");
+    let dir = Scratch::new("keyword-rerank");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
-    let mut jack = base_command(&dir, &node)
-        .env("EMBED_TEST_RERANKER", "down")
+    let mut cmd = base_command(&dir, &node);
+    cmd.env("EMBED_TEST_RERANKER", "down")
         // #536: the managed CPU tier is reachable only with this explicit opt-in, and THIS test is
         // about the #448 download gate INSIDE that tier. An unset switch would be OFF, so the
         // tier-gated skip line this test grades would never be produced.
-        .env("SAGE_RERANK_ENABLED", "1")
-        .spawn()
-        .expect("spawn jack");
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+        .env("SAGE_RERANK_ENABLED", "1");
+    let jack = dir.spawn("jack", &mut cmd);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     assert_eq!(
         snap.get("embed")
@@ -724,12 +827,11 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
         "the skip must be loud and name the reason; jack.err:\n{err}"
     );
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #448: the judge belongs to SAGE and is INDEPENDENT of Jack's embedding tier. The skip above is
@@ -741,14 +843,13 @@ fn a_keyword_only_install_never_starts_the_reranker_downloads() {
 #[test]
 fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
     let _serial = serial();
-    let dir = scratch("keyword-opt-in");
+    let dir = Scratch::new("keyword-opt-in");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
 
-    let mut jack = base_command(&dir, &node)
-        .env(GATE_ENV, "on")
-        .spawn()
-        .expect("spawn jack");
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+    let mut cmd = base_command(&dir, &node);
+    cmd.env(GATE_ENV, "on");
+    let jack = dir.spawn("jack", &mut cmd);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
@@ -783,12 +884,11 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
         "the embedder no longer yields the card (#452); jack.err:\n{err}"
     );
 
-    signal(u64::from(jack.id()), libc::SIGTERM);
+    signal(dir.pid(jack), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut jack, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(jack), SIGTERM_EXIT_SECS),
         "jack did not exit on SIGTERM"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #489 rule 1, at the binary: a session that SET `JACK_EMBED_URL` keeps it and does NOT adopt the
@@ -808,7 +908,7 @@ fn an_explicit_gate_opt_in_asks_for_the_judge_with_no_embedding_tier() {
 #[test]
 fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_record() {
     let _serial = serial();
-    let dir = scratch("precedence");
+    let dir = Scratch::new("precedence");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
@@ -816,14 +916,13 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     let remote_url = "http://127.0.0.1:9/v1/embeddings";
 
     // A: starts the node and the local gpu tier (no JACK_EMBED_URL set).
-    let mut first = base_command(&dir, &node)
-        .env(GATE_ENV, "off")
+    let mut cmd = base_command(&dir, &node);
+    cmd.env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
-        .env("EMBED_TEST_ARGV", dir.join("argv"))
-        .spawn()
-        .expect("spawn the first jack");
-    let snap = wait_attached_with_embed(&dir, &mut first);
+        .env("EMBED_TEST_ARGV", dir.join("argv"));
+    let first = dir.spawn("the first jack", &mut cmd);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(first));
     let embed = snap.get("embed").expect("embed record");
     assert_eq!(
         embed.get("tier").and_then(serde_json::Value::as_str),
@@ -839,14 +938,13 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     // B: attaches to the SAME node with a configured remote. `base_command` creates its stderr
     // file, so the handle is replaced here to keep A's log from being truncated by B.
     let b_err = dir.join("jack-b.err");
-    let mut second = base_command(&dir, &node)
-        .env(GATE_ENV, "off")
+    let mut cmd = base_command(&dir, &node);
+    cmd.env(GATE_ENV, "off")
         .env(EMBED_URL_ENV, remote_url)
         .stderr(Stdio::from(
             std::fs::File::create(&b_err).expect("b stderr"),
-        ))
-        .spawn()
-        .expect("spawn the second jack");
+        ));
+    let second = dir.spawn("the second jack", &mut cmd);
 
     let deadline = Instant::now() + Duration::from_secs(40);
     let log = loop {
@@ -855,8 +953,9 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
             break log;
         }
         if Instant::now() >= deadline {
-            let _ = second.kill();
-            let _ = second.wait();
+            // Stop it here rather than leaving it to `Drop`: the panic message below reads A's log,
+            // and B's own teardown is what the operator will want named.
+            dir.stop(second);
             panic!(
                 "the attaching session never kept its configured endpoint; jack-b.err:\n{log}\n\
                  jack.err:\n{}",
@@ -885,25 +984,24 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
     );
 
     // B leaves first (A is still attached), then A leaves as the last attacher and stops both.
-    signal(u64::from(second.id()), libc::SIGTERM);
+    signal(dir.pid(second), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut second, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(second), SIGTERM_EXIT_SECS),
         "the attaching jack did not exit on SIGTERM"
     );
     assert!(
         pid_alive(server_pid),
         "the embedder must outlive the exit of a non-last attacher"
     );
-    signal(u64::from(first.id()), libc::SIGTERM);
+    signal(dir.pid(first), libc::SIGTERM);
     assert!(
-        wait_child_exit(&mut first, SIGTERM_EXIT_SECS),
+        wait_child_exit(&mut dir.child(first), SIGTERM_EXIT_SECS),
         "the owner jack did not exit on SIGTERM"
     );
     assert!(
         wait_gone(server_pid, 5),
         "the last attacher's teardown must stop the embedding server"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #489 rule 2: a spawned embedder dies with its owner even when the owner runs NO exit hook.
@@ -922,20 +1020,19 @@ fn a_second_session_keeps_its_configured_embed_url_instead_of_adopting_the_node_
 #[test]
 fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
     let _serial = serial();
-    let dir = scratch("pdeathsig");
+    let dir = Scratch::new("pdeathsig");
     let node = write_executable(&dir.join("sage-gui"), FAKE_NODE);
     let llama = write_executable(&dir.join("llama-server"), FAKE_LLAMA);
     let gguf = dir.join("gte.gguf");
     std::fs::write(&gguf, b"stub").expect("gguf stub");
 
-    let mut jack = base_command(&dir, &node)
-        .env(GATE_ENV, "off")
+    let mut cmd = base_command(&dir, &node);
+    cmd.env(GATE_ENV, "off")
         .env("JACK_LLAMA_SERVER_BIN", &llama)
         .env("JACK_EMBED_GGUF", &gguf)
-        .env("EMBED_TEST_ARGV", dir.join("argv"))
-        .spawn()
-        .expect("spawn jack");
-    let snap = wait_attached_with_embed(&dir, &mut jack);
+        .env("EMBED_TEST_ARGV", dir.join("argv"));
+    let jack = dir.spawn("jack", &mut cmd);
+    let snap = wait_attached_with_embed(&dir, &mut dir.child(jack));
     let server_pid = snap
         .get("embed")
         .and_then(|e| e.get("pid"))
@@ -944,9 +1041,9 @@ fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
     assert!(pid_alive(server_pid), "the embedding server must be live");
 
     // SIGKILL: no handler runs, so the ONLY thing that can stop the child is the kernel tie.
-    signal(u64::from(jack.id()), libc::SIGKILL);
+    signal(dir.pid(jack), libc::SIGKILL);
     assert!(
-        wait_child_exit(&mut jack, 8),
+        wait_child_exit(&mut dir.child(jack), 8),
         "jack did not die on SIGKILL, so nothing is being measured"
     );
     assert!(
@@ -962,5 +1059,4 @@ fn the_embedding_server_dies_when_a_sigkilled_owner_leaves() {
         signal(node_pid, libc::SIGKILL);
         let _ = wait_gone(node_pid, 5);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }

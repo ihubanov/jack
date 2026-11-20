@@ -1768,6 +1768,73 @@ mod tests {
         finished: std::sync::Mutex<Vec<crate::ShellCompletion>>,
     }
 
+    /// The scratch dir AND the background jobs a test started, cleaned up on every exit path.
+    ///
+    /// #644: a panicking assertion used to leave two things behind — the `jack-431-jobs-*` dir and
+    /// the job's own shell process group, which for the watcher test is a `while` loop polling a
+    /// gate the test will now never write. The product spawns those shells with `process_group(0)`
+    /// (detached by design, #371), so nothing ties their lifetime to this process; the guard is that
+    /// tie: on drop it SIGKILLs the group of any job the test never saw finish, then removes the
+    /// directory.
+    ///
+    /// Only a group that still has a LIVE member is signalled (the product's own
+    /// [`super::group_has_live_member`] definition of live, which treats a zombie as gone), so a
+    /// group id that has already been recycled cannot take an unrelated process out. `Deref` keeps
+    /// the call sites reading as before (`sinks.dir`, `sinks.started`, `sinks.finished`).
+    struct ShellScratch(std::sync::Arc<RecordingShells>);
+
+    impl std::ops::Deref for ShellScratch {
+        type Target = RecordingShells;
+
+        fn deref(&self) -> &RecordingShells {
+            &self.0
+        }
+    }
+
+    impl Drop for ShellScratch {
+        fn drop(&mut self) {
+            // A test that observed every completion has already stopped its jobs (the monitor
+            // thread reaps them), so there is nothing to signal and no group id to reuse.
+            let finished = self
+                .0
+                .finished
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            let started = self
+                .0
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if finished < started {
+                for job in self
+                    .0
+                    .started
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                {
+                    let Some(group) = job.process_group else {
+                        continue;
+                    };
+                    // `group_has_live_member` is Linux-only; elsewhere the group id is still the
+                    // shell's pid and the kill is unconditional but bounded to this test's jobs.
+                    #[cfg(target_os = "linux")]
+                    if !super::group_has_live_member(group) {
+                        continue;
+                    }
+                    // SAFETY: a negative pid addresses the whole group; ESRCH on an exited group is
+                    // expected and ignored — this is a kill, not a probe.
+                    unsafe {
+                        libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0.dir);
+        }
+    }
+
     impl crate::BackgroundShells for RecordingShells {
         fn output_dir(&self) -> PathBuf {
             self.dir.clone()
@@ -1782,7 +1849,7 @@ mod tests {
         }
     }
 
-    fn recording_shells(label: &str) -> (std::sync::Arc<RecordingShells>, ToolContext) {
+    fn recording_shells(label: &str) -> (ShellScratch, ToolContext) {
         let dir =
             std::env::temp_dir().join(format!("jack-431-jobs-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1801,7 +1868,7 @@ mod tests {
             cancelled: None,
             scratch_tmpdir: None,
         };
-        (sinks, ctx)
+        (ShellScratch(sinks), ctx)
     }
 
     /// Without a supervision seam a background request is REFUSED. It must not silently run in
@@ -2104,11 +2171,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sinks.dir);
     }
 
+    /// #644: a scratch dir removed on every exit path, `panic!` included.
+    ///
+    /// [`ShellScratch`] covers the tests that go through [`recording_shells`]; this one does not,
+    /// and its old `remove_dir_all` sat after the last assertion, so a failing assertion leaked the
+    /// dir. Same class, same fix: the removal happens in `Drop`, during unwinding too.
+    struct TailScratch(PathBuf);
+
+    impl std::ops::Deref for TailScratch {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TailScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// `read_tail` bounds the evidence: many lines cannot blow the fold's budget.
     #[test]
     fn the_output_tail_is_bounded_by_lines_and_bytes() {
-        let dir = std::env::temp_dir().join(format!("jack-431-tail-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir =
+            TailScratch(std::env::temp_dir().join(format!("jack-431-tail-{}", std::process::id())));
+        std::fs::create_dir_all(&*dir).unwrap();
         let path = dir.join("big.log");
         let mut text = String::new();
         for i in 0..500 {
@@ -2120,6 +2209,8 @@ mod tests {
         assert_eq!(lines.len(), BACKGROUND_TAIL_LINES);
         assert_eq!(lines.last().copied(), Some("line-499"));
         assert!(tail.len() <= BACKGROUND_TAIL_BYTES);
-        let _ = std::fs::remove_dir_all(&dir);
+        // No explicit teardown: `TailScratch::drop` removes the dir on the normal AND the
+        // panicking path. A bare `remove_dir_all(&dir)` here would not even compile — `&TailScratch`
+        // is not `AsRef<Path>`.
     }
 }

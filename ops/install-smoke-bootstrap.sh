@@ -103,13 +103,13 @@ serve_and_install() {
 
     say "local registry up on 127.0.0.1:$port serving jack/$tag"
 
-    if ! env -i PATH=/usr/bin:/bin HOME=/tmp sh ./bootstrap.sh \
+    if ! env -i PATH=/usr/bin:/bin HOME="$BOOT_TMP" sh ./bootstrap.sh \
             --base-url "http://127.0.0.1:$port/jack" --version "$tag" --prefix "$prefix"; then
         say "bootstrap.sh failed against the (live) local registry; server output follows:"
         sed 's/^/  | /' "$log" >&2 2>/dev/null || true
         exit 1
     fi
-    if ! env -i PATH=/usr/bin:/bin HOME=/tmp "$prefix/bin/jack" --version; then
+    if ! env -i PATH=/usr/bin:/bin HOME="$BOOT_TMP" "$prefix/bin/jack" --version; then
         say "the installed binary did not run: $prefix/bin/jack --version"
         exit 1
     fi
@@ -197,7 +197,11 @@ fi
 art="${1:-}"
 [ -n "$art" ] || die "usage: $0 <artifact.tar.gz> [--prefix DIR] | --self-test"
 shift
-prefix=/tmp/jack-boot
+# #644: honour TMPDIR. On the Jetson `/tmp` IS the root filesystem, so a bootstrap smoke that
+# installs under a literal `/tmp/jack-boot` puts the whole installed tree on the partition that
+# fills. `${TMPDIR:-/tmp}` is the deliberate fallback, not a hard-coded path.
+BOOT_TMP="${TMPDIR:-/tmp}"
+prefix="$BOOT_TMP/jack-boot"
 while [ $# -gt 0 ]; do
     case "$1" in
         --prefix)   prefix="${2:?--prefix needs a value}"; shift 2 ;;

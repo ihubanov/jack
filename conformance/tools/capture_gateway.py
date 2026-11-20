@@ -10,10 +10,12 @@ It also returns a minimal valid Anthropic SSE stream so the turn completes.
 
 Usage:  python3 capture_gateway.py [outdir]
 """
-import json, sys, os, time, gzip
+import json, sys, os, tempfile, time, gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/capture"
+# #644: `tempfile.gettempdir()` honours TMPDIR, so on a host whose `/tmp` is the root filesystem a
+# capture lands where `TMPDIR` points instead of filling the root disk.
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(tempfile.gettempdir(), "capture")
 os.makedirs(OUT, exist_ok=True)
 N = [0]
 

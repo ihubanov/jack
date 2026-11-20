@@ -33,7 +33,7 @@ allow-list; pass ``--no-beast-sage`` (and ``--no-beast``) to keep the gate live.
 Usage:  capture_tui.py <outdir> <seconds> [--input 'text'] [--feed-at S] [--submit-at S]
                        [--frame-every S] -- <cmd> [args...]
 """
-import os, sys, pty, time, select, re, signal
+import os, sys, pty, time, select, re, signal, tempfile
 
 ESC = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")            # CSI
 OSC = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")    # OSC
@@ -98,8 +98,9 @@ def main(argv):
             import pyte as _pyte  # type: ignore
             pyte = _pyte
         except ImportError:
-            sys.exit("pyte is required for --frame-every>0: "
-                     "python3 -m venv /tmp/ptyenv && /tmp/ptyenv/bin/pip install pyte")
+            venv = os.path.join(tempfile.gettempdir(), "ptyenv")
+            sys.exit(f"pyte is required for --frame-every>0: python3 -m venv {venv} && "
+                     f"{venv}/bin/pip install pyte")
 
     pid, fd = pty.fork()
     if pid == 0:  # child

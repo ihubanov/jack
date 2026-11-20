@@ -8,12 +8,16 @@ source.
 
 It speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and logs both directions to a file.
 
-Usage:  MCP_PROBE_LOG=/tmp/mcp/probe.log python3 mcp_probe_server.py
+Usage:  MCP_PROBE_LOG="$TMPDIR/mcp/probe.log" python3 mcp_probe_server.py
         (reference args: --mcp-config '{"mcpServers":{"probe":{"command":"python3","args":["<this>"]}}}')
 """
-import json, os, sys
+import json, os, sys, tempfile
 
-LOG = os.environ.get("MCP_PROBE_LOG", "/tmp/mcp/probe.log")
+# #644: `gettempdir()` honours TMPDIR, so a probe log follows the operator's scratch location
+# instead of landing on a `/tmp` that may be a host's root filesystem.
+LOG = os.environ.get(
+    "MCP_PROBE_LOG", os.path.join(tempfile.gettempdir(), "mcp", "probe.log")
+)
 os.makedirs(os.path.dirname(LOG), exist_ok=True)
 logf = open(LOG, "a")
 

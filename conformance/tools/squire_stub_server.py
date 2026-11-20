@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 DEFAULT_MANIFEST = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -55,7 +56,9 @@ def main():
                     help="answer every call with isError (negative control)")
     args = ap.parse_args()
 
-    log_path = os.environ.get("MCP_PROBE_LOG", "/tmp/squire-stub.log")
+    log_path = os.environ.get(
+        "MCP_PROBE_LOG", os.path.join(tempfile.gettempdir(), "squire-stub.log")
+    )
     logf = None
     if log_path:
         os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
