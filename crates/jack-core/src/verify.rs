@@ -928,6 +928,145 @@ pub trait CriteriaDeriver: Send + Sync {
     ) -> Option<Vec<DerivedCriterion>>;
 }
 
+// --- #651 (A.5): the task's stated acceptance is what the done-check runs ----------------------
+//
+// The rule, from `docs/spec/core/task-acceptance-surface.md` §A.5: when the task states its
+// acceptance, the deriver's output is admissible **only as a decomposition of that statement**.
+// A criterion that maps to no span of the task's text is **dropped, not judged** — otherwise a
+// model can satisfy itself by inventing an easier check, and the done-check grades the invention.
+//
+// Three properties this must have, all of them load-bearing:
+//
+// * **It is a code filter, never a prompt instruction.** A deriver told to cite spans will cite
+//   spans for criteria it invented; the drop has to be applied to the output, where it can be
+//   checked against the text rather than trusted.
+// * **A task that states no acceptance is unchanged** (§A.5's negative arm). Nothing named means
+//   nothing to compare against, so every criterion survives and an ordinary prose task behaves
+//   exactly as it does today. Turning the rule into a filter that empties the list for terse tasks
+//   would convert "no statement" into "unchecked", which is the over-blocking failure.
+// * **Only the unmatched criterion is dropped.** The matched ones are still judged: dropping the
+//   whole derivation when one criterion is invented would let a single unspanned criterion switch
+//   the check off for the criteria that *are* stated.
+
+/// Words that carry no acceptance content, so matching on them would make every criterion "spanned".
+///
+/// Deliberately short. The filter only needs to keep an invented criterion out; a generous list
+/// risks dropping a real one, so a word is listed only when it is a function word that cannot name
+/// an end-state on its own.
+const SPAN_STOPWORDS: &[&str] = &[
+    "and", "the", "for", "with", "that", "this", "are", "was", "were", "its", "has", "have", "had",
+    "from", "into", "over", "than", "then", "them", "they", "when", "which", "will", "would",
+    "can", "could", "should", "must", "all", "any", "each", "both", "been", "being", "does", "did",
+    "done", "not", "but", "you", "your", "out",
+];
+
+/// The content tokens of a text, lowercased — the unit a criterion and the task are compared on.
+///
+/// Punctuation that separates words is a boundary; punctuation that is *part of* a token is kept,
+/// because `hello.html` and `:8080` are exactly the things an acceptance statement names. A token
+/// shorter than three characters is dropped: `a`, `is`, `on` cannot distinguish one criterion from
+/// another, and matching on them would accept everything.
+fn content_tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .map(|token| token.trim_matches(|c: char| matches!(c, '.' | '-')))
+        .filter(|token| token.chars().count() >= 3)
+        .filter(|token| !SPAN_STOPWORDS.contains(token))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `criterion` maps to a span of the task's own text — §A.5's admissibility test.
+///
+/// One shared content token is the bar. Two shapes are deliberately NOT used, because each fails in
+/// the direction that costs more:
+///
+/// * requiring *all* tokens — a criterion is a paraphrase ("is served" for the task's "serves"), so
+///   every honest decomposition would be dropped and the check would grade nothing;
+/// * requiring a substring — a criterion reorders and re-inflects the task's words, so a real one
+///   would miss while an invented criterion that quotes a stray phrase would pass.
+///
+/// A criterion with no content tokens at all (a terse "ok") is **kept**: there is nothing to
+/// compare, and dropping it would be an opinion rather than a fact about the text.
+#[must_use]
+fn has_task_span(criterion: &str, task_text: &str) -> bool {
+    let wanted = content_tokens(criterion);
+    if wanted.is_empty() {
+        return true;
+    }
+    let stated = content_tokens(task_text);
+    wanted.iter().any(|token| stated.contains(token))
+}
+
+/// **#651 (A.5)**: drop every derived criterion that has no span in the task's stated acceptance.
+///
+/// Applied to the deriver's output, once, so every downstream consumer — the empty-arm surface
+/// check, [`prove_goal_in`], and the judge arm — sees the same admissible list. A derivation that
+/// filters down to nothing is the *stated but unproven* case, and it is refused by the surface arm
+/// with the task's own wording, not by a criterion the model wrote.
+///
+/// The negative arm (§A.5): a task naming no end-state keeps its criteria untouched.
+#[must_use]
+pub fn keep_spanned(
+    criteria: Vec<DerivedCriterion>,
+    task: &TaskStatement,
+) -> Vec<DerivedCriterion> {
+    if task.is_empty() {
+        return criteria;
+    }
+    criteria
+        .into_iter()
+        .filter(|criterion| has_task_span(&criterion.text, &task.text))
+        .collect()
+}
+
+/// **#651 (A.5)**: a deriver whose output is filtered to the task's own stated acceptance.
+///
+/// A decorator rather than an edit to the loop, for two reasons. It applies the rule to **every**
+/// deriver the shipped run arms, so the production path cannot be the one that forgot it; and it
+/// leaves [`crate::agent::Agent::with_criteria_deriver`] — the seam the #600/#608 rows use to hand
+/// in a scripted derivation — answering exactly what the script says, so those rows keep measuring
+/// the checks they name rather than this one.
+///
+/// [`CriteriaDeriver::derive`]'s `None` ("no usable answer") passes through untouched: the rule
+/// filters a derivation, it does not manufacture or suppress the absence of one.
+pub struct SpannedDeriver {
+    inner: Arc<dyn CriteriaDeriver>,
+}
+
+impl SpannedDeriver {
+    /// Wrap `inner` so its criteria are held to the task's stated acceptance.
+    #[must_use]
+    pub fn new(inner: Arc<dyn CriteriaDeriver>) -> Self {
+        Self { inner }
+    }
+}
+
+impl CriteriaDeriver for SpannedDeriver {
+    fn derive(
+        &self,
+        request: &str,
+        task: &TaskStatement,
+        calls: &[ToolCall],
+    ) -> Option<Vec<DerivedCriterion>> {
+        let criteria = self.inner.derive(request, task, calls)?;
+        // A derivation the task's statement says nothing about is **no usable derivation**, not an
+        // empty one — and the difference decides the verdict. `Some(vec![])` is "the check ran and
+        // found nothing to judge", which retires the end-state arm and lets the judge pass on
+        // confidence; `None` is the derivation failing open, so the task's OWN stated end-state is
+        // still exercised and refused against its own wording. Mapping the drop to `None` is what
+        // stops A.5 becoming an escape: a model cannot conclude a task that states its acceptance by
+        // having every invented criterion dropped for it.
+        let states_acceptance = !task.is_empty();
+        let spoke = !criteria.is_empty();
+        let kept = keep_spanned(criteria, task);
+        if states_acceptance && spoke && kept.is_empty() {
+            return None;
+        }
+        Some(kept)
+    }
+}
+
 /// Why one criterion has no valid evidence. This is the block's reason text, and what the final
 /// report shows when the bounded steer did not resolve it.
 #[derive(Debug, Clone, PartialEq, Eq)]
