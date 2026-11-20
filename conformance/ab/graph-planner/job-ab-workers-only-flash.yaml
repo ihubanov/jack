@@ -8,24 +8,30 @@
 # there is deliberately no state where one is on and the other off. An arm that turns the planner
 # off must now turn the pool off with it, which is the single-executor baseline, not a workers arm.
 #
-# What survives is the *size* knob: `JACK_GRAPH_WORKERS` is a deprecated size parse (default 1,
-# clamped 1..=64) and never an on/off switch. So the reachable contrast is "pilot on, one executor"
-# (arm 1) against "pilot on, two executors" (this arm). It is a pool-width comparison, not a
-# planner-vs-workers decomposition, and the report must say so.
+# What survives is a **cap**, not a size: `JACK_GRAPH_MAX_WORKERS` (default and ceiling 8) is the
+# most executors the frontier computation may reach, never a size it is forced to. Since the
+# dynamic-width change (#609) the width itself is COMPUTED per round = how many ready subtasks are
+# mutually independent, which means "this arm runs two executors" is not something an env var can
+# promise. A subtask declares the files it writes in its node's `write_set`; two subtasks are
+# independent only when those sets are disjoint, and one that declares nothing is never run beside a
+# peer. So this arm's honest claim is "the pool is *permitted* to reach two when the plan declares
+# disjoint write sets" — and on a plan that declares none it will read max_width_used = 1, exactly
+# like arm 1. Read `graph_counts.max_width_used` from the trial to tell which case you got.
 #
 # LAUNCH GATE (supervisor's condition, measured, currently UNMET): jack-lane's planner telemetry
 # must merge first. See job-ab-planner-only-flash.yaml for the measurement. It still matters here:
 # the planner is ON in this arm, so a trial's planner-inference count is the activation witness that
 # the pilot armed at all.
 #
-# JACK_GRAPH_WORKERS is parsed at crates/jack-graph/src/workers.rs (`workers_from_env`), default
-# DEFAULT_WORKERS = 1, clamped to 1..=64 with a bad value falling back to the default rather than
-# failing. Whether a pool may run at all is `jack-core`'s `graph_workers::pool_workers`, which asks
-# `planner::GraphSwitch` FIRST and returns 1 when the pilot is off; the loop then checks
+# JACK_GRAPH_MAX_WORKERS is parsed at crates/jack-graph/src/workers.rs (`max_width_from_env`),
+# defaulting to MAX_WORKERS = 8 and clamped DOWN to it — a value above 8 is not a bigger pool, it is
+# the same eight. Whether a pool may run at all is `jack-core`'s `graph_workers::pool_workers`, which
+# asks `planner::GraphSwitch` FIRST and returns 1 when the pilot is off; the loop then checks
 #
 #     if crate::graph_workers::pool_workers() <= 1 { return None; }   // agent.rs, run_graph_pool
 #
-# so a size in 2..=64 unlocks the pool only while the pilot is on.
+# and one layer down `run_graph_workers` returns before touching the claims when the COMPUTED width
+# is 1, which is what keeps an undeclared linear plan on the single-executor path.
 job_name: ab-workers-only-flash
 jobs_dir: /Users/sniffski/Documents/jack592/tb/jobs
 agents:
@@ -42,8 +48,10 @@ agents:
       # environment must not be able to flip it. `0` here would collapse this arm into the
       # single-executor baseline.
       JACK_GRAPH: "1"
-      # The size, not a switch. Deprecated name kept until the parse is retired.
-      JACK_GRAPH_WORKERS: "2"
+      # A CAP, not a size. Deprecated-name `JACK_GRAPH_WORKERS` is deliberately NOT set here: since
+      # the dynamic-width change (#609) it is only a deprecated off-alias and a fixed-size parse is
+      # gone, so setting it would not select a width. The width is computed per round; this bounds it.
+      JACK_GRAPH_MAX_WORKERS: "2"
 datasets:
   # TODO(resolved at launch): the 25-task hold-out subset — same note as arm 1, same requirement.
   - path: tasks/terminal-bench-2

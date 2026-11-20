@@ -3455,8 +3455,8 @@ fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
 /// #621: the same summary, from a [`jack_core::RunCounters`] handle — see
 /// [`language_guard_counter_of`].
 fn graph_counts_of(counters: &jack_core::RunCounters) -> stream_json::GraphCounts {
-    let (planner_inferences, worker_runs) = counters.graph_counts();
-    stream_json::GraphCounts::new(planner_inferences, worker_runs)
+    let (planner_inferences, worker_runs, max_width_used) = counters.graph_counts();
+    stream_json::GraphCounts::new(planner_inferences, worker_runs, max_width_used)
 }
 
 /// Publish one emitted `stream-json` line to the advertised herdr stream, when this session

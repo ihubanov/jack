@@ -438,15 +438,20 @@ pub struct GraphCounts {
     planner_inferences: u32,
     /// Worker subtask runs this run's pool performed; `0` on the default single-worker path.
     worker_runs: u32,
+    /// The widest number of subtasks the pool executed **at the same instant**, measured, not the
+    /// worker count asked for (#609). `1` is the single-executor path and `0` means no pool ran, so
+    /// a linear plan reports `1` in every trial — the invariant the width change predicts.
+    max_width_used: u32,
 }
 
 impl GraphCounts {
     /// The counts as the run tallied them.
     #[must_use]
-    pub fn new(planner_inferences: u32, worker_runs: u32) -> Self {
+    pub fn new(planner_inferences: u32, worker_runs: u32, max_width_used: u32) -> Self {
         Self {
             planner_inferences,
             worker_runs,
+            max_width_used,
         }
     }
 }
@@ -730,10 +735,14 @@ mod tests {
             },
             "u",
         )
-        .with_graph_counts(GraphCounts::new(3, 7));
+        .with_graph_counts(GraphCounts::new(3, 7, 2));
         let v = serde_json::to_value(&ev).unwrap();
         assert_eq!(v["graph_counts"]["planner_inferences"], 3);
         assert_eq!(v["graph_counts"]["worker_runs"], 7);
+        assert_eq!(
+            v["graph_counts"]["max_width_used"], 2,
+            "the measured width rides beside the counts (#609)"
+        );
 
         // Zero is a REPORTED zero, not an absent key.
         let idle = ResultEvent::from_run(
@@ -748,10 +757,11 @@ mod tests {
             },
             "u",
         )
-        .with_graph_counts(GraphCounts::new(0, 0));
+        .with_graph_counts(GraphCounts::new(0, 0, 0));
         let iv = serde_json::to_value(&idle).unwrap();
         assert_eq!(iv["graph_counts"]["planner_inferences"], 0);
         assert_eq!(iv["graph_counts"]["worker_runs"], 0);
+        assert_eq!(iv["graph_counts"]["max_width_used"], 0);
     }
 
     /// A caller that does not know about the graph emits a frame with no `graph_counts` key — this

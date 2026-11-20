@@ -30,12 +30,16 @@ mechanism from harness noise.
 > pilot is now **ONE switch, `JACK_GRAPH`, ON by default**, covering the planner split and the
 > worker pool together. `JACK_GRAPH_PLANNER` and `JACK_GRAPH_WORKERS` are no longer product knobs —
 > they survive only as deprecated aliases (a falsy value turns the whole pilot off, with a
-> one-line debug note; a truthy value does nothing), and `JACK_GRAPH_WORKERS` additionally still
-> sets pool *size* (1 by default). There is deliberately no reachable state with one half on and
-> the other off.
+> one-line debug note; a truthy value does nothing). The fixed pool *size* those names suggested is
+> **retired**: the width is computed per round from how many ready subtasks are mutually
+> independent, bounded by `JACK_GRAPH_MAX_WORKERS` (default and ceiling 8). There is deliberately no
+> reachable state with one half on and the other off.
 >
-> **Consequence for every arm in this directory:** you can no longer isolate planner from workers.
-> The only contrast left is pool WIDTH with the pilot on. Any older text here that says an arm
+> **Consequence for every arm in this directory:** you can no longer isolate planner from workers,
+> and you cannot pin a pool size — only CAP one. A "two executors" arm permits but does not promise
+> two: on a plan that declares no disjoint write sets the computed width is 1. Report
+> `graph_counts.max_width_used`, which is the measured width, and never the number you asked for.
+> Any older text here that says an arm
 > "turns the planner on with the pool shut" is describing a configuration that no longer exists.
 
 The plan names three switches: `JACK_VERIFY_DONE_CHECK=1`, `JACK_GRAPH_PLANNER=1`,
@@ -58,8 +62,9 @@ The plan names three switches: `JACK_VERIFY_DONE_CHECK=1`, `JACK_GRAPH_PLANNER=1
 So at `144331f7` "all-on" **was** `JACK_VERIFY_DONE_CHECK=1`, and the `JACK_GRAPH_PLANNER` line in
 the yamls was a **no-op**. That is no longer the situation: `JACK_GRAPH` is a real, wired switch and
 it is ON unless told otherwise, so an "all-on" arm and an unconfigured run are now the *same*
-configuration. A meaningful arm has to vary pool width (`JACK_GRAPH_WORKERS`) or opt out
-(`JACK_GRAPH=0`); setting `JACK_GRAPH=1` alone buys nothing but explicitness.
+configuration. A meaningful arm has to CAP pool width (`JACK_GRAPH_MAX_WORKERS`, and read
+`max_width_used` to see what was actually reached) or opt out (`JACK_GRAPH=0`); setting
+`JACK_GRAPH=1` alone buys nothing but explicitness.
 
 ## What is merged vs. what is wired
 

@@ -1779,19 +1779,24 @@ pub fn brief_refusal(first: &str, second: &str) -> String {
 pub struct RunCounters {
     /// #612: planner inferences committed — the same value [`PLANNER_TURNS_MAX`] bounds.
     planner_inferences: Arc<AtomicU32>,
-    /// #612: subtask runs the worker pool performed. Zero on the default single-worker path.
+    /// #612 subtask runs the worker pool performed. Zero on the default single-worker path.
     worker_runs: Arc<AtomicU32>,
+    /// #609: the widest number of subtasks the pool executed at once, as measured by the pool.
+    max_width_used: Arc<AtomicU32>,
     /// #515: the reply-language guard's counter.
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
 }
 
 impl RunCounters {
-    /// #612: the two graph counts, as the terminal frame's `graph_counts` carries them.
+    /// #612/#609: the graph counts, as the terminal frame's `graph_counts` carries them —
+    /// planner inferences spent, worker subtask runs performed, and the measured widest
+    /// concurrency the pool ever reached.
     #[must_use]
-    pub fn graph_counts(&self) -> (u32, u32) {
+    pub fn graph_counts(&self) -> (u32, u32, u32) {
         (
             self.planner_inferences.load(Ordering::Relaxed),
             self.worker_runs.load(Ordering::Relaxed),
+            self.max_width_used.load(Ordering::Relaxed),
         )
     }
 
@@ -1963,6 +1968,10 @@ pub struct Agent {
     /// #612 observability: worker runs -- subtask executions the pool performed this run. Zero is
     /// the honest answer for the default single-worker path, which runs no pool at all.
     worker_runs: Arc<AtomicU32>,
+    /// #609 observability: the widest number of subtasks the pool ever executed at one instant,
+    /// measured by [`jack_graph::workers::Pool`] rather than read off the requested size. `0` until
+    /// a pool runs; `1` is the single-executor path, which is what a linear plan reports.
+    max_width_used: Arc<AtomicU32>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2108,6 +2117,7 @@ impl Agent {
             )),
             planner_inferences: Arc::new(AtomicU32::new(0)),
             worker_runs: Arc::new(AtomicU32::new(0)),
+            max_width_used: Arc::new(AtomicU32::new(0)),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -2299,8 +2309,15 @@ impl Agent {
     /// #612 observability: a report that comes back is tallied into [`Self::worker_runs`] — one
     /// count per subtask this run's workers executed, read off the report rather than guessed. A
     /// row another worker held (`outcome: None`) is not a run of ours, so it is not counted.
+    ///
+    /// #609: the report's **measured** `max_width_used` is tallied into [`Self::max_width_used`], so
+    /// a benchmark can tell a plan that really ran wide from one that was merely allowed to. It is
+    /// the peak the pool observed, never the width it was asked for.
     fn run_graph_pool(&self) -> Option<jack_graph::workers::RunReport> {
-        // The default path, checked FIRST so the arming below is never reached at one worker.
+        // The pilot's cheap gate, checked FIRST: at `1` the pilot is off and no pool can run, so
+        // the arming below is never reached. This is not the width — the width is per-frontier and
+        // decided inside `run_ready` (`planned_width`), and a frontier at width one still runs its
+        // row on that one worker rather than being skipped.
         if crate::graph_workers::pool_workers() <= 1 {
             return None;
         }
@@ -2313,10 +2330,17 @@ impl Agent {
             let ran = u32::try_from(report.claimed).unwrap_or(u32::MAX);
             if ran > 0 {
                 jack_provider::debug::log(&format!(
-                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={}",
-                    report.claimed, report.done, report.retried, report.exhausted, report.lost,
+                    "jack-worker-pool: claimed={} done={} retried={} exhausted={} lost={} max_width={}",
+                    report.claimed,
+                    report.done,
+                    report.retried,
+                    report.exhausted,
+                    report.lost,
+                    report.max_width_used,
                 ));
                 self.worker_runs.fetch_add(ran, Ordering::Relaxed);
+                let width = u32::try_from(report.max_width_used).unwrap_or(u32::MAX);
+                self.max_width_used.fetch_max(width, Ordering::Relaxed);
             }
         }
         report
@@ -2355,10 +2379,11 @@ impl Agent {
     /// The worker count is zero on the default single-worker path, which runs no pool: zero is the
     /// honest answer, not a guess.
     #[must_use]
-    pub fn graph_counts(&self) -> (u32, u32) {
+    pub fn graph_counts(&self) -> (u32, u32, u32) {
         (
             self.planner_inferences.load(Ordering::Relaxed),
             self.worker_runs.load(Ordering::Relaxed),
+            self.max_width_used.load(Ordering::Relaxed),
         )
     }
 
@@ -2373,6 +2398,7 @@ impl Agent {
         RunCounters {
             planner_inferences: Arc::clone(&self.planner_inferences),
             worker_runs: Arc::clone(&self.worker_runs),
+            max_width_used: Arc::clone(&self.max_width_used),
             language_stats: Arc::clone(&self.language_stats),
         }
     }

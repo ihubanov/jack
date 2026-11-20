@@ -134,8 +134,10 @@ const WORKERS_ALIAS: &str = "JACK_GRAPH_WORKERS";
 /// measured, and arming it by default is a no-behaviour-change claim for a linear run.
 ///
 /// The worker half of that sentence is load-bearing and is decided in
-/// [`crate::graph_workers::pool_workers`]: the pilot's ON pool size is one worker, which is the
-/// same single-executor path the A/B ran. See that function for the consequence.
+/// [`crate::graph_workers::planned_width`]: a pool's width is **computed per frontier** from how many
+/// ready subtasks are mutually independent, so a plan whose subtasks declare no disjoint write sets
+/// gets one worker — the same single-executor path the A/B ran. "ON by default" therefore opens the
+/// pilot without putting a second executor behind work that never claimed to be parallel.
 ///
 /// ## One resolution point
 ///

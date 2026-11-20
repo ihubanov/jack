@@ -10,11 +10,20 @@
 # deliberately no reachable state with one half on and the other off.
 #
 # The only meaningful contrast left is pool WIDTH with the pilot on:
-#   A: JACK_GRAPH=1, JACK_GRAPH_WORKERS=1   — pilot on, one executor (the shipped default)
-#   B: JACK_GRAPH=1, JACK_GRAPH_WORKERS=2   — pilot on, two executors
+#   A: JACK_GRAPH=1, JACK_GRAPH_MAX_WORKERS=1   — pilot on, width capped at one (linear path)
+#   B: JACK_GRAPH=1, JACK_GRAPH_MAX_WORKERS=2   — pilot on, width permitted two
 # Arm B previously pinned JACK_GRAPH_PLANNER=0 to isolate the planner. That combination is now
 # impossible: a falsy alias turns the pilot off, `pool_workers` then returns 1, and B collapses
 # into the single-executor baseline. Do not reintroduce it.
+#
+# ## The cap is not a size (dynamic width, #609)
+#
+# `JACK_GRAPH_MAX_WORKERS` bounds the width; it does not set it. The width is COMPUTED each round as
+# the number of ready subtasks that are mutually independent (disjoint declared `write_set`), capped.
+# So arm B permits two executors but does not promise them: on a plan whose subtasks declare no
+# write sets the computed width is 1 and B reads exactly like A. The trial's
+# `graph_counts.max_width_used` is the field that says which happened — read it, and do not report a
+# width that the measurement did not show.
 #
 # One arm at a time: the 15% memory guard is checked before EACH arm, and two in-flight all-on
 # lanes already hold capacity, so A launches alone and B follows if the guard still allows it.
@@ -40,11 +49,13 @@ log "binary sha256 OK: $bsha"
 
 # The knobs must exist in the build under test, or the arm is inert (#604). `JACK_GRAPH` is the
 # product switch; if it is absent the build predates #609 and neither arm means anything.
-for f in JACK_GRAPH JACK_GRAPH_WORKERS; do
+# `JACK_GRAPH_MAX_WORKERS` is the width CAP these arms vary; `JACK_GRAPH_WORKERS` is still checked
+# because it remains the deprecated off-alias, so its absence (not its size) is worth knowing.
+for f in JACK_GRAPH JACK_GRAPH_MAX_WORKERS; do
   c=$(strings "$BIN" 2>/dev/null | grep -c "$f")
   [ "$c" -gt 0 ] || { log "ABORT: $f absent from the binary"; exit 1; }
 done
-log "knobs present in binary: JACK_GRAPH JACK_GRAPH_WORKERS"
+log "knobs present in binary: JACK_GRAPH JACK_GRAPH_MAX_WORKERS"
 
 wait_for_capacity() {
   while true; do
@@ -157,7 +168,7 @@ EOF
 COMMON="JACK_VERIFY_DONE_CHECK=1 JACK_SAGE_MEMORY_GATE=1"
 
 case "${1:-}" in
-  A) run_arm "ab611-planner-only" $COMMON JACK_GRAPH=1 JACK_GRAPH_WORKERS=1 ;;
-  B) run_arm "ab611-workers-only" $COMMON JACK_GRAPH=1 JACK_GRAPH_WORKERS=2 ;;
+  A) run_arm "ab611-width-one" $COMMON JACK_GRAPH=1 JACK_GRAPH_MAX_WORKERS=1 ;;
+  B) run_arm "ab611-width-two" $COMMON JACK_GRAPH=1 JACK_GRAPH_MAX_WORKERS=2 ;;
   *) echo "usage: $0 A|B" >&2; exit 2 ;;
 esac

@@ -77,10 +77,11 @@ pub mod planner;
 // owns *what it does* — one bounded, tool-less model call that re-plans a branched frontier.
 pub mod planner_spend;
 // #612 Stage 3 (#609 §5): offer the graph's ready subtasks to a worker pool. Same posture as
-// `planner` above — CALLABLE BUT UNWIRED: the size comes from the deprecated `JACK_GRAPH_WORKERS`
-// (default one worker, the single-executor path), and whether a pool runs at all is the SAME one
-// switch the planner uses, so the two halves can never disagree (#609). The claim directory,
-// journal and per-subtask executor
+// `planner` above — CALLABLE BUT UNWIRED: a pool's WIDTH is computed per frontier (how many ready
+// subtasks are mutually independent, capped by `JACK_GRAPH_MAX_WORKERS`, default and ceiling 8), so
+// a plan that declares no disjoint write sets runs one worker — the single-executor path. Whether a
+// pool runs at all is the SAME one switch the planner uses, so the two halves can never disagree
+// (#609). The claim directory, journal and per-subtask executor
 // are parameters, so the loop that calls it is `#610` MR 5's to land.
 pub mod graph_workers;
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
