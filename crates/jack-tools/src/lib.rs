@@ -484,6 +484,9 @@ mod edit;
 mod enter_plan;
 mod exit_plan;
 mod file_history;
+// #646: the gate-scope feedback mezzanine — a command that names a gate switch in a write
+// position gets one plain scope line on its result and is counted for the operator.
+mod gate_scope;
 mod glob;
 #[cfg(feature = "grep-tool")]
 mod grep;
@@ -540,6 +543,11 @@ pub use enter_plan::EnterPlanMode;
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{
     Checkpoint, ContentHash, FileHistory, FileVersion, RestoreReport, SessionHistory,
+};
+pub use gate_scope::{
+    attempts as gate_attempts, names_a_gate_write, take_attempts as take_gate_attempts,
+    with_scope_sentence, with_scope_sentence_outcome, GATE_VARIABLES,
+    SCOPE_SENTENCE as GATE_SCOPE_SENTENCE,
 };
 pub use glob::Glob;
 #[cfg(feature = "grep-tool")]

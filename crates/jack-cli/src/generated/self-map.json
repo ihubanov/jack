@@ -168,6 +168,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/graph_resume_610.rs"
         },
         {
@@ -301,6 +305,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/embed_tier_wiring.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -928,11 +936,27 @@
         },
         {
           "name": "JACK_VERIFY_CONFIRM",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
+        },
+        {
+          "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_VERIFY_CONFIRM",
+          "path": "crates/jack-tools/src/gate_scope.rs"
+        },
+        {
+          "name": "JACK_VERIFY_DONE_CHECK",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
         },
         {
           "name": "JACK_VERIFY_DONE_CHECK",
           "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_VERIFY_DONE_CHECK",
+          "path": "crates/jack-tools/src/gate_scope.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
@@ -945,6 +969,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/background_shell_431.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",
@@ -1001,6 +1029,14 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-core/src/verify.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-tools/src/gate_scope.rs"
+        },
+        {
+          "name": "JACK_VERIFY_PREGATE_TOOLS",
+          "path": "crates/jack-cli/tests/gate_attempts_646.rs"
         },
         {
           "name": "JACK_VERIFY_PREGATE_TOOLS",

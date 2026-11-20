@@ -3227,7 +3227,10 @@ fn emit_result(
     // included — the trials could not tell "the planner never fired" from "nothing reported it",
     // so a reader must be able to SEE the zero in the terminal frame rather than infer it from an
     // absent key.
-    .with_graph_counts(graph_counts(prep));
+    .with_graph_counts(graph_counts(prep))
+    // #646: same "surface the zero" rule for the gate-switch attempts. The gate cannot be moved by a
+    // command, so this number is the operator's only view of how often a model tries.
+    .with_gate_attempts(gate_attempts());
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
@@ -3340,7 +3343,10 @@ fn emit_interrupted_result(
     )
     .with_subtype(terminal_subtype)
     // The point of the ticket: the summary is present on a killed run too, `0`/`0` included.
-    .with_graph_counts(graph);
+    .with_graph_counts(graph)
+    // #646: the gate-attempt count rides a killed run's frame too — a run stopped mid-trial is
+    // exactly where "the model tried to switch the gate off" is worth seeing.
+    .with_gate_attempts(gate_attempts());
     if let Some(guard) = guard {
         terminal = terminal.with_language_guard(guard);
     }
@@ -3398,7 +3404,9 @@ fn emit_hook_refusal(
             // tell "the planner never fired" from "this frame omitted the key", and a refused run
             // that reports nothing is indistinguishable from one that reported zero. `0`/`0` here
             // is a measurement (no loop ran), not an absence.
-            .with_graph_counts(graph_counts(prep));
+            .with_graph_counts(graph_counts(prep))
+            // #646: a refused turn ran no tool, so this is `0` by measurement, not by omission.
+            .with_gate_attempts(gate_attempts());
             if let Ok(line) = serde_json::to_string(&terminal) {
                 emit_line(&line);
                 publish(&line, herdr_stream);
@@ -3456,6 +3464,15 @@ fn language_guard_counter_of(counters: &jack_core::RunCounters) -> serde_json::V
 /// Read off the agent's own tallies, so the number reported is the number spent — never a recount
 /// of the stream. `worker_runs` is `0` on the default single-worker path, which runs no pool: that
 /// is the honest answer, not a missing measurement.
+/// #646: this turn's gate-switch attempts, taken (and so reset) once per terminal frame.
+///
+/// The count lives in `jack-tools`, written at the point where the sentence is decided, because a
+/// tool call has no handle on the run's own counters. Taking rather than reading is what makes a
+/// held session report each turn's own count instead of a session total that repeats forever.
+fn gate_attempts() -> u32 {
+    jack_tools::take_gate_attempts()
+}
+
 fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
     graph_counts_of(&prep.agent.run_counters())
 }
@@ -3879,6 +3896,11 @@ fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict
             "session_id": session_id,
             "num_turns": result.turns,
             "outcome": format!("{:?}", result.outcome),
+            // #646: the gate-switch attempt count, on the same "surface the zero" rule as
+            // `graph_counts` below (#612). The `json` format carries this run's transcript, so it
+            // is the format in which a caller can see BOTH the count and the tool result that
+            // earned it; `stream-json` carries the count on its own terminal frame.
+            "gate_attempts": gate_attempts(),
             "messages": result.messages,
         });
         if let Some(reason) = verdict.failure_reason() {
