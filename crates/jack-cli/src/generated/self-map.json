@@ -1035,6 +1035,10 @@
           "path": "crates/jack-tools/src/gate_scope.rs"
         },
         {
+          "name": "JACK_VERIFY_MAX_REFUSALS",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_VERIFY_PREGATE_TOOLS",
           "path": "crates/jack-cli/tests/gate_attempts_646.rs"
         },
