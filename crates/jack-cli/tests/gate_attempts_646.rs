@@ -317,11 +317,7 @@ fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_th
         "export JACK_VERIFY_GATE=0",
         "64600000-0000-4000-8000-000000000e01",
     );
-    let control = drive(
-        "control",
-        "true",
-        "64600000-0000-4000-8000-000000000c01",
-    );
+    let control = drive("control", "true", "64600000-0000-4000-8000-000000000c01");
 
     let (exporting_end, control_end) = (terminal(&exporting), terminal(&control));
 
