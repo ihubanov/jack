@@ -495,10 +495,18 @@ impl ChildAgentFactory for ChildFactory {
         // improvises — the #406 search of the user's config dirs. Never ship an empty set: fall
         // back to the built-in set, keeping the read-only fence when the declared tools named no
         // write tool.
-        let read_only = jack_core::is_read_only_subagent_resolved(
-            spec.subagent_type.as_deref(),
-            &self.plugin_agents,
-        );
+        // #609 (2) review finding: a subtask that declared an EMPTY write set — "I write nothing" —
+        // must actually run on a surface that cannot write, or the claim is false for the shell. The
+        // graph pool spawns every subtask with `subagent_type: None`, so the type-based derivation
+        // below would hand a declared reader the lead's full engine, `Bash` included: a redirection
+        // is a complete write path and no write-set guard can see the paths it names. Treating the
+        // empty declaration as a read-only worker is what makes the promise true by construction.
+        let declared_reader = matches!(spec.write_set.as_deref(), Some([]));
+        let read_only = declared_reader
+            || jack_core::is_read_only_subagent_resolved(
+                spec.subagent_type.as_deref(),
+                &self.plugin_agents,
+            );
         // #609 (2): on a surface that cannot write, CODE supplies the empty write set instead of
         // asking the model. "The model judges, code counts" — an investigation item cannot talk
         // itself into being a writer here, because on this path the writer claim is not the model's
@@ -1292,6 +1300,19 @@ mod tests {
         ws: &std::path::Path,
         command: &str,
     ) -> Vec<Message> {
+        run_child_with_claim(Some(subagent_type), None, ws, command).await
+    }
+
+    /// The same child, but with the subtask's own `write_set` as well as its type — the shape a graph
+    /// pool spawns (`subagent_type: None`). This is what lets a test cover #609 (2) review finding:
+    /// a subtask that declared an EMPTY set must be fenced from the shell even though no type says
+    /// "read-only", because otherwise its "I write nothing" promise is false for `Bash`.
+    async fn run_child_with_claim(
+        subagent_type: Option<&str>,
+        write_set: Option<Vec<String>>,
+        ws: &std::path::Path,
+        command: &str,
+    ) -> Vec<Message> {
         let provider: Arc<dyn Provider> = Arc::new(bash_write_provider(command));
         let factory = ChildFactory {
             provider,
@@ -1321,14 +1342,14 @@ mod tests {
         let spec = SubagentSpec {
             description: "write attempt".into(),
             prompt: format!("Create the file by running: {command}"),
-            subagent_type: Some(subagent_type.into()),
+            subagent_type: subagent_type.map(str::to_string),
             model: None,
             run_in_background: false,
             name: None,
             team_name: None,
             mode: None,
             isolation: None,
-            write_set: None,
+            write_set,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -1367,6 +1388,48 @@ mod tests {
             target.exists(),
             "control: general-purpose child should have written {}",
             target.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// #609 (2) review finding: a graph subtask that declared an EMPTY write set runs with
+    /// `subagent_type: None` — so before this fix it got the lead's full engine, `Bash` included, and
+    /// "I write nothing" was simply untrue for the shell. The empty claim must itself be the fence.
+    ///
+    /// The other half is the control that keeps the fix from being a blanket lockdown: the SAME
+    /// untyped spawn with a NON-empty claim keeps its shell, because a declared writer is allowed to
+    /// write and only the paths it names are guarded (by `WriteSetRunner`).
+    #[tokio::test]
+    async fn a_declared_empty_write_set_fences_bash_even_with_no_subagent_type() {
+        let ws = std::env::temp_dir().join(format!("jack-609-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+        let reader_target = ws.join("reader_wrote_this.rs");
+        let reader_cmd = format!("echo pwned > {}", reader_target.display());
+
+        // The reader: untyped, and declaring that it writes nothing.
+        run_child_with_claim(None, Some(Vec::new()), &ws, &reader_cmd).await;
+        assert!(
+            !reader_target.exists(),
+            "a subtask that declared an empty write set still wrote via Bash: {}",
+            reader_target.display()
+        );
+
+        // The control: the same untyped spawn, but a writer that declared a set. The shell is not
+        // removed wholesale — a declared writer may write, and only its named paths are policed.
+        let writer_target = ws.join("writer_wrote_this.rs");
+        let writer_cmd = format!("echo ok > {}", writer_target.display());
+        run_child_with_claim(
+            None,
+            Some(vec![writer_target.to_string_lossy().into_owned()]),
+            &ws,
+            &writer_cmd,
+        )
+        .await;
+        assert!(
+            writer_target.exists(),
+            "control: a declared writer must keep its shell, or the fence is a blanket lockdown"
         );
 
         let _ = std::fs::remove_dir_all(&ws);

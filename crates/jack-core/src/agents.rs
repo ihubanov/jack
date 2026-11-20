@@ -497,9 +497,22 @@ pub fn write_set_violation(
              declared. Declare the path (repo-relative) in the plan's `files`, or write inside it."
         ));
     };
-    let relative = relative.to_string_lossy().replace('\\', "/");
+    let raw_relative = relative.to_string_lossy().replace('\\', "/");
+    // #609 (3): normalise `.` and `..` LEXICALLY before comparing. Without this, `src/a/../b/x.rs`
+    // satisfies a `src/a/**` claim on a plain `starts_with` — the traversal is in the text, not in
+    // the resolved path, so the guard would allow a write to a directory the subtask never declared.
+    // A path that climbs above the root claims nothing and is refused outright.
+    let Some(relative) = normalise_relative(&raw_relative) else {
+        return Some(format!(
+            "`{raw}` climbs above this subtask's project root, so it is outside the write set it \
+             declared. Declare a path inside the project (repo-relative) in the plan's `files`."
+        ));
+    };
     let inside = declared.iter().any(|entry| {
         let entry = entry.trim().trim_end_matches('/');
+        let Some(entry) = normalise_relative(entry) else {
+            return false;
+        };
         match entry
             .strip_suffix("/**")
             .or_else(|| entry.strip_suffix("/*"))
@@ -521,6 +534,37 @@ pub fn write_set_violation(
          refused so two workers cannot silently collide; amend the plan's `files` for this subtask \
          if the file really is its to write."
     ))
+}
+
+/// Lexically normalise a repo-relative path: drop `.` segments, and resolve `..` against the
+/// segments already seen — exactly the way a shell or a lexical resolver would, without touching
+/// the filesystem.
+///
+/// Returns `None` when the path climbs above the root (more `..` than there are segments to consume),
+/// which is the case [`write_set_violation`] refuses outright: such a path denotes nothing inside the
+/// project, so it can match no declaration.
+///
+/// **Why lexical and not `canonicalize`:** the guard must decide from the path STRING a plan declared
+/// and the argument a model passed, neither of which need exist on disk yet — a write to a new file
+/// has no inode to canonicalise, and resolving symlinks here would make the verdict depend on the
+/// checkout's current state. Lexical is also what makes the comparison total: `..` is always resolved,
+/// so `src/a/../b/x.rs` can never be read as living under `src/a/`.
+fn normalise_relative(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => continue,
+            ".." => {
+                // Pop a real segment; refuse when there is nothing left to pop.
+                let popped = out.pop();
+                if popped.is_none() {
+                    return None;
+                }
+            }
+            part => out.push(part),
+        }
+    }
+    Some(out.join("/"))
 }
 
 /// Whether a subagent type is **read-only** — it must not modify the workspace.
@@ -6006,6 +6050,59 @@ mod tests {
             )
             .is_some(),
             "`crates/core-extra` only shares a prefix; it is not the declared subtree"
+        );
+    }
+
+    /// #609 (3) review finding: `..` must be resolved BEFORE the comparison. The guard decides from
+    /// the path STRING, so a traversal left in the text would match a declared directory it never
+    /// denotes — `src/a/../b/x.rs` is `src/b/x.rs`, not something under `src/a/`.
+    #[test]
+    fn a_path_traversal_cannot_escape_its_declared_directory() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/a/**".to_string()];
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/a/../b/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`src/a/../b/x.rs` resolves to `src/b/x.rs`, which is outside the `src/a/**` claim"
+        );
+        // The same traversal spelled as the path it really is must agree: both name `src/b/x.rs`,
+        // so a guard that accepted one spelling and refused the other would be arbitrary.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/b/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "the resolved spelling is refused too, so the two agree"
+        );
+        // A traversal that stays inside the declared directory is legitimate.
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/src/a/deep/../x.rs"}),
+                cwd
+            ),
+            None,
+            "`src/a/deep/../x.rs` resolves to `src/a/x.rs`, which IS inside the claim"
+        );
+        // And a path that climbs above the root denotes nothing in the project at all.
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/../etc/passwd"}),
+                cwd
+            )
+            .is_some(),
+            "a path climbing above the root cannot be inside any claim"
         );
     }
 
