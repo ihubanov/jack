@@ -346,7 +346,10 @@ async fn a_refusal_names_its_remaining_budget() {
     ]);
     // One scripted answer, repeated: every claim is refused until the budget runs out.
     let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
-    let settings = VerificationSettings { max_refusals: 2, ..gate(true) };
+    let settings = VerificationSettings {
+        max_refusals: 2,
+        ..gate(true)
+    };
     let recorder = Recorder::default();
     let result = agent(provider.clone(), judge, settings)
         .run_with(vec![user(REQUEST)], Some(&recorder))
@@ -379,8 +382,7 @@ async fn a_refusal_names_its_remaining_budget() {
         "the block after the last allowed refusal finds the budget spent"
     );
     assert_eq!(
-        result.turns,
-        3,
+        result.turns, 3,
         "two correction turns, then the ending: the fourth script is never requested"
     );
     assert_eq!(provider.requests().len(), 3);
@@ -556,7 +558,10 @@ async fn an_unavailable_judge_blocks_once_then_prevents_instead_of_passing() {
         TurnOutcome::BudgetExhausted,
         "an unjudgeable turn is refused, never silently passed; the second refusal spends the budget"
     );
-    assert_eq!(result.turns, 2, "one correction turn, then the budget is spent");
+    assert_eq!(
+        result.turns, 2,
+        "one correction turn, then the budget is spent"
+    );
     assert!(!result.verified, "a turn no judge saw is never verified");
     assert_eq!(provider.requests().len(), 2);
 

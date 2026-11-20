@@ -2824,7 +2824,10 @@ mod tests {
 
         // #647: the refusal budget. Unset keeps the shipped default; an explicit value is taken;
         // zero is lifted to one so the model always gets its single correction turn.
-        assert_eq!(set.max_refusals, DEFAULT_MAX_REFUSALS, "unset = shipped default");
+        assert_eq!(
+            set.max_refusals, DEFAULT_MAX_REFUSALS,
+            "unset = shipped default"
+        );
         let budgeted = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_MAX_REFUSALS" => Some(" 3 ".into()),
             _ => None,
@@ -2834,14 +2837,16 @@ mod tests {
             "JACK_VERIFY_MAX_REFUSALS" => Some("0".into()),
             _ => None,
         });
-        assert_eq!(zero.max_refusals, 1, "zero is lifted to one correction turn");
+        assert_eq!(
+            zero.max_refusals, 1,
+            "zero is lifted to one correction turn"
+        );
         let junk = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_MAX_REFUSALS" => Some("lots".into()),
             _ => None,
         });
         assert_eq!(
-            junk.max_refusals,
-            DEFAULT_MAX_REFUSALS,
+            junk.max_refusals, DEFAULT_MAX_REFUSALS,
             "an unparsable budget is ignored, not reset to a surprise"
         );
 
