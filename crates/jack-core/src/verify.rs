@@ -608,6 +608,12 @@ fn extract_artifacts(text: &str) -> Vec<String> {
     for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
         let word = word
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+        // #650: a filename that ends the SENTENCE keeps the full stop after it — "write it to
+        // report.html." — so the last token is `html.`, an extension no run recognises, and the
+        // task yields no criterion at all. The period is punctuation here, never part of the
+        // extension, so it is stripped before the split; a name genuinely ending in a dot is not
+        // one of the extensions below, so nothing real is lost.
+        let word = word.trim_end_matches('.');
         if word.is_empty() || word.contains('/') || word.starts_with('.') {
             continue;
         }
@@ -3149,6 +3155,25 @@ mod tests {
             None,
             "a task naming no end-state must never be refused"
         );
+    }
+
+    /// #650: a task that ends the sentence with a full stop after the filename still yields the
+    /// artifact. Before this, `report.html.` was read as the extension `html.`, matched nothing,
+    /// and the task carried NO criterion — so neither the #600 done-check nor #650's headless
+    /// `end_turn` gate had anything to prove against and both were silently inert.
+    #[test]
+    fn an_artifact_ending_the_sentence_is_still_recognised() {
+        let task = TaskStatement::from_text("Write the summary to report.html.");
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Artifact {
+                name: "report.html".to_string()
+            }],
+            "a sentence-final period is punctuation, not part of the extension"
+        );
+        // And the same statement without the period keeps behaving exactly as it did.
+        let no_stop = TaskStatement::from_text("Write the summary to report.html");
+        assert_eq!(task.criteria, no_stop.criteria);
     }
 
     #[test]

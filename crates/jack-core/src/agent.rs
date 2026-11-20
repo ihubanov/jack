@@ -4656,10 +4656,12 @@ impl Agent {
                 // rung 1 of the A.2 chain, asked through the existing predicate rather than a
                 // second one: does the task's own named acceptance prove out on this run's log?
                 let unproved = crate::verify::unproved_goal(&task, &used);
+                // A spent ceiling must leave the turn exactly as it was, so the budget is asked
+                // before anything is refused. `filter` rather than a second `if`: a nested block
+                // here would be a `collapsible_if`, and the collapse needs let-chains, which are
+                // newer than this workspace's MSRV.
                 let budget_remains = self.plan_gate.lock_ok().budget_remains(Instant::now());
-                // A tuple pattern rather than a nested `if`: let-chains are newer than this
-                // workspace's MSRV, and two stacked plain `if`s here would be a `collapsible_if`.
-                if let (Some(reason), true) = (unproved, budget_remains) {
+                if let Some(reason) = unproved.filter(|_| budget_remains) {
                     unproved_end_turns += 1;
                     jack_provider::debug::log(&format!(
                         "unproved-end-turn round={turns} continues={unproved_end_turns} \
@@ -13597,11 +13599,11 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    // Deliberately NOT "report.html." — `extract_artifacts` does not split on a
-                    // period, so a filename ending the sentence keeps the full stop as its
-                    // extension and yields no criterion at all. The task must name the artifact the
-                    // way a real one does.
-                    text: "Write the summary to report.html".into(),
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
             }])
@@ -13697,11 +13699,11 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    // Deliberately NOT "report.html." — `extract_artifacts` does not split on a
-                    // period, so a filename ending the sentence keeps the full stop as its
-                    // extension and yields no criterion at all. The task must name the artifact the
-                    // way a real one does.
-                    text: "Write the summary to report.html".into(),
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
             }])
@@ -13756,11 +13758,11 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    // Deliberately NOT "report.html." — `extract_artifacts` does not split on a
-                    // period, so a filename ending the sentence keeps the full stop as its
-                    // extension and yields no criterion at all. The task must name the artifact the
-                    // way a real one does.
-                    text: "Write the summary to report.html".into(),
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
             }])
