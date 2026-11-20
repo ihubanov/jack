@@ -2618,10 +2618,14 @@ async fn prepare(
     // and model, over the run's call log. Armed unconditionally and INERT until
     // `VerificationSettings::done_check` is on: the flag is the A/B switch, so arming must not be a
     // second gate that could silently disagree with it. Taken before `agent_config` moves below.
-    let criteria_deriver = Arc::new(jack_core::verify::ProviderDeriver::new(
-        provider.clone(),
-        agent_config.model.clone(),
-    ));
+    //
+    // #651 (A.5): the derivation is held to the task's own stated acceptance — a criterion with no
+    // span in the task text is dropped rather than judged. Wrapped here, not inside the loop, so the
+    // rule covers the deriver this run actually arms and `Agent::with_criteria_deriver` stays a seam
+    // that hands a scripted derivation through unchanged (the #600/#608 rows depend on that).
+    let criteria_deriver = Arc::new(jack_core::verify::SpannedDeriver::new(Arc::new(
+        jack_core::verify::ProviderDeriver::new(provider.clone(), agent_config.model.clone()),
+    )));
     // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
     // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
     // truthy. Taking the model here rather than

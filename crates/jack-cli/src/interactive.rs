@@ -1665,10 +1665,12 @@ pub async fn run_interactive(
     // #600: the general done-check's deriver — one bounded side-call on this session's provider and
     // model, over the run's call log. Armed unconditionally and INERT until `done_check` is on, so a
     // session that has not opted in behaves exactly as before. Taken before `agent_config` moves.
-    let criteria_deriver = Arc::new(jack_core::verify::ProviderDeriver::new(
-        provider.clone(),
-        agent_config.model.clone(),
-    ));
+    //
+    // #651 (A.5): held to the task's own stated acceptance — an unspanned criterion is dropped, not
+    // judged. The same wrapper as the headless path, so both shipped entry points apply the rule.
+    let criteria_deriver = Arc::new(jack_core::verify::SpannedDeriver::new(Arc::new(
+        jack_core::verify::ProviderDeriver::new(provider.clone(), agent_config.model.clone()),
+    )));
     // #611 Stage 2: the planner split — resolved BEFORE `agent_config` moves into `Agent::new`
     // below, and `None` unless the graph pilot's switch (`JACK_GRAPH`, ON by default since #609) is
     // truthy. Taking the model here rather than
