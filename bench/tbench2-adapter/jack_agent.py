@@ -21,7 +21,7 @@ Jack's headless contract, which this encodes:
   * output: line-delimited JSON ending in a `{"type":"result",...}` line
   * the workspace must be trusted first, or jack refuses to start
   * JACK_PROVIDER=openai-compat is required for vLLM / llama.cpp endpoints,
-    otherwise jack speaks Anthropic Messages and gets HTTP 401
+    otherwise jack speaks its default wire and gets HTTP 401
 
 Why there is a deadline inside the container (#621)
 ---------------------------------------------------
@@ -405,7 +405,7 @@ class JackAgent(BaseInstalledAgent):
         env: dict[str, str] = {
             "JACK_MODEL": model,
             # vLLM / llama.cpp speak the OpenAI wire; without this jack uses
-            # Anthropic Messages and the endpoint answers 401.
+            # its default wire and the endpoint answers 401.
             "JACK_PROVIDER": "openai-compat",
         }
         if access.api_key is not None:
