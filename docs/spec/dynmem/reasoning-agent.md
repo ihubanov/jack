@@ -125,14 +125,15 @@ Defined once, here, for every use in this repo (note 33599):
   `crates/jack-cli/tests/planner_split_611.rs:410`
   (`a_multi_step_linear_task_spends_no_planner_turn`), which asserts **zero** planner inferences on
   a four-row serial task.
-- **Consulted only where the relation is ALTERNATIVE.** The agent is invoked at a choice as defined
-  above — alternatives in one group — and **not** at a PART frontier. This deliberately **narrows**
-  an earlier draft of this section, which said "consulted at every choice (two or more open
-  options)" and would have re-opened the measured 13–45-inference regression above for work that
-  has no alternatives to rank. v1 arms the code-created ALTERNATIVE sets only (§11.1); PARTS
-  ranking is specified (§3.4: PREFER = *first*, AVOID = *later*, nothing removed) but sits behind
-  its own off switch, `JACK_REASONING_AGENT_PARTS`, because it is unmeasured and would otherwise
-  confound the A/B.
+- **Consulted only where the relation is ALTERNATIVE — not at a PART frontier unless the PARTS switch
+  is on.** The agent is invoked at a choice as defined above — alternatives in one group. This
+  deliberately **narrows** an earlier draft of this section, which said "consulted at every choice
+  (two or more open options)" and would have re-opened the measured 13–45-inference regression above
+  for work that has no alternatives to rank. v1 arms the code-created ALTERNATIVE sets only (§11.1).
+  PARTS ranking **is** specified (§3.4: PREFER = *first*, AVOID = *later*, nothing removed), so the
+  agent **is** consulted at a PART frontier when `JACK_REASONING_AGENT_PARTS` is switched **on** — but
+  that switch is **off by default**, because PARTS ranking is unmeasured and would otherwise confound
+  the A/B. "Not consulted" therefore means **not in v1's armed configuration**, not "unsupported".
 
 So the two predicates stay different, and the difference is now principled rather than asserted:
 the **planner** fires on a branch **or** a stall, because a stalled subtask needs re-planning; the
@@ -157,12 +158,13 @@ choice points unlearnable (M2). The correction is structural, and it is the whol
 DomainSpec {
   id:              "maze" | "recovery" | "stagnation" | "done-or-continue" | "agent-type" | "parts"
   kinds:           [Kind]                    // CLOSED list for this domain, code-owned
-  prompts:         { directive, decision, rewrite }   // templates with slots (§9.1–§9.3)
+  prompts:         { directive, decision, rewrite }   // three COMPLETE prompt strings per domain (§9)
   match_text:      <how an option's match string is derived>   // supplied by the producer (§7.5)
   outcome_rank:    [Outcome]                 // best → worst, for trial/adoption (§9.5)
   bounds:          { choices: ChoiceBound, tokens: TokenBound, latency: LatencyBound }  // §8
   completing_kind: Kind?                     // code-provable completion, else None (§7.4.1, S1)
   decides:         DecisionCall | DomainDefault        // who picks (§9.2, M8)
+  when_no_directive: DecisionCall | TodaysPath         // §8.1, N1
 }
 ```
 
@@ -178,6 +180,7 @@ alternative genuinely differ, and hard-coding either one silently changes the ot
 | `bounds` | **unlimited** choices, no latency budget | capped (§8) | capping the maze makes the reproduction exceed the reference's own choice count (M5) |
 | `completing_kind` | `goal` (the exit tile) | **None** for done-or-continue (S1) | "declare done" becomes exempt from AVOID and blocks the most valuable lesson |
 | `decides` | the short decision call | the short decision call | handing directives to a free-form call is the "paste into the prompt" variant that lost (M8) |
+| `when_no_directive` | **the short decision call, with `(none)` as the instructions** | **today's path** | the maze loses its control arm and its before-training check becomes meaningless; Jack's on-arm would replace a code decision for a reason that is not the lessons (N1) |
 
 **And the thing that makes it one mechanism rather than a table:** `kinds`, `prompts`, `match_text`,
 `outcome_rank`, `bounds`, `completing_kind` and `decides` are **the parameters the review named (M1)**,
@@ -230,6 +233,12 @@ reproduction must run the tested wording, not a renamed one:
 | `one-way` | a move that cannot be undone; may be the only way out, may be the trap |
 | `beacon` | useful, not the goal: a partial signal toward the goal |
 | `goal` | the productive exit — satisfies the objective outright |
+
+> **This table is DOCUMENTATION ONLY and is never rendered into any prompt.** The glosses in it ("may be
+> the trap", "a partial signal toward the goal") are things the agent **was never told** in the frozen
+> run, and they are exactly the domain hint §9.4 forbids (A.12). What reaches a prompt is the kind
+> **name** only. Any implementation that interpolates this column into a prompt has broken the
+> reproduction and the A.12 test.
 
 **The v1 Jack domains** — the kinds are the **members of the alternative set**, and this is what
 unblocks v1 (M2). An earlier draft gave every member of a set the set's single declared kind; that
@@ -513,23 +522,37 @@ mechanism, and an evidenced one, whereas the gate is not.
 - **Rejected candidates stay stored and numbered.** The next candidate is `max + 1`, never a reused
   number. Nothing is deleted, so a rejected set is still inspectable and a revert costs nothing.
 
-**The rewrite cap (S3 — it had no value before).** `REWRITES_MAX = 2` per task, per domain. Rationale
+**The per-task rule, and the cap that actually matters (S3, corrected twice).** The per-task rule is
+**one rewrite per failed task** — and it never needed a number, because a task has at most one task-end
+failure to rewrite from, and the A.7 parse ladder (`5 000 → 8 000 → 1 400`) is **one** rewrite retried,
+not several. An earlier revision capped this at `REWRITES_MAX = 2` per task; that was **the wrong
+axis** and limited nothing that hurt.
+
+The churn was **across tasks**, so the cap belongs there: **at most `ADOPTIONS_PER_PHASE` adopted
+generations per scope in one training phase** (`[belief]`, 3 is the value v1 starts with). Rationale
 from the measured failure, not taste: the v4 churn was **29/30 → 23/30** with an uncapped rewrite, and
 about **half the benchmark trials end on the time limit** (F3, the most common trigger — note 33588 §9),
-so an uncapped rewrite fires on nearly every second task and the set oscillates. Two attempts cover the
-A.7 parse ladder (one rewrite, retried) without letting a task rewrite repeatedly. Counted and traced
-(§10: the `task` row records rewrites).
+so an uncapped rewrite fires on nearly every second task and the set oscillates. A cap on *adoptions*
+bounds the oscillation directly, where a cap on rewrites-per-task did not. Counted and traced (§10: the
+`task` row records rewrites; the `generation` row records the adoption decision).
 
-**What `best` means (S3 — it had no scoring rule).** `best` is the generation with the **most task
-successes while it was live**; ties go to the **earlier** generation, so the pointer is stable rather
-than oscillating between equal sets. The score is stored per generation (`trial.score`) and is the
-count of task successes observed while that generation was the live one — a plain integer, not a rate,
-because the denominator differs per generation and a rate would flatter a set that was live once.
+**What `best` means (S3 — a rate, not a raw count).** A raw count of successes favours whichever set
+happened to live longest, which is the wrong winner. `best` is therefore the generation with the
+**highest success *rate* over the tasks it was live for**, and a comparison against the incumbent is
+made **only once the newer set has at least `MIN_TASKS_FOR_COMPARISON = 5` tasks** behind it
+(`[belief]`); below that it is recorded but not ranked, so the pointer cannot move on one lucky task.
+Ties go to the **earlier** generation, so the pointer is stable rather than oscillating between equal
+sets. Both numbers are stored per generation in `trial.score` (`{ successes, tasks }`, never a bare
+count).
 
-**When a revert happens (S3 — nothing said when).** A revert to `best` happens **on the next task
-failure in that domain**, once the cap is reached or the candidate is rejected: the pointer moves back
-to `best` before the next task starts. This is the provisional rule restored from the earlier draft —
-*adopt; revert to `best` on the next failure* — rather than a scoring window that v1 cannot populate.
+**Revert: not automatic in v1 (S3 — this is a scope reduction, stated as one).** Since an untrialled
+candidate is never adopted (§9.5) and adoption requires equal-or-better over a minimum sample, the
+provisional *adopt-and-revert-on-the-next-failure* case **no longer exists** — there is no window in
+which a set is live without having qualified. So automatic revert-on-failure is **dropped from v1**.
+What remains is: `best` is **recorded** per scope, and a **revert happens once, explicitly, at the END
+of a training phase**, if the live set's rate is below `best`'s. That is also what covers the
+**6-versus-12 finding** (the record's score peaked mid-training and did not improve after), because the
+comparison is made at a checkpoint boundary rather than in the middle of a task stream.
 
 **Non-replayable tasks (S3 — this case was dropped, it is back).** A task that cannot be replayed
 identically (a shared repo moved under it, a live endpoint, a time-limit ending that is not
@@ -610,8 +633,9 @@ depend on it** — the winning agent reads the value and never uses it. Stated p
 **not re-run on a release build**, so "release parity" is an inference from "the value was unused",
 not a measurement.
 
-**Upstream work that exists and is NOT a dependency.** Three PRs were filed 2026-11-20 and **none is
-merged** (latest release v11.25.10 at the time of writing):
+**Upstream work that exists and is NOT a dependency.** **Five** PRs were filed 2026-11-20; **three are
+relevant to v1** and are listed below, and none of the five is merged (latest release v11.25.10 at the
+time of writing). The two not listed do not touch anything this page uses.
 
 | PR | what it does | why v1 does not need it |
 |---|---|---|
@@ -660,14 +684,16 @@ The tested rule, restored:
 **Per option is the point, not an optimisation.** It is what makes the lesson about the dangerous option
 survive next to three lessons about cheap options — the v3 failure in one sentence.
 
-**Where the kind filter goes — filtering before the cut, and stated as a deliberate difference.** The
-reference applied no kind filter at match time; Jack applies the pre-filter (§7.3 is the check, this is
-the match). Given that, the clean order is **filter, then per-option select, then cut**, so the 4 slots
-are spent on lessons that could actually issue a directive rather than being taken by lessons the kind
-check will drop one step later. An earlier draft did the filter before the cut but ranked globally;
-the correction is that the filter survives and only the *global ranking* is replaced by the *per-option
-selection*. If filtering changes which lessons survive at some seed, that is visible in the
-matched-lesson trace.
+**Where the kind filter goes — before the selection, and stated as a deliberate difference.** The
+reference applied its kind filter **after the cut**, to the four already-selected lessons; Jack applies
+the pre-filter **before** the per-option selection (§7.3 is the check, this is the match). **Jack's
+order is the better one, and the difference is deliberate:** filtering after the cut spends the 4 slots
+on lessons that are then discarded by the kind check one step later, so a filter-after-cut wastes slots
+a legal lesson could have used. Jack's order is **filter → per-option select → cut**, so the 4 slots
+are spent only on lessons that could actually issue a directive. An earlier draft did the filter before
+the cut but ranked globally; the correction is that the filter survives and only the *global ranking*
+is replaced by the *per-option selection*. If filtering changes which lessons survive at some seed,
+that is visible in the matched-lesson trace.
 
 **If the pre-filter leaves nothing, no directive call is made at all** (A.3) — zero cost, not four
 calls that all return `not relevant`.
@@ -772,16 +798,36 @@ agent does not derive either from the graph.
 
 | situation | directive calls | decision calls |
 |---|---|---|
-| no lesson's kind on the table (pre-filter) | 0 | 0 (agent abstains; today's path) |
+| no lesson's kind on the table (pre-filter) | 0 | **per `when_no_directive`** (N1) |
 | single option | 0 | 0 |
 | a code-proved completing option | 0 | 0 (code takes it) |
 | after removals, one left | as matched | 0 (code takes it) |
 | otherwise | ≤ 4 (one per matched lesson) | 1 |
 
+**What happens when nothing stands — `when_no_directive` (N1, new).** The row above is the one the
+review caught, and it is a **domain parameter**, not a policy: `DomainSpec.when_no_directive` (§2.4).
+
+- **The maze sets `DecisionCall`** — it still makes the **short decision call, with `(none)` as the
+  instructions**. This is not a convenience: in the frozen run, the tested **control arm** and every
+  memory-arm choice where nothing matched used exactly that call. Handing the maze back to "today's
+  path" would delete the control arm, and the before-training check (§12.2) would compare two things
+  that are no longer the same shape. So the maze has **no** path today to hand back to.
+- **The Jack domains set `TodaysPath`** — stated explicitly, because the mirror-image mistake is the
+  dangerous one here: **if lessons matched but every directive was dropped by the kind check or came
+  back "not relevant", the Jack domains hand the choice to today's path unchanged.** Otherwise the
+  short call would replace a code decision the domain already makes, with **no memory input at all**,
+  and the on-arm would differ from the off-arm for a reason that is not the lessons. That would
+  silently invalidate the A/B (§12.2) — the one thing the gate exists to prevent.
+- **The pre-filter's zero-cost case is unaffected either way:** with no lesson whose kind is on the
+  table there are **zero directive calls**, and only the `when_no_directive` choice decides whether a
+  decision call happens.
+
 **Worst case per choice: 5 calls.** Directive calls cap at **32 output tokens**; the decision call at
-**4**. So ≤ 132 output tokens of new model spend per choice, against the planner call it feeds
-(`PLANNER_MAX_TOKENS = 4_000`, `crates/jack-core/src/planner_spend.rs:36`) — an order of magnitude
-below the decision it improves.
+**4**. So ≤ 132 output tokens of new model spend per choice. Both are an order of magnitude below
+`PLANNER_MAX_TOKENS = 4_000` (`crates/jack-core/src/planner_spend.rs:36`), the bound on the one planner
+inference this page's predecessor used to be measured against — note that **nothing feeds a planner
+call any more** (§11.1: the armed domains are the alternative sets), so the comparison is a ceiling on
+an analogous call, not a saving this page claims.
 
 **S6 — counting output tokens alone understates the cost by the factor that matters.** The ~5× cost
 measured in the maze was **INPUT** tokens: each directive call carries the option list, and each
@@ -869,11 +915,25 @@ the frozen run never had. `bounds.latency = None` is a domain parameter, not a s
 
 ## 9. The three calls, and the parameters that are easy to lose
 
-**All three are TEMPLATES with domain slots (M1), not one fixed wording.** Each domain supplies its own
-`prompts` (§2.4). The slot set is fixed — `<domain-noun>`, `<options-block>`, `<situation-block>`,
-`<kind-list>` — and the *structure* below is what must be carried verbatim. The maze domain supplies the
-maze wording **verbatim** (§12.4); the Jack domains supply the wording below with their own kind list in
-`<kind-list>`. Nothing else changes between domains, which is the point of §2.4.
+**All three are COMPLETE PROMPT STRINGS per domain (M1, corrected), not one fixed wording with slots.**
+Each domain supplies its own `prompts` (§2.4) as **three whole prompt strings** — directive, decision,
+rewrite — because a small fixed set of slots cannot produce the maze prompts **verbatim**, and the
+reproduction must run the tested wording rather than a near-copy of it. So the slots of the earlier
+revision are gone: a domain owns the full string.
+
+**What is enforced instead of a slot template** is a **structural test** over each domain's three
+strings, asserting only the parts that must be present and the parts that must not:
+
+| required | why |
+|---|---|
+| the directive output form (`PREFER`/`AVOID` line, or `not relevant`) | the parser (§9.1) depends on it |
+| the decision output form (**one option label**, ≤ 4 tokens) | the parser (§9.2) depends on it |
+| the rewrite's JSON schema with the declared keys | the parse ladder (§9.3) depends on it |
+| **no statement about any option kind** | A.12: a prompt that hints at a kind is the domain hint §9.4 forbids |
+
+The maze domain supplies the maze wording **verbatim** (§12.4); the Jack domains supply the wording
+below with their own kind list substituted. **Nothing in the agent's code inspects a prompt string** —
+it is passed through — so the test is the only place the structure is checked.
 
 **S7 — sub-call thinking is not the main model's setting.** All three calls below run **thinking-off**
 (except the rewrite's attempts 1–2, §9.3, which run thinking-**on** deliberately). That is a property of
@@ -992,7 +1052,9 @@ frozen run; the *explanations* are this page's guesses and are labelled as such.
 | no pointer | no lessons | tested (acceptance part 1 item 8) |
 | output hygiene | strip stray end-of-text token; first line only | tested |
 | rewrite trigger | **task-end FAILURE only** in v1 (F1–F4); the maze keeps 1.5× | Jack's decision (§5.1, §5.3) |
-| rewrites per task | **2** (`REWRITES_MAX`) | Jack's decision (§6.3); the number is `[belief]` |
+| rewrites per task | **1** (one per failed task; the parse ladder is one rewrite retried) | Jack's decision (§6.3) |
+| adoptions per scope per phase | **3** (`ADOPTIONS_PER_PHASE`) | §6.3; the number is `[belief]` |
+| minimum tasks before ranking | **5** (`MIN_TASKS_FOR_COMPARISON`) | §6.3; `[belief]` |
 | "most important first" | asked in the rewrite, **not used by matching**, logged | tested behaviour; the logging is Jack's (§7.2) |
 | `bounds.choices` | `Unlimited` for the maze; **every eligible choice** for Jack | Jack's decision (§8.2), value `[belief]` |
 | `bounds.latency` | `None` for the maze; 2 000 ms per choice for Jack | Jack's decision (§8.3), value `[belief]` |
@@ -1018,8 +1080,8 @@ check dropped, the pick."* The graph journal is append-only (`crates/jack-graph/
 |---|---|
 | **choice** | `domain`; options offered (label, kind, `description`, `match_text`); generation used; lessons matched with similarity and stored rank; the pre-filter's decision; every directive issued; every directive **dropped, with the check that dropped it**; every option **removed, with the lesson id that removed it**; the pick; **`source`** (`Code(Completed|LastRemaining)` / `DecisionCall` / `DomainDefault`); `abstained` + reason; wall clock; calls; **prompt and output tokens separately** (S6) |
 | **lesson** | matched, directive issued, dropped-by-check, followed, overridden, and the **task outcome** |
-| **task** |`domain`; eligible choices; choices consulted; **abstentions with reason and their SHARE** (M6); rewrites (against `REWRITES_MAX`); model calls; **prompt tokens, output tokens**; wall clock |
-| **generation** | gen number, trials, adoption decision (`adopted` / `rejected-stale` / `rejected-untrialled` / `rejected-lost`), score, which failure prompted it |
+| **task** |`domain`; eligible choices; choices consulted; **abstentions with reason and their SHARE** (M6); rewrites (one per failed task); model calls; **prompt tokens, output tokens**; wall clock |
+| **generation** | gen number, trials, adoption decision (`adopted` / `rejected-stale` / `rejected-untrialled` / `rejected-lost`), score as **`{successes, tasks}`** so the rate is recoverable, tasks-live (whether the minimum sample was reached), which failure prompted it |
 
 ### 10.2 Emitting it
 
@@ -1132,15 +1194,23 @@ has three phases and two **fixed, disjoint, pre-registered** task lists:
 
 | phase | set | writing? | what it measures |
 |---|---|---|---|
-| **P1 before training** | held-out | **off** | the on-arm with **no lessons** — **must equal the off arm**, and is the *proof that off = on when there is nothing to learn* |
-| **P2 training** | training (replayable, §9.5) | **on** | the run where rewrites happen and generations accumulate |
+| **P1 before training** | held-out | **off** | the on-arm with **no lessons**: **zero agent calls (exact)**, solve rate **within noise** of the off arm — the *proof that off = on when there is nothing to learn* |
+| **P2 training** | training (replayable, §9.5) | **on** | the run where rewrites happen and generations accumulate; the held-out set is evaluated **at least twice mid-training** |
 | **P3 evaluated** | held-out | **off** | the on-arm **with** the trained generations — the measurement |
 
+- **P1's check is two-part, because runs are stochastic (corrected).** An earlier draft said P1 "must
+  equal the off arm", which no stochastic run can satisfy. The claim splits into what is exact and what
+  is statistical: **(a) zero agent calls in P1 — exact, asserted, non-zero is a bug**; and **(b) solve
+  rate within noise of the off arm — a tolerance, pre-registered, not equality**. (a) is the real
+  guard: if anything calls or writes in P1, **P3 is uninterpretable** — stop.
+- **P2 is sized and checkpointed (this was missing).** Training is **12 mazes/tasks** in the
+  reproduction (§12.4) and **`TRAINING_TASKS = 40` (`[belief]`) for the Jack A/B**, with the held-out
+  set evaluated **at least twice during training** — not only at the end. The reason is measured: the
+  reference's score **peaked at 6 of 12** and did not improve after, so a single end-of-training
+  evaluation would report a number that may be past the peak in either direction.
 - **The two lists are disjoint and fixed before the run**, and **never used for tuning** (the record's
   own discipline: fixed and hashed before the run, §4.7). A held-out task that also trained would
   report the training set's own improvement.
-- **P1's equality is a hard check, not a nicety:** if the before-training on-arm differs from the off
-  arm, something is writing or calling when it should not be, and **P3 is uninterpretable** — stop.
 - **Two runs per task**, paired per task, in **P3**; P1 is a single paired run per task (it has a
   binary expected outcome, equal).
 - **The main model's thinking setting is pinned identically in both arms (S7)** — `JACK_THINKING` fixed
@@ -1196,6 +1266,7 @@ not is a value in its `DomainSpec` (§2.4):
 | `bounds.latency` | **None** | 2 000 ms per choice |
 | rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |
 | `completing_kind` | `goal` (the exit tile) | `None` for done-or-continue (S1) |
+| `when_no_directive` | **`DecisionCall`** — the short call with `(none)` as the instructions, which **is** the tested control arm (N1) | **`TodaysPath`** (§8.1) |
 
 **The 1.5× wasteful trigger is the driver's**, and that is the correct placement under M1: the agent
 cannot compute "the route now known", so the maze driver — which can — supplies the trigger as an
@@ -1257,12 +1328,14 @@ built from the failure that motivated it** (research §4.6, §4.7, §6).
 | 4 | an AVOID from a lesson with a prefer-kind stands only if an option of that kind is **on offer** | v5a |
 | 5 | **the last option is never removed** | — |
 | 6 | lessons are written **only after FAILED**, never after a clean success | §4.3: success-only lessons collapsed into one platitude |
-| 7 | a rewritten set is a **candidate**: tried, adopted only if not worse; the **best** generation is kept and reverts go to it; rewrites are **capped** | v4: 29/30 fell to 23/30; §4.7: 12 scored below 6 |
+| 7 | a rewritten set is a **candidate**: tried, adopted only if not worse **over a minimum sample**; the **best** generation is recorded and the revert is **explicit, at the end of a training phase**; adoptions are **capped per phase across tasks** | v4: 29/30 fell to 23/30; §4.7: 12 scored below 6 |
 | 8 | lessons are worded as **one directive per lesson at the choice**, never pasted wholesale into the prompt | §4.6 |
 | 9 | with no live generation: **zero extra calls and byte-identical behaviour** | note 33599 |
+| 10 | **`when_no_directive` is honoured per domain:** the maze makes the short decision call with `(none)`; a Jack domain whose lessons all dropped hands the choice to today's path | N1 — otherwise the maze has no control arm and Jack's on-arm differs from the off-arm for a reason that is not the lessons |
 
-Also carried: the **three prompts verbatim in structure** with only the domain words changed and the
-output caps kept (§9.1–§9.3), and **the maze reproduction before any Jack A/B** (§12.4).
+Also carried: **three complete prompt strings per domain**, checked by the **structural test** (the three
+output forms, the rewrite's JSON schema, no statement about any kind) rather than by a slot template —
+§9, and **the maze reproduction before any Jack A/B** (§12.4).
 
 ### 14.2 Part 2 — the twelve more tests (note 33594 §A), one each
 
