@@ -73,6 +73,18 @@ pub struct StreamPublisher {
     producer: jack_herdr::server::Producer,
 }
 
+// #621: `Producer` is `Arc`-backed and documented cloneable, so the publisher is too. The signal
+// threads that must publish a terminal frame need their OWN handle (they outlive the borrow the
+// driver's stack frame gives), and cloning the `Arc` is what that costs.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+impl Clone for StreamPublisher {
+    fn clone(&self) -> Self {
+        Self {
+            producer: self.producer.clone(),
+        }
+    }
+}
+
 #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 impl StreamPublisher {
     fn new(producer: jack_herdr::server::Producer) -> Self {

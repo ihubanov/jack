@@ -1764,6 +1764,44 @@ pub fn brief_refusal(first: &str, second: &str) -> String {
     }
 }
 
+/// #621: a cloneable handle onto the three per-run counters the terminal `result` frame reports.
+///
+/// Why a handle exists at all: the stopped-run terminal frame is written from a driver that may be
+/// ending the process from a signal thread (`crates/jack-cli/src/turn.rs`), and that thread cannot
+/// borrow the `Agent`. Reading the counts through a shared handle is what lets the SAME frame
+/// writer serve the returned path and the signal path, instead of a second emitter that could
+/// drift from the first.
+///
+/// The handle borrows the agent's own storage rather than keeping a copy, so the numbers it
+/// reports are always the numbers spent — a snapshot taken at signal time would be a different
+/// claim. All three values are already interior-mutable on the agent for exactly this reason.
+#[derive(Clone)]
+pub struct RunCounters {
+    /// #612: planner inferences committed — the same value [`PLANNER_TURNS_MAX`] bounds.
+    planner_inferences: Arc<AtomicU32>,
+    /// #612: subtask runs the worker pool performed. Zero on the default single-worker path.
+    worker_runs: Arc<AtomicU32>,
+    /// #515: the reply-language guard's counter.
+    language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
+}
+
+impl RunCounters {
+    /// #612: the two graph counts, as the terminal frame's `graph_counts` carries them.
+    #[must_use]
+    pub fn graph_counts(&self) -> (u32, u32) {
+        (
+            self.planner_inferences.load(Ordering::Relaxed),
+            self.worker_runs.load(Ordering::Relaxed),
+        )
+    }
+
+    /// #515: the guard counter, as the terminal frame's `language_guard` carries it.
+    #[must_use]
+    pub fn language_stats(&self) -> crate::language_guard::GuardStats {
+        *self.language_stats.lock_ok()
+    }
+}
+
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
@@ -1919,17 +1957,20 @@ pub struct Agent {
     /// when the planner returned a plan, so an inference that was committed and then declined cost
     /// a model call but left the bound untouched. Bounding the number the run actually reports is
     /// what makes the two impossible to disagree.
-    planner_inferences: AtomicU32,
+    planner_inferences: Arc<AtomicU32>,
     /// #612 observability: worker runs -- subtask executions the pool performed this run. Zero is
     /// the honest answer for the default single-worker path, which runs no pool at all.
-    worker_runs: AtomicU32,
+    worker_runs: Arc<AtomicU32>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
     language_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// #515: this session's counter for the guard, so drift is measured rather than guessed. A
     /// `Mutex` because the loop mutates it per turn and the CLI reads it when the run ends.
-    language_stats: Mutex<crate::language_guard::GuardStats>,
+    ///
+    /// #621: held behind an `Arc` alongside the two graph counters above so a signal thread can
+    /// read the SAME storage through [`RunCounters`] instead of a snapshot.
+    language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
     /// #373: the sub-agent read-budget latch. Set once the one-time "stop reading, produce"
     /// instruction has ridden a request, so a child is nudged once and never every round. The
     /// lead's soft reminder is a separate latch ([`Self::lead_nudged_streak`], #385), so this
@@ -2062,10 +2103,10 @@ impl Agent {
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
                 crate::planner::PlannerSettings::from_env(),
             )),
-            planner_inferences: AtomicU32::new(0),
-            worker_runs: AtomicU32::new(0),
+            planner_inferences: Arc::new(AtomicU32::new(0)),
+            worker_runs: Arc::new(AtomicU32::new(0)),
             language_judge: None,
-            language_stats: Mutex::new(crate::language_guard::GuardStats::default()),
+            language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
             lead_nudged_streak: AtomicUsize::new(usize::MAX),
             armed_inspection_nudged: AtomicBool::new(false),
@@ -2315,6 +2356,21 @@ impl Agent {
             self.planner_inferences.load(Ordering::Relaxed),
             self.worker_runs.load(Ordering::Relaxed),
         )
+    }
+
+    /// #621: a cloneable view of the counters the terminal `result` frame reports.
+    ///
+    /// Gives a driver that cannot borrow the agent — the held session's signal thread and the
+    /// bounded backstop, which end the process from their own task — the same numbers
+    /// [`Self::graph_counts`] and [`Self::language_stats`] answer, read from the same storage.
+    /// That is what lets ONE terminal-frame writer serve the returned path and the signal path.
+    #[must_use]
+    pub fn run_counters(&self) -> RunCounters {
+        RunCounters {
+            planner_inferences: Arc::clone(&self.planner_inferences),
+            worker_runs: Arc::clone(&self.worker_runs),
+            language_stats: Arc::clone(&self.language_stats),
+        }
     }
 
     /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
