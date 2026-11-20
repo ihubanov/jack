@@ -421,7 +421,7 @@ outcome.** F5 and F6 are **events shown to that rewrite**, not extra triggers.
 
 | # | signal | Jack surface (verified) | why it is a wall |
 |---|---|---|---|
-| F1 | **turn-end verification blocked** | `TurnOutcome::StopGatePrevented`, `crates/jack-core/src/stop.rs:33` — the gate blocked twice, the turn is not verified | the work was claimed done and was not |
+| F1 | **turn-end verification blocked** | `TurnOutcome::BudgetExhausted` for a spent refusal budget (#647), or `TurnOutcome::StopGatePrevented` (`crates/jack-core/src/stop.rs:33`) — the turn is not verified | the work was claimed done and was not |
 | F2 | **a criterion's evidence was rejected** | `Unverified` — `crates/jack-core/src/verify.rs:934`, variants `NoEvidence:936`, `Missing:942`, `Failed:949`, `Stale:958`, `NotEvidence:968`, `AcceptanceGap:989` | names *which* criterion and *why* — the best sentence a rewrite can get |
 | F3 | **out of budget** | `TurnOutcome::BudgetExhausted` `stop.rs:37`; `ChildBound(Bound)` `stop.rs:44`; `MaxTurns` `stop.rs:22` | spent the allowance without finishing |
 | F4 | **the reply was unusable twice** | `TurnOutcome::Degenerate(DegenerateClass)` `stop.rs:50`; the six classes at `crates/jack-core/src/degenerate.rs:34` (`WrongLanguage, RepetitionLoop, StraySpecialTokens, CutOff, InvalidToolCall, Empty`) | the approach produced output the harness had to throw away |

@@ -68,9 +68,11 @@ impl TurnOutcome {
                 "the turn was ended by the verification gate (it blocked the turn twice)"
                     .to_string(),
             ),
+            // #390 (a verification child's tool budget) and #647 (a run's done-check refusal
+            // budget) both end here, so the sentence names a budget rather than only the tool one —
+            // and stays honest that whatever went unchecked is unverified.
             TurnOutcome::BudgetExhausted => Some(
-                "the verification run spent its tool budget; anything it did not check is \
-                 unverified"
+                "a budget this run needed was spent, so anything it did not check is unverified"
                     .to_string(),
             ),
             // #441: the bound note on the child's report is the lead-facing reason; this sentence

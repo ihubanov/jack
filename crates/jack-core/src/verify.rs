@@ -16,8 +16,9 @@
 //!
 //! **An unusable answer is not a pass** (#445). When the gate is on, an unreachable judge, a
 //! timeout, a missing verdict, or an answer whose probabilities are absent/non-finite/out of range
-//! is [`Evaluation::Unavailable`]. The caller treats that like a block (one correction turn, then
-//! `TurnOutcome::StopGatePrevented`) and names the off switch in the message. This is a deliberate
+//! is [`Evaluation::Unavailable`]. The caller treats that like a block (a correction turn for each
+//! refusal the run's budget allows, then `TurnOutcome::BudgetExhausted`) and names the off switch in
+//! the message. This is a deliberate
 //! change from the original fail-open floor: a turn that was never judged cannot be called
 //! verified, and silently recording it as verified is exactly the non-enforcement #445 exists to
 //! remove. Before a *content* block is enforced, an independent **max-effort** judgement confirms
@@ -102,6 +103,14 @@ pub const AXIS_C_CHECK: &str = "verify_c";
 /// The judge check id for the confirm pass.
 pub const CONFIRM_CHECK: &str = "verify_confirm";
 
+/// #647: how many turn-end refusals a run may hand back to the model by default.
+///
+/// **One**, which is the shipped behaviour: the first refusal earns a correction turn, and a
+/// refusal with the budget spent ends the run `BudgetExhausted`. The cap is a setting
+/// ([`VerificationSettings::max_refusals`]) so a deployment can raise it; keeping the default at
+/// one is what leaves the shipped path's turn count unchanged.
+pub const DEFAULT_MAX_REFUSALS: u32 = 1;
+
 /// The verdict's axis spelling for (A).
 pub const AXIS_VERIFICATION: &str = "A";
 /// The verdict's axis spelling for (B).
@@ -138,6 +147,18 @@ pub struct VerificationSettings {
     /// that was not used to diagnose #600) before it becomes the default. With this off the turn
     /// path is unchanged and the regex end-state check still blocks as before.
     pub done_check: bool,
+    /// #647: how many turn-end refusals this run may hand back to the model before it stops.
+    ///
+    /// A refusal is a **correction turn**, not a pass: the gate blocks, the model is told why, and
+    /// it gets to fix it. The count is the run's, not a constant, and [`Self::default`] keeps the
+    /// shipped one — so a run that is refused once, corrected, and refused again ends
+    /// `BudgetExhausted` (it ran out of turns to fix the task) rather than the anonymous
+    /// `StopGatePrevented` ("the gate gave up"). Those are different facts and only the first is
+    /// honest about the task being unfinished.
+    ///
+    /// Never zero in effect: a value of zero is treated as one, so every run is at least offered
+    /// its single correction turn.
+    pub max_refusals: u32,
 }
 
 impl Default for VerificationSettings {
@@ -150,6 +171,7 @@ impl Default for VerificationSettings {
             confirm: true,
             pregate_tools: Vec::new(),
             done_check: false,
+            max_refusals: DEFAULT_MAX_REFUSALS,
         }
     }
 }
@@ -204,6 +226,15 @@ impl VerificationSettings {
         }
         if let Some(done) = get("JACK_VERIFY_DONE_CHECK") {
             settings.done_check = truthy(&done);
+        }
+        // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
+        // unparsable value is ignored rather than reset to something surprising, and zero is
+        // lifted to one so the model always gets its single correction turn.
+        if let Some(refusals) = get("JACK_VERIFY_MAX_REFUSALS") {
+            settings.max_refusals = refusals
+                .trim()
+                .parse::<u32>()
+                .map_or(settings.max_refusals, |budget| budget.max(1));
         }
         settings
     }
@@ -2790,6 +2821,31 @@ mod tests {
         assert!(set.gate);
         assert!(!set.confirm);
         assert_eq!(set.pregate_tools, vec!["Write", "Edit"]);
+
+        // #647: the refusal budget. Unset keeps the shipped default; an explicit value is taken;
+        // zero is lifted to one so the model always gets its single correction turn.
+        assert_eq!(
+            set.max_refusals, DEFAULT_MAX_REFUSALS,
+            "an unset budget keeps the shipped one"
+        );
+        let budgeted = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_MAX_REFUSALS" => Some(" 3 ".into()),
+            _ => None,
+        });
+        assert_eq!(budgeted.max_refusals, 3, "a set budget is parsed");
+        let zero = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_MAX_REFUSALS" => Some("0".into()),
+            _ => None,
+        });
+        assert_eq!(zero.max_refusals, 1, "zero is lifted to one correction turn");
+        let junk = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_MAX_REFUSALS" => Some("lots".into()),
+            _ => None,
+        });
+        assert_eq!(
+            junk.max_refusals, DEFAULT_MAX_REFUSALS,
+            "an unparsable budget is ignored, not silently reset to a surprise"
+        );
 
         // The neutral library value is deliberately still off (the install policy is from_env).
         assert!(!VerificationSettings::default().gate);

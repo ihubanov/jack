@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
     keep_spanned, CriteriaDeriver, DerivedCriterion, SpannedDeriver, TaskStatement, ToolCall,
+    DEFAULT_MAX_REFUSALS,
 };
 use jack_core::{
     Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, TurnOutcome,
@@ -222,6 +223,8 @@ fn settings() -> VerificationSettings {
         confirm: true,
         pregate_tools: Vec::new(),
         done_check: true,
+        // #647: the shipped refusal budget — one correction turn, then the run stops.
+        max_refusals: DEFAULT_MAX_REFUSALS,
     }
 }
 

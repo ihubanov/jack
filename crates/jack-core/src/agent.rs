@@ -1320,9 +1320,10 @@ pub struct RunResult {
     pub turns: u32,
     /// §10.2 (#303 S3): **the one verified bit** (§13.8). `true` only when the turn concluded
     /// through the stop gate — `EndTurn` with the gate passing — and was **not** a hand-off turn.
-    /// The turn cap, an abort, a stop condition, a gate that blocked twice (`StopGatePrevented`),
-    /// and a hand-off turn (§13.11) all leave it `false`; §13 commits staged facts only when it is
-    /// true. With the gate off this is `!handoff`, which is exactly the pre-S3 behaviour.
+    /// The turn cap, an abort, a stop condition, a gate that used up its refusals
+    /// (`BudgetExhausted`), and a hand-off turn (§13.11) all leave it `false`; §13 commits staged
+    /// facts only when it is true. With the gate off this is `!handoff`, which is exactly the
+    /// pre-S3 behaviour.
     pub verified: bool,
     /// #313: the provider-side facts of the **final** model turn. The transcript keeps only text
     /// and tool calls, so a turn that carried neither leaves no record of *why* — the run would
@@ -1678,8 +1679,8 @@ fn turn_text(blocks: &[ContentBlock]) -> String {
 }
 
 /// One §10.2 block the loop must enforce: a confirmed content failure (`axis` A/B/C) or an
-/// unavailable judge (`axis` U). Both take the same path — one correction turn, then
-/// [`TurnOutcome::StopGatePrevented`].
+/// unavailable judge (`axis` U). Both take the same path — correction turns up to the run's refusal
+/// budget (`verify.max_refusals`), then [`TurnOutcome::BudgetExhausted`].
 struct StopDecision {
     /// `A`/`B`/`C` for a content block; `U` when the judge could not answer.
     axis: &'static str,
@@ -3244,7 +3245,13 @@ impl Agent {
         // be non-streaming — the retry after a block is forced atomic so a tool call cannot be
         // dropped by a streaming gateway (spec :132, the #290 precedent).
         let mut used: Vec<crate::verify::ToolCall> = Vec::new();
-        let mut blocked_once = false;
+        // #647 (§A.3): how many turn-end refusals this run has already handed back to the model.
+        // It replaces the old `blocked_once` bool, which could only say "has it been refused yet":
+        // the budget is the run's (`verify.max_refusals`), the refusal text names the counter, and a
+        // SPENT budget ends the run `BudgetExhausted` — "I ran out of turns to fix this" — instead
+        // of the anonymous prevent-continuation. The stop-loop invariant (axis C is dropped on a
+        // retry) reads it as `refusals > 0`.
+        let mut refusals: u32 = 0;
         let mut force_non_stream = false;
         // #600: the fault facts the two discard checks read, and how many times the
         // execution-evidence pre-checks have already refused this run.
@@ -4500,25 +4507,26 @@ impl Agent {
                 continue;
             }
             // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
-            // A confirmed failure forces exactly ONE more turn (forced non-streaming); a second
-            // block is honored as prevent-continuation, so a stubborn model cannot loop. #445: an
-            // unavailable judge is the same shape — one correction turn, then prevention — so a
-            // turn that could never be judged is not recorded as verified.
+            // A confirmed failure forces a correction turn (forced non-streaming); #647: the
+            // allowance is the run's (`verify.max_refusals`, default one), and a refusal with the
+            // allowance spent ends the run `BudgetExhausted` — "I ran out of turns to fix this" —
+            // so a stubborn model cannot loop and the ending says which budget ran out. #445: an
+            // unavailable judge is the same shape, so a turn that could never be judged is not
+            // recorded as verified.
             if let Some(decision) = self.stop_verify(
                 &used,
                 &messages,
-                blocked_once,
+                refusals,
                 previous,
                 &mut evidence,
                 observer,
             ) {
                 // #600: an execution-evidence refusal is a FACT about the call log, not a judge
                 // opinion, so it gets its own bounded budget of
-                // EXECUTION_EVIDENCE_MAX_REJECTIONS continuations instead of the judge's single
-                // correction turn. Without this the cap could never be reached: `blocked_once`
-                // would prevent continuation after the first refusal and the counter would stop
-                // at one. `stop_verify` has already refused to fire again once the cap is spent,
-                // so this arm terminates.
+                // EXECUTION_EVIDENCE_MAX_REJECTIONS continuations instead of the judge's refusal
+                // budget. Without this the cap could never be reached: the judge arm below would
+                // spend the run's budget on the first refusal. `stop_verify` has already refused to
+                // fire again once the cap is spent, so this arm terminates.
                 if decision.evidence_refusal {
                     messages.push(Message {
                         role: Role::User,
@@ -4537,15 +4545,27 @@ impl Agent {
                     force_non_stream = true;
                     continue;
                 }
-                if !blocked_once {
+                // #647: the allowance is the run's, and the refusal names it. `refusals` counts the
+                // refusals ALREADY handed back, so the last one that still fits the budget says
+                // "refusal 1 of 1" and the next block finds the budget spent.
+                let budget = self.config.verify.max_refusals.max(1);
+                if refusals < budget {
+                    let now = refusals + 1;
                     let tail = if decision.decision == "unavailable" {
-                        "The turn continues once. If the judge is still unavailable the \
-                         continuation will be prevented, so do not claim completion you cannot \
-                         support."
+                        format!(
+                            "The turn continues (refusal {now} of {budget}): the judge is still \
+                             unavailable. Do not claim completion you cannot support."
+                        )
                     } else {
-                        "The turn continues: address this, then end the turn with the check \
-                         satisfied."
+                        format!(
+                            "The turn continues (refusal {now} of {budget}): address this, then \
+                             end the turn with the check satisfied."
+                        )
                     };
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} refusal={now} of={budget}",
+                        decision.axis
+                    ));
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
@@ -4554,10 +4574,13 @@ impl Agent {
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
                     });
-                    blocked_once = true;
+                    refusals = now;
                     force_non_stream = true;
                     continue;
                 }
+                // The budget is spent: the gate refused as often as it was allowed to. This is a
+                // statement about the TASK — it is unfinished — not only about the gate, so the run
+                // ends `BudgetExhausted` rather than the anonymous prevent-continuation.
                 if let Some(observer) = observer {
                     observer.stop_gate_verdict(
                         decision.axis,
@@ -4566,9 +4589,13 @@ impl Agent {
                         &decision.reason,
                     );
                 }
+                jack_provider::debug::log(&format!(
+                    "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent",
+                    decision.axis, refusals
+                ));
                 return Ok(RunResult {
                     messages,
-                    outcome: TurnOutcome::StopGatePrevented,
+                    outcome: TurnOutcome::BudgetExhausted,
                     turns,
                     verified: false,
                     last_turn,
@@ -7148,7 +7175,8 @@ impl Agent {
     }
 
     /// §10.2 (#303 S3): judge this tool-free turn's three axes and return the block the caller
-    /// must enforce — the model gets one self-correction turn, then the continuation is prevented.
+    /// must enforce. #647: the caller owns the refusal budget (`verify.max_refusals`) and counts
+    /// the refusals it has handed back; `refusals > 0` is what drops axis (C) on a retry.
     /// `None` means the turn may conclude: the gate is off, the turn is a hand-off, the pre-gate
     /// skipped it, no axis was a confident failure, or the confirm pass overturned the proposed
     /// block. Every decision is reported to the observer and the debug trace, so a gate that never
@@ -7167,7 +7195,9 @@ impl Agent {
         &self,
         used: &[crate::verify::ToolCall],
         messages: &[Message],
-        blocked_once: bool,
+        // #647: how many refusals this run has already handed back. Read as `refusals > 0` for the
+        // stop-loop invariant (axis C is dropped on a retry); the loop owns the budget comparison.
+        refusals: u32,
         // #600: the fault facts of the turn(s) since the last fault, for the two discard checks.
         previous: crate::verify::PreviousTurn,
         // #600: the refusal budget for the execution-evidence checks. Taken by reference so the
@@ -7378,9 +7408,9 @@ impl Agent {
         // is off, or armed with no deriver, or the derivation failed open. With the done-check
         // armed and answered, the criteria above are the whole verdict on the task's end state.
         // It runs on the correction turn too, and MUST: an (A) failure is allowed to re-block
-        // (spec :317 — only (C) is dropped on the retry), and the caller caps the loop at one
-        // correction turn before ending `StopGatePrevented`. If this were skipped when
-        // `blocked_once`, a model that ignored the demand and claimed done again would fall through
+        // (spec :317 — only (C) is dropped on the retry), and the caller caps the refusals at the
+        // run's budget before ending `BudgetExhausted`. If this were skipped once a refusal had been
+        // handed back, a model that ignored the demand and claimed done again would fall through
         // to the judge — which can pass on confidence — and end `success` without ever reaching the
         // end-state the task named. That is precisely the #600 failure.
         if derived.is_none() {
@@ -7415,7 +7445,7 @@ impl Agent {
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
         let proposed = std::thread::scope(|scope| {
             match scope
-                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, !blocked_once))
+                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, refusals == 0))
                 .join()
             {
                 Ok(evaluation) => evaluation,
@@ -16376,6 +16406,7 @@ mod tests {
                     confirm: true,
                     pregate_tools: Vec::new(),
                     done_check: false,
+                    max_refusals: crate::verify::DEFAULT_MAX_REFUSALS,
                 },
                 ..Default::default()
             },
@@ -16392,10 +16423,12 @@ mod tests {
             .await
             .expect("the run completes");
 
-        // The core assertion of #600: the run MUST NOT be reported as a success.
+        // The core assertion of #600: the run MUST NOT be reported as a success. #647: it ends with
+        // the refusal budget SPENT (`BudgetExhausted`), which says the task is unfinished rather
+        // than that the gate gave up.
         assert_eq!(
             run.outcome,
-            TurnOutcome::StopGatePrevented,
+            TurnOutcome::BudgetExhausted,
             "a task naming an unexercised endpoint must not end success"
         );
         assert!(

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::verify::{
     CriteriaDeriver, DerivedCriterion, Evidence, EvidenceConfidence, EvidenceSource, TaskStatement,
-    ToolCall, AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK,
+    ToolCall, AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK, DEFAULT_MAX_REFUSALS,
 };
 use jack_core::{
     Agent, AgentConfig, DispatchMode, DispatchSettings, TurnObserver, TurnOutcome,
@@ -214,6 +214,8 @@ fn done_check_settings() -> VerificationSettings {
         pregate_tools: Vec::new(),
         // The flag under test. Everything else is the shipped default.
         done_check: true,
+        // #647: the shipped refusal budget, so these rows keep their one-correction shape.
+        max_refusals: DEFAULT_MAX_REFUSALS,
     }
 }
 
@@ -542,7 +544,7 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
     // the second claim cannot clear it.
     //
     // The shape it pins is `agent.rs:4047-4086`: the first block sets `blocked_once = true` and
-    // continues; the second returns `TurnOutcome::StopGatePrevented` with `verified: false` after
+    // continues; the second returns `TurnOutcome::BudgetExhausted` with `verified: false` after
     // recording `stop_gate_verdict(axis, "prevented", score, reason)`. The bound is ONE steer, never
     // a loop — so this run has exactly four model calls and then ends (read, edit, claim, claim).
     let provider = SharedStub::new(
@@ -565,11 +567,12 @@ async fn a_criterion_still_unverified_at_the_bound_is_reported_not_passed() {
         .await
         .expect("the run terminates");
 
-    // The never-silent-pass invariant, which is the whole point of this row.
+    // The never-silent-pass invariant, which is the whole point of this row. #647: at the bound the
+    // run says its refusal budget is spent (`BudgetExhausted`), never that the check passed.
     assert_eq!(
         result.outcome,
-        TurnOutcome::StopGatePrevented,
-        "a criterion still unsatisfied at the bound is PREVENTED, not passed"
+        TurnOutcome::BudgetExhausted,
+        "a criterion still unsatisfied at the bound is refused, not passed"
     );
     assert!(
         !result.verified,
@@ -695,7 +698,7 @@ async fn a_zero_tool_answer_with_no_criteria_concludes_unsteered() {
 /// still runs the deriver over an EMPTY call log. A criterion the deriver returns with
 /// `evidence: None` therefore becomes `Unverified::NoEvidence`, which blocks — and because a
 /// text-only task has no call the model could ever add evidence from, the run cannot satisfy it.
-/// The first claim is steered and the second is `StopGatePrevented`. Row 4's `Some(0)` citation is
+/// The first claim is steered and the second is `BudgetExhausted`. Row 4's `Some(0)` citation is
 /// what saved it from this: with a `Bash` grep in the log the criterion HAS evidence, and it is
 /// preserved by the read-only classification. The empty log inverts the outcome entirely.
 ///
@@ -740,7 +743,7 @@ async fn a_zero_tool_answer_with_an_uncitable_criterion_blocks_today_defect() {
     // and move the contract up into the green row above.
     assert_eq!(
         result.outcome,
-        TurnOutcome::StopGatePrevented,
+        TurnOutcome::BudgetExhausted,
         "DEFECT: a zero-tool answer cannot cite anything, yet an uncitable criterion blocks it"
     );
     assert!(

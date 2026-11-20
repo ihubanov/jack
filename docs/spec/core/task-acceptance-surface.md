@@ -448,8 +448,9 @@ different shapes without the caller distinguishing "you are out of budget" from 
 correction": the `blocked_once` arm tells the model *"The turn continues once"*.
 
 **A.3 fix.** The refusal carries its remaining budget, and the cap becomes the run's, not a
-constant: `blocked_once` becomes a counter compared against a configurable `max_refusals` (default
-unchanged, so the shipped path is byte-identical), and the text names the counter
+constant: `blocked_once` becomes a counter compared against a configurable `max_refusals` (the
+default stays one correction turn, so the shipped path's turn count is unchanged), and the text
+names the counter
 (*"refusal 1 of 3"*). When the budget is spent the run ends `BudgetExhausted`, not
 `StopGatePrevented`: "I ran out of turns to fix this" and "the gate gave up on me" are different
 facts and only the first is honest about the task being unfinished. `TurnOutcome::BudgetExhausted`

@@ -25,7 +25,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jack_core::testing::{SharedStub, StubProvider};
-use jack_core::verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK};
+use jack_core::verify::{
+    AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK, DEFAULT_MAX_REFUSALS,
+};
 use jack_core::{
     agent_tool_definition, Agent, AgentConfig, AgentToolRunner, DispatchMode, DispatchSettings,
     MemoryCapture, MemoryKind, MemoryRecord, MemorySink, SubagentRunner, SubagentSpec,
@@ -362,6 +364,7 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 confirm: true,
                 pregate_tools: Vec::new(),
                 done_check: false,
+                max_refusals: DEFAULT_MAX_REFUSALS,
             },
             ..Default::default()
         },
@@ -547,6 +550,7 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 confirm: true,
                 pregate_tools: Vec::new(),
                 done_check: false,
+                max_refusals: DEFAULT_MAX_REFUSALS,
             },
             ..Default::default()
         },
@@ -559,10 +563,11 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
         .await
         .expect("the run terminates");
 
+    // #647: the second refusal spends the run's budget, so the ending says the task is unfinished.
     assert_eq!(
         result.outcome,
-        TurnOutcome::StopGatePrevented,
-        "a second confident failure is honoured as prevent-continuation"
+        TurnOutcome::BudgetExhausted,
+        "a second confident failure spends the refusal budget"
     );
     assert!(!result.verified, "a prevented turn is never verified");
     assert_eq!(
@@ -583,5 +588,5 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
         "the observer records the prevention"
     );
 
-    witness("WITNESS #303-E2E arm=false-done outcome=stop-gate-prevented commits=0 records=0");
+    witness("WITNESS #303-E2E arm=false-done outcome=budget-exhausted commits=0 records=0");
 }
