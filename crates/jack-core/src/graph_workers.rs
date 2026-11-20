@@ -899,10 +899,7 @@ mod tests {
         // The case the old rule got wrong: perfectly disjoint claims, still two writers in one tree.
         let disjoint = graph_with_write_sets(
             "g",
-            &[
-                ("a", Some(&["x.rs"][..])),
-                ("b", Some(&["y.rs"][..])),
-            ],
+            &[("a", Some(&["x.rs"][..])), ("b", Some(&["y.rs"][..]))],
         );
         let ready = ready_subtasks(&disjoint);
         assert_eq!(
@@ -926,8 +923,14 @@ mod tests {
             })
             .expect("goal");
         for (i, (id, fields)) in [
-            ("w1", json!({ "write_set": ["a.rs"], "isolation": "worktree" })),
-            ("w2", json!({ "write_set": ["b.rs"], "isolation": "worktree" })),
+            (
+                "w1",
+                json!({ "write_set": ["a.rs"], "isolation": "worktree" }),
+            ),
+            (
+                "w2",
+                json!({ "write_set": ["b.rs"], "isolation": "worktree" }),
+            ),
             ("reader", json!({ "write_set": [] })),
         ]
         .into_iter()
