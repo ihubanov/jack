@@ -45,11 +45,19 @@ from pathlib import Path
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # A `cfg(...)` that names a FEATURE — `cfg(unix)`/`cfg(test)` do not make a target feature-dependent.
 CFG_FEATURE = re.compile(r"cfg\([^)]*\bfeature\b")
-# `test name ... ok|ignored|FAILED` — the only line that proves a test NAME was reached.
+# `test name ...` — the only line that proves a test NAME was reached. Whatever FOLLOWS the
+# ellipsis is not this guard's business: the pass/fail outcome is already enforced by cargo's own
+# exit code, so demanding `ok|ignored|FAILED` on the same line only adds a way to be wrong.
+# It was wrong on main (pipelines 10748/10755, job 262499): libtest's result line for
+# `interactive::tests::a_running_tool_streams_chunks_into_the_turns_channel` landed interleaved
+# with ANOTHER test's stdout, so the token read `... WITNESS #310-D3 ... 18330ok` — the name ran
+# and passed, the `ok` just arrived glued to the witness payload, and --verify refused a green run.
+# The ellipsis is still REQUIRED, and that is what keeps libtest's `test result: ok. 5 passed`
+# summary from being read as a test named `result:`.
 # Anchored on start-or-whitespace so it reads a raw `cargo` line as well as a CI trace line,
 # which carries a timestamp/stream prefix. Requiring bare `\s` made the guard reject a run whose
 # names were present, which is a false REFUSAL — the one failure mode a guard must not have.
-RESULT = re.compile(r"(?:^|\s)test\s+(.+?)\s+\.\.\.\s+(?:ok|ignored|FAILED)")
+RESULT = re.compile(r"(?:^|\s)test\s+(.+?)\s+\.\.\.")
 # `Running unittests src/main.rs (...)` / `Running tests/cli.rs (...)`
 RUNNING = re.compile(r"Running (?:unittests )?(?:src/(\S+?)|tests/(\S+?))(?:\.rs)? \(")
 # A cargo invocation, so a trace can be split into passes. This is a SPLITTING convenience only:
@@ -373,10 +381,37 @@ def self_test() -> int:
         else:
             print("self-test ok: an explicit `### pass:` marker splits passes by label")
 
+        # 8. THE SHAPE THAT TURNED MAIN RED (#623, pipelines 10748/10755, job 262499). libtest's
+        #    result line for one test landed interleaved on the SAME physical line as another
+        #    test's stdout: the `...` anchor was satisfied but the outcome token was no longer
+        #    adjacent, so a name that RAN and PASSED counted as not reported and --verify refused
+        #    a green run. Seeded verbatim from that job's trace. The outcome is cargo's business —
+        #    the guard only has to see the NAME.
+        pkg = _fake_pkg(root / "interleaved", dependent=False)
+        t = _trace(
+            root,
+            "interleaved.trace",
+            [
+                "$ cargo test -p jack-cli",
+                "Running tests/sage_setup.rs (target/debug/deps/sage_setup-fff)",
+                "2026-11-20T06:52:22.187359Z 01O test "
+                "interactive::tests::a_running_tool_streams_chunks_into_the_turns_channel ... "
+                "WITNESS #310-D3 eager_bytes=45769 full_catalogue_bytes=64099 "
+                "after_load_bytes=47635 deferred_bytes_kept_out=18330ok",
+            ],
+        )
+        if verify(pkg, [t]):
+            print("SELF-TEST FAIL: refused a run whose result line was interleaved with another "
+                  "test's stdout (#623 regression)", file=sys.stderr)
+            fails += 1
+        else:
+            print("self-test ok: reads a result line interleaved with another test's stdout "
+                  "(#623 regression)")
+
     if fails:
         print(f"self-test FAILED ({fails} case(s))", file=sys.stderr)
         return 1
-    print("self-test ok: all 7 cases")
+    print("self-test ok: all 8 cases")
     return 0
 
 
