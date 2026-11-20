@@ -869,6 +869,7 @@ publish-surface:
   stage: lint
   rules:
     - changes:
+        - "bench/**/*"
         - "conformance/**/*"
         - "docs/**/*"
         - "ops/**/*"
