@@ -1,7 +1,8 @@
 # "all-on" arm — Flash via the API.
 # PREPARED, NOT LAUNCHED. See README.md in this directory before running:
-#   * JACK_GRAPH_PLANNER is a NO-OP (the variable does not exist in the tree or the
-#     binary). It is carried as a literal to record the intent, not because it acts.
+#   * Since #609 the graph pilot (planner split + worker pool) is ONE switch, `JACK_GRAPH`, ON by
+#     default. `JACK_GRAPH_PLANNER` is no longer a product knob — it survives only as a deprecated
+#     alias whose falsy value turns the pilot off and whose truthy value does nothing.
 #   * "Stage 0 gate on" IS JACK_VERIFY_DONE_CHECK=1 — there is no separate Stage 0 switch.
 #   * Replace the mount source with the real staged binary and record its sha256.
 job_name: ab-allon-flash
@@ -16,7 +17,10 @@ agents:
     env:
       JACK_THINKING: ""
       JACK_VERIFY_DONE_CHECK: "1"
-      JACK_GRAPH_PLANNER: "1"   # NO-OP: parsed nowhere. Kept to record intent.
+      # The pilot's one switch, stated explicitly so an inherited environment cannot flip it. Note
+      # it is ALSO the shipped default since #609, so an arm that only sets this is not a control —
+      # see the README caveat. It is carried to record that the pilot ran.
+      JACK_GRAPH: "1"
 datasets:
   - path: tasks/terminal-bench-2
 environment:

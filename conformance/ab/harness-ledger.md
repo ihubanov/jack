@@ -612,6 +612,31 @@ production `jack --print` has: `main.rs:2217` `persist: !cli.no_session_persiste
 the TB adapter forwards no `--no-session-persistence`. So both switches are genuinely armable inside
 a container — the earlier reading that they were inert was a stale-sha artifact.
 
+### ...and that measurement is superseded too: #609 collapsed both into ONE switch
+
+The table above is right about `a2056d98f` and wrong about HEAD. Since #609 the graph pilot is a
+single switch, **`JACK_GRAPH`, ON by default** (`crates/jack-core/src/planner.rs`, `GraphSwitch`),
+governing the planner split and the worker pool together. `JACK_GRAPH_PLANNER` and
+`JACK_GRAPH_WORKERS` are **deprecated aliases**, not product knobs: a falsy value on either turns the
+whole pilot OFF (with a one-line debug note), a truthy value does nothing, and an explicit
+`JACK_GRAPH` wins over both outright. `JACK_GRAPH_WORKERS` additionally still sets pool *size*
+(default 1, clamped 1..=64); it never decides on/off.
+
+**Consequence for the arms below — read before launching anything:**
+
+- There is **no reachable state with the planner on and the pool off**, or the reverse. The
+  two-arm decomposition this ledger planned ("planner-only" vs "workers-only") is no longer
+  expressible. Arm 2's old `JACK_GRAPH_PLANNER=0` would now switch the pilot off and collapse it into
+  the single-executor baseline.
+- The only remaining contrast is pool **width** with the pilot on: `JACK_GRAPH=1,
+  JACK_GRAPH_WORKERS=1` against `JACK_GRAPH=1, JACK_GRAPH_WORKERS=2`.
+- The "falsified if: any attribution of either arm to the other's mechanism" rule below is now
+  satisfied *by construction*: neither arm can vary the other's half.
+
+Default-ON is not a guess: the f2474f74 re-run had `workers=1` in **both** arms and scored 15 and 17
+of 25 against a 17 baseline, with the planner firing **0** times on linear tasks. The shipped ON
+state is that measured configuration.
+
 ### The two blockers that are still real
 
 1. **The pinned binary predates the wiring.** `git grep JACK_GRAPH_PLANNER 144331f7` = **0 files**;
@@ -630,10 +655,10 @@ a container — the earlier reading that they were inert was a stale-sha artifac
 ### Predictions (aggregate only, per rule 4)
 
 - **P0 (precondition) — checked before any read.** If a trial cannot report its planner-inference
-  count, that arm is **BLOCKED-no-measurement**, never evidence. This binds harder on
-  **workers-only**: with `JACK_GRAPH_PLANNER` off it fires **0** inferences by design, so a zero is
-  the expected reading and only a per-trial counter separates "the planner correctly stayed off" from
-  "the arm never armed".
+  count, that arm is **BLOCKED-no-measurement**, never evidence. This binds harder on an arm whose
+  pool width is the only variable: since #609 the planner is never separately switchable, so a zero
+  planner count is the expected reading on a linear task and only a per-trial counter separates "the
+  planner correctly stayed off" from "the arm never armed".
 - **P1.** planner-only **does not improve** the hold-out pass count over the `ab-base` **14** by more
   than n=25 noise (|Δ| ≤ 3). The split changes *which model call decides the next step*, not what the
   model can do; on a pass/fail reward it should mostly move cost per turn, not outcomes.
@@ -649,12 +674,16 @@ a container — the earlier reading that they were inert was a stale-sha artifac
 
 ### Falsified if
 
-- **Any attribution of either arm to the other's mechanism.** planner-only must not be cited as
-  evidence about the worker pool, nor workers-only about the planner: `JACK_GRAPH_WORKERS` is pinned
-  to `1` in arm 1 and `JACK_GRAPH_PLANNER` to `"0"` in arm 2 for exactly this reason.
-- **A result from a binary that does not contain the flag.** Re-run `strings jack-<build> | grep
-  JACK_GRAPH_` on the pinned mount and record it in the run row before reading any number.
-- **An all-on reading.** These are split arms; they do not supersede the all-on question, which
+- **Any attribution of an arm to a mechanism it does not vary.** Since #609 the two halves cannot be
+  separated: `JACK_GRAPH` governs planner and workers together, and the arms differ only in pool
+  WIDTH (`JACK_GRAPH_WORKERS=1` vs `2`). So a width arm may be cited for the pool's *concurrency*
+  effect and for nothing else — never for the planner split. The old pins (`JACK_GRAPH_WORKERS=1` in
+  arm 1, `JACK_GRAPH_PLANNER=0` in arm 2) are gone because the second is no longer expressible: it
+  would switch the pilot off and collapse arm 2 into arm 1.
+- **A result from a binary that does not contain the switch.** Re-run `strings jack-<build> | grep
+  JACK_GRAPH` on the pinned mount and record it in the run row before reading any number. A build
+  without `JACK_GRAPH` predates #609 and neither arm means anything.
+- **An all-on reading.** These are width arms; they do not answer the all-on question, which
   remains unmeasured.
 
 ### Provenance

@@ -364,7 +364,8 @@ default path. **Not fixed here.**
 - **No code writes a `NodeKind::Artifact` at all.** The kind exists in the graph's validation
   (`crates/jack-graph/src/lib.rs:464`) and is read by `evidence_count`, but nothing produces one.
 
-So with the default `JACK_GRAPH_WORKERS` unset, `evidence_count(graph)` is permanently **0**. The
+So with the graph pilot ON and its pool at one executor — the shipped default since #609 — 
+`evidence_count(graph)` is permanently **0**. The
 `evidence > last_evidence` branch never fires, and the only reset left is a *changed summary* — the
 weaker ruler. An honest retry of the same subtask with genuine new evidence counts as a repeat, and
 after three of them the detector says `Repeating`. **The counter-example in §4.1(1) is not merely

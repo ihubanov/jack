@@ -82,18 +82,30 @@ use crate::claims::{
 };
 use crate::{GraphError, GraphEvent, Journal, NodeState};
 
-/// How many workers run when `JACK_GRAPH_WORKERS` says nothing.
+/// The pool size [`Pool::new`] uses: one worker.
 ///
 /// One, and the default is load-bearing rather than a placeholder: at one worker there is nothing
-/// to contend with, so the loop behaves exactly as today's single-worker path and turning the knob
-/// on is the only thing that changes it.
+/// to contend with, so the loop behaves exactly as today's single-worker path and asking for more
+/// is the only thing that changes it.
+///
+/// Since #609 there is **no on/off switch behind this**. Whether the graph pilot runs is decided
+/// once in `jack-core`'s `planner::GraphSwitch` (from `JACK_GRAPH`); this constant is only the size
+/// a pool gets when nothing asks for more, and callers that want a larger pool size it
+/// programmatically with [`Pool::with_workers`] or through [`workers_from_env`].
 pub const DEFAULT_WORKERS: usize = 1;
 
 /// The most workers a typo can ask for. A pool larger than this is a misconfiguration rather than
 /// an intent, and spawning it would spend the machine before anyone noticed.
 pub const MAX_WORKERS: usize = 64;
 
-/// Read the pool size from `JACK_GRAPH_WORKERS`, clamped to `1..=MAX_WORKERS`.
+/// Read the pre-#609 pool-size variable `JACK_GRAPH_WORKERS`, clamped to `1..=MAX_WORKERS`.
+///
+/// **Deprecated (#609).** The name survives only because retiring the parse outright would leave
+/// no way to size a pool from the environment at all; it is no longer an on/off knob — a falsy
+/// value there is the graph pilot's off-alias, handled by `jack-core`'s `planner::GraphSwitch`,
+/// which is also the only thing that decides whether a pool runs. This function is called from
+/// `jack-core`'s `graph_workers::pool_workers` after that switch has been consulted, never to
+/// decide on/off by itself.
 ///
 /// Read the way this tree's other knobs are read — trim, parse, default — and clamped rather than
 /// rejected, so a bad value falls back to the default instead of taking the session down.
@@ -307,7 +319,8 @@ pub struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
-    /// A pool at this tree's defaults: `JACK_GRAPH_WORKERS` workers (1 unless set), a 90 s lease
+    /// A pool at this tree's defaults: [`DEFAULT_WORKERS`] workers unless the deprecated
+    /// `JACK_GRAPH_WORKERS` size parse says otherwise, a 90 s lease
     /// refreshed every 15 s, and the real clock.
     #[must_use]
     pub fn new(claims: &'a Claims, journal: &'a Journal) -> Self {

@@ -1924,7 +1924,8 @@ pub struct Agent {
     /// the two seams are different traits over different wires (see `verify.rs`'s module docs).
     criteria_deriver: Option<Arc<dyn crate::verify::CriteriaDeriver>>,
     /// #611 Stage 2: the branch-triggered planner split. `None` — every caller today, and every
-    /// build with `JACK_GRAPH_PLANNER` unset — keeps the loop byte-identical to the linear one.
+    /// run that opted out of the graph pilot (`JACK_GRAPH=0`) or that has no graph on disk — keeps
+    /// the loop byte-identical to the linear one.
     /// Armed by [`Self::with_planner_split`]; the *decision* is [`crate::planner::PlanGate`]'s, so
     /// this field only says what a planner turn does, never when one is spent.
     planner_split: Option<Arc<dyn crate::planner::PlannerSplit>>,
@@ -1934,8 +1935,9 @@ pub struct Agent {
     /// frontier. Armed by [`Self::with_graph_journal`].
     graph_journal: Option<jack_graph::Journal>,
     /// #612 Stage 3: the pool's executor — "run one subtask, report what it produced". `None`
-    /// (every build until the CLI arms it) keeps the pool unrun, which is what makes
-    /// `JACK_GRAPH_WORKERS=1` the unchanged path.
+    /// (every build until the CLI arms it) keeps the pool unrun, which is what keeps the shipped
+    /// path unchanged: the pilot's switch is ON by default since #609, but the pool size defaults
+    /// to one worker, and one worker means the loop's own inference stays the executor.
     ///
     /// Synchronous by construction: [`jack_graph::workers::Pool::run`] executes on OS threads, and
     /// jack-core's lib carries no tokio on purpose. The CLI builds this closure over its own
@@ -2098,8 +2100,9 @@ impl Agent {
             graph_journal: None,
             graph_execute: None,
             graph_claims: None,
-            // #611 Stage 2: OFF unless `JACK_GRAPH_PLANNER` says otherwise, so construction
-            // alone changes nothing. `with_planner_split` is what spends an inference.
+            // #611 Stage 2: resolved from the graph pilot's one switch (`JACK_GRAPH`, ON by default
+            // since #609), so construction alone spends nothing — `with_planner_split` is what
+            // spends an inference, and the gate still needs a graph to have a frontier at all.
             plan_gate: Mutex::new(crate::planner::PlanGate::new(
                 crate::planner::PlannerSettings::from_env(),
             )),
@@ -2220,9 +2223,9 @@ impl Agent {
     /// branches (§3), a subtask stalls, or the loop stagnates (§6).
     ///
     /// `None` leaves the loop exactly as it was: no gate evaluation, no inference. Arming this is
-    /// additionally gated on [`crate::planner::PlannerSettings::planner`]
-    /// (`JACK_GRAPH_PLANNER`), which is OFF by default — so a caller can arm the seam and the
-    /// operator still decides whether any inference is spent.
+    /// additionally gated on [`crate::planner::PlannerSettings::planner`], which follows the graph
+    /// pilot's one switch (`JACK_GRAPH`, ON by default since #609) — so a caller can arm the seam
+    /// and the operator still decides whether any inference is spent.
     #[must_use]
     pub fn with_planner_split(
         mut self,
@@ -2233,7 +2236,8 @@ impl Agent {
     }
 
     /// #611 Stage 2: arm the planner split over the session's graph, setting the
-    /// [`crate::planner::PlannerSettings`] switch that `JACK_GRAPH_PLANNER` otherwise supplies.
+    /// [`crate::planner::PlannerSettings`] switch that the graph pilot's one switch (`JACK_GRAPH`,
+    /// ON by default since #609) otherwise supplies.
     ///
     /// This is the builder a caller with both halves uses; [`Self::with_planner_split`] alone arms
     /// *what* a planner turn does and leaves the switch at its constructed default.
@@ -2267,9 +2271,9 @@ impl Agent {
     /// `execute` runs one subtask synchronously and returns its
     /// [`SubtaskRun`](crate::graph_workers::SubtaskRun); the CLI builds it
     /// over the session's runtime so the async sub-agent dispatch is awaited where a runtime
-    /// exists. Until a caller arms this, the pool is off — which is the whole reason
-    /// `JACK_GRAPH_WORKERS=1` changes nothing. The pool size is read from that variable at call
-    /// time ([`crate::graph_workers::pool_workers`]), so this setter does not decide whether a
+    /// exists. Until a caller arms this, the pool is off. Whether a pool runs is
+    /// [`crate::graph_workers::pool_workers`]'s answer at call time — the graph pilot's one switch
+    /// (#609) combined with the deprecated size parse — so this setter does not decide whether a
     /// pool runs, only what one would run *through*.
     #[must_use]
     pub fn with_graph_workers(
@@ -3315,13 +3319,14 @@ impl Agent {
             self.apply_deliver_steer(&mut messages, turns);
             // #611 Stage 2: if the frontier branched, this is where the dedicated planner inference
             // is spent — before the worker call that would otherwise repeat the last step. It is a
-            // no-op unless the operator set `JACK_GRAPH_PLANNER` AND a graph and planner are armed,
-            // so the linear loop is untouched by default. `turns` is passed so the seam can refuse
+            // no-op unless the graph pilot is on (`JACK_GRAPH`, ON by default since #609) AND a
+            // graph and planner are armed, so an unarmed loop is untouched.
+            // `turns` is passed so the seam can refuse
             // to fire on a run's FIRST request (see the arming check in `apply_planner_split`).
             self.apply_planner_split(&mut messages, turns, observer);
             // #612 Stage 3: offer the graph's ready subtasks to a worker pool. Returns before
-            // touching the pool unless `JACK_GRAPH_WORKERS` is above its default of 1, so the
-            // single-worker path is the one that ran before this line existed.
+            // touching the pool unless the pilot is on AND the deprecated size parse is above its
+            // default of 1, so the single-worker path is the one that ran before this line existed.
             self.run_graph_pool();
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
@@ -9643,10 +9648,15 @@ mod tests {
     /// #611 Stage 2: an Agent built the ordinary way arms no planner, so the loop takes the linear
     /// path. This is the guarantee that lets the wiring land before Stage 1's journal reaches
     /// production: with nothing armed there is no gate evaluation and no extra inference.
+    ///
+    /// Since #609 the install *policy* is ON, and that does not weaken this: the switch decides
+    /// whether the gate may run, and the assertions below are about the Agent arming none of the
+    /// three things the gate needs. A pilot that is on with nothing to plan over still decides
+    /// nothing.
     #[tokio::test]
     async fn an_unarmed_agent_spends_no_planner_turn() {
         let planner = crate::planner::PlannerSettings::install_default();
-        assert!(!planner.planner, "the install default is OFF");
+        assert!(planner.planner, "the install policy is ON since #609");
 
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
@@ -9874,9 +9884,10 @@ mod tests {
         )
         .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
         .with_graph_journal(Some(journal))
-        // ON explicitly: the switch is otherwise resolved from `JACK_GRAPH_PLANNER` at construction
-        // (off by default), and a test that read the real environment would vary with the operator's
-        // shell. `with_planner_settings` is the seam that keeps this a unit test.
+        // ON explicitly: the switch is otherwise resolved from `JACK_GRAPH` at construction, and a
+        // test that read the real environment would vary with the operator's shell (it is ON by
+        // default since #609, but a lane that exports `JACK_GRAPH=0` must not flip this arm).
+        // `with_planner_settings` is the seam that keeps this a unit test.
         .with_planner_settings(crate::planner::PlannerSettings { planner: true })
         .with_planner_split(Some(split.clone()));
 

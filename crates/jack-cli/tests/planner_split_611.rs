@@ -22,8 +22,10 @@
 //! * `a_linear_frontier_spends_no_planner_turn` — the same scripted run with a ONE-item list, so the
 //!   frontier collapses. The planner must not be called, even though it is armed and the graph has a
 //!   seeded goal.
-//! * `without_the_switch_the_run_is_the_linear_one` — `JACK_GRAPH_PLANNER` unset. No planner call
-//!   and no goal node on disk: the default run is byte-identical to the pre-#611 one.
+//! * `a_falsy_graph_switch_is_off` and `a_falsy_deprecated_alias_still_opts_out` — `JACK_GRAPH=0`,
+//!   or either pre-#609 name set falsy. No planner call and no goal node on disk: the opt-out run is
+//!   byte-identical to the pre-#611 one. (`without_a_switch_the_pilot_still_runs` is the contrast
+//!   arm: unset is ON since #609, so the same branching list does plan.)
 #![cfg(feature = "live-transport")]
 
 use std::io::{Read, Write};
@@ -234,12 +236,17 @@ fn graph_journals(home: &Path) -> Vec<PathBuf> {
 
 /// Drive one `--print` run over the mocked gateway and return every request body it sent, in order.
 ///
-/// `planner` is the value `JACK_GRAPH_PLANNER` gets: `Some("1")` arms the feature, `None` leaves it
-/// unset (the default the shipped binary must keep), and any other value is passed through.
+/// `graph` is the value the graph pilot's single switch `JACK_GRAPH` gets (#609): `Some("1")` arms
+/// the pilot explicitly, `None` leaves it unset — which since #609 means **ON**, the shipped
+/// default — and any other value is passed through. `alias` sets one deprecated pre-#609 variable
+/// by name (with the value), for the arm that proves the old opt-out still works; every other
+/// pre-#609 variable is cleared, so a developer's exported `JACK_GRAPH_PLANNER` cannot decide what
+/// these tests see.
 fn drive(
     label: &str,
     items: &[(&str, &str)],
-    planner: Option<&str>,
+    graph: Option<&str>,
+    alias: Option<(&str, &str)>,
     session_id: &str,
 ) -> (Vec<String>, PathBuf) {
     let home = scratch_home(label);
@@ -265,14 +272,22 @@ fn drive(
         .env("JACK_VERIFY_GATE", "0")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
+        // #609: the pre-#609 names are no longer product knobs. Clear them so whatever a developer
+        // happens to have exported cannot decide what these arms observe; the deprecated paths get
+        // their own arm below, which sets one deliberately.
+        .env_remove("JACK_GRAPH_PLANNER")
+        .env_remove("JACK_GRAPH_WORKERS")
         .current_dir(&home);
-    match planner {
+    match graph {
         Some(value) => {
-            command.env("JACK_GRAPH_PLANNER", value);
+            command.env("JACK_GRAPH", value);
         }
         None => {
-            command.env_remove("JACK_GRAPH_PLANNER");
+            command.env_remove("JACK_GRAPH");
         }
+    }
+    if let Some((name, value)) = alias {
+        command.env(name, value);
     }
     let out = command
         .output()
@@ -297,7 +312,7 @@ fn planner_requests(rows: &[String]) -> usize {
         .count()
 }
 
-/// **The positive arm.** With `JACK_GRAPH_PLANNER=1`, a run whose graph branches spends a real
+/// **The positive arm.** With `JACK_GRAPH=1`, a run whose graph branches spends a real
 /// planner inference — the planner request is on the wire, carries the branchy frontier, and its
 /// plan is folded into the turn that follows.
 #[test]
@@ -306,6 +321,7 @@ fn a_branching_frontier_spends_a_planner_inference() {
         "branch",
         &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
         Some("1"),
+        None,
         "44444444-4444-4444-8444-444444444444",
     );
 
@@ -354,6 +370,7 @@ fn a_linear_frontier_spends_no_planner_turn() {
         "linear",
         &[(ITEM_ONE, "in_progress")],
         Some("1"),
+        None,
         "55555555-5555-4555-8555-555555555555",
     );
 
@@ -395,6 +412,7 @@ fn a_multi_step_linear_task_spends_no_planner_turn() {
         "multistep",
         &LINEAR_ROWS,
         Some("1"),
+        None,
         "88888888-8888-4888-8888-888888888888",
     );
 
@@ -429,51 +447,93 @@ fn a_multi_step_linear_task_spends_no_planner_turn() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// **The default arm.** With `JACK_GRAPH_PLANNER` unset the run is the pre-#611 one: no planner
-/// inference and — just as important — no goal node written, so an operator who never opted in gets
-/// a byte-identical graph.
+/// **The shipped-default arm.** Since #609 the graph pilot is ON when nothing is set, so an unset
+/// run seeds its goal and IS allowed to plan — but the frontier here branches, and §3's collapse
+/// rule still keeps the planner quiet on a *linear* list (the arms above pin that separately).
+///
+/// What this arm proves is the half of #609 that could regress silently: unset no longer means "off".
+/// A run that never opted out now writes the goal node it used to omit.
 #[test]
-fn without_the_switch_the_run_is_the_linear_one() {
+fn without_a_switch_the_pilot_still_runs() {
     let (rows, home) = drive(
-        "off",
+        "unset",
         &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
+        None,
         None,
         "66666666-6666-4666-8666-666666666666",
     );
 
+    // The branching frontier spends one planner inference precisely because the pilot defaulted ON.
+    // Asserting the positive here is what makes the contrast with `a_falsy_switch_is_off` real: the
+    // only difference between the two arms is the value of the switch.
     let spent = planner_requests(&rows);
     assert_eq!(
-        spent, 0,
-        "the switch is unset, so no planner turn: {rows:?}"
+        spent, 1,
+        "unset is ON since #609, so a branching frontier plans: {rows:?}"
     );
 
-    // The branching list still wrote its subtasks (Stage 1's write-through is unconditional), but
-    // the goal seed is gated on the switch, so the default graph gains no record it did not have.
+    // And the goal seed, which is gated on the same switch, now happens by default.
     let journals = graph_journals(&home);
     assert_eq!(journals.len(), 1, "one graph journal: {journals:?}");
     let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
     assert!(
         journal_text.contains(ITEM_ONE),
-        "the write-through arms regardless of the planner switch: {journal_text}"
+        "the write-through arms regardless of the switch: {journal_text}"
     );
     assert!(
-        !journal_text.contains("\"kind\":\"goal\""),
-        "an unset switch must not write a goal node: {journal_text}"
+        journal_text.contains("\"kind\":\"goal\""),
+        "an unset switch is ON since #609 and must seed its goal: {journal_text}"
     );
 
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A falsy spelling is OFF, exactly like the other core switches — so an operator who exports
-/// `JACK_GRAPH_PLANNER=0` to pin the linear loop gets it.
+/// `JACK_GRAPH=0` is the one opt-out, and it turns off BOTH halves of the pilot at once — no
+/// planner inference *and* no goal seed, so the graph is the pre-#611 one.
 #[test]
-fn a_falsy_switch_is_off() {
+fn a_falsy_graph_switch_is_off() {
     let (rows, home) = drive(
         "falsy",
         &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
         Some("0"),
+        None,
         "77777777-7777-4777-8777-777777777777",
     );
-    assert_eq!(planner_requests(&rows), 0, "=0 is off: {rows:?}");
+    assert_eq!(planner_requests(&rows), 0, "JACK_GRAPH=0 is off: {rows:?}");
+    let journals = graph_journals(&home);
+    assert_eq!(journals.len(), 1, "one graph journal: {journals:?}");
+    let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+    assert!(
+        !journal_text.contains("\"kind\":\"goal\""),
+        "the opt-out must suppress the goal seed too, or the pilot only half-stopped: {journal_text}"
+    );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The deprecated pre-#609 opt-out still works, because a lane that pinned `JACK_GRAPH_PLANNER=0`
+/// must not silently start running the pilot under it. Either old name, set falsy, turns the whole
+/// pilot off — and can never turn it on.
+#[test]
+fn a_falsy_deprecated_alias_still_opts_out() {
+    for name in ["JACK_GRAPH_PLANNER", "JACK_GRAPH_WORKERS"] {
+        let (rows, home) = drive(
+            "alias",
+            &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
+            None,
+            Some((name, "0")),
+            "99999999-9999-4999-8999-999999999999",
+        );
+        assert_eq!(
+            planner_requests(&rows),
+            0,
+            "{name}=0 must turn the whole pilot off: {rows:?}"
+        );
+        let journals = graph_journals(&home);
+        let journal_text = std::fs::read_to_string(&journals[0]).expect("read the graph journal");
+        assert!(
+            !journal_text.contains("\"kind\":\"goal\""),
+            "{name}=0 must suppress the goal seed as well: {journal_text}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

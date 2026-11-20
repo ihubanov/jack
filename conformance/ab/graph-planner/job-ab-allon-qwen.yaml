@@ -1,6 +1,8 @@
 # "all-on" arm — Qwen on the Mac's :8081.
 # PREPARED, NOT LAUNCHED. Read README.md first:
-#   * JACK_GRAPH_PLANNER is a NO-OP; "Stage 0 on" IS JACK_VERIFY_DONE_CHECK=1.
+#   * Since #609 the graph pilot (planner + workers) is ONE switch, `JACK_GRAPH`, ON by default.
+#     `JACK_GRAPH_PLANNER` is only a deprecated alias now (falsy = off, truthy = no effect).
+#   * "Stage 0 on" IS JACK_VERIFY_DONE_CHECK=1.
 #   * The Qwen baseline covers only 19 of the 25 hold-out tasks (0 pass of 13 valid),
 #     so this arm is a lower bound, not a paired comparison.
 #   * Replace the mount source with the real staged binary and record its sha256.
@@ -18,7 +20,8 @@ agents:
     env:
       JACK_THINKING: ""
       JACK_VERIFY_DONE_CHECK: "1"
-      JACK_GRAPH_PLANNER: "1"   # NO-OP: parsed nowhere. Kept to record intent.
+      # The pilot's one switch; explicit so an inherited environment cannot flip it.
+      JACK_GRAPH: "1"
 datasets:
   - path: tasks/terminal-bench-2
 environment:
