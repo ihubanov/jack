@@ -354,7 +354,7 @@ resolved copy. Nothing re-reads the environment mid-run:
 | step | site |
 |---|---|
 | resolve | `crates/jack-cli/src/turn.rs:2428`, `crates/jack-cli/src/interactive.rs:1379` — `VerificationSettings::from_env()` |
-| store | `crates/jack-cli/src/turn.rs:2429`, `…/interactive.rs:1380`; `crates/jack-core/src/agent.rs:2422`, `:2428` (`self.config.verify = settings`) |
+| store | `crates/jack-cli/src/turn.rs:2429`, `…/interactive.rs:1380`; `crates/jack-core/src/agent.rs:2422`, `:2436` (`self.config.verify = settings`) |
 | read | `crates/jack-core/src/agent.rs:7153` — `let settings = &self.config.verify;` |
 
 A tool call cannot reach it by either route the issue proposes.
@@ -458,7 +458,7 @@ already mapped at `turn.rs:3192`; this reuses it rather than adding a variant.
 
 ## A.4 `end_turn` acceptance — defect 4 is PARTLY TRUE, and the question half is already answered
 
-Where `end_turn` is accepted: the tool-free turn falls through `stop_gate` (`agent.rs:7104`) to
+Where `end_turn` is accepted: the tool-free turn falls through `stop_gate` (`agent.rs:7103`) to
 `TurnOutcome::EndTurn` and returns `RunResult { outcome: EndTurn, … }` in the ordinary-verdict block
 that follows the enforcement site at `agent.rs:4554` (the `verified` bit is `!is_handoff_turn`, from `verify.rs:2541`).
 
