@@ -13616,7 +13616,10 @@ mod tests {
             "the unproved completion claim must be refused and the run continued, not ended on the \
              first claim"
         );
-        assert_eq!(result.turns, 3, "three model calls: two refusals, then the bound");
+        assert_eq!(
+            result.turns, 3,
+            "three model calls: two refusals, then the bound"
+        );
         assert_eq!(
             result.outcome,
             TurnOutcome::EndTurn,
@@ -13769,7 +13772,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.turns, 1, "the interactive turn ends where it always did");
+        assert_eq!(
+            result.turns, 1,
+            "the interactive turn ends where it always did"
+        );
         assert_eq!(provider.requests().len(), 1);
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
         assert!(
