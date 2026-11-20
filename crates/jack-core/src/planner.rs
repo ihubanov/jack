@@ -1340,7 +1340,9 @@ mod tests {
     #[test]
     fn a_disabled_planner_skips_and_reports_no_trigger() {
         let graph = goal_with(&["a", "b"], &[]);
-        let mut gate = PlanGate::new(PlannerSettings::default());
+        // OFF named explicitly, not via `default()`: since #609 the install default is ON, so this
+        // arm has to construct the opt-out it is about or it would test the armed path by mistake.
+        let mut gate = PlanGate::new(PlannerSettings { planner: false });
         let evaluation = evaluate_once(&mut gate, &graph);
         assert_eq!(evaluation.decision, Decision::Skip);
         assert_eq!(
@@ -1955,7 +1957,9 @@ mod tests {
             edge("g", "s1", store::EdgeKind::Spawns),
             edge("g", "s2", store::EdgeKind::Spawns),
         ]);
-        let mut gate = PlanGate::new(PlannerSettings::install_default());
+        // OFF named explicitly: `install_default()` is ON since #609, so the gate under test has to
+        // be constructed in the state the test is about.
+        let mut gate = PlanGate::new(PlannerSettings { planner: false });
         assert!(!gate.enabled());
         gate.note_write(Instant::now());
         assert_eq!(
