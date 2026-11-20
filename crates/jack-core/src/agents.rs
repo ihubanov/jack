@@ -443,9 +443,89 @@ pub fn ensure_agent_types_reminder_with(history: &mut Vec<Message>, plugin_agent
 /// its allowlist excludes all of these (see [`is_read_only_subagent`]).
 const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
+/// The write-tool names a subtask's declared write set is enforced against (#609 (3)).
+///
+/// Deliberately the same set as [`crate::read_budget`]'s class: "which tools write" is one fact, and
+/// two lists would drift.
+const WRITE_TOOL_NAMES: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// Why a write by a subtask falls OUTSIDE the set its own graph node declared — `None` allows it.
+///
+/// This is the enforcement half of "the model judges, code counts". The model declared a set; this
+/// decides, from the actual tool call and the actual path, whether the call keeps that promise. It
+/// runs at the child's dispatch, where the paths are known, so a promise made in a plan is not
+/// merely advisory.
+///
+/// ## What counts as inside
+///
+/// The declared entries are repo-relative (normalised producer-side by the `TodoWrite` adapter); the
+/// tool's argument is absolute, so it is resolved against `cwd` and relativised before comparing. A
+/// path outside `cwd` matches no claim, so it is refused: a subtask that promised a set cannot write
+/// outside the project it exists in.
+///
+/// A declared entry is either an exact path or a directory subtree written `dir/**` (or `dir/*`),
+/// which is what the producer accepts — no wider glob ever reaches here.
+///
+/// A **declared empty** set matches nothing, so every write is a violation. That is the honest
+/// reading of "I write nothing", and it is the case that keeps a read-only subtask's promise from
+/// being decorative.
+#[must_use]
+pub fn write_set_violation(
+    declared: &[String],
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    if !WRITE_TOOL_NAMES.contains(&tool) {
+        return None;
+    }
+    // A malformed call is the tool's own error to report, not a write-set violation: refusing here
+    // would tell the model to fix its claim when what it got wrong was the argument.
+    let raw = input
+        .get("file_path")
+        .or_else(|| input.get("notebook_path"))
+        .and_then(Value::as_str)?;
+    let path = std::path::Path::new(raw);
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let Ok(relative) = absolute.strip_prefix(cwd) else {
+        return Some(format!(
+            "`{raw}` is outside this subtask's project root, so it is outside the write set it \
+             declared. Declare the path (repo-relative) in the plan's `files`, or write inside it."
+        ));
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let inside = declared.iter().any(|entry| {
+        let entry = entry.trim().trim_end_matches('/');
+        match entry
+            .strip_suffix("/**")
+            .or_else(|| entry.strip_suffix("/*"))
+        {
+            Some(dir) => relative == dir || relative.starts_with(&format!("{dir}/")),
+            None => relative == entry,
+        }
+    });
+    if inside {
+        return None;
+    }
+    let declared = if declared.is_empty() {
+        "an empty set (this subtask declared that it writes nothing)".to_string()
+    } else {
+        declared.join(", ")
+    };
+    Some(format!(
+        "`{relative}` is outside the write set this subtask declared ({declared}). The write was \
+         refused so two workers cannot silently collide; amend the plan's `files` for this subtask \
+         if the file really is its to write."
+    ))
+}
+
 /// Whether a subagent type is **read-only** — it must not modify the workspace.
 ///
-/// A read-only type's allowlist removes the named write tools ([`READ_ONLY_WRITE_TOOLS`]), but the
+/// A read-only type's allowlist excludes every write tool ([`READ_ONLY_WRITE_TOOLS`]); the
 /// remaining `Bash` is still a complete write path (its redirection). The caller must therefore
 /// constrain that `Bash` through the permission engine (`jack-perm::ReadOnlyBashEngine`, #219).
 ///
@@ -1230,6 +1310,14 @@ pub struct SubagentSpec {
     pub mode: Option<PermissionMode>,
     /// Whether the child runs in an isolated worktree.
     pub isolation: Option<Isolation>,
+    /// #609 (3): the write set the subtask's graph node declared, when this spawn IS that subtask.
+    ///
+    /// `None` — every spawn the model initiates through `Agent`, and every subtask whose plan
+    /// declared nothing — means no claim exists, so no write can violate one. `Some(empty)` is a
+    /// positive claim that this work writes nothing, which makes every write a violation. The
+    /// pool's executor fills it from the node; `ChildFactory::build` arms a guard with it, so the
+    /// refusal happens at dispatch in code rather than in a prompt.
+    pub write_set: Option<Vec<String>>,
 }
 
 /// Why an `Agent` tool input could not be parsed.
@@ -1294,6 +1382,9 @@ impl SubagentSpec {
             team_name,
             mode,
             isolation,
+            // #609 (3): a spec parsed from the model's `Agent` input is never a graph subtask, so
+            // there is no node claim to carry. The pool's executor sets this instead.
+            write_set: None,
         })
     }
 
@@ -3106,6 +3197,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
+        write_set: None,
         };
         for ty in ["Explore", "Plan"] {
             let refusal = read_only_dispatch_refusal(&spec(ty))
@@ -5806,6 +5898,114 @@ mod tests {
         // #390: the Plan half must be reachable too — once per task, not a per-task schedule.
         assert!(flat.contains("subagent_type=\"Plan\""));
         assert!(flat.contains("One Plan per task"));
+    }
+
+    /// #609 (3): the write-set guard — what a subtask may write, decided from its own claim.
+    #[test]
+    fn a_write_inside_the_declared_set_is_allowed() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/main.rs".to_string()];
+        assert_eq!(
+            write_set_violation(&declared, "Write", &serde_json::json!({"file_path": "/work/repo/src/main.rs"}), cwd),
+            None,
+            "an exact path in the set is the case the claim exists for"
+        );
+        // The same file spelled relatively resolves against the cwd, so the two spellings agree —
+        // the reason the comparison happens after both are normalised to repo-relative.
+        assert_eq!(
+            write_set_violation(&declared, "Edit", &serde_json::json!({"file_path": "src/main.rs"}), cwd),
+            None,
+            "a relative path is resolved against the subtask's own cwd"
+        );
+    }
+
+    #[test]
+    fn a_write_outside_the_declared_set_is_refused() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/main.rs".to_string()];
+        let refusal = write_set_violation(
+            &declared,
+            "Write",
+            &serde_json::json!({"file_path": "/work/repo/src/other.rs"}),
+            cwd,
+        )
+        .expect("a file outside the set is a violation");
+        assert!(refusal.contains("src/other.rs"), "the refusal names the path");
+        assert!(refusal.contains("src/main.rs"), "and the claim it broke");
+    }
+
+    /// A declared EMPTY set is the read-only claim, and every write breaks it. This is the case
+    /// that makes the empty set meaningful rather than decorative.
+    #[test]
+    fn a_declared_empty_set_refuses_every_write() {
+        let cwd = std::path::Path::new("/work/repo");
+        let refusal = write_set_violation(
+            &[],
+            "Write",
+            &serde_json::json!({"file_path": "/work/repo/src/main.rs"}),
+            cwd,
+        )
+        .expect("an empty claim refuses any write");
+        assert!(
+            refusal.contains("writes nothing"),
+            "the refusal explains the empty claim: {refusal:?}"
+        );
+    }
+
+    /// A path outside the project matches no claim, so it is refused even when the set is broad.
+    #[test]
+    fn a_write_outside_the_project_is_refused() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["src/**".to_string()];
+        assert!(
+            write_set_violation(&declared, "Write", &serde_json::json!({"file_path": "/etc/passwd"}), cwd)
+                .is_some(),
+            "a subtask that promised a set cannot write outside the project it exists in"
+        );
+    }
+
+    /// A directory subtree covers what is under it and nothing that merely shares a prefix.
+    #[test]
+    fn a_declared_directory_covers_its_subtree_only() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core/**".to_string()];
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/lib.rs"}),
+                cwd
+            ),
+            None,
+            "a file under the declared directory is inside the claim"
+        );
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core-extra/src/lib.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`crates/core-extra` only shares a prefix; it is not the declared subtree"
+        );
+    }
+
+    /// Read-only tools are never writes, so the guard is silent for them: only the tools whose
+    /// argument names a file to modify can violate a write set.
+    #[test]
+    fn a_read_tool_is_never_a_violation() {
+        let cwd = std::path::Path::new("/work/repo");
+        assert_eq!(
+            write_set_violation(&[], "Read", &serde_json::json!({"file_path": "/work/repo/src/main.rs"}), cwd),
+            None,
+            "a read is not a write, whatever the set claims"
+        );
+        assert_eq!(
+            write_set_violation(&[], "Bash", &serde_json::json!({"command": "ls"}), cwd),
+            None,
+            "Bash has no `file_path`, so this guard does not claim to police it"
+        );
     }
 }
 

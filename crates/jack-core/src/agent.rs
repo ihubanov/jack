@@ -1783,20 +1783,25 @@ pub struct RunCounters {
     worker_runs: Arc<AtomicU32>,
     /// #609: the widest number of subtasks the pool executed at once, as measured by the pool.
     max_width_used: Arc<AtomicU32>,
+    /// #609 (3): writes a subtask attempted OUTSIDE the set its own node declared, refused by
+    /// code at the child's dispatch. Zero is the honest answer for a plan that declared nothing
+    /// (no claim exists to violate) and for one that kept to what it declared.
+    write_set_violations: Arc<AtomicU32>,
     /// #515: the reply-language guard's counter.
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
 }
 
 impl RunCounters {
     /// #612/#609: the graph counts, as the terminal frame's `graph_counts` carries them —
-    /// planner inferences spent, worker subtask runs performed, and the measured widest
-    /// concurrency the pool ever reached.
+    /// planner inferences spent, worker subtask runs performed, the measured widest concurrency
+    /// the pool ever reached, and how many writes a worker attempted outside its declared set.
     #[must_use]
-    pub fn graph_counts(&self) -> (u32, u32, u32) {
+    pub fn graph_counts(&self) -> (u32, u32, u32, u32) {
         (
             self.planner_inferences.load(Ordering::Relaxed),
             self.worker_runs.load(Ordering::Relaxed),
             self.max_width_used.load(Ordering::Relaxed),
+            self.write_set_violations.load(Ordering::Relaxed),
         )
     }
 
@@ -1972,6 +1977,12 @@ pub struct Agent {
     /// measured by [`jack_graph::workers::Pool`] rather than read off the requested size. `0` until
     /// a pool runs; `1` is the single-executor path, which is what a linear plan reports.
     max_width_used: Arc<AtomicU32>,
+    /// #609 (3): writes a subtask attempted OUTSIDE the write set its own graph node declared.
+    ///
+    /// The refusal happens where the paths are known — the child's tool runtime, at dispatch — so
+    /// this cell is created by the caller and shared IN with the spawner and OUT with this run's
+    /// `graph_counts`. Counting it anywhere else would mean counting a copy.
+    write_set_violations: Arc<AtomicU32>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2118,6 +2129,7 @@ impl Agent {
             planner_inferences: Arc::new(AtomicU32::new(0)),
             worker_runs: Arc::new(AtomicU32::new(0)),
             max_width_used: Arc::new(AtomicU32::new(0)),
+            write_set_violations: Arc::new(AtomicU32::new(0)),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -2379,12 +2391,24 @@ impl Agent {
     /// The worker count is zero on the default single-worker path, which runs no pool: zero is the
     /// honest answer, not a guess.
     #[must_use]
-    pub fn graph_counts(&self) -> (u32, u32, u32) {
+    pub fn graph_counts(&self) -> (u32, u32, u32, u32) {
         (
             self.planner_inferences.load(Ordering::Relaxed),
             self.worker_runs.load(Ordering::Relaxed),
             self.max_width_used.load(Ordering::Relaxed),
+            self.write_set_violations.load(Ordering::Relaxed),
         )
+    }
+
+    /// #609 (3): share the run's write-set-violation counter with every graph subtask's guard.
+    ///
+    /// The counter is created by the caller because it must be the SAME cell the terminal frame
+    /// reads — the refusal happens in a child, and counting a copy in the child would report a
+    /// number nobody aggregates.
+    #[must_use]
+    pub fn with_write_set_violations(mut self, violations: Arc<AtomicU32>) -> Self {
+        self.write_set_violations = violations;
+        self
     }
 
     /// #621: a cloneable view of the counters the terminal `result` frame reports.
@@ -2399,6 +2423,7 @@ impl Agent {
             planner_inferences: Arc::clone(&self.planner_inferences),
             worker_runs: Arc::clone(&self.worker_runs),
             max_width_used: Arc::clone(&self.max_width_used),
+            write_set_violations: Arc::clone(&self.write_set_violations),
             language_stats: Arc::clone(&self.language_stats),
         }
     }

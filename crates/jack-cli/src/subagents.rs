@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
 use jack_core::{
@@ -459,6 +460,10 @@ struct ChildFactory {
     /// and acts on it by exactly the route it already drains. `None` is the headless/embedder case
     /// with no session — there `Monitor` stays unwired and its refusal is logged (#491).
     monitor_sink: Option<Arc<dyn jack_tools::MonitorSink>>,
+    /// #609 (3): the run's write-set-violation counter, shared with the lead's `Agent` so a refusal
+    /// inside a child lands on the SAME cell the terminal frame reads. Counting a copy here would
+    /// report a number nobody aggregates.
+    write_set_violations: Arc<AtomicU32>,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -494,6 +499,14 @@ impl ChildAgentFactory for ChildFactory {
             spec.subagent_type.as_deref(),
             &self.plugin_agents,
         );
+        // #609 (2): on a surface that cannot write, CODE supplies the empty write set instead of
+        // asking the model. "The model judges, code counts" — an investigation item cannot talk
+        // itself into being a writer here, because on this path the writer claim is not the model's
+        // to make. Registered BEFORE the allowlist removal below, so a type that loses `TodoWrite`
+        // entirely still loses it.
+        if read_only {
+            set.register(Arc::new(jack_tools::TodoWrite::new().with_read_only()));
+        }
         if let jack_core::ToolAllowlist::Only(names) = &allowlist {
             let matched_any = names.iter().any(|name| set.get(name).is_some());
             if !names.is_empty() && !matched_any {
@@ -683,6 +696,20 @@ impl ChildAgentFactory for ChildFactory {
             ))
         } else {
             permitted
+        };
+        // #609 (3): the write-set guard sits INSIDE the deny gate, so a tool the launch removed or
+        // denied is refused by name and never miscounted as a write-set violation — the child never
+        // had a way to write at all. Only a subtask whose plan declared a set is guarded; every
+        // other spawn (the model's own `Agent` call, and any subtask whose node declared nothing)
+        // passes straight through, which is the pre-#609 behaviour byte for byte.
+        let dispatch: Box<dyn jack_core::ToolRunner> = match &spec.write_set {
+            Some(declared) => Box::new(WriteSetRunner {
+                inner: dispatch,
+                declared: declared.clone(),
+                cwd: cwd.clone(),
+                violations: Arc::clone(&self.write_set_violations),
+            }),
+            None => dispatch,
         };
         let deny = crate::turn::DenyRunner::new(self.denied.clone(), dispatch);
         // The worktree outlives `build`, so it rides the runner: the agent owns the runner, and
@@ -939,6 +966,47 @@ impl jack_core::ToolRunner for WorktreeRunner {
     }
 }
 
+/// #609 (3): the guard that refuses a write outside the set the subtask's own graph node declared.
+///
+/// The claim is made by the model in the plan; this compares the ACTUAL tool call against it, at
+/// dispatch, where the path is known — so a promise cannot be quietly broken. Every refusal is
+/// counted into the run's `write_set_violations`, which is what makes a plan that widened on a
+/// false claim visible rather than merely slow.
+///
+/// Outermost of the child's chain: a removed or denied tool is refused by [`DenyRunner`] first, and
+/// this only ever sees a call that was already allowed to proceed.
+struct WriteSetRunner {
+    inner: Box<dyn jack_core::ToolRunner>,
+    declared: Vec<String>,
+    cwd: PathBuf,
+    violations: Arc<std::sync::atomic::AtomicU32>,
+}
+
+#[async_trait::async_trait]
+impl jack_core::ToolRunner for WriteSetRunner {
+    async fn run(
+        &self,
+        call_id: &str,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> jack_core::ToolOutput {
+        if let Some(refusal) =
+            jack_core::write_set_violation(&self.declared, tool, input, &self.cwd)
+        {
+            self.violations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return jack_core::ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
+        }
+        self.inner.run(call_id, tool, input).await
+    }
+}
+
 /// Whether `name` is inside a subagent type's allowlist (`ToolAllowlist`).
 fn allows(allowlist: &ToolAllowlist, name: &str) -> bool {
     match allowlist {
@@ -1013,6 +1081,9 @@ pub fn agent_tool_runner(
     // #445: the session's §10.2 judge transport, shared with every spawned child (same `Arc`, the
     // #443 one-child-per-session rule). `None` is only a caller with no gate transport at all.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    // #609 (3): the lead's own write-set-violation counter. Every graph subtask's guard increments
+    // this exact cell, so `graph_counts` reports refusals that happened in a child.
+    write_set_violations: Arc<AtomicU32>,
     inner: Box<dyn ToolRunner>,
 ) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
     let factory = ChildFactory {
@@ -1028,6 +1099,9 @@ pub fn agent_tool_runner(
         dynmem,
         plugin_agents,
         verify_judge,
+        // #609 (3): the lead's counter, so a refusal inside a child lands on the cell the terminal
+        // frame reports rather than on a copy nobody reads.
+        write_set_violations,
         // #466: the same report channel the dispatcher deposits into, so a child's mid-run
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
@@ -1062,7 +1136,7 @@ pub fn agent_tool_runner(
     let handle = tokio::runtime::Handle::current();
     let pool_execute: jack_core::graph_workers::GraphExecute = {
         let shared = Arc::clone(&shared);
-        Arc::new(move |id: &str, prompt: &str| {
+        Arc::new(move |id: &str, prompt: &str, declared: Option<Vec<String>>| {
             let spec = jack_core::SubagentSpec {
                 description: format!("graph subtask {id}"),
                 prompt: prompt.to_string(),
@@ -1073,6 +1147,9 @@ pub fn agent_tool_runner(
                 team_name: None,
                 mode: None,
                 isolation: None,
+                // #609 (3): the node's own claim rides into the child, which is where the
+                // enforcement can actually see the paths a write names.
+                write_set: declared,
             };
             let started = std::time::Instant::now();
             let output = handle.block_on(shared.spawn(spec));
@@ -1136,6 +1213,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -1236,6 +1314,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -1247,6 +1326,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
+            write_set: None,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -1416,6 +1496,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -1427,6 +1508,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
+            write_set: None,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -1575,6 +1657,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -1586,6 +1669,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
+            write_set: None,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -1748,6 +1832,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -1759,6 +1844,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: None,
+            write_set: None,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -2438,6 +2524,7 @@ mod tests {
             reports: jack_core::NotificationChannel::new(),
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -2449,6 +2536,7 @@ mod tests {
             team_name: None,
             mode: None,
             isolation: Some(jack_core::Isolation::Worktree),
+            write_set: None,
         };
         let child = factory.build(&spec);
         let messages = vec![Message {
@@ -2587,6 +2675,7 @@ mod tests {
                 verify_judge: None,
                 reports: reports.clone(),
                 monitor_sink: None,
+                write_set_violations: Arc::new(AtomicU32::new(0)),
             };
             let spec = SubagentSpec {
                 description: "survey the parser".into(),
@@ -2598,6 +2687,7 @@ mod tests {
                 team_name: None,
                 mode: None,
                 isolation: None,
+                write_set: None,
             };
             let child = factory.build(&spec);
             let messages = vec![Message {

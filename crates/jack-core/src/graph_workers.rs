@@ -144,8 +144,10 @@ pub fn max_width() -> usize {
 /// Two subtasks are independent when the sets of files they will write are **disjoint**. Each
 /// subtask declares its files in the `write_set` field of its node, as an array of path strings. A
 /// subtask that declares nothing is independent of nothing, so it is never counted beside a peer —
-/// "unknown means serialise". This is the guard the design puts in **code** rather than in a
-/// prompt: a prompt can be ignored, and this cannot.
+/// "unknown means serialise". A subtask that declares an **empty** array is making the opposite
+/// claim — "I write nothing" — and is therefore independent of every peer, which is what lets a
+/// read-only denomination run beside a writer (#609). This is the guard the design puts in **code**
+/// rather than in a prompt: a prompt can be ignored, and this cannot.
 ///
 /// A single ready subtask independently supports a width of one. Zero ready subtasks support zero,
 /// which the caller reads as "no pool" and which keeps a linear plan on the single-executor path.
@@ -170,10 +172,11 @@ pub fn independent_ready(graph: &Graph, ready: &[String]) -> Vec<String> {
             // must never be read as "disjoint from everything".
             continue;
         };
-        if files.is_empty() {
-            continue;
-        }
-        if files.iter().any(|f| taken.contains(f)) {
+        // A DECLARED empty set is the opposite claim: "I write nothing". That is independent of
+        // every peer, so it is always counted and contributes nothing to `taken`. Only an ABSENT
+        // field serialises — the two cases used to be conflated, which made the whole width inert
+        // because a read-only subtask could never vouch for itself (#609).
+        if !files.is_empty() && files.iter().any(|f| taken.contains(f)) {
             continue;
         }
         taken.extend(files.iter().cloned());
@@ -184,8 +187,11 @@ pub fn independent_ready(graph: &Graph, ready: &[String]) -> Vec<String> {
 
 /// The files a subtask declares it will write, or `None` when it declares nothing.
 ///
-/// `None` and `Some(empty)` mean the same thing to [`independent_ready`] — serialise — but they are
-/// kept distinct here so the reader can tell "the field is absent" from "the field says no paths".
+/// `None` and `Some(empty)` are **not** the same to [`independent_ready`], and keeping them distinct
+/// is what makes the width reachable at all: an absent field means "the plan did not say", which must
+/// serialise, while an empty array is a positive claim — "I write nothing" — which is independent of
+/// every peer. Collapsing the two left every read-only subtask un-vouchable, so no real plan could
+/// ever declare independence (#609).
 fn write_set_of(fields: &serde_json::Value) -> Option<std::collections::BTreeSet<String>> {
     let raw = fields.get("write_set")?.as_array()?;
     Some(
@@ -226,7 +232,14 @@ pub fn pool_workers() -> usize {
 /// runtime handle. Synchronous by construction — [`jack_graph::workers::Pool::run`] executes on OS
 /// threads and jack-core's lib carries no tokio on purpose, so the awaiting stays on the side that
 /// owns a runtime.
-pub type GraphExecute = std::sync::Arc<dyn Fn(&str, &str) -> SubtaskRun + Send + Sync>;
+///
+/// #609 (3): the third argument is the subtask's **declared write set**, read off the node by
+/// [`run_graph_workers`] — the one place that already has the replayed graph. `None` means the plan
+/// declared nothing (so no claim exists to enforce against); `Some(empty)` is a positive claim that
+/// the subtask writes nothing, which makes every write a violation. Carrying it here is what lets
+/// the executor hand it to the child and refuse a write outside it, rather than trusting a prompt.
+pub type GraphExecute =
+    std::sync::Arc<dyn Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Send + Sync>;
 
 /// What running one subtask produced, in the terms the pool needs.
 ///
@@ -380,7 +393,7 @@ fn append_observation(journal: &Journal, subtask: &str, content: &str, wall_ms: 
 pub fn run_graph_workers(
     journal: &Journal,
     claims_dir: impl Into<PathBuf> + Send,
-    execute: impl Fn(&str, &str) -> SubtaskRun + Sync,
+    execute: impl Fn(&str, &str, Option<Vec<String>>) -> SubtaskRun + Sync,
 ) -> Result<RunReport, PoolError> {
     let graph = journal.replay()?;
     // #609: the width is decided per frontier inside `run_ready` (`planned_width`), never here.
@@ -392,7 +405,13 @@ pub fn run_graph_workers(
     let claims_dir: PathBuf = claims_dir.into();
     run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
-        let run = execute(id, &subtask_prompt(&graph, id));
+        // #609 (3): the declared set, read off the replayed node — this is the one place that has
+        // the graph, so the executor never has to re-open the journal to learn its own claim.
+        let declared = graph
+            .node(id)
+            .and_then(|node| write_set_of(&node.fields))
+            .map(|files| files.into_iter().collect::<Vec<_>>());
+        let run = execute(id, &subtask_prompt(&graph, id), declared);
         let wall_ms = run
             .spent
             .wall_ms
@@ -709,7 +728,11 @@ mod tests {
     /// Declared in the `Node` event itself rather than by re-applying a second `Node` for the same
     /// id: `Graph::apply` refuses a duplicate id, so "amend the node later" is not a thing the
     /// journal supports — the first record is the node.
-    fn graph_with_write_sets(goal: &str, sets: &[(&str, &[&str])]) -> Graph {
+    ///
+    /// `None` omits the field entirely, which is a different claim from `Some(&[])`: the first says
+    /// nothing, the second says "I write nothing". A helper that could only write the key could not
+    /// express the distinction the width turns on.
+    fn graph_with_write_sets(goal: &str, sets: &[(&str, Option<&[&str]>)]) -> Graph {
         let mut graph = Graph::default();
         graph
             .apply(&GraphEvent::Node {
@@ -720,12 +743,16 @@ mod tests {
             })
             .expect("goal");
         for (i, (id, files)) in sets.iter().enumerate() {
+            let fields = match files {
+                Some(files) => json!({ "write_set": files }),
+                None => json!({}),
+            };
             graph
                 .apply(&GraphEvent::Node {
                     id: (*id).to_string(),
                     kind: NodeKind::Subtask,
                     ts: 2 + i as u64,
-                    fields: json!({ "write_set": files }),
+                    fields,
                 })
                 .expect("subtask");
             graph
@@ -744,10 +771,10 @@ mod tests {
         let graph = graph_with_write_sets(
             "g",
             &[
-                ("a", &["x.rs"]),
-                ("b", &["y.rs"]),
-                ("c", &["z.rs"]),
-                ("d", &["w.rs"]),
+                ("a", Some(&["x.rs"][..])),
+                ("b", Some(&["y.rs"][..])),
+                ("c", Some(&["z.rs"][..])),
+                ("d", Some(&["w.rs"][..])),
             ],
         );
         let ready = ready_subtasks(&graph);
@@ -770,7 +797,10 @@ mod tests {
         // both write `shared.rs`, so at most one of them may be counted beside a peer.
         let graph = graph_with_write_sets(
             "g",
-            &[("a", &["shared.rs", "a.rs"]), ("b", &["shared.rs", "b.rs"])],
+            &[
+                ("a", Some(&["shared.rs", "a.rs"][..])),
+                ("b", Some(&["shared.rs", "b.rs"][..])),
+            ],
         );
         let ready = ready_subtasks(&graph);
         let chosen = independent_ready(&graph, &ready);
@@ -782,28 +812,47 @@ mod tests {
     }
 
     #[test]
-    fn an_undeclared_subtask_is_not_paired_with_a_declared_one() {
-        // "Unknown means serialise", and the two ways of being unknown both serialise: a subtask
-        // with NO `write_set` field at all (`silent`) and one whose field is an empty array
-        // (`empty`). Either may write anything, so neither may be counted beside a peer.
-        let graph = graph_with_write_sets(
+    fn a_declared_empty_set_is_independent_but_an_absent_one_serialises() {
+        // The distinction the width turns on (#609). A subtask whose field is present but empty has
+        // made a claim — "I write nothing" — so it is independent of every peer and is always
+        // counted. A subtask with NO field has claimed nothing, so it may write anything and must
+        // never be counted beside a peer. This used to be one behaviour, which made every real plan
+        // serial no matter how it was decomposed.
+        let nothing: &[&str] = &[];
+        let empty = graph_with_write_sets(
             "g",
-            &[("declared", &["known.rs"]), ("empty", &[]), ("silent", &[])],
+            &[("a", Some(nothing)), ("b", Some(nothing)), ("c", Some(nothing))],
         );
-        let ready = ready_subtasks(&graph);
+        let ready = ready_subtasks(&empty);
         assert_eq!(ready.len(), 3, "three ready subtasks");
         assert_eq!(
-            planned_width(&graph, &ready, 8),
-            1,
-            "one declared + two silent is a width of one, not three"
+            planned_width(&empty, &ready, 8),
+            3,
+            "three subtasks that write nothing are independent of everything"
         );
-        // And the field being absent and the field being empty agree, which is the property that
-        // lets `write_set_of` treat them the same rather than growing two code paths.
-        let undeclared = graph_with("g", &["a", "b"]);
+
+        // An empty subtask does not COLLIDE with a declared one either: it claims no file, so it
+        // can never be the reason a peering is refused.
+        let mixed = graph_with_write_sets(
+            "g",
+            &[("declared", Some(&["known.rs"][..])), ("empty", Some(&[][..]))],
+        );
         assert_eq!(
-            planned_width(&undeclared, &ready_subtasks(&undeclared), 8),
+            planned_width(&mixed, &ready_subtasks(&mixed), 8),
+            2,
+            "a read-only subtask is independent of a writer"
+        );
+
+        // Silence is the case that still serialises, and it serialises ALL peers — the declared
+        // one included, because an undeclared subtask could write `known.rs` itself.
+        let silent = graph_with_write_sets(
+            "g",
+            &[("declared", Some(&["known.rs"][..])), ("silent", None)],
+        );
+        assert_eq!(
+            planned_width(&silent, &ready_subtasks(&silent), 8),
             1,
-            "no `write_set` at all is the same answer"
+            "one undeclared subtask caps the whole frontier at one"
         );
     }
 
@@ -855,7 +904,7 @@ mod tests {
         // What the executor saw, so the assertions are about the seam rather than a mock.
         let prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt| {
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, prompt, _declared| {
             prompts.lock().expect("lock").push(prompt.to_string());
             SubtaskRun::done("the subtask finished", 7)
         })
@@ -901,7 +950,7 @@ mod tests {
                 fields: json!({}),
             })
             .expect("append");
-        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt| {
+        let report = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
             SubtaskRun::failed(Failure::Hard, 3)
         })
         .expect("a failing subtask is not a pool error");
@@ -920,6 +969,126 @@ mod tests {
                 .count(),
             0,
             "a failed run contributes no observation to derive from"
+        );
+    }
+
+    /// #609 (4): the end-to-end proof that the computed width is REAL — a branching plan that
+    /// declares disjoint sets actually reaches the pool at more than one worker, and one whose sets
+    /// overlap stays at one.
+    ///
+    /// Every earlier test pins `planned_width`, which is a pure function of the graph: it proves the
+    /// arithmetic and nothing about execution. This drives the same journal through
+    /// [`run_graph_workers`] and reads `max_width_used`, which the pool measures by bracketing each
+    /// execution with an in-flight counter. If the width were computed and then ignored, the plan
+    /// would still run one-at-a-time and this is the assertion that would notice.
+    ///
+    /// The executor holds every worker that enters until all expected peers have arrived (bounded,
+    /// so a genuine serialisation fails the test instead of hanging it). That makes "they overlapped"
+    /// an observation rather than a hope about thread timing.
+    #[test]
+    fn a_disjoint_plan_runs_wide_and_an_overlapping_one_runs_narrow() {
+        // Wide: three subtasks, three disjoint files. The frontier supports three, so the pool runs
+        // three, and the executor can actually be inside three calls at once — unless the operator
+        // has lowered the cap, in which case the honest expectation is the cap.
+        let expected = max_width().clamp(1, 3);
+        let dir = scratch("pool-wide");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, file)) in [("a", "a.rs"), ("b", "b.rs"), ("c", "c.rs")]
+            .iter()
+            .enumerate()
+        {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": [file] }),
+                })
+                .expect("subtask");
+            journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+
+        // Every worker that enters announces itself and waits until as many peers as the cap allows
+        // have arrived, so the executions genuinely overlap or the wait times out and the test
+        // fails. The bound is the computed width, not a fixed three: under a lowered cap a serial
+        // run is the CORRECT behaviour and must not be reported as a failure.
+        let met = (AtomicUsize::new(0), Mutex::new(()));
+        let wide = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, declared| {
+            assert_eq!(
+                declared.as_ref().map(Vec::len),
+                Some(1),
+                "the pool hands each worker the set its own node declared"
+            );
+            let arrived = met.0.fetch_add(1, Ordering::SeqCst) + 1;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while met.0.load(Ordering::SeqCst) < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "only {arrived} worker(s) ever overlapped, expected {expected}: the pool ran serial"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _guard = met.1.lock().expect("lock");
+            SubtaskRun::done("done", 1)
+        })
+        .expect("no store fault");
+        assert_eq!(wide.done, 3, "all three subtasks finished");
+        assert_eq!(
+            wide.max_width_used, expected,
+            "disjoint subtasks ran at the computed width, measured by the pool"
+        );
+
+        // Narrow: the same three subtasks, but every one of them writes the same file. Code must
+        // refuse to pair them, so the pool runs one at a time and the measured width is one.
+        let dir = scratch("pool-narrow");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": ["shared.rs"] }),
+                })
+                .expect("subtask");
+            journal
+                .append(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        let narrow = run_graph_workers(&journal, dir.join("claims"), |_id, _prompt, _declared| {
+            SubtaskRun::done("done", 1)
+        })
+        .expect("no store fault");
+        assert_eq!(narrow.done, 3, "all three still ran — one at a time");
+        assert_eq!(
+            narrow.max_width_used, 1,
+            "a shared file means no two of them may ever run together"
         );
     }
 }
