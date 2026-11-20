@@ -252,6 +252,60 @@ impl Drop for RunEnded {
     }
 }
 
+/// #621: everything a signal thread needs to write the terminal `result` frame for a run it is
+/// about to abandon, owned so it can outlive the driver's stack frame.
+///
+/// The two arms that end the process on a signal — [`spawn_peer_cleanup`] (the held session) and
+/// [`run_turn`]'s bounded backstop — cannot borrow `&Prepared`: the first outlives `run_held`'s
+/// borrow entirely, and the second is a detached task. Handing them this bundle is what lets both
+/// reach [`emit_interrupted_result`], the ONE writer, instead of a second emitter that could drift.
+///
+/// `counters` is why [`jack_core::RunCounters`] exists: the tallies are read from the agent's own
+/// storage through a shared handle, so the frame reports the numbers actually spent.
+#[derive(Clone)]
+pub(crate) struct StopFrame {
+    session_id: String,
+    format: String,
+    started: Instant,
+    counters: jack_core::RunCounters,
+    seq: Arc<AtomicU64>,
+    herdr_stream: Option<crate::herdr_launch::StreamPublisher>,
+}
+
+impl StopFrame {
+    /// Write the terminal `error`/`interrupted` frame and flush it.
+    ///
+    /// Called only on a path that is about to `process::exit`, so the flush inside [`emit_line`] is
+    /// what makes the frame survive the exit — the process never reaches its ordinary epilogue.
+    ///
+    /// Every count is honest and minimal: `num_turns` is 0 and `usage` is zero because neither the
+    /// backstop nor the peer arm holds a `RunResult` (the turn never returned). That is a
+    /// measurement of the frames written so far, not a guess about the turn — and the frame says
+    /// `subtype: "error"` / `stop_reason: "interrupted"` so a consumer can never read a truncated
+    /// trial as a completed one.
+    fn emit(&self) {
+        if self.format != "stream-json" {
+            return;
+        }
+        let mut seq = self.seq.load(Ordering::Relaxed);
+        emit_interrupted_result(
+            &self.session_id,
+            String::new(),
+            0,
+            RunUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+            graph_counts_of(&self.counters),
+            Some(language_guard_counter_of(&self.counters)),
+            self.started,
+            "error",
+            &mut seq,
+            self.herdr_stream.as_ref(),
+        );
+    }
+}
+
 /// #329: the exit code a STOPPED `-p` run owes, or `None` when it was not stopped from outside.
 /// One place, so Ctrl-C keeps the conventional 130 and an elapsed bound is a plain failure — and
 /// so neither can fall through to the ordinary verdict, which would judge a truncated turn's final
@@ -713,6 +767,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         let cancel = cancel.clone();
         let stopped = stopped.clone();
         let finished = finished.clone();
+        // #621: the frame this arm owes, built BEFORE the move so the bundle is owned by the task.
+        let stop_frame = StopFrame {
+            session_id: prep.session_id.clone(),
+            format: format.to_string(),
+            started,
+            counters: prep.agent.run_counters(),
+            seq: stream_seq.clone(),
+            herdr_stream: herdr_stream.cloned(),
+        };
         tokio::spawn(async move {
             cancel.cancelled().await;
             tokio::time::sleep(STOP_TEARDOWN_DEADLINE).await;
@@ -724,10 +787,14 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // Name the stop first — an exit code alone leaves a driven caller guessing which of the
             // two stops fired.
             //
-            // #621: no terminal frame is written from HERE. Reaching this arm means the transport
-            // never reached a cancellation boundary, so the loop never returned a `RunResult` and
-            // there is no honest count to report; the frame is written on the returned path above
-            // instead. This is the residue #621 does not close.
+            // #621: this arm DOES write the terminal frame now. Reaching here means the transport
+            // never reached a cancellation boundary, so no `RunResult` exists — `num_turns` is 0 and
+            // `usage` is zero, which is the honest measurement of what the run got through rather
+            // than a guess. The frame says `error`/`interrupted`, so a consumer can never read this
+            // truncated trial as a completed one. Writing it is the whole point: before, a wedged
+            // transport produced an exit code and a stderr line, and the trial's log ended with
+            // whatever the stream observer had managed — no `result`, therefore no `graph_counts`.
+            stop_frame.emit();
             let code = match stopped.get().copied() {
                 Some(Stopped::Sigint) => {
                     eprintln!("error: interrupted; the run did not stop within {STOP_TEARDOWN_DEADLINE:?}");
@@ -1223,6 +1290,48 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // lands), so it hands the body over here and the loop folds it in before the next turn.
     let peer_inbox: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
+    let permission = permission_mode.unwrap_or("default").to_string();
+    let mut seq: u64 = 0;
+
+    // #621: the held path now streams, exactly as `-p` does (#605). The TB adapter drives the
+    // binary in THIS mode (`--input-format stream-json`, see `bench/tbench2-adapter/jack_agent.py`),
+    // so every timed-out trial ran `run_held`: it wired no observer and wrote the entire frame
+    // group from one `emit_turn` call after the turn returned, so a trial killed mid-turn left a
+    // log holding nothing but startup stderr — not even the `system`/`init` preamble.
+    //
+    // The preamble is written HERE, before the inbox binds and before the first stdin frame is
+    // awaited, so a session killed in the startup window still names itself. It is the FIRST
+    // turn's preamble: the per-turn group (one `init` leading each turn) is preserved below by
+    // emitting one at the start of every SUBSEQUENT turn, never a second one for this turn.
+    let stream_seq = Arc::new(AtomicU64::new(0));
+    let stream_observer = {
+        let mut init = build_init(&prep, &permission);
+        init.uuid = next_event_id(&mut seq);
+        stream_seq.store(seq, Ordering::Relaxed);
+        if let Ok(line) = stream_json::system_init(&init) {
+            emit_line(&line);
+            publish(&line, herdr_stream);
+        }
+        StreamJsonObserver::new(stream_seq.clone(), prep.session_id.clone(), prep.model.clone())
+    };
+    // #621: the counters the terminal frame reports, read through a handle so the session's signal
+    // thread can write that same frame without borrowing `prep` (which it cannot do from its task).
+    let run_counters = prep.agent.run_counters();
+    // Set once the session-start preamble above has been consumed by a turn, so every LATER turn
+    // opens its own group.
+    let mut preamble_written = false;
+    // #621: the terminal frame the SIGTERM/SIGINT arm owes. Built HERE, from values, so
+    // `spawn_peer_cleanup` can write the same frame `run_turn`'s emitter writes without a second
+    // implementation — the held arm outlives every borrow of `prep`.
+    let stop_frame = StopFrame {
+        session_id: prep.session_id.clone(),
+        format: format.to_string(),
+        started: Instant::now(),
+        counters: run_counters.clone(),
+        seq: stream_seq.clone(),
+        herdr_stream: herdr_stream.cloned(),
+    };
+
     // #329: arm the signal cleanup BEFORE the inbox exists. The arm needs only the two paths
     // (`SessionPeer::paths`), not a bound socket, and ordering it first is what makes the gate
     // race-free: "the socket path exists" must imply "the process has an armed owner that
@@ -1230,7 +1339,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // `sage_node` re-raise path — the process then died of SIGINT and left the socket + its
     // discovery entry behind (measured: p6809 `feature-live-transport` 105609, wait status 2).
     let peer = crate::peer::SessionPeer::paths(&prep.config_home, messaging_socket_path);
-    spawn_peer_cleanup(peer.clone());
+    spawn_peer_cleanup(peer.clone(), Some(stop_frame));
     // `bind` consumes this same value: the identity of the socket it creates lands in the cell the
     // armed cleanup clone shares (#340), so the #329 guarantee survives.
     let peer_turn_inbox = peer_inbox.clone();
@@ -1299,9 +1408,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
     jack_core::ensure_agent_types_reminder_with(&mut messages, &plugin_agents);
 
-    let permission = permission_mode.unwrap_or("default").to_string();
     let stdin = std::io::stdin();
-    let mut seq: u64 = 0;
     // #306: set when a turn's background relay was abandoned (opt-in bound fired, or the relay turn
     // failed). The run must then end non-zero: exiting 0 would claim a report was delivered when
     // it was not.
@@ -1367,10 +1474,39 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
         // #531: one held turn reports working now and idle when this iteration ends.
         let _herdr_turn = herdr.map(|state| state.turn());
-        match prep.agent.run(messages).await {
+        // #621: the pinned per-turn group is `system/init` → frames → `result`. The first turn's
+        // `init` is the session preamble already written before this loop started; every turn after
+        // it opens its own group here, so a two-turn session still emits exactly one `init` per
+        // turn (`crates/jack-cli/tests/held_session.rs` pins that count).
+        if preamble_written {
+            let mut init = build_init(&prep, &permission);
+            init.uuid = next_event_id(&mut seq);
+            // Publish the advanced id BEFORE the observer writes anything: `next_event_id` bumped
+            // `seq`, and the observer mints from the shared counter. Without this store the
+            // observer would re-issue the id this `init` just consumed (a duplicate event id on
+            // the wire), because the two would be counting from different values.
+            stream_seq.store(seq, Ordering::Relaxed);
+            if let Ok(line) = stream_json::system_init(&init) {
+                emit_line(&line);
+                publish(&line, herdr_stream);
+            }
+        }
+        preamble_written = true;
+        // #621: the same tee `-p` uses (#605) — the stream emitter alongside the lifecycle-hook
+        // adapter, so `text_done`/`tool_call` frames are written WHILE the turn runs. The held
+        // surface had no observer at all, which is why a killed session's log was empty.
+        //
+        // No hook adapter is armed on this surface (the held path never built one), so the
+        // observer is passed directly rather than teed.
+        match prep
+            .agent
+            .run_with(messages, Some(&stream_observer))
+            .await
+        {
             Ok(result) => {
-                // #306: settle this turn's background work before the next stdin turn. No observer
-                // on this surface, so relay turns run without one too.
+                // #306: settle this turn's background work before the next stdin turn. The stream
+                // observer is not reused for a relay turn (a relay is not the turn the caller asked
+                // for, and its frames would arrive after this turn's `result`).
                 let (result, abandoned) = relay_background(&prep, result, None).await;
                 // #232: persist the turn BEFORE the file-history scan. The external scan runs a
                 // synchronous `git` subprocess; keeping it off the session-write path means a slow
@@ -1407,11 +1543,18 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // starts only on the next stdin frame. A reply promising to continue once something
                 // lands strands the driver exactly as it does in `-p`.
                 note_promised_resume(&final_text, "this held turn is ending", true);
-                emit_turn(
+                // #621: `emit_result`, NOT `emit_turn`: the group's `init` and its streaming
+                // frames were already written above, and `emit_turn` would write a SECOND `init`
+                // for this turn. The frame group stays `init` → streamed frames → `result`.
+                //
+                // The seq is seeded from the shared observer counter so event ids stay monotonic
+                // across the frames already on the wire and this terminal one — the same rule the
+                // `-p` path follows.
+                seq = stream_seq.load(Ordering::Relaxed);
+                emit_result(
                     &prep,
                     &result,
                     &final_text,
-                    &permission,
                     started.elapsed().as_millis() as u64,
                     // The held loop carries no verdict of its own (#96); its terminal record keeps
                     // the observed success shape.
@@ -1419,6 +1562,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &mut seq,
                     herdr_stream,
                 );
+                stream_seq.store(seq, Ordering::Relaxed);
                 messages = result.messages;
                 if abandoned {
                     relay_abandoned = true;
@@ -1478,7 +1622,7 @@ pub(crate) fn drain_peer_messages(inbox: &std::sync::Mutex<Vec<String>>) -> Vec<
 /// so without [`crate::sage_node::yield_termination_to_peer`] both owners act and the watcher's
 /// re-raise races this exit.
 #[cfg(unix)]
-pub(crate) fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
+pub(crate) fn spawn_peer_cleanup(peer: crate::peer::SessionPeer, stop_frame: Option<StopFrame>) {
     use tokio::signal::unix::{signal, SignalKind};
     let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
         return;
@@ -1537,13 +1681,20 @@ pub(crate) fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
             .await;
         };
         let code = teardown_window(teardown, second_signal, SIGNAL_TEARDOWN_DEADLINE, code).await;
+        // #621: the held session's terminal `result` frame, written AFTER the teardown (so it is
+        // the last line the trial's log carries) and BEFORE `process::exit` (which skips the
+        // ordinary epilogue, so nothing else would write it). `None` on the interactive path, which
+        // has no stream to report on.
+        if let Some(stop_frame) = stop_frame {
+            stop_frame.emit();
+        }
         std::process::exit(code);
     });
 }
 
 /// Non-unix builds have no `SIGTERM`; the socket lifecycle is unix-only (`m6-peer-gate.md` §6).
 #[cfg(not(unix))]
-pub(crate) fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer) {}
+pub(crate) fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer, _stop_frame: Option<StopFrame>) {}
 
 /// How long a terminating signal's teardown may run before the process exits anyway (#329).
 ///
@@ -2985,7 +3136,7 @@ impl jack_core::TurnObserver for TeeObserver<'_> {
 
 /// Build the `system`/`init` preamble for this session.
 ///
-/// Split out of [`emit_turn`] for #605: the preamble must be written *before* the turn loop runs,
+/// Split out of the turn emitter for #605: the preamble must be written *before* the turn loop runs,
 /// so a run killed at a harness timeout still names the session, its model and its tool table.
 /// (Before, it was printed after the loop returned, which is why a killed trial's log held only
 /// startup warnings.)
@@ -3015,7 +3166,7 @@ fn build_init(prep: &Prepared, permission_mode: &str) -> SessionInit {
 
 /// Emit the terminal `result` frame for one turn.
 ///
-/// The second half of the former [`emit_turn`]; split for #605 so the streaming `-p` observer can
+/// The second half of the former turn emitter; split for #605 so the streaming `-p` observer can
 /// emit frames DURING the turn and this closes the run at its end.
 #[allow(clippy::too_many_arguments)]
 fn emit_result(
@@ -3123,19 +3274,65 @@ fn emit_stopped_result(
             String::new(),
         ),
     };
-    let terminal = ResultEvent::from_run(
-        prep.session_id.clone(),
+    // The shape itself lives in [`emit_interrupted_result`]: the signal threads that owe this same
+    // frame have no `Prepared` to borrow, so the ONE writer takes values. Resolving the facts here
+    // and handing them over keeps this call site unchanged in meaning.
+    emit_interrupted_result(
+        &prep.session_id,
+        text,
+        num_turns,
+        usage,
+        graph_counts(prep),
+        Some(language_guard_counter(prep)),
+        started,
+        terminal_subtype,
+        &mut seq,
+        herdr_stream,
+    );
+}
+
+/// #621: the one terminal-frame writer for a run stopped from OUTSIDE.
+///
+/// [`emit_stopped_result`] resolves its facts from a returned `RunResult` plus a borrowed
+/// `Prepared`. The two signal threads that also owe this frame — the held session's
+/// [`spawn_peer_cleanup`] arm, and [`run_turn`]'s bounded backstop — cannot borrow a `Prepared`:
+/// they run on their own task and end the process. They hand the facts over as values and land
+/// here, so the `error`/`interrupted` shape, the `graph_counts` attachment and the format gate
+/// have exactly ONE implementation rather than a second emitter that can drift from this one.
+///
+/// `guard` is an `Option` on purpose: a thread with no borrow of the agent cannot read the
+/// reply-language counter, and an absent measurement must stay ABSENT rather than become a
+/// fabricated zero. `language_guard` is `skip_serializing_if`-gated precisely so a consumer can
+/// tell "measured zero" from "not measured" — #612's whole lesson is that mixing those two claims
+/// is what made a timed-out trial undiagnosable.
+#[allow(clippy::too_many_arguments)]
+fn emit_interrupted_result(
+    session_id: &str,
+    text: String,
+    num_turns: u32,
+    usage: RunUsage,
+    graph: stream_json::GraphCounts,
+    guard: Option<serde_json::Value>,
+    started: Instant,
+    terminal_subtype: &str,
+    seq: &mut u64,
+    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
+) {
+    let mut terminal = ResultEvent::from_run(
+        session_id.to_string(),
         text,
         StopReason::Interrupted,
         num_turns,
         started.elapsed().as_millis() as u64,
         usage,
-        next_event_id(&mut seq),
+        next_event_id(seq),
     )
     .with_subtype(terminal_subtype)
-    .with_language_guard(language_guard_counter(prep))
     // The point of the ticket: the summary is present on a killed run too, `0`/`0` included.
-    .with_graph_counts(graph_counts(prep));
+    .with_graph_counts(graph);
+    if let Some(guard) = guard {
+        terminal = terminal.with_language_guard(guard);
+    }
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
@@ -3213,52 +3410,6 @@ fn emit_hook_refusal(
     }
 }
 
-/// Emit one turn's `stream-json` frame group: `system`/`init`, `assistant`, `result` (the
-/// observed order; the `system`/`init` preamble leads every turn).
-///
-/// Shared by the held session (#96) and the plain `-p` path (#529) so the vocabulary has ONE
-/// emitter. `terminal_subtype` is `"success"` for an answer and `"error"` for a turn that is not
-/// one (`TurnVerdict`, #193); the frame shape itself is unchanged.
-#[allow(clippy::too_many_arguments)]
-fn emit_turn(
-    prep: &Prepared,
-    result: &RunResult,
-    final_text: &str,
-    permission_mode: &str,
-    duration_ms: u64,
-    terminal_subtype: &str,
-    seq: &mut u64,
-    herdr_stream: Option<&crate::herdr_launch::StreamPublisher>,
-) {
-    let mut init = build_init(prep, permission_mode);
-    init.uuid = next_event_id(seq);
-    if let Ok(line) = stream_json::system_init(&init) {
-        emit_line(&line);
-        publish(&line, herdr_stream);
-    }
-
-    let assistant = AssistantEvent::text(
-        final_text.to_string(),
-        prep.model.clone(),
-        prep.session_id.clone(),
-        next_event_id(seq),
-    );
-    if let Ok(line) = serde_json::to_string(&assistant) {
-        emit_line(&line);
-        publish(&line, herdr_stream);
-    }
-
-    emit_result(
-        prep,
-        result,
-        final_text,
-        duration_ms,
-        terminal_subtype,
-        seq,
-        herdr_stream,
-    );
-}
-
 /// #515: the reply-language guard's counter, as the result frame carries it.
 ///
 /// Always an object: `checked` is the denominator and may legitimately be 0 (a session with no
@@ -3266,7 +3417,15 @@ fn emit_turn(
 /// from an absent field. `drift_rate` is `null` until something was checked — a fabricated `0%`
 /// would read as proof the guard works when nothing was ever guarded.
 fn language_guard_counter(prep: &Prepared) -> serde_json::Value {
-    let stats = prep.agent.language_stats();
+    language_guard_counter_of(&prep.agent.run_counters())
+}
+
+/// #621: the same counter, built from a [`jack_core::RunCounters`] handle.
+///
+/// Split out so the signal threads — which hold a handle rather than a `Prepared` — report the
+/// identical object. One shape, two readers.
+fn language_guard_counter_of(counters: &jack_core::RunCounters) -> serde_json::Value {
+    let stats = counters.language_stats();
     serde_json::json!({
         "checked": stats.checked,
         // The drift RATE's own denominator: turns Hunch actually ruled on. The free same-script
@@ -3287,7 +3446,13 @@ fn language_guard_counter(prep: &Prepared) -> serde_json::Value {
 /// of the stream. `worker_runs` is `0` on the default single-worker path, which runs no pool: that
 /// is the honest answer, not a missing measurement.
 fn graph_counts(prep: &Prepared) -> stream_json::GraphCounts {
-    let (planner_inferences, worker_runs) = prep.agent.graph_counts();
+    graph_counts_of(&prep.agent.run_counters())
+}
+
+/// #621: the same summary, from a [`jack_core::RunCounters`] handle — see
+/// [`language_guard_counter_of`].
+fn graph_counts_of(counters: &jack_core::RunCounters) -> stream_json::GraphCounts {
+    let (planner_inferences, worker_runs) = counters.graph_counts();
     stream_json::GraphCounts::new(planner_inferences, worker_runs)
 }
 
@@ -3686,7 +3851,7 @@ impl ToolRunner for McpRunner {
 /// zero content blocks carries `"error"` (and a `reason`), so an empty assistant message can never
 /// be reported as a success in `--output-format json`.
 ///
-/// #529: this is the `json`/`text` emitter only. `stream-json` runs go through [`emit_turn`], the
+/// #529: this is the `json`/`text` emitter only. `stream-json` runs go through [`emit_result`], the
 /// one emitter for the documented frame group; this function no longer collapses a stream to one
 /// record.
 fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict) {

@@ -1827,7 +1827,8 @@ pub async fn run_interactive(
     // #329: arm the signal cleanup BEFORE the inbox exists, exactly as the held path does — a
     // socket a peer can see must already have an armed owner that unlinks it.
     let peer = crate::peer::SessionPeer::paths(&config_home, messaging_socket_path);
-    crate::turn::spawn_peer_cleanup(peer.clone());
+    // #621: the interactive surface writes no `stream-json`, so it owes no terminal frame — `None`.
+    crate::turn::spawn_peer_cleanup(peer.clone(), None);
     let peer_queue = Arc::clone(&peer_inbox);
     let bound = peer.bind(
         &config_home,
