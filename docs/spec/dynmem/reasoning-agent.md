@@ -1,0 +1,1496 @@
+# Spec: The built-in reasoning agent (#640) — memory-supplied PREFER/AVOID directives at a choice
+
+**Area:** `area::dynmem` (with `area::core`, `area::sage`) · **Issue:** #640 · **Status:** SPEC — no
+part of this is implemented. Every code claim is a **tree-read of Jack's own tree** at the anchor below;
+every behavioural claim is from the research record pasted on #640 (notes 33588, 33586, 33592, 33593,
+33594, 33595, 33599, 33603). Nothing here has been measured in Jack.
+**Register:** design specification + tree-read. **No reference prototype was read, run, cloned or
+searched for** (clean-room, §13); the record's prompts and behaviour are cited from note 33588, which
+was pasted onto the issue deliberately as the intended source.
+**Anchor:** `origin/main` = `eaf8825f4` (2026-11-20). Every `path:line` in this page was verified with
+`git show origin/main:<path> | sed -n '<line>p'` against that blob; §14 lists what each one returned.
+**Parent:** #609 (graph single switch / dynamic worker sizing). **Blocked on:** nothing. An earlier
+draft said v1 was blocked on the subtask-kind list; M2 shows it is not, because v1's kinds are the
+already-closed, code-owned members of each alternative set (§3.2). The PARTS six-kind list is still
+filed separately for jack-core, and it is needed only by the **unarmed** PARTS domain (§11.1).
+
+> This page specifies a **component of the harness**, not a memory feature and not a planner tweak. It
+> sits between "the actuator must choose" and the actuator's next call, and it does the reasoning the
+> main model would otherwise do in its hidden thinking, so that model can run with thinking off.
+>
+> Three things are kept apart throughout: what the **research measured** (and on what), what Jack's
+> **tree actually contains** today, and what is **unproven**. Anything the record does not cover is
+> labelled `[belief]` and is a decision this page makes, not a finding it reports.
+
+---
+
+## 1. What this is, and what it is not
+
+**It is** a reasoning agent built into Jack: a harness component that the **harness** invokes at a
+choice point. It is made of recall from the store (the agent's own lived experience), a handful of
+short thinking-off sub-calls (one directive per recalled lesson), and code (kind check, precedence,
+removal, trial, adoption). It has no hidden chain of thought: its "thinking" **is** that loop, which is
+why it is inspectable and why it can run on small fast calls.
+
+**It is not:**
+- a plugin, a tool the model may choose to call, or a sub-agent the model spawns — the model never has
+  to decide to reason;
+- a feature that recalls facts into the prompt — it emits a *narrowed option list* and a few *standing
+  one-line directives* and nothing else reaches the worker;
+- a generate-and-judge loop — that variant was tested and lost (§1). Do not reintroduce it.
+
+**Its two jobs** are one component:
+
+| job | when | thinking | output |
+|---|---|---|---|
+| **Directive** | at a choice, before the actuator's next call | **off** | a narrowed option list + ≤4 standing one-line directives |
+| **Reflection / rewrite** | after a task ends FAILED | **on** (the one place) | a candidate lesson generation, tried then adopted or rejected |
+
+---
+
+## 2. Place in the loop: inputs and outputs
+
+### 2.1 Where it is called
+
+```
+loop turn ──► code computes the choice point for a DOMAIN (§2.4)
+              │
+              ├─ no choice in that domain (see §2.3) ──────► nothing happens (zero calls)
+              │
+              ▼
+          REASONING AGENT  ── options in, pick out ──►  the short decision call (§9.2)
+              │                                            or code, when code can decide (§7.4)
+              └─ trace: one journal event per choice (§10)
+```
+
+**Today nothing is armed**, and the planner split is **not** the armed point — an earlier draft of this
+page said it was, and that was wrong (M8). The armed v1 domains are the **code-created alternative
+sets** (§11.1): recovery ladder, stagnation, done-or-continue, agent type. The planner split keeps
+today's behaviour and is only the surface the (unarmed) PARTS domain would attach to; it is
+`apply_planner_split` (`crates/jack-core/src/agent.rs:5278`), which pushes the planner's prose steer
+onto the meta-`User` channel at `:5301-5305`, and arming it stays behind `JACK_REASONING_AGENT_PARTS`
+(§13.1).
+
+### 2.2 The interface
+
+**Input — the task state and the options.** This is the one shape the component may see, and it is
+exactly what the maze reproduction's `options` reply supplies (note 33595: "The `options` reply IS the
+task-state + options interface the spec must define"):
+
+```
+Choice {
+  domain:    DomainSpec                            // §2.4 — kinds, wording, bounds for THIS choice
+  goal:      { id, summary }                       // the acceptance criteria, code-rendered
+  known:     state facts code has proved          // observations/artifacts, not prose
+  options:   [ Option { label, kind, description, match_text, relation, group } ]  // ≤ 6, labels A–F
+  completing: Option?                             // code-PROVED completion only (§7.4.1)
+}
+```
+
+**Output:**
+
+```
+Verdict {
+  removed:    [label],           // only among ALTERNATIVE siblings, only while another remains
+  directives: [ { label, verb: Prefer|Avoid, reason, lesson_id } ],   // ≤ 4, one line each
+  pick:       label | None,      // who picked is stated by `source` (§9.2)
+  source:     Code(Completed|LastRemaining) | DecisionCall | DomainDefault,
+  abstained:  bool, reason,
+}
+```
+
+**Who picks is explicit, because it was ambiguous (M8).** Tested behaviour is that the **short
+thinking-off decision call** makes the pick (§9.2), seeing the known state, the remaining options and
+the standing directives. `source` records which actor actually produced the pick, so the trace can tell
+"the agent decided" from "code did" without inference. `source: Code(..)` is used only on the two paths
+where code decides by rule (§7.4.1 completing option, §7.4.4 one option left); `DomainDefault` is the
+domain's declared fallback (§2.4) for a domain that arms no decision call at all.
+
+`abstained: true` means the choice is handed to today's path unchanged: nothing removed, nothing
+emitted (§8.3).
+
+### 2.3 "Choice", "open option", and what the agent is not consulted on
+
+Defined once, here, for every use in this repo (note 33599):
+
+- **Open option** — an open subtask with no unmet dependency that can be started now.
+- **Choice** — two or more open options **that are ALTERNATIVE siblings of the same group** (§3.4):
+  selecting one of them forecloses the others. A set of PARTS is **not** a choice, however many
+  rows it has, because every part must be done regardless of order.
+- **"A queue is not a choice."** This rule **stands unchanged**, and this page does **not** replace
+  it. It is in code at `crates/jack-core/src/planner.rs:29` and cites **#611 note 33216**, which
+  measured the failure it fixed: **13–45 planner inferences per task** spent ordering work that was
+  one row in progress plus a queue. The frontier predicate that implements it is `>1 ready`
+  **or** `stalled > 0` (`planner.rs:562-563`, `branches()`), pinned by
+  `crates/jack-cli/tests/planner_split_611.rs:410`
+  (`a_multi_step_linear_task_spends_no_planner_turn`), which asserts **zero** planner inferences on
+  a four-row serial task.
+- **Consulted only where the relation is ALTERNATIVE — not at a PART frontier unless the PARTS switch
+  is on.** The agent is invoked at a choice as defined above — alternatives in one group. This
+  deliberately **narrows** an earlier draft of this section, which said "consulted at every choice
+  (two or more open options)" and would have re-opened the measured 13–45-inference regression above
+  for work that has no alternatives to rank. v1 arms the code-created ALTERNATIVE sets only (§11.1).
+  PARTS ranking **is** specified (§3.4: PREFER = *first*, AVOID = *later*, nothing removed), so the
+  agent **is** consulted at a PART frontier when `JACK_REASONING_AGENT_PARTS` is switched **on** — but
+  that switch is **off by default**, because PARTS ranking is unmeasured and would otherwise confound
+  the A/B. "Not consulted" therefore means **not in v1's armed configuration**, not "unsupported".
+
+So the two predicates stay different, and the difference is now principled rather than asserted:
+the **planner** fires on a branch **or** a stall, because a stalled subtask needs re-planning; the
+**reasoning agent** fires only where alternatives compete, because that is the only shape the
+evidence covers.
+
+The pre-filter (§7.2) is what makes even that affordable: with no lesson whose declared kind is on
+the table, the agent makes **zero calls** and is a no-op.
+
+### 2.4 The choice DOMAIN — the parameterisation that makes this one mechanism (M1)
+
+An earlier draft of this page had **one global list of six kinds, one set of prompt words, one match
+text and one set of bounds**. That was wrong, and the review was right to block on it (M1): it would
+have forced the maze reproduction to special-case its own four kinds, and it would have made v1's own
+choice points unlearnable (M2). The correction is structural, and it is the whole shape of the page:
+
+> **A choice domain is the closed set of parameters that describe one kind of choice.** Every choice
+> belongs to exactly one domain, and the agent is the same code for all of them. The maze is a domain.
+> Each of Jack's code-created alternative sets is a domain.
+
+```
+DomainSpec {
+  id:              "maze" | "recovery" | "stagnation" | "done-or-continue" | "agent-type" | "parts"
+  kinds:           [Kind]                    // CLOSED list for this domain, code-owned
+  prompts:         { directive, decision, rewrite }   // three COMPLETE prompt strings per domain (§9)
+  match_text:      <how an option's match string is derived>   // supplied by the producer (§7.5)
+  outcome_rank:    [Outcome]                 // best → worst, for trial/adoption (§9.5)
+  bounds:          { choices: ChoiceBound, tokens: TokenBound, latency: LatencyBound }  // §8
+  completing_kind: Kind?                     // code-provable completion, else None (§7.4.1, S1)
+  decides:         DecisionCall | DomainDefault        // who picks (§9.2, M8)
+  when_no_directive: DecisionCall | TodaysPath         // §8.1, N1
+  adoptions_per_phase: N | Unlimited         // adopted generations per scope per phase (§6.3, S3)
+  end_of_phase_revert: bool                  // revert to best at a phase boundary (§6.3, S3)
+}
+```
+
+**Why this is not cosmetic.** Each parameter is a place where the tested behaviour and a Jack
+alternative genuinely differ, and hard-coding either one silently changes the other:
+
+| parameter | the maze's value | v1's value (a Jack alternative set) | consequence of hard-coding one |
+|---|---|---|---|
+| `kinds` | `unexplored / one-way / beacon / goal` | **the members**: `retry / narrow / change-approach / stop`, … (§3.2) | the maze cannot run without special-casing; v1's members collapse into one kind and no lesson can tell them apart (M2) |
+| `prompts` | maze wording, verbatim | Jack wording, same structure | the reproduction stops being faithful to the frozen run |
+| `match_text` | `"an option leads " + <what is sensed>` | the code-known **situation** (§7.5) | lessons can only be unconditional (M3) |
+| `outcome_rank` | completed > out of budget > stuck | completed > out of budget > stalled-out > stuck | adoption compares on the wrong axis |
+| `bounds` | **unlimited** choices, no latency budget | capped (§8) | capping the maze makes the reproduction exceed the reference's own choice count (M5) |
+| `completing_kind` | `goal` (the exit tile) | **None** for done-or-continue (S1) | "declare done" becomes exempt from AVOID and blocks the most valuable lesson |
+| `decides` | the short decision call | the short decision call | handing directives to a free-form call is the "paste into the prompt" variant that lost (M8) |
+| `when_no_directive` | **the short decision call, with `(none)` as the instructions** | **today's path** | the maze loses its control arm and its before-training check becomes meaningless; Jack's on-arm would replace a code decision for a reason that is not the lessons (N1) |
+| `adoptions_per_phase` | **`Unlimited`** | `ADOPTIONS_PER_PHASE = 3` (§6.3) | capping the maze would stop the reproduction before the reference's own rewrite count (S3) |
+| `end_of_phase_revert` | **`false`** — no end-of-phase revert | `true` — one revert at a phase boundary (§6.3) | a revert the frozen run never performed changes which generation is live when the maze is scored (S3) |
+
+**And the thing that makes it one mechanism rather than a table:** `kinds`, `prompts`, `match_text`,
+`outcome_rank`, `bounds`, `completing_kind`, `decides`, `when_no_directive`, `adoptions_per_phase` and
+`end_of_phase_revert` are **all domain parameters**, and every one of them is supplied by the *producer*
+of the choice — the maze environment, or the code that raises the alternative set. The agent validates,
+matches, removes, decides and traces against whatever the domain declares. Nothing in the agent's logic
+is maze-specific or Jack-specific.
+
+**Consequence for lesson scope, which M2 also caught:** lessons are scoped per
+`(project, role, **domain**)`, not per `(project, role)`. Sharing one set of 8 lessons across a
+recovery ladder and a done-or-continue choice would be sharing lessons across two unrelated kinds of
+decision — the kinds would not even be from the same closed list. Scope becomes
+`(project, role, domain)` in §6.1, and the storage path carries it (§6.2).
+
+---
+
+## 3. Point 1 — the closed list of kinds, and how code assigns one
+
+### 3.1 Why kinds are needed at all — and what v1 is actually blocked on (M1, M2)
+
+The maze's four kinds (`unexplored | one-way | beacon | goal`) were supplied by the environment. Jack's
+free-form subtasks have **no declared kind today** — the tree-read confirms it. A subtask node carries
+`priority`, `content` and `active_form` (`crates/jack-tools/src/todo.rs:123-125`) inside a free-form
+`fields` map, and that is all. Note 33588's own table row C says this is *missing: subtasks have no
+declared kind*.
+
+Kinds are needed because **every safety rule in §7.3 resolves a directive against a closed list** — a
+directive naming an option of the wrong kind is dropped, and that drop is what stopped v4's goal-lesson
+from removing a safe exit. So a choice point cannot be armed unless code can name each option's kind
+against a list the agent also knows.
+
+**An earlier draft concluded from this that the mechanism must not ship until a six-kind list of
+free-form subtask kinds existed, and filed it as a blocker. That was wrong (M2).** The code-created
+alternative sets — the surfaces v1 actually arms (§11.1) — **already have closed, code-owned option
+sets**: the recovery ladder's four rungs, the stagnation pair, done-or-continue's three, one per agent
+type. Those members **are** each domain's kind list (§3.2), so **v1 is not blocked on anything**. The
+six-kind free-form list is still filed as its own small issue for jack-core, and it is needed only by
+the **PARTS** domain, which this page specifies but does not arm (§11.1).
+
+### 3.2 The kinds are per domain — and v1's kinds are the alternative set's MEMBERS (M1, M2)
+
+There is **no global kind list**. Each domain (§2.4) declares its own closed list, and the agent only
+ever reasons about the kinds of the domain it is invoked in. Two lists matter for v1:
+
+**The maze domain** — four kinds, supplied by the environment and used **verbatim**, because the
+reproduction must run the tested wording, not a renamed one:
+
+| kind | what selecting it commits you to |
+|---|---|
+| `unexplored` | obtaining information you do not have: moving where you have not been |
+| `one-way` | a move that cannot be undone; may be the only way out, may be the trap |
+| `beacon` | useful, not the goal: a partial signal toward the goal |
+| `goal` | the productive exit — satisfies the objective outright |
+
+> **This table is DOCUMENTATION ONLY and is never rendered into any prompt.** The glosses in it ("may be
+> the trap", "a partial signal toward the goal") are things the agent **was never told** in the frozen
+> run, and they are exactly the domain hint §9.4 forbids (A.12). What reaches a prompt is the kind
+> **name** only. Any implementation that interpolates this column into a prompt has broken the
+> reproduction and the A.12 test.
+
+**The v1 Jack domains** — the kinds are the **members of the alternative set**, and this is what
+unblocks v1 (M2). An earlier draft gave every member of a set the set's single declared kind; that
+made `retry`, `narrow` and `change-approach` indistinguishable, so no lesson could ever prefer one over
+another and every kind rule was void. The sets are already closed and code-owned, so the members
+**are** the closed list:
+
+| domain | closed kinds (= the members) |
+|---|---|
+| `recovery` | `retry`, `narrow`, `change-approach`, `stop` |
+| `stagnation` | `continue`, `change-approach` |
+| `done-or-continue` | `declare-done`, `continue`, `investigate-more` |
+| `agent-type` | one kind per agent type in `crates/jack-core/src/agents.rs` |
+
+**So v1 is NOT blocked on the six-kind list.** The six-kind list below is needed **only for the PARTS
+domain**, which is specified but unarmed (§11.1). This is a correction to the earlier draft, which
+claimed the whole mechanism was blocked on it (§3.1).
+
+**The PARTS domain** — six kinds, the ones a free-form subtask can be classified into, code-assigned
+from the subtask's own shape (§3.3):
+
+| kind | what selecting it commits you to |
+|---|---|
+| `investigate` | obtaining information you do not have: read, search, probe, run-and-observe |
+| `deliver` | producing an artifact: a create/modify at a path, a commit, a written answer |
+| `verify` | establishing that a criterion holds: a test, a script, an endpoint, a build |
+| `repair` | changing something that already exists and has failed |
+| `configure` | changing the environment or tooling without changing the deliverable |
+| `escalate` | leaving the harness: ask the user, stop, hand off to another agent type |
+
+`repair` is the trap analogue on purpose: it is the kind whose selection most often has an
+irreversible consequence (a fix that breaks the build, a revert that loses work), which is exactly what
+the AVOID rule exists for (§5). **The PARTS domain makes no claim beyond this list being closed and
+code-assigned**; it is unarmed, and its kinds never reach the maze or the alternative sets.
+
+### 3.3 How code assigns a kind — deterministic, never from a model
+
+**For the code-created alternative sets, assignment is trivial and exact:** the code that raises the
+set knows which member each option is, so it writes the member as the kind. No rules, no heuristics, no
+possibility of `null`. This is the whole reason v1 is not blocked (§3.2).
+
+**For the PARTS domain only**, assignment runs once at creation, in code, first match wins:
+
+| # | condition, read from the subtask's own shape | kind | `kind_source` |
+|---|---|---|---|
+| 2 | has an acceptance/criterion reference, or names a command, script, test or endpoint | `verify` | `code-rule:verify` |
+| 3 | names an existing failing thing ("fix", "repair", "revert", "make X pass" where X exists) | `repair` | `code-rule:repair` |
+| 4 | names a write target — a path to create/modify, a commit, "write", "add", "implement" | `deliver` | `code-rule:deliver` |
+| 5 | names an environment/tooling change — install, set a limit, enable a flag, config | `configure` | `code-rule:configure` |
+| 6 | read-only discovery — find, read, search, "check whether", probe | `investigate` | `code-rule:investigate` |
+| 7 | a human or a hand-off — ask, stop, delegate, spawn | `escalate` | `code-rule:escalate` |
+| 8 | none of the above | **no kind** (`null`) | `unassigned` |
+
+Rules 2–7 are ordered, so `"fix the failing acceptance script"` is `verify` (rule 2) not `repair`
+(rule 3): the thing being established outranks the verb. The order is part of the spec because the
+order is the decision, and an implementer who reorders it silently changes what the check means.
+
+**When code cannot assign one, `kind = null`, and the agent abstains for that option.** An option with
+no kind can never match a lesson (a lesson matches **by kind**, §7.2), so it is never removed, never
+ranked, and never receives a directive. That is the safe failure: unknown kind means invisible to the
+agent, which means exactly today's behaviour for that option.
+
+**Never from a model.** Note 33599 proposed "otherwise one constrained classification at creation,
+recorded with its source, and its error rate measured". **v1 refuses that**, deliberately:
+
+- The whole value of the kind check is **independence** — the model that writes the directive must not
+  be the model that assigned the kind, or the check is self-certification and validates nothing
+  (note 33599 states this rule itself).
+- An unmeasured classifier would put a second, unquantified error source on the single field the
+  safety rule depends on. The record's measured failure was exactly a confident model belief removing
+  a safe option (v4: "a goal memory produced AVOID A: beacon tile is not the goal").
+- `code-rule:*` assignment is testable against a fixed corpus with no model in the loop; a classifier
+  is not. Shipping the measurable half first is the whole discipline of this issue.
+
+The classifier is recorded as a **rejected option with a path**: it may be proposed later, and it must
+then arrive with a measured error rate on a held-out corpus before the kind check may consume its
+output.
+
+### 3.4 `relation`: PART vs ALTERNATIVE — the unified model
+
+The operator's ask is ONE graph for task work and reasoning (note 33599). The two graphs differ in one
+thing that matters: the maze frontier is a set of **ALTERNATIVES** (take some; a wrong one can be
+fatal), while Jack's frontier is mostly **PARTS** (all must be done). So the unified model must say
+which each sibling is, and what a directive may do to it:
+
+- **On every subtask:** `kind` (§3.2), a **code-rendered description** in fixed wording (§7.5), and
+  `relation ∈ {part, alternative}` plus, for alternatives, a `group` id. **Default `part`**, which is
+  today's meaning, so an un-annotated graph is unchanged.
+- **State `superseded`** — closed without execution because a sibling alternative succeeded, or the
+  goal was proved. A new `NodeState` variant; today's five are `open, running, blocked, exhausted,
+  done` (`crates/jack-graph/src/lib.rs:143`). The frontier must exclude it exactly as it excludes
+  `done`.
+- **Completion rule:** a goal's parts all `done` → goal done. An alternative group: any one `done` →
+  siblings `superseded`.
+- **What a directive may do depends on the relation** — this is the reconciliation, §5:
+  - among **ALTERNATIVES**: PREFER ranks; a checked AVOID **removes the option for this decision**
+    while another remains.
+  - among **PARTS**: PREFER means *first*, AVOID means *later*. **Nothing is removed**, because a part
+    must be done anyway. For mandatory work this **restores the original first-hand-only rule** without
+    weakening alternatives.
+- **An AVOID is per decision.** The subtask stays open in the graph and is offered again at the next
+  choice. **Lessons never write to the graph** — facts and beliefs are separate stores, and nothing is
+  deleted from the graph on a lesson's say-so.
+- **Code-created alternative sets become ordinary ALTERNATIVE subtasks** with code-assigned kinds at
+  the moment they arise: the recovery ladder (retry / narrow / change approach / stop), stagnation
+  (continue / change), done-or-continue, agent type. These are the closest thing Jack has to the maze —
+  enumerated by code, closed kinds, real consequences — and with them in the graph, "other choice
+  points later" is the same mechanism rather than four integrations (§11).
+
+**Compatibility note (this is what keeps §12 true).** Adding the `NodeState` variant and the `fields`
+entries is additive: an old journal never contains them, so replaying an old journal is unchanged.
+`TodoWrite`'s retirement keeps writing `Done` (`crates/jack-tools/src/todo.rs:151-174`, whose comment
+explains the graph has no removed state) — **it must not be changed to write `superseded`**, because
+that would alter the journal on the flag-off path and break byte-identity. `superseded` is written only
+by code-created alternative sets, which exist only when the flag is on.
+
+---
+
+## 4. Point 2 — the removal rule Jack takes
+
+**Decision: (a) a validated AVOID removes an option while another remains — but only among
+ALTERNATIVE siblings.** Among PARTS nothing is removed; there the original invariant survives intact
+(PREFER = first, AVOID = later).
+
+The alternatives are the ones the record states (§7, note 33586 §2):
+
+- **(a) the tested rule** — a validated AVOID removes an option while another remains.
+- **(b) the stricter original** — only a first-hand observed bad outcome may remove an option;
+  generalised rules may only rank.
+
+**Why (a), stated against (b):**
+
+1. **(a) is the rule that was scored.** It produced the result — 339/360 vs 255/360, and at size 13,
+   110/120 vs 58/120 (§4.7). (a) was introduced *because* (b)'s weaker form failed: with PREFER and
+   AVOID side by side the model picked the avoided option and got stuck (v2). The measurable gain is
+   specifically in avoiding irreversible mistakes: at size 13 the control ended stuck on a trap 57/120,
+   memory 4/120, and routes on mazes **both** solved were *not* shorter. Ranking alone cannot express
+   "this option is fatal" where the consequence is irreversible — a ranked list still lets the actuator
+   walk into the trap, and a thinking-off actuator demonstrably does.
+2. **(b) is untested, and the reason it is untested is that it was never needed.** In the maze the
+   danger was first-hand: the agent had already fallen into the trap on a training maze. So (b) is not
+   a safer measured thing — it is an unmeasured thing whose safety is asserted.
+3. **The risk (b) protects against is bounded by rules already in the required list.** A confident
+   generalised belief making the solution unreachable is exactly what these five prevent: the kind
+   check (A.11/#9), at least one declared kind (A.2's "do not copy"), the AVOID-needs-an-alternative
+   check (v5a), never the last option, and per-decision-only scope (the option returns next choice).
+   Add to those: the completing option is **exempt from AVOID** (note 33599 row 5), so the one option
+   that would finish the task can never be the one a belief removes.
+4. **The strict rule is not discarded — it is applied where it is right.** Note 33599's split does the
+   reconciliation: for mandatory work (PARTS) nothing is removed. "Only first-hand evidence removes"
+   governs exactly the case where the invariant was designed — a false belief must never make required
+   work vanish.
+
+**This is a deliberate choice, and the record says so** (§7: "a deliberate choice to revisit, not an
+oversight"). To make revisiting possible, every removal is a trace event carrying the lesson id that
+caused it and the option's kind (§10), so the A/B can price the risk and a later switch to (b) is a
+rule change with data behind it.
+
+---
+
+## 5. Point 3 — the code-visible FAILED signals, mapped to existing Jack mechanisms
+
+Lessons are written **only after a FAILED task, never after a clean success** (§4.3: success-only
+lessons collapsed into one platitude; the study that wrote only from successes ended *below* both
+no-learning baselines). So the trigger is the important half of the mechanism. Each item below is a
+signal **code can see in Jack today** — the tree-read locations are in §14.
+
+### 5.1 The list — task-END failures trigger the rewrite; mid-task events are evidence it sees (S2)
+
+An earlier draft listed six signals as if all six triggered a rewrite. That mixed two different things
+(S2), and the split matters: **one rewrite happens per task, at task END, triggered by the task's final
+outcome.** F5 and F6 are **events shown to that rewrite**, not extra triggers.
+
+**Triggers — the task's final outcome is a wall (F1–F4):**
+
+| # | signal | Jack surface (verified) | why it is a wall |
+|---|---|---|---|
+| F1 | **turn-end verification blocked** | `TurnOutcome::StopGatePrevented`, `crates/jack-core/src/stop.rs:33` — the gate blocked twice, the turn is not verified | the work was claimed done and was not |
+| F2 | **a criterion's evidence was rejected** | `Unverified` — `crates/jack-core/src/verify.rs:934`, variants `NoEvidence:936`, `Missing:942`, `Failed:949`, `Stale:958`, `NotEvidence:968`, `AcceptanceGap:989` | names *which* criterion and *why* — the best sentence a rewrite can get |
+| F3 | **out of budget** | `TurnOutcome::BudgetExhausted` `stop.rs:37`; `ChildBound(Bound)` `stop.rs:44`; `MaxTurns` `stop.rs:22` | spent the allowance without finishing |
+| F4 | **the reply was unusable twice** | `TurnOutcome::Degenerate(DegenerateClass)` `stop.rs:50`; the six classes at `crates/jack-core/src/degenerate.rs:34` (`WrongLanguage, RepetitionLoop, StraySpecialTokens, CutOff, InvalidToolCall, Empty`) | the approach produced output the harness had to throw away |
+
+**Events, not triggers — what the rewrite is SHOWN (F5–F6):**
+
+| # | event | Jack surface (verified) | why it is evidence rather than a trigger |
+|---|---|---|---|
+| F5 | **a graph row was exhausted** | `NodeState::Exhausted` (`crates/jack-graph/src/lib.rs:143`), the hard-failure class — retry class `Failure` at `crates/jack-graph/src/claims.rs:420` | a hard tool failure the run *routed around*; the task may still succeed, so on its own it is a wall it survived |
+| F6 | **stagnation** | `Stagnation` `crates/jack-core/src/planner.rs:651`, `STAGNATION_REPEATS = 3` `planner.rs:72`; `budget_pressure()` `planner.rs:390` with `BUDGET_FIRE_FRACTION = 2/3` `planner.rs:380` | no progress — a cost, and often the *precursor* of F3; a run can stagnate and still finish |
+
+Why the split is not pedantry: triggering a rewrite on F5/F6 would fire on tasks that **succeeded**,
+which is the "wasteful" trigger (§5.3) arriving through the back door and the exact churn the v4
+failure recorded. It is also what S3 protects against — about half the benchmark trials end on the time
+limit, so a per-event rewrite would fire on nearly every task.
+
+### 5.2 What is deliberately NOT a signal
+
+- **`Aborted`** (`stop.rs:28`) — the user interrupted. It must never teach a lesson: the cause is the
+  user's, not the task's, and teaching from it is how a system learns to avoid doing what it was
+  asked.
+- **`NodeState::Blocked`** (`lib.rs:143`, a *transient* model/provider failure, retried) — a retry is
+  not a dead end; a lesson written from it would encode a network hiccup as a property of the task.
+- **`UNAVAILABLE_MARKER`** — `crates/jack-core/src/verify.rs:2418`, the no-judge case, formatted into
+  the operator-facing reason at `:2430` with the axis `AXIS_UNAVAILABLE` at `:2444`. "Unverified is
+  never a pass", but it is also **never a failure of the task**: an unavailable judge is the harness's
+  fault. Excluding it is the same discipline the dynmem spec applies to a `null` answer — *we could
+  not tell* and *it was wrong* are different outcomes and must not be scored together.
+- **A `Done` node** — note 33599's warning: do not learn from done nodes. Success is not evidence of a
+  wall.
+
+### 5.3 No "wasteful" trigger in v1 — a real difference from the experiment
+
+The experiment's rewrite fired after a maze that **failed or took more than 1.5× the route now known**,
+and note 33594 §B says the 1.5× trigger "produced a share of the rewrites".
+
+**v1 is task-END-failure-only (F1–F4).** Reason: Jack has no "the route now known" — no post-hoc cost
+baseline against which 1.5× is computable. Inventing one would be inventing a mechanism the experiment
+did not test, on top of one it did. The **maze reproduction keeps 1.5×** so it stays comparable to the
+frozen run (note 33594 §C).
+
+**S2's question answered explicitly.** If F5/F6 *should* one day trigger a rewrite on an otherwise
+successful task, that is precisely Jack's "wasteful" trigger — **allowed** as a later change, and it
+must then arrive with its own baseline defined first (options: wall-clock percentile for the task
+class, or steps-to-completion against the task's own first attempt). v1 does **not** have it: F5/F6 are
+shown to the rewrite (§5.1) and never fire it. Naming this now is what stops "the task succeeded but
+wasted work" from being quietly reintroduced as a failure trigger.
+
+---
+
+## 6. Point 4 — lesson scope, the generation pointer, and best-generation revert
+
+### 6.1 Scope is `(project, role, domain)`
+
+A lesson set is scoped by the triple `(project, role, domain)` — the working project, the lane's role,
+and the **choice domain** (§2.4). All three are held as **fields in the record**, not as separate keys
+or per-lane credentials. Lane identity is one user key per operator ruling, with a lane distinguished
+by what that key is *assigned* (`docs/spec/sage/sage-lane-identity.md` §1 item 11, §2.1), so scope
+cannot be a key.
+
+**The domain is in the scope because M2 caught that 8 lessons cannot be shared across unrelated choice
+types.** A recovery-ladder lesson ("prefer `narrow` when the prompt is too long") is not the same
+vocabulary as a done-or-continue lesson ("avoid `declare-done` while `continue` is on the table") — the
+kinds are from different closed lists (§3.2), so a shared set would spend its 8 slots on lessons that
+can never match at the other choice, and the kind filter would throw most of them out. One set per
+`(project, role, domain)`.
+
+Consequence, stated because it is the intended benefit: two lanes with the **same**
+`(project, role, domain)` share lessons. That is how experience compounds across lanes of the same kind —
+and it is also why the pointer needs a refresh rule (§6.4).
+
+### 6.2 Lessons must NOT be written to the memory gate's facts domain
+
+This is a correctness requirement, not a preference, and it follows from Jack's own code. `sage_remember`
+files facts into the one domain the memory gate judges — `request.domain = Some(jack_sage::facts_domain())`
+with `memory_type = Fact` at `crates/jack-cli/src/sage.rs:1208-1213` — and the comment there states why:
+*"The gate scopes by domain prefix, so a fact filed anywhere else would be stored without a verdict; a
+task or observation filed HERE would be judged and could be rejected irreversibly."* And the role
+wiring at all is `sage = sage.with_domain(role)` (`sage.rs:797-799`).
+
+A lesson is **not a fact about the world**. It is the agent's own experience, and the REPLACES
+supersession judge (`docs/spec/dynmem/memory-supersession.md`) is the wrong judge for it: it asks
+"does the NEW replace the OLD value for the same thing", which is a question about facts. A lesson that
+a supersession check rejected would be destroyed before the trial mechanism ever saw it — losing
+exactly the generations the trial rule exists to compare.
+
+**So:** lessons are stored under their own namespace,
+`domain = jack-lessons/<project>/<role>/<domain>`, deliberately **outside** the memory gate's facts
+prefix, so they are not judged as facts, and per choice-domain so the 8 slots are spent on lessons that
+can match (§6.1). `[belief]` The residual risk, stated plainly: lessons therefore sit outside the gate,
+so the gate does not police them.
+Their quality control is the **trial and adoption rule** plus the pointer (§6.3) — a different
+mechanism, and an evidenced one, whereas the gate is not.
+
+### 6.3 Generations, the pointer, and revert — with the caps and scoring S3 named
+
+- **Generation** = one stored, numbered lesson set, per `(project, role, domain)`:
+  `{ gen: u64, lessons: [≤ 8], from_failure: <attempt id>, trial: {result, adopted, score} }`.
+- **Pointer** = one record per scope: `{ scope: (project, role, domain), live: gen, best: gen }`.
+- **A candidate is never live half-written** (A.8). The order is: store the **whole** set, try it, and
+  only then move the pointer. The pointer write is the **single commit point** — a crashed rewrite
+  leaves the previous generation live, always.
+- **Rejected candidates stay stored and numbered.** The next candidate is `max + 1`, never a reused
+  number. Nothing is deleted, so a rejected set is still inspectable and a revert costs nothing.
+
+**The per-task rule, and the cap that actually matters (S3, corrected twice).** The per-task rule is
+**one rewrite per failed task** — and it never needed a number, because a task has at most one task-end
+failure to rewrite from, and the A.7 parse ladder (`5 000 → 8 000 → 1 400`) is **one** rewrite retried,
+not several. An earlier revision capped this at `REWRITES_MAX = 2` per task; that was **the wrong
+axis** and limited nothing that hurt.
+
+The churn was **across tasks**, so the cap belongs there: **at most `ADOPTIONS_PER_PHASE` adopted
+generations per scope in one training phase** (`[belief]`, 3 is the value v1 starts with). Rationale
+from the measured failure, not taste: the v4 churn was **29/30 → 23/30** with an uncapped rewrite, and
+about **half the benchmark trials end on the time limit** (F3, the most common trigger — note 33588 §9),
+so an uncapped rewrite fires on nearly every second task and the set oscillates. A cap on *adoptions*
+bounds the oscillation directly, where a cap on rewrites-per-task did not. Counted and traced (§10: the
+`task` row records rewrites; the `generation` row records the adoption decision).
+
+**What `best` means (S3 — a rate, not a raw count).** A raw count of successes favours whichever set
+happened to live longest, which is the wrong winner. `best` is therefore the generation with the
+**highest success *rate* over the tasks it was live for**, and a comparison against the incumbent is
+made **only once the newer set has at least `MIN_TASKS_FOR_COMPARISON = 5` tasks** behind it
+(`[belief]`); below that it is recorded but not ranked, so the pointer cannot move on one lucky task.
+Ties go to the **earlier** generation, so the pointer is stable rather than oscillating between equal
+sets. Both numbers are stored per generation in `trial.score` (`{ successes, tasks }`, never a bare
+count).
+
+**Adoption and ranking are two different tests — do not merge them (corrected).** A candidate is
+**adopted on the single same-task trial if not worse** (§9.5); **`best` is ranked by success rate once a
+generation has the minimum sample**. The minimum sample applies **only to ranking `best`**, **never to
+adoption** — adoption is decided by the one paired same-task trial that §9.5 defines, and `MIN_TASKS_FOR_COMPARISON`
+(5, `[belief]`) governs only when a generation becomes comparable for the `best` pointer.
+
+**Revert: not automatic in v1 (S3 — this is a scope reduction, stated as one).** Since an untrialled
+candidate is never adopted (§9.5), the provisional *adopt-and-revert-on-the-next-failure* case **no
+longer exists** — a set is only live because it won its same-task trial. So automatic revert-on-failure
+is **dropped from v1**. What remains is: `best` is **recorded** per scope, and a **revert happens once,
+explicitly, at the END of a training phase**, if the live set's rate is below `best`'s. That is also
+what covers the **6-versus-12 finding** (the record's score peaked mid-training and did not improve
+after), because the comparison is made at a checkpoint boundary rather than in the middle of a task
+stream.
+
+**Non-replayable tasks (S3 — this case was dropped, it is back).** A task that cannot be replayed
+identically (a shared repo moved under it, a live endpoint, a time-limit ending that is not
+reproducible) **cannot be trialled**, and a candidate that cannot be trialled is never adopted: it is
+stored and numbered as `rejected-untrialled` and the pointer does not move. So:
+
+> **v1 learns only where tasks replay.** That is a real limit on v1's learning rate, and it is stated
+> rather than papered over. The clustered alternative is the A/B's training set (§12.2), which is
+> chosen to be replayable — which is exactly why the A/B needs a training phase at all (M7).
+
+- **Best-generation revert** is a **pointer move back to `best`**, never a deletion or a re-store. This
+  applies the record's own invariant (*recall, do not prune* — §2 lesson 2, §6 lesson 13) to the agent's
+  own experience.
+- **No pointer = no lessons.** Which means zero extra calls (§12), and the store is asserted empty at
+  the start of a unit so a leak from a previous unit is a loud test failure, not a quiet confound (B).
+
+### 6.4 The pointer-refresh rule — my decision
+
+The amendment (note 33592) leaves this to the architect: a pointer changed by another lane in the same
+`(project, role)` scope may be picked up **at next session start**, or by a **cheap periodic pointer
+check** — **never per choice**.
+
+**Decision: read at session start, and re-read exactly once more, immediately before this lane commits
+a rewrite. Never during a run.**
+
+Reasons:
+
+1. **Experimental validity.** The trial rule compares a candidate against the live set on the same task
+   with the same budget. If the set could change *mid-run* — because a peer lane adopted a generation —
+   the two halves of a paired comparison would be run under different lessons and the trial would be
+   measuring noise. "Stale but consistent for the session" is a **feature** for an A/B, not a defect.
+2. **It is the amendment's own design.** §5.0 says the live set is loaded at session start and when the
+   pointer changes, with **no store call per choice**; matching happens in-harness against vectors
+   computed once at load. A per-run refresh would put a store call back inside the run.
+3. **The one dangerous moment is the rewrite commit**, and that is covered. Committing a candidate
+   without looking at the pointer would overwrite a peer's newer generation with one numbered from a
+   stale view — the half-written failure A.8 forbids, arriving from a different direction. So the
+   re-read happens there.
+4. **A periodic check was rejected** because it adds a background call on a shared node whose recall
+   cost is a known open problem (`#603`, note 33603), and it buys nothing the session-start read does
+   not: a lane that wants a peer's lessons simply starts a session.
+
+**If the pointer moved since session start, the candidate is `rejected-stale` (S4).** This is the
+corollary of point 3 and it was missing: the trial compared the candidate against the set that was live
+**when the trial began**, so if a peer lane adopted a different generation in the meantime, the
+comparison is against a set that is no longer live and the result does not mean what adoption would
+claim. The rule:
+
+> On the pre-commit re-read, if `pointer.live` is no longer the generation this lane trialled against,
+> the candidate is stored, numbered, marked **`rejected-stale`**, and **the pointer does not move** —
+> not to the candidate, and not to this lane's `best`. The next task picks up whatever is live.
+
+The candidate is **not** deleted (recall-don't-prune) and **not** adopted on a stale comparison. A
+`rejected-stale` record carries both generation numbers, so the trace says which peer won and against
+what. This is the same discipline as A.8 from the other side: A.8 stops a half-written set going live;
+S4 stops a correctly-written set going live on a stale verdict.
+
+`[belief]` — this is a design decision, not a measurement. It is testable: the A/B trace records which
+generation each choice used, so a mid-session divergence is visible rather than assumed absent.
+
+### 6.5 What this actually requires of SAGE — nothing unreleased
+
+Note 33603 states the dependency, and it is deliberately small. **Anything from SAGE v11.25.5 onward
+works**; no branch, no fork, no unreleased patch is needed for v1.
+
+**What v1 uses, and only this:**
+
+1. **Durable storage of lesson generations** and of **the pointer record per
+   `(project, role, domain)`** (§6.3) — ordinary stored records, written under
+   `domain = jack-lessons/<project>/<role>/<domain>` (§6.2).
+2. **One read at session start** (§6.4) that loads the live generation and the pointer.
+3. Nothing else. **Nothing is recalled from the store per choice** (§7.1), so the recall path — the
+   part with the known cost problem (`#603`) — is not on v1's hot path at all.
+
+**The experiment's setup, as a limit rather than a requirement.** The research ran on **v11.25.5 plus
+one local, non-upstream commit** that reports cosine similarity on query results. **The result did not
+depend on it** — the winning agent reads the value and never uses it. Stated plainly: the run was
+**not re-run on a release build**, so "release parity" is an inference from "the value was unused",
+not a measurement.
+
+**Upstream work that exists and is NOT a dependency.** **Five** PRs were filed 2026-11-20; **three are
+relevant to v1** and are listed below, and none of the five is merged (latest release v11.25.10 at the
+time of writing). The two not listed do not touch anything this page uses.
+
+| PR | what it does | why v1 does not need it |
+|---|---|---|
+| #569 | exclude-by-tag on recall + commit-first `replace()` | the reader it enables is a rejected-generation exclusion; the pointer (§6.3) already does that job |
+| #570 | node-local recall outcome feedback (helped / hurt / unused), opt-in | it is the **future consumer** of §10's per-lesson counters, not a producer they need |
+| #571 | embeddings stored as float32 instead of JSON, ~13× faster vector recall | it addresses recall cost on the shared node (`#603`); v1 does no per-choice recall (§7.1) |
+
+**Design rule that follows:** v1 must not be built around any of them. They are named so a later
+reader can find them, and so that #570 is on record as the reason the per-lesson counters are emitted
+from the start (§10.1) even though **nothing reads them yet**.
+
+**The maze reproduction (§12.4) needs no SAGE branch at all** — its lessons live in the harness.
+
+---
+
+## 7. The directive path: matching, the kind check, precedence
+
+### 7.1 Load, then match in the harness (amendment 5.0/5.1 — supersedes per-option store queries)
+
+The research record queried the store **per option** (top 2 by embedding relevance). **The amendment
+supersedes the storage half of that**: the live generation is loaded into the harness at session start
+and on pointer change, and there is **no store call per choice**. The store is the durable record only.
+
+**What is NOT superseded is the per-option SHAPE of the match (M4).** An earlier draft replaced "top 2
+per option" with "pre-filter by kind, then rank globally, then cut" — and that re-creates the exact
+failure v3 recorded: when lessons are ranked globally against the whole choice, the lesson about the
+dangerous option gets crowded out by lessons about easier options, and that is the failure acceptance
+item 2 exists to prevent. So the per-option selection is restored **verbatim**; only the store call is
+gone, because the vectors are already in memory.
+
+**Known difference from the experiment, stated:** there, the store was queried per option. Here, the
+same **per-option selection rule** runs in-harness against the loaded set. That is the amendment's
+intended substitution, and the matched-lesson trace (§10) exists precisely so the A/B can show whether
+it held.
+
+### 7.2 Matching, in the harness — per option, then de-duplicate, then cut (M4)
+
+The tested rule, restored:
+
+1. **For each option, in option order**, take that option's **2 most similar lessons** by embedding
+   similarity — the option's `match_text` (§7.5) against the lesson's embedded **whole record**.
+2. **De-duplicate** by lesson text, keeping the **first** occurrence — so a lesson that is nearest to
+   an earlier option keeps that option's position.
+3. **Cut to 4** distinct lessons, in option order (nearest option's lessons first).
+
+**Per option is the point, not an optimisation.** It is what makes the lesson about the dangerous option
+survive next to three lessons about cheap options — the v3 failure in one sentence.
+
+**Where the kind filter goes — before the selection, and stated as a deliberate difference.** The
+reference applied its kind filter **after the cut**, to the four already-selected lessons; Jack applies
+the pre-filter **before** the per-option selection (§7.3 is the check, this is the match). **Jack's
+order is the better one, and the difference is deliberate:** filtering after the cut spends the 4 slots
+on lessons that are then discarded by the kind check one step later, so a filter-after-cut wastes slots
+a legal lesson could have used. Jack's order is **filter → per-option select → cut**, so the 4 slots
+are spent only on lessons that could actually issue a directive. An earlier draft did the filter before
+the cut but ranked globally; the correction is that the filter survives and only the *global ranking*
+is replaced by the *per-option selection*. If filtering changes which lessons survive at some seed,
+that is visible in the matched-lesson trace.
+
+**If the pre-filter leaves nothing, no directive call is made at all** (A.3) — zero cost, not four
+calls that all return `not relevant`.
+
+**What is embedded is the WHOLE record** — cue + lesson + declared kinds — not the cue alone (§9.6).
+Embedding only the cue loses the kinds the filter and the check depend on, and the tested version
+embedded the whole record.
+
+**Deliberate decision — "most important first" is NOT used by matching.** The rewrite prompt asks the
+model for "at most 8, most important first". In the experiment that ordering was **asked but not used**.
+This page keeps it out of matching and **logs it**: the stored order is preserved as a field, matching
+uses per-option similarity only, and the trace records the stored rank of every matched lesson so the
+A/B can test whether honouring it helps. Reason: the cap of 4 means ordering could start to matter, so
+the choice is made explicitly rather than inherited by accident (note 33594 §B asks exactly this).
+
+### 7.3 The kind check — a directive is dropped if any check fails
+
+Per directive (A.11, A.2, note 33588 §5). All kind comparisons are against **the domain's own closed
+list** (§2.4, §3.2), never a global one:
+
+1. the label exists among the options on the table;
+2. a **PREFER** names an option of one of the lesson's declared `prefer` kinds; an **AVOID** names one
+   of its declared `avoid` kinds — both resolved within the current domain's kinds;
+3. **at least one kind must be declared** — a lesson with no declared kind can issue **neither**. This
+   is the rule note 33594 A.2 flags as **"do not copy from the reference"**: there a lesson with no
+   declared prefer kind could still issue an unchecked PREFER. Jack's rule (kind must match; at least
+   one kind declared) is the intended behaviour.
+4. an **AVOID** from a lesson that also declares a `prefer` kind stands only if an option of that
+   preferred kind is **actually on offer** (v5a: without it, "prefer beacon, avoid unexplored" removed
+   the only safe exit when no beacon exit existed).
+
+Dropped directives are counted with the check that dropped them (§10) — never silently discarded.
+
+**A lesson whose kinds are not in this domain is simply not matched** — the domains have disjoint kind
+vocabularies, so a recovery lesson can never issue a directive at a done-or-continue choice. That is
+the scope rule (§6.1) doing its job, not a check failure.
+
+### 7.4 Precedence (code) — and what the decision call is shown
+
+1. **Only a code-PROVED completion is exempt from AVOID (S1).** An earlier draft said "the completing
+   option", which let **`declare-done`** count as completing — and that is a serious error: it would
+   make the most valuable lesson in the done-or-continue domain (*do not declare done too early*)
+   impossible to express, because the option it protects against would be exempt from the very
+   directive that guards it. So `completing` is set **only** when code has proved the acceptance
+   surface holds (`crates/jack-core/src/verify.rs:1188`, `acceptance_gap`), which is the same proof the
+   stop gate uses. **`declare-done` is an ordinary alternative**, avoidable while `continue` is on the
+   table.
+   **Per domain:** the maze sets `completing_kind = goal` (the exit tile is a code-known completion);
+   `done-or-continue` sets `completing_kind = None` and relies on the code proof alone (§2.4).
+   If a proved completion is the only such option, **code takes it** and no decision call happens (A.1).
+2. **AVOID removals**, while another option remains. **Never the last option** (A: "The last option is
+   never removed"). Among PARTS, no removal at all — AVOID means *later* (§3.4).
+3. **After removals:** PREFER directives naming a removed option are **dropped**, and **the AVOID
+   directives are not shown to the decision call** — the option is already gone, so re-stating the
+   avoidance is a wasted line that invites the actuator to reason about what is no longer there.
+   **AVOIDs are shown only when nothing was removed** (A.4).
+4. **One option left → taken, no decision call** (A.5). `source: Code(LastRemaining)`.
+5. **Single option → no model call and no agent call at all** (A.2).
+
+### 7.5 Option descriptions are produced by CODE — and carry the SITUATION (A.11, M3)
+
+Lessons carry **no task-specific identifiers**, the cue is worded like the option descriptions, and the
+descriptions are code-rendered — that is precisely what makes matching and the kind check work.
+
+**M3's correction — this is the difference between unconditional and useful lessons.** An earlier draft's
+description was `<label>: a <kind> subtask — <target>, <cost-to-start>`, which carries **no situation**:
+a lesson could then only say "avoid `retry`", never "avoid `retry` when the prompt was already too long
+twice". The producer must supply, in **fixed wording**, the code-known situation of *this* choice:
+
+```
+<label>: <kind> — <situation>, <how often this rung was used in this task>, <budget share left>
+```
+
+For each v1 domain the situation is code-known and therefore renderable:
+
+| domain | `<situation>` (fixed wording, from code) | example |
+|---|---|---|
+| `recovery` | the degenerate class or the axis that failed: `after a repetition loop`, `after the prompt was too long`, `after the verify axis said <axis>` | `A: retry — after a repetition loop, used once already, 41% of budget left` |
+| `stagnation` | `after <n> turns with no progress` | `B: change-approach — after 3 turns with no progress, 62% of budget left` |
+| `done-or-continue` | the open acceptance criteria by name, and whether each has evidence | `A: declare-done — 1 of 3 criteria unproven (criterion 2 has no evidence), 18% of budget left` |
+| `agent-type` | the shape of the work code has observed: files touched, whether a build or test exists | `C: <agent type> — 4 files touched, a test target exists, 55% of budget left` |
+| `parts` (unarmed) | `startable now` / `n steps` and the relation | `D: a deliver subtask — the config file, startable now` |
+
+**M3's second correction — `match_text` is separate from the shown description.** The task-specific
+`target` (a path, a criterion id) must **not** be in the match text: lessons carry no identifiers, so a
+target token can only add noise to a similarity. So the option carries **two** strings, both produced by
+the code that raises the choice (§2.4):
+
+- `description` — what the directive and decision calls are **shown** (the line above, target included).
+- `match_text` — what the option is **matched** by: the situation and kind, with the target dropped.
+
+`"an option leads "` + `match_text` is the query. The model's free text is kept as `detail` **outside**
+both and is never shown to the directive or decision call. **Simplest correct implementation, and the
+one the review asked for:** the producer supplies `description` and `match_text` as plain strings; the
+agent does not derive either from the graph.
+
+---
+
+## 8. Point 5 — the per-choice cost bound (M5, M6, S6)
+
+### 8.1 What a choice costs, in calls — and in BOTH token directions (S6)
+
+| situation | directive calls | decision calls |
+|---|---|---|
+| no lesson's kind on the table (pre-filter) | 0 | **per `when_no_directive`** (N1) |
+| single option | 0 | 0 |
+| a code-proved completing option | 0 | 0 (code takes it) |
+| after removals, one left | as matched | 0 (code takes it) |
+| otherwise | ≤ 4 (one per matched lesson) | 1 |
+
+**What happens when nothing stands — `when_no_directive` (N1, new).** The row above is the one the
+review caught, and it is a **domain parameter**, not a policy: `DomainSpec.when_no_directive` (§2.4).
+
+- **The maze sets `DecisionCall`** — it still makes the **short decision call, with `(none)` as the
+  instructions**. This is not a convenience: in the frozen run, the tested **control arm** and every
+  memory-arm choice where nothing matched used exactly that call. Handing the maze back to "today's
+  path" would delete the control arm, and the before-training check (§12.2) would compare two things
+  that are no longer the same shape. So the maze has **no** path today to hand back to.
+- **The Jack domains set `TodaysPath`** — stated explicitly, because the mirror-image mistake is the
+  dangerous one here: **if lessons matched but every directive was dropped by the kind check or came
+  back "not relevant", the Jack domains hand the choice to today's path unchanged.** Otherwise the
+  short call would replace a code decision the domain already makes, with **no memory input at all**,
+  and the on-arm would differ from the off-arm for a reason that is not the lessons. That would
+  silently invalidate the A/B (§12.2) — the one thing the gate exists to prevent.
+- **The pre-filter's zero-cost case is unaffected either way:** with no lesson whose kind is on the
+  table there are **zero directive calls**, and only the `when_no_directive` choice decides whether a
+  decision call happens.
+
+**Worst case per choice: 5 calls.** Directive calls cap at **32 output tokens**; the decision call at
+**4**. So ≤ 132 output tokens of new model spend per choice. Both are an order of magnitude below
+`PLANNER_MAX_TOKENS = 4_000` (`crates/jack-core/src/planner_spend.rs:36`), the bound on the one planner
+inference this page's predecessor used to be measured against — note that **nothing feeds a planner
+call any more** (§11.1: the armed domains are the alternative sets), so the comparison is a ceiling on
+an analogous call, not a saving this page claims.
+
+**S6 — counting output tokens alone understates the cost by the factor that matters.** The ~5× cost
+measured in the maze was **INPUT** tokens: each directive call carries the option list, and each
+decision call carries the options plus the standing directives. So the counter records, per choice and
+per run, **prompt tokens and output tokens separately**, and the cost claim in the A/B (§12) is made on
+the **sum**. The 132-token figure above is the *output* half; the input half is
+`4 × (options block + one lesson) + 1 × (state + options + directives)`, which is roughly an order of
+magnitude larger and is why the **wall-clock/budget gate is the real veto** (§8.3, §12.2) rather than a
+token ratio.
+
+### 8.2 The per-run cap — a budget SHARE, not a call count (M5)
+
+An earlier draft capped a run at `REASONING_CHOICES_MAX = 4`, mirroring `PLANNER_TURNS_MAX = 4`
+(`crates/jack-core/src/agent.rs:626`). **That was wrong and the review is right (M5):** the maze agent
+was consulted at **every** choice, **20–60 per attempt**, and the fatal choice is often **late** — a cap
+of 4 would silently stop listening exactly where the run is going wrong, and would make the Jack A/B
+measure something different from what the maze measured.
+
+**So the bound is on cost, not on count, and it is a domain parameter (§2.4):**
+
+```
+bounds.choices = Unlimited | { max_share_of_choice_calls: f32 }   // default 1.0 = every choice
+```
+
+- **The maze domain sets `Unlimited`** — the reproduction must be consulted at every choice, as tested.
+- **Jack domains default to every eligible choice** (`1.0`), bounded by the **token/latency** budget
+  below rather than by a count. A count is the wrong instrument because choices are not
+  interchangeable: the twenty-fifth may be the one that loses the task.
+- If a count-like bound is ever needed, it is expressed as a **share of the domain's eligible
+  choices**, so it scales with the task instead of punishing long ones — and it appears in the trace so
+  the A/B can see how often the bound was actually hit.
+
+`[belief]` There is no measured Jack value for this bound. That is stated rather than invented: the
+review asked either for a bound justified by data or for a parameter with the maze unlimited, and v1
+takes the second because it is the honest one. The A/B reports the share of eligible choices consulted,
+so a future bound can be argued from Jack's own numbers.
+
+### 8.3 The latency budget, and abstain-on-overrun (amendment 5.6, M6)
+
+A wall-clock budget per choice for the whole agent, checked against a deadline taken **before the first
+call**. On overrun the remaining calls are abandoned and the agent **abstains**: no options removed, no
+directives emitted, a trace event recording `abstained` with the reason, and the choice proceeds
+exactly as today.
+
+**M6's first correction — the directive calls must run in PARALLEL.** An earlier draft had four 800 ms
+directive calls plus a 400 ms decision call inside a 2 000 ms budget, **sequentially**, which does not
+fit: 4 × 800 + 400 = 3 600 ms. The four directive calls are independent (each sees the options and
+**one** lesson, §9.1), so they are issued concurrently against one shared deadline, and the decision
+call follows the join. The budget then reads: `max(directives) + decision ≤ CHOICE_BUDGET_MS`, i.e.
+800 + 400 = 1 200 ms, leaving 800 ms of headroom for queueing.
+
+**M6's second correction — a slow endpoint must not silently make the on-arm the off-arm.** Because
+overrun abstains, an endpoint that is merely slow turns every choice into "no directive" and the A/B
+then reads **"no effect"** when the truth is **"never ran"**. So the abstain rate is:
+
+1. **a reported counter** — `choices`, `eligible`, `abstained`, and the abstain reason, per run (§10);
+2. **an A/B validity gate** — if **more than 10% of eligible choices abstained**, the run is
+   **INCONCLUSIVE**, not negative. It is re-run or the budget is raised; it is never reported as
+   "memory does not help".
+
+**Values — `[belief]`, parameters for the A/B to tune, not measured laws:**
+
+| constant | value | reason |
+|---|---|---|
+| `CHOICE_BUDGET_MS` | 2 000 | the agent's whole contribution to one decision |
+| `DIRECTIVE_TIMEOUT_MS` | 800 | one ≤32-token thinking-off call; **parallel** |
+| `DECISION_TIMEOUT_MS` | 400 | one ≤4-token call |
+| `ABSTAIN_INCONCLUSIVE_SHARE` | 0.10 | above this the run did not test the mechanism (M6) |
+
+The calibration is against Jack's existing side-call timeouts, which are the only comparable numbers in
+the tree: `AXIS_TIMEOUT_MS = 20_000` (`verify.rs:92`), `DEFAULT_JUDGE_TIMEOUT_MS = 20_000`
+(`crates/jack-dynmem/src/judge.rs:96`), `GUARD_TIMEOUT_MS = 10_000`
+(`crates/jack-core/src/language_guard.rs:43`). Those are single calls with 20 s to spend; the agent
+makes a parallel fan-out plus one call inside a decision that itself has a sibling 20 s budget. 2 s is
+the point beyond which the marginal value of a directive is not worth the wall clock — and note 33588
+§9's fifth open question is that **Jack's tasks already end on the time limit**, so an agent that can
+push a run over the limit to improve a choice is a net loss. The abstain path is what makes the budget
+safe: a slow node degrades to today's behaviour, never to a slower run.
+
+**The maze reproduction switches the latency budget OFF (§12.4, S8).** The reference ran with no such
+budget, so imposing one would change the thing being reproduced and could manufacture abstentions that
+the frozen run never had. `bounds.latency = None` is a domain parameter, not a special case.
+
+---
+
+## 9. The three calls, and the parameters that are easy to lose
+
+**All three are COMPLETE PROMPT STRINGS per domain (M1, corrected), not one fixed wording with slots.**
+Each domain supplies its own `prompts` (§2.4) as **three whole prompt strings** — directive, decision,
+rewrite — because a small fixed set of slots cannot produce the maze prompts **verbatim**, and the
+reproduction must run the tested wording rather than a near-copy of it. So the slots of the earlier
+revision are gone: a domain owns the full string.
+
+**What is enforced instead of a slot template** is a **structural test** over each domain's three
+strings, asserting only the parts that must be present and the parts that must not:
+
+| required | why |
+|---|---|
+| the directive output form (`PREFER`/`AVOID` line, or `not relevant`) | the parser (§9.1) depends on it |
+| the decision output form (**one option label**, ≤ 4 tokens) | the parser (§9.2) depends on it |
+| the rewrite's JSON schema with the declared keys | the parse ladder (§9.3) depends on it |
+| **no statement about any option kind** | A.12: a prompt that hints at a kind is the domain hint §9.4 forbids |
+
+The maze domain supplies the maze wording **verbatim** (§12.4); the Jack domains supply the wording
+below with their own kind list substituted. **Nothing in the agent's code inspects a prompt string** —
+it is passed through — so the test is the only place the structure is checked.
+
+**S7 — sub-call thinking is not the main model's setting.** All three calls below run **thinking-off**
+(except the rewrite's attempts 1–2, §9.3, which run thinking-**on** deliberately). That is a property of
+the *call*, not inherited from the main model's `JACK_THINKING`: if the main model runs with thinking on,
+the agent's directive and decision calls still run off, because a ≤4-token answer does not need it and
+the whole cost argument (§8) assumes it. **And in the A/B, the main model's thinking setting is pinned
+identically in both arms** (§12.2) — otherwise the arms differ in two things and the result is
+unattributable.
+
+### 9.1 Directive call (thinking off, ≤32 tokens, temperature 0.3) — one per lesson
+
+Sees **ONLY the options and one lesson. No task state, no history, no map.** Template, with the Jack
+wording; the maze domain's wording is its own (`<domain-noun>`):
+
+> You are working a <domain-noun>. Below are the options open to you right now, each with a label, and
+> ONE memory from your earlier attempts. Write the single instruction this memory gives for THIS choice,
+> in exactly one of these forms and nothing else:
+> PREFER <label>: <reason, at most 10 words>
+> AVOID <label>: <reason, at most 10 words>
+> not relevant
+> Use only labels from the list, and apply the memory ONLY to an option whose description matches
+> what the memory is about. Be definite; no 'maybe', no restating the memory.
+
+**Parsing:** the **first line only**; anything not starting `PREFER` or `AVOID` counts as "not
+relevant" (A.6). Strip the model's stray end-of-text token (B).
+
+### 9.2 Decision call (thinking off, ≤4 tokens, temperature 0.3) — **this call makes the pick (M8)**
+
+Sees the **code-known state, the remaining options and the standing directives**. This is the tested
+behaviour and it is not negotiable per domain: **the short call decides.** It is *not* handed to a
+free-form actuator prompt, because that is the "paste the playbook into the prompt" variant that lost
+(§4.6, 4/3/3 of 6).
+
+> You are working a <domain-noun> to reach its acceptance criteria. Choose which open option to take
+> next. The instructions listed come from your own past experience: follow them. If two conflict, obey
+> the AVOID. With no instruction, prefer the option most likely to reach the acceptance criteria, then
+> the cheapest to start. Respond with ONLY the option's label letter.
+
+**Parsing:** an **invalid or missing label takes the first remaining option** (A.6) — a definite,
+deterministic fallback rather than a second call. The result is returned in the verdict with
+`source: DecisionCall` (§2.2), so "who picked" is recorded rather than assumed.
+
+### 9.3 Rewrite call (thinking ON — the one place) — after a FAILED task only
+
+Sees the **WHOLE attempt**: every choice, the options, **what its lessons said at each choice**, what it
+picked, what happened; the final state; the outcome; the work wasted; the lessons it held.
+
+> You just finished one attempt at a <domain-noun>. Below is the WHOLE attempt: every choice you faced,
+> the options you had, what you picked and what happened, then the final state, the outcome, how much
+> work you wasted, and the lessons you held going in. Work out which choices cost you the attempt or
+> wasted work, and which lesson (if any) pushed you into them. Then rewrite your COMPLETE set of lessons
+> for a DIFFERENT task of the same kind (same project, role and choice type, different request): keep
+> the ones that still hold, merge ones that say the same thing, fix or DROP any that caused wasted work
+> or contradict each other, add what is new. At most 8, most important first. Each lesson is an object
+> with: 'when' — the trigger, worded like the option descriptions you are shown; 'lesson' — a direct
+> instruction starting with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says
+> to prefer / avoid, each one of <kind-list> or null. No identifiers, no labels. Answer with ONLY a JSON
+> array [...].
+
+**`<kind-list>` is the domain's own closed list (M1).** For the maze it is the maze's four; for
+`recovery` it is `"retry", "narrow", "change-approach", "stop"`; and so on per §3.2. The earlier draft
+hard-coded the six PARTS kinds here, which would have made a recovery lesson unexpressible.
+
+**Input shape (A.10):** the last **60 choices in short form** (forced choices included), the final
+state, an outcome sentence and a waste sentence. Without per-choice "which directives my lessons gave",
+the rewrite **cannot blame and drop a bad lesson** — that is why the trace in §10 is not optional.
+
+**Token ladder on a parse or content failure (A.7):** attempt 1, thinking on, **5 000** tokens; attempt
+2, thinking on, **8 000**; attempt 3, thinking **off**, **1 400**. If all three fail, **the old set
+stays live** — an unparseable rewrite is never a live set.
+
+### 9.4 Prompts carry no domain hints (A.12)
+
+None of the three prompts contains a statement about any option kind. This is a regression test, not a
+style note: in the experiment a hint in the directive prompt ("X is NOT the goal") was turned into
+harmful AVOIDs and lost an A/B. Naming the closed kind list in the **rewrite** schema is not a hint —
+it is the required output vocabulary, exactly as the maze prompt did. This applies to every domain's
+template, so a new domain cannot introduce a hint without failing the test.
+
+### 9.5 Trial and adoption (A.8, C, S3)
+
+A rewritten set is a **candidate generation**, tried on the **same task with the same budget**. Adopt on
+**equal or better** (ties adopt). Rank comes from the **domain's `outcome_rank`** (§2.4) — the maze's is
+**completed (fewer steps better) > out of budget > stuck**; the Jack domains' is **completed > out of
+budget > stalled-out > stuck** (the extra tier is `ChildBound`/`MaxTurns`, which is a wall but not a
+stuck one). Only then does the pointer move (§6.3).
+
+**The non-replayable case is in scope, not dropped (S3).** A task that cannot be replayed identically is
+**not trialled**, so its candidate is stored as `rejected-untrialled` and the pointer does not move
+(§6.3). **v1 therefore learns only where tasks replay**, and that is the reason the A/B's training set
+(§12.2) must be replayable by construction rather than whatever happened to run.
+
+### 9.6 The parameter table (note 33594 §B) — values are tested; the REASONS are `[belief]` (S5)
+
+**S5's correction.** An earlier draft gave each row a confident justification. The *values* come from the
+frozen run; the *explanations* are this page's guesses and are labelled as such. The table states which.
+
+| parameter | value | tested or `[belief]` |
+|---|---|---|
+| temperature, directive | 0.3 | tested |
+| temperature, decision | 0.3 | tested |
+| temperature, rewrite | 0.2 | tested |
+| cap, directive | 32 tokens | tested |
+| cap, decision | 4 tokens | tested |
+| options shown | **nearest six by known cost**, deterministic tie order, labels A–F | tested |
+| matching | **per option top 2, de-duplicated by lesson text, option order (nearest first), cut to 4** | tested (M4) |
+| match query | `"an option leads " + match_text` | tested wording; `match_text` is a domain parameter (§7.5) |
+| lesson text embedded | the **whole** record (cue + lesson + kinds) | tested (M4) |
+| lessons per set | 8 | tested |
+| cue length | 200 chars | tested |
+| lesson length | 300 chars | tested |
+| kinds | normalised to **the domain's** closed list; **unknown → none** | Jack's requirement (§3.2); the maze's four supply the maze |
+| directive context | options + **one** lesson only | tested — adding state re-creates the full-prompt failure (§4.6) |
+| decision context | code-known state + remaining options + standing directives | tested |
+| adoption | equal or better, ties adopt | tested |
+| no pointer | no lessons | tested (acceptance part 1 item 8) |
+| output hygiene | strip stray end-of-text token; first line only | tested |
+| rewrite trigger | **task-end FAILURE only** in v1 (F1–F4); the maze keeps 1.5× | Jack's decision (§5.1, §5.3) |
+| rewrites per task | **1** (one per failed task; the parse ladder is one rewrite retried) | Jack's decision (§6.3) |
+| adoptions per scope per phase | **3** (`ADOPTIONS_PER_PHASE`) | §6.3; the number is `[belief]` |
+| minimum tasks before ranking | **5** (`MIN_TASKS_FOR_COMPARISON`) | §6.3; `[belief]` |
+| "most important first" | asked in the rewrite, **not used by matching**, logged | tested behaviour; the logging is Jack's (§7.2) |
+| `bounds.choices` | `Unlimited` for the maze; **every eligible choice** for Jack | Jack's decision (§8.2), value `[belief]` |
+| `bounds.latency` | `None` for the maze; 2 000 ms per choice for Jack | Jack's decision (§8.3), value `[belief]` |
+
+`[belief]` rows are parameters for the A/B to tune, not measured laws, and the A/B reports the values it
+actually ran with (§12.2).
+
+---
+
+## 10. Counters and trace
+
+Draft-1 §7, extended by amendment 5.1 and by note 33603's requirement that counters be recorded
+**per lesson**, not only as task totals — because that is what `#570` (node-local recall outcome
+feedback) would later consume to let a lesson that hurts sink.
+
+### 10.1 Every choice is a journal event
+
+Note 33599: *"Every choice is a journal event: options offered, lessons matched, directives, what the
+check dropped, the pick."* The graph journal is append-only (`crates/jack-graph/src/lib.rs:369`,
+`apply`), so a choice record is an ordinary event and replay reproduces it.
+
+| scope | recorded |
+|---|---|
+| **choice** | `domain`; options offered (label, kind, `description`, `match_text`); generation used; lessons matched with similarity and stored rank; the pre-filter's decision; every directive issued; every directive **dropped, with the check that dropped it**; every option **removed, with the lesson id that removed it**; the pick; **`source`** (`Code(Completed|LastRemaining)` / `DecisionCall` / `DomainDefault`); `abstained` + reason; wall clock; calls; **prompt and output tokens separately** (S6) |
+| **lesson** | matched, directive issued, dropped-by-check, followed, overridden, and the **task outcome** |
+| **task** |`domain`; eligible choices; choices consulted; **abstentions with reason and their SHARE** (M6); rewrites (one per failed task); model calls; **prompt tokens, output tokens**; wall clock |
+| **generation** | gen number, trials, adoption decision (`adopted` / `rejected-stale` / `rejected-untrialled` / `rejected-lost`), score as **`{successes, tasks}`** so the rate is recoverable, tasks-live (whether the minimum sample was reached), which failure prompted it |
+
+### 10.2 Emitting it
+
+Follow the pattern the planner already uses: **one `debug::log` line plus one observer event per
+committed inference**, emitted **before** the call so an agent that hangs or is killed is still visible
+(`crates/jack-core/src/agent.rs:5247`; the observer methods at `agent.rs:431` / `:444`). The reasoning
+agent gets the same shape — `reasoning_choice`, `reasoning_directive`, `reasoning_rewrite` — added to
+`TurnObserver` with default no-op bodies, so an existing observer compiles unchanged.
+
+### 10.3 What the counters must show
+
+Every decision shows **which lessons were recalled, which directives were issued, dropped, followed** —
+that is the acceptance item, not a diagnostic nicety. If a run cannot answer "which lesson pushed this
+pick", the rewrite input (§9.3) does not exist and A.10 is unsatisfiable.
+
+---
+
+## 11. The growth path, and v1's choice point
+
+### 11.1 v1's choice point — decided on evidence
+
+The planner split over PARTS is the **weakest** fit for what was proven (note 33599). Three facts
+decide it:
+
+1. What was scored is a choice among **ALTERNATIVES** with consequences. "That the gain transfers to
+   parts is not shown anywhere" (note 33599, closing line).
+2. Jack's split trigger is `>1 running` **or** `stalled > 0` (`planner.rs:562-563`), and `TodoWrite` is
+   today's only production writer of `running` (`planner.rs:489-490`) — so in practice a run is
+   usually a serial chain and the split rarely branches.
+3. The **only** surface in Jack that already has code-enumerated alternatives with closed kinds and real
+   consequences is the **code-created alternative sets**: the recovery ladder (retry / narrow / change
+   approach / stop), stagnation (continue / change), done-or-continue, agent type.
+
+**Jack's own datum points the same way, and it is the only one available to this page.** Jack's plain
+thinking-off arm on Terminal-Bench was **falsified here: 8 vs 14 passes** (#592 ledger, quoted at note
+33586 §8 row F and note 33588 §8). That is the same finding as the research's phase-0 spike — *thinking
+off with nothing to replace the thinking loses* — and it says the replacement must exist before the
+default flips (§11.3).
+
+**What this page cannot see, stated as a gap.** The per-task failure classification for #592 — how many
+failures were timeouts, budget exhaustion, or wrong answers — is **not in the notes pasted on this
+issue**, and no log is in this tree. So this page does **not** claim a failure distribution and does
+**not** let one choose the choice point. It records the gap as work: **mining Jack's own failed runs**
+("which decision preceded the failure") is the **confirmation** step that selects the A/B's task list
+(§12.2), and whichever alternative set those failures actually cluster on is the set v1 should arm
+first. Until that mining exists, the choice below rests on the three facts above, not on a
+distribution.
+
+`[belief]` — that the reasoning agent converts failures at those choice points is **not** measured, and
+it is the hypothesis the A/B in §12 exists to test.
+
+**So v1 arms the agent at code-created ALTERNATIVE sets only.** This is the faithful first target: the
+options are enumerated by code, their kinds are known, and a wrong one has a real consequence — the
+three properties the experiment's result actually depends on (note 33599's row 1).
+
+**PARTS ranking is specified (§3.4) but NOT armed in v1.** It sits behind its own switch,
+`JACK_REASONING_AGENT_PARTS`, default off, because it is unmeasured and because arming it would confound
+the A/B: a single flag that changed both would make the effect unattributable.
+
+`[belief]` The mining of Jack's own failed runs — "which decision preceded the failure" — is named as
+the **confirmation** step that selects the A/B's task list (§12.2), not as the evidence for this
+choice. It is not available to this page (the logs are not in the tree).
+
+### 11.2 Then, the same mechanism, not four integrations
+
+| later choice point | Jack surface today | why it is the same mechanism |
+|---|---|---|
+| recovery rung | the prompt-too-long / degenerate recovery ladders | code-created ALTERNATIVE set |
+| stagnation | `Stagnation` (`planner.rs:651`) | code-created ALTERNATIVE set (continue / change) |
+| done or continue | the #600 done-check (`verify.rs:140`) | code-created ALTERNATIVE set |
+| agent type | `crates/jack-core/src/agents.rs` | code-created ALTERNATIVE set |
+
+**End state:** every deliberate choice in Jack goes through this agent, and model thinking is off by
+default. That is the thesis; it is **not** proven (§11.3).
+
+### 11.3 The datum that says this must land first
+
+Jack's own result: plain thinking-off on Terminal-Bench was **falsified here — 8 vs 14 passes** (#592
+ledger, note 33586). That is the same finding as the research's phase-0 spike: *thinking off with
+nothing to replace the thinking loses*. This component is the replacement. So "turn thinking off by
+default" is the **last** step, not the first, and the only thing that may justify it is the A/B in §12
+plus the follow-up arm.
+
+---
+
+## 12. Point 6 — the A/B, and what "off" must prove
+
+### 12.1 Where 40+ branching tasks come from
+
+**Terminal-Bench will not do**: the planner split fires **0 times** on linear TB tasks (note 33592), and
+a task set on which the agent is never invoked measures nothing.
+
+**The set:** 40+ tasks **on which a code-created alternative set arises at least once with the switch
+off**. That condition is directly selectable from the journal — instrument a switch-off survey, keep
+every task that recorded a code-created alternative set, and stop at 40+. Because v1's choice point *is*
+the code-created set (§11.1), the selection predicate and the arming predicate are the same thing, which
+is what makes the set well defined rather than aspirational.
+
+`[belief]` Where those tasks come from concretely is the research track's and the operator's call, and
+the candidate sources are: Jack's own failed runs from #592's ledger (each failure is a task the
+alternative sets actually fired on), and the maze reproduction bundle, which is a task set by
+construction. The maze reproduction (§12.4) is the **instrument check** that comes first regardless.
+
+### 12.2 Design — TWO sets, a training phase, and the before-training arm (M7, S7)
+
+**M7's correction: without a training phase the A/B measures nothing.** Flag on with no lessons makes
+**zero** calls (§6.3, §13.2), so an on-arm run straight against a fresh store is byte-identical to the
+off arm by construction — it is not an experiment, it is a no-op with two names. The design therefore
+has three phases and two **fixed, disjoint, pre-registered** task lists:
+
+| phase | set | writing? | what it measures |
+|---|---|---|---|
+| **P1 before training** | held-out | **off** | the on-arm with **no lessons**: **zero agent calls (exact)**, solve rate **within noise** of the off arm — the *proof that off = on when there is nothing to learn* |
+| **P2 training** | training (replayable, §9.5) | **on** | the run where rewrites happen and generations accumulate; the held-out set is evaluated **at least twice mid-training** |
+| **P3 evaluated** | held-out | **off** | the on-arm **with** the trained generations — the measurement |
+
+- **P1's check is two-part, because runs are stochastic (corrected).** An earlier draft said P1 "must
+  equal the off arm", which no stochastic run can satisfy. The claim splits into what is exact and what
+  is statistical: **(a) zero agent calls in P1 — exact, asserted, non-zero is a bug**; and **(b) solve
+  rate within noise of the off arm — a tolerance, pre-registered, not equality**. (a) is the real
+  guard: if anything calls or writes in P1, **P3 is uninterpretable** — stop.
+- **P2 is sized and checkpointed (this was missing).** Training is **12 mazes/tasks** in the
+  reproduction (§12.4) and **`TRAINING_TASKS = 40` (`[belief]`) for the Jack A/B**, with the held-out
+  set evaluated **at least twice during training** — not only at the end. The reason is measured: the
+  reference's score **peaked at 6 of 12** and did not improve after, so a single end-of-training
+  evaluation would report a number that may be past the peak in either direction.
+- **The two lists are disjoint and fixed before the run**, and **never used for tuning** (the record's
+  own discipline: fixed and hashed before the run, §4.7). A held-out task that also trained would
+  report the training set's own improvement.
+- **Two runs per task**, paired per task, in **P3**; P1 is a single paired run per task (it has a
+  binary expected outcome, equal).
+- **The main model's thinking setting is pinned identically in both arms (S7)** — `JACK_THINKING` fixed
+  in advance and hashed with the gates. The agent's own sub-calls are thinking-off regardless (§9).
+- **Two arms: flag off and flag on. Nothing else differs** — same model, same env, same lists, same
+  thinking setting.
+- **Gates: solve rate at least +5 points; wall-clock regression at most 15%.**
+- Solve rate is the primary; wall clock is the veto — a gain that costs more than 15% of the run is not
+  shippable when Jack's tasks already end on the time limit (§8.3).
+- **The reported share that proves the agent ran:** of the held-out choices, **what share received any
+  directive**, and **what share of eligible choices was consulted at all** (§8.2). Both are reported in
+  P1 and P3. In P1 they must be **zero**; in P3 a run where they are near zero is **inconclusive**, not
+  negative (M6's abstain gate, §8.3).
+- **Eval runs never write** (A.9) — P1 and P3 are eval; only P2 writes. And the store is asserted empty
+  at the start of a unit (B).
+
+### 12.3 The follow-up arms — the real question for Jack
+
+**Not v1**, and named here so it cannot be quietly dropped: **thinking-off + memory vs thinking-on
+without memory**, on solve rate, wall clock, **and tokens**.
+
+The record is explicit that this was never run (§7: "The final run had no thinking-on arm"; "That it is
+cheaper than thinking … the comparison with thinking-on was not made"), and note 33586 makes it the real
+question for Jack. The memory arm used ~5× the tokens of the thinking-off control, so "cheaper than
+thinking" is unproven even in the maze. v1 must land first because a comparison against thinking-on is
+meaningless until the memory arm is demonstrated to beat its own no-memory control **in Jack**.
+
+### 12.4 The maze reproduction — the instrument check, not the A/B
+
+This is acceptance point 3 and it comes **before any Jack A/B**. The research track supplies, built off
+the laptop: maze data as JSON (120 held-out + 108 training mazes with the unit layout), a text protocol
+(reset / step / what is sensed / budget / how options, kinds and descriptions are derived / route cost),
+an environment-only reference process speaking JSON lines, a results format, an analysis script, and
+their per-maze outcomes for both arms (note 33595; bundle sha256 `b230446d…`, 228 mazes, 1 548 reference
+attempts).
+
+**Interface consequence:** the component under test needs only **options in, pick out**, plus its own
+matching, directives, checks, rewrite, trial and adoption — the `options` reply **is** the interface
+defined in §2.2. The bundled environment is the only part that runs, and it is the environment, not the
+agent.
+
+**S8 — the exact model, and the maze domain's overrides as DOMAIN PARAMETERS, not special cases.**
+The model is **DeepSeek-V4.1-Flash**, thinking off. Everything the maze needs that the Jack domains do
+not is a value in its `DomainSpec` (§2.4):
+
+| `DomainSpec` field | maze domain's value | Jack domains |
+|---|---|---|
+| `kinds` | `unexplored / one-way / beacon / goal` | the alternative set's members (§3.2) |
+| `prompts` | the maze wording **verbatim** | the Jack wording (§9) |
+| `match_text` | `"an option leads " + <what is sensed>` | the situation, target dropped (§7.5) |
+| `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > out of budget > stalled-out > stuck |
+| `bounds.choices` | **Unlimited** | every eligible choice |
+| `bounds.latency` | **None** | 2 000 ms per choice |
+| rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |
+| `completing_kind` | `goal` (the exit tile) | `None` for done-or-continue (S1) |
+| `when_no_directive` | **`DecisionCall`** — the short call with `(none)` as the instructions, which **is** the tested control arm (N1) | **`TodaysPath`** (§8.1) |
+| `adoptions_per_phase` | **`Unlimited`** — the reproduction is not capped | `ADOPTIONS_PER_PHASE = 3` (§6.3) |
+| `end_of_phase_revert` | **`false`** — **no end-of-phase revert** | `true` (§6.3) |
+
+**The 1.5× wasteful trigger is the driver's**, and that is the correct placement under M1: the agent
+cannot compute "the route now known", so the maze driver — which can — supplies the trigger as an
+input, the same way it supplies the options. No special case in the agent.
+
+**Pass rule, concretely:** same model as the experiment (**DeepSeek-V4.1-Flash, thinking off**),
+**size 13 only**, **40 held-out mazes**, **2–3 replicates**, **12 training mazes**, checkpoints at **6
+and 12**. Expected: no-memory ≈48%, memory before training ≈ equal, memory after training ≈90%.
+**Pass = at least +20 points, with before-training within 10 points of control.**
+
+**If Jack's implementation cannot reproduce that, the port is wrong and nothing else is measured.**
+
+---
+
+## 13. Flag off by default, and how byte-identity is proven
+
+### 13.1 The switch
+
+`JACK_REASONING_AGENT` (default **off**), resolved through a `ReasoningSettings` struct that mirrors
+`VerificationSettings` exactly — `Default` is the **neutral in-process** value (off), and the install
+policy lives in the CLI resolver, so a library embedder or a test constructing an `AgentConfig`
+directly is untouched (the pattern and its rationale are `crates/jack-core/src/verify.rs:116-155`).
+Existing precedents for the naming: `JACK_VERIFY_GATE`, `JACK_GRAPH` (`planner.rs:116`),
+`JACK_DYN_MEM_THREAD`.
+
+`JACK_REASONING_AGENT_PARTS` (§11.1) is a second, **off** switch.
+
+### 13.2 Off = byte-identical, and the four tests that prove it
+
+This is a claim to be **demonstrated, not asserted**. The record's own warning: "Memory can hurt: the
+no-lesson path must be identical to today, with its own test" (note 33599), and acceptance part 1 item
+8: "With no live generation: zero extra calls and byte-identical behaviour."
+
+| # | test | what it proves |
+|---|---|---|
+| T1 | **request byte-identity** — with the flag off, capture every `Request` handed to the provider across a scripted loop and assert the serialized bytes equal a fixture recorded from the pre-change build. The `RecordingProvider` in `crates/jack-core/src/planner_spend.rs` already records `Request`s and is the seam to reuse. | the prompt/wire is unchanged |
+| T2 | **inert arming** — the agent is constructed but inert; `planner_inferences` and the plan gate's state advance exactly as today | no accidental spend or state change |
+| T3 | **journal identity** — replay a recorded journal with the flag off; assert the event stream is byte-equal, with no `kind`, no `relation` and no `superseded` written | the graph format is unchanged on the off path |
+| T4 | **no store call** — with the flag off, an armed transport recorder asserts **zero** calls to the store | no latency or cost on the off path |
+
+Plus the flag-**on**-with-no-lessons case, which must also be zero extra calls (acceptance part 1 item
+8): no pointer, no lessons, no spend — this is A.9's and §6.3's "no pointer = no lessons" doing double
+duty as the cost test.
+
+---
+
+## 14. Acceptance
+
+### 14.1 Part 1 — the operator's list (note 33593)
+
+"Implemented" means **all** of the following, not a green pipeline. Each is a **named regression test
+built from the failure that motivated it** (research §4.6, §4.7, §6).
+
+| # | item | the failure it is built from |
+|---|---|---|
+| 1 | PREFER and AVOID on the same option: **AVOID wins, in code** | v2: the model picked the avoided option |
+| 2 | matching is **per option**, so the lesson about the dangerous option is never crowded out | v3 |
+| 3 | a directive naming an option of a kind other than the lesson's declared kind is **dropped** | v4: a goal lesson removed a safe exit |
+| 4 | an AVOID from a lesson with a prefer-kind stands only if an option of that kind is **on offer** | v5a |
+| 5 | **the last option is never removed** | — |
+| 6 | lessons are written **only after FAILED**, never after a clean success | §4.3: success-only lessons collapsed into one platitude |
+| 7 | a rewritten set is a **candidate**: **adopted on the single same-task trial if not worse (§9.5); best is ranked by success rate once a generation has the minimum sample**. The minimum sample governs ranking only, never adoption. Revert is explicit, at the end of a training phase; adoptions are capped per phase across tasks | v4: 29/30 fell to 23/30; §4.7: 12 scored below 6 |
+| 8 | lessons are worded as **one directive per lesson at the choice**, never pasted wholesale into the prompt | §4.6 |
+| 9 | with no live generation: **zero extra calls and byte-identical behaviour** | note 33599 |
+| 10 | **`when_no_directive` is honoured per domain:** the maze makes the short decision call with `(none)`; a Jack domain whose lessons all dropped hands the choice to today's path | N1 — otherwise the maze has no control arm and Jack's on-arm differs from the off-arm for a reason that is not the lessons |
+
+Also carried: **three complete prompt strings per domain**, checked by the **structural test** (the three
+output forms, the rewrite's JSON schema, no statement about any kind) rather than by a slot template —
+§9, and **the maze reproduction before any Jack A/B** (§12.4).
+
+### 14.2 Part 2 — the twelve more tests (note 33594 §A), one each
+
+| # | test | where specified |
+|---|---|---|
+| A.1 | **completing option taken by code:** an option satisfying the acceptance surface outright is taken with no model call, even if not among the options shown | §7.4.1 |
+| A.2 | **single option = no model call, no agent call** | §7.4.5 |
+| A.3 | **lesson pre-filter:** a lesson is used at a choice only if one of its declared kinds is among the options on the table; otherwise no directive call is made for it | §7.2 |
+| A.4 | **after AVOID removals:** PREFER directives naming a removed option are dropped, and AVOIDs are **not** shown to the decision call; AVOIDs are shown only when nothing was removed | §7.4.3 |
+| A.5 | **one option left after removals:** taken with no decision call | §7.4.4 |
+| A.6 | **invalid decision output → first remaining option**; directive output: **first line only**, anything not starting PREFER/AVOID counts as "not relevant" | §9.1, §9.2 |
+| A.7 | **unparseable rewrite keeps the old set live**; attempts: thinking on 5 000, then 8 000, then one thinking-off at 1 400 | §9.3 |
+| A.8 | **a candidate is never live half-written:** the pointer is written only after the whole set is stored and the trial passed; rejected candidates stay stored and numbered; the next is **max + 1** | §6.3 |
+| A.9 | **evaluation / non-learning runs never write** | §12.2 |
+| A.10 | **the rewrite sees, per choice, which directives its lessons gave**, and is asked which lesson pushed it into the mistake; input = the last **60 choices** (forced choices in short form), final state, outcome sentence, waste sentence | §9.3, §10 |
+| A.11 | **lesson vocabulary = option vocabulary:** lessons carry no task-specific identifiers; the cue is worded like the option descriptions; option descriptions are produced by **code in fixed wording** | §7.5, §3.2 |
+| A.12 | **prompts carry no domain hints:** no statement about any option kind in any of the three prompts | §9.4 |
+
+**Do NOT copy from the reference (note 33594 A.2):** there a lesson with **no declared prefer kind**
+could still issue an unchecked PREFER. Jack's rule — **the kind must match, and at least one kind must
+be declared** — is the intended behaviour and is specified as such in §7.3.3.
+
+### 14.3 Part 2 — parameters (§9.6) and the maze pass rule (§12.4)
+
+Both are acceptance items, not background: the parameter table is §9.6 (every row a test against the
+constant), and the maze pass rule is §12.4 (**+20 points with before-training within 10 points of
+control**, DeepSeek Flash thinking off, size 13, 40 held-out, 2–3 replicates, 12 training, checkpoints
+6 and 12).
+
+### 14.4 Counters (part 1 item, note 33593 §5)
+
+The §10 counters are present, **per lesson as well as per task** (note 33603), so every decision shows
+which lessons matched, which directives were issued, dropped and followed.
+
+### 14.5 Review
+
+The **research track reviews this spec and its MR against the reference behaviour before merge**
+(note 33593 §4). Lanes do not read the prototype; the review is behavioural.
+
+---
+
+## 15. What is NOT proven, and what is out of scope
+
+Stated plainly, from §7 of the record and note 33586:
+
+- That thinking-off + **recalled** (not oracle) memory matches or beats native thinking. Parity was
+  shown once, with hand-fed correct reasoning, on one model. **No thinking-on arm exists in the final
+  run** — §12.3 is the follow-up that answers it.
+- That it is cheaper than thinking. The memory arm used ~5× the tokens of the thinking-off control; the
+  comparison against thinking-on was never made.
+- That it works **outside mazes**: one environment family, one model, train and test at the same size,
+  one temperature.
+- That it improves the *quality* of solutions rather than avoiding fatal mistakes — routes on mazes both
+  arms solved were **not** shorter.
+- **That the gain transfers to PARTS.** The maze is search among alternatives; coding is mostly
+  decomposition into parts. This is the largest unknown in the whole design and it is why §11.1 arms
+  alternatives only.
+- The generate-and-judge and simulate-and-prune variants: **both failed**; neither is specified here.
+- The cost-decay claim ("generate once, recall forever"): seen in isolation (~10× cheaper per decision
+  where exact recall hit), never together with a solve-rate gain.
+
+**Out of scope for this page:** the **PARTS** six-kind list and its code-assignment rules as *armed*
+behaviour — the list is proposed here (§3.2) and filed separately for jack-core, but v1's kinds are the
+alternative sets' members, so nothing is blocked on it (§3.2); the classifier for unassignable kinds
+(§3.3, rejected for v1); a "wasteful" rewrite trigger for Jack (§5.3); PARTS ranking being armed (§11.1).
+
+---
+
+## 16. How this page was verified
+
+This is a **tree-read plus record-read**, not an execution against running software. Nothing in this
+page was run; there is no build on this host by policy (CI is the build, and this is a docs-only change).
+
+Each cited line was read from the committed blob at `origin/main` = `eaf8825f4` with
+`git show origin/main:<path> | sed -n '<line>p'` — not the working tree — and §17 records what each one
+returned.
+
+**A note for the implementer on line numbers.** Two citations in the supervisor's brief had drifted by
+the time of this read: the no-judge marker is `UNAVAILABLE_MARKER` at `verify.rs:2418` (not `:1937`),
+formatted into `Unavailable::reason()` at `:2430` (not `:1952-1955`), with `AXIS_UNAVAILABLE` at
+`:2444`. Both were taken from the blob and are used in this page at their **verified** positions. Treat
+any line number here as a pointer to a blob, never as a stable address: re-read it before relying on
+it.
+
+---
+
+## 17. Citations checked
+
+Every row below was verified against `origin/main` `eaf8825f4`; the third column is what the line
+actually contains.
+
+| path:line | what is cited | what the line is |
+|---|---|---|
+| `crates/jack-graph/src/lib.rs:66` | the four node kinds | `pub enum NodeKind {` (`Goal`, `Subtask`, `Observation:72`, `Artifact:74`) |
+| `crates/jack-graph/src/lib.rs:104` | edge kinds | `pub enum EdgeKind {` (`Spawns:106`) |
+| `crates/jack-graph/src/lib.rs:143` | the five states | `pub enum NodeState {` (`Open, Running, Blocked, Exhausted, Done`) |
+| `crates/jack-graph/src/lib.rs:333` | node record | `pub struct Node {` |
+| `crates/jack-graph/src/lib.rs:369` | append-only apply | `pub fn apply(&mut self, event: &GraphEvent)` |
+| `crates/jack-graph/src/claims.rs:420` | the retry classes | `pub enum Failure {` |
+| `crates/jack-tools/src/todo.rs:123-125` | a subtask's only fields | `"priority"`, `"content"`, `"active_form"` |
+| `crates/jack-tools/src/todo.rs:151-174` | retirement writes `Done` | the comment on the missing "removed" state, then the `NodeState::Done` write |
+| `crates/jack-tools/src/todo.rs:347-351` | status mapping | `fn state_for`; `completed → Done`, `in_progress → Running` |
+| `crates/jack-core/src/verify.rs:92` | side-call timeout | `pub const AXIS_TIMEOUT_MS: u64 = 20_000;` |
+| `crates/jack-core/src/verify.rs:116` | the settings pattern | `pub struct VerificationSettings {` |
+| `crates/jack-core/src/verify.rs:140` | the done-check switch | `pub done_check: bool,` |
+| `crates/jack-core/src/verify.rs:143-155` | neutral default is OFF | `impl Default` with `gate: false, … done_check: false` |
+| `crates/jack-core/src/verify.rs:934` | the rejected-evidence vocabulary | `pub enum Unverified {` — `936/942/949/958/968/989` |
+| `crates/jack-core/src/verify.rs:1188` | the acceptance-surface check | `fn acceptance_gap(` |
+| `crates/jack-core/src/verify.rs:2418` | the no-judge marker | `pub const UNAVAILABLE_MARKER: &str = "judge unavailable — cannot verify";` |
+| `crates/jack-core/src/verify.rs:2430` | its reason text | `pub fn reason(&self) -> String {` (marker formatted at `:2436`) |
+| `crates/jack-core/src/verify.rs:2444` | the unavailable axis | `pub const AXIS_UNAVAILABLE: &str = "U";` |
+| `crates/jack-core/src/verify.rs:2448` | the judge verdict | `pub enum Evaluation {` (`Passed:2450`) |
+| `crates/jack-core/src/stop.rs:20` | why a run stopped | `pub enum TurnOutcome {` |
+| `crates/jack-core/src/stop.rs:28/33/37/44/50` | abort / gate / budget / child bound / degenerate | `Aborted`, `StopGatePrevented`, `BudgetExhausted`, `ChildBound(…)`, `Degenerate(…)` |
+| `crates/jack-core/src/degenerate.rs:34` | the six classes | `pub enum DegenerateClass {` |
+| `crates/jack-core/src/degenerate.rs:294` | the classifier | `pub fn classify(` |
+| `crates/jack-core/src/cwd_deliverable.rs:221/225` | deliverable verdict | `pub const JUDGE_TIMEOUT_MS…`, `pub enum Verdict {` |
+| `crates/jack-core/src/language_guard.rs:43/73` | language gate | `GUARD_TIMEOUT_MS = 10_000`, `pub enum Verdict {` |
+| `crates/jack-core/src/preflight.rs:186` | preflight verdict | `pub enum Verdict {` |
+| `crates/jack-dynmem/src/judge.rs:96` | judge timeout | `pub const DEFAULT_JUDGE_TIMEOUT_MS: u64 = 20_000;` |
+| `crates/jack-core/src/planner.rs:29` | "a queue is not a choice" | `//! is one row in progress plus a queue, and a queue is not a choice (#611 note 33216).` |
+| `crates/jack-core/src/planner.rs:72` | stagnation threshold | `pub const STAGNATION_REPEATS: usize = 3;` |
+| `crates/jack-core/src/planner.rs:380/390` | budget pressure | `BUDGET_FIRE_FRACTION = 2.0/3.0`, `pub fn budget_pressure(…)` |
+| `crates/jack-core/src/planner.rs:449/453` | the frontier | `pub struct Frontier {`, `pub stalled: usize,` |
+| `crates/jack-core/src/planner.rs:489-490` | `TodoWrite` is the only writer of `running` | the known-limit comment |
+| `crates/jack-cli/tests/planner_split_611.rs:410` | the zero-inference pin | `fn a_multi_step_linear_task_spends_no_planner_turn()` |
+| `crates/jack-core/src/planner.rs:545/562-563` | the split trigger | `pub fn ready_total`, `pub fn branches` → `ready_total() > 1 || self.stalled > 0` |
+| `crates/jack-core/src/planner.rs:574/606` | split + decision | `pub enum Split {`, `pub enum Decision {` |
+| `crates/jack-core/src/planner.rs:630` | the pure decision | `pub fn decide(` |
+| `crates/jack-core/src/planner.rs:651/671/675` | stagnation + triggers | `pub enum Stagnation {`, `pub enum Trigger {`, `FrontierBranch` |
+| `crates/jack-core/src/planner.rs:705/858/922/1144` | observability | `Evaluation`, `PlanGate`, `impl PlanGate`, `evaluate_reporting` |
+| `crates/jack-core/src/planner_spend.rs:36/39/51` | planner spend bound + decline | `PLANNER_MAX_TOKENS = 4_000`, `PLANNER_SYSTEM`, `DECLINE_MARKER` |
+| `crates/jack-core/src/planner_spend.rs:110/112` | the #611 divergence | the comment, then `if !frontier.branches()` |
+| `crates/jack-core/src/agent.rs:431/444` | observer defaults | `fn planner_inference`, `fn planner_stagnation` |
+| `crates/jack-core/src/agent.rs:621` | the steer prefix | `const PLANNER_STEER_PREFIX: &str = "[planner] …"` |
+| `crates/jack-core/src/agent.rs:626` | the per-run cap | `const PLANNER_TURNS_MAX: u32 = 4;` |
+| `crates/jack-core/src/agent.rs:1780` | inferences counter | `planner_inferences` |
+| `crates/jack-core/src/agent.rs:2099` | unarmed by default | `planner_split: None,` |
+| `crates/jack-core/src/agent.rs:5174/5247` | steer + the per-inference event | `fn planner_steer`, `"jack-planner: inference trigger={} …"` |
+| `crates/jack-core/src/agent.rs:5278/5301-5305` | where the steer lands | `fn apply_planner_split`, the meta-`User` push |
+| `crates/jack-core/src/graph_workers.rs:54` | ready rows | `pub fn ready_subtasks(graph: &Graph) -> Vec<String>` |
+| `crates/jack-sage/src/request.rs:53/64/160` | recall domain, reflect | `pub struct RecallRequest`, `pub domain: Option<String>`, `pub struct ReflectRequest` |
+| `crates/jack-cli/src/sage.rs:797-799` | role → domain | `sage = sage.with_domain(role);` |
+| `crates/jack-cli/src/sage.rs:1208-1213` | facts domain + the irreversibility warning | the `#436 S3` comment, `request.domain = Some(jack_sage::facts_domain())` |
+| `crates/jack-core/src/hooks_prompt.rs:52` | the live-side-call precedent | `pub struct LivePromptTransport {` |
