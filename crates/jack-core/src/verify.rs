@@ -1007,7 +1007,10 @@ fn has_task_span(criterion: &str, task_text: &str) -> bool {
 ///
 /// The negative arm (§A.5): a task naming no end-state keeps its criteria untouched.
 #[must_use]
-pub fn keep_spanned(criteria: Vec<DerivedCriterion>, task: &TaskStatement) -> Vec<DerivedCriterion> {
+pub fn keep_spanned(
+    criteria: Vec<DerivedCriterion>,
+    task: &TaskStatement,
+) -> Vec<DerivedCriterion> {
     if task.is_empty() {
         return criteria;
     }

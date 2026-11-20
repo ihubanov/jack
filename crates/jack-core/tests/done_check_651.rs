@@ -366,11 +366,7 @@ async fn the_tasks_own_stated_criterion_can_conclude_the_turn() {
     // proved, and the turn ends — the rule is a filter, not a refusal of honest runs.
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
-            .with_script(tool_turn(
-                "c0",
-                "Bash",
-                bash("python3 -m http.server 8080"),
-            ))
+            .with_script(tool_turn("c0", "Bash", bash("python3 -m http.server 8080")))
             .with_script(tool_turn(
                 "c1",
                 "Bash",
