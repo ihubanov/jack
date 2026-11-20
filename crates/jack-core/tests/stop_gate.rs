@@ -527,7 +527,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
 async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
     // Rung 1 of the #649 chain. The task NAMES an end-state and the run's own call log exercises
     // it, so the answer is decided by code: the judge's absence costs the verdict's RESOLUTION, not
-    // its existence. Before #649 this run was `unavailable` \u2014 the gate refused to conclude a task
+    // its existence. Before #649 this run was `unavailable` — the gate refused to conclude a task
     // whose acceptance the log had just demonstrated.
     //
     // Nothing here is self-certification: the proof is the command actually run and its result,
@@ -540,7 +540,7 @@ async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
                 "Bash",
                 serde_json::json!({ "command": "curl -sS http://localhost:3000/healthz" }),
             ))
-            .with_script(text_turn("done \u2014 the app serves on :3000")),
+            .with_script(text_turn("done — the app serves on :3000")),
     );
     let result = Agent::new(Box::new(provider), config(gate(true)))
         .with_tools(
@@ -558,7 +558,7 @@ async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
     );
     assert!(
         result.verified,
-        "a goal the log exercised is verified \u2014 by code, on the log, not on confidence"
+        "a goal the log exercised is verified — by code, on the log, not on confidence"
     );
     witness("WITNESS #649-S1 rung=1 judge=unarmed outcome=end-turn verified=true");
 }
@@ -584,8 +584,8 @@ async fn a_goal_no_code_rung_proves_with_no_judge_ends_judge_unreachable() {
                 "Edit",
                 serde_json::json!({ "file_path": "src/parser.rs", "old": "a", "new": "b" }),
             ))
-            .with_script(text_turn("done \u2014 the parser bug is fixed"))
-            .with_script(text_turn("done \u2014 definitely fixed")),
+            .with_script(text_turn("done — the parser bug is fixed"))
+            .with_script(text_turn("done — definitely fixed")),
     );
     let recorder = Recorder::default();
     let result = Agent::new(Box::new(provider), config(gate(true)))

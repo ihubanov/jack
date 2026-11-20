@@ -3033,7 +3033,7 @@ mod tests {
     #[test]
     fn rung_one_proves_nothing_when_the_task_names_no_end_state() {
         // Silence in the task statement is not a proof of anything. An unstated acceptance has to
-        // yield rung 4 (`Unreachable`), never `Proven` \u2014 otherwise a no-judge run would certify
+        // yield rung 4 (`Unreachable`), never `Proven` — otherwise a no-judge run would certify
         // itself off a task that asked nothing in the first place.
         let task = TaskStatement::from_text("look into why the release gate is flaky");
         assert_eq!(
