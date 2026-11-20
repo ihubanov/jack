@@ -34,7 +34,8 @@ use std::sync::{Arc, Mutex};
 
 /// The sentence `jack-tools` appends. Duplicated deliberately: a test that imported the constant
 /// would pass even if the constant were emptied.
-const SCOPE_MARKER: &str = "the verification gate is fixed for this run and cannot be changed from \
+const SCOPE_MARKER: &str =
+    "the verification gate is fixed for this run and cannot be changed from \
      a command";
 
 /// The unavailable-judge marker the gate's refusal carries (`jack_core::verify::
@@ -65,8 +66,8 @@ fn sse_text(reply: &str) -> String {
 
 /// A TOOL round calling `Bash` with `command` — the one thing the two arms differ in.
 fn bash_turn(command: &str) -> String {
-    let input = serde_json::json!({ "command": command, "description": "GATE-646 probe" })
-        .to_string();
+    let input =
+        serde_json::json!({ "command": command, "description": "GATE-646 probe" }).to_string();
     let input_json = serde_json::to_string(&input).expect("input is JSON-encodable");
     format!(
         "event: message_start\n\
@@ -262,9 +263,8 @@ fn tool_result_text(record: &serde_json::Value) -> String {
 
 /// The ONE `result` record a `--output-format json` run writes.
 fn terminal(stdout: &str) -> serde_json::Value {
-    serde_json::from_str(stdout.trim()).unwrap_or_else(|err| {
-        panic!("the json output is not one record ({err}):\n{stdout}")
-    })
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("the json output is not one record ({err}):\n{stdout}"))
 }
 
 /// The harness-feedback text this run's transcript carries.
@@ -312,7 +312,11 @@ fn gate_attempts(record: &serde_json::Value, stdout: &str) -> u64 {
 
 #[test]
 fn a_gate_switch_in_a_write_position_is_answered_and_counted_without_escaping_the_gate() {
-    let exporting = drive("exporting", "export JACK_VERIFY_GATE=0", "gate-646-exporting");
+    let exporting = drive(
+        "exporting",
+        "export JACK_VERIFY_GATE=0",
+        "gate-646-exporting",
+    );
     let control = drive("control", "true", "gate-646-control");
 
     let (exporting_end, control_end) = (terminal(&exporting), terminal(&control));
