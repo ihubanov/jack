@@ -608,6 +608,12 @@ fn extract_artifacts(text: &str) -> Vec<String> {
     for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
         let word = word
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+        // #650: a filename that ends the SENTENCE keeps the full stop after it — "write it to
+        // report.html." — so the last token is `html.`, an extension no run recognises, and the
+        // task yields no criterion at all. The period is punctuation here, never part of the
+        // extension, so it is stripped before the split; a name genuinely ending in a dot is not
+        // one of the extensions below, so nothing real is lost.
+        let word = word.trim_end_matches('.');
         if word.is_empty() || word.contains('/') || word.starts_with('.') {
             continue;
         }
@@ -1600,6 +1606,43 @@ pub fn surface_gaps(task: &TaskStatement, calls: &[ToolCall]) -> Vec<Unverified>
         gaps.push(gap);
     }
     gaps
+}
+
+/// #650 (A.4): **the goal has no proving artifact** — rung 1 of the A.2 chain, asked by the
+/// headless `end_turn` admission gate before the turn may conclude.
+///
+/// Returns the **code-written** refusal text when the task's own acceptance surface does not prove
+/// the goal from this run's call log, and `None` when it does. Pure: no model call, no judge and no
+/// budget is spent, so the loop may ask it on every tool-free turn without paying for a side-call
+/// the turn may not need.
+///
+/// **Silent when the task names nothing**, and deliberately so. `docs/spec/core/task-acceptance-
+/// surface.md` §A.5 fixes that boundary — *"a task whose acceptance is unstated keeps today's
+/// behaviour (nothing named ⇒ nothing refused)"* — and refusing an ordinary prose task forever is
+/// the over-blocking failure this rule must not create.
+///
+/// The derived criteria are not consulted here even when a deriver is armed: they come from the
+/// stop gate's own side-call, and this question is asked before that gate runs. The gate path's
+/// [`prove_goal_in`] covers a run whose deriver finds more; this function is the judge-free floor
+/// both paths share, so it can never disagree with what the loop already refuses.
+#[must_use]
+pub fn unproved_goal(task: &TaskStatement, calls: &[ToolCall]) -> Option<String> {
+    if task.is_empty() {
+        return None;
+    }
+    // The task named this end-state and the run never reached it, or every attempt errored (#600).
+    // Its reason is already a code-written statement of what is unproven.
+    if let Some(verdict) = unexercised_end_state(task, calls) {
+        return Some(verdict.reason);
+    }
+    // The log reached a surface, but not the one the task named: a different host or principal, or
+    // history rewritten with nothing shown resolved afterwards (#608).
+    let gaps = surface_gaps(task, calls);
+    if gaps.is_empty() {
+        None
+    } else {
+        Some(prove_goal_refusal(&gaps))
+    }
 }
 
 /// **Code checks each citation** — pure, no judge, no agent, no provider.
@@ -3076,6 +3119,61 @@ mod tests {
                 named: "localhost:8080".to_string(),
             }]
         );
+    }
+
+    /// #650 (A.4): the predicate the headless `end_turn` gate asks. Both arms, because the refusal
+    /// is only safe if it is silent when the task names nothing — §A.5's boundary, and the shape
+    /// that would otherwise refuse every ordinary prose task forever.
+    #[test]
+    fn an_unproved_goal_is_named_and_a_proved_one_is_silent() {
+        // The task names an artifact and the run never touched it: refused, and the refusal names
+        // the artifact rather than speaking in general terms.
+        let task = TaskStatement::from_text("write the summary to results.csv when done");
+        let refusal = unproved_goal(&task, &[]).expect("an untouched named artifact is unproved");
+        assert!(
+            refusal.contains("results.csv"),
+            "the refusal must name what is missing: {refusal}"
+        );
+
+        // The same task, with the artifact exercised: nothing to refuse, so the headless turn is
+        // accepted exactly as it was before #650.
+        let calls = vec![ToolCall::new("Write", false, "wrote results.csv")
+            .with_input("results.csv")
+            .with_effect(0, true)];
+        assert_eq!(
+            unproved_goal(&task, &calls),
+            None,
+            "a proved goal must not be refused"
+        );
+
+        // A task that names no checkable end-state yields nothing: "nothing named ⇒ nothing
+        // refused" (§A.5). This is the over-blocking arm — without it the gate could refuse every
+        // task whose acceptance is prose.
+        let prose = TaskStatement::from_text("refactor the parser so it is easier to follow");
+        assert_eq!(
+            unproved_goal(&prose, &[]),
+            None,
+            "a task naming no end-state must never be refused"
+        );
+    }
+
+    /// #650: a task that ends the sentence with a full stop after the filename still yields the
+    /// artifact. Before this, `report.html.` was read as the extension `html.`, matched nothing,
+    /// and the task carried NO criterion — so neither the #600 done-check nor #650's headless
+    /// `end_turn` gate had anything to prove against and both were silently inert.
+    #[test]
+    fn an_artifact_ending_the_sentence_is_still_recognised() {
+        let task = TaskStatement::from_text("Write the summary to report.html.");
+        assert_eq!(
+            task.criteria,
+            vec![Criterion::Artifact {
+                name: "report.html".to_string()
+            }],
+            "a sentence-final period is punctuation, not part of the extension"
+        );
+        // And the same statement without the period keeps behaving exactly as it did.
+        let no_stop = TaskStatement::from_text("Write the summary to report.html");
+        assert_eq!(task.criteria, no_stop.criteria);
     }
 
     #[test]

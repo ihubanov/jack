@@ -3334,6 +3334,15 @@ impl Agent {
         // by `narration::MAX_CONTINUATIONS`, so a model that only ever announces work still ends
         // the run instead of spinning; a turn that calls a tool resets it.
         let mut narration_continues: u32 = 0;
+        // #650 (A.4): how many `end_turn` claims this headless run has refused because nothing
+        // proved the task's goal while budget remained. Bounded by the same
+        // `narration::MAX_CONTINUATIONS`, so a model that never produces anything still ends the
+        // run. Deliberately NOT reset by a tool call, unlike `narration_continues`: the narration
+        // budget is recovered by doing anything at all, while this one exists precisely because a
+        // run can do lots of work and still prove nothing — resetting it would let an unproductive
+        // run be refused forever, which is the runaway `timeout-detection.md` §10 calls a
+        // regression.
+        let mut unproved_end_turns: u32 = 0;
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -4602,6 +4611,87 @@ impl Agent {
                     nudge_error: None,
                     usage,
                 });
+            }
+            // #650 (A.4): a headless `end_turn` is REFUSED while the goal has no proving artifact
+            // and budget remains. Spec authority: `docs/spec/core/task-acceptance-surface.md` §A.4.
+            //
+            // This sits AFTER the stop gate and BEFORE the accept return, which is the only place
+            // it can sit: the gate above is judge-gated and `done_check`-gated, and the trial
+            // evidence behind #650 is precisely the shape that reaches here unrefused —
+            // `circuit-fibsqrt` ended `end_turn` after 4 turns with the artifact untouched,
+            // `fix-git` stopped 77 s into a 900 s budget to ask a question nobody can answer
+            // headless. `narration::decide` deliberately returns `End` for a substantive answer
+            // (and returns it EARLY for a completion phrase), so #596 cannot cover this and is
+            // left exactly as it is: the two gates are disjoint — narration fires on a turn that
+            // announced work, this one on a turn that claims to be finished while nothing proves
+            // it.
+            //
+            // Every clause is deliberately the narrow direction, because the losses #645 can create
+            // are its own: (i) headless only — interactive has a reader who can say "go on", and
+            // `#596`'s construction says behaviour there must not move; (ii) a hand-off turn made
+            // no claim about the task, so it is not a completion claim at all; (iii) a live
+            // background child makes "I'll report back" a truthful status, and ending IS right
+            // there (the driver settles it after `run` returns); (iv) the budget test is what keeps
+            // this from trading wrong-done for a timeout — `timeout-detection.md` §10.1 counts a
+            // rise in ceiling endings with no fall in wrong-done as a regression; (v) the bound is
+            // `narration::MAX_CONTINUATIONS`, the same budget #596 uses, so a model that produces
+            // nothing still ends the run instead of spinning.
+            // `background_outstanding` is the #596 binding above, reused rather than recomputed:
+            // both gates turn on the same "is a child live" fact, and a second binding could drift
+            // from it.
+            if self.config.dispatch.headless
+                && !background_outstanding
+                && !crate::verify::is_handoff_turn(&used)
+                && unproved_end_turns < crate::narration::MAX_CONTINUATIONS
+            {
+                // The ORIGINAL task statement — the run's first real user turn, never the latest
+                // sub-goal — so a mid-run instruction cannot redefine what "done" means (#600).
+                let request = messages
+                    .iter()
+                    .filter(|message| message.is_user_turn() && !message.is_meta())
+                    .map(|message| message.user_text().into_owned())
+                    .find(|text| !text.trim().is_empty())
+                    .unwrap_or_default();
+                let task = crate::verify::TaskStatement::from_text(&request);
+                // rung 1 of the A.2 chain, asked through the existing predicate rather than a
+                // second one: does the task's own named acceptance prove out on this run's log?
+                let unproved = crate::verify::unproved_goal(&task, &used);
+                // A spent ceiling must leave the turn exactly as it was, so the budget is asked
+                // before anything is refused. `filter` rather than a second `if`: a nested block
+                // here would be a `collapsible_if`, and the collapse needs let-chains, which are
+                // newer than this workspace's MSRV.
+                let budget_remains = self.plan_gate.lock_ok().budget_remains(Instant::now());
+                if let Some(reason) = unproved.filter(|_| budget_remains) {
+                    unproved_end_turns += 1;
+                    jack_provider::debug::log(&format!(
+                        "unproved-end-turn round={turns} continues={unproved_end_turns} \
+                         action=refuse"
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "the turn ended with nothing proving the task's goal while budget \
+                             remains — refusing the end and continuing \
+                             ({unproved_end_turns}/{})",
+                            crate::narration::MAX_CONTINUATIONS
+                        ));
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{reason}\n\nThe turn continues: the run still has budget. Do not \
+                                 end it on the claim that the task is done — carry out the check \
+                                 the task names, or state plainly what is not done."
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    // Same reason as the evidence-refusal arm above: a streamed retry can drop the
+                    // very tool call the refusal is asking the model to make.
+                    force_non_stream = true;
+                    continue;
+                }
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
@@ -13459,6 +13549,245 @@ mod tests {
             *seen.lock_ok(),
             vec!["call_a", "call_b"],
             "the runner must see the provider's own ids, in order"
+        );
+    }
+
+    /// #650 (A.4): a headless run must NOT accept `end_turn` while the task's own end-state is
+    /// unproved and budget remains. The task names an artifact (`report.html`), the model claims
+    /// completion without ever touching it, and the run is refused and continued instead of
+    /// stopping — the `circuit-fibsqrt` shape (4 turns, artifact untouched, verifier 0/3).
+    ///
+    /// The bound is pinned too: the refusal is fed back at most `MAX_CONTINUATIONS` times, so a
+    /// model that never produces anything still ends the run rather than spinning. That bound is
+    /// the whole reason `timeout-detection.md` §10.1 can be satisfied — "refuse `end_turn`" with no
+    /// ceiling would convert wrong-done into a timeout, which the spec counts as a regression.
+    #[tokio::test]
+    async fn a_headless_end_turn_is_refused_while_the_goal_is_unproved() {
+        let claim = || {
+            vec![
+                Event::TextDelta {
+                    text: "The task is complete: report.html has been written.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            3,
+            "the unproved completion claim must be refused and the run continued, not ended on the \
+             first claim"
+        );
+        assert_eq!(
+            result.turns, 3,
+            "three model calls: two refusals, then the bound"
+        );
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "once the refusal budget is spent the run ends exactly as it did before #650"
+        );
+        let refusals = result
+            .messages
+            .iter()
+            .filter(|message| {
+                message.is_meta
+                    && matches!(
+                        message.content.first(),
+                        Some(ContentBlock::Text { text })
+                            if text.contains("the run still has budget")
+                    )
+            })
+            .count();
+        assert_eq!(
+            refusals,
+            crate::narration::MAX_CONTINUATIONS as usize,
+            "the refusal is bounded by MAX_CONTINUATIONS, so a model that never acts still ends"
+        );
+        let names_the_gap = result.messages.iter().any(|message| {
+            message.is_meta
+                && matches!(
+                    message.content.first(),
+                    Some(ContentBlock::Text { text })
+                        if text.contains("report.html")
+                )
+        });
+        assert!(
+            names_the_gap,
+            "the refusal must name what is unproven — the artifact the task asked for"
+        );
+    }
+
+    /// #650 (A.4), the other half: when the task's named end-state IS exercised, the same headless
+    /// completion claim is accepted at once. Without this arm the refusal could be a blanket block
+    /// on every headless `end_turn`, which would be the runaway the budget clause exists to avoid.
+    #[tokio::test]
+    async fn a_headless_end_turn_is_accepted_once_the_goal_is_proved() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"report.html\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "The task is complete: report.html is in place.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.turns, 2,
+            "the call that exercises the named artifact, then the completion"
+        );
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert!(
+            !result.messages.iter().any(|message| {
+                message.is_meta
+                    && matches!(
+                        message.content.first(),
+                        Some(ContentBlock::Text { text })
+                            if text.contains("the run still has budget")
+                    )
+            }),
+            "a proved goal needs no refusal: the unproved-end-turn nudge must not appear"
+        );
+    }
+
+    /// #650 keeps interactive behaviour untouched. The same unproved completion claim that is
+    /// refused in a headless run ends an interactive one immediately, because there is a reader
+    /// who can say "go on" — the `#596` construction, one gate over.
+    #[tokio::test]
+    async fn an_interactive_end_turn_is_still_accepted_while_the_goal_is_unproved() {
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "The task is complete: report.html has been written.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    // Ends the artifact with a SENTENCE period, the way a real task does: #650
+                    // fixed `extract_artifacts` to trim a trailing `.` instead of reading it as
+                    // the extension, so this text must still yield the `report.html` criterion.
+                    // The test is a standing guard on that fix as well as on the gate.
+                    text: "Write the summary to report.html.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.turns, 1,
+            "the interactive turn ends where it always did"
+        );
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert!(
+            !result.messages.iter().any(|message| {
+                message.is_meta
+                    && matches!(
+                        message.content.first(),
+                        Some(ContentBlock::Text { text })
+                            if text.contains("the run still has budget")
+                    )
+            }),
+            "no refusal may reach an interactive run"
         );
     }
 
