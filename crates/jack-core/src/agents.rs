@@ -555,11 +555,9 @@ fn normalise_relative(path: &str) -> Option<String> {
         match segment {
             "" | "." => continue,
             ".." => {
-                // Pop a real segment; refuse when there is nothing left to pop.
-                let popped = out.pop();
-                if popped.is_none() {
-                    return None;
-                }
+                // Pop a real segment; `?` refuses when there is nothing left to pop, which is the
+                // "more `..` than segments" case this function reports as `None`.
+                out.pop()?;
             }
             part => out.push(part),
         }
