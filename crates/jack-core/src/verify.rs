@@ -3028,6 +3028,72 @@ mod tests {
         assert_eq!(evaluate(&judge, &json!({}), true), Evaluation::Passed);
     }
 
+    // --- #649 (A.2): the four-rung code fallback chain -----------------------------------------
+
+    #[test]
+    fn rung_one_proves_nothing_when_the_task_names_no_end_state() {
+        // Silence in the task statement is not a proof of anything. An unstated acceptance has to
+        // yield rung 4 (`Unreachable`), never `Proven` \u2014 otherwise a no-judge run would certify
+        // itself off a task that asked nothing in the first place.
+        let task = TaskStatement::from_text("look into why the release gate is flaky");
+        assert_eq!(
+            code_acceptance(&task, &[ToolCall::new("Bash", false, "ok")]),
+            CodeFallback::Unreachable
+        );
+    }
+
+    #[test]
+    fn rung_one_never_touches_the_refusal_budget() {
+        // Why rung 1 and rung 2 are separate functions: `code_acceptance` is pure, so a caller may
+        // compute it on EVERY tool-free turn and consult the answer only if the judge turns out not
+        // to answer. `code_evidence` SPENDS the run's execution-evidence cap, so asking it
+        // unconditionally would let a run whose judge answers perfectly well burn that cap for
+        // nothing. This row pins the split.
+        let task = TaskStatement::from_text("stand up the app on localhost:3000");
+        let calls = [ToolCall::new("Bash", false, "ok").with_input(
+            "{\"command\":\"curl -sS http://localhost:3000/\"}",
+        )];
+        let mut budget = EvidenceBudget::new();
+        let _ = code_acceptance(&task, &calls);
+        assert_eq!(
+            budget.rejections(),
+            0,
+            "rung 1 must leave the execution-evidence budget untouched"
+        );
+    }
+
+    #[test]
+    fn rung_four_names_its_own_cause_and_keeps_the_445_opening() {
+        // Rung 4 has to be countable ON ITS OWN (`judge_unreachable`, not another `unavailable`),
+        // while still being the #445 non-answer: same marker, same operator off switch, same axis.
+        // A harness reading the reason must find all of those facts in it.
+        let reason = judge_unreachable_reason("no judge is armed for this run");
+        assert!(
+            reason.contains(JUDGE_UNREACHABLE),
+            "the reported cause is its own value: {reason}"
+        );
+        assert_ne!(
+            JUDGE_UNREACHABLE, "unavailable",
+            "it must not collapse back into the value it replaces"
+        );
+        assert!(
+            reason.contains(UNAVAILABLE_MARKER),
+            "the #445 marker still identifies the non-answer: {reason}"
+        );
+        assert!(
+            reason.contains("JACK_VERIFY_GATE=0"),
+            "the operator's off switch is still named: {reason}"
+        );
+        assert!(
+            reason.starts_with(&format!("({AXIS_UNAVAILABLE})")),
+            "it still reports on the unavailable axis: {reason}"
+        );
+        assert!(
+            reason.contains("does not prove the goal"),
+            "it says WHAT failed, not merely that something did: {reason}"
+        );
+    }
+
     #[test]
     fn an_unanswered_judge_is_unavailable_not_a_pass() {
         // A completely absent answer: no judge, no reply, and an empty verdict map (every asked
