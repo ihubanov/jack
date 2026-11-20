@@ -626,7 +626,20 @@ mod tests {
         .await;
         match out {
             Outcome::Ok { content, data } => {
-                assert_eq!(content.matches(":alpha").count(), 2, "{content:?}");
+                // Count RENDERED ENTRIES, not the literal `:alpha`. The fixture's `.hidden.txt`
+                // holds `hidden alpha`, which renders as `.hidden.txt:1:hidden alpha` — a matched
+                // entry that contains no `:alpha` at all. The page is the first N entries in walk
+                // order, and that walk is unsorted (`docs/spec/tools/grep.md` §5 leaves ordering
+                // unpinned), so WHICH entries land in the first two is not fixed. Counting
+                // `:alpha` therefore asserted the walk ORDER rather than the cap, and went red on
+                // main (jobs 261977/262230/262701) whenever `.hidden.txt` sorted into the page.
+                // Counting entry lines proves the cap itself, and holds in every walk order.
+                let marker_prefix = "[Grep truncated";
+                let entries = content
+                    .lines()
+                    .filter(|l| !l.starts_with(marker_prefix))
+                    .count();
+                assert_eq!(entries, 2, "{content:?}");
                 let cut = "showing 2 of 5 entries; 3 more omitted";
                 assert!(content.contains(cut), "{content:?}");
                 assert_eq!(data.unwrap()["numLines"], 2);
