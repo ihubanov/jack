@@ -1795,10 +1795,26 @@ mod tests {
         fn drop(&mut self) {
             // A test that observed every completion has already stopped its jobs (the monitor
             // thread reaps them), so there is nothing to signal and no group id to reuse.
-            let finished = self.0.finished.lock().unwrap_or_else(|p| p.into_inner()).len();
-            let started = self.0.started.lock().unwrap_or_else(|p| p.into_inner()).len();
+            let finished = self
+                .0
+                .finished
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            let started = self
+                .0
+                .started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
             if finished < started {
-                for job in self.0.started.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+                for job in self
+                    .0
+                    .started
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                {
                     let Some(group) = job.process_group else {
                         continue;
                     };
@@ -2179,10 +2195,8 @@ mod tests {
     /// `read_tail` bounds the evidence: many lines cannot blow the fold's budget.
     #[test]
     fn the_output_tail_is_bounded_by_lines_and_bytes() {
-        let dir = TailScratch(std::env::temp_dir().join(format!(
-            "jack-431-tail-{}",
-            std::process::id()
-        )));
+        let dir =
+            TailScratch(std::env::temp_dir().join(format!("jack-431-tail-{}", std::process::id())));
         std::fs::create_dir_all(&*dir).unwrap();
         let path = dir.join("big.log");
         let mut text = String::new();
