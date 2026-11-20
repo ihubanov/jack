@@ -574,8 +574,10 @@ def _selftest() -> int:
         failures.append("no-deadline form still contains a timeout wrapper")
 
     # 4. task.toml reading, against the real cached task configs when present.
-    cache = Path("/media/data/fun-noSync/tools/tb2-sandbox/cache/harbor/tasks")
-    if cache.is_dir():
+    # The harbor task cache location is host-specific: name it in the environment, never here.
+    cache_dir = os.environ.get("JACK_TB_TASK_CACHE", "")
+    cache = Path(cache_dir) if cache_dir else None
+    if cache is not None and cache.is_dir():
         seen = {}
         for toml_path in sorted(cache.glob("*/*/task.toml")):
             name = toml_path.parent.name
@@ -585,7 +587,7 @@ def _selftest() -> int:
         check("install-windows-3.11 timeout", seen.get("install-windows-3.11"), 3600.0)
         check("fix-code-vulnerability timeout", seen.get("fix-code-vulnerability"), 900.0)
     else:
-        print("skip task.toml checks (no harbor task cache on this host)")
+        print("skip task.toml checks (set JACK_TB_TASK_CACHE to a harbor task cache to run them)")
 
     print()
     if failures:
