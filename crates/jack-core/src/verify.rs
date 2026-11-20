@@ -2824,10 +2824,7 @@ mod tests {
 
         // #647: the refusal budget. Unset keeps the shipped default; an explicit value is taken;
         // zero is lifted to one so the model always gets its single correction turn.
-        assert_eq!(
-            set.max_refusals, DEFAULT_MAX_REFUSALS,
-            "an unset budget keeps the shipped one"
-        );
+        assert_eq!(set.max_refusals, DEFAULT_MAX_REFUSALS, "unset = shipped default");
         let budgeted = VerificationSettings::from_get(|key| match key {
             "JACK_VERIFY_MAX_REFUSALS" => Some(" 3 ".into()),
             _ => None,
@@ -2843,8 +2840,9 @@ mod tests {
             _ => None,
         });
         assert_eq!(
-            junk.max_refusals, DEFAULT_MAX_REFUSALS,
-            "an unparsable budget is ignored, not silently reset to a surprise"
+            junk.max_refusals,
+            DEFAULT_MAX_REFUSALS,
+            "an unparsable budget is ignored, not reset to a surprise"
         );
 
         // The neutral library value is deliberately still off (the install policy is from_env).

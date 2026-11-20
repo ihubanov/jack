@@ -362,11 +362,7 @@ async fn a_refusal_names_its_remaining_budget() {
         .map(text_of)
         .filter(|text| text.contains("refusal "))
         .collect();
-    assert_eq!(
-        refusals_seen.len(),
-        2,
-        "one refusal per correction turn: {refusals_seen:?}"
-    );
+    assert_eq!(refusals_seen.len(), 2, "one steer per correction turn");
     assert!(
         refusals_seen[0].contains("refusal 1 of 2"),
         "the first refusal names its count and the budget: {}",
@@ -383,7 +379,8 @@ async fn a_refusal_names_its_remaining_budget() {
         "the block after the last allowed refusal finds the budget spent"
     );
     assert_eq!(
-        result.turns, 3,
+        result.turns,
+        3,
         "two correction turns, then the ending: the fourth script is never requested"
     );
     assert_eq!(provider.requests().len(), 3);
