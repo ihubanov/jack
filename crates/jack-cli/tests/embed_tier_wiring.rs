@@ -191,10 +191,11 @@ server.serve_forever()
 ///   `llama-server` the node owns — a bare `SIGKILL` would strand the grandchildren;
 /// * **`SIGKILL` of this test binary** — no `Drop` runs, so the directory and any child DO survive.
 ///   That residue is now small in the only place it matters: `TMPDIR` puts it under `~/Documents`,
-///   off the root disk (see `.claude-local/.../skills/work-issue/SKILL.md`, "Where a lane's work
-///   dirs live on the Jetson"), and the pre-clean in [`Scratch::new`] reuses the name so the next
-///   run overwrites rather than accumulates. A guard cannot cover an uncatchable signal; moving
-///   the residue off the filling partition is the only thing that can, and it is done there.
+///   off the root disk (the lane's Jetson hygiene rule: `~/.local/state/jack-fleet/LANE-RESUME-tools.md`
+///   sets `CARGO_TARGET_DIR=~/Documents/...`, and `LANE-RESUME-jack-lane.md` states
+///   `TMPDIR=$HOME/Documents/tmp`), and the pre-clean in [`Scratch::new`] reuses the name so the
+///   next run overwrites rather than accumulates. A guard cannot cover an uncatchable signal;
+///   moving the residue off the filling partition is the only thing that can, and it is done there.
 ///
 /// `Deref<Target = Path>` keeps every call site reading as before (`dir.join(..)`, `&dir` for a
 /// `&Path` parameter). The children sit behind a `RefCell` because a test hands `&dir` and
