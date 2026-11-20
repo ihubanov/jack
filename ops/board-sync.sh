@@ -15,7 +15,12 @@
 #       unless an MR says so explicitly.
 #   R4  #N was in-review, no open MR references it any more, not completed -> state::in-progress.
 #   R5  closed issues carry state::done (cosmetic, keeps the Done column honest).
-#   Never touches: state::blocked set by a human (R2/R4 do not override blocked), needs-operator-ruling.
+#   R6  an EPIC (type::epic) carries NO state:: label: it is a container, never work in flight. It
+#       lives in its own board list. (2026-11-20: R1 put six freshly split epics back into Ready.)
+#   R7  work in flight is derived, not hand-set: #N is state::in-progress exactly while a remote
+#       branch named `<anything>/<N>-...` has a commit newer than FRESH_DAYS and no open MR
+#       references #N. No such branch and no MR -> back to state::ready. So the column cannot rot.
+#   Never touches: state::blocked set by a human (R2/R4/R7 do not override blocked), needs-operator-ruling.
 #
 #   ops/board-sync.sh             # apply
 #   ops/board-sync.sh --dry-run   # print what it WOULD change
@@ -45,8 +50,9 @@ def completes(mr):
     return out
 
 
-def plan(issues, open_mrs, merged_mrs):
-    """Pure: return a list of actions (iid, op, arg). op in {set, close}."""
+def plan(issues, open_mrs, merged_mrs, working=frozenset()):
+    """Pure: return a list of actions (iid, op, arg). op in {set, close, clear}.
+    `working` = issue numbers with a fresh lane branch (R7)."""
     acts = []
     in_review = set().union(*[refs(m) for m in open_mrs]) if open_mrs else set()
     done_by = {}
@@ -63,12 +69,18 @@ def plan(issues, open_mrs, merged_mrs):
         if n in done_by and n not in in_review:
             acts.append((n, "close", done_by[n]))
             continue
+        if "type::epic" in labels:                # R6: a container, never a card in a state column
+            if cur:
+                acts.append((n, "clear", ""))
+            continue
         if "state::blocked" in cur:
             want = "state::blocked"
         elif n in in_review:
             want = "state::in-review"
-        elif cur and cur[0] == "state::in-review":
-            want = "state::in-progress"          # R4: its MR merged or closed
+        elif n in working:
+            want = "state::in-progress"          # R7: a fresh lane branch, no MR yet
+        elif cur and cur[0] in ("state::in-review", "state::in-progress"):
+            want = "state::ready"                # R4/R7: no MR and no fresh branch -> not in flight
         elif cur:
             want = cur[0]
         else:
@@ -86,11 +98,16 @@ def self_test():
               I(7, [], "closed"), I(8, ["state::in-progress"])]
     open_mrs = [M(100, "Relates to #3: x"), M(101, "Relates to #5: y")]
     merged = [M(90, "Relates to #6", "body\nCompletes #6"), M(91, "Relates to #8", "fix(#8) Relates to #8")]
-    got = sorted(plan(issues, open_mrs, merged))
-    want = sorted([(1, "set", "state::ready"), (2, "set", "state::in-progress"),
-                   (3, "set", "state::in-review"), (4, "set", "state::in-progress"),
-                   (6, "close", 90), (7, "set", "state::done")])
-    # 5 stays blocked although an MR references it; 8 is NOT closed (no Completes trailer).
+    issues += [I(9, ["state::ready", "type::epic"]), I(10, ["type::epic"]), I(11, ["state::ready"]),
+               I(12, ["state::in-progress"]), I(13, ["state::blocked"])]
+    got = sorted(plan(issues, open_mrs, merged, working={8, 11, 13}))
+    want = sorted([(1, "set", "state::ready"), (2, "set", "state::ready"),
+                   (3, "set", "state::in-review"), (4, "set", "state::ready"),
+                   (6, "close", 90), (7, "set", "state::done"),
+                   (9, "clear", ""), (11, "set", "state::in-progress"), (12, "set", "state::ready")])
+    # 5 stays blocked although an MR references it; 8 is NOT closed (no Completes trailer) and stays
+    # in-progress because its branch is fresh; 2 and 12 claimed in-progress with no branch -> ready;
+    # 9 loses its state label and 10 is left alone (epics); 13 stays blocked despite a branch.
     if got != want:
         print("SELF-TEST FAILED\n got: %s\nwant: %s" % (got, want)); sys.exit(1)
     print("self-test ok: %d actions, blocked kept, no close without 'Completes #N'" % len(got))
@@ -140,7 +157,21 @@ issues = pages("/issues?state=opened") + pages("/issues?state=closed&updated_aft
 open_mrs = pages("/merge_requests?state=opened")
 merged = pages("/merge_requests?state=merged&order_by=updated_at&sort=desc&updated_after=" +
                urllib.parse.quote("2026-11-11T00:00:00Z"))
-acts = plan(issues, open_mrs, merged)
+import datetime
+FRESH_DAYS = 3
+BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)-")
+cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=FRESH_DAYS)
+working = set()
+for b in pages("/repository/branches"):
+    m = BRANCH_ISSUE.search(b.get("name") or "")
+    when = ((b.get("commit") or {}).get("committed_date") or "").replace("Z", "+00:00")
+    try:
+        fresh = bool(when) and datetime.datetime.fromisoformat(when) >= cutoff
+    except ValueError:
+        fresh = False
+    if m and fresh and not b.get("merged"):
+        working.add(int(m.group(1)))
+acts = plan(issues, open_mrs, merged, working)
 for n, op, arg in acts:
     print(("DRY " if DRY else "") + f"#{n} {op} {arg}")
     if DRY:
@@ -148,6 +179,8 @@ for n, op, arg in acts:
     if op == "set":
         write("PUT", f"/issues/{n}", {"add_labels": arg,
               "remove_labels": ",".join(s for s in STATES if s != arg)})
+    elif op == "clear":
+        write("PUT", f"/issues/{n}", {"remove_labels": ",".join(STATES)})
     else:
         write("POST", f"/issues/{n}/notes", {"body": f"board-sync: closed — !{arg} says `Completes #{n}`."})
         write("PUT", f"/issues/{n}", {"state_event": "close", "add_labels": "state::done",
