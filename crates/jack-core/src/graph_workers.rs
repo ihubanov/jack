@@ -18,13 +18,23 @@
 //!
 //! [`pool_workers`] is the gate: it asks [`crate::planner::GraphSwitch`] first, so a pilot that is
 //! off (`JACK_GRAPH=0`, or a falsy deprecated alias) never stands a pool up no matter what size was
-//! asked for. The size itself still comes from the pre-#609 `JACK_GRAPH_WORKERS` name, default one
-//! — [`jack_graph::workers::workers_from_env`] clamps it to `1..=MAX_WORKERS` — and one worker
-//! means the loop's own single inference stays the executor.
+//! asked for. When the pilot is on, the **width is computed, not configured** — see
+//! [`planned_width`]: it is the number of ready subtasks that are mutually independent, bounded by
+//! the operator's cap (`JACK_GRAPH_MAX_WORKERS`, default and ceiling
+//! [`jack_graph::workers::MAX_WORKERS`]).
 //!
 //! So "the pilot is on by default" opens the gate; it does not, by itself, start a second executor.
-//! That is deliberate: the f2474f74 re-run measured workers=1 in both arms, 15 and 17 of 25 against
-//! a 17 baseline, so the measured ON state is the one with no extra pool.
+//! A width of one — and that is what every plan gets until its subtasks declare what they write —
+//! means the loop's own single inference stays the executor, which is the state the f2474f74 re-run
+//! measured (workers=1 in both arms, 15 and 17 of 25 against a 17 baseline).
+//!
+//! ## Independence is declared, and counted in code
+//!
+//! The model judges the decomposition; code counts the width. A subtask declares the files it
+//! writes in its `write_set` node field, and two subtasks are independent only when those sets are
+//! disjoint. A subtask that declares nothing is **not** independent of anything — the rule is
+//! "unknown means serialise", because running two executors over the same file is how a parallel
+//! plan loses work, and silence is not evidence of disjointness.
 //!
 //! ## Why this is UNWIRED
 //!
@@ -67,11 +77,14 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
     ready
 }
 
-/// Work every ready subtask in `journal`'s graph with a pool of [`pool_workers`] workers.
+/// Work every ready subtask in `journal`'s graph with a pool whose width is this frontier's
+/// independent count, bounded by the operator's cap (#609).
 ///
 /// `claims_dir` is where the CAS files live; `execute` runs one subtask and reports what it spent.
-/// The size is the deprecated `JACK_GRAPH_WORKERS` parse, defaulting to today's single worker;
-/// whether to call this at all is the graph pilot's switch, checked by [`pool_workers`].
+/// The width is [`planned_width`] — computed from the ready set, never configured — so a plan whose
+/// subtasks declare no `write_set` gets one worker and takes exactly the single-executor path it
+/// took before this width existed. Whether to call this at all is the graph pilot's switch, checked
+/// by [`pool_workers`].
 ///
 /// # Errors
 ///
@@ -96,31 +109,114 @@ where
         return Ok(RunReport::default());
     }
     let claims = Claims::new(claims_dir);
-    Pool::new(&claims, journal).run(&ready, execute)
+    let width = planned_width(&graph, &ready, max_width());
+    Pool::new(&claims, journal)
+        .with_workers(width)
+        .run(&ready, execute)
 }
 
-/// The pool size this process should use — `1` unless the graph pilot is on and a size was set.
+/// The width this round should run at: the independent ready count, bounded by `cap` (#609).
 ///
-/// The one place the loop asks whether to run a pool at all. Since #609 the pilot is one switch,
-/// so this asks [`crate::planner::GraphSwitch`] rather than reading the environment itself: there
-/// is one resolution point, and `jack-graph` no longer parses an on/off variable of its own (its
-/// [`jack_graph::workers::DEFAULT_WORKERS`] is the size for a pool someone constructed directly).
+/// Split out from [`run_ready`] so the number is testable on its own — the invariant "a linear plan
+/// runs one worker" is a property of this function, not of a thread schedule, and pinning it here
+/// is what makes the claim checkable without an inference or a pool.
+#[must_use]
+pub fn planned_width(graph: &Graph, ready: &[String], cap: usize) -> usize {
+    // At least one: a single ready subtask is one executor, and `Pool` treats zero as one anyway.
+    independent_ready(graph, ready).len().clamp(1, cap.max(1))
+}
+
+/// The widest a pool may be: the operator's cap, lowerable by `JACK_GRAPH_MAX_WORKERS` and never
+/// above [`jack_graph::workers::MAX_WORKERS`] (#609).
+#[must_use]
+pub fn max_width() -> usize {
+    jack_graph::workers::max_width_from_env()
+}
+
+/// How many workers this frontier supports — **computed, not configured** (#609).
 ///
-/// **A return of `1` means "do not run a pool".** The main loop's own single worker inference is
-/// then the executor. That is the shipped state: the pilot is ON by default but the pool size
-/// defaults to one, which is exactly the configuration the f2474f74 re-run measured — workers=1 in
-/// both arms, 15 and 17 of 25 against a 17 baseline — so "on by default" opens the gate without
-/// standing up a second executor.
+/// `min(the largest set of ready subtasks that are mutually independent, `cap`)`. This is the whole
+/// of "the model judges, code counts": nothing here asks a model anything, and nothing here trusts a
+/// configured size.
 ///
-/// The size still comes from the deprecated `JACK_GRAPH_WORKERS` name, because retiring that parse
-/// would leave no way to run a pool at all; a falsy value there is the pilot's off-alias, which
-/// [`crate::planner::GraphSwitch`] handles.
+/// ## What independence means
+///
+/// Two subtasks are independent when the sets of files they will write are **disjoint**. Each
+/// subtask declares its files in the `write_set` field of its node, as an array of path strings. A
+/// subtask that declares nothing is independent of nothing, so it is never counted beside a peer —
+/// "unknown means serialise". This is the guard the design puts in **code** rather than in a
+/// prompt: a prompt can be ignored, and this cannot.
+///
+/// A single ready subtask independently supports a width of one. Zero ready subtasks support zero,
+/// which the caller reads as "no pool" and which keeps a linear plan on the single-executor path.
+///
+/// ## Why greedy is the right answer here
+///
+/// Choosing the largest set of pairwise-disjoint sets is a maximum-independent-set problem, which is
+/// NP-hard in general; a greedy pass in a fixed order is not. That is acceptable because this number
+/// is a **guard**, not an optimum: any set of mutually disjoint subtasks is safe to run together, and
+/// a smaller set is only slower, never wrong. Taking them in sorted-id order also makes the answer
+/// reproducible, which is worth more than a better packing — the decision has to be the same on two
+/// runs of the same graph or a report cannot be compared.
+#[must_use]
+pub fn independent_ready(graph: &Graph, ready: &[String]) -> Vec<String> {
+    let mut chosen: Vec<String> = Vec::new();
+    // Every file claimed by a subtask already chosen for this round.
+    let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for id in ready {
+        let Some(node) = graph.node(id) else { continue };
+        let Some(files) = write_set_of(&node.fields) else {
+            // Undeclared: it runs alone. Not an error — the plan simply did not say, and silence
+            // must never be read as "disjoint from everything".
+            continue;
+        };
+        if files.is_empty() {
+            continue;
+        }
+        if files.iter().any(|f| taken.contains(f)) {
+            continue;
+        }
+        taken.extend(files.iter().cloned());
+        chosen.push(id.clone());
+    }
+    chosen
+}
+
+/// The files a subtask declares it will write, or `None` when it declares nothing.
+///
+/// `None` and `Some(empty)` mean the same thing to [`independent_ready`] — serialise — but they are
+/// kept distinct here so the reader can tell "the field is absent" from "the field says no paths".
+fn write_set_of(fields: &serde_json::Value) -> Option<std::collections::BTreeSet<String>> {
+    let raw = fields.get("write_set")?.as_array()?;
+    Some(
+        raw.iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .collect(),
+    )
+}
+
+/// The widest this process **may** run a pool: `1` when the pilot is off, else the operator's cap
+/// (#609).
+///
+/// This is the cheap, graph-free gate the loop checks before it touches the store: if it returns
+/// `1`, no pool can ever run this turn and nothing more needs reading. It is deliberately **not**
+/// the width — the width is per-frontier and is decided by [`planned_width`] inside
+/// [`run_graph_workers`]. Returning the cap here is what lets a plan with declared, disjoint write
+/// sets reach a pool at all; a plan that declares none is still stopped one layer down, at width
+/// one, exactly as before.
+///
+/// Since #609 the pilot is one switch, so this asks [`crate::planner::GraphSwitch`] rather than
+/// reading an on/off variable of its own, and the cap comes from `JACK_GRAPH_MAX_WORKERS`. The
+/// pre-#609 `JACK_GRAPH_WORKERS` name is no longer read here as a size; it survives only as the
+/// pilot's deprecated off-alias, which [`crate::planner::GraphSwitch`] handles.
 #[must_use]
 pub fn pool_workers() -> usize {
     if !crate::planner::GraphSwitch::from_env().enabled {
         return 1;
     }
-    jack_graph::workers::workers_from_env()
+    max_width()
 }
 
 /// #612 Stage 3: the pool's executor — "run one subtask, report what it produced".
@@ -287,6 +383,14 @@ pub fn run_graph_workers(
     execute: impl Fn(&str, &str) -> SubtaskRun + Sync,
 ) -> Result<RunReport, PoolError> {
     let graph = journal.replay()?;
+    // #609: the width is decided HERE, from this frontier, before any claim file is touched. At a
+    // width of one there is no pool to stand up: the caller's own single inference is the executor,
+    // and returning the empty report is how it learns nothing was claimed. That is the linear/undeclared
+    // case, so a plan with no disjoint write sets keeps exactly the single-executor path it had.
+    let ready = ready_subtasks(&graph);
+    if planned_width(&graph, &ready, max_width()) <= 1 {
+        return Ok(RunReport::default());
+    }
     let claims_dir: PathBuf = claims_dir.into();
     run_ready(journal, claims_dir, |id| {
         let started = std::time::Instant::now();
@@ -580,19 +684,163 @@ mod tests {
     // executor is a plain closure, so these run on a machine with no provider (the Jetson, CI).
 
     #[test]
-    fn the_default_worker_count_does_not_run_a_pool() {
-        // The load-bearing invariant (#612 ruling 7): at the default there is no pool, so the
-        // loop's own single worker inference stays the executor. `pool_workers` reads the same
-        // variable `Pool::new` reads, so this asserts the parse the loop gates on rather than a
-        // second interpretation of it.
+    fn an_undeclared_plan_runs_at_width_one_however_large_the_cap_is() {
+        // The load-bearing invariant (#609): the cap is a ceiling, not a size. A plan whose
+        // subtasks declare no `write_set` computes a width of one even when the operator has raised
+        // the cap as far as it goes — so "default ON" cannot put a second executor behind work that
+        // never said it was independent.
+        let graph = graph_with("g", &["a", "b", "c"]);
+        let ready = ready_subtasks(&graph);
+        assert_eq!(ready.len(), 3, "three subtasks are ready");
         assert_eq!(
-            jack_graph::workers::workers_from(None),
+            planned_width(&graph, &ready, jack_graph::workers::MAX_WORKERS),
             1,
-            "unset is one worker, and one worker means no pool"
+            "no declared write sets means no parallelism, whatever the cap says"
         );
-        assert!(
-            jack_graph::workers::workers_from(None) <= 1,
-            "the gate the loop checks must be closed by default"
+        // The CAP defaults to the ceiling. Asserted through the pure parse, not `max_width()`,
+        // because the latter reads the process environment that every test in this binary shares.
+        assert_eq!(
+            jack_graph::workers::max_width_from(None),
+            jack_graph::workers::MAX_WORKERS,
+            "an unset cap is the ceiling; the WIDTH is what stays at one"
+        );
+    }
+
+    /// A graph whose subtasks each declare a `write_set` at construction.
+    ///
+    /// Declared in the `Node` event itself rather than by re-applying a second `Node` for the same
+    /// id: `Graph::apply` refuses a duplicate id, so "amend the node later" is not a thing the
+    /// journal supports — the first record is the node.
+    fn graph_with_write_sets(goal: &str, sets: &[(&str, &[&str])]) -> Graph {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: goal.to_string(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, files)) in sets.iter().enumerate() {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": files }),
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: goal.to_string(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        graph
+    }
+
+    #[test]
+    fn subtasks_with_disjoint_write_sets_are_independent_up_to_the_cap() {
+        let graph = graph_with_write_sets(
+            "g",
+            &[
+                ("a", &["x.rs"]),
+                ("b", &["y.rs"]),
+                ("c", &["z.rs"]),
+                ("d", &["w.rs"]),
+            ],
+        );
+        let ready = ready_subtasks(&graph);
+        assert_eq!(ready.len(), 4, "four ready subtasks");
+        assert_eq!(
+            planned_width(&graph, &ready, 3),
+            3,
+            "four disjoint subtasks, capped at three"
+        );
+        assert_eq!(
+            planned_width(&graph, &ready, 8),
+            4,
+            "and all four when the cap allows it"
+        );
+    }
+
+    #[test]
+    fn two_subtasks_sharing_a_file_never_share_a_round() {
+        // The code-side guard the design asks for: a shared file is not a shared round. `a` and `b`
+        // both write `shared.rs`, so at most one of them may be counted beside a peer.
+        let graph = graph_with_write_sets(
+            "g",
+            &[
+                ("a", &["shared.rs", "a.rs"]),
+                ("b", &["shared.rs", "b.rs"]),
+            ],
+        );
+        let ready = ready_subtasks(&graph);
+        let chosen = independent_ready(&graph, &ready);
+        assert_eq!(
+            chosen.len(),
+            1,
+            "a shared file means they cannot run together: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn an_undeclared_subtask_is_not_paired_with_a_declared_one() {
+        // "Unknown means serialise", and the two ways of being unknown both serialise: a subtask
+        // with NO `write_set` field at all (`silent`) and one whose field is an empty array
+        // (`empty`). Either may write anything, so neither may be counted beside a peer.
+        let graph = graph_with_write_sets(
+            "g",
+            &[("declared", &["known.rs"]), ("empty", &[]), ("silent", &[])],
+        );
+        let ready = ready_subtasks(&graph);
+        assert_eq!(ready.len(), 3, "three ready subtasks");
+        assert_eq!(
+            planned_width(&graph, &ready, 8),
+            1,
+            "one declared + two silent is a width of one, not three"
+        );
+        // And the field being absent and the field being empty agree, which is the property that
+        // lets `write_set_of` treat them the same rather than growing two code paths.
+        let undeclared = graph_with("g", &["a", "b"]);
+        assert_eq!(
+            planned_width(&undeclared, &ready_subtasks(&undeclared), 8),
+            1,
+            "no `write_set` at all is the same answer"
+        );
+    }
+
+    #[test]
+    fn the_graph_pool_returns_before_touching_claims_at_width_one() {
+        // The single-executor path must stay untouched: at width one no claim directory is created,
+        // so an undeclared linear plan behaves exactly as it did before the pool existed.
+        let dir = scratch("width-one");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, kind) in [("g", NodeKind::Goal), ("a", NodeKind::Subtask)] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind,
+                    ts: 1,
+                    fields: json!({}),
+                })
+                .expect("node");
+        }
+        let claims = dir.join("claims");
+        let seen = AtomicUsize::new(0);
+        let report = run_graph_workers(&journal, claims.clone(), |_id, _prompt| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            SubtaskRun::done("unused", 0)
+        })
+        .expect("no store fault");
+        assert_eq!(report.claimed, 0, "nothing was claimed");
+        assert_eq!(report.max_width_used, 0, "and nothing ran");
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            0,
+            "the executor was never called"
         );
     }
 

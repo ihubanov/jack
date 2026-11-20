@@ -612,6 +612,28 @@ production `jack --print` has: `main.rs:2217` `persist: !cli.no_session_persiste
 the TB adapter forwards no `--no-session-persistence`. So both switches are genuinely armable inside
 a container — the earlier reading that they were inert was a stale-sha artifact.
 
+### Superseded again: the width is now COMPUTED, not configured (#609, dynamic width)
+
+The paragraph below describes the state at `eaf8825f`, where `JACK_GRAPH_WORKERS` still set a fixed
+pool SIZE. That size parse is **gone**. A pool's width is now computed each round — the number of
+ready subtasks that are mutually **independent** (their declared `write_set` files are disjoint,
+with "declared nothing" counting as not independent), capped by `JACK_GRAPH_MAX_WORKERS` (default
+and hard ceiling **8**).
+
+Consequences for every arm text below:
+
+- `JACK_GRAPH_WORKERS` is now **only** the pilot's deprecated off-alias. It no longer selects a
+  size, so an arm that sets it to `1` or `2` selects nothing. Use `JACK_GRAPH_MAX_WORKERS` to BOUND
+  the width, remembering that a bound is not a promise.
+- The contrast "one executor vs two executors" is no longer expressible by environment at all. It is
+  a property of the PLAN: a linear plan declares no independent siblings, so its computed width is
+  1 in every trial no matter what the cap says.
+- `graph_counts.max_width_used` is the measurement. A width arm must quote it; the requested or
+  capped number is not evidence that more than one executor ran.
+- A **transient** failure (429/503, timeout) stops the pool taking new work for the rest of the
+  round — a code-side back-off, so a pressured provider is not widened by the pool. Rows not taken
+  stay `Open` for a later round.
+
 ### ...and that measurement is superseded too: #609 collapsed both into ONE switch
 
 The table above is right about `a2056d98f` and wrong about HEAD. Since #609 the graph pilot is a
@@ -619,8 +641,8 @@ single switch, **`JACK_GRAPH`, ON by default** (`crates/jack-core/src/planner.rs
 governing the planner split and the worker pool together. `JACK_GRAPH_PLANNER` and
 `JACK_GRAPH_WORKERS` are **deprecated aliases**, not product knobs: a falsy value on either turns the
 whole pilot OFF (with a one-line debug note), a truthy value does nothing, and an explicit
-`JACK_GRAPH` wins over both outright. `JACK_GRAPH_WORKERS` additionally still sets pool *size*
-(default 1, clamped 1..=64); it never decides on/off.
+`JACK_GRAPH` wins over both outright. `JACK_GRAPH_WORKERS` no longer sets pool *size* — that parse
+is retired (see the dynamic-width note above); it can only turn the pilot off.
 
 **Consequence for the arms below — read before launching anything:**
 

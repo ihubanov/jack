@@ -44,9 +44,13 @@ agents:
       # The pilot's ONE switch. Explicit rather than omitted: ON is the default since #609, and an
       # inherited environment must not be able to flip it.
       JACK_GRAPH: "1"
-      # The pool SIZE, not a switch — redundant with DEFAULT_WORKERS = 1 but self-documenting: this
-      # arm holds the pool at one executor so pool width is the only thing arm 2 changes.
-      JACK_GRAPH_WORKERS: "1"
+      # NOT a size, and deliberately NOT set. Since the dynamic-width change (#609) the pool WIDTH is
+      # computed per round from the plan's declared disjoint write sets and the old fixed-size parse
+      # is gone; `JACK_GRAPH_WORKERS` survives only as a deprecated off-alias, so setting it here
+      # would not hold the pool at one executor. What actually holds this arm at one is the plan: a
+      # linear plan declares no independent siblings, so the computed width is 1. Read
+      # `graph_counts.max_width_used` to confirm it, rather than trusting this block.
+      JACK_GRAPH_MAX_WORKERS: "1"
 datasets:
   # TODO(resolved at launch): the 25-task hold-out subset. The closed ab4 arms were scored on it,
   # but no subset selector appears in this repo's yamls and harbor is not importable here, so this

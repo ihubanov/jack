@@ -72,7 +72,7 @@
 //! planner's, exactly as choosing the rows in the first place is.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -82,7 +82,7 @@ use crate::claims::{
 };
 use crate::{GraphError, GraphEvent, Journal, NodeState};
 
-/// The pool size [`Pool::new`] uses: one worker.
+/// The size a pool gets when nothing asks for more: one worker.
 ///
 /// One, and the default is load-bearing rather than a placeholder: at one worker there is nothing
 /// to contend with, so the loop behaves exactly as today's single-worker path and asking for more
@@ -90,38 +90,50 @@ use crate::{GraphError, GraphEvent, Journal, NodeState};
 ///
 /// Since #609 there is **no on/off switch behind this**. Whether the graph pilot runs is decided
 /// once in `jack-core`'s `planner::GraphSwitch` (from `JACK_GRAPH`); this constant is only the size
-/// a pool gets when nothing asks for more, and callers that want a larger pool size it
-/// programmatically with [`Pool::with_workers`] or through [`workers_from_env`].
+/// a pool gets when nothing asks for more. A pool constructed directly may set any size up to
+/// [`MAX_WORKERS`] with [`Pool::with_workers`]; a pool the frontier drives is sized per round by
+/// `jack-core`'s `graph_workers::planned_width`, capped by [`max_width_from_env`].
 pub const DEFAULT_WORKERS: usize = 1;
 
-/// The most workers a typo can ask for. A pool larger than this is a misconfiguration rather than
-/// an intent, and spawning it would spend the machine before anyone noticed.
-pub const MAX_WORKERS: usize = 64;
+/// The **hard ceiling** on a pool this tree will ever stand up (#609): eight.
+///
+/// A pool larger than this on a single machine spends the host before anyone notices, and the
+/// measured work does not reward it — the width that matters is "how many subtasks are genuinely
+/// independent", which is a small number on any real plan. So the cap is both the default and the
+/// ceiling: `JACK_GRAPH_MAX_WORKERS` may lower it and may never raise it. Clamped rather than
+/// rejected, so a typo falls back to the default instead of taking the session down.
+pub const MAX_WORKERS: usize = 8;
 
-/// Read the pre-#609 pool-size variable `JACK_GRAPH_WORKERS`, clamped to `1..=MAX_WORKERS`.
+/// The default cap on a pool's width (#609): [`MAX_WORKERS`].
+pub const DEFAULT_MAX_WORKERS: usize = MAX_WORKERS;
+
+/// Read the cap on a pool's **width** from `JACK_GRAPH_MAX_WORKERS`, clamped to `1..=MAX_WORKERS`.
 ///
-/// **Deprecated (#609).** The name survives only because retiring the parse outright would leave
-/// no way to size a pool from the environment at all; it is no longer an on/off knob — a falsy
-/// value there is the graph pilot's off-alias, handled by `jack-core`'s `planner::GraphSwitch`,
-/// which is also the only thing that decides whether a pool runs. This function is called from
-/// `jack-core`'s `graph_workers::pool_workers` after that switch has been consulted, never to
-/// decide on/off by itself.
+/// This is a **cap, not a size** (#609). The pool size is computed per frontier from how many
+/// ready subtasks are mutually independent (see `jack-core`'s `graph_workers::planned_width`); this
+/// setting can only lower the ceiling that computation is bounded by. It is the one knob an
+/// operator has for "run fewer workers", and there is no way to ask for more than
+/// [`MAX_WORKERS`].
 ///
-/// Read the way this tree's other knobs are read — trim, parse, default — and clamped rather than
-/// rejected, so a bad value falls back to the default instead of taking the session down.
+/// It replaces the pre-#609 `JACK_GRAPH_WORKERS` **size** parse, which is gone: a fixed size is a
+/// preference the frontier cannot honour, so it is no longer a product knob. That name survives
+/// only as the graph pilot's deprecated off-alias in `jack-core`'s `planner::GraphSwitch`, where it
+/// can turn the pilot OFF and nothing else.
+///
+/// Read the way this tree's other knobs are read — trim, parse, default, clamp.
 #[must_use]
-pub fn workers_from_env() -> usize {
-    workers_from(std::env::var("JACK_GRAPH_WORKERS").ok().as_deref())
+pub fn max_width_from_env() -> usize {
+    max_width_from(std::env::var("JACK_GRAPH_MAX_WORKERS").ok().as_deref())
 }
 
-/// The parse behind [`workers_from_env`], split out so it is testable without touching the process
-/// environment (which every test in the binary shares).
+/// The parse behind [`max_width_from_env`], split out so it is testable without touching the
+/// process environment (which every test in the binary shares).
 #[must_use]
-pub fn workers_from(value: Option<&str>) -> usize {
+pub fn max_width_from(value: Option<&str>) -> usize {
     value
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_WORKERS)
+        .unwrap_or(DEFAULT_MAX_WORKERS)
         .min(MAX_WORKERS)
 }
 
@@ -244,6 +256,17 @@ pub struct RunReport {
     pub lost: usize,
     /// Expired leases reclaimed by the sweep before any worker claimed.
     pub swept: usize,
+    /// The **widest number of subtasks this run executed at the same instant** — measured, never
+    /// the requested worker count (#609).
+    ///
+    /// This is deliberately not `workers`: a pool can be asked for eight and still run one at a
+    /// time because only one row was ready, or because every execution failed fast. Reporting the
+    /// request would make a linear run look parallel. So each execution brackets itself with an
+    /// in-flight counter, and the peak of that counter is what lands here.
+    ///
+    /// `1` is the single-executor path; `0` means nothing ran. On a linear plan this is `1` in
+    /// every trial, which is the invariant the #609 A/B predicts.
+    pub max_width_used: usize,
     /// Every subtask this run was offered, one row each, sorted by id — including the ones it
     /// never executed, so a caller can see a refusal as a row rather than as a missing one.
     pub tasks: Vec<TaskReport>,
@@ -319,22 +342,27 @@ pub struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
-    /// A pool at this tree's defaults: [`DEFAULT_WORKERS`] workers unless the deprecated
-    /// `JACK_GRAPH_WORKERS` size parse says otherwise, a 90 s lease
-    /// refreshed every 15 s, and the real clock.
+    /// A pool at this tree's defaults: [`DEFAULT_WORKERS`] worker, a 90 s lease refreshed every
+    /// 15 s, and the real clock.
+    ///
+    /// Deliberately **one**, not `max_width_from_env()`: a pool constructed directly has no
+    /// frontier to size it, and defaulting to the cap here would make every caller that forgot to
+    /// choose a width stand up eight threads. A caller that knows its width — the only production
+    /// one, `jack-core`'s `run_ready` — calls [`Self::with_workers`] with the frontier's answer.
     #[must_use]
     pub fn new(claims: &'a Claims, journal: &'a Journal) -> Self {
         Self {
             claims,
             journal,
-            workers: workers_from_env(),
+            workers: DEFAULT_WORKERS,
             lease_ms: DEFAULT_LEASE_MS,
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
             pace: &REAL_TIME,
         }
     }
 
-    /// Run this many workers. Zero is not a pool, so it is treated as one.
+    /// Run this many workers. Zero is not a pool, so it is treated as one, and the width is
+    /// clamped to [`MAX_WORKERS`] — the hard ceiling holds even for a caller that asks for more.
     #[must_use]
     pub fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.clamp(1, MAX_WORKERS);
@@ -395,6 +423,19 @@ impl<'a> Pool<'a> {
             ..RunReport::default()
         };
 
+        // #609: how many subtasks are executing at this instant, and the highest value it ever
+        // took. Bracketing the execution (not the claim) is what makes this a measurement of
+        // concurrency rather than of the worker count: a worker that is refused a row, or that
+        // finishes in microseconds, never inflates it. The peak is read into the report at the end,
+        // so a caller sees what actually happened even when it asked for `self.workers`.
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        // #609: provider pressure. Set when a worker sees a `Transient` failure — the class that
+        // covers 429/503 and timeouts — and read before every claim. One refusal is enough to stop
+        // the rest of the pool widening the pressure: the guard has to be in code, because the
+        // model cannot see the provider's state and a prompt could not enforce it.
+        let backoff = AtomicBool::new(false);
+
         // A scope, not detached threads: every worker is joined before the report returns, so a
         // caller that sees `Ok` knows nothing is still running behind it.
         thread::scope(|scope| -> Result<(), PoolError> {
@@ -404,6 +445,9 @@ impl<'a> Pool<'a> {
                 let journal = self.journal;
                 let writes = &writes;
                 let pace = self.pace;
+                let in_flight = &in_flight;
+                let peak = &peak;
+                let backoff = &backoff;
                 let (lease_ms, heartbeat_ms) = (self.lease_ms, self.heartbeat_ms);
                 let execute = &execute;
                 handles.push(scope.spawn(move || -> Result<WorkerOutcome, PoolError> {
@@ -424,10 +468,21 @@ impl<'a> Pool<'a> {
                     let stride = worker % subtasks.len().max(1);
                     let order = subtasks.iter().cycle().skip(stride).take(subtasks.len());
                     for id in order {
+                        // #609: once any worker has seen provider pressure, this worker stops
+                        // taking NEW work. The rows it does not take stay `Open` for a later round;
+                        // nothing is lost, and the pool stops widening a refusal it cannot fix.
+                        if backoff.load(Ordering::SeqCst) {
+                            break;
+                        }
                         match claims.claim(id, pace.now_ms(), lease_ms) {
                             Ok(lease) => {
                                 tally.claimed += 1;
-                                let (outcome, spent) = work(
+                                // #609: bracket the EXECUTION, and take the peak before the `?`
+                                // so a failing run still releases its slot rather than leaving a
+                                // phantom worker counted.
+                                let concurrent = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                peak.fetch_max(concurrent, Ordering::SeqCst);
+                                let ran = work(
                                     id,
                                     claims,
                                     pace,
@@ -435,7 +490,15 @@ impl<'a> Pool<'a> {
                                     heartbeat_ms,
                                     &lease,
                                     execute,
-                                )?;
+                                );
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                let (outcome, spent) = ran?;
+                                // #609: a transient failure is provider pressure (429/503,
+                                // timeout). Record it for the WHOLE pool before continuing, so the
+                                // peers that have not claimed yet back off too.
+                                if outcome == Outcome::Retried {
+                                    backoff.store(true, Ordering::SeqCst);
+                                }
                                 tasks.insert(
                                     id.clone(),
                                     TaskReport {
@@ -531,6 +594,9 @@ impl<'a> Pool<'a> {
                 release_held(self.claims, id, lease)?;
             }
             total.tasks = merged.into_values().collect();
+            // #609: the measured peak, read only after every worker has been joined — so the
+            // number is final rather than a snapshot of a run that was still going.
+            total.max_width_used = peak.load(Ordering::SeqCst);
             Ok(())
         })?;
 
@@ -745,27 +811,30 @@ mod tests {
         }
     }
 
-    /// The pool size parse, including the values a typo produces.
+    /// The width cap parse: it defaults to the ceiling, may only lower it, and never raises it.
+    ///
+    /// #609 replaced the fixed-size `JACK_GRAPH_WORKERS` parse with this one, so the invariant to
+    /// pin is the direction of the clamp: `9999` must land on [`MAX_WORKERS`], never above it, and
+    /// every unparseable value must fall back to the default rather than failing the session.
     #[test]
-    fn the_pool_size_defaults_to_one_and_clamps_what_it_accepts() {
-        assert_eq!(workers_from(None), DEFAULT_WORKERS);
-        assert_eq!(workers_from(Some("1")), 1);
-        assert_eq!(workers_from(Some("4")), 4);
-        assert_eq!(workers_from(Some(" 8 ")), 8, "surrounding space is trimmed");
-        // Everything that is not a worker count falls back rather than failing the session, and
-        // nothing spawns more than the ceiling.
+    fn the_width_cap_defaults_to_the_ceiling_and_clamps_what_it_accepts() {
+        assert_eq!(max_width_from(None), DEFAULT_MAX_WORKERS);
+        assert_eq!(max_width_from(Some("1")), 1);
+        assert_eq!(max_width_from(Some("4")), 4);
+        assert_eq!(max_width_from(Some(" 8 ")), 8, "surrounding space is trimmed");
+        // Zero is not a pool, and the cap may not be lower than one worker.
+        assert_eq!(max_width_from(Some("0")), DEFAULT_MAX_WORKERS, "zero");
+        assert_eq!(max_width_from(Some("-3")), DEFAULT_MAX_WORKERS, "negative");
+        assert_eq!(max_width_from(Some("many")), DEFAULT_MAX_WORKERS, "not a number");
+        assert_eq!(max_width_from(Some("")), DEFAULT_MAX_WORKERS, "empty");
         assert_eq!(
-            workers_from(Some("0")),
-            DEFAULT_WORKERS,
-            "zero is not a pool"
-        );
-        assert_eq!(workers_from(Some("-3")), DEFAULT_WORKERS, "negative");
-        assert_eq!(workers_from(Some("many")), DEFAULT_WORKERS, "not a number");
-        assert_eq!(workers_from(Some("")), DEFAULT_WORKERS, "empty");
-        assert_eq!(
-            workers_from(Some("9999")),
+            max_width_from(Some("9999")),
             MAX_WORKERS,
-            "clamped to the ceiling"
+            "the ceiling holds — this knob can only lower it"
+        );
+        assert_eq!(
+            MAX_WORKERS, 8,
+            "the hard ceiling is eight; a larger pool is not a supported configuration"
         );
     }
 
@@ -948,6 +1017,67 @@ mod tests {
             "the claim slot is free on an exhausted row too; only the state refuses it"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #609: provider pressure stops the pool widening it. A transient failure is the class that
+    /// covers 429/503 and timeouts, so once one row retries, no worker takes NEW work.
+    ///
+    /// Deterministic by construction: at ONE worker the failing row is executed first, which sets
+    /// the flag, and every later row is skipped by the guard rather than raced against it. The rows
+    /// it skips stay `Open` with no claim file — they are not lost, they are simply not this round's
+    /// — so a later round can still run them.
+    #[test]
+    fn a_transient_failure_stops_the_pool_taking_new_work() {
+        let dir = scratch("backoff");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["pressured", "never", "never2"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref());
+
+        let report = pool
+            .run(
+                &[
+                    "pressured".to_string(),
+                    "never".to_string(),
+                    "never2".to_string(),
+                ],
+                |id| match id {
+                    "pressured" => Err(Failure::Transient),
+                    _ => Ok(Spent::default()),
+                },
+            )
+            .expect("the pool must run");
+
+        assert_eq!(report.retried, 1, "the pressure was observed");
+        assert_eq!(
+            report.claimed, 1,
+            "the pool stopped claiming once it saw pressure"
+        );
+        assert_eq!(report.done, 0, "and it did not run the rows behind it");
+
+        // The skipped rows are still work to do: no claim file, and their state untouched.
+        let graph = journal.replay().expect("replay");
+        for id in ["never", "never2"] {
+            assert_eq!(
+                claims.holder(id).expect("read"),
+                None,
+                "{id} was never claimed, so nothing holds it"
+            );
+            assert_ne!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "{id} must not be recorded as finished by a round that never ran it"
+            );
+            assert!(
+                claims.claim(id, 2_000, DEFAULT_LEASE_MS).is_ok(),
+                "{id} is available to a later round"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
