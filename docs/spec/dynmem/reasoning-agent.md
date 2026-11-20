@@ -165,6 +165,8 @@ DomainSpec {
   completing_kind: Kind?                     // code-provable completion, else None (§7.4.1, S1)
   decides:         DecisionCall | DomainDefault        // who picks (§9.2, M8)
   when_no_directive: DecisionCall | TodaysPath         // §8.1, N1
+  adoptions_per_phase: N | Unlimited         // adopted generations per scope per phase (§6.3, S3)
+  end_of_phase_revert: bool                  // revert to best at a phase boundary (§6.3, S3)
 }
 ```
 
@@ -181,12 +183,15 @@ alternative genuinely differ, and hard-coding either one silently changes the ot
 | `completing_kind` | `goal` (the exit tile) | **None** for done-or-continue (S1) | "declare done" becomes exempt from AVOID and blocks the most valuable lesson |
 | `decides` | the short decision call | the short decision call | handing directives to a free-form call is the "paste into the prompt" variant that lost (M8) |
 | `when_no_directive` | **the short decision call, with `(none)` as the instructions** | **today's path** | the maze loses its control arm and its before-training check becomes meaningless; Jack's on-arm would replace a code decision for a reason that is not the lessons (N1) |
+| `adoptions_per_phase` | **`Unlimited`** | `ADOPTIONS_PER_PHASE = 3` (§6.3) | capping the maze would stop the reproduction before the reference's own rewrite count (S3) |
+| `end_of_phase_revert` | **`false`** — no end-of-phase revert | `true` — one revert at a phase boundary (§6.3) | a revert the frozen run never performed changes which generation is live when the maze is scored (S3) |
 
 **And the thing that makes it one mechanism rather than a table:** `kinds`, `prompts`, `match_text`,
-`outcome_rank`, `bounds`, `completing_kind` and `decides` are **the parameters the review named (M1)**,
-and every one of them is supplied by the *producer* of the choice — the maze environment, or the code
-that raises the alternative set. The agent validates, matches, removes, decides and traces against
-whatever the domain declares. Nothing in the agent's logic is maze-specific or Jack-specific.
+`outcome_rank`, `bounds`, `completing_kind`, `decides`, `when_no_directive`, `adoptions_per_phase` and
+`end_of_phase_revert` are **all domain parameters**, and every one of them is supplied by the *producer*
+of the choice — the maze environment, or the code that raises the alternative set. The agent validates,
+matches, removes, decides and traces against whatever the domain declares. Nothing in the agent's logic
+is maze-specific or Jack-specific.
 
 **Consequence for lesson scope, which M2 also caught:** lessons are scoped per
 `(project, role, **domain**)`, not per `(project, role)`. Sharing one set of 8 lessons across a
@@ -545,14 +550,20 @@ Ties go to the **earlier** generation, so the pointer is stable rather than osci
 sets. Both numbers are stored per generation in `trial.score` (`{ successes, tasks }`, never a bare
 count).
 
+**Adoption and ranking are two different tests — do not merge them (corrected).** A candidate is
+**adopted on the single same-task trial if not worse** (§9.5); **`best` is ranked by success rate once a
+generation has the minimum sample**. The minimum sample applies **only to ranking `best`**, **never to
+adoption** — adoption is decided by the one paired same-task trial that §9.5 defines, and `MIN_TASKS_FOR_COMPARISON`
+(5, `[belief]`) governs only when a generation becomes comparable for the `best` pointer.
+
 **Revert: not automatic in v1 (S3 — this is a scope reduction, stated as one).** Since an untrialled
-candidate is never adopted (§9.5) and adoption requires equal-or-better over a minimum sample, the
-provisional *adopt-and-revert-on-the-next-failure* case **no longer exists** — there is no window in
-which a set is live without having qualified. So automatic revert-on-failure is **dropped from v1**.
-What remains is: `best` is **recorded** per scope, and a **revert happens once, explicitly, at the END
-of a training phase**, if the live set's rate is below `best`'s. That is also what covers the
-**6-versus-12 finding** (the record's score peaked mid-training and did not improve after), because the
-comparison is made at a checkpoint boundary rather than in the middle of a task stream.
+candidate is never adopted (§9.5), the provisional *adopt-and-revert-on-the-next-failure* case **no
+longer exists** — a set is only live because it won its same-task trial. So automatic revert-on-failure
+is **dropped from v1**. What remains is: `best` is **recorded** per scope, and a **revert happens once,
+explicitly, at the END of a training phase**, if the live set's rate is below `best`'s. That is also
+what covers the **6-versus-12 finding** (the record's score peaked mid-training and did not improve
+after), because the comparison is made at a checkpoint boundary rather than in the middle of a task
+stream.
 
 **Non-replayable tasks (S3 — this case was dropped, it is back).** A task that cannot be replayed
 identically (a shared repo moved under it, a live endpoint, a time-limit ending that is not
@@ -1267,6 +1278,8 @@ not is a value in its `DomainSpec` (§2.4):
 | rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |
 | `completing_kind` | `goal` (the exit tile) | `None` for done-or-continue (S1) |
 | `when_no_directive` | **`DecisionCall`** — the short call with `(none)` as the instructions, which **is** the tested control arm (N1) | **`TodaysPath`** (§8.1) |
+| `adoptions_per_phase` | **`Unlimited`** — the reproduction is not capped | `ADOPTIONS_PER_PHASE = 3` (§6.3) |
+| `end_of_phase_revert` | **`false`** — **no end-of-phase revert** | `true` (§6.3) |
 
 **The 1.5× wasteful trigger is the driver's**, and that is the correct placement under M1: the agent
 cannot compute "the route now known", so the maze driver — which can — supplies the trigger as an
@@ -1328,7 +1341,7 @@ built from the failure that motivated it** (research §4.6, §4.7, §6).
 | 4 | an AVOID from a lesson with a prefer-kind stands only if an option of that kind is **on offer** | v5a |
 | 5 | **the last option is never removed** | — |
 | 6 | lessons are written **only after FAILED**, never after a clean success | §4.3: success-only lessons collapsed into one platitude |
-| 7 | a rewritten set is a **candidate**: tried, adopted only if not worse **over a minimum sample**; the **best** generation is recorded and the revert is **explicit, at the end of a training phase**; adoptions are **capped per phase across tasks** | v4: 29/30 fell to 23/30; §4.7: 12 scored below 6 |
+| 7 | a rewritten set is a **candidate**: **adopted on the single same-task trial if not worse (§9.5); best is ranked by success rate once a generation has the minimum sample**. The minimum sample governs ranking only, never adoption. Revert is explicit, at the end of a training phase; adoptions are capped per phase across tasks | v4: 29/30 fell to 23/30; §4.7: 12 scored below 6 |
 | 8 | lessons are worded as **one directive per lesson at the choice**, never pasted wholesale into the prompt | §4.6 |
 | 9 | with no live generation: **zero extra calls and byte-identical behaviour** | note 33599 |
 | 10 | **`when_no_directive` is honoured per domain:** the maze makes the short decision call with `(none)`; a Jack domain whose lessons all dropped hands the choice to today's path | N1 — otherwise the maze has no control arm and Jack's on-arm differs from the off-arm for a reason that is not the lessons |
