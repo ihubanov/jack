@@ -3052,7 +3052,7 @@ mod tests {
         let task = TaskStatement::from_text("stand up the app on localhost:3000");
         let calls = [ToolCall::new("Bash", false, "ok")
             .with_input("{\"command\":\"curl -sS http://localhost:3000/\"}")];
-        let mut budget = EvidenceBudget::new();
+        let budget = EvidenceBudget::new();
         let _ = code_acceptance(&task, &calls);
         assert_eq!(
             budget.rejections(),
