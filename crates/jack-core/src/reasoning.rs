@@ -83,10 +83,10 @@
 
 use futures_util::Stream;
 use jack_graph::choice::{
-    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceGoal, ChoiceOption,
-    ChoiceRecord, CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec,
-    DropCheck, DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter,
-    RecordedOption, Relation, Removal, TokenBound, Verdict, WhenNoDirective,
+    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord,
+    CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
+    DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
+    Relation, Removal, RewriteLayout, TokenBound, Verdict, WhenNoDirective,
 };
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
@@ -255,6 +255,8 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         end_of_phase_revert: true,
         lessons_per_set: JACK_LESSONS_PER_SET,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+        // Jack's own domains keep the default layout: only the maze's wording was recorded.
+        rewrite_layout: RewriteLayout::Default,
     }
 }
 
@@ -424,6 +426,9 @@ pub fn maze_domain_spec() -> DomainSpec {
         end_of_phase_revert: false,
         lessons_per_set: MAZE_LESSONS_PER_SET,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+        // The recorded layout: one `Outcome: …` lead line, then `Your choices in order:`,
+        // `Final map:` and `The memories you held going in:` (prompts.json).
+        rewrite_layout: RewriteLayout::Maze,
     }
 }
 
@@ -4450,7 +4455,7 @@ pub fn rewrite_with_ladder(
     input: &RewriteInput,
     strictness: ParseStrictness,
 ) -> LadderRun {
-    let user = rewrite_user_message(input);
+    let user = rewrite_user_message_for(domain, input);
     let mut attempts = Vec::new();
     for rung in 0..REWRITE_LADDER.len() {
         let Some((max_tokens, options)) = rewrite_rung(rung) else {
@@ -5192,6 +5197,10 @@ fn step_tail(line: &ChoiceLine) -> String {
 /// The **whole attempt**: every choice with its options, what the lessons said at each one, what was
 /// picked and what happened; then the final state, the waste, and the lessons held. The outcome
 /// sentence leads, and `domain.prompts.rewrite` is the system half and is not repeated here.
+///
+/// This is the **default** layout. A domain that recorded a different one says so through
+/// [`DomainSpec::rewrite_layout`], which [`rewrite_user_message_for`] honours; call this directly
+/// only when the default is what you mean.
 #[must_use]
 pub fn rewrite_user_message(input: &RewriteInput) -> String {
     let mut out = String::new();
@@ -5286,6 +5295,143 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
         out.push_str(&format!("Track record:\n{}\n", track_record.trim()));
     }
     out
+}
+
+/// The rewrite user message for `domain`'s declared layout ([`DomainSpec::rewrite_layout`]).
+///
+/// The one place the layout is dispatched, so a domain parameter decides the wording and nothing
+/// keys off the domain's `id`.
+#[must_use]
+pub fn rewrite_user_message_for(domain: &DomainSpec, input: &RewriteInput) -> String {
+    match domain.rewrite_layout {
+        RewriteLayout::Default => rewrite_user_message(input),
+        RewriteLayout::Maze => maze_rewrite_user_message(input),
+    }
+}
+
+/// The maze's recorded rewrite user message (`prompts.json`, `user_templates.rewrite_user`).
+///
+/// The layout is the recorded one, not a variation on the default:
+///
+/// ```text
+/// Outcome: <how> after <moves> moves.<waste>
+///
+/// Your choices in order:
+/// <one line per step>
+///
+/// Final map:
+/// <map>
+///
+/// The memories you held going in:
+/// <one line per memory, or (none yet)>
+/// ```
+///
+/// Each step keeps **its own** number (`2.` first when the window starts at the second step), and a
+/// forced step is the `only one option:` form. The `your memories said:` line is present only when
+/// at least one directive stood.
+#[must_use]
+pub fn maze_rewrite_user_message(input: &RewriteInput) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Outcome: {} after {} moves.{}",
+        maze_outcome_phrase(input.outcome),
+        input.steps.unwrap_or(0),
+        input.wasted.trim_end()
+    ));
+    out.push_str("\n\nYour choices in order:\n");
+    let lines: Vec<String> = input.choices.iter().map(maze_step_line).collect();
+    out.push_str(&lines.join("\n"));
+    out.push_str(&format!("\n\nFinal map:\n{}", input.final_state.trim_end()));
+    out.push_str("\n\nThe memories you held going in:\n");
+    if input.lessons.is_empty() {
+        out.push_str("(none yet)");
+    }
+    let memories: Vec<String> = input
+        .lessons
+        .iter()
+        .map(|lesson| {
+            format!(
+                "- when {}: {}",
+                lesson.cue.trim(),
+                lesson.instruction.trim()
+            )
+        })
+        .collect();
+    out.push_str(&memories.join("\n"));
+    out
+}
+
+/// One step line in the maze's recorded layout.
+///
+/// A forced step is `{n}. only one option: …`; a decision is `{n}. options: …` with an optional
+/// `   your memories said: …` line and the `picked` line. Every line ends with the moves the step
+/// spent — the maze counts moves, so the tail reads `({cost} moves)`.
+fn maze_step_line(line: &ChoiceLine) -> String {
+    let taken = line.picked_label_text();
+    if line.forced_step() {
+        return format!(
+            "{}. only one option: {}",
+            line.seq,
+            maze_step_tail(&taken, line)
+        );
+    }
+    let options: Vec<String> = line
+        .options
+        .iter()
+        .map(|option| {
+            format!(
+                "{}: {}",
+                option.label,
+                description_body(&option.label, &option.description)
+            )
+        })
+        .collect();
+    let mut text = format!("{}. options: {}", line.seq, options.join(" | "));
+    // Only the directives that STOOD: a dropped one did not shape this choice, so it is not shown
+    // as if it had.
+    let stood: Vec<&str> = line
+        .memory
+        .iter()
+        .filter(|(_, _, stood)| *stood)
+        .map(|(_, raw, _)| raw.trim())
+        .collect();
+    if !stood.is_empty() {
+        text.push_str(&format!("\n   your memories said: {}", stood.join("; ")));
+    }
+    text.push_str(&format!("\n   picked {}", maze_step_tail(&taken, line)));
+    text
+}
+
+/// The `{picked} -> {result} ({moves} moves)` tail of a maze step line.
+///
+/// `result` and the move count are both omitted when absent, so a producer that does not know one
+/// does not print a placeholder the model would read as a fact.
+fn maze_step_tail(taken: &str, line: &ChoiceLine) -> String {
+    let result = line.result.as_deref().map(str::trim);
+    let cost = line.cost.as_deref().map(str::trim);
+    let spent = match cost {
+        Some(cost) => format!(" ({cost} moves)"),
+        None => String::new(),
+    };
+    match result {
+        Some(result) => format!("{taken} -> {result}{spent}"),
+        None => format!("{taken}{spent}"),
+    }
+}
+
+/// The maze's wording for one outcome class (`prompts.json`, `user_templates.rewrite_user.how`).
+///
+/// The three recorded phrases cover the maze's own three-class rank. [`Outcome::StalledOut`] is
+/// Jack's extra tier with **no maze counterpart** — a maze attempt stopped by a harness cap — so its
+/// phrase is Jack's own and is marked as such rather than being bent into a recorded one it did not
+/// have.
+fn maze_outcome_phrase(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed => "reached the goal",
+        Outcome::OutOfBudget => "did NOT reach the goal (ran out of moves)",
+        Outcome::Stuck => "did NOT reach the goal: you ended up stuck with no exit that works",
+        Outcome::StalledOut => "did NOT reach the goal (the attempt was stopped short)",
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -10481,15 +10627,158 @@ mod tests {
             ("decision_system", &prompts.decision),
             ("rewrite_system", &prompts.rewrite),
         ] {
-            let want = pinned["system_prompts"][key].as_str().unwrap_or_else(|| {
-                panic!("{} has no string system_prompts.{key}", path.display())
-            });
+            let want = pinned["system_prompts"][key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} has no string system_prompts.{key}", path.display()));
             assert_eq!(
                 got, want,
                 "the {key} drifted from prompts.json; the maze domain must run the tested \
                  wording byte for byte"
             );
         }
+    }
+
+    /// Build the rewrite input from the fixture's **structured** steps and values.
+    ///
+    /// Nothing here is the recorded message: every field comes from `steps`, `values` and
+    /// `memory_set`, so a test that renders from this and matches `rendered_user` has proved the
+    /// layout is reproduced from data rather than transcribed.
+    fn maze_rewrite_input_from_fixture(
+        pinned: &serde_json::Value,
+        path: &std::path::Path,
+    ) -> RewriteInput {
+        let example = &pinned["examples"]["rewrite"];
+        let steps = example["steps"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{} has no examples.rewrite.steps", path.display()));
+        let choices: Vec<ChoiceLine> = steps
+            .iter()
+            .map(|step| {
+                let took = step["chose"].as_str().unwrap_or_default().to_string();
+                let label = took.split(':').next().unwrap_or_default().to_string();
+                let options: Vec<OptionLine> = step["options"]
+                    .as_array()
+                    .map(|offered| {
+                        offered
+                            .iter()
+                            .map(|option| {
+                                let text = option.as_str().unwrap_or_default().to_string();
+                                let label = text.split(':').next().unwrap_or_default().to_string();
+                                OptionLine {
+                                    label,
+                                    kind: None,
+                                    description: text,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Every recorded directive STOOD at the time: the fixture keeps only what was shown.
+                let memory: Vec<(String, String, bool)> = step["directives"]
+                    .as_array()
+                    .map(|said| {
+                        said.iter()
+                            .map(|raw| {
+                                (
+                                    String::new(),
+                                    raw.as_str().unwrap_or_default().to_string(),
+                                    true,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ChoiceLine {
+                    seq: step["n"].as_u64().unwrap_or_default(),
+                    state: String::new(),
+                    options,
+                    forced: step["forced"].as_bool().unwrap_or(false),
+                    taken: Some(took),
+                    memory,
+                    pick: Some(label),
+                    outcome: None,
+                    result: step["result"]
+                        .as_str()
+                        .map(std::string::ToString::to_string),
+                    cost: step["moves_spent"].as_u64().map(|moves| moves.to_string()),
+                }
+            })
+            .collect();
+        let lessons: Vec<Lesson> = pinned["examples"]["memory_set"]
+            .as_array()
+            .map(|set| {
+                set.iter()
+                    .enumerate()
+                    .map(|(index, lesson)| Lesson {
+                        id: format!("L{}", index + 1),
+                        cue: lesson["when"].as_str().unwrap_or_default().to_string(),
+                        instruction: lesson["lesson"].as_str().unwrap_or_default().to_string(),
+                        prefer: lesson["prefer"]
+                            .as_str()
+                            .map(std::string::ToString::to_string),
+                        avoid: lesson["avoid"]
+                            .as_str()
+                            .map(std::string::ToString::to_string),
+                        stored_rank: index as u32 + 1,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let values = &example["values"];
+        // Built through the real constructor so the DB trailing-60 window is applied by the code
+        // that owns it rather than re-implemented here: the recorded attempt has 61 steps and the
+        // recorded message starts at step 2, which is exactly that cut.
+        let mut input = RewriteInput::new(
+            choices,
+            values["map"].as_str().unwrap_or_default().to_string(),
+            // The recorded `how` is the out-of-budget phrase; the class is what the renderer maps.
+            Outcome::OutOfBudget,
+            values["waste"].as_str().unwrap_or_default().to_string(),
+            lessons,
+        );
+        input.steps = values["moves"].as_u64().map(|moves| moves as u32);
+        input
+    }
+
+    /// The maze rewrite user message, rendered from the fixture's **structured** steps, must equal
+    /// the recorded message byte for byte.
+    ///
+    /// This is the gate for [`DomainSpec::rewrite_layout`]: it proves the two layouts are genuinely
+    /// different and that the maze's is the recorded one — the step numbers, the forced
+    /// `only one option:` form, the ` | ` option join, the `your memories said:` line and the three
+    /// headers all have to be right for 34,800 characters to match.
+    #[test]
+    fn the_maze_rewrite_user_message_reproduces_the_recorded_message() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let input = maze_rewrite_input_from_fixture(&pinned, &path);
+        let want = pinned["examples"]["rewrite"]["rendered_user"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{} has no rendered_user", path.display()));
+        let got = maze_rewrite_user_message(&input);
+        assert_eq!(
+            got, want,
+            "the maze rewrite user message drifted from prompts.json"
+        );
+        // And the two layouts must not be interchangeable: the default renderer says none of this.
+        let default = rewrite_user_message(&input);
+        assert_ne!(
+            default, want,
+            "the default layout cannot be the maze layout"
+        );
+        assert!(
+            want.starts_with("Outcome: "),
+            "the maze message leads with the outcome"
+        );
+        // The window is a trailing cut, so the first line keeps the SECOND step's own number.
+        assert!(
+            want.contains("\n\nYour choices in order:\n2. only one option:"),
+            "steps keep their own numbers"
+        );
     }
 
     /// The frozen parameters, each in one place so a change is a deliberate edit rather than a
@@ -10534,6 +10823,16 @@ mod tests {
         );
         assert_eq!(MAZE_PARSE_STRICTNESS, ParseStrictness::Lenient);
         assert_eq!(MAZE_TIE_RULE, TieRule::Candidate);
+        assert_eq!(
+            domain.rewrite_layout,
+            RewriteLayout::Maze,
+            "the maze runs the recorded rewrite layout, not Jack's default"
+        );
+        assert_eq!(
+            jack_domain_spec("ladder", &["retry"], "recovery").rewrite_layout,
+            RewriteLayout::Default,
+            "Jack's own domains keep the default layout unchanged"
+        );
     }
 
     /// Review note 1: the WHOLE rendered map goes in `goal.summary` with `known` empty, and a

@@ -388,6 +388,34 @@ pub struct DomainSpec {
     /// **never** adoption — the two are deliberately separate tests, and merging them would let a
     /// single lucky task move the pointer.
     pub min_tasks_for_comparison: u64,
+    /// How the rewrite call's **user message** lays the attempt out (`prompts.json`).
+    ///
+    /// A parameter, not a constant, for the same reason [`CallFrames`] is one: the layout is part of
+    /// the wording the scored run used, and a domain that spelled it differently would be running a
+    /// different experiment. Jack's own domains keep [`RewriteLayout::Default`]; the maze supplies
+    /// [`RewriteLayout::Maze`], whose layout is the recorded one.
+    ///
+    /// The **implementation** of each layout lives in `jack-core` (this crate cannot see
+    /// `RewriteInput`, which is defined there), so this is a tag that picks a renderer rather than a
+    /// function pointer. Keeping the choice here is what makes it a domain parameter instead of a
+    /// special case keyed off [`Self::id`] — nothing in the tree inspects `id`.
+    pub rewrite_layout: RewriteLayout,
+}
+
+/// Which layout the rewrite user message uses (`prompts.json`).
+///
+/// See [`DomainSpec::rewrite_layout`]. Two variants because two were recorded; a third is a new
+/// variant plus its renderer, not a flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RewriteLayout {
+    /// The default: one numbered block per choice with its options, the memory lines, what was
+    /// picked and what happened, then the final state, the waste and the lessons held.
+    #[default]
+    Default,
+    /// The recorded maze layout: an `Outcome: …` lead line, `Your choices in order:` with one line
+    /// per step (options joined by ` | `, an optional `your memories said:` line), then
+    /// `Final map:` and `The memories you held going in:`.
+    Maze,
 }
 
 impl DomainSpec {
@@ -1483,6 +1511,7 @@ mod tests {
             end_of_phase_revert: true,
             lessons_per_set: 8,
             min_tasks_for_comparison: 5,
+            rewrite_layout: RewriteLayout::Default,
         }
     }
 
