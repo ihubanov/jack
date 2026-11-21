@@ -366,8 +366,8 @@ pub fn maze_prompts() -> DomainPrompts {
         rewrite: "You just finished one attempt at a maze. Below is the WHOLE attempt: every choice \
                   you faced, the options you had, what you picked and what happened, then the final \
                   map, the outcome, how many moves you wasted, and the memories you held going in. \
-                  Work out which choices cost you the attempt or wasted moves, and which memory \
-                  (if any) pushed you into them. Then rewrite your COMPLETE set of memories for a \
+                  Work out which choices cost you the attempt or wasted moves, and which memory (if \
+                  any) pushed you into them. Then rewrite your COMPLETE set of memories for a \
                   DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the \
                   ones that still hold, merge ones that say the same thing, fix or DROP any that \
                   caused wasted moves or contradict each other, add what is new. At most 8, most \
@@ -375,12 +375,8 @@ pub fn maze_prompts() -> DomainPrompts {
                   the option descriptions you are shown; 'lesson' — a direct instruction starting \
                   with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to \
                   prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or \
-                  null. No coordinates, no labels. Answer with ONLY a JSON array of those objects, \
-                  e.g. [{{\"when\": \"...\", \"lesson\": \"PREFER ...\", \"prefer\": \"...\", \
-                  \"avoid\": null}}], and nothing else."
-            // ^ PROVISIONAL: §5 elides this tail (`Answer with ONLY a JSON array [...]`) and does
-            //   NOT give the closing wording. The text above is this module's own, kept from the
-            //   reconstruction so behaviour does not silently change; `prompts.json` will settle it.
+                  null. No coordinates, no labels. Answer with ONLY a JSON array [{\"when\": \
+                  \"...\", \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
             .to_string(),
         frames: CallFrames::tested(),
     }
@@ -10459,49 +10455,38 @@ mod tests {
         );
     }
 
-    /// Pin the three prompt strings against the research track's `prompts.json`, byte for byte.
+    /// Pin the three system prompts against the vendored `prompts.json`, byte for byte.
     ///
-    /// `PROMPTS-section5.md` gives the **wording** but says of itself that "line wrapping here is the
-    /// document's, not the prompt's", and it elides the rewrite prompt's tail with `[...]`. Neither
-    /// the whitespace nor that tail is decidable from it, so nothing in this module claims to be
-    /// byte-exact until this test can run against the real file.
-    ///
-    /// The fixture will be committed at
-    /// `conformance/fixtures/core/maze-prompts.json` — a copy of the research track's
-    /// `prompts.json`, whose keys are `directive`, `decision`, `rewrite` and `frames`. It is **not**
-    /// in the tree yet, which is why this test is `#[ignore]`d: a test that green-lights nothing is
-    /// worse than no test, and a test that silently passes when its fixture is missing is worse than
-    /// both. When the file lands, copy it in, drop the `#[ignore]`, and this becomes the real gate —
-    /// at which point the `PROVISIONAL` tail in [`maze_prompts`] is either confirmed or corrected.
+    /// The fixture at `conformance/fixtures/core/maze-prompts.json` is the research track's file
+    /// vendored into this tree (CI cannot read the operator's path), keeping the file's own
+    /// structure: the three strings live under `system_prompts`.
     #[test]
-    #[ignore = "waits on the research track's prompts.json; fixture conformance/fixtures/core/maze-prompts.json is not in the tree yet"]
     fn maze_prompts_match_prompts_json() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../conformance/fixtures/core/maze-prompts.json");
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
-            // Loud, never a silent skip: un-ignoring this test without the fixture must FAIL.
+            // Loud, never a silent skip: a missing fixture must FAIL, not pass.
             Err(error) => panic!(
-                "{} is unreadable ({error}); commit the research track's prompts.json there \
-                 before running this test",
+                "{} is unreadable ({error}); the vendored prompts.json must be in the tree",
                 path.display()
             ),
         };
         let pinned: serde_json::Value = serde_json::from_str(&raw)
             .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
         let prompts = maze_prompts();
-        for key in ["directive", "decision", "rewrite"] {
-            let Some(want) = pinned.get(key).and_then(serde_json::Value::as_str) else {
-                panic!("{} has no string `{key}`", path.display());
-            };
-            let got = match key {
-                "directive" => &prompts.directive,
-                "decision" => &prompts.decision,
-                _ => &prompts.rewrite,
-            };
+        // Each prompt against its key under `system_prompts`, exactly as the file spells it.
+        for (key, got) in [
+            ("directive_system", &prompts.directive),
+            ("decision_system", &prompts.decision),
+            ("rewrite_system", &prompts.rewrite),
+        ] {
+            let want = pinned["system_prompts"][key].as_str().unwrap_or_else(|| {
+                panic!("{} has no string system_prompts.{key}", path.display())
+            });
             assert_eq!(
                 got, want,
-                "the {key} prompt drifted from prompts.json; the maze domain must run the tested \
+                "the {key} drifted from prompts.json; the maze domain must run the tested \
                  wording byte for byte"
             );
         }

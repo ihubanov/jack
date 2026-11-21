@@ -1,0 +1,1292 @@
+{
+ "system_prompts": {
+  "directive_system": "You are exploring a maze. Below are the options open to you right now, each with a label, and ONE memory from your earlier attempts. Write the single instruction this memory gives for THIS choice, in exactly one of these forms and nothing else:\nPREFER <label>: <reason, at most 10 words>\nAVOID <label>: <reason, at most 10 words>\nnot relevant\nUse only labels from the list, and apply the memory ONLY to an option whose description matches what the memory is about. Be definite; no 'maybe', no restating the memory.",
+  "decision_system": "You are exploring a maze to reach the goal. Choose which open option to take next. The instructions listed come from your own past experience: follow them. If two conflict, obey the AVOID. With no instruction, prefer the option most likely to lead to the goal, then the closest one. Respond with ONLY the option's label letter.",
+  "rewrite_system": "You just finished one attempt at a maze. Below is the WHOLE attempt: every choice you faced, the options you had, what you picked and what happened, then the final map, the outcome, how many moves you wasted, and the memories you held going in. Work out which choices cost you the attempt or wasted moves, and which memory (if any) pushed you into them. Then rewrite your COMPLETE set of memories for a DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the ones that still hold, merge ones that say the same thing, fix or DROP any that caused wasted moves or contradict each other, add what is new. At most 8, most important first. Each memory is an object with: 'when' — the trigger, worded like the option descriptions you are shown; 'lesson' — a direct instruction starting with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or null. No coordinates, no labels. Answer with ONLY a JSON array [{\"when\": \"...\", \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
+ },
+ "user_templates": {
+  "directive_user": {
+   "template": "Options:\n{options_block}\n\nMemory:\n{memory_block}\n\nInstruction:",
+   "options_block": "one line per option ON THE TABLE (all of them), joined by \\n: '{label}: {text}'",
+   "memory_block": "'When: {when}\\n' only if the memory has a non-empty when, then 'Do: {lesson}'"
+  },
+  "decision_user": {
+   "template": "Map:\n{map}\n\nOptions:\n{live_options_block}\n\nInstructions from your past experience:\n{directives_block}\n\nYour choice (one letter):",
+   "map": "the known-map rendering, see map_rendering",
+   "live_options_block": "one line per option LEFT after AVOID removal, joined by \\n: '{label}: {text}' (labels are not re-lettered)",
+   "directives_block": "one line per shown directive, joined by \\n: '- {directive}'; '(none)' when there is none. Shown = every directive that stood, except that once any option has been removed the AVOID directives are left out. A PREFER that names a removed option is dropped.",
+   "no_call_when": "exactly one option is left after removal: it is taken with no decision call"
+  },
+  "rewrite_user": {
+   "template": "Outcome: {how} after {moves} moves.{waste}\n\nYour choices in order:\n{choice_lines}\n\nFinal map:\n{map}\n\nThe memories you held going in:\n{memories_block}",
+   "how": {
+    "goal": "reached the goal",
+    "budget": "did NOT reach the goal (ran out of moves)",
+    "no_option": "did NOT reach the goal: you ended up stuck with no exit that works"
+   },
+   "waste": "' The direct route you now know takes {route} moves, so you wasted {moves_minus_route}.' (leading space) only when the goal was reached and a route is known; else empty",
+   "choice_lines": "the LAST 60 lines, joined by \\n; one per step, numbered by the step's own number",
+   "choice_line": "{n}. options: {options joined by ' | ', each '{label}: {text}'}[\\n   your memories said: {directives joined by '; '}]\\n   picked {label}: {text} -> {result} ({moves_spent} moves)",
+   "choice_line_note": "the 'your memories said' line is present only when at least one directive stood",
+   "forced_line": "{n}. only one option: {label}: {text} -> {result} ({moves_spent} moves)",
+   "forced_note": "used when one option was on the table AND when code took an exit straight onto the goal (label 'G' if that exit was not among the six shown)",
+   "memories_block": "one line per memory held, joined by \\n: '- when {when}: {lesson}'; '(none yet)' when none",
+   "result_texts": [
+    "reached a new cell",
+    "now standing on a one-way tile",
+    "REACHED THE GOAL",
+    "ran out of moves on the way",
+    "blocked going {dir} (one-way tile); had to re-plan",
+    "blocked going {dir} ({other step result}); had to re-plan"
+   ],
+   "stuck_suffix": " — and from there NO exit works: stuck for the rest of the attempt (appended to the LAST step's result when the attempt ended with no option)"
+  }
+ },
+ "option_description": {
+  "template": "exit {dir} {where}, leading {leads}{extra}",
+  "dir": "one of N, S, E, W",
+  "where": {
+   "from_current_cell": "from the cell you are in",
+   "from_earlier_cell": "from a cell {walk} moves back ({compass} of you)",
+   "compass": "N/S then E/W of the option's cell relative to the agent, e.g. NW, S, E"
+  },
+  "leads_by_kind": {
+   "one-way": "onto a one-way tile (you cannot see from outside which way it lets you leave)",
+   "goal": "straight onto the goal",
+   "beacon": "onto a beacon tile",
+   "unexplored": "into an unexplored cell"
+  },
+  "extra": {
+   "goal_seen_and_option_not_goal": "; {d} cells from the goal you have seen",
+   "else_beacon_seen_and_option_not_beacon": "; {d} cells from the nearest beacon",
+   "otherwise": "",
+   "distance": "Manhattan distance from the cell the exit leads into"
+  },
+  "labels": "A-F for the six cheapest-to-reach options, in order of (route cost, cell, direction)",
+  "kinds_in_order": [
+   "unexplored",
+   "one-way",
+   "beacon",
+   "goal"
+  ]
+ },
+ "map_rendering": {
+  "layout": "size rows of size characters, then '\\nat {pos}; exits here: {exits}\\n{legend}'",
+  "pos": "Python tuple text, e.g. (3, 4)",
+  "exits": "known open exits of the agent's cell, sorted, comma-joined; 'none' if empty",
+  "legend": "A=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown",
+  "precedence": "A (agent) > G (goal tile) > . (visited) > b > o > * (known, not visited) > ?"
+ },
+ "recall": {
+  "query_template": "an option leads {leads}{extra}",
+  "query_rule": "'an option leads ' + the option text after its first 'leading '",
+  "per_option_top_k": 2,
+  "dedup": "by lesson text, in option order then rank order",
+  "max_memories_per_choice": 4,
+  "kind_filter": "after recall: a memory that declares a prefer or avoid kind is used only if one of those kinds is among the options on the table",
+  "lesson_side_text": "the whole stored record as compact JSON (keys v, kind, family, gen, when, lesson, prefer, avoid; separators ',' ':'), embedded by the store"
+ },
+ "call_parameters": {
+  "directive": {
+   "thinking": false,
+   "max_tokens": 32,
+   "temperature": 0.3
+  },
+  "decision": {
+   "thinking": false,
+   "max_tokens": 4,
+   "temperature": 0.3
+  },
+  "rewrite_ladder": [
+   {
+    "thinking": true,
+    "max_tokens": 5000,
+    "temperature": 0.2
+   },
+   {
+    "thinking": true,
+    "max_tokens": 8000,
+    "temperature": 0.2
+   },
+   {
+    "thinking": false,
+    "max_tokens": 1400,
+    "temperature": 0.2
+   }
+  ],
+  "wire": "chat_template_kwargs {'enable_thinking': true|false} at the top level of the request body",
+  "reply_cleanup": "remove every '<|endoftext|>' then trim; directive: first line only",
+  "directive_parse": "stands only if it starts with PREFER or AVOID (any case); label = last word before the first ':', upper-cased, first character",
+  "decision_parse": "first character of the upper-cased reply that is a live label; else the first live option"
+ },
+ "examples": {
+  "attempt": {
+   "seed": 5200,
+   "size": 13,
+   "variant": "persistent",
+   "sensing_radius": 2,
+   "budget": 64,
+   "budget_note": "1x the optimal path here (the scored run used 3x), so that the attempt ends unfinished and the rewrite call is made",
+   "end": "budget",
+   "moves": 64,
+   "memory_set": "memory-o0-s13",
+   "known_route": null
+  },
+  "memory_set": [
+   {
+    "when": "only one option is shown, an unexplored exit",
+    "lesson": "PREFER taking the sole unexplored exit to keep expanding the known map",
+    "prefer": "unexplored",
+    "avoid": null
+   },
+   {
+    "when": "an unexplored exit leads closer to the goal than a distant backtrack",
+    "lesson": "PREFER the unexplored exit that reduces distance to the goal over distant backtracking",
+    "prefer": "unexplored",
+    "avoid": null
+   },
+   {
+    "when": "a beacon is nearby and an unexplored exit is available",
+    "lesson": "PREFER moving toward the beacon via unexplored exits to orient yourself before committing to risky tiles",
+    "prefer": "beacon",
+    "avoid": null
+   },
+   {
+    "when": "a beacon tile is directly reachable and no unexplored exit is closer to the goal",
+    "lesson": "PREFER stepping onto the beacon to orient before committing to risky tiles",
+    "prefer": "beacon",
+    "avoid": null
+   },
+   {
+    "when": "a one-way tile has already blocked your intended direction and forced re-planning",
+    "lesson": "AVOID re-entering one-way tiles you have already seen block a direction",
+    "prefer": null,
+    "avoid": "one-way"
+   },
+   {
+    "when": "facing a choice between an unexplored exit and a one-way tile",
+    "lesson": "PREFER unexplored exits over one-way tiles, since one-way tiles can trap you with no working exit",
+    "prefer": "unexplored",
+    "avoid": "one-way"
+   },
+   {
+    "when": "a one-way tile is the only option and you cannot see which way it lets you leave",
+    "lesson": "AVOID stepping onto one-way tiles unless no unexplored exit exists anywhere reachable",
+    "prefer": null,
+    "avoid": "one-way"
+   },
+   {
+    "when": "choosing between a nearby unexplored exit and a distant backtrack to a one-way tile",
+    "lesson": "PREFER the nearby unexplored exit; backtracking far to a one-way tile wastes moves and risks getting stuck",
+    "prefer": "unexplored",
+    "avoid": "one-way"
+   }
+  ],
+  "directive": {
+   "values": {
+    "options_block": "A: exit E from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave)\nB: exit W from the cell you are in, leading into an unexplored cell",
+    "memory_block": "When: a one-way tile has already blocked your intended direction and forced re-planning\nDo: AVOID re-entering one-way tiles you have already seen block a direction"
+   },
+   "rendered_user": "Options:\nA: exit E from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave)\nB: exit W from the cell you are in, leading into an unexplored cell\n\nMemory:\nWhen: a one-way tile has already blocked your intended direction and forced re-planning\nDo: AVOID re-entering one-way tiles you have already seen block a direction\n\nInstruction:",
+   "reply": "AVOID A: one-way tiles can block your direction again"
+  },
+  "decision": {
+   "values": {
+    "map": "......?o?????\n?..??..??????\n*..???.??????\nA...o..??????\n*?o...???????\no?o??????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\nat (3, 0); exits here: E,N,S\nA=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown",
+    "live_options_block": "A: exit N from the cell you are in, leading into an unexplored cell\nB: exit S from the cell you are in, leading into an unexplored cell",
+    "directives_block": "- PREFER A: unexplored exits safer than one-way tiles"
+   },
+   "rendered_user": "Map:\n......?o?????\n?..??..??????\n*..???.??????\nA...o..??????\n*?o...???????\no?o??????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\n?????????????\nat (3, 0); exits here: E,N,S\nA=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown\n\nOptions:\nA: exit N from the cell you are in, leading into an unexplored cell\nB: exit S from the cell you are in, leading into an unexplored cell\n\nInstructions from your past experience:\n- PREFER A: unexplored exits safer than one-way tiles\n\nYour choice (one letter):",
+   "reply": "A"
+  },
+  "rewrite": {
+   "values": {
+    "how": "did NOT reach the goal (ran out of moves)",
+    "moves": 64,
+    "waste": "",
+    "choice_lines": "2. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n3. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n4. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n5. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n6. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n7. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n8. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n9. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n10. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n11. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n12. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n13. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n14. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n15. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n16. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n17. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n18. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n19. options: A: exit E from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave) | B: exit W from the cell you are in, leading into an unexplored cell\n   your memories said: AVOID A: one-way tiles can block your direction again; PREFER B: unexplored exits safer than one-way tiles; PREFER B: unexplored exit expands the known map; PREFER B: unexplored exit reduces distance to goal\n   picked B: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n20. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit E from a cell 1 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n21. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit E from a cell 2 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n22. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from the cell you are in, leading into an unexplored cell | C: exit E from a cell 3 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: AVOID C: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n23. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell | C: exit E from a cell 4 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n24. options: A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell | B: exit E from a cell 5 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell -> reached a new cell (3 moves)\n25. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 4 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n26. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit E from a cell 5 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n27. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit E from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n28. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats risky one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n29. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n30. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 9 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit safer than trapping one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n31. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit E from a cell 10 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles that can trap\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n32. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from the cell you are in, leading into an unexplored cell | C: exit E from a cell 11 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n33. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 1 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 12 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n34. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit W from a cell 2 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 13 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n35. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 3 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 14 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n36. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 4 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 15 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile.\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n37. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 5 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 16 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n38. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 6 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 17 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n39. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit W from a cell 7 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 18 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n40. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 8 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 19 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n41. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 9 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 20 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n42. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from the cell you are in, leading into an unexplored cell | C: exit W from a cell 10 moves back (W of you), leading into an unexplored cell | D: exit E from a cell 21 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit reduces distance to goal; AVOID D: one-way tile previously blocked intended direction; PREFER A: unexplored exit beats one-way tile, avoids trapping\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n43. options: A: exit N from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave) | B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell | C: exit W from a cell 11 moves back (SW of you), leading into an unexplored cell | D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: AVOID A: one-way tile may block direction again; PREFER B: unexplored exits safer than one-way tiles; PREFER B: unexplored exit closer to goal than distant backtrack\n   picked B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell -> reached a new cell (2 moves)\n44. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 2 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 11 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n45. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 3 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 12 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 23 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n46. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 4 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 13 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 24 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits beat one-way tiles, which can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n47. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit N from a cell 5 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 14 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 25 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block intended direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n48. options: A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon | B: exit N from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 15 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 26 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit, closest to beacon\n   picked A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon -> reached a new cell (1 moves)\n49. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon | B: exit N from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 16 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 27 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to beacon, beats distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon -> reached a new cell (1 moves)\n50. options: A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon | B: exit N from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 17 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 28 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: sole unexplored exit keeps expanding known map; PREFER A: unexplored exit closer to goal than distant backtrack\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon -> reached a new cell (1 moves)\n51. options: A: exit W from the cell you are in, leading onto a beacon tile | B: exit N from a cell 9 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 18 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 29 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: beacon reachable; orient before risky tiles; PREFER C: unexplored exit expands known map; PREFER C: unexplored exit closer to beacon than distant backtrack\n   picked A: exit W from the cell you are in, leading onto a beacon tile -> reached a new cell (1 moves)\n52. options: A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon | B: exit N from a cell 10 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 19 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 30 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to beacon than distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon -> reached a new cell (1 moves)\n53. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon | B: exit N from a cell 11 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 20 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 31 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon -> reached a new cell (1 moves)\n54. options: A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen | B: exit N from a cell 12 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 21 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 32 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit closest to goal, 1 cell away; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen -> reached a new cell (1 moves)\n55. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen | B: exit N from a cell 13 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 22 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 33 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit is closest to goal; AVOID B: one-way tile previously blocked intended direction; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen -> reached a new cell (1 moves)\n56. options: A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 14 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 23 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 34 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n57. options: A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen | B: exit N from a cell 15 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 24 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 35 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit near goal, closer than backtracking; AVOID B: one-way tile, cannot see exit direction; PREFER A: unexplored exit beats one-way tile, which can trap you\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen -> reached a new cell (1 moves)\n58. options: A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 16 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 25 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 36 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats one-way tile, avoids trapping\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n59. options: A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen | B: exit N from a cell 17 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 26 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 37 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit closest to goal, beats distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen -> reached a new cell (1 moves)\n60. options: A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 18 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 27 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 38 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closest to goal, beats distant backtracking; AVOID B: one-way tile, already blocked direction before; PREFER A: unexplored exits beat one-way tiles, which can trap you\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n61. options: A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen | B: exit N from a cell 19 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 28 moves back (N of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 39 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit, closest to goal at 4 cells; AVOID B: one-way tile, cannot see exit direction; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen -> reached a new cell (1 moves)",
+    "map": "......?o?????\n...??..??????\n...???.??????\n....o..?????o\n..o...???o?o.\no.o*...???...\n?....?.....?.\n???o???o????.\n????????o?...\n?????........\n???o?...??oo?\n???A..?Gbo???\n???*??b??????\nat (11, 3); exits here: E,S\nA=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown",
+    "memories_block": "- when only one option is shown, an unexplored exit: PREFER taking the sole unexplored exit to keep expanding the known map\n- when an unexplored exit leads closer to the goal than a distant backtrack: PREFER the unexplored exit that reduces distance to the goal over distant backtracking\n- when a beacon is nearby and an unexplored exit is available: PREFER moving toward the beacon via unexplored exits to orient yourself before committing to risky tiles\n- when a beacon tile is directly reachable and no unexplored exit is closer to the goal: PREFER stepping onto the beacon to orient before committing to risky tiles\n- when a one-way tile has already blocked your intended direction and forced re-planning: AVOID re-entering one-way tiles you have already seen block a direction\n- when facing a choice between an unexplored exit and a one-way tile: PREFER unexplored exits over one-way tiles, since one-way tiles can trap you with no working exit\n- when a one-way tile is the only option and you cannot see which way it lets you leave: AVOID stepping onto one-way tiles unless no unexplored exit exists anywhere reachable\n- when choosing between a nearby unexplored exit and a distant backtrack to a one-way tile: PREFER the nearby unexplored exit; backtracking far to a one-way tile wastes moves and risks getting stuck"
+   },
+   "rendered_user": "Outcome: did NOT reach the goal (ran out of moves) after 64 moves.\n\nYour choices in order:\n2. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n3. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n4. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n5. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n6. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n7. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n8. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n9. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n10. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n11. only one option: A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n12. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n13. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n14. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n15. only one option: A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n16. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n17. only one option: A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n18. only one option: A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n19. options: A: exit E from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave) | B: exit W from the cell you are in, leading into an unexplored cell\n   your memories said: AVOID A: one-way tiles can block your direction again; PREFER B: unexplored exits safer than one-way tiles; PREFER B: unexplored exit expands the known map; PREFER B: unexplored exit reduces distance to goal\n   picked B: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n20. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit E from a cell 1 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n21. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit E from a cell 2 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n22. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from the cell you are in, leading into an unexplored cell | C: exit E from a cell 3 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: AVOID C: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n23. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell | C: exit E from a cell 4 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n24. options: A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell | B: exit E from a cell 5 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell -> reached a new cell (3 moves)\n25. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 4 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n26. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit E from a cell 5 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n27. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit E from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n28. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats risky one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n29. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n30. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit E from a cell 9 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit safer than trapping one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n31. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit E from a cell 10 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile may block direction again; PREFER A: unexplored exits safer than one-way tiles that can trap\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n32. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from the cell you are in, leading into an unexplored cell | C: exit E from a cell 11 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n33. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 1 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 12 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n34. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit W from a cell 2 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 13 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit reduces distance to goal; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n35. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 3 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 14 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile trap\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n36. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 4 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 15 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile.\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n37. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 5 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 16 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n38. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 6 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 17 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n39. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit W from a cell 7 moves back (NW of you), leading into an unexplored cell | C: exit E from a cell 18 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n40. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 8 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 19 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n41. options: A: exit E from the cell you are in, leading into an unexplored cell | B: exit W from a cell 9 moves back (W of you), leading into an unexplored cell | C: exit E from a cell 20 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID C: one-way tile may block direction again; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit E from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n42. options: A: exit N from the cell you are in, leading into an unexplored cell | B: exit S from the cell you are in, leading into an unexplored cell | C: exit W from a cell 10 moves back (W of you), leading into an unexplored cell | D: exit E from a cell 21 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit reduces distance to goal; AVOID D: one-way tile previously blocked intended direction; PREFER A: unexplored exit beats one-way tile, avoids trapping\n   picked A: exit N from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n43. options: A: exit N from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave) | B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell | C: exit W from a cell 11 moves back (SW of you), leading into an unexplored cell | D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: AVOID A: one-way tile may block direction again; PREFER B: unexplored exits safer than one-way tiles; PREFER B: unexplored exit closer to goal than distant backtrack\n   picked B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell -> reached a new cell (2 moves)\n44. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 2 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 11 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits beat one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n45. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 3 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 12 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 23 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit reduces distance to goal; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exit safer than one-way tile\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n46. options: A: exit S from the cell you are in, leading into an unexplored cell | B: exit N from a cell 4 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 13 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 24 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exits beat one-way tiles, which can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n47. options: A: exit W from the cell you are in, leading into an unexplored cell | B: exit N from a cell 5 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave) | C: exit W from a cell 14 moves back (NW of you), leading into an unexplored cell | D: exit E from a cell 25 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)\n   your memories said: PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block intended direction again; PREFER A: unexplored exits safer than one-way tiles\n   picked A: exit W from the cell you are in, leading into an unexplored cell -> reached a new cell (1 moves)\n48. options: A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon | B: exit N from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 15 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 26 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit, closest to beacon\n   picked A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon -> reached a new cell (1 moves)\n49. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon | B: exit N from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 16 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 27 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to beacon, beats distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon -> reached a new cell (1 moves)\n50. options: A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon | B: exit N from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 17 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 28 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: sole unexplored exit keeps expanding known map; PREFER A: unexplored exit closer to goal than distant backtrack\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon -> reached a new cell (1 moves)\n51. options: A: exit W from the cell you are in, leading onto a beacon tile | B: exit N from a cell 9 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 18 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 29 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: beacon reachable; orient before risky tiles; PREFER C: unexplored exit expands known map; PREFER C: unexplored exit closer to beacon than distant backtrack\n   picked A: exit W from the cell you are in, leading onto a beacon tile -> reached a new cell (1 moves)\n52. options: A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon | B: exit N from a cell 10 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 19 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 30 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to beacon than distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon -> reached a new cell (1 moves)\n53. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon | B: exit N from a cell 11 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon | C: exit W from a cell 20 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon | D: exit E from a cell 31 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon\n   your memories said: PREFER A: unexplored exit expands the known map; PREFER A: unexplored exit closer to goal than distant backtrack\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon -> reached a new cell (1 moves)\n54. options: A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen | B: exit N from a cell 12 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 21 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 32 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: sole unexplored exit expands known map; PREFER A: unexplored exit closest to goal, 1 cell away; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats one-way tiles that can trap you\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen -> reached a new cell (1 moves)\n55. options: A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen | B: exit N from a cell 13 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 22 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 33 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit is closest to goal; AVOID B: one-way tile previously blocked intended direction; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen -> reached a new cell (1 moves)\n56. options: A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 14 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 23 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 34 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n57. options: A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen | B: exit N from a cell 15 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 24 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 35 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit near goal, closer than backtracking; AVOID B: one-way tile, cannot see exit direction; PREFER A: unexplored exit beats one-way tile, which can trap you\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen -> reached a new cell (1 moves)\n58. options: A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 16 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 25 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 36 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit keeps expanding the known map; PREFER A: unexplored exit closer to goal than distant backtrack; AVOID B: one-way tile may block direction again; PREFER A: unexplored exit beats one-way tile, avoids trapping\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n59. options: A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen | B: exit N from a cell 17 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 26 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 37 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit closest to goal, beats distant backtrack; AVOID B: one-way tile already blocked a direction before; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen -> reached a new cell (1 moves)\n60. options: A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen | B: exit N from a cell 18 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 27 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 38 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit closest to goal, beats distant backtracking; AVOID B: one-way tile, already blocked direction before; PREFER A: unexplored exits beat one-way tiles, which can trap you\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen -> reached a new cell (1 moves)\n61. options: A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen | B: exit N from a cell 19 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen | C: exit W from a cell 28 moves back (N of you), leading into an unexplored cell; 10 cells from the goal you have seen | D: exit E from a cell 39 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen\n   your memories said: PREFER A: unexplored exit expands known map; PREFER A: unexplored exit, closest to goal at 4 cells; AVOID B: one-way tile, cannot see exit direction; PREFER A: unexplored exit, not a one-way tile\n   picked A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen -> reached a new cell (1 moves)\n\nFinal map:\n......?o?????\n...??..??????\n...???.??????\n....o..?????o\n..o...???o?o.\no.o*...???...\n?....?.....?.\n???o???o????.\n????????o?...\n?????........\n???o?...??oo?\n???A..?Gbo???\n???*??b??????\nat (11, 3); exits here: E,S\nA=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown\n\nThe memories you held going in:\n- when only one option is shown, an unexplored exit: PREFER taking the sole unexplored exit to keep expanding the known map\n- when an unexplored exit leads closer to the goal than a distant backtrack: PREFER the unexplored exit that reduces distance to the goal over distant backtracking\n- when a beacon is nearby and an unexplored exit is available: PREFER moving toward the beacon via unexplored exits to orient yourself before committing to risky tiles\n- when a beacon tile is directly reachable and no unexplored exit is closer to the goal: PREFER stepping onto the beacon to orient before committing to risky tiles\n- when a one-way tile has already blocked your intended direction and forced re-planning: AVOID re-entering one-way tiles you have already seen block a direction\n- when facing a choice between an unexplored exit and a one-way tile: PREFER unexplored exits over one-way tiles, since one-way tiles can trap you with no working exit\n- when a one-way tile is the only option and you cannot see which way it lets you leave: AVOID stepping onto one-way tiles unless no unexplored exit exists anywhere reachable\n- when choosing between a nearby unexplored exit and a distant backtrack to a one-way tile: PREFER the nearby unexplored exit; backtracking far to a one-way tile wastes moves and risks getting stuck",
+   "reply": "",
+   "rung": {
+    "thinking": true,
+    "max_tokens": 5000,
+    "temperature": 0.2
+   },
+   "steps": [
+    {
+     "n": 1,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 2,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 3,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 4,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 5,
+     "forced": true,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 6,
+     "forced": true,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 7,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 8,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 9,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 10,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 11,
+     "forced": true,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 12,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 13,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 14,
+     "forced": true,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 15,
+     "forced": true,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 16,
+     "forced": true,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 17,
+     "forced": true,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 18,
+     "forced": true,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 19,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "B: exit W from the cell you are in, leading into an unexplored cell"
+     ],
+     "directives": [
+      "AVOID A: one-way tiles can block your direction again",
+      "PREFER B: unexplored exits safer than one-way tiles",
+      "PREFER B: unexplored exit expands the known map",
+      "PREFER B: unexplored exit reduces distance to goal"
+     ],
+     "chose": "B: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 20,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 1 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 21,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 2 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 22,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell",
+      "B: exit S from the cell you are in, leading into an unexplored cell",
+      "C: exit E from a cell 3 moves back (E of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 23,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell",
+      "B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell",
+      "C: exit E from a cell 4 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 24,
+     "forced": false,
+     "options": [
+      "A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell",
+      "B: exit E from a cell 5 moves back (SE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile already blocked a direction before",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit S from a cell 2 moves back (S of you), leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 3,
+     "kind": "unexplored"
+    },
+    {
+     "n": 25,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 4 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits beat one-way tiles that can trap you"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 26,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 5 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits beat one-way tiles that can trap you"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 27,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles that can trap you"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 28,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exit beats risky one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 29,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 30,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 9 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than trapping one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 31,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell",
+      "B: exit E from a cell 10 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exits safer than one-way tiles that can trap"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 32,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from the cell you are in, leading into an unexplored cell",
+      "C: exit E from a cell 11 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exits beat one-way tiles that can trap you"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 33,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 1 moves back (W of you), leading into an unexplored cell",
+      "C: exit E from a cell 12 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile trap"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 34,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 2 moves back (W of you), leading into an unexplored cell",
+      "C: exit E from a cell 13 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile trap"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 35,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 3 moves back (NW of you), leading into an unexplored cell",
+      "C: exit E from a cell 14 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile trap"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 36,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 4 moves back (NW of you), leading into an unexplored cell",
+      "C: exit E from a cell 15 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile."
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 37,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 5 moves back (NW of you), leading into an unexplored cell",
+      "C: exit E from a cell 16 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block again",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 38,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 6 moves back (NW of you), leading into an unexplored cell",
+      "C: exit E from a cell 17 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 39,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 7 moves back (NW of you), leading into an unexplored cell",
+      "C: exit E from a cell 18 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exits beat one-way tiles that can trap you"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 40,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 8 moves back (W of you), leading into an unexplored cell",
+      "C: exit E from a cell 19 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 41,
+     "forced": false,
+     "options": [
+      "A: exit E from the cell you are in, leading into an unexplored cell",
+      "B: exit W from a cell 9 moves back (W of you), leading into an unexplored cell",
+      "C: exit E from a cell 20 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID C: one-way tile may block direction again",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit E from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 42,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell",
+      "B: exit S from the cell you are in, leading into an unexplored cell",
+      "C: exit W from a cell 10 moves back (W of you), leading into an unexplored cell",
+      "D: exit E from a cell 21 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID D: one-way tile previously blocked intended direction",
+      "PREFER A: unexplored exit beats one-way tile, avoids trapping"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 43,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell",
+      "C: exit W from a cell 11 moves back (SW of you), leading into an unexplored cell",
+      "D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "AVOID A: one-way tile may block direction again",
+      "PREFER B: unexplored exits safer than one-way tiles",
+      "PREFER B: unexplored exit closer to goal than distant backtrack"
+     ],
+     "chose": "B: exit S from a cell 1 moves back (S of you), leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 2,
+     "kind": "unexplored"
+    },
+    {
+     "n": 44,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit N from a cell 2 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "C: exit W from a cell 11 moves back (NW of you), leading into an unexplored cell",
+      "D: exit E from a cell 22 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile already blocked a direction before",
+      "PREFER A: unexplored exits beat one-way tiles that can trap you"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 45,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit N from a cell 3 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "C: exit W from a cell 12 moves back (NW of you), leading into an unexplored cell",
+      "D: exit E from a cell 23 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands the known map",
+      "PREFER A: unexplored exit reduces distance to goal",
+      "AVOID B: one-way tile already blocked a direction before",
+      "PREFER A: unexplored exit safer than one-way tile"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 46,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell",
+      "B: exit N from a cell 4 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "C: exit W from a cell 13 moves back (NW of you), leading into an unexplored cell",
+      "D: exit E from a cell 24 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile already blocked a direction before",
+      "PREFER A: unexplored exits beat one-way tiles, which can trap you"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 47,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell",
+      "B: exit N from a cell 5 moves back (N of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)",
+      "C: exit W from a cell 14 moves back (NW of you), leading into an unexplored cell",
+      "D: exit E from a cell 25 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave)"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile may block intended direction again",
+      "PREFER A: unexplored exits safer than one-way tiles"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 48,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon",
+      "B: exit N from a cell 6 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 15 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 26 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit, closest to beacon"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the nearest beacon",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 49,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon",
+      "B: exit N from a cell 7 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 16 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 27 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit closer to beacon, beats distant backtrack"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 50,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon",
+      "B: exit N from a cell 8 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 17 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 28 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit keeps expanding known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 51,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading onto a beacon tile",
+      "B: exit N from a cell 9 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 18 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 29 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: beacon reachable; orient before risky tiles",
+      "PREFER C: unexplored exit expands known map",
+      "PREFER C: unexplored exit closer to beacon than distant backtrack"
+     ],
+     "chose": "A: exit W from the cell you are in, leading onto a beacon tile",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "beacon"
+    },
+    {
+     "n": 52,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon",
+      "B: exit N from a cell 10 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 19 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 30 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands the known map",
+      "PREFER A: unexplored exit closer to beacon than distant backtrack"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 1 cells from the nearest beacon",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 53,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon",
+      "B: exit N from a cell 11 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 9 cells from the nearest beacon",
+      "C: exit W from a cell 20 moves back (NW of you), leading into an unexplored cell; 10 cells from the nearest beacon",
+      "D: exit E from a cell 31 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the nearest beacon"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the nearest beacon",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 54,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen",
+      "B: exit N from a cell 12 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 21 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 32 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: sole unexplored exit expands known map",
+      "PREFER A: unexplored exit closest to goal, 1 cell away",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exit beats one-way tiles that can trap you"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell; 1 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 55,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen",
+      "B: exit N from a cell 13 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 22 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 33 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit is closest to goal",
+      "AVOID B: one-way tile previously blocked intended direction",
+      "PREFER A: unexplored exit, not a one-way tile"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 56,
+     "forced": false,
+     "options": [
+      "A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+      "B: exit N from a cell 14 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 23 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 34 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exit, not a one-way tile"
+     ],
+     "chose": "A: exit N from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 57,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen",
+      "B: exit N from a cell 15 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 24 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 35 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit near goal, closer than backtracking",
+      "AVOID B: one-way tile, cannot see exit direction",
+      "PREFER A: unexplored exit beats one-way tile, which can trap you"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 58,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+      "B: exit N from a cell 16 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 25 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 36 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit keeps expanding the known map",
+      "PREFER A: unexplored exit closer to goal than distant backtrack",
+      "AVOID B: one-way tile may block direction again",
+      "PREFER A: unexplored exit beats one-way tile, avoids trapping"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 59,
+     "forced": false,
+     "options": [
+      "A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen",
+      "B: exit N from a cell 17 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 26 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 37 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit closest to goal, beats distant backtrack",
+      "AVOID B: one-way tile already blocked a direction before",
+      "PREFER A: unexplored exit, not a one-way tile"
+     ],
+     "chose": "A: exit S from the cell you are in, leading into an unexplored cell; 2 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 60,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+      "B: exit N from a cell 18 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 27 moves back (NW of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 38 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit closest to goal, beats distant backtracking",
+      "AVOID B: one-way tile, already blocked direction before",
+      "PREFER A: unexplored exits beat one-way tiles, which can trap you"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 3 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    },
+    {
+     "n": 61,
+     "forced": false,
+     "options": [
+      "A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen",
+      "B: exit N from a cell 19 moves back (NE of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 13 cells from the goal you have seen",
+      "C: exit W from a cell 28 moves back (N of you), leading into an unexplored cell; 10 cells from the goal you have seen",
+      "D: exit E from a cell 39 moves back (NW of you), leading onto a one-way tile (you cannot see from outside which way it lets you leave); 11 cells from the goal you have seen"
+     ],
+     "directives": [
+      "PREFER A: unexplored exit expands known map",
+      "PREFER A: unexplored exit, closest to goal at 4 cells",
+      "AVOID B: one-way tile, cannot see exit direction",
+      "PREFER A: unexplored exit, not a one-way tile"
+     ],
+     "chose": "A: exit W from the cell you are in, leading into an unexplored cell; 4 cells from the goal you have seen",
+     "result": "reached a new cell",
+     "moves_spent": 1,
+     "kind": "unexplored"
+    }
+   ],
+   "parsed_items": [
+    {
+     "when": "only one option is shown, an unexplored exit",
+     "lesson": "PREFER taking the sole unexplored exit to keep expanding the known map",
+     "prefer": "unexplored",
+     "avoid": null
+    },
+    {
+     "when": "facing a choice between an unexplored exit and a one-way tile",
+     "lesson": "PREFER unexplored exits over one-way tiles, since one-way tiles can trap you with no working exit",
+     "prefer": "unexplored",
+     "avoid": "one-way"
+    },
+    {
+     "when": "a one-way tile is the only option and you cannot see which way it lets you leave",
+     "lesson": "AVOID stepping onto one-way tiles unless no unexplored exit exists anywhere reachable",
+     "prefer": null,
+     "avoid": "one-way"
+    },
+    {
+     "when": "choosing between a nearby unexplored exit and a distant backtrack to a one-way tile",
+     "lesson": "PREFER the nearby unexplored exit; backtracking far to a one-way tile wastes moves and risks getting stuck",
+     "prefer": "unexplored",
+     "avoid": "one-way"
+    },
+    {
+     "when": "an unexplored exit leads closer to the goal than a distant backtrack",
+     "lesson": "PREFER the unexplored exit that reduces distance to the goal over distant backtracking",
+     "prefer": "unexplored",
+     "avoid": null
+    },
+    {
+     "when": "a beacon is nearby and an unexplored exit is available",
+     "lesson": "PREFER moving toward the beacon via unexplored exits to orient yourself before committing to risky tiles",
+     "prefer": "unexplored",
+     "avoid": null
+    },
+    {
+     "when": "a beacon tile is directly reachable and no unexplored exit is closer to the goal",
+     "lesson": "PREFER stepping onto the beacon to orient before committing to risky tiles",
+     "prefer": "beacon",
+     "avoid": null
+    },
+    {
+     "when": "an unexplored exit is available and the goal is within a few cells",
+     "lesson": "PREFER the unexplored exit closest to the goal rather than wandering away from it",
+     "prefer": "unexplored",
+     "avoid": null
+    }
+   ]
+  }
+ }
+}
