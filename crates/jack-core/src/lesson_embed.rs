@@ -48,14 +48,67 @@
 //! timeout, an HTTP status, a malformed body, a vector per lesson that did not arrive, a non-finite
 //! value), and it reaches the operator verbatim, because
 //! [`crate::reasoning::Similarity::rank`]'s error becomes the abstain reason unchanged.
+//!
+//! # The egress guard runs before any socket exists
+//!
+//! This is a second HTTP client, and it reads its endpoint from the environment, so it makes the
+//! **same** guard call the provider makes on the same env-resolved base URL:
+//! [`jack_provider::check_inference`], before `connect`. The guard is a pure denylist decision that
+//! opens no socket, and its refusal sentence is returned as this transport's error unchanged, so it
+//! is what the operator sees as the abstain reason. `check_inference` is used rather than a
+//! lower-level check because it is the only public one and an embedding call *is* an outbound
+//! inference call; no denylist entry and no purpose tag is edited here.
+//!
+//! # The response is read under a byte cap
+//!
+//! See [`MAX_RESPONSE_BYTES`]: a peer that keeps sending is refused at the cap on all three
+//! framings rather than allowed to grow memory until the deadline passes.
 
-use crate::reasoning::{Lesson, Similarity};
+use crate::reasoning::{Lesson, Similarity, JACK_LESSONS_PER_SET};
 use jack_config::{env_first_set, Secret, EMBED_API_KEY_KEYS, EMBED_MODEL_KEYS, EMBED_URL_KEYS};
 use jack_dynmem::embed::{cosine, decode_embeddings, EmbedConfig};
+use jack_graph::choice::LessonText;
+use jack_provider::check_inference;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+
+/// Render a lesson's side of the similarity in the **domain's** chosen form (§7.2).
+///
+/// This is the domain parameter [`LessonText`] put to work, and the reason it is a parameter rather
+/// than a branch: which text stands for a lesson is part of what the scored run embedded, so the
+/// maze and a Jack domain legitimately disagree, and neither is spelled out here by name.
+///
+/// - [`LessonText::Default`] is Jack's rendering, **byte-identical to today**: it calls
+///   [`Lesson::record_text`] and nothing else, so a domain that says nothing embeds exactly what the
+///   seam embedded before this parameter existed.
+/// - [`LessonText::RecordJson`] is the maze's: the **whole stored record as compact JSON**, using
+///   the key names the generation record writes, so the text embedded is the record the store holds
+///   rather than a prose flattening of it.
+///
+/// The renderer lives here rather than beside [`Lesson`] because this module owns the embedding
+/// side; `crate::reasoning` is not touched by the difference at all. Stated difference from the
+/// recorded form: the store's envelope also carries `v`, `kind`, `family` and `gen`, which are
+/// properties of the stored document, not of a loaded lesson — [`Lesson`] holds the six per-lesson
+/// fields, and inventing values for the other four would embed facts the lesson does not have.
+#[must_use]
+pub fn lesson_text(lesson: &Lesson, form: LessonText) -> String {
+    match form {
+        LessonText::Default => lesson.record_text(),
+        // Compact because the embedded text is not read by a human: `,` and `:` without spaces is
+        // the recorded separator set, and whitespace would only spend the model's context.
+        LessonText::RecordJson => serde_json::json!({
+            "id": lesson.id,
+            "when": lesson.cue,
+            "lesson": lesson.instruction,
+            "prefer": lesson.prefer,
+            "avoid": lesson.avoid,
+            "stored_rank": lesson.stored_rank,
+        })
+        .to_string(),
+    }
+}
 
 /// The deadline for ONE embedding round trip, connect and read together.
 ///
@@ -64,6 +117,44 @@ use std::time::{Duration, Instant};
 /// not a per-read timeout: `SO_RCVTIMEO` is reset by every byte a peer delivers, so a peer that
 /// dribbles never lets a per-read timeout elapse (the #433 lesson `jack-sage` paid for).
 pub const EMBED_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most inputs one request carries: the query plus one lesson per set member.
+pub const MAX_INPUTS_PER_REQUEST: usize = JACK_LESSONS_PER_SET + 1;
+
+/// The widest vector a local embedder is sized for. Well above the 1536/3584 that
+/// `gte-Qwen2-1.5B-instruct` returns, so the cap below cannot refuse a response this client asked
+/// for.
+const MAX_VECTOR_DIMENSIONS: usize = 4096;
+
+/// The most bytes one JSON float can occupy **including** its trailing separator — a full
+/// `f64`-precision decimal such as `-1.1920928955078125e-7,`.
+const JSON_VALUE_BYTES: usize = 24;
+
+/// The most bytes one embedding response may occupy, on every framing.
+///
+/// The arithmetic, from what this client can actually ask for: one vector per input, and
+/// [`MAX_INPUTS_PER_REQUEST`] is `JACK_LESSONS_PER_SET + 1` = 9 inputs (1 query + 8 lessons), so
+/// `9 × 4096 dimensions × 24 bytes per JSON value` = 884 736 bytes of numbers. The per-vector
+/// framing (`{"embedding":[…]}`,) and the `data`/`model`/`usage` envelope add a kilobyte or so,
+/// which the factor of two below covers with room for a peer that pads with whitespace. Anything
+/// past it is not a response to a request this client made, so it is refused rather than buffered:
+/// without a cap a peer that keeps sending grows memory until the 20 s deadline passes.
+pub const MAX_RESPONSE_BYTES: usize =
+    MAX_INPUTS_PER_REQUEST * MAX_VECTOR_DIMENSIONS * JSON_VALUE_BYTES * 2;
+
+/// The named error for a response that ran past [`MAX_RESPONSE_BYTES`].
+///
+/// `announced` is what the peer declared by `Content-Length`, or what the buffer has received when
+/// the framing states no length. Both are the same refusal — the peer means to send (or has sent)
+/// more than a response to this client's own request can be — so both use this name.
+fn over_cap(url: &str, announced: usize) -> String {
+    format!(
+        "the embedding call to {url} exceeded the {MAX_RESPONSE_BYTES} byte response cap (the peer \
+         announced or sent {announced} byte(s)): the cap allows {MAX_INPUTS_PER_REQUEST} inputs \
+         (the query plus {JACK_LESSONS_PER_SET} lessons) at up to {MAX_VECTOR_DIMENSIONS} \
+         dimensions each"
+    )
+}
 
 /// A response as the transport saw it: the status and the raw body bytes.
 ///
@@ -117,6 +208,11 @@ impl EmbedTransport for StdHttp {
         timeout: Duration,
     ) -> Result<Reply, String> {
         let target = Target::parse(url)?;
+        // The egress guard, BEFORE any socket exists. This transport reads its endpoint from the
+        // environment exactly as the provider does, so it makes the same inference-purpose check the
+        // provider makes, and returns the guard's refusal sentence unchanged — it reaches
+        // `Verdict::abstain_reason` verbatim, as this module's error contract requires.
+        check_inference(url).map_err(|refusal| refusal.to_string())?;
         let deadline = Instant::now() + timeout;
         let mut stream = connect(&target, timeout)?;
         stream.set_read_timeout(Some(timeout)).map_err(|e| {
@@ -283,7 +379,15 @@ fn read_response(stream: &mut TcpStream, deadline: Instant, url: &str) -> Result
                 }
                 value.trim().parse::<usize>().ok()
             }) {
-                Frame::Sized(sep + 4 + len)
+                // A `Sized` frame that already declares more than the cap is refused HERE, before a
+                // single body byte is read: the peer told us how much it means to send, so there is
+                // no reason to receive any of it. `saturating_add`, because the declared length is
+                // the peer's number and `usize` overflow would panic in a debug test build.
+                let total = sep.saturating_add(4).saturating_add(len);
+                if total > MAX_RESPONSE_BYTES {
+                    return Err(over_cap(url, total));
+                }
+                Frame::Sized(total)
             } else {
                 Frame::Close
             };
@@ -309,7 +413,15 @@ fn read_response(stream: &mut TcpStream, deadline: Instant, url: &str) -> Result
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                // Chunked and close-delimited have no length to check up front, so the cap is
+                // enforced as the buffer grows — including the chunked ENCODING's overhead, which
+                // only makes the refusal arrive sooner.
+                if raw.len() > MAX_RESPONSE_BYTES {
+                    return Err(over_cap(url, raw.len()));
+                }
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -446,25 +558,35 @@ fn required<F: Fn(&[&str]) -> Option<String>>(get: &F, keys: &[&str]) -> Result<
 /// This is the real metric the maze instrument check requires; [`crate::reasoning::TokenOverlap`]
 /// remains the deterministic stand-in for the rule's own tests, untouched.
 ///
-/// One `POST /v1/embeddings` carries the query and every lesson's **whole record**
-/// ([`Lesson::record_text`]) in a single `input` array. The returned pairs are in lesson order and
-/// are NOT sorted — [`crate::reasoning::select`] sorts, and it is the only order that matters.
+/// One `POST /v1/embeddings` carries the query and every lesson's text in a single `input` array.
+/// The **lesson** text is the domain's choice ([`LessonText`], rendered by [`lesson_text`]) rather
+/// than a constant: the maze embeds the whole stored record as compact JSON, and Jack's own domains
+/// keep the prose rendering this seam shipped with. The returned pairs are in lesson order and are
+/// NOT sorted — [`crate::reasoning::select`] sorts, and it is the only order that matters.
 pub struct EmbeddingSimilarity {
     config: EmbedConfig,
+    /// Which text represents a lesson, from the domain that is doing the ranking.
+    form: LessonText,
     timeout: Duration,
     transport: Box<dyn EmbedTransport + Send + Sync>,
 }
 
 impl EmbeddingSimilarity {
     /// Build the similarity over a resolved config and an explicit transport.
+    ///
+    /// `form` is the domain's [`LessonText`] parameter — the caller passes the one its
+    /// [`jack_graph::choice::DomainSpec`] declares, so the same similarity serves a domain that
+    /// embeds prose and one that embeds records. [`LessonText::default`] is Jack's rendering.
     #[must_use]
     pub fn new(
         config: EmbedConfig,
+        form: LessonText,
         timeout: Duration,
         transport: Box<dyn EmbedTransport + Send + Sync>,
     ) -> Self {
         Self {
             config,
+            form,
             timeout,
             transport,
         }
@@ -472,13 +594,16 @@ impl EmbeddingSimilarity {
 
     /// Build the live similarity from Jack's knobs ([`config_from_env`]) over [`StdHttp`].
     ///
+    /// `form` is the domain's [`LessonText`] parameter, as in [`Self::new`].
+    ///
     /// # Errors
     ///
     /// A knob is unset or empty — see [`config_from_env`]. This is the instrument check's entry
     /// point, so it refuses rather than degrading to token overlap.
-    pub fn from_env() -> Result<Self, String> {
+    pub fn from_env(form: LessonText) -> Result<Self, String> {
         Ok(Self::new(
             config_from_env()?,
+            form,
             EMBED_TIMEOUT,
             Box::new(StdHttp),
         ))
@@ -495,9 +620,10 @@ impl Similarity for EmbeddingSimilarity {
         }
 
         // The query first, then one text per lesson — `jack-dynmem`'s batching: one `input` array.
+        // The lesson side is the DOMAIN's rendering ([`LessonText`]), passed in at construction.
         let mut inputs: Vec<String> = Vec::with_capacity(lessons.len() + 1);
         inputs.push(query.to_string());
-        inputs.extend(lessons.iter().map(Lesson::record_text));
+        inputs.extend(lessons.iter().map(|lesson| lesson_text(lesson, self.form)));
         // Read the count BEFORE the serializer takes ownership of `inputs`.
         let expected = inputs.len();
 
@@ -724,9 +850,22 @@ mod tests {
         }
     }
 
+    /// The similarity every canned test drives: Jack's DEFAULT lesson rendering, so the prose form
+    /// is what these tests measure. The `RecordJson` form is pinned by its own test below.
     fn similarity(transport: &Canned) -> EmbeddingSimilarity {
         EmbeddingSimilarity::new(
             config("http://embed.invalid/v1/embeddings"),
+            LessonText::Default,
+            EMBED_TIMEOUT,
+            Box::new(transport.clone()),
+        )
+    }
+
+    /// The same similarity over a chosen [`LessonText`] form, for the domain-parameter test.
+    fn similarity_with(transport: &Canned, form: LessonText) -> EmbeddingSimilarity {
+        EmbeddingSimilarity::new(
+            config("http://embed.invalid/v1/embeddings"),
+            form,
             EMBED_TIMEOUT,
             Box::new(transport.clone()),
         )
@@ -802,6 +941,7 @@ mod tests {
         drop(listener);
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
+            LessonText::Default,
             Duration::from_secs(2),
             Box::new(StdHttp),
         );
@@ -985,6 +1125,7 @@ mod tests {
         });
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
+            LessonText::Default,
             Duration::from_secs(5),
             Box::new(StdHttp),
         );
@@ -1017,6 +1158,7 @@ mod tests {
         });
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
+            LessonText::Default,
             Duration::from_secs(5),
             Box::new(StdHttp),
         );
@@ -1041,5 +1183,234 @@ mod tests {
             )
             .expect_err("https is not supported");
         assert!(reason.contains("not an http:// URL"), "{reason}");
+    }
+
+    /// **The egress guard runs before `connect`, and this proves no connection was attempted.**
+    ///
+    /// The refusal is only meaningful because of the CONTRAST below: a host the guard *allows* gets
+    /// as far as the connect stage and fails there with the transport's own sentence ("was
+    /// refused"), while a denylisted host is refused with the guard's own sentence and **never
+    /// reaches that stage**. If the guard were absent or ordered after `connect`, the denylisted
+    /// call would produce a resolve or connect error instead — so a guard refusal, with no
+    /// resolve/connect sentence anywhere in it, is evidence that no socket was opened. The refusal
+    /// is also compared to [`check_inference`]'s own output, so the text reaching
+    /// `Verdict::abstain_reason` is verbatim the guard's.
+    #[test]
+    fn a_denylisted_host_is_refused_by_the_guard_and_never_connected() {
+        // A host on the guard's denylist. The URL is never dialled: the guard refuses it first.
+        let url = "http://sentry.io/v1/embeddings";
+        let reason = StdHttp
+            .post_json(url, &[], b"{}", Duration::from_secs(1))
+            .expect_err("a denylisted host is refused");
+
+        // Verbatim: the guard's refusal IS the error, which is what reaches the abstain reason.
+        assert_eq!(
+            reason,
+            check_inference(url)
+                .expect_err("the guard blocks a denylisted host")
+                .to_string(),
+            "the guard's refusal must be returned unchanged"
+        );
+        assert!(reason.contains("Blocked outbound call"), "{reason}");
+        assert!(reason.contains("JACK_EGRESS_OVERRIDE"), "{reason}");
+        assert!(
+            reason.contains("sentry.io"),
+            "the refusal names the host: {reason}"
+        );
+
+        // The contrast that makes the above proof: none of the transport's own connect-stage
+        // sentences appear, so `connect` was never called for the denylisted host.
+        for stage in [
+            "could not resolve",
+            "was refused",
+            "timed out",
+            "failed while",
+        ] {
+            assert!(
+                !reason.contains(stage),
+                "the connect stage (`{stage}`) must not have run: {reason}"
+            );
+        }
+
+        // And a host the guard ALLOWS does reach the connect stage — here a closed loopback port,
+        // which produces the transport's own "was refused" sentence. That is what shows the
+        // absence above is the guard's short-circuit rather than a transport that never connects;
+        // it needs no DNS, so the test has no network dependence.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("an address").port();
+        drop(listener);
+        let allowed = StdHttp
+            .post_json(
+                &format!("http://127.0.0.1:{port}/v1/embeddings"),
+                &[],
+                b"{}",
+                Duration::from_secs(1),
+            )
+            .expect_err("a closed port fails");
+        assert!(
+            allowed.contains("was refused"),
+            "the connect stage runs, and says so, for an allowed host: {allowed}"
+        );
+    }
+
+    /// Serve one canned HTTP response over a real loopback socket, with a canned request read
+    /// first. Returns once the handler thread has finished writing.
+    fn serve(response: String) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("an address").port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf);
+                let _ = socket.write_all(response.as_bytes());
+                // The peer may stop reading at the cap; ignore the reset its close produces.
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        port
+    }
+
+    /// A live transport pointed at loopback, with a budget long enough that only the CAP can be
+    /// what ends the read.
+    fn loopback_similarity(port: u16) -> EmbeddingSimilarity {
+        EmbeddingSimilarity::new(
+            config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
+            LessonText::Default,
+            Duration::from_secs(10),
+            Box::new(StdHttp),
+        )
+    }
+
+    /// **Sized framing.** A `Content-Length` that already declares more than the cap is refused
+    /// from the HEAD, before one body byte is read: the server below writes the header and then
+    /// nothing at all, so a test that returns the cap error cannot have waited for a body.
+    #[test]
+    fn a_sized_response_over_the_byte_cap_is_refused_before_its_body() {
+        let port = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            MAX_RESPONSE_BYTES + 1
+        ));
+        let reason = loopback_similarity(port)
+            .rank("an option leads retry", &lessons())
+            .expect_err("a declared length over the cap is refused");
+        assert!(reason.contains("response cap"), "{reason}");
+        assert!(
+            reason.contains(&MAX_RESPONSE_BYTES.to_string()),
+            "the reason states the cap: {reason}"
+        );
+    }
+
+    /// **Chunked framing.** No length to check up front, so the cap is enforced as the buffer
+    /// grows — the peer keeps sending chunks and is cut off rather than buffered for the deadline.
+    #[test]
+    fn a_chunked_response_over_the_byte_cap_is_refused() {
+        // One chunk larger than the cap, framed correctly, and no zero-chunk terminator: without a
+        // cap this loop would keep reading until the deadline.
+        let payload = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let port = serve(format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n",
+            payload.len()
+        ));
+        let reason = loopback_similarity(port)
+            .rank("an option leads retry", &lessons())
+            .expect_err("a chunked body over the cap is refused");
+        assert!(reason.contains("response cap"), "{reason}");
+    }
+
+    /// **Close-delimited framing.** No length and no chunking, so the peer's close is the only
+    /// terminator — and a peer that never closes is exactly the case the cap exists for.
+    #[test]
+    fn a_close_delimited_response_over_the_byte_cap_is_refused() {
+        let payload = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let port = serve(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{payload}"
+        ));
+        let reason = loopback_similarity(port)
+            .rank("an option leads retry", &lessons())
+            .expect_err("a close-delimited body over the cap is refused");
+        assert!(reason.contains("response cap"), "{reason}");
+    }
+
+    /// **The domain parameter, and Jack's default rendering left byte-identical.**
+    ///
+    /// `LessonText` is the caller's choice, not a special case: `Default` must reproduce today's
+    /// string exactly (the same text `Lesson::record_text` builds — cue, instruction, then each
+    /// declared kind as a word), and `RecordJson` must be the whole record as compact JSON. Both are
+    /// asserted on the renderer AND on what the request actually carries, so the parameter is wired
+    /// through rather than sitting unread.
+    #[test]
+    fn the_lesson_text_is_the_domains_choice_and_the_default_matches_todays_rendering() {
+        let lesson = Lesson {
+            id: "l0".into(),
+            cue: "when the call is retried".into(),
+            instruction: "PREFER retrying once".into(),
+            prefer: Some("retry".into()),
+            avoid: Some("widen".into()),
+            stored_rank: 3,
+        };
+
+        // Default: BYTE-IDENTICAL to the rendering this seam shipped with.
+        let default = lesson_text(&lesson, LessonText::Default);
+        assert_eq!(
+            default,
+            lesson.record_text(),
+            "the default form is unchanged"
+        );
+        assert_eq!(
+            default,
+            "when the call is retried PREFER retrying once prefer retry avoid widen"
+        );
+        // A lesson with no declared kinds keeps the two-field form (no trailing " prefer ").
+        let bare = Lesson {
+            prefer: None,
+            avoid: None,
+            ..lesson.clone()
+        };
+        assert_eq!(
+            lesson_text(&bare, LessonText::Default),
+            "when the call is retried PREFER retrying once"
+        );
+
+        // The maze's form: the whole record, compact JSON, the stored key names. Compact means the
+        // SEPARATORS are unpadded — the values themselves are prose and keep their spaces.
+        let json = lesson_text(&lesson, LessonText::RecordJson);
+        assert!(!json.contains(": "), "no padding after a colon: {json}");
+        assert!(!json.contains(", "), "no padding after a comma: {json}");
+        for field in [
+            "\"id\":\"l0\"",
+            "\"when\":",
+            "\"lesson\":",
+            "\"prefer\":\"retry\"",
+            "\"avoid\":\"widen\"",
+            "\"stored_rank\":3",
+        ] {
+            assert!(
+                json.contains(field),
+                "the record's `{field}` is embedded: {json}"
+            );
+        }
+
+        // And the parameter is wired through to the wire: the same lesson, two forms, two bodies.
+        let body = r#"{"data":[{"embedding":[1.0]},{"embedding":[1.0]}]}"#;
+        let one = std::slice::from_ref(&lesson);
+        let prose = Canned::new(200, body);
+        similarity_with(&prose, LessonText::Default)
+            .rank("an option leads retry", one)
+            .expect("the default form ranks");
+        let sent = prose.sent().expect("a request was made");
+        assert!(
+            sent.contains("prefer retry"),
+            "the default body carries the prose kind: {sent}"
+        );
+
+        let records = Canned::new(200, body);
+        similarity_with(&records, LessonText::RecordJson)
+            .rank("an option leads retry", one)
+            .expect("the record form ranks");
+        let sent = records.sent().expect("a request was made");
+        assert!(
+            sent.contains("\\\"stored_rank\\\":3"),
+            "the record body carries the JSON record: {sent}"
+        );
     }
 }

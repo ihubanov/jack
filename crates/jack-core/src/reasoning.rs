@@ -254,6 +254,11 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         adoptions_per_phase: Adoptions::Limited(JACK_ADOPTIONS_PER_PHASE),
         end_of_phase_revert: true,
         lessons_per_set: JACK_LESSONS_PER_SET,
+        // Which text stands for a lesson on the embedding side is a DOMAIN parameter (§7.2), not a
+        // constant: Jack's own domains keep the prose rendering `Lesson::record_text` produces, and a
+        // domain whose record was embedded verbatim declares `LessonText::RecordJson` instead.
+        // Named in full here so this module's long `use` block needs no edit for it.
+        lesson_text: jack_graph::choice::LessonText::Default,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
         // Jack's own domains keep the default layout: only the maze's wording was recorded.
         rewrite_layout: RewriteLayout::Default,
