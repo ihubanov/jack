@@ -86,7 +86,7 @@ use jack_graph::choice::{
     Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord,
     CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
     DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
-    Relation, Removal, TokenBound, Verdict, WhenNoDirective,
+    Relation, Removal, RewriteLayout, TokenBound, Verdict, WhenNoDirective,
 };
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
@@ -255,6 +255,270 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         end_of_phase_revert: true,
         lessons_per_set: JACK_LESSONS_PER_SET,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+        // Jack's own domains keep the default layout: only the maze's wording was recorded.
+        rewrite_layout: RewriteLayout::Default,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The MAZE domain — the instrument check's own `DomainSpec`, transcribed from the frozen run.
+// ---------------------------------------------------------------------------------------------
+//
+// Nothing here is tested for `id`, and [`jack_domain_spec`] is untouched: the maze supplies its
+// own values, which is exactly the seam §2.4 exists for. Every literal below is transcribed from
+// a source named beside it. Where that source is the read-only handover bundle, the line is cited.
+//
+// PROVENANCE — THE PROMPT STRINGS AND THE USER-MESSAGE FRAMES ARE BYTE-EXACT AGAINST `prompts.json`.
+//
+// `PROTOCOL.md:100-102` does not itself contain the maze prompt text: it defers the three prompts
+// to "the research brief, section 5". That section was supplied as `PROMPTS-section5.md`, and the
+// three strings in [`maze_prompts`] were taken from it. That file was an excerpt and left two
+// details open — the directive prompt's whitespace and the elided tail of the rewrite prompt.
+//
+// Both are now settled, not guessed. `prompts.json` holds the three system strings and the
+// user-message templates **as taken from the research code**, plus a rendered example of each
+// recorded from ONE attempt run afterwards with that same code — a stand-in memory store and a 1x
+// budget, not the scored run itself. The examples are therefore a real message from the same
+// renderer, not a dump of the scored episodes. The file is vendored at
+// `conformance/fixtures/core/maze-prompts.json`. `maze_prompts_match_prompts_json` is a live gate —
+// not ignored — asserting every string byte for byte, and
+// `the_maze_rewrite_user_message_reproduces_the_recorded_message` does the same for the whole
+// 34,800-character rewrite message. The `frames` ([`CallFrames::tested`]) are likewise confirmed by
+// the fixture's `user_templates`, which spells the same headings and closing cues.
+
+/// The maze's closed kind list, **in the tested order** (PROTOCOL.md:69-70): the known tile of an
+/// option's target cell, and `unexplored` for anything else.
+pub const MAZE_KINDS: [&str; 4] = ["unexplored", "one-way", "beacon", "goal"];
+
+/// The kind whose presence means code has **proved** completion (PROTOCOL.md:71: "If any reachable
+/// option (shown or not) leads straight onto the goal, code takes it").
+pub const MAZE_COMPLETING_KIND: &str = "goal";
+
+/// The embedding query's prefix (PROTOCOL.md:92: `"an option leads " + <everything after "leading ">`).
+/// The space is part of the parameter, exactly as it is for [`jack_domain_spec`] (item K).
+pub const MAZE_MATCH_TEXT: &str = "an option leads ";
+
+/// A maze lesson set holds at most 8 (`PROMPTS-section5.md`: "At most 8, most important first"),
+/// which agrees with the repo spec's rewrite template (`reasoning-agent.md:1001`).
+pub const MAZE_LESSONS_PER_SET: usize = 8;
+
+/// The directive call's output cap (`PROMPTS-section5.md`: "thinking off, 32 tokens max").
+pub const MAZE_DIRECTIVE_MAX_TOKENS: u32 = 32;
+
+/// The decision call's output cap (`PROMPTS-section5.md`: "thinking off, 4 tokens max"); the answer
+/// is one label letter.
+pub const MAZE_DECISION_MAX_TOKENS: u32 = 4;
+
+/// The maze fires the rewrite on the **tested** rule (PROTOCOL.md:100-101): a failure, or a solve
+/// in more than 1.5x the route the agent now knows. [`TriggerPolicy::FailedOnly`] would never
+/// produce the wasteful-success sets the tested run contained.
+pub const MAZE_TRIGGER_POLICY: TriggerPolicy = TriggerPolicy::Tested;
+
+/// The maze reads rewrite replies **leniently** (review D2, the tested repairs).
+pub const MAZE_PARSE_STRICTNESS: ParseStrictness = ParseStrictness::Lenient;
+
+/// The tie rule the reproduction runs: a tie adopts the candidate (`PROMPTS-section5.md`, Adoption:
+/// the candidate "becomes live only if the outcome is not worse" — a tie is not worse).
+pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
+
+/// The three maze prompt strings, taken from the research brief §5 (`PROMPTS-section5.md`) and
+/// confirmed byte for byte against `prompts.json` — see the PROVENANCE block above.
+///
+/// The strings are literals, in this one place, and `maze_prompts_match_prompts_json` asserts each
+/// against the vendored fixture, so an edit here that is not also in the file fails CI. The rewrite
+/// prompt names the closed kind list as its required **output vocabulary**, which §9.4 states is
+/// not a domain hint; the directive and decision prompts state nothing about any kind.
+///
+/// The `frames` are [`CallFrames::tested`], and the fixture confirms them: `user_templates` spells
+/// the same `Options:` / `Memory:` / `When:` / `Do:` / `Instruction:` headings and the same
+/// `Map:` / `Instructions from your past experience:` / `Your choice (one letter):` frame.
+#[must_use]
+pub fn maze_prompts() -> DomainPrompts {
+    DomainPrompts {
+        directive: "You are exploring a maze. Below are the options open to you right now, each \
+                    with a label, and ONE memory from your earlier attempts. Write the single \
+                    instruction this memory gives for THIS choice, in exactly one of these forms \
+                    and nothing else:\n\
+                    PREFER <label>: <reason, at most 10 words>\n\
+                    AVOID <label>: <reason, at most 10 words>\n\
+                    not relevant\n\
+                    Use only labels from the list, and apply the memory ONLY to an option whose \
+                    description matches what the memory is about. Be definite; no 'maybe', no \
+                    restating the memory."
+            .to_string(),
+        decision: "You are exploring a maze to reach the goal. Choose which open option to take \
+                   next. The instructions listed come from your own past experience: follow them. \
+                   If two conflict, obey the AVOID. With no instruction, prefer the option most \
+                   likely to lead to the goal, then the closest one. Respond with ONLY the \
+                   option's label letter."
+            .to_string(),
+        rewrite: "You just finished one attempt at a maze. Below is the WHOLE attempt: every choice \
+                  you faced, the options you had, what you picked and what happened, then the final \
+                  map, the outcome, how many moves you wasted, and the memories you held going in. \
+                  Work out which choices cost you the attempt or wasted moves, and which memory (if \
+                  any) pushed you into them. Then rewrite your COMPLETE set of memories for a \
+                  DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the \
+                  ones that still hold, merge ones that say the same thing, fix or DROP any that \
+                  caused wasted moves or contradict each other, add what is new. At most 8, most \
+                  important first. Each memory is an object with: 'when' — the trigger, worded like \
+                  the option descriptions you are shown; 'lesson' — a direct instruction starting \
+                  with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to \
+                  prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or \
+                  null. No coordinates, no labels. Answer with ONLY a JSON array [{\"when\": \
+                  \"...\", \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
+            .to_string(),
+        frames: CallFrames::tested(),
+    }
+}
+
+/// A complete maze-domain [`DomainSpec`], with the frozen run's values.
+///
+/// The parameters that are **not** `DomainSpec` fields — the rewrite trigger, the parse strictness
+/// and the tie rule — are values too, exposed as [`MAZE_TRIGGER_POLICY`],
+/// [`MAZE_PARSE_STRICTNESS`] and [`MAZE_TIE_RULE`], so a driver reads them instead of restating
+/// them. Nothing here is consulted by [`jack_domain_spec`], and no rule in this module inspects
+/// [`DomainSpec::id`].
+///
+/// **The driver must supply its options with `Relation::Alternative`** and one shared `group`
+/// (review M1). An option is one of the **open exits of the visited cells** — up to six, nearest
+/// first — and an exit not taken at one step stays open at the next. They are `Alternative` anyway,
+/// because the question `Relation` answers is what a directive may do at **this** choice: an AVOID
+/// must be able to take an option off the table, and only an alternative sibling may be removed
+/// (§4). `Relation::Part` would mean "do all of these", among which a directive only ranks and
+/// nothing is ever removed, so §7.4.3's removal half would be dead code against the maze. The group
+/// is required by validation (an alternative needs a sibling) and can be any constant string for
+/// the offered exits.
+///
+/// A **forced step** — exactly one exit shown — is not a choice (`forced`, zero calls) and
+/// validation refuses a one-member alternative group, so a single-option step is supplied as
+/// `Relation::Part`: it is never offered to a directive, never removed, and code takes it anyway.
+#[must_use]
+pub fn maze_domain_spec() -> DomainSpec {
+    DomainSpec {
+        id: "maze".to_string(),
+        kinds: MAZE_KINDS.iter().map(|kind| (*kind).to_string()).collect(),
+        prompts: maze_prompts(),
+        match_text: MAZE_MATCH_TEXT.to_string(),
+        // The maze's rank has THREE classes (repo spec `reasoning-agent.md` §2.4 / §12.4): reached
+        // the goal, with fewer or equal moves first > ran out of moves > stuck. `StalledOut` is
+        // Jack's extra tier for a child stopped by a harness cap and has no maze counterpart, so it
+        // is absent rather than placed somewhere it would silently rank a maze attempt.
+        outcome_rank: vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
+        bounds: Bounds {
+            // PROTOCOL.md:71-72: the model is called only when there are two or more options, so
+            // there is no choice budget to spend.
+            choices: ChoiceBound::Unlimited,
+            tokens: TokenBound {
+                directive: MAZE_DIRECTIVE_MAX_TOKENS,
+                decision: MAZE_DECISION_MAX_TOKENS,
+            },
+            // The frozen run had no wall-clock budget, so imposing one would manufacture abstentions
+            // it never had (see [`LatencyBound`]).
+            latency: LatencyBound::None,
+        },
+        completing_kind: Some(MAZE_COMPLETING_KIND.to_string()),
+        decides: Decides::DecisionCall,
+        // PROTOCOL.md:100: the tested CONTROL arm was this call with `(none)` as the instructions,
+        // so the no-directive case must still make the call.
+        when_no_directive: WhenNoDirective::DecisionCall,
+        // The reproduction is not stopped short of the frozen run's own rewrite count.
+        adoptions_per_phase: Adoptions::Unlimited,
+        // No automatic revert in the frozen run: a set is live because it won its trial.
+        end_of_phase_revert: false,
+        lessons_per_set: MAZE_LESSONS_PER_SET,
+        min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+        // The recorded layout: one `Outcome: …` lead line, then `Your choices in order:`,
+        // `Final map:` and `The memories you held going in:` (prompts.json).
+        rewrite_layout: RewriteLayout::Maze,
+    }
+}
+
+/// The maze's rewrite trigger, with every tested value applied.
+///
+/// A constructor rather than a caller-assembled [`RewriteTrigger`], because the policy is the half
+/// that is easy to lose: [`RewriteTrigger::new`] defaults to [`TriggerPolicy::FailedOnly`], and a
+/// driver that forgets [`Self`]'s setting reproduces a different experiment while looking correct.
+/// `steps` and `known_route_steps` are what the 1.5x rule measures (PROTOCOL.md:101,114).
+#[must_use]
+pub fn maze_trigger(
+    outcome: Outcome,
+    rewrites_this_task: u32,
+    at_task_end: bool,
+    lessons_held: usize,
+    steps: Option<u32>,
+    known_route_steps: Option<u32>,
+) -> RewriteTrigger {
+    RewriteTrigger::new(outcome, rewrites_this_task, at_task_end)
+        .with_policy(MAZE_TRIGGER_POLICY)
+        .with_lessons_held(lessons_held)
+        .with_route(steps, known_route_steps)
+}
+
+/// A maze phase's adoption budget: unlimited adoptions, the maze's tie rule, and the run's kind.
+#[must_use]
+pub fn maze_phase_budget(adopted_so_far: u32, kind: RunKind) -> PhaseBudget {
+    PhaseBudget {
+        adoptions: Adoptions::Unlimited,
+        adopted_so_far,
+        kind,
+        tie_rule: MAZE_TIE_RULE,
+    }
+}
+
+/// Read one maze rewrite reply under the maze's leniency (review D2).
+///
+/// [`parse_rewrite`] is the strict door; the maze's tested repairs — keep the first eight, null an
+/// unknown kind and keep the lesson, skip a bad item — are [`ParseStrictness::Lenient`], and this
+/// names them once so no driver has to remember which door to use.
+#[must_use]
+pub fn parse_maze_rewrite(domain: &DomainSpec, answer: &str) -> Rewrite {
+    parse_rewrite_with(domain, answer, MAZE_PARSE_STRICTNESS)
+}
+
+/// The live generation a paired trial measures against, read **once** (review note 2).
+///
+/// `cold_start` and `incumbent_gen` are one fact seen two ways, and reading the pointer twice lets
+/// them disagree: a peer lane can move the pointer between the two reads, so a trial could record
+/// "there was no incumbent" alongside an incumbent generation number. Both fields are therefore
+/// filled from a single [`LessonStorage::pointer`] call, and the only way to obtain one is
+/// [`Self::read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialBaseline {
+    /// The live generation, or `None` for a scope with no pointer.
+    pub incumbent_gen: Option<u64>,
+    /// Whether this trial has **no live generation** to measure against.
+    pub cold_start: bool,
+}
+
+impl TrialBaseline {
+    /// The one pointer read both answers come from.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    pub fn read(store: &dyn LessonStorage, scope: &LessonScope) -> Result<Self, StoreError> {
+        let live = store.pointer(scope)?.map(|pointer| pointer.live);
+        Ok(Self {
+            incumbent_gen: live,
+            cold_start: live.is_none(),
+        })
+    }
+
+    /// The [`TrialRun`] baseline, with both attempts supplied by the producer.
+    ///
+    /// The candidate is `None` when the task could not be replayed (§9.5, S3), which is the only
+    /// case [`apply_adoption`] stores as `rejected-stale` without a comparison.
+    #[must_use]
+    pub fn trial(self, incumbent: (Outcome, u32), candidate: Option<(Outcome, u32)>) -> TrialRun {
+        match candidate {
+            Some(candidate_attempt) if self.cold_start => {
+                TrialRun::first(incumbent, candidate_attempt)
+            }
+            Some(candidate_attempt) => TrialRun::paired(incumbent, candidate_attempt),
+            // `cold_start` is not carried on the untrialled run: `consider_adoption` refuses it
+            // before it reads that field, so the label would be a value nobody consults.
+            None => TrialRun::untrialled(incumbent),
+        }
     }
 }
 
@@ -4192,7 +4456,7 @@ pub fn rewrite_with_ladder(
     input: &RewriteInput,
     strictness: ParseStrictness,
 ) -> LadderRun {
-    let user = rewrite_user_message(input);
+    let user = rewrite_user_message_for(domain, input);
     let mut attempts = Vec::new();
     for rung in 0..REWRITE_LADDER.len() {
         let Some((max_tokens, options)) = rewrite_rung(rung) else {
@@ -4934,6 +5198,10 @@ fn step_tail(line: &ChoiceLine) -> String {
 /// The **whole attempt**: every choice with its options, what the lessons said at each one, what was
 /// picked and what happened; then the final state, the waste, and the lessons held. The outcome
 /// sentence leads, and `domain.prompts.rewrite` is the system half and is not repeated here.
+///
+/// This is the **default** layout. A domain that recorded a different one says so through
+/// [`DomainSpec::rewrite_layout`], which [`rewrite_user_message_for`] honours; call this directly
+/// only when the default is what you mean.
 #[must_use]
 pub fn rewrite_user_message(input: &RewriteInput) -> String {
     let mut out = String::new();
@@ -5028,6 +5296,150 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
         out.push_str(&format!("Track record:\n{}\n", track_record.trim()));
     }
     out
+}
+
+/// The rewrite user message for `domain`'s declared layout ([`DomainSpec::rewrite_layout`]).
+///
+/// The one place the layout is dispatched, so a domain parameter decides the wording and nothing
+/// keys off the domain's `id`.
+#[must_use]
+pub fn rewrite_user_message_for(domain: &DomainSpec, input: &RewriteInput) -> String {
+    match domain.rewrite_layout {
+        RewriteLayout::Default => rewrite_user_message(input),
+        RewriteLayout::Maze => maze_rewrite_user_message(input),
+    }
+}
+
+/// The maze's recorded rewrite user message (`prompts.json`, `user_templates.rewrite_user`).
+///
+/// The layout is the recorded one, not a variation on the default:
+///
+/// ```text
+/// Outcome: <how> after <moves> moves.<waste>
+///
+/// Your choices in order:
+/// <one line per step>
+///
+/// Final map:
+/// <map>
+///
+/// The memories you held going in:
+/// <one line per memory, or (none yet)>
+/// ```
+///
+/// Each step keeps **its own** number (`2.` first when the window starts at the second step), and a
+/// forced step is the `only one option:` form. The `your memories said:` line is present only when
+/// at least one directive stood.
+#[must_use]
+pub fn maze_rewrite_user_message(input: &RewriteInput) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Outcome: {} after {} moves.{}",
+        maze_outcome_phrase(input.outcome),
+        input.steps.unwrap_or(0),
+        input.wasted.trim_end()
+    ));
+    out.push_str("\n\nYour choices in order:\n");
+    let lines: Vec<String> = input.choices.iter().map(maze_step_line).collect();
+    out.push_str(&lines.join("\n"));
+    out.push_str(&format!("\n\nFinal map:\n{}", input.final_state.trim_end()));
+    out.push_str("\n\nThe memories you held going in:\n");
+    if input.lessons.is_empty() {
+        out.push_str("(none yet)");
+    }
+    let memories: Vec<String> = input
+        .lessons
+        .iter()
+        .map(|lesson| {
+            format!(
+                "- when {}: {}",
+                lesson.cue.trim(),
+                lesson.instruction.trim()
+            )
+        })
+        .collect();
+    out.push_str(&memories.join("\n"));
+    // The reserved free-text block (M5): two newlines and then the text, after the memories. Nothing
+    // writes it yet, so this is inert in a real run, but a producer that does fill it must not have
+    // its block silently dropped — the default layout prints it too, and the two must agree.
+    if let Some(track_record) = &input.track_record {
+        out.push_str("\n\n");
+        out.push_str(track_record.trim_end());
+    }
+    out
+}
+
+/// One step line in the maze's recorded layout.
+///
+/// A forced step is `{n}. only one option: …`; a decision is `{n}. options: …` with an optional
+/// `   your memories said: …` line and the `picked` line. Every line ends with the moves the step
+/// spent — the maze counts moves, so the tail reads `({cost} moves)`.
+fn maze_step_line(line: &ChoiceLine) -> String {
+    let taken = line.picked_label_text();
+    if line.forced_step() {
+        return format!(
+            "{}. only one option: {}",
+            line.seq,
+            maze_step_tail(&taken, line)
+        );
+    }
+    let options: Vec<String> = line
+        .options
+        .iter()
+        .map(|option| {
+            format!(
+                "{}: {}",
+                option.label,
+                description_body(&option.label, &option.description)
+            )
+        })
+        .collect();
+    let mut text = format!("{}. options: {}", line.seq, options.join(" | "));
+    // Only the directives that STOOD: a dropped one did not shape this choice, so it is not shown
+    // as if it had.
+    let stood: Vec<&str> = line
+        .memory
+        .iter()
+        .filter(|(_, _, stood)| *stood)
+        .map(|(_, raw, _)| raw.trim())
+        .collect();
+    if !stood.is_empty() {
+        text.push_str(&format!("\n   your memories said: {}", stood.join("; ")));
+    }
+    text.push_str(&format!("\n   picked {}", maze_step_tail(&taken, line)));
+    text
+}
+
+/// The `{picked} -> {result} ({moves} moves)` tail of a maze step line.
+///
+/// `result` and the move count are both omitted when absent, so a producer that does not know one
+/// does not print a placeholder the model would read as a fact.
+fn maze_step_tail(taken: &str, line: &ChoiceLine) -> String {
+    let result = line.result.as_deref().map(str::trim);
+    let cost = line.cost.as_deref().map(str::trim);
+    let spent = match cost {
+        Some(cost) => format!(" ({cost} moves)"),
+        None => String::new(),
+    };
+    match result {
+        Some(result) => format!("{taken} -> {result}{spent}"),
+        None => format!("{taken}{spent}"),
+    }
+}
+
+/// The maze's wording for one outcome class (`prompts.json`, `user_templates.rewrite_user.how`).
+///
+/// The three recorded phrases cover the maze's own three-class rank. [`Outcome::StalledOut`] is
+/// Jack's extra tier with **no maze counterpart** — a maze attempt stopped by a harness cap — so its
+/// phrase is Jack's own and is marked as such rather than being bent into a recorded one it did not
+/// have.
+fn maze_outcome_phrase(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed => "reached the goal",
+        Outcome::OutOfBudget => "did NOT reach the goal (ran out of moves)",
+        Outcome::Stuck => "did NOT reach the goal: you ended up stuck with no exit that works",
+        Outcome::StalledOut => "did NOT reach the goal (the attempt was stopped short)",
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5960,6 +6372,317 @@ mod tests {
         assert!(verdict.removed.is_empty());
         assert_eq!(verdict.directives.len(), 1);
         assert_eq!(verdict.directives[0].verb, DirectiveVerb::Avoid);
+    }
+
+    /// The two halves of "labels are never re-lettered" (item 3 of the #640 prompt).
+    ///
+    /// Removing an option leaves the others under **their original letters**: `B` and `D` stay `B`
+    /// and `D`, never `A` and `B`. This matters because the labels are the wire between three
+    /// messages — the directive call named the option, the decision call answers with its letter, and
+    /// the journal pairs the answer back by it. Compacting the survivors would silently re-point all
+    /// three at different options.
+    ///
+    /// And with nothing removed the labels are all still there, unchanged.
+    #[test]
+    fn remaining_labels_keep_their_original_letters() {
+        let all = ["A", "B", "C", "D"];
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: all
+                .iter()
+                .map(|label| maze_option(label, "unexplored", "leading into an unexplored cell"))
+                .collect(),
+            completing: None,
+        };
+
+        // Nothing removed: every label, in the order offered.
+        let untouched = adjudicate(&choice.options, &[], None);
+        assert_eq!(
+            remaining_labels(&choice, &untouched),
+            all.iter().map(|l| (*l).to_string()).collect::<Vec<_>>(),
+            "with nothing removed every label survives in place"
+        );
+        assert_eq!(shown(&untouched).len(), 0, "and there is nothing to show");
+
+        // A and C removed: B and D survive, under their OWN letters.
+        let proposals = vec![
+            proposal(
+                lesson("l-a", None, Some("unexplored")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-c", None, Some("unexplored")),
+                "C",
+                DirectiveVerb::Avoid,
+            ),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+        assert_eq!(
+            verdict.removed.len(),
+            2,
+            "the two avoided options are removed: {:?}",
+            verdict.removed
+        );
+        assert_eq!(
+            remaining_labels(&choice, &verdict),
+            vec!["B".to_string(), "D".to_string()],
+            "the survivors keep B and D; they are not compacted to A and B"
+        );
+    }
+
+    /// Review M3: a three-option maze frame. `AVOID B` stands and removes `B`, so the decision call
+    /// is offered `A` and `C` **under their own letters** — never re-lettered to `A` and `B` — and
+    /// is shown no AVOID line (the option it spoke about is gone). A `PREFER B` is dropped with its
+    /// check, because `B` is no longer on the table.
+    #[test]
+    fn a_maze_frame_after_a_removal_lists_the_survivors_by_their_own_letters() {
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: vec![
+                maze_option("A", "unexplored", "leading into an unexplored cell"),
+                maze_option("B", "one-way", "leading onto a one-way tile"),
+                maze_option("C", "beacon", "leading onto a beacon tile"),
+            ],
+            completing: None,
+        };
+        let proposals = vec![
+            proposal(
+                lesson("l-avoid", None, Some("one-way")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-prefer", Some("one-way"), None),
+                "B",
+                DirectiveVerb::Prefer,
+            ),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+
+        assert!(
+            verdict.removed.iter().any(|r| r.label == "B"),
+            "the avoided alternative is removed: {:?}",
+            verdict.removed
+        );
+
+        // The decision call's frame: A and C, in order, with no B and no re-lettering.
+        let remaining = remaining_labels(&choice, &verdict);
+        assert_eq!(remaining, vec!["A".to_string(), "C".to_string()]);
+        let shown = shown(&verdict);
+        assert!(
+            !shown.iter().any(|d| d.verb == DirectiveVerb::Avoid),
+            "no AVOID line names an option that is no longer on the table"
+        );
+        let frame = decision_user_text(&choice, &remaining, &shown);
+        assert!(
+            frame.contains("\nOptions:\nA: "),
+            "the survivors lead the list under their own letters; got:\n{frame}"
+        );
+        assert!(
+            frame.contains("C: "),
+            "the frame lists C under its original letter; got:\n{frame}"
+        );
+        assert!(
+            !frame.contains("\nB: "),
+            "the removed option is not offered; got:\n{frame}"
+        );
+        assert!(
+            !frame.contains("AVOID B"),
+            "the AVOID that took B is not re-stated: it is no longer actionable; got:\n{frame}"
+        );
+
+        // And the PREFER that named the removed B is dropped with its check.
+        assert!(
+            verdict
+                .dropped
+                .iter()
+                .any(|d| d.check == DropCheck::NamesRemovedOption && d.directive.label == "B"),
+            "the PREFER naming the removed option is dropped: {:?}",
+            verdict.dropped
+        );
+    }
+
+    /// Review M3, other half: when **every** option is avoided, nothing is removed and every AVOID
+    /// is still shown. A set of confident beliefs must not empty the table (§4 / §7.4.2).
+    #[test]
+    fn a_maze_frame_with_every_option_avoided_removes_nothing_and_shows_all() {
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: vec![
+                maze_option("A", "unexplored", "leading into an unexplored cell"),
+                maze_option("B", "one-way", "leading onto a one-way tile"),
+            ],
+            completing: None,
+        };
+        let proposals = vec![
+            proposal(
+                lesson("l-a", None, Some("unexplored")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-b", None, Some("one-way")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+
+        assert!(
+            verdict.removed.is_empty(),
+            "an agent that avoids everything has said nothing useful: nothing is removed"
+        );
+        assert_eq!(
+            remaining_labels(&choice, &verdict),
+            vec!["A".to_string(), "B".to_string()],
+            "both options remain on the table"
+        );
+        assert_eq!(
+            shown(&verdict).len(),
+            2,
+            "both AVOIDs are shown: here they are the only signal the call gets"
+        );
+    }
+
+    /// Review M2: the DIRECTIVE and DECISION user messages are rendered from the fixture's own
+    /// `examples.*.values` and must equal its recorded `rendered_user` byte for byte.
+    ///
+    /// In these two frames an option line carries its **label** (`A: exit E …`), unlike the rewrite
+    /// message's `your memories said:` lines. Both frames share one shape with the code: options
+    /// with their label and description, then the memory or the directives block, then the closing
+    /// cue.
+    #[test]
+    fn the_directive_and_decision_user_messages_reproduce_the_recorded_messages() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let domain = maze_domain_spec();
+
+        // --- DIRECTIVE: one option pair and one lesson, both spelled in the fixture's values.
+        let directive_values = &pinned["examples"]["directive"]["values"];
+        let directive_options: Vec<ChoiceOption> = directive_values["options_block"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (label, description) = line
+                    .split_once(": ")
+                    .unwrap_or_else(|| panic!("an option line with no `: `: {line}"));
+                // `directive_user_text` renders label + description only, so the kind is immaterial
+                // to this frame; it is set to a domain kind so the choice would still validate.
+                maze_option(label, "unexplored", description)
+            })
+            .collect();
+        let directive_choice = Choice {
+            domain: domain.clone(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: String::new(),
+            },
+            known: Vec::new(),
+            options: directive_options,
+            completing: None,
+        };
+        // The memory block is `When: …` / `Do: …`; the lesson is that pair.
+        let memory = directive_values["memory_block"]
+            .as_str()
+            .unwrap_or_default();
+        let when = memory
+            .lines()
+            .find_map(|l| l.strip_prefix("When: "))
+            .unwrap_or_default();
+        let task = memory
+            .lines()
+            .find_map(|l| l.strip_prefix("Do: "))
+            .unwrap_or_default();
+        let directive_lesson = Lesson {
+            id: "L1".to_string(),
+            cue: when.to_string(),
+            instruction: task.to_string(),
+            prefer: None,
+            avoid: Some("one-way".to_string()),
+            stored_rank: 1,
+        };
+        assert_eq!(
+            directive_user_text(&directive_choice, &directive_lesson),
+            pinned["examples"]["directive"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default(),
+            "the directive user message drifted from prompts.json"
+        );
+
+        // --- DECISION: the recorded map, the live options, one standing PREFER.
+        let decision_values = &pinned["examples"]["decision"]["values"];
+        let live: Vec<ChoiceOption> = decision_values["live_options_block"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (label, description) = line
+                    .split_once(": ")
+                    .unwrap_or_else(|| panic!("an option line with no `: `: {line}"));
+                maze_option(label, "unexplored", description)
+            })
+            .collect();
+        let decision_choice = Choice {
+            domain,
+            goal: ChoiceGoal {
+                id: "maze-2".to_string(),
+                summary: decision_values["map"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            known: Vec::new(),
+            options: live,
+            completing: None,
+        };
+        let remaining: Vec<String> = decision_choice
+            .options
+            .iter()
+            .map(|o| o.label.clone())
+            .collect();
+        // `- PREFER A: unexplored exits safer than one-way tiles` — the raw first line, minus the
+        // `- ` the frame adds.
+        let raw_line = decision_values["directives_block"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start_matches("- ")
+            .trim_end();
+        let standing = [Directive {
+            label: "A".to_string(),
+            verb: DirectiveVerb::Prefer,
+            reason: "unexplored exits safer than one-way tiles".to_string(),
+            raw: raw_line.to_string(),
+            lesson_id: "L1".to_string(),
+        }];
+        let standing_refs: Vec<&Directive> = standing.iter().collect();
+        assert_eq!(
+            decision_user_text(&decision_choice, &remaining, &standing_refs),
+            pinned["examples"]["decision"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default(),
+            "the decision user message drifted from prompts.json"
+        );
     }
 
     /// Acceptance 2 (v3): matching is per option, so the lesson about the dangerous option is never
@@ -10176,6 +10899,554 @@ mod tests {
                 "and it advanced to the rung that produced a usable set"
             ),
             other => panic!("a validation refusal must still advance; got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The MAZE domain (§2.4 for the values; PROTOCOL.md and the repo spec §9 for the structure —
+    // the prompt STRINGS come from research brief §5 — see the PROVENANCE block above).
+    // -----------------------------------------------------------------------------------------
+
+    /// §9.4 + §9: the maze's three prompts carry the forms their parsers depend on, the rewrite's
+    /// declared keys, and NO statement about an option kind outside the rewrite's output
+    /// vocabulary. This is the same regression test the Jack prompts pass, run over the maze's
+    /// literals — a transcribed prompt that drifted would fail here rather than in the run.
+    #[test]
+    fn the_maze_prompts_pass_the_structural_test() {
+        assert_eq!(
+            structural_violations(&maze_prompts(), &MAZE_KINDS),
+            Vec::new(),
+            "the maze prompts must be structurally sound with no kind hint"
+        );
+    }
+
+    /// Pin the three system prompts against the vendored `prompts.json`, byte for byte.
+    ///
+    /// The fixture at `conformance/fixtures/core/maze-prompts.json` is the research track's file
+    /// vendored into this tree (CI cannot read the operator's path), keeping the file's own
+    /// structure: the three strings live under `system_prompts`.
+    #[test]
+    fn maze_prompts_match_prompts_json() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            // Loud, never a silent skip: a missing fixture must FAIL, not pass.
+            Err(error) => panic!(
+                "{} is unreadable ({error}); the vendored prompts.json must be in the tree",
+                path.display()
+            ),
+        };
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let prompts = maze_prompts();
+        // Each prompt against its key under `system_prompts`, exactly as the file spells it.
+        for (key, got) in [
+            ("directive_system", &prompts.directive),
+            ("decision_system", &prompts.decision),
+            ("rewrite_system", &prompts.rewrite),
+        ] {
+            let want = pinned["system_prompts"][key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} has no string system_prompts.{key}", path.display()));
+            assert_eq!(
+                got, want,
+                "the {key} drifted from prompts.json; the maze domain must run the tested \
+                 wording byte for byte"
+            );
+        }
+    }
+
+    /// Build the rewrite input from the fixture's **structured** steps and values.
+    ///
+    /// Nothing here is the recorded message: every field comes from `steps`, `values` and
+    /// `memory_set`, so a test that renders from this and matches `rendered_user` has proved the
+    /// layout is reproduced from data rather than transcribed.
+    fn maze_rewrite_input_from_fixture(
+        pinned: &serde_json::Value,
+        path: &std::path::Path,
+    ) -> RewriteInput {
+        let example = &pinned["examples"]["rewrite"];
+        let steps = example["steps"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{} has no examples.rewrite.steps", path.display()));
+        let choices: Vec<ChoiceLine> = steps
+            .iter()
+            .map(|step| {
+                let took = step["chose"].as_str().unwrap_or_default().to_string();
+                let label = took.split(':').next().unwrap_or_default().to_string();
+                let options: Vec<OptionLine> = step["options"]
+                    .as_array()
+                    .map(|offered| {
+                        offered
+                            .iter()
+                            .map(|option| {
+                                let text = option.as_str().unwrap_or_default().to_string();
+                                let label = text.split(':').next().unwrap_or_default().to_string();
+                                OptionLine {
+                                    label,
+                                    kind: None,
+                                    description: text,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Every recorded directive STOOD at the time: the fixture keeps only what was shown.
+                let memory: Vec<(String, String, bool)> = step["directives"]
+                    .as_array()
+                    .map(|said| {
+                        said.iter()
+                            .map(|raw| {
+                                (
+                                    String::new(),
+                                    raw.as_str().unwrap_or_default().to_string(),
+                                    true,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ChoiceLine {
+                    seq: step["n"].as_u64().unwrap_or_default(),
+                    state: String::new(),
+                    options,
+                    forced: step["forced"].as_bool().unwrap_or(false),
+                    taken: Some(took),
+                    memory,
+                    pick: Some(label),
+                    outcome: None,
+                    result: step["result"]
+                        .as_str()
+                        .map(std::string::ToString::to_string),
+                    cost: step["moves_spent"].as_u64().map(|moves| moves.to_string()),
+                }
+            })
+            .collect();
+        let lessons: Vec<Lesson> = pinned["examples"]["memory_set"]
+            .as_array()
+            .map(|set| {
+                set.iter()
+                    .enumerate()
+                    .map(|(index, lesson)| Lesson {
+                        id: format!("L{}", index + 1),
+                        cue: lesson["when"].as_str().unwrap_or_default().to_string(),
+                        instruction: lesson["lesson"].as_str().unwrap_or_default().to_string(),
+                        prefer: lesson["prefer"]
+                            .as_str()
+                            .map(std::string::ToString::to_string),
+                        avoid: lesson["avoid"]
+                            .as_str()
+                            .map(std::string::ToString::to_string),
+                        stored_rank: index as u32 + 1,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let values = &example["values"];
+        // Built through the real constructor so the DB trailing-60 window is applied by the code
+        // that owns it rather than re-implemented here: the recorded attempt has 61 steps and the
+        // recorded message starts at step 2, which is exactly that cut.
+        let mut input = RewriteInput::new(
+            choices,
+            values["map"].as_str().unwrap_or_default().to_string(),
+            // The recorded `how` is the out-of-budget phrase; the class is what the renderer maps.
+            Outcome::OutOfBudget,
+            values["waste"].as_str().unwrap_or_default().to_string(),
+            lessons,
+        );
+        input.steps = values["moves"].as_u64().map(|moves| moves as u32);
+        input
+    }
+
+    /// The maze rewrite user message, rendered from the fixture's **structured** steps, must equal
+    /// the recorded message byte for byte.
+    ///
+    /// This is the gate for [`DomainSpec::rewrite_layout`]: it proves the two layouts are genuinely
+    /// different and that the maze's is the recorded one — the step numbers, the forced
+    /// `only one option:` form, the ` | ` option join, the `your memories said:` line and the three
+    /// headers all have to be right for 34,800 characters to match.
+    #[test]
+    fn the_maze_rewrite_user_message_reproduces_the_recorded_message() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let input = maze_rewrite_input_from_fixture(&pinned, &path);
+        let want = pinned["examples"]["rewrite"]["rendered_user"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{} has no rendered_user", path.display()));
+        let got = maze_rewrite_user_message(&input);
+        assert_eq!(
+            got, want,
+            "the maze rewrite user message drifted from prompts.json"
+        );
+        // And the two layouts must not be interchangeable: the default renderer says none of this.
+        let default = rewrite_user_message(&input);
+        assert_ne!(
+            default, want,
+            "the default layout cannot be the maze layout"
+        );
+        assert!(
+            want.starts_with("Outcome: "),
+            "the maze message leads with the outcome"
+        );
+        // The window is a trailing cut, so the first line keeps the SECOND step's own number.
+        assert!(
+            want.contains("\n\nYour choices in order:\n2. only one option:"),
+            "steps keep their own numbers"
+        );
+    }
+
+    /// Review M5: the reserved `track_record` block is appended after the memories as two newlines
+    /// plus the text, and changing nothing else. Nothing writes it yet, so this pins the placement
+    /// for whichever producer does — a silently dropped block would be invisible otherwise.
+    #[test]
+    fn the_maze_rewrite_appends_the_track_record_after_the_memories() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let input = maze_rewrite_input_from_fixture(&pinned, &path);
+
+        // With no track record the recorded message is reproduced exactly (M5 changes nothing here).
+        let without = maze_rewrite_user_message(&input);
+        assert_eq!(
+            without,
+            pinned["examples"]["rewrite"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default()
+        );
+
+        // With one, it lands after the memories: two newlines, then the text, at the very end.
+        let mut with = input.clone();
+        with.track_record = Some("Generation 3: 2 tasks, 1 improved, 0 worse.".to_string());
+        let rendered = maze_rewrite_user_message(&with);
+        assert_eq!(
+            rendered,
+            format!("{without}\n\nGeneration 3: 2 tasks, 1 improved, 0 worse."),
+            "the track record is appended after the memories block, separated by two newlines"
+        );
+    }
+
+    /// The frozen parameters, each in one place so a change is a deliberate edit rather than a
+    /// quiet drift.
+    #[test]
+    fn the_maze_domain_declares_the_frozen_parameters() {
+        let domain = maze_domain_spec();
+        assert_eq!(
+            domain.kinds,
+            vec![
+                "unexplored".to_string(),
+                "one-way".to_string(),
+                "beacon".to_string(),
+                "goal".to_string()
+            ],
+            "the kinds, in the tested order (PROTOCOL.md:69-70)"
+        );
+        assert_eq!(
+            domain.completing_kind.as_deref(),
+            Some("goal"),
+            "a reachable option onto the goal is taken by code"
+        );
+        assert_eq!(domain.match_text, MAZE_MATCH_TEXT);
+        assert_eq!(domain.match_text, "an option leads ");
+        assert_eq!(
+            domain.when_no_directive,
+            WhenNoDirective::DecisionCall,
+            "the tested control arm was this call with (none)"
+        );
+        assert_eq!(domain.decides, Decides::DecisionCall);
+        assert_eq!(domain.bounds.choices, ChoiceBound::Unlimited);
+        assert_eq!(domain.bounds.latency, LatencyBound::None, "no wall clock");
+        assert_eq!(domain.bounds.tokens.directive, 32);
+        assert_eq!(domain.bounds.tokens.decision, 4);
+        assert_eq!(domain.adoptions_per_phase, Adoptions::Unlimited);
+        assert!(!domain.end_of_phase_revert, "no automatic revert");
+        assert_eq!(domain.lessons_per_set, 8);
+        assert_eq!(
+            domain.outcome_rank,
+            vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
+            "three tiers: no maze verdict is a harness cap"
+        );
+        assert_eq!(MAZE_PARSE_STRICTNESS, ParseStrictness::Lenient);
+        assert_eq!(MAZE_TIE_RULE, TieRule::Candidate);
+        assert_eq!(
+            domain.rewrite_layout,
+            RewriteLayout::Maze,
+            "the maze runs the recorded rewrite layout, not Jack's default"
+        );
+        assert_eq!(
+            jack_domain_spec("ladder", &["retry"], "recovery").rewrite_layout,
+            RewriteLayout::Default,
+            "Jack's own domains keep the default layout unchanged"
+        );
+    }
+
+    /// Review note 1: the WHOLE rendered map goes in `goal.summary` with `known` empty, and a
+    /// multi-line summary must survive into the decision message intact. The bug this pins is a
+    /// summary shape that only accepts one line: the map is the state, so flattening it or
+    /// re-rendering it into bullets would show the model a string the scored run never used.
+    #[test]
+    fn a_multi_line_map_survives_into_the_goal_summary_intact() {
+        // PROTOCOL.md:95-98: one character per cell, then the position line, then the legend.
+        let map = "A.?\n..G\n\nat (0, 0); exits here: ES\n\
+                   A=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown";
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: map.to_string(),
+            },
+            // The map is the state; a `known` fact list is empty, so the map cannot be bulleted or
+            // re-ordered by the fact renderer.
+            known: Vec::new(),
+            options: vec![
+                maze_option(
+                    "A",
+                    "unexplored",
+                    "exit E from the cell you are in, leading into an \
+                                                 unexplored cell; 3 cells from the nearest beacon",
+                ),
+                maze_option(
+                    "B",
+                    "one-way",
+                    "exit S from the cell you are in, leading onto a \
+                                              one-way tile (you cannot see from outside which way \
+                                              it lets you leave)",
+                ),
+            ],
+            completing: None,
+        };
+        choice.validate().expect("the choice is well formed");
+        assert_eq!(choice.goal.summary, map, "the summary is the map, verbatim");
+        assert!(choice.known.is_empty(), "and `known` is empty");
+
+        let text = decision_user_text(&choice, &["A".to_string(), "B".to_string()], &[]);
+        assert!(
+            text.contains(map),
+            "every map line survives, unbulleted and in order; got:\n{text}"
+        );
+        assert!(
+            text.starts_with("Map:\nA.?"),
+            "the map is the first thing under the Map heading; got:\n{text}"
+        );
+    }
+
+    /// Review note 2: `cold_start` and `incumbent_gen` are one fact from ONE pointer read. Two
+    /// reads let a peer lane move the pointer between them, so a trial could record "no incumbent"
+    /// beside an incumbent generation number.
+    #[test]
+    fn cold_start_and_incumbent_gen_come_from_one_pointer_read() {
+        let scope = store_scope();
+
+        // COLD: an absent pointer is the cold start, and it costs exactly ONE store read.
+        // `CountingStore` counts every read, so a second `pointer` call would show up as two.
+        let store = CountingStore::default();
+        let cold = TrialBaseline::read(&store, &scope).unwrap();
+        assert_eq!(cold.incumbent_gen, None);
+        assert!(cold.cold_start, "absent pointer IS the cold start");
+        assert_eq!(store.reads(), 1, "one pointer read, not two");
+
+        // LIVE: still one read, and both fields are derived from it, so they cannot disagree.
+        let live_store = MemoryLessonStore::new();
+        let generation = live_store
+            .append_generation(&scope, vec![maze_lesson("l0", "one-way")], None, 8)
+            .unwrap();
+        live_store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: generation.gen,
+                    best: generation.gen,
+                },
+                None,
+            )
+            .unwrap();
+
+        let live = TrialBaseline::read(&live_store, &scope).unwrap();
+        assert_eq!(live.incumbent_gen, Some(generation.gen));
+        assert!(!live.cold_start);
+    }
+
+    /// Review note 3a: a first candidate that does WORSE than the attempt made holding no lessons
+    /// is refused. A cold start is not an automatic adoption.
+    #[test]
+    fn a_worse_cold_start_candidate_is_refused_strictly_worse() {
+        let rank = maze_domain_spec().outcome_rank;
+        let trial = TrialBaseline {
+            incumbent_gen: None,
+            cold_start: true,
+        }
+        .trial((Outcome::Completed, 10), Some((Outcome::Stuck, 5)));
+        let decision = consider_adoption(trial, &rank, maze_phase_budget(0, RunKind::Training));
+        assert!(!decision.adopted, "a worse first set must not go live");
+        assert_eq!(decision.reason, AdoptionReason::StrictlyWorse);
+    }
+
+    /// Review note 3b: a cold-start TIE follows the configured rule. `attempt_order` says the two
+    /// attempts are equal and nothing more, so this test reads the maze's own setting rather than
+    /// asserting one hardcoded direction — and it checks the OTHER direction too, which is what
+    /// makes it a test of the setting.
+    #[test]
+    fn a_cold_start_tie_follows_the_configured_tie_rule() {
+        let rank = maze_domain_spec().outcome_rank;
+        let trial = TrialBaseline {
+            incumbent_gen: None,
+            cold_start: true,
+        }
+        .trial((Outcome::Stuck, 40), Some((Outcome::Stuck, 55)));
+
+        let adopting = consider_adoption(trial, &rank, maze_phase_budget(0, RunKind::Training));
+        assert_eq!(MAZE_TIE_RULE, TieRule::Candidate);
+        assert!(adopting.adopted, "a tie adopts the candidate");
+        assert_eq!(adopting.reason, AdoptionReason::Tie);
+
+        let keeping = consider_adoption(
+            trial,
+            &rank,
+            PhaseBudget {
+                tie_rule: TieRule::Incumbent,
+                ..maze_phase_budget(0, RunKind::Training)
+            },
+        );
+        assert!(
+            !keeping.adopted,
+            "the same trial is refused when the setting says so"
+        );
+    }
+
+    /// Review note 3c: the third rung is thinking-DISABLED. The ladder's first two rungs run with
+    /// thinking on; the third is the last chance and runs it off.
+    #[test]
+    fn the_third_rewrite_rung_is_thinking_disabled() {
+        let (first_tokens, first) = rewrite_rung(0).expect("rung 1 exists");
+        assert_eq!(first_tokens, 5_000);
+        assert_eq!(first.thinking, Some("enabled"));
+        let (second_tokens, second) = rewrite_rung(1).expect("rung 2 exists");
+        assert_eq!(second_tokens, 8_000);
+        assert_eq!(second.thinking, Some("enabled"));
+        let (third_tokens, third) = rewrite_rung(2).expect("rung 3 exists");
+        assert_eq!(third_tokens, 1_400);
+        assert_eq!(
+            third.thinking,
+            Some("disabled"),
+            "the third rung runs thinking OFF (A.7)"
+        );
+        assert!(rewrite_rung(3).is_none(), "the ladder has three rungs");
+    }
+
+    /// The maze's trigger is the tested one: a failure fires, a wasteful success fires, a clean
+    /// success WITH lessons held is skipped, and an attempt holding none always fires.
+    #[test]
+    fn the_maze_trigger_is_the_tested_policy() {
+        assert!(
+            maze_trigger(Outcome::OutOfBudget, 0, true, 3, None, None).fires(),
+            "a failure fires"
+        );
+        assert!(
+            maze_trigger(Outcome::Completed, 0, true, 3, Some(70), Some(45)).fires(),
+            "45 * 1.5 = 67.5, and 70 moves is more than that"
+        );
+        assert!(
+            !maze_trigger(Outcome::Completed, 0, true, 3, Some(45), Some(45)).fires(),
+            "a clean success with lessons held is the one skipped case"
+        );
+        assert!(
+            maze_trigger(Outcome::Completed, 0, true, 0, Some(45), Some(45)).fires(),
+            "with no lessons there was no guidance, so the attempt is worth learning from"
+        );
+    }
+
+    /// The maze reads replies leniently (D2): keep the first eight, null an unknown kind and keep
+    /// the lesson, skip a bad item — and never refuse the set for any of those.
+    #[test]
+    fn maze_rewrites_are_read_leniently() {
+        let domain = maze_domain_spec();
+        let items = (0..10)
+            .map(|i| {
+                if i == 2 {
+                    // An unknown kind is nulled and the lesson KEPT.
+                    format!("{{\"when\":\"w{i}\",\"lesson\":\"PREFER unexplored x\",\"prefer\":\"teleport\"}}")
+                } else if i == 3 {
+                    // A bad item is SKIPPED, and leaves no hole in the positional ids. It must be
+                    // VALID JSON that is merely not an object (`123`): a bare non-JSON item would
+                    // fail the whole-array parse instead of reaching the per-item skip.
+                    "123".to_string()
+                } else {
+                    format!(
+                        "{{\"when\":\"w{i}\",\"lesson\":\"PREFER unexplored {i}\",\
+                         \"prefer\":\"unexplored\",\"avoid\":null}}"
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let reply = format!("[{items}]");
+        let Rewrite::Accepted(lessons) = parse_maze_rewrite(&domain, &reply) else {
+            panic!("a lenient read keeps what it can: {reply}");
+        };
+        assert_eq!(
+            lessons.len(),
+            8,
+            "the first eight are kept, the rest dropped"
+        );
+        assert_eq!(
+            lessons[0].id, "l0",
+            "ids are positions in the SET, so a skipped item leaves no hole"
+        );
+        assert_eq!(lessons[2].id, "l2");
+        assert_eq!(
+            lessons[2].prefer, None,
+            "the unknown kind is nulled and the lesson kept"
+        );
+        // The same reply is REFUSED by the strict door, which is what makes the two doors distinct.
+        assert!(matches!(
+            parse_rewrite(&domain, &reply),
+            Rewrite::Rejected(_)
+        ));
+    }
+
+    /// A maze option with the shape the producer supplies.
+    ///
+    /// `relation` is **`Alternative`**, not `Part`. The options are the open exits of the visited
+    /// cells — up to six, nearest first — and an untaken exit stays open at the next step; they are
+    /// not one-shot siblings. `Alternative` is still the right value because what `Relation` decides
+    /// is what a directive may do at **this** choice: an AVOID must be able to take an option off
+    /// the table, and only an alternative may be removed (§4). Under `Part` a directive only ranks
+    /// and **nothing is ever removed**, so no AVOID could ever remove an option and the whole
+    /// removal half of §7.4.3 would be dead code against the maze.
+    ///
+    /// All offered exits share the group `"exits"`, because validation requires an alternative to
+    /// name a group and a group to hold at least two members. A **forced step** — one option, no
+    /// choice — therefore cannot be an `Alternative` at all; see the note on
+    /// [`maze_domain_spec`] for what the driver does there.
+    fn maze_option(label: &str, kind: &str, description: &str) -> ChoiceOption {
+        ChoiceOption {
+            label: label.to_string(),
+            kind: Some(kind.to_string()),
+            description: description.to_string(),
+            match_text: description
+                .split_once("leading ")
+                .map_or_else(|| description.to_string(), |(_, rest)| rest.to_string()),
+            relation: Relation::Alternative,
+            group: Some("exits".to_string()),
+        }
+    }
+
+    /// A maze lesson of `kind`, with a distinct instruction so de-duplication keeps them apart.
+    fn maze_lesson(id: &str, kind: &str) -> Lesson {
+        Lesson {
+            id: id.to_string(),
+            cue: format!("choosing between an unexplored exit and a {kind} tile"),
+            instruction: format!("PREFER unexplored exits over {kind} tiles ({id})"),
+            prefer: Some("unexplored".to_string()),
+            avoid: Some(kind.to_string()),
+            stored_rank: 0,
         }
     }
 }
