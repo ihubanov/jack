@@ -6411,8 +6411,16 @@ mod tests {
 
         // A and C removed: B and D survive, under their OWN letters.
         let proposals = vec![
-            proposal(lesson("l-a", None, Some("unexplored")), "A", DirectiveVerb::Avoid),
-            proposal(lesson("l-c", None, Some("unexplored")), "C", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-a", None, Some("unexplored")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-c", None, Some("unexplored")),
+                "C",
+                DirectiveVerb::Avoid,
+            ),
         ];
         let verdict = adjudicate(&choice.options, &proposals, None);
         assert_eq!(
@@ -6449,8 +6457,16 @@ mod tests {
             completing: None,
         };
         let proposals = vec![
-            proposal(lesson("l-avoid", None, Some("one-way")), "B", DirectiveVerb::Avoid),
-            proposal(lesson("l-prefer", Some("one-way"), None), "B", DirectiveVerb::Prefer),
+            proposal(
+                lesson("l-avoid", None, Some("one-way")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-prefer", Some("one-way"), None),
+                "B",
+                DirectiveVerb::Prefer,
+            ),
         ];
         let verdict = adjudicate(&choice.options, &proposals, None);
 
@@ -6515,8 +6531,16 @@ mod tests {
             completing: None,
         };
         let proposals = vec![
-            proposal(lesson("l-a", None, Some("unexplored")), "A", DirectiveVerb::Avoid),
-            proposal(lesson("l-b", None, Some("one-way")), "B", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-a", None, Some("unexplored")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-b", None, Some("one-way")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
         ];
         let verdict = adjudicate(&choice.options, &proposals, None);
 
@@ -6579,7 +6603,9 @@ mod tests {
             completing: None,
         };
         // The memory block is `When: …` / `Do: …`; the lesson is that pair.
-        let memory = directive_values["memory_block"].as_str().unwrap_or_default();
+        let memory = directive_values["memory_block"]
+            .as_str()
+            .unwrap_or_default();
         let when = memory
             .lines()
             .find_map(|l| l.strip_prefix("When: "))
@@ -6621,7 +6647,10 @@ mod tests {
             domain,
             goal: ChoiceGoal {
                 id: "maze-2".to_string(),
-                summary: decision_values["map"].as_str().unwrap_or_default().to_string(),
+                summary: decision_values["map"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             },
             known: Vec::new(),
             options: live,
