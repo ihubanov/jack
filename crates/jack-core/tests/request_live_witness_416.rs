@@ -153,7 +153,7 @@ fn witness(line: &str) {
     use std::os::unix::io::FromRawFd as _;
     // Directly onto fd 2: `std::io::stderr()` is the captured handle, and CI must see the line.
     let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
-    let _ = writeln!(fd2, "{line}");
+    let _ = fd2.write_all(format!("{line}\n").as_bytes());
 }
 
 struct OneHitRecall;

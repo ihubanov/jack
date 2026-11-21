@@ -4679,7 +4679,9 @@ mod tests {
         use std::io::Write as _;
         use std::os::unix::io::FromRawFd as _;
         let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
-        let _ = writeln!(fd2, "{line}");
+        // One `write_all`: fd 2 is unbuffered, so `writeln!` is TWO syscalls and libtest's harness
+        // can land between them (#623). Payload and newline must go out as ONE write.
+        let _ = fd2.write_all(format!("{line}\n").as_bytes());
     }
 
     /// #303 M3: a REAL background seam — each child runs on its own OS thread with its own

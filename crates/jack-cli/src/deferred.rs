@@ -477,7 +477,9 @@ mod tests {
         use std::io::Write as _;
         use std::os::unix::io::FromRawFd as _;
         let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
-        let _ = writeln!(fd2, "{line}");
+        // One `write_all`: fd 2 is unbuffered, so `writeln!` is TWO syscalls and libtest's harness
+        // can land between them (#623). Payload and newline must go out as ONE write.
+        let _ = fd2.write_all(format!("{line}\n").as_bytes());
     }
 
     /// Windows has no `FromRawFd`; [`std::io::stderr`] hands back the console handle itself, which
@@ -485,7 +487,9 @@ mod tests {
     #[cfg(windows)]
     fn witness(line: &str) {
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "{line}");
+        let mut err = std::io::stderr();
+        let _ = err.write_all(format!("{line}\n").as_bytes());
+        let _ = err.flush();
     }
 
     /// The deferred tool under test: registered in the set, described in the catalogue, and

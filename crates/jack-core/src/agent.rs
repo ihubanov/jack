@@ -10810,7 +10810,9 @@ mod tests {
         // Same discipline as `witness()` in `tests/tui_pty.rs` (#295 U3). `ManuallyDrop` because
         // fd 2 belongs to the harness — we write to it, we never close it.
         let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
-        let _ = writeln!(fd2, "{line}");
+        // One `write_all`: fd 2 is unbuffered, so `writeln!` is TWO syscalls and libtest's harness
+        // can land between them (#623). Payload and newline must go out as ONE write.
+        let _ = fd2.write_all(format!("{line}\n").as_bytes());
     }
 
     /// #303 M1: the trusted-continuity header and a stored typed-link badge coexist on the rendered
