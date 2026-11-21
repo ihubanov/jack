@@ -266,24 +266,29 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
 // own values, which is exactly the seam §2.4 exists for. Every literal below is transcribed from
 // a source named beside it. Where that source is the read-only handover bundle, the line is cited.
 //
-// PROVENANCE — THE THREE PROMPT STRINGS ARE RECONSTRUCTED, NOT VERBATIM.
+// PROVENANCE — THE PROMPT STRINGS COME FROM THE RESEARCH BRIEF §5; TWO DETAILS ARE STILL PENDING.
 //
-// `PROTOCOL.md:100-102` does NOT contain the maze prompt text. It defers the three prompts to
-// "the research brief, section 5" — a document that is NOT in the supplied handover bundle (nine
-// files: PROTOCOL.md, PREREG_GRAPH_SCORED.md, layout.json, mazes.jsonl, maze_env_server.py,
-// reference_outcomes.jsonl, reference_final_memories.json, graph_scored_analyze.py,
-// graph_scored_config.json) and is not present on this machine. `docs/spec/dynmem/reasoning-agent.md`
-// does not hold it either: §9.1/9.2/9.3 give the GENERIC Jack wording with a `<domain-noun>` slot,
-// and §12.4 defers the maze wording back to a source that is not in the tree.
+// `PROTOCOL.md:100-102` does not itself contain the maze prompt text: it defers the three prompts
+// to "the research brief, section 5". That section is now supplied in the handover bundle as
+// `PROMPTS-section5.md` (supervisor copy, 2026-11-21), and the three strings in [`maze_prompts`]
+// are taken from it.
 //
-// So the strings in [`maze_prompts`] are a RECONSTRUCTION, built from (a) the §9 template with the
-// domain noun substituted, (b) the option-description vocabulary in PROTOCOL.md:59-98, and (c) the
-// lesson vocabulary in `reference_final_memories.json`. They are faithful to the documented
-// STRUCTURE and vocabulary, but they are not evidence of the words the reference agent was shown.
+// TWO DETAILS ARE *NOT* SETTLED BY THAT FILE, and neither is guessed here:
 //
-// CONSEQUENCE, stated plainly: until the research brief §5 is supplied, this domain cannot claim to
-// run the TESTED wording, and the instrument check's fidelity to the reference is UNVERIFIED. The
-// parameters, the trigger, the tie rule and the parsers below do not depend on that gap.
+// 1. **Whitespace.** The `.md` is a document excerpt and says so in its own header: "Line wrapping
+//    here is the document's, not the prompt's." The directive prompt therefore keeps the newline
+//    framing it already had — the file cannot decide that the tested prompt is space-separated
+//    rather than line-separated.
+// 2. **The rewrite prompt's tail.** `PROMPTS-section5.md` elides the end of that prompt with a
+//    literal `[...]` (`Answer with ONLY a JSON array [...]`). The text this module carries for the
+//    elided part is its own, marked PROVISIONAL at the string; §5 is not the source of it.
+//
+// Both are waiting on `prompts.json`, which the research track is preparing and which will hold the
+// three strings **and the user-message frames** byte for byte. Until it arrives, do not describe the
+// strings as byte-exact: the *wording* is the brief's, the *framing* is not yet confirmed.
+//
+// `prompts.json` will also let the `maze_prompts_match_prompts_json` test become a real gate; it
+// exists now but is `#[ignore]`d because the fixture it reads is not in the tree yet.
 
 /// The maze's closed kind list, **in the tested order** (PROTOCOL.md:69-70): the known tile of an
 /// option's target cell, and `unexplored` for anything else.
@@ -297,17 +302,15 @@ pub const MAZE_COMPLETING_KIND: &str = "goal";
 /// The space is part of the parameter, exactly as it is for [`jack_domain_spec`] (item K).
 pub const MAZE_MATCH_TEXT: &str = "an option leads ";
 
-/// A maze lesson set holds at most 8. Source: the rewrite template in
-/// `docs/spec/dynmem/reasoning-agent.md:1001` ("At most 8, most important first"), which is the
-/// repo spec's own wording — NOT a quote from the absent research brief §5.
+/// A maze lesson set holds at most 8 (`PROMPTS-section5.md`: "At most 8, most important first"),
+/// which agrees with the repo spec's rewrite template (`reasoning-agent.md:1001`).
 pub const MAZE_LESSONS_PER_SET: usize = 8;
 
-/// The directive call's output cap. Source: `docs/spec/dynmem/reasoning-agent.md` §9.1 ("≤32
-/// tokens"), the repo spec's value for this call. NOT a quote from the absent research brief §5.
+/// The directive call's output cap (`PROMPTS-section5.md`: "thinking off, 32 tokens max").
 pub const MAZE_DIRECTIVE_MAX_TOKENS: u32 = 32;
 
-/// The decision call's output cap. Source: `docs/spec/dynmem/reasoning-agent.md` §9.2 ("≤4
-/// tokens"); the answer is one letter. NOT a quote from the absent research brief §5.
+/// The decision call's output cap (`PROMPTS-section5.md`: "thinking off, 4 tokens max"); the answer
+/// is one label letter.
 pub const MAZE_DECISION_MAX_TOKENS: u32 = 4;
 
 /// The maze fires the rewrite on the **tested** rule (PROTOCOL.md:100-101): a failure, or a solve
@@ -318,21 +321,22 @@ pub const MAZE_TRIGGER_POLICY: TriggerPolicy = TriggerPolicy::Tested;
 /// The maze reads rewrite replies **leniently** (review D2, the tested repairs).
 pub const MAZE_PARSE_STRICTNESS: ParseStrictness = ParseStrictness::Lenient;
 
-/// The tie rule the reproduction runs: a tie adopts the candidate. Source: the repo spec's adoption
-/// rule, `docs/spec/dynmem/reasoning-agent.md` (a candidate "becomes live only if the outcome is
-/// not worse" — a tie is not worse). NOT a quote from the absent research brief §5.
+/// The tie rule the reproduction runs: a tie adopts the candidate (`PROMPTS-section5.md`, Adoption:
+/// the candidate "becomes live only if the outcome is not worse" — a tie is not worse).
 pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
 
-/// The three maze prompt strings, **RECONSTRUCTED** — see the PROVENANCE block above.
+/// The three maze prompt strings, taken from the research brief §5 (`PROMPTS-section5.md`) — see the
+/// PROVENANCE block above for the two details that file does not settle.
 ///
-/// These are NOT verbatim from the absent research brief §5. They are built from the §9 template in
-/// `docs/spec/dynmem/reasoning-agent.md` with `<domain-noun>` substituted, the option-description
-/// vocabulary in `PROTOCOL.md:59-98`, and the lesson vocabulary in `reference_final_memories.json`.
+/// The strings are literals, in this one place, so that the exact wording can be diffed against
+/// `prompts.json` the moment it arrives; `maze_prompts_match_prompts_json` already does that diff and
+/// is `#[ignore]`d until the fixture is committed. The rewrite
+/// prompt names the closed kind list as its required **output vocabulary**, which §9.4 states is
+/// not a domain hint; the directive and decision prompts state nothing about any kind.
 ///
-/// The strings are literals rather than a template over a noun so the wording can be diffed against
-/// a real §5 the moment one is supplied. The rewrite prompt names the closed kind list as its
-/// required **output vocabulary**, which §9.4 states is not a domain hint; the directive and
-/// decision prompts state nothing about any kind.
+/// The `frames` are [`CallFrames::tested`] — the tested strings, already on main in
+/// `jack-graph::choice`. They are **not** guessed here; their byte-exact confirmation waits on the
+/// same `prompts.json`.
 #[must_use]
 pub fn maze_prompts() -> DomainPrompts {
     DomainPrompts {
@@ -368,6 +372,9 @@ pub fn maze_prompts() -> DomainPrompts {
                   null. No coordinates, no labels. Answer with ONLY a JSON array of those objects, \
                   e.g. [{{\"when\": \"...\", \"lesson\": \"PREFER ...\", \"prefer\": \"...\", \
                   \"avoid\": null}}], and nothing else."
+            // ^ PROVISIONAL: §5 elides this tail (`Answer with ONLY a JSON array [...]`) and does
+            //   NOT give the closing wording. The text above is this module's own, kept from the
+            //   reconstruction so behaviour does not silently change; `prompts.json` will settle it.
             .to_string(),
         frames: CallFrames::tested(),
     }
@@ -10444,6 +10451,54 @@ mod tests {
             Vec::new(),
             "the maze prompts must be structurally sound with no kind hint"
         );
+    }
+
+    /// Pin the three prompt strings against the research track's `prompts.json`, byte for byte.
+    ///
+    /// `PROMPTS-section5.md` gives the **wording** but says of itself that "line wrapping here is the
+    /// document's, not the prompt's", and it elides the rewrite prompt's tail with `[...]`. Neither
+    /// the whitespace nor that tail is decidable from it, so nothing in this module claims to be
+    /// byte-exact until this test can run against the real file.
+    ///
+    /// The fixture will be committed at
+    /// `conformance/fixtures/core/maze-prompts.json` — a copy of the research track's
+    /// `prompts.json`, whose keys are `directive`, `decision`, `rewrite` and `frames`. It is **not**
+    /// in the tree yet, which is why this test is `#[ignore]`d: a test that green-lights nothing is
+    /// worse than no test, and a test that silently passes when its fixture is missing is worse than
+    /// both. When the file lands, copy it in, drop the `#[ignore]`, and this becomes the real gate —
+    /// at which point the `PROVISIONAL` tail in [`maze_prompts`] is either confirmed or corrected.
+    #[test]
+    #[ignore = "waits on the research track's prompts.json; fixture conformance/fixtures/core/maze-prompts.json is not in the tree yet"]
+    fn maze_prompts_match_prompts_json() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            // Loud, never a silent skip: un-ignoring this test without the fixture must FAIL.
+            Err(error) => panic!(
+                "{} is unreadable ({error}); commit the research track's prompts.json there \
+                 before running this test",
+                path.display()
+            ),
+        };
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let prompts = maze_prompts();
+        for key in ["directive", "decision", "rewrite"] {
+            let Some(want) = pinned.get(key).and_then(serde_json::Value::as_str) else {
+                panic!("{} has no string `{key}`", path.display());
+            };
+            let got = match key {
+                "directive" => &prompts.directive,
+                "decision" => &prompts.decision,
+                _ => &prompts.rewrite,
+            };
+            assert_eq!(
+                got, want,
+                "the {key} prompt drifted from prompts.json; the maze domain must run the tested \
+                 wording byte for byte"
+            );
+        }
     }
 
     /// The frozen parameters, each in one place so a change is a deliberate edit rather than a
