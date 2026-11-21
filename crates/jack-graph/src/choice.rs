@@ -1,0 +1,1752 @@
+//! #642 — the reasoning agent's substrate: the choice DOMAIN as a parameter, and the record of
+//! what a choice decided.
+//!
+//! ## Why this is a module of types and not an agent
+//!
+//! The reasoning agent (#640) is handed a **closed set** of options and picks one. It is a harness
+//! component, not a plugin, not a tool and not a model-spawned subagent, and the whole point of the
+//! type surface here is that it is called *through* these types and leaves *this* record behind.
+//! The agent's own logic — matching, the kind check, the removal rule, the decision call — is
+//! #640's; this module is the substrate both halves agree on.
+//!
+//! ## THE constraint: the domain is a parameter, not a branch
+//!
+//! The design's M1 correction (`docs/spec/dynmem/reasoning-agent.md` §2.4) is that a **choice
+//! domain** is the closed set of parameters describing one *kind* of choice: the maze is a domain,
+//! and each of Jack's code-created alternative sets is a domain. One mechanism, many domains.
+//!
+//! The failure this module exists to prevent is an earlier draft's four separate integrations.
+//! Its shape in code is one line: **`if domain.id == ...`**. There is no such test anywhere here,
+//! and none may be added. [`DomainSpec::id`] is an identifier carried for scoping and for the
+//! journal record; it is never *read* to change behaviour. Everything the agent does — which kinds
+//! are legal, which prompt it sends, how an option is matched, who picks, what the bounds are — is
+//! read off the domain's own declared fields. A new domain is a new value, never a new branch.
+//!
+//! The same rule governs [`Choice::validate`]: every check it makes is derived from a declared
+//! parameter (the domain's closed kind list, the completing kind, the relation of each option), so
+//! adding a domain changes only the data a producer fills in.
+//!
+//! ## What is NOT journalled, and why
+//!
+//! [`DomainSpec`], [`Choice`] and [`Verdict`] are the *interface* values: they are passed in and
+//! out of the agent and are never written to the journal. Only [`ChoiceRecord`] is, via
+//! [`crate::GraphEvent::Choice`]. That split is deliberate: the domain is **code-owned**, so
+//! recording its id plus what was actually offered is enough for a replay to reconstruct the
+//! decision with the same code that made it — and it keeps the parameter list out of the journal,
+//! where a stale copy could silently disagree with the live one.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde_json::{json, Value};
+
+use crate::GraphError;
+
+/// At most six options may be offered, labelled `A`–`F` (§2.2, §9.6).
+pub const MAX_OPTIONS: usize = 6;
+
+/// The option labels, in order. The agent is shown nothing but these letters (§9.2).
+pub const OPTION_LABELS: [&str; MAX_OPTIONS] = ["A", "B", "C", "D", "E", "F"];
+
+// ---------------------------------------------------------------------------------------------
+// The domain — the parameterisation (§2.4).
+// ---------------------------------------------------------------------------------------------
+
+/// The three call prompts a domain owns, each a **COMPLETE prompt string** (§9).
+///
+/// Whole strings rather than a template with slots, and this is the M1 correction: a small fixed
+/// slot set cannot reproduce the maze's tested wording, and the reproduction must run the wording
+/// that was scored rather than a near-copy. The agent passes these through; it never inspects them,
+/// so the required output form is checked by a structural test, not by the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DomainPrompts {
+    /// The directive call (§9.1): one option list plus one lesson in, one `PREFER`/`AVOID` line out.
+    pub directive: String,
+    /// The decision call (§9.2): state, remaining options and standing directives in, one label out.
+    pub decision: String,
+    /// The rewrite call (§9.3): the whole failed attempt in, a JSON lesson array out.
+    pub rewrite: String,
+}
+
+/// How good an attempt's ending was, best first, for trial and adoption (§9.5).
+///
+/// The rank is a **domain parameter** because the two domains genuinely disagree: the maze ranks
+/// `completed > out of budget > stuck`, while Jack adds `stalled-out` (`ChildBound`/`MaxTurns` — a
+/// wall, but not a stuck one) between the last two. Hard-coding either one silently adopts
+/// generations on the other's axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The acceptance criteria were met.
+    Completed,
+    /// Spent the allowance without finishing.
+    OutOfBudget,
+    /// Hit a harness cap — the run stopped short of finishing, it did not wander.
+    StalledOut,
+    /// No progress and no better explanation.
+    Stuck,
+}
+
+impl Outcome {
+    /// The wire word for this outcome.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::OutOfBudget => "out-of-budget",
+            Self::StalledOut => "stalled-out",
+            Self::Stuck => "stuck",
+        }
+    }
+
+    /// Parse a wire word; `None` for anything outside the four outcomes.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "completed" => Some(Self::Completed),
+            "out-of-budget" => Some(Self::OutOfBudget),
+            "stalled-out" => Some(Self::StalledOut),
+            "stuck" => Some(Self::Stuck),
+            _ => None,
+        }
+    }
+}
+
+/// How many eligible choices in a scope may be consulted (§8.2).
+///
+/// A **share, not a count**, and the correction matters: the maze was consulted at every one of
+/// 20–60 choices per attempt, and the fatal choice is often late. A cap of four would stop
+/// listening exactly where the run is going wrong, so v1's default is every eligible choice
+/// ([`Self::Share`]`(1.0)`) and the maze declares [`Self::Unlimited`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChoiceBound {
+    /// Consulted at every choice, as the maze reproduction was.
+    Unlimited,
+    /// At most this fraction of the domain's eligible choices, scaled so it does not punish a long
+    /// task. `1.0` is every eligible choice.
+    Share(f32),
+}
+
+impl ChoiceBound {
+    /// The wire form: `"unlimited"` or the share as a number.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        match self {
+            Self::Unlimited => json!("unlimited"),
+            Self::Share(share) => json!(share),
+        }
+    }
+
+    /// Parse the wire form.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn from_value(v: &Value) -> Option<Self> {
+        if v.as_str() == Some("unlimited") {
+            return Some(Self::Unlimited);
+        }
+        v.as_f64().map(|share| Self::Share(share as f32))
+    }
+}
+
+/// The per-call output caps, in tokens (§8.1, §9.6).
+///
+/// Both are *output* caps. They do not bound the cost: prompt tokens are the larger half (§8.1 S6),
+/// which is why [`ChoiceRecord`] records the two directions separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBound {
+    /// Output cap on one directive call. `32` in the tested configuration.
+    pub directive: u32,
+    /// Output cap on the decision call. `4` in the tested configuration.
+    pub decision: u32,
+}
+
+/// The wall-clock budget for one choice, or off (§8.3).
+///
+/// The maze switches this **off**: the frozen run had no such budget, so imposing one would
+/// change the thing being reproduced and could manufacture abstentions that run never had.
+/// That is a parameter, not a special case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyBound {
+    /// No latency budget — the spec's `bounds.latency = None`.
+    None,
+    /// A deadline taken before the first call. On overrun the agent abstains (§8.3).
+    Budget {
+        /// The agent's whole contribution to one decision, ms.
+        choice_ms: u64,
+        /// One directive call, ms. The four run in **parallel** against one deadline, so this is
+        /// not multiplied by four.
+        directive_ms: u64,
+        /// The decision call, ms.
+        decision_ms: u64,
+    },
+}
+
+/// The three bounds a domain declares (§2.4, §8).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounds {
+    /// How many eligible choices are consulted.
+    pub choices: ChoiceBound,
+    /// The per-call output caps.
+    pub tokens: TokenBound,
+    /// The per-choice wall-clock budget.
+    pub latency: LatencyBound,
+}
+
+/// Who picks, when the domain is asked as §9.2 specifies (§2.4 `decides`).
+///
+/// The tested behaviour is that the **short thinking-off decision call** makes the pick. This
+/// parameter exists because a domain may instead declare that *code* picks — the maze does not, but
+/// the shape is what lets a future domain hand the pick back without touching the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decides {
+    /// The short decision call picks (§9.2). This is the tested behaviour.
+    DecisionCall,
+    /// The domain declares a code default; no decision call is armed.
+    DomainDefault,
+}
+
+impl Decides {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DecisionCall => "decision-call",
+            Self::DomainDefault => "domain-default",
+        }
+    }
+}
+
+/// What happens when **no directive stands** (§8.1, N1) — a domain parameter, not a policy.
+///
+/// The two values are not interchangeable, and the difference is the A/B's validity:
+///
+/// - the maze declares [`Self::DecisionCall`], because in the frozen run the tested **control arm**
+///   was exactly that call with `(none)` as the instructions. Handing the maze back to "today's
+///   path" would delete the control arm — and the maze has no path today to hand back to;
+/// - Jack's domains declare [`Self::TodaysPath`], because otherwise a short call would replace a
+///   code decision the domain already makes, with no memory input at all. The on-arm would then
+///   differ from the off-arm for a reason that is not the lessons, which silently invalidates the
+///   A/B — the one thing the gate exists to prevent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenNoDirective {
+    /// Still make the short decision call, with `(none)` as the instructions.
+    DecisionCall,
+    /// Hand the choice to today's path unchanged: nothing removed, nothing emitted.
+    TodaysPath,
+}
+
+impl WhenNoDirective {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DecisionCall => "decision-call",
+            Self::TodaysPath => "todays-path",
+        }
+    }
+}
+
+/// How many generations may be adopted per scope in one training phase (§6.3, S3).
+///
+/// The cap is on **adoptions**, not rewrites, and that is the correction: the churn was across
+/// tasks, and a per-task rewrite cap limited nothing that hurt. The maze declares
+/// [`Self::Unlimited`] so the reproduction is not stopped short of the frozen run's own rewrite
+/// count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adoptions {
+    /// No cap.
+    Unlimited,
+    /// At most `n` adopted generations per scope per phase.
+    Limited(u32),
+}
+
+/// The closed set of parameters describing one kind of choice (§2.4).
+///
+/// Every field is supplied by the **producer** of the choice — the maze environment, or the code
+/// that raises the alternative set — and the agent reads whatever the domain declares. Nothing in
+/// this crate tests [`Self::id`]; see the module docs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainSpec {
+    /// The domain's identifier, used for lesson scope `(project, role, domain)` (§6.1) and carried
+    /// into the journal record. **Never tested to change behaviour.**
+    pub id: String,
+    /// The **closed** list of kinds for this domain, code-owned. For v1's sets these are the
+    /// set's own members (`retry` / `narrow` / `change-approach` / `stop`, …), which is what makes
+    /// a lesson able to tell them apart; for the maze they are the maze's four, verbatim.
+    pub kinds: Vec<String>,
+    /// The three complete prompt strings (§9).
+    pub prompts: DomainPrompts,
+    /// The **query prefix** prepended to an option's own [`ChoiceOption::match_text`] to form the
+    /// embedding query (§9.6 tested wording: `"an option leads " + match_text`). The per-option
+    /// string itself is supplied by the producer, never derived from the graph — because lessons
+    /// carry no task-specific identifiers, so a target token in the match text can only be noise
+    /// (§7.5).
+    pub match_text: String,
+    /// The outcome ranking, **best → worst**, for trial and adoption (§9.5).
+    pub outcome_rank: Vec<Outcome>,
+    /// The per-choice cost bounds (§8).
+    pub bounds: Bounds,
+    /// The kind whose presence means code has *proved* completion, or `None` (§7.4.1, S1).
+    ///
+    /// The maze sets `goal` — the exit tile is a code-known completion. `done-or-continue` sets
+    /// `None` and relies on the code proof alone, because treating `declare-done` as completing
+    /// would exempt it from `AVOID` and make the most valuable lesson in that domain
+    /// inexpressible.
+    pub completing_kind: Option<String>,
+    /// Who picks (§9.2, M8).
+    pub decides: Decides,
+    /// What happens when no directive stands (§8.1, N1).
+    pub when_no_directive: WhenNoDirective,
+    /// The adoption cap per scope per phase (§6.3, S3).
+    pub adoptions_per_phase: Adoptions,
+    /// Whether to revert to `best` at a phase boundary (§6.3, S3).
+    pub end_of_phase_revert: bool,
+}
+
+impl DomainSpec {
+    /// Whether `kind` is one of this domain's closed kinds.
+    ///
+    /// The one place the closed list is consulted, and it is a membership test against **this
+    /// domain's own data** — never against a global list and never against [`Self::id`].
+    #[must_use]
+    pub fn knows_kind(&self, kind: &str) -> bool {
+        self.kinds.iter().any(|known| known == kind)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The input — what the producer fills in (§2.2).
+// ---------------------------------------------------------------------------------------------
+
+/// How two sibling options relate (§3.4). Default `Part`, so an un-annotated graph is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Relation {
+    /// A part of the work: every part must be done regardless of order. Among PARTS a directive
+    /// ranks — `PREFER` means *first*, `AVOID` means *later* — and **nothing is removed**.
+    #[default]
+    Part,
+    /// An alternative: taking one forecloses the others. Only here may a checked `AVOID` remove
+    /// an option, and only while another remains.
+    Alternative,
+}
+
+impl Relation {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Alternative => "alternative",
+        }
+    }
+
+    /// Parse a wire word; `None` for anything outside the two relations.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "part" => Some(Self::Part),
+            "alternative" => Some(Self::Alternative),
+            _ => None,
+        }
+    }
+}
+
+/// One option on the table — the spec's `Option` shape (§2.2).
+///
+/// Named `ChoiceOption` rather than `Option` on purpose: a type called `Option` in scope shadows
+/// the prelude's, and every `Option<T>` in this module would then need a fully-qualified path. The
+/// spec's name is reproduced here in the docs; the field names are the spec's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChoiceOption {
+    /// The label the agent sees and answers with: `A`–`F`.
+    pub label: String,
+    /// The code-assigned kind, one of the domain's closed kinds. `None` means code could not assign
+    /// one, and such an option is **invisible to the agent** — never matched, never removed, never
+    /// given a directive — which is exactly today's behaviour for it (§3.3).
+    pub kind: Option<String>,
+    /// What the directive and decision calls are **shown**, including the task-specific target.
+    /// Produced by code in fixed wording, and carrying the code-known *situation* of this choice
+    /// (§7.5, M3) — without it a lesson could only ever say "avoid `retry`", never "avoid `retry`
+    /// when the prompt was already too long twice".
+    pub description: String,
+    /// What the option is **matched** by: the situation and kind, with the target dropped (§7.5).
+    pub match_text: String,
+    /// Whether this option is a part or an alternative (§3.4).
+    pub relation: Relation,
+    /// The alternative group this option belongs to. Required for [`Relation::Alternative`],
+    /// whose siblings are what a choice is made *between* (§2.3).
+    pub group: Option<String>,
+}
+
+/// The acceptance criteria, code-rendered (§2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChoiceGoal {
+    /// The goal node's id.
+    pub id: String,
+    /// The acceptance criteria as code renders them into a prompt.
+    pub summary: String,
+}
+
+/// Everything one choice is: the domain, the state code has proved, and the options (§2.2).
+///
+/// This is the **one shape** the reasoning agent may see. It is deliberately not the transcript, not
+/// the history and not the graph: the directive call sees the options and one lesson, and the
+/// decision call sees the known state, the remaining options and the standing directives (§9).
+// No `Eq`: `DomainSpec::bounds` reaches `ChoiceBound::Share(f32)`, and a similarity/size share is
+// a float by design. `PartialEq` is all the validation and the tests need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// The parameters of this kind of choice (§2.4).
+    pub domain: DomainSpec,
+    /// What the choice is for.
+    pub goal: ChoiceGoal,
+    /// State facts code has proved — observations and artifacts, never prose.
+    pub known: Vec<String>,
+    /// The options on the table, at most [`MAX_OPTIONS`], labelled `A`–`F`.
+    pub options: Vec<ChoiceOption>,
+    /// The option whose **completion code has proved**, if one has (§7.4.1). This is the only
+    /// exemption from `AVOID`, and it is set from the same acceptance-surface proof the stop gate
+    /// uses — never from an option merely being called "done".
+    ///
+    /// **Producer rule (§7.4.1, acceptance A.1, "even if not among the options shown"):** when
+    /// code proves a completing option, the producer MUST place it among the six it offers,
+    /// replacing the sixth if the cost/position/direction cut had dropped it. This is what lets a
+    /// completion beyond the six stay expressible without breaking the `A`–`F` label range: code
+    /// takes a completing option without consulting a model, so no model ever sees the list, and
+    /// the rewrite's forced line names only the option that was taken. Behaviour is therefore
+    /// identical to taking it outside the six, and the record stays lossless.
+    pub completing: Option<String>,
+}
+
+impl Choice {
+    /// The offered option with `label`, if it is on the table.
+    #[must_use]
+    pub fn option(&self, label: &str) -> Option<&ChoiceOption> {
+        self.options.iter().find(|option| option.label == label)
+    }
+
+    /// Check the choice is structurally well-formed **against its own declared parameters**.
+    ///
+    /// This is the substrate's half of "the pick is validated by code": the agent may only be
+    /// handed a choice whose labels run `A`–`F` in order, whose every kind is in the domain's
+    /// closed list, whose alternatives carry a group, and whose `completing` names an offered
+    /// option. No check reads [`DomainSpec::id`], so a new domain is validated by filling in a new
+    /// `DomainSpec` — never by adding a branch here.
+    ///
+    /// # Errors
+    ///
+    /// [`ChoiceError`], naming the rule that failed.
+    pub fn validate(&self) -> Result<(), ChoiceError> {
+        if self.domain.id.is_empty() {
+            return Err(ChoiceError::EmptyId("domain.id"));
+        }
+        if self.goal.id.is_empty() {
+            return Err(ChoiceError::EmptyId("goal.id"));
+        }
+        if self.domain.kinds.is_empty() {
+            return Err(ChoiceError::EmptyDomainKindList);
+        }
+        if let Some(kind) = &self.domain.completing_kind {
+            if !self.domain.knows_kind(kind) {
+                return Err(ChoiceError::CompletingKindNotInDomain {
+                    kind: kind.clone(),
+                    domain: self.domain.id.clone(),
+                });
+            }
+        }
+        if self.options.len() > MAX_OPTIONS {
+            return Err(ChoiceError::TooManyOptions(self.options.len()));
+        }
+
+        // Labels must be A, B, C … in order. That single rule gives uniqueness, the A–F range and
+        // the option order the per-option match rule depends on (§7.2) in one check.
+        for (index, option) in self.options.iter().enumerate() {
+            let expected = OPTION_LABELS.get(index).copied().unwrap_or("");
+            if option.label != expected {
+                return Err(ChoiceError::LabelOutOfOrder {
+                    index,
+                    expected: expected.to_string(),
+                    found: option.label.clone(),
+                });
+            }
+        }
+
+        for option in &self.options {
+            if let Some(kind) = &option.kind {
+                if !self.domain.knows_kind(kind) {
+                    return Err(ChoiceError::KindNotInDomain {
+                        label: option.label.clone(),
+                        kind: kind.clone(),
+                        domain: self.domain.id.clone(),
+                    });
+                }
+            }
+            if option.relation == Relation::Alternative && option.group.is_none() {
+                return Err(ChoiceError::AlternativeWithoutGroup(option.label.clone()));
+            }
+        }
+
+        // A group of one is not a choice: an alternative is only an alternative against a sibling
+        // (§2.3), so a lone member is a producer bug rather than a one-option decision.
+        let mut per_group: BTreeMap<&str, usize> = BTreeMap::new();
+        for option in &self.options {
+            if let Some(group) = &option.group {
+                *per_group.entry(group.as_str()).or_insert(0) += 1;
+            }
+        }
+        for (group, count) in per_group {
+            if count < 2 {
+                return Err(ChoiceError::GroupTooSmall(group.to_string()));
+            }
+        }
+
+        if let Some(label) = &self.completing {
+            if self.option(label).is_none() {
+                return Err(ChoiceError::UnknownCompleting(label.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The output — what the agent returns (§2.2).
+// ---------------------------------------------------------------------------------------------
+
+/// Which way a directive points (§7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveVerb {
+    /// Rank this option first.
+    Prefer,
+    /// Remove this option from this decision (among alternatives, while another remains), or rank
+    /// it later (among parts, where nothing is removed).
+    Avoid,
+}
+
+impl DirectiveVerb {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefer => "prefer",
+            Self::Avoid => "avoid",
+        }
+    }
+
+    /// Parse a wire word; `None` for anything outside the two verbs.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "prefer" => Some(Self::Prefer),
+            "avoid" => Some(Self::Avoid),
+            _ => None,
+        }
+    }
+}
+
+/// One instruction a lesson issued for this choice (§2.2, §7.3).
+///
+/// `lesson_id` is what makes the acceptance item satisfiable: if a run cannot answer *which lesson
+/// pushed this pick*, the rewrite input (§9.3) does not exist and a lesson that caused wasted work
+/// can never be blamed and dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Directive {
+    /// The option label the directive names.
+    pub label: String,
+    /// Which way it points.
+    pub verb: DirectiveVerb,
+    /// At most ten words, as the directive call was asked for.
+    pub reason: String,
+    /// The model's **raw first line**, verbatim, exactly as the directive call returned it. The
+    /// reference shows this string — not a re-render — to the decision call and to the rewrite, so
+    /// `PREFER B — reason` rebuilt from the fields above is close but is not the scored wording.
+    /// Kept on dropped directives too.
+    pub raw: String,
+    /// The lesson that issued it.
+    pub lesson_id: String,
+}
+
+impl Directive {
+    /// Render the directive as its journal object.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "label": self.label,
+            "verb": self.verb.as_str(),
+            "reason": self.reason,
+            "raw": self.raw,
+            "lesson_id": self.lesson_id,
+        })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent or unparsable.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        let verb = v
+            .get("verb")
+            .and_then(Value::as_str)
+            .and_then(DirectiveVerb::parse)
+            .ok_or_else(|| malformed("directive: no `verb`"))?;
+        Ok(Self {
+            label: need_str(v, "label", "directive")?.to_string(),
+            verb,
+            reason: need_str(v, "reason", "directive")?.to_string(),
+            raw: need_str(v, "raw", "directive")?.to_string(),
+            lesson_id: need_str(v, "lesson_id", "directive")?.to_string(),
+        })
+    }
+}
+
+/// Which of the checks of §7.3 dropped a directive. Every drop is counted with its check — never
+/// silently discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropCheck {
+    /// Check 1: the label is not among the options on the table.
+    UnknownLabel,
+    /// Check 2: a `PREFER`/`AVOID` named an option outside the lesson's declared kinds, resolved
+    /// within this domain's closed list.
+    KindMismatch,
+    /// Check 3: the lesson declared no kind at all, so it can issue neither verb.
+    NoKindDeclared,
+    /// Check 4: an `AVOID` from a lesson that also declares a `prefer` kind was dropped because no
+    /// option of that preferred kind is on offer — without the check, "prefer beacon, avoid
+    /// unexplored" would remove the only safe exit when no beacon exit exists.
+    PreferredKindAbsent,
+    /// §7.4.3: a `PREFER` that named an option the removals already took.
+    NamesRemovedOption,
+}
+
+impl DropCheck {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownLabel => "unknown-label",
+            Self::KindMismatch => "kind-mismatch",
+            Self::NoKindDeclared => "no-kind-declared",
+            Self::PreferredKindAbsent => "preferred-kind-absent",
+            Self::NamesRemovedOption => "names-removed-option",
+        }
+    }
+
+    /// Parse a wire word; `None` for anything outside the five checks.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "unknown-label" => Some(Self::UnknownLabel),
+            "kind-mismatch" => Some(Self::KindMismatch),
+            "no-kind-declared" => Some(Self::NoKindDeclared),
+            "preferred-kind-absent" => Some(Self::PreferredKindAbsent),
+            "names-removed-option" => Some(Self::NamesRemovedOption),
+            _ => None,
+        }
+    }
+}
+
+/// Why code decided, when code decided (§2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodePick {
+    /// A code-**proved** completion was on the table, so code took it and no decision call happened
+    /// (§7.4.1, A.1).
+    Completed,
+    /// Removals left exactly one option, so code took it and no decision call happened (§7.4.4,
+    /// A.5).
+    LastRemaining,
+    /// Exactly one option was on the table to begin with, so the step was forced and no decision
+    /// call happened. Recorded because §9.3 / A.10 put forced choices ("only one option: <option>
+    /// -> <result>") into the rewrite input: the step must reach the journal even though it spent
+    /// no calls.
+    OnlyOption,
+}
+
+impl CodePick {
+    /// The wire word.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::LastRemaining => "last-remaining",
+            Self::OnlyOption => "only-option",
+        }
+    }
+
+    /// Parse a wire word.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "completed" => Some(Self::Completed),
+            "last-remaining" => Some(Self::LastRemaining),
+            "only-option" => Some(Self::OnlyOption),
+            _ => None,
+        }
+    }
+}
+
+/// Who produced the pick (§2.2, M8).
+///
+/// This is recorded rather than inferred, because "the agent decided" and "code did" are different
+/// facts about a run and the trace must be able to tell them apart without guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickSource {
+    /// Code decided by rule — the only two cases where it does (§7.4.1, §7.4.4).
+    Code(CodePick),
+    /// The short thinking-off decision call decided (§9.2). The tested behaviour.
+    DecisionCall,
+    /// The domain's declared fallback decided, for a domain that arms no decision call.
+    DomainDefault,
+}
+
+impl PickSource {
+    /// The wire form: `"code:completed"`, `"code:last-remaining"`, `"code:only-option"`,
+    /// `"decision-call"`, `"domain-default"`.
+    #[must_use]
+    pub fn as_str(self) -> String {
+        match self {
+            Self::Code(why) => format!("code:{}", why.as_str()),
+            Self::DecisionCall => "decision-call".to_string(),
+            Self::DomainDefault => "domain-default".to_string(),
+        }
+    }
+
+    /// Parse the wire form; `None` for anything unrecognised.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "decision-call" => Some(Self::DecisionCall),
+            "domain-default" => Some(Self::DomainDefault),
+            _ => s
+                .strip_prefix("code:")
+                .and_then(CodePick::parse)
+                .map(Self::Code),
+        }
+    }
+}
+
+/// What the agent returned for one choice (§2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    /// The labels removed for this decision. Only ever among `ALTERNATIVE` siblings, and only
+    /// while another remains — the last option is never removed. Among `PART`s, nothing is
+    /// removed: the subtask stays open and is offered again next time.
+    pub removed: Vec<String>,
+    /// The directives that survived the checks — at most four, one line each.
+    pub directives: Vec<Directive>,
+    /// The pick, or `None` when the choice was handed to today's path.
+    pub pick: Option<String>,
+    /// Who picked. `None` only alongside [`Self::abstained`], because an abstention decides
+    /// nothing.
+    pub source: Option<PickSource>,
+    /// Whether the agent stood down. `true` means the choice is handed to today's path unchanged:
+    /// nothing removed, nothing emitted (§8.3).
+    pub abstained: bool,
+    /// Why it stood down — the overrun reason, so the abstain *share* can be read against the A/B's
+    /// 10 % validity gate rather than reported as "no effect" when the truth is "never ran" (§8.3).
+    pub abstain_reason: Option<String>,
+}
+
+impl Verdict {
+    /// Today's path: nothing removed, nothing emitted, no pick (used by the abstain and the
+    /// `when_no_directive: TodaysPath` paths alike).
+    ///
+    /// A constructor rather than a literal at every call site, because "an abstention and a
+    /// no-directive hand-back are the same value" is a fact worth stating once.
+    #[must_use]
+    pub fn todays_path() -> Self {
+        Self {
+            removed: Vec::new(),
+            directives: Vec::new(),
+            pick: None,
+            source: None,
+            abstained: false,
+            abstain_reason: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The journal record (§10.1) — replayable, not just logged.
+// ---------------------------------------------------------------------------------------------
+
+/// One option as it was **offered**, for the record (§10.1).
+///
+/// Only the four fields §10.1 names. `relation` and `group` are not recorded: they are properties of
+/// the graph the replay already has, and copying them here would create a second place for them to
+/// disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedOption {
+    /// The label as offered.
+    pub label: String,
+    /// The kind as assigned, `None` when code could not assign one.
+    pub kind: Option<String>,
+    /// The description the calls were shown.
+    pub description: String,
+    /// The match text the option was matched by.
+    pub match_text: String,
+}
+
+impl RecordedOption {
+    /// Render the option as its journal object.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "label": self.label,
+            "kind": self.kind,
+            "description": self.description,
+            "match_text": self.match_text,
+        })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent or unparsable.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        Ok(Self {
+            label: need_str(v, "label", "option")?.to_string(),
+            kind: opt_str(v, "kind"),
+            description: need_str(v, "description", "option")?.to_string(),
+            match_text: need_str(v, "match_text", "option")?.to_string(),
+        })
+    }
+}
+
+/// The pre-filter's decision (§7.2): whether any loaded lesson's kind was on the table at all.
+///
+/// Recorded because it is the **zero-cost** fact. With no lesson whose kind is on the table the
+/// agent makes no directive call at all — an absence that is indistinguishable from "matched but
+/// every directive was dropped" unless it is written down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Prefilter {
+    /// Whether at least one loaded lesson declared a kind in this domain's closed list.
+    pub passed: bool,
+    /// How many lessons survived the kind filter, **before** the cut to four.
+    pub survivors: u32,
+}
+
+impl Prefilter {
+    /// Render the pre-filter's decision as its journal object.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        json!({ "passed": self.passed, "survivors": self.survivors })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        Ok(Self {
+            passed: v
+                .get("passed")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| malformed("prefilter: no `passed`"))?,
+            survivors: as_u32(v, "survivors", "prefilter")?,
+        })
+    }
+}
+
+/// One lesson the matcher selected, with **both** relevance numbers (§7.2, §10.1).
+///
+/// `stored_rank` is recorded although matching does not use it: the rewrite prompt asks for
+/// "most important first", the experiment asked for that ordering but never used it, and this page
+/// keeps it out of matching while logging it — so the A/B can test whether honouring it would help
+/// rather than inheriting an accident.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchedLesson {
+    /// The lesson's id, which the directives it issues cite.
+    pub lesson_id: String,
+    /// Embedding similarity of this option's match text against the lesson's whole record.
+    pub similarity: f32,
+    /// The lesson's position in its stored set, `0` being the most important.
+    pub stored_rank: u32,
+}
+
+impl MatchedLesson {
+    /// Render the matched lesson as its journal object.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "lesson_id": self.lesson_id,
+            "similarity": self.similarity,
+            "stored_rank": self.stored_rank,
+        })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent or unparsable.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        let similarity = v
+            .get("similarity")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| malformed("matched: no `similarity`"))?;
+        Ok(Self {
+            lesson_id: need_str(v, "lesson_id", "matched")?.to_string(),
+            similarity: similarity as f32,
+            stored_rank: as_u32(v, "stored_rank", "matched")?,
+        })
+    }
+}
+
+/// A directive the checks dropped, **with the check that dropped it** (§7.3, §10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedDirective {
+    /// The directive as it was issued, before the check.
+    pub directive: Directive,
+    /// Which check refused it.
+    pub check: DropCheck,
+}
+
+impl DroppedDirective {
+    /// Render the dropped directive as its journal object.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        let mut v = self.directive.to_value();
+        if let Some(map) = v.as_object_mut() {
+            map.insert("check".to_string(), json!(self.check.as_str()));
+        }
+        v
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when the directive or its `check` is absent or unparsable.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        let check = v
+            .get("check")
+            .and_then(Value::as_str)
+            .and_then(DropCheck::parse)
+            .ok_or_else(|| malformed("dropped: no `check`"))?;
+        Ok(Self {
+            directive: Directive::from_value(v)?,
+            check,
+        })
+    }
+}
+
+/// An option removed for this decision, **with the lesson that removed it** (§10.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    /// The removed option's label.
+    pub label: String,
+    /// The lesson whose checked `AVOID` removed it.
+    pub lesson_id: String,
+}
+
+impl Removal {
+    /// Render the removal as its journal object.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({ "label": self.label, "lesson_id": self.lesson_id })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        Ok(Self {
+            label: need_str(v, "label", "removal")?.to_string(),
+            lesson_id: need_str(v, "lesson_id", "removal")?.to_string(),
+        })
+    }
+}
+
+/// The model calls one choice spent, by kind (§8.1, §10.1).
+///
+/// Split rather than totalled because the per-choice bound is *per kind*: directive calls cap at
+/// four and the decision call at one, and a bare total cannot show which half ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Calls {
+    /// Directive calls made. Zero when the pre-filter found nothing, or when a code rule picked.
+    pub directive: u32,
+    /// Decision calls made. Zero when code picked, or when the domain handed the choice back.
+    pub decision: u32,
+}
+
+impl Calls {
+    /// The total number of calls.
+    #[must_use]
+    pub fn total(self) -> u32 {
+        self.directive + self.decision
+    }
+
+    /// Render the call counts as their journal object.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        json!({ "directive": self.directive, "decision": self.decision })
+    }
+
+    /// Parse a journal object.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        Ok(Self {
+            directive: as_u32(v, "directive", "calls")?,
+            decision: as_u32(v, "decision", "calls")?,
+        })
+    }
+}
+
+/// Everything one choice did, as an ordinary append-only journal record (§10.1).
+///
+/// ## Why the record is this large, and why it must be
+///
+/// §10.1 requires that *every* choice be a journal event, and §10.3 that a run be able to answer
+/// "which lesson pushed this pick". Without the dropped directives there is no way to tell "no
+/// lesson applied" from "a lesson was refused by the kind check"; without the matched lessons there
+/// is no way to tell "nothing was recalled" from "the recall was starved"; and without the prompt
+/// and output tokens **separately** the cost claim is made on the wrong half — the measured ~5×
+/// cost of the maze agent was *input* tokens, so a single token count understates it by the factor
+/// that matters (§8.1, S6).
+///
+/// ## Replayable, not merely logged
+///
+/// The journal is append-only and folded by [`crate::Graph::apply`], so this record is an ordinary
+/// event and a replay reproduces it: [`crate::Graph::choices`] returns them in applied order. Only
+/// the domain's **id** is recorded, not the [`DomainSpec`]; the domain is code-owned, so replay
+/// reconstructs the decision with the same code that made it instead of trusting a copy that could
+/// go stale.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceRecord {
+    /// This record's position in the journal, counting from 0. A later `choice-outcome` record
+    /// points back with this number, so "what happened after the pick" can be attached to the
+    /// choice that made it.
+    pub seq: u64,
+    /// Wall clock, milliseconds since the Unix epoch.
+    pub ts: u64,
+    /// The domain's id (§6.1 scope). Never interpreted; recorded so a replay can scope the lesson set.
+    pub domain: String,
+    /// The goal the choice served.
+    pub goal_id: String,
+    /// The lesson generation that was live, or `None` when there was no pointer — which is also the
+    /// "no pointer = no lessons = zero extra calls" case (§6.3).
+    pub generation: Option<u64>,
+    /// The options as offered (§10.1: label, kind, description, match_text).
+    pub options: Vec<RecordedOption>,
+    /// The code-proved completing option, if any (§7.4.1).
+    pub completing: Option<String>,
+    /// The pre-filter's decision (§7.2).
+    pub prefilter: Prefilter,
+    /// The lessons the matcher selected, per-option top two, de-duplicated, cut to four (§7.2).
+    pub matched: Vec<MatchedLesson>,
+    /// The directives that STOOD — the ones the checks passed. An `AVOID` that removed an option
+    /// is among them: it was not refused, and the rewrite must see it.
+    pub directives: Vec<Directive>,
+    /// The directives the checks REFUSED, with the check that refused each (§7.3). A directive is
+    /// in exactly one of `directives` and `dropped`; "issued" is both lists together.
+    pub dropped: Vec<DroppedDirective>,
+    /// Every option removed, with the lesson that removed it.
+    pub removed: Vec<Removal>,
+    /// The pick, when there was one.
+    pub pick: Option<String>,
+    /// Who picked (§2.2, M8).
+    pub source: Option<PickSource>,
+    /// Whether the agent stood down (§8.3).
+    pub abstained: bool,
+    /// Why it stood down, when it did.
+    pub abstain_reason: Option<String>,
+    /// The model calls this choice spent, by kind.
+    pub calls: Calls,
+    /// **Prompt** tokens — the larger half of the cost and the one a single count would hide (§8.1).
+    pub prompt_tokens: u64,
+    /// **Output** tokens — the half capped per call at 32 and 4.
+    pub output_tokens: u64,
+}
+
+impl ChoiceRecord {
+    /// Render the record as the JSON object one journal line holds.
+    ///
+    /// The `t` tag is written here rather than by [`crate::GraphEvent`] because this object **is**
+    /// the journal line: the record is the unit a replay reads, and the tag is part of it.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "t": "choice",
+            "seq": self.seq,
+            "ts": self.ts,
+            "domain": self.domain,
+            "goal_id": self.goal_id,
+            "generation": self.generation,
+            "options": self.options.iter().map(RecordedOption::to_value).collect::<Vec<_>>(),
+            "completing": self.completing,
+            "prefilter": self.prefilter.to_value(),
+            "matched": self.matched.iter().map(MatchedLesson::to_value).collect::<Vec<_>>(),
+            "directives": self.directives.iter().map(Directive::to_value).collect::<Vec<_>>(),
+            "dropped": self.dropped.iter().map(DroppedDirective::to_value).collect::<Vec<_>>(),
+            "removed": self.removed.iter().map(Removal::to_value).collect::<Vec<_>>(),
+            "pick": self.pick,
+            "source": self.source.map(PickSource::as_str),
+            "abstained": self.abstained,
+            "abstain_reason": self.abstain_reason,
+            "calls": self.calls.to_value(),
+            "prompt_tokens": self.prompt_tokens,
+            "output_tokens": self.output_tokens,
+        })
+    }
+
+    /// Parse one journal line's object back into a record.
+    ///
+    /// The list fields tolerate absence and read as empty, because a record written by an older
+    /// writer that had fewer fields must still replay; the scalar fields do not, because a missing
+    /// one means the line is damaged rather than older.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Malformed`] when a required field is absent or unparsable, or a nested record
+    /// is.
+    pub fn from_value(v: &Value) -> Result<Self, GraphError> {
+        let source = match v.get("source").and_then(Value::as_str) {
+            Some(text) => Some(
+                PickSource::parse(text)
+                    .ok_or_else(|| malformed(&format!("choice: unknown `source` `{text}`")))?,
+            ),
+            Option::None => Option::None,
+        };
+        let mut options = Vec::new();
+        for item in opt_arr(v, "options") {
+            options.push(RecordedOption::from_value(item)?);
+        }
+        let mut matched = Vec::new();
+        for item in opt_arr(v, "matched") {
+            matched.push(MatchedLesson::from_value(item)?);
+        }
+        let mut directives = Vec::new();
+        for item in opt_arr(v, "directives") {
+            directives.push(Directive::from_value(item)?);
+        }
+        let mut dropped = Vec::new();
+        for item in opt_arr(v, "dropped") {
+            dropped.push(DroppedDirective::from_value(item)?);
+        }
+        let mut removed = Vec::new();
+        for item in opt_arr(v, "removed") {
+            removed.push(Removal::from_value(item)?);
+        }
+        let calls = match v.get("calls") {
+            Some(inner) => Calls::from_value(inner)?,
+            Option::None => Calls::default(),
+        };
+        Ok(Self {
+            seq: need_u64(v, "seq", "choice")?,
+            ts: need_u64(v, "ts", "choice")?,
+            domain: need_str(v, "domain", "choice")?.to_string(),
+            goal_id: need_str(v, "goal_id", "choice")?.to_string(),
+            generation: opt_u64(v, "generation"),
+            options,
+            completing: opt_str(v, "completing"),
+            prefilter: match v.get("prefilter") {
+                Some(inner) => Prefilter::from_value(inner)?,
+                Option::None => Prefilter::default(),
+            },
+            matched,
+            directives,
+            dropped,
+            removed,
+            pick: opt_str(v, "pick"),
+            source,
+            abstained: v.get("abstained").and_then(Value::as_bool).unwrap_or(false),
+            abstain_reason: opt_str(v, "abstain_reason"),
+            calls,
+            prompt_tokens: opt_u64(v, "prompt_tokens").unwrap_or(0),
+            output_tokens: opt_u64(v, "output_tokens").unwrap_or(0),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON helpers — hand-written, because this crate's records are built and read by hand.
+// ---------------------------------------------------------------------------------------------
+
+fn malformed(why: &str) -> GraphError {
+    GraphError::Malformed(why.to_string())
+}
+
+fn need_str<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a str, GraphError> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| malformed(&format!("{what}: no `{key}`")))
+}
+
+fn need_u64(v: &Value, key: &str, what: &str) -> Result<u64, GraphError> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| malformed(&format!("{what}: no `{key}`")))
+}
+
+fn opt_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(std::string::ToString::to_string)
+}
+
+fn opt_u64(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_u64)
+}
+
+fn as_u32(v: &Value, key: &str, what: &str) -> Result<u32, GraphError> {
+    let wide = need_u64(v, key, what)?;
+    u32::try_from(wide).map_err(|_| malformed(&format!("{what}: `{key}` exceeds u32")))
+}
+
+fn opt_arr<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.get(key).and_then(Value::as_array) {
+        Some(items) => items.as_slice(),
+        Option::None => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Why a choice was refused.
+// ---------------------------------------------------------------------------------------------
+
+/// Why [`Choice::validate`] refused a choice.
+///
+/// A distinct error per rule, because a producer that is told only "invalid" cannot fix its domain,
+/// and the rule that failed is the whole diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChoiceError {
+    /// A required id was empty.
+    EmptyId(&'static str),
+    /// The domain declared no kinds, so no lesson could ever match and no directive could pass.
+    EmptyDomainKindList,
+    /// More options were offered than the six labels allow.
+    TooManyOptions(usize),
+    /// A label was not the letter its position requires, so the `A`–`F` range, uniqueness and the
+    /// option order the matcher depends on do not hold.
+    LabelOutOfOrder {
+        /// The option's index.
+        index: usize,
+        /// The label that position requires.
+        expected: String,
+        /// The label the producer wrote.
+        found: String,
+    },
+    /// An option's kind is not in this domain's closed list.
+    KindNotInDomain {
+        /// The offending option.
+        label: String,
+        /// Its kind.
+        kind: String,
+        /// The domain that does not know it.
+        domain: String,
+    },
+    /// An `ALTERNATIVE` option carried no group, so it has no siblings to be an alternative to.
+    AlternativeWithoutGroup(String),
+    /// A group held fewer than two options, so it was not a choice (§2.3).
+    GroupTooSmall(String),
+    /// `completing` named an option that is not on the table.
+    UnknownCompleting(String),
+    /// `domain.completing_kind` is not one of the domain's own kinds.
+    CompletingKindNotInDomain {
+        /// The declared completing kind.
+        kind: String,
+        /// The domain that does not know it.
+        domain: String,
+    },
+}
+
+impl fmt::Display for ChoiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyId(field) => write!(f, "`{field}` is empty"),
+            Self::EmptyDomainKindList => {
+                write!(f, "the domain declares no kinds, so nothing could ever match")
+            }
+            Self::TooManyOptions(count) => write!(
+                f,
+                "{count} options offered; at most {MAX_OPTIONS} (labels A–F) may be"
+            ),
+            Self::LabelOutOfOrder {
+                index,
+                expected,
+                found,
+            } => write!(
+                f,
+                "option {index} must be labelled `{expected}` but is `{found}`; labels run A–F in order"
+            ),
+            Self::KindNotInDomain {
+                label,
+                kind,
+                domain,
+            } => write!(
+                f,
+                "option `{label}` has kind `{kind}`, which is not in domain `{domain}`'s closed list"
+            ),
+            Self::AlternativeWithoutGroup(label) => {
+                write!(f, "option `{label}` is an ALTERNATIVE with no group to compete in")
+            }
+            Self::GroupTooSmall(group) => write!(
+                f,
+                "alternative group `{group}` has fewer than two members, so it is not a choice"
+            ),
+            Self::UnknownCompleting(label) => {
+                write!(f, "`completing` names `{label}`, which is not on the table")
+            }
+            Self::CompletingKindNotInDomain { kind, domain } => write!(
+                f,
+                "`completing_kind` `{kind}` is not in domain `{domain}`'s closed list"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChoiceError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GraphError;
+
+    /// A domain, filled in exactly as a producer would — no branch, just data.
+    fn domain(id: &str, kinds: &[&str], completing_kind: Option<&str>) -> DomainSpec {
+        DomainSpec {
+            id: id.to_string(),
+            kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
+            prompts: DomainPrompts {
+                directive: "DIRECTIVE".to_string(),
+                decision: "DECISION".to_string(),
+                rewrite: "REWRITE".to_string(),
+            },
+            match_text: "an option leads ".to_string(),
+            outcome_rank: vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
+            bounds: Bounds {
+                choices: ChoiceBound::Share(1.0),
+                tokens: TokenBound {
+                    directive: 32,
+                    decision: 4,
+                },
+                latency: LatencyBound::Budget {
+                    choice_ms: 2_000,
+                    directive_ms: 800,
+                    decision_ms: 400,
+                },
+            },
+            completing_kind: completing_kind.map(std::string::ToString::to_string),
+            decides: Decides::DecisionCall,
+            when_no_directive: WhenNoDirective::TodaysPath,
+            adoptions_per_phase: Adoptions::Limited(3),
+            end_of_phase_revert: true,
+        }
+    }
+
+    fn alternative(label: &str, kind: &str, group: &str) -> ChoiceOption {
+        ChoiceOption {
+            label: label.to_string(),
+            kind: Some(kind.to_string()),
+            description: format!("{label}: {kind} — startable now"),
+            match_text: kind.to_string(),
+            relation: Relation::Alternative,
+            group: Some(group.to_string()),
+        }
+    }
+
+    fn recovery_choice() -> Choice {
+        Choice {
+            domain: domain(
+                "recovery",
+                &["retry", "narrow", "change-approach", "stop"],
+                Option::None,
+            ),
+            goal: ChoiceGoal {
+                id: "goal".to_string(),
+                summary: "the acceptance script passes".to_string(),
+            },
+            known: vec!["the last reply repeated itself".to_string()],
+            options: vec![
+                alternative("A", "retry", "recovery"),
+                alternative("B", "change-approach", "recovery"),
+                alternative("C", "stop", "recovery"),
+            ],
+            completing: Option::None,
+        }
+    }
+
+    /// **M1, the whole point of this module.** One mechanism, two domains: the maze and a Jack
+    /// recovery ladder differ ONLY in the values a producer fills in, and both validate against
+    /// their own declared parameters. If this module ever grew an `if domain.id == ...`, one of
+    /// these would have to be special-cased and this test would no longer be expressible.
+    #[test]
+    fn one_mechanism_serves_two_domains_that_differ_only_in_parameters() {
+        let mut maze = Choice {
+            domain: domain(
+                "maze",
+                &["unexplored", "one-way", "beacon", "goal"],
+                Some("goal"),
+            ),
+            goal: ChoiceGoal {
+                id: "exit".to_string(),
+                summary: "reach the exit tile".to_string(),
+            },
+            known: Vec::new(),
+            options: vec![
+                alternative("A", "unexplored", "exits"),
+                alternative("B", "goal", "exits"),
+            ],
+            completing: Some("B".to_string()),
+        };
+        maze.domain.bounds.choices = ChoiceBound::Unlimited;
+        maze.domain.bounds.latency = LatencyBound::None;
+        maze.domain.when_no_directive = WhenNoDirective::DecisionCall;
+        maze.domain.adoptions_per_phase = Adoptions::Unlimited;
+        maze.domain.end_of_phase_revert = false;
+
+        assert_eq!(maze.validate(), Ok(()), "the maze's parameters validate");
+        assert_eq!(recovery_choice().validate(), Ok(()), "Jack's validate too");
+        // …and neither domain's kinds are legal in the other, with no branch anywhere.
+        assert!(maze.domain.knows_kind("goal"));
+        assert!(!maze.domain.knows_kind("retry"));
+        assert!(recovery_choice().domain.knows_kind("retry"));
+        assert!(!recovery_choice().domain.knows_kind("goal"));
+    }
+
+    /// A kind outside the domain's closed list is refused — the closed list is the domain's own
+    /// data, not a global one.
+    #[test]
+    fn a_kind_outside_the_domains_closed_list_is_refused() {
+        let mut choice = recovery_choice();
+        choice.options[0].kind = Some("goal".to_string());
+        assert_eq!(
+            choice.validate(),
+            Err(ChoiceError::KindNotInDomain {
+                label: "A".to_string(),
+                kind: "goal".to_string(),
+                domain: "recovery".to_string(),
+            })
+        );
+    }
+
+    /// Labels must run A–F in order: that one rule carries the range, uniqueness and the option
+    /// order the per-option match rule depends on.
+    #[test]
+    fn labels_must_run_in_order_from_a() {
+        let mut choice = recovery_choice();
+        choice.options[1].label = "C".to_string();
+        assert_eq!(
+            choice.validate(),
+            Err(ChoiceError::LabelOutOfOrder {
+                index: 1,
+                expected: "B".to_string(),
+                found: "C".to_string(),
+            })
+        );
+    }
+
+    /// At most six options: there are six labels and no seventh.
+    #[test]
+    fn more_than_six_options_is_refused() {
+        let mut choice = recovery_choice();
+        while choice.options.len() < MAX_OPTIONS {
+            let label = OPTION_LABELS[choice.options.len()].to_string();
+            choice
+                .options
+                .push(alternative(&label, "retry", "recovery"));
+        }
+        assert_eq!(choice.validate(), Ok(()), "six is legal");
+        choice.options.push(alternative("G", "retry", "recovery"));
+        assert_eq!(choice.validate(), Err(ChoiceError::TooManyOptions(7)));
+    }
+
+    /// An alternative with no group has no siblings, and a group of one is not a choice (§2.3).
+    #[test]
+    fn an_alternative_needs_a_group_of_at_least_two() {
+        let mut alone = recovery_choice();
+        alone.options.truncate(1);
+        assert_eq!(
+            alone.validate(),
+            Err(ChoiceError::GroupTooSmall("recovery".to_string()))
+        );
+
+        let mut ungrouped = recovery_choice();
+        ungrouped.options[0].group = Option::None;
+        assert_eq!(
+            ungrouped.validate(),
+            Err(ChoiceError::AlternativeWithoutGroup("A".to_string()))
+        );
+    }
+
+    /// `completing` is a label on the table — code proved *that* option, so it must exist.
+    #[test]
+    fn completing_must_name_an_offered_option() {
+        let mut choice = recovery_choice();
+        choice.completing = Some("D".to_string());
+        assert_eq!(
+            choice.validate(),
+            Err(ChoiceError::UnknownCompleting("D".to_string()))
+        );
+    }
+
+    /// A domain with no kinds could never match a lesson, so it is refused rather than silently
+    /// expensive: a pre-filter that can never pass is a producer bug.
+    #[test]
+    fn a_domain_with_no_kinds_is_refused() {
+        let mut choice = recovery_choice();
+        choice.domain.kinds.clear();
+        assert_eq!(choice.validate(), Err(ChoiceError::EmptyDomainKindList));
+    }
+
+    /// An option whose kind code could not assign is **invisible**, not illegal: `None` is legal
+    /// and is how §3.3's safe failure is expressed.
+    #[test]
+    fn an_unassigned_kind_is_legal_and_absent_from_matching() {
+        let mut choice = recovery_choice();
+        choice.options[0].kind = Option::None;
+        assert_eq!(choice.validate(), Ok(()));
+    }
+
+    /// The two hand-back constructions are the same value, so an abstention and a
+    /// `when_no_directive: TodaysPath` hand-back cannot drift apart.
+    #[test]
+    fn todays_path_is_nothing_removed_and_nothing_emitted() {
+        let verdict = Verdict::todays_path();
+        assert!(verdict.removed.is_empty());
+        assert!(verdict.directives.is_empty());
+        assert_eq!(verdict.pick, Option::None);
+        assert_eq!(verdict.source, Option::None);
+        assert!(!verdict.abstained, "todays_path is not an abstention");
+    }
+
+    /// Every wire word round-trips, because the record is parsed back on replay.
+    #[test]
+    fn every_wire_word_round_trips() {
+        for outcome in [
+            Outcome::Completed,
+            Outcome::OutOfBudget,
+            Outcome::StalledOut,
+            Outcome::Stuck,
+        ] {
+            assert_eq!(Outcome::parse(outcome.as_str()), Some(outcome));
+        }
+        for check in [
+            DropCheck::UnknownLabel,
+            DropCheck::KindMismatch,
+            DropCheck::NoKindDeclared,
+            DropCheck::PreferredKindAbsent,
+            DropCheck::NamesRemovedOption,
+        ] {
+            assert_eq!(DropCheck::parse(check.as_str()), Some(check));
+        }
+        for source in [
+            PickSource::Code(CodePick::Completed),
+            PickSource::Code(CodePick::LastRemaining),
+            PickSource::Code(CodePick::OnlyOption),
+            PickSource::DecisionCall,
+            PickSource::DomainDefault,
+        ] {
+            assert_eq!(PickSource::parse(&source.as_str()), Some(source));
+        }
+        for relation in [Relation::Part, Relation::Alternative] {
+            assert_eq!(Relation::parse(relation.as_str()), Some(relation));
+        }
+        for verb in [DirectiveVerb::Prefer, DirectiveVerb::Avoid] {
+            assert_eq!(DirectiveVerb::parse(verb.as_str()), Some(verb));
+        }
+        assert_eq!(Decides::DecisionCall.as_str(), "decision-call");
+        assert_eq!(Decides::DomainDefault.as_str(), "domain-default");
+        assert_eq!(WhenNoDirective::DecisionCall.as_str(), "decision-call");
+        assert_eq!(WhenNoDirective::TodaysPath.as_str(), "todays-path");
+    }
+
+    /// **Gap 1: a forced step is a record, not an absence.** When exactly one option is on the
+    /// table no decision call happens (§7.4.5), but §9.3 / A.10 still put the forced choice into
+    /// the rewrite input ("only one option: <option> -> <result>"). So it must reach the journal
+    /// with `seq` to be pointed at and zero calls to spend — and it must not be confused with
+    /// "removals left one", which is a different history of the same final state.
+    #[test]
+    fn a_forced_single_option_step_is_recorded_with_no_calls() {
+        let record = ChoiceRecord {
+            seq: 0,
+            ts: 1,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Some(1),
+            options: vec![RecordedOption {
+                label: "A".to_string(),
+                kind: Some("retry".to_string()),
+                description: "A: retry".to_string(),
+                match_text: "retry".to_string(),
+            }],
+            completing: Option::None,
+            prefilter: Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: Some(PickSource::Code(CodePick::OnlyOption)),
+            abstained: false,
+            abstain_reason: Option::None,
+            calls: Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+        };
+        assert_eq!(record.calls.total(), 0, "a forced step spends no calls");
+        assert_eq!(
+            record.source.map(PickSource::as_str).as_deref(),
+            Some("code:only-option")
+        );
+        let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
+        assert_eq!(parsed, record);
+        assert_eq!(
+            parsed.seq, 0,
+            "seq is what a later outcome record points at"
+        );
+    }
+
+    /// The bounds round-trip too: `unlimited` is a word, a share is a number.
+    #[test]
+    fn the_choice_bound_round_trips() {
+        for bound in [ChoiceBound::Unlimited, ChoiceBound::Share(1.0)] {
+            assert_eq!(ChoiceBound::from_value(&bound.to_value()), Some(bound));
+        }
+        assert_eq!(ChoiceBound::from_value(&json!("nonsense")), Option::None);
+    }
+
+    /// A record survives the round trip through JSON, which is what makes it replayable rather
+    /// than merely logged. Every §10.1 field is populated here so a field silently dropped from
+    /// either direction fails.
+    #[test]
+    fn a_choice_record_round_trips_through_json() {
+        let record = ChoiceRecord {
+            seq: 7,
+            ts: 1_700_000_000_123,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Some(3),
+            options: vec![
+                RecordedOption {
+                    label: "A".to_string(),
+                    kind: Some("retry".to_string()),
+                    description: "A: retry — after a repetition loop".to_string(),
+                    match_text: "retry, after a repetition loop".to_string(),
+                },
+                RecordedOption {
+                    label: "B".to_string(),
+                    kind: Option::None,
+                    description: "B: unknown".to_string(),
+                    match_text: "unknown".to_string(),
+                },
+            ],
+            completing: Option::None,
+            prefilter: Prefilter {
+                passed: true,
+                survivors: 2,
+            },
+            matched: vec![MatchedLesson {
+                lesson_id: "l1".to_string(),
+                similarity: 0.812_5,
+                stored_rank: 0,
+            }],
+            directives: vec![Directive {
+                label: "B".to_string(),
+                verb: DirectiveVerb::Prefer,
+                reason: "the ladder ran out".to_string(),
+                raw: "PREFER B — the ladder ran out".to_string(),
+                lesson_id: "l1".to_string(),
+            }],
+            dropped: vec![DroppedDirective {
+                directive: Directive {
+                    label: "A".to_string(),
+                    verb: DirectiveVerb::Avoid,
+                    reason: "it already failed".to_string(),
+                    raw: "AVOID A — it already failed".to_string(),
+                    lesson_id: "l2".to_string(),
+                },
+                check: DropCheck::KindMismatch,
+            }],
+            removed: vec![Removal {
+                label: "A".to_string(),
+                lesson_id: "l3".to_string(),
+            }],
+            pick: Some("B".to_string()),
+            source: Some(PickSource::DecisionCall),
+            abstained: false,
+            abstain_reason: Option::None,
+            calls: Calls {
+                directive: 2,
+                decision: 1,
+            },
+            prompt_tokens: 812,
+            output_tokens: 47,
+        };
+        let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
+        assert_eq!(parsed, record);
+        assert_eq!(parsed.calls.total(), 3);
+    }
+
+    /// A record with nothing matched still round-trips: the zero-cost case must be recordable, and
+    /// its empty lists must not be confused with a damaged line.
+    #[test]
+    fn a_choice_that_matched_nothing_round_trips() {
+        let record = ChoiceRecord {
+            seq: 0,
+            ts: 1,
+            domain: "stagnation".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Option::None,
+            options: Vec::new(),
+            completing: Option::None,
+            prefilter: Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Option::None,
+            source: Option::None,
+            abstained: true,
+            abstain_reason: Some("overran the choice budget".to_string()),
+            calls: Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+        };
+        let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
+        assert_eq!(parsed, record);
+    }
+
+    /// An unknown `source` is a malformed record, not a silently absent one: a source the reader
+    /// does not know means the writer said something this build cannot interpret.
+    #[test]
+    fn an_unknown_source_is_malformed() {
+        let mut value = ChoiceRecord {
+            seq: 0,
+            ts: 1,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Option::None,
+            options: Vec::new(),
+            completing: Option::None,
+            prefilter: Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Option::None,
+            source: Option::None,
+            abstained: false,
+            abstain_reason: Option::None,
+            calls: Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+        }
+        .to_value();
+        if let Some(map) = value.as_object_mut() {
+            map.insert("source".to_string(), json!("the-vibes"));
+        }
+        assert!(matches!(
+            ChoiceRecord::from_value(&value),
+            Err(GraphError::Malformed(_))
+        ));
+    }
+}
