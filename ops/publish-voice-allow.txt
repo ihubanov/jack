@@ -47,6 +47,9 @@ crates/jack-provider/src/wire.rs	        assert!(err.to_string().contains("infer
 crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
 crates/jack-provider/src/wire.rs	            Some("[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)")	Test: expected egress-refusal message text
 crates/jack-provider/src/wire.rs	            AnthropicWire::with_transport("https://example.com", Box::new(PanicTransport));	Test: `AnthropicWire` egress pass-through with a non-denylisted host
+crates/jack-provider/src/wire.rs	        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));	Test: constructs the `AnthropicWire` adapter against a loopback transport for the per-call-options encoder test (#640 B4)
+crates/jack-provider/src/wire.rs	        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(plain))	Test: `AnthropicWire` loopback adapter — the `stream` side of the byte-identical body check (#640 B4)
+crates/jack-provider/src/wire.rs	        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(with_none))	Test: `AnthropicWire` loopback adapter — the `CallOptions::NONE` side of the byte-identical body check (#640 B4)
 crates/jack-provider/src/wire.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter
 # #292: the tagged-attempt seam split `AnthropicWire`'s start() out of `Provider::stream`; the
 # adapter's live transport half lives in live.rs. A pin is text-anchored, so the #292/#297/#325/#328

@@ -1346,7 +1346,11 @@ mod tests {
             .stream_with(request, CallOptions::side("disabled", 3))
             .unwrap();
 
-        let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
         let body: Value = serde_json::from_str(&sent.body).unwrap();
 
         // The off-switch in THIS wire's honoured form: a TOP-LEVEL
@@ -1382,7 +1386,10 @@ mod tests {
             body["messages"][0],
             json!({ "role": "system", "content": "be brief" })
         );
-        assert_eq!(body["messages"][1], json!({ "role": "user", "content": "hi" }));
+        assert_eq!(
+            body["messages"][1],
+            json!({ "role": "user", "content": "hi" })
+        );
     }
 
     #[test]

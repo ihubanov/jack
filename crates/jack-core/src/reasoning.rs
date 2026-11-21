@@ -62,10 +62,10 @@
 
 use futures_util::Stream;
 use jack_graph::choice::{
-    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord, CodePick,
-    Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck, DroppedDirective,
-    LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption, Relation, Removal,
-    TokenBound, Verdict, WhenNoDirective,
+    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord,
+    CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
+    DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
+    Relation, Removal, TokenBound, Verdict, WhenNoDirective,
 };
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
@@ -1395,7 +1395,9 @@ fn one_call(
             // The decoders are synchronous, so Pending is not a wait this loop can make progress
             // on; treating it as end-of-stream is what let a half reply through (review B3).
             std::task::Poll::Pending => {
-                return Err("the call stalled before it finished; no answer was readable".to_string())
+                return Err(
+                    "the call stalled before it finished; no answer was readable".to_string(),
+                )
             }
             std::task::Poll::Ready(None) => break,
         }
@@ -1418,14 +1420,12 @@ fn one_call(
             _ => None,
         })
         .collect();
-    let (prompt_tokens, output_tokens) = turn
-        .usage
-        .map_or((0, 0), |usage| {
-            (
-                u64::from(usage.input_tokens),
-                u64::from(usage.output_tokens),
-            )
-        });
+    let (prompt_tokens, output_tokens) = turn.usage.map_or((0, 0), |usage| {
+        (
+            u64::from(usage.input_tokens),
+            u64::from(usage.output_tokens),
+        )
+    });
     Ok(Answer {
         text,
         prompt_tokens,
@@ -1454,14 +1454,7 @@ fn call_under_deadline(
     deadline: Option<Duration>,
 ) -> Result<Answer, String> {
     let Some(deadline) = deadline else {
-        return one_call(
-            provider.as_ref(),
-            model,
-            system,
-            user,
-            max_tokens,
-            options,
-        );
+        return one_call(provider.as_ref(), model, system, user, max_tokens, options);
     };
     let (tx, rx) = std::sync::mpsc::channel::<Result<Answer, String>>();
     let provider = Arc::clone(provider);
@@ -1795,14 +1788,7 @@ pub fn consult(
             let worker = std::thread::Builder::new()
                 .name("jack-reasoning-directive".to_string())
                 .spawn(move || {
-                    let outcome = one_call(
-                        provider.as_ref(),
-                        &model,
-                        &system,
-                        &user,
-                        cap,
-                        options,
-                    );
+                    let outcome = one_call(provider.as_ref(), &model, &system, &user, cap, options);
                     let _ = sender.send((lesson_id, outcome));
                 });
             if worker.is_ok() {
@@ -1926,7 +1912,10 @@ pub fn consult(
             // A failed decision call still lets the choice proceed: an invalid or missing label
             // takes the first remaining option, which is the same definite fallback the parser
             // applies to a reply with no usable label (§9.2 / A.6).
-            let reply = answer.as_ref().map(|answer| answer.text.as_str()).unwrap_or("");
+            let reply = answer
+                .as_ref()
+                .map(|answer| answer.text.as_str())
+                .unwrap_or("");
             if let Ok(answer) = &answer {
                 prompt_tokens += answer.prompt_tokens;
                 output_tokens += answer.output_tokens;
@@ -1956,8 +1945,9 @@ pub fn consult(
         if overran(choice_ms, elapsed_ms) {
             let mut record_verdict = verdict.clone();
             record_verdict.abstained = true;
-            record_verdict.abstain_reason =
-                Some(format!("the choice overran its {choice_ms} ms budget after {elapsed_ms} ms"));
+            record_verdict.abstain_reason = Some(format!(
+                "the choice overran its {choice_ms} ms budget after {elapsed_ms} ms"
+            ));
             // The pick and its source are KEPT (review A4): the calls did reach a label, and a record
             // that erased it could not answer "did the agent pick right and run out of time, or did it
             // never pick at all?". `abstained` + the reason are what say this pick was NOT acted on,
@@ -3535,10 +3525,19 @@ mod tests {
     /// The gate is the whole off path: off means no call, no record, nothing to journal.
     #[test]
     fn the_gate_off_makes_no_call_and_returns_no_consultation() {
-        let provider = Arc::new(SideProvider::new(vec![("Memory:", Ok("PREFER A: it loops"))]));
+        let provider = Arc::new(SideProvider::new(vec![(
+            "Memory:",
+            Ok("PREFER A: it loops"),
+        )]));
         let lessons = vec![lesson_saying("l1", "avoid retrying", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
-        let consulted = ask(0, &provider, &choice, &lessons, ReasoningSettings::default());
+        let consulted = ask(
+            0,
+            &provider,
+            &choice,
+            &lessons,
+            ReasoningSettings::default(),
+        );
         assert!(consulted.is_none(), "off must produce nothing at all");
         assert!(
             provider.calls().is_empty(),
@@ -3570,8 +3569,8 @@ mod tests {
         let provider = Arc::new(SideProvider::new(vec![]));
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry")]);
-        let consultation = ask(0, &provider, &choice, &lessons, on())
-            .expect("a record is still produced");
+        let consultation =
+            ask(0, &provider, &choice, &lessons, on()).expect("a record is still produced");
         assert!(provider.calls().is_empty(), "a forced step spends nothing");
         assert_eq!(consultation.verdict.pick.as_deref(), Some("A"));
         assert_eq!(consultation.record.calls.total(), 0);
@@ -3632,8 +3631,11 @@ mod tests {
             raw: "AVOID A: it loops".into(),
             lesson_id: "l1".into(),
         }];
-        let decision =
-            decision_user_text(&choice, &["A".to_string(), "B".to_string()], &[&standing[0]]);
+        let decision = decision_user_text(
+            &choice,
+            &["A".to_string(), "B".to_string()],
+            &[&standing[0]],
+        );
         assert_eq!(
             decision,
             "Map:\n\
@@ -3666,19 +3668,28 @@ mod tests {
         );
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
-        let consultation = ask(3, &provider, &choice, &lessons, on())
-            .expect("the gate is on");
+        let consultation = ask(3, &provider, &choice, &lessons, on()).expect("the gate is on");
 
         let verdict = &consultation.verdict;
         assert_eq!(verdict.directives.len(), 1, "the checked directive stands");
         assert_eq!(verdict.directives[0].label, "A");
-        assert_eq!(verdict.pick.as_deref(), Some("B"), "the model's label is taken");
+        assert_eq!(
+            verdict.pick.as_deref(),
+            Some("B"),
+            "the model's label is taken"
+        );
         assert_eq!(verdict.source, Some(PickSource::DecisionCall));
         assert!(!verdict.fell_back, "a real model label is not a fallback");
         assert!(!verdict.abstained);
 
         let record = &consultation.record;
-        assert_eq!(record.calls, Calls { directive: 1, decision: 1 });
+        assert_eq!(
+            record.calls,
+            Calls {
+                directive: 1,
+                decision: 1
+            }
+        );
         // Both directions, and the decision call reports too: the total is the sum over calls.
         assert_eq!(record.prompt_tokens, 1_800);
         assert_eq!(record.output_tokens, 14);
@@ -3691,13 +3702,19 @@ mod tests {
             .find(|(user, _, _)| user.contains("retry later"))
             .expect("the directive call was made");
         assert_eq!(directive.1, JACK_DIRECTIVE_MAX_TOKENS);
-        assert_eq!(directive.2, CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS));
+        assert_eq!(
+            directive.2,
+            CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS)
+        );
         let decision = calls
             .iter()
             .find(|(user, _, _)| user.starts_with("Map:"))
             .expect("the decision call was made");
         assert_eq!(decision.1, JACK_DECISION_MAX_TOKENS);
-        assert_eq!(decision.2, CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS));
+        assert_eq!(
+            decision.2,
+            CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS)
+        );
     }
 
     /// A2: a **failed** decision call and a **parser fallback** are not the same fact, though both
@@ -3755,8 +3772,7 @@ mod tests {
         ]));
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
-        let consultation = ask(0, &provider, &choice, &lessons, on())
-            .expect("the gate is on");
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
         assert_eq!(
             consultation.verdict.pick.as_deref(),
             Some("A"),
@@ -3772,13 +3788,13 @@ mod tests {
     /// An answered `not relevant` is a spent call with nothing to say — never "unanswered".
     #[test]
     fn a_not_relevant_answer_is_a_spent_call_and_not_unanswered() {
-        let provider = Arc::new(SideProvider::new(vec![
-            ("retry later", Ok("this lesson does not apply")),
-        ]));
+        let provider = Arc::new(SideProvider::new(vec![(
+            "retry later",
+            Ok("this lesson does not apply"),
+        )]));
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
-        let consultation = ask(0, &provider, &choice, &lessons, on())
-            .expect("the gate is on");
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
         assert_eq!(consultation.record.calls.directive, 1, "the call was spent");
         assert!(consultation.verdict.directives.is_empty());
         assert!(
@@ -3800,8 +3816,7 @@ mod tests {
         )]));
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
-        let consultation = ask(0, &provider, &choice, &lessons, on())
-            .expect("the gate is on");
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
         assert_eq!(
             consultation.record.calls.directive, 1,
             "a dispatched call is spent even when it fails"
@@ -3820,7 +3835,10 @@ mod tests {
     /// The overrun abstains, names the overrun, and still journals what it spent (§8.3).
     #[test]
     fn an_overrun_abstains_with_its_reason_and_journals_the_cost() {
-        let provider = Arc::new(SideProvider::new(vec![("retry later", Ok("PREFER A: it loops"))]));
+        let provider = Arc::new(SideProvider::new(vec![(
+            "retry later",
+            Ok("PREFER A: it loops"),
+        )]));
         let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
         let mut choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
         // A zero budget is overrun by any elapsed time, so the arm is reached deterministically.
@@ -3829,8 +3847,7 @@ mod tests {
             directive_ms: 8_000,
             decision_ms: 8_000,
         };
-        let consultation = ask(0, &provider, &choice, &lessons, on())
-            .expect("the gate is on");
+        let consultation = ask(0, &provider, &choice, &lessons, on()).expect("the gate is on");
         assert!(consultation.verdict.abstained, "an overrun abstains");
         let reason = consultation
             .verdict
@@ -3841,7 +3858,10 @@ mod tests {
             reason.contains("overran"),
             "the reason must name the overrun so the abstain share is attributable; got {reason:?}"
         );
-        assert!(consultation.verdict.pick.is_none(), "an abstention picks nothing");
+        assert!(
+            consultation.verdict.pick.is_none(),
+            "an abstention picks nothing"
+        );
         assert!(consultation.record.abstained);
         assert_eq!(
             consultation.record.calls.directive, 1,

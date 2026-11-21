@@ -952,7 +952,11 @@ mod tests {
             .stream_with(request, CallOptions::side("disabled", 3))
             .unwrap();
 
-        let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+        let sent = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the adapter sent a body");
         let body: Value = serde_json::from_str(&sent.body).unwrap();
 
         // The off-switch in THIS wire's honoured form: `thinking: {"type": "disabled"}`.
@@ -970,7 +974,9 @@ mod tests {
             body.get("output_config").is_none(),
             "no effort -> no output_config: {body}"
         );
-        let tools = body["tools"].as_array().expect("`tools` is always an array");
+        let tools = body["tools"]
+            .as_array()
+            .expect("`tools` is always an array");
         assert!(
             tools.is_empty(),
             "the request offered no tools, so the list must stay empty: {body}"
@@ -1029,7 +1035,8 @@ mod tests {
         assert_eq!(
             none_body, plain_body,
             "`CallOptions::NONE` must encode the identical body `stream` encodes"
-        );    }
+        );
+    }
 
     #[test]
     fn text_turn_replays_to_a_text_block() {
