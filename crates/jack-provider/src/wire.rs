@@ -20,7 +20,7 @@ use futures_core::Stream;
 use serde_json::{json, Value};
 
 use crate::event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
-use crate::{EventStream, Provider, ProviderError, Quirks};
+use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks};
 
 /// The Messages endpoint path, as observed (§1).
 pub const MESSAGES_PATH: &str = "/v1/messages?beta=true";
@@ -148,6 +148,21 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> WireRequest {
+    encode_request_with_knobs(base_url, request, thinking, None)
+}
+
+/// The one body builder behind both public encoders: [`encode_request_with_thinking`] plus the
+/// **per-call temperature** a side call states for itself (#640).
+///
+/// Kept private — the two public functions are the whole surface — and `temperature: None` emits
+/// no field at all, which is why every existing caller's body stays byte-for-byte unchanged.
+#[must_use]
+fn encode_request_with_knobs(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+    temperature: Option<f64>,
+) -> WireRequest {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     if let Some(system) = &request.system {
@@ -187,6 +202,12 @@ pub fn encode_request_with_thinking(
     // time. Emitted only when the operator sets `JACK_THINKING`, so the default wire is unchanged.
     if let Some(mode) = thinking {
         body.insert("thinking".into(), json!({ "type": mode }));
+    }
+    // #640: a side call's own temperature, as a JSON NUMBER (`0.3`, never the string `"0.3"`).
+    // `None` emits nothing, so a normal turn — and `CallOptions::NONE` — stays byte-for-byte what
+    // it was. Nothing else rides with it: no tools, effort or output_config is invented here.
+    if let Some(temperature) = temperature {
+        body.insert("temperature".into(), json!(temperature));
     }
 
     let mut headers = vec![
@@ -713,18 +734,36 @@ impl Provider for AnthropicWire {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-        self.start(request, None)
+        self.start(request, None, CallOptions::NONE)
     }
 
     fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
-        self.start(request, Some(attempt))
+        self.start(request, Some(attempt), CallOptions::NONE)
+    }
+
+    /// #640: the side-call path. The per-call `thinking`/`temperature` ride into the encoder
+    /// instead of the session's `JACK_THINKING`, which is the whole point of [`CallOptions`]: a
+    /// directive/decision call is capped at 32/4 output tokens, so reasoning left ON leaves the
+    /// visible text EMPTY and the call fails its purpose. `CallOptions::NONE` encodes exactly what
+    /// [`Self::stream`] encodes.
+    fn stream_with(
+        &self,
+        request: Request,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.start(request, None, options)
     }
 }
 
 impl AnthropicWire {
     /// Encode and send one turn; when `attempt` is set, the transport tags the debug status line
-    /// with it (#292).
-    fn start(&self, request: Request, attempt: Option<u32>) -> Result<EventStream, ProviderError> {
+    /// with it (#292), and `options` supplies the per-call wire knobs (#640).
+    fn start(
+        &self,
+        request: Request,
+        attempt: Option<u32>,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
         // The client-level egress guard on the model/inference path (#102): refuse the denylist
         // with the observed sentence, tagged for the inference call site, before encoding or
         // sending anything. An allowed host falls through to the transport (fetch-otherwise).
@@ -732,7 +771,22 @@ impl AnthropicWire {
         // The Messages wire has no per-token logprobs; rather than silently dropping a
         // requested knob (#206's judge path is OpenAI-only), refuse by name.
         refuse_unmappable(&request)?;
-        let wire = encode_request(&self.base_url, &request);
+        // #640: `CallOptions::NONE` means "no overrides — exactly what the wire would have been
+        // without this type", so it takes the UNCHANGED encoder (which resolves `JACK_THINKING` from
+        // the environment and writes no temperature). That is what makes it byte-identical to
+        // [`Self::stream`] by construction, not by coincidence. A call that states its own knobs
+        // goes through the same body builder with those knobs, so the two cannot drift into
+        // different wire shapes.
+        let wire = if options == CallOptions::NONE {
+            encode_request(&self.base_url, &request)
+        } else {
+            encode_request_with_knobs(
+                &self.base_url,
+                &request,
+                options.thinking,
+                options.temperature(),
+            )
+        };
         let body = match attempt {
             Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
             None => self.transport.send(&wire)?,
@@ -854,6 +908,128 @@ mod tests {
             "the measured thinking-off shape must be what goes on the wire"
         );
     }
+
+    /// A [`Transport`] that records the LAST encoded request instead of sending it, so a test can
+    /// inspect what the adapter would actually put on the wire (#640). The body it hands back is an
+    /// empty stream, which is enough: these tests read the REQUEST, never the reply.
+    struct RecordingTransport(std::sync::Arc<std::sync::Mutex<Option<WireRequest>>>);
+
+    impl Transport for RecordingTransport {
+        fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+            *self.0.lock().unwrap() = Some(request.clone());
+            // An empty body: the decoder yields no frames, which is all an inspection-only test
+            // needs. The type is named because the trait object erases it.
+            Ok(Box::new(Cursor::new(Vec::<u8>::new())))
+        }
+    }
+
+    #[test]
+    fn a_side_call_states_its_own_thinking_and_temperature_and_nothing_more() {
+        // #640 B4: the reasoning agent's side calls are capped at 32/4 output tokens, so thinking
+        // left ON leaves the visible text EMPTY and every call silently fails its purpose. The
+        // options therefore have to reach the WIRE, not just the trait: before this, no real adapter
+        // overrode `stream_with`, so the default dropped them and this test could not pass.
+        let request = Request {
+            model: "m".into(),
+            system: Some("s".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        adapter
+            .stream_with(request, CallOptions::side("disabled", 3))
+            .unwrap();
+
+        let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+
+        // The off-switch in THIS wire's honoured form: `thinking: {"type": "disabled"}`.
+        assert_eq!(body["thinking"], json!({ "type": "disabled" }));
+        // The temperature as a JSON NUMBER, not the string "0.3".
+        assert_eq!(body["temperature"], json!(0.3));
+        assert!(
+            body["temperature"].is_number(),
+            "the wire takes a number, got {}",
+            body["temperature"]
+        );
+        // Nothing else was added: no `tools` (the request offered none), no effort-derived
+        // `output_config`, and no system text the request did not carry.
+        assert!(
+            body.get("output_config").is_none(),
+            "no effort -> no output_config: {body}"
+        );
+        let tools = body["tools"].as_array().expect("`tools` is always an array");
+        assert!(
+            tools.is_empty(),
+            "the request offered no tools, so the list must stay empty: {body}"
+        );
+        // The pre-existing fields are untouched by the addition.
+        assert_eq!(body["max_tokens"], 32);
+        assert_eq!(body["system"], json!([{ "type": "text", "text": "s" }]));
+    }
+
+    #[test]
+    fn no_options_encodes_byte_for_byte_what_stream_encodes() {
+        // The regression guard: `CallOptions::NONE` must be the OLD behaviour exactly, or a caller
+        // that states nothing would start sending a different body than it sent before this type
+        // existed. Asserted as body STRINGS, since a field-by-field comparison would not catch a
+        // reordered or silently-added key.
+        let request = Request {
+            model: "m".into(),
+            system: Some("s".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: Some("high".into()),
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let plain = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let plain_seen = std::sync::Arc::clone(&plain.0);
+        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(plain))
+            .stream(request.clone())
+            .unwrap();
+
+        let with_none = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let none_seen = std::sync::Arc::clone(&with_none.0);
+        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(with_none))
+            .stream_with(request, CallOptions::NONE)
+            .unwrap();
+
+        let plain_body = plain_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`stream` sent a body")
+            .body;
+        let none_body = none_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`stream_with` sent a body")
+            .body;
+        assert_eq!(
+            none_body, plain_body,
+            "`CallOptions::NONE` must encode the identical body `stream` encodes"
+        );    }
 
     #[test]
     fn text_turn_replays_to_a_text_block() {

@@ -66,6 +66,68 @@ pub struct DomainPrompts {
     pub decision: String,
     /// The rewrite call (§9.3): the whole failed attempt in, a JSON lesson array out.
     pub rewrite: String,
+    /// The **user-message frames** the two tested calls are wrapped in (§9.1, §9.2).
+    ///
+    /// A parameter, not a constant, because the frames are part of the wording the scored run used:
+    /// the closing cue is what makes a 4-token reply come back as a letter, and the headings are
+    /// what the model was shown. A domain that spelled them differently would be running a
+    /// different experiment, so the maze supplies its tested strings
+    /// ([`CallFrames::tested`]) rather than inheriting whatever an agent happened to hard-code.
+    pub frames: CallFrames,
+}
+
+/// The headings and closing cues that frame the two user messages (§9.1, §9.2).
+///
+/// One field per literal string the tested frames contain, so reproducing them is filling in a
+/// struct rather than matching an agent's formatting by eye. A **heading** is printed as
+/// `<heading>\n`; a **prefix** as `<prefix> <value>`; a **cue** closes the message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallFrames {
+    /// Directive call: the heading above the option list (`"Options:"`).
+    pub directive_options: String,
+    /// Directive call: the heading above the one lesson (`"Memory:"`).
+    pub directive_memory: String,
+    /// Directive call: the prefix before the lesson's `when` cue (`"When:"`). Printed **only** when
+    /// the cue is non-empty — the tested frame omits the line entirely rather than showing it blank.
+    pub directive_when: String,
+    /// Directive call: the prefix before the lesson's instruction (`"Do:"`).
+    pub directive_do: String,
+    /// Directive call: the closing cue (`"Instruction:"`).
+    pub directive_close: String,
+    /// Decision call: the heading above the code-known state (`"Map:"`). The block under it is the
+    /// producer's own state ([`crate::choice::Choice::known`]) joined by newlines — deliberately
+    /// not the `- fact` bullet form, because the tested state is a multi-line map and a bulleted
+    /// list would not be the same string.
+    pub decision_state: String,
+    /// Decision call: the heading above the remaining options (`"Options:"`).
+    pub decision_options: String,
+    /// Decision call: the heading above the standing directives
+    /// (`"Instructions from your past experience:"`).
+    pub decision_instructions: String,
+    /// Decision call: what that section says when no directive stands (`"(none)"`). Not an
+    /// omission: the tested control arm was exactly this call with `(none)` in it (§8.1 / N1).
+    pub decision_none: String,
+    /// Decision call: the closing cue (`"Your choice (one letter):"`).
+    pub decision_close: String,
+}
+
+impl CallFrames {
+    /// The frames the scored run used — the tested strings (§9.1, §9.2), verbatim.
+    #[must_use]
+    pub fn tested() -> Self {
+        Self {
+            directive_options: "Options:".to_string(),
+            directive_memory: "Memory:".to_string(),
+            directive_when: "When:".to_string(),
+            directive_do: "Do:".to_string(),
+            directive_close: "Instruction:".to_string(),
+            decision_state: "Map:".to_string(),
+            decision_options: "Options:".to_string(),
+            decision_instructions: "Instructions from your past experience:".to_string(),
+            decision_none: "(none)".to_string(),
+            decision_close: "Your choice (one letter):".to_string(),
+        }
+    }
 }
 
 /// How good an attempt's ending was, best first, for trial and adoption (§9.5).
@@ -777,6 +839,10 @@ pub struct Verdict {
     /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
     /// Always `false` when code picked.
     pub fell_back: bool,
+    /// Whether the decision call was made but produced **no usable answer** — it failed, stalled, or
+    /// replied with no label at all (review A2). Kept apart from [`Self::fell_back`], which is also
+    /// set when the model answered and only the parser fell back.
+    pub decision_failed: bool,
     /// Whether the agent stood down. `true` means the choice is handed to today's path unchanged:
     /// nothing removed, nothing emitted (§8.3).
     pub abstained: bool,
@@ -800,6 +866,7 @@ impl Verdict {
             pick: None,
             source: None,
             fell_back: false,
+            decision_failed: false,
             abstained: false,
             abstain_reason: None,
         }
@@ -1092,6 +1159,12 @@ pub struct ChoiceRecord {
     /// Every option removed, with the lesson that removed it.
     pub removed: Vec<Removal>,
     /// The pick, when there was one.
+    ///
+    /// A record that **abstained** can still carry a pick: the calls reached a label and then the
+    /// choice overran its budget, so the pick was never acted on (`abstained` and `abstain_reason`
+    /// say so). Kept rather than erased so a replay can tell "the agent picked right and ran out of
+    /// time" from "the agent never picked at all" (review A4). On an abstained record the `pick` is
+    /// **informational only** — never a decision to replay.
     pub pick: Option<String>,
     /// Who picked (§2.2, M8).
     pub source: Option<PickSource>,
@@ -1101,6 +1174,14 @@ pub struct ChoiceRecord {
     /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
     /// Always `false` when code picked.
     pub fell_back: bool,
+    /// Whether the decision call was **made and produced no usable answer** — it failed, stalled, or
+    /// its reply carried no label (review A2).
+    ///
+    /// Recorded separately from [`Self::fell_back`] because both leave `fell_back: true` on the same
+    /// label: without this, a harness cannot tell "the model answered and the parser fell back" from
+    /// "the call never worked", and would silently take the first remaining option for a worked
+    /// answer. `true` means the unit should be voided, not read.
+    pub decision_failed: bool,
     /// Whether the agent stood down (§8.3).
     pub abstained: bool,
     /// Why it stood down, when it did.
@@ -1108,8 +1189,14 @@ pub struct ChoiceRecord {
     /// The model calls this choice spent, by kind.
     pub calls: Calls,
     /// **Prompt** tokens — the larger half of the cost and the one a single count would hide (§8.1).
+    ///
+    /// A **lower bound** on a choice that overran: a directive call abandoned at its deadline is
+    /// billed by the provider, but nothing arrives to count, so its tokens are absent while
+    /// [`Self::calls`] still counts the request (review A3). Read as exact only when the choice did
+    /// not abandon a call.
     pub prompt_tokens: u64,
-    /// **Output** tokens — the half capped per call at 32 and 4.
+    /// **Output** tokens — the half capped per call at 32 and 4. A lower bound under the same
+    /// abandoned-at-the-deadline condition as [`Self::prompt_tokens`].
     pub output_tokens: u64,
 }
 
@@ -1137,6 +1224,7 @@ impl ChoiceRecord {
             "pick": self.pick,
             "source": self.source.map(PickSource::as_str),
             "fell_back": self.fell_back,
+            "decision_failed": self.decision_failed,
             "abstained": self.abstained,
             "abstain_reason": self.abstain_reason,
             "calls": self.calls.to_value(),
@@ -1206,6 +1294,10 @@ impl ChoiceRecord {
             pick: opt_str(v, "pick"),
             source,
             fell_back: v.get("fell_back").and_then(Value::as_bool).unwrap_or(false),
+            decision_failed: v
+                .get("decision_failed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             abstained: v.get("abstained").and_then(Value::as_bool).unwrap_or(false),
             abstain_reason: opt_str(v, "abstain_reason"),
             calls,
@@ -1368,6 +1460,7 @@ mod tests {
                 directive: "DIRECTIVE".to_string(),
                 decision: "DECISION".to_string(),
                 rewrite: "REWRITE".to_string(),
+                frames: CallFrames::tested(),
             },
             match_text: "an option leads ".to_string(),
             outcome_rank: vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
@@ -1639,6 +1732,7 @@ mod tests {
             pick: Some("A".to_string()),
             source: Some(PickSource::Code(CodePick::OnlyOption)),
             fell_back: false,
+            decision_failed: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),
@@ -1726,6 +1820,7 @@ mod tests {
             pick: Some("B".to_string()),
             source: Some(PickSource::DecisionCall),
             fell_back: true,
+            decision_failed: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls {
@@ -1760,6 +1855,7 @@ mod tests {
             pick: Option::None,
             source: Option::None,
             fell_back: false,
+            decision_failed: false,
             abstained: true,
             abstain_reason: Some("overran the choice budget".to_string()),
             calls: Calls::default(),
@@ -1790,6 +1886,7 @@ mod tests {
             pick: Option::None,
             source: Option::None,
             fell_back: false,
+            decision_failed: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),

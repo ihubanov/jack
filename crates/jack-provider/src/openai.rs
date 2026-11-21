@@ -44,7 +44,7 @@ use crate::event::{
     TopLogprob,
 };
 use crate::wire::{Transport, WireRequest};
-use crate::{EventStream, Provider, ProviderError, Quirks};
+use crate::{CallOptions, EventStream, Provider, ProviderError, Quirks};
 
 /// The Chat Completions endpoint path, as observed (README; every `.request.json`).
 pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
@@ -140,6 +140,20 @@ pub fn encode_request_with_thinking(
     request: &Request,
     thinking: Option<&str>,
 ) -> Result<WireRequest, ProviderError> {
+    encode_request_with_knobs(base_url, request, thinking, None)
+}
+
+/// The one body builder behind both public encoders: [`encode_request_with_thinking`] plus the
+/// **per-call temperature** a side call states for itself (#640).
+///
+/// Kept private — the two public functions are the whole surface — and `temperature: None` emits
+/// no field at all, which is why every existing caller's body stays byte-for-byte unchanged.
+fn encode_request_with_knobs(
+    base_url: &str,
+    request: &Request,
+    thinking: Option<&str>,
+    temperature: Option<f64>,
+) -> Result<WireRequest, ProviderError> {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
     body.insert("messages".into(), Value::Array(encode_messages(request)?));
@@ -176,6 +190,12 @@ pub fn encode_request_with_thinking(
             "chat_template_kwargs".into(),
             json!({ "enable_thinking": false }),
         );
+    }
+    // #640: a side call's own temperature, as a JSON NUMBER (`0.3`, never the string `"0.3"`).
+    // `None` emits nothing, so a normal turn — and `CallOptions::NONE` — stays byte-for-byte what
+    // it was. Nothing else rides with it: no tools, effort or output_config is invented here.
+    if let Some(temperature) = temperature {
+        body.insert("temperature".into(), json!(temperature));
     }
 
     let mut headers = vec![
@@ -875,22 +895,55 @@ impl Provider for OpenAiCompat {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-        self.start(request, None)
+        self.start(request, None, CallOptions::NONE)
     }
 
     fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
-        self.start(request, Some(attempt))
+        self.start(request, Some(attempt), CallOptions::NONE)
+    }
+
+    /// #640: the side-call path. The per-call `thinking`/`temperature` ride into the encoder
+    /// instead of the session's `JACK_THINKING`, which is the whole point of [`CallOptions`]: a
+    /// directive/decision call is capped at 32/4 output tokens, so reasoning left ON leaves the
+    /// visible text EMPTY and the call fails its purpose. `CallOptions::NONE` encodes exactly what
+    /// [`Self::stream`] encodes.
+    fn stream_with(
+        &self,
+        request: Request,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
+        self.start(request, None, options)
     }
 }
 
 impl OpenAiCompat {
     /// Encode and send one turn; when `attempt` is set, the transport tags the debug status line
-    /// with it (#292).
-    fn start(&self, request: Request, attempt: Option<u32>) -> Result<EventStream, ProviderError> {
+    /// with it (#292), and `options` supplies the per-call wire knobs (#640).
+    fn start(
+        &self,
+        request: Request,
+        attempt: Option<u32>,
+        options: CallOptions,
+    ) -> Result<EventStream, ProviderError> {
         // Same client-level egress guard as the Messages path (#102): refuse a denylisted host
         // before encoding or sending, tagged for the inference call site.
         crate::egress::check_inference(&self.base_url)?;
-        let wire = encode_request(&self.base_url, &request)?;
+        // #640: `CallOptions::NONE` means "no overrides — exactly what the wire would have been
+        // without this type", so it takes the UNCHANGED encoder (which resolves `JACK_THINKING` from
+        // the environment and writes no temperature). That is what makes it byte-identical to
+        // [`Self::stream`] by construction, not by coincidence. A call that states its own knobs
+        // goes through the same body builder with those knobs, so the two cannot drift into
+        // different wire shapes.
+        let wire = if options == CallOptions::NONE {
+            encode_request(&self.base_url, &request)?
+        } else {
+            encode_request_with_knobs(
+                &self.base_url,
+                &request,
+                options.thinking,
+                options.temperature(),
+            )?
+        };
         let body = match attempt {
             Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
             None => self.transport.send(&wire)?,
@@ -1247,6 +1300,140 @@ mod tests {
             body["chat_template_kwargs"],
             json!({ "enable_thinking": false }),
             "a typo must turn reasoning OFF, not leave it on silently"
+        );
+    }
+
+    /// A [`Transport`] that records the LAST encoded request instead of sending it, so a test can
+    /// inspect what the adapter would actually put on the wire (#640). The body it hands back is an
+    /// empty stream, which is enough: these tests read the REQUEST, never the reply.
+    struct RecordingTransport(std::sync::Arc<std::sync::Mutex<Option<WireRequest>>>);
+
+    impl Transport for RecordingTransport {
+        fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+            *self.0.lock().unwrap() = Some(request.clone());
+            // An empty body: the decoder yields no frames, which is all an inspection-only test
+            // needs. The type is named because the trait object erases it.
+            Ok(Box::new(Cursor::new(Vec::<u8>::new())))
+        }
+    }
+
+    #[test]
+    fn a_side_call_states_its_own_thinking_and_temperature_and_nothing_more() {
+        // #640 B4: the reasoning agent's side calls are capped at 32/4 output tokens, so thinking
+        // left ON leaves the visible text EMPTY and every call silently fails its purpose. The
+        // options therefore have to reach the WIRE, not just the trait: before this, no real adapter
+        // overrode `stream_with`, so the default dropped them and this test could not pass.
+        let request = Request {
+            model: "local-model".into(),
+            system: Some("be brief".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let seen = std::sync::Arc::clone(&recorded.0);
+        let adapter = OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(recorded));
+        adapter
+            .stream_with(request, CallOptions::side("disabled", 3))
+            .unwrap();
+
+        let sent = seen.lock().unwrap().clone().expect("the adapter sent a body");
+        let body: Value = serde_json::from_str(&sent.body).unwrap();
+
+        // The off-switch in THIS wire's honoured form: a TOP-LEVEL
+        // `chat_template_kwargs: {"enable_thinking": false}` — not `reasoning_effort`.
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({ "enable_thinking": false })
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "reasoning_effort is not the measured lever and must not be invented: {body}"
+        );
+        // The temperature as a JSON NUMBER, not the string "0.3".
+        assert_eq!(body["temperature"], json!(0.3));
+        assert!(
+            body["temperature"].is_number(),
+            "the wire takes a number, got {}",
+            body["temperature"]
+        );
+        // Nothing else was added: no `tools`/`tool_choice` (the request offered none), no
+        // effort-derived field, and no system message the request did not carry.
+        assert!(
+            body.get("tools").is_none(),
+            "the request offered no tools, so none may be invented: {body}"
+        );
+        assert!(
+            body.get("tool_choice").is_none(),
+            "tool_choice rides only with tools: {body}"
+        );
+        // The pre-existing fields are untouched by the addition.
+        assert_eq!(body["max_tokens"], 32);
+        assert_eq!(
+            body["messages"][0],
+            json!({ "role": "system", "content": "be brief" })
+        );
+        assert_eq!(body["messages"][1], json!({ "role": "user", "content": "hi" }));
+    }
+
+    #[test]
+    fn no_options_encodes_byte_for_byte_what_stream_encodes() {
+        // The regression guard: `CallOptions::NONE` must be the OLD behaviour exactly, or a caller
+        // that states nothing would start sending a different body than it sent before this type
+        // existed. Asserted as body STRINGS, since a field-by-field comparison would not catch a
+        // reordered or silently-added key.
+        let request = Request {
+            model: "local-model".into(),
+            system: Some("be brief".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            stream: true,
+            effort: Some("high".into()),
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let plain = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let plain_seen = std::sync::Arc::clone(&plain.0);
+        OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(plain))
+            .stream(request.clone())
+            .unwrap();
+
+        let with_none = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let none_seen = std::sync::Arc::clone(&with_none.0);
+        OpenAiCompat::with_transport("http://127.0.0.1:8789", Box::new(with_none))
+            .stream_with(request, CallOptions::NONE)
+            .unwrap();
+
+        let plain_body = plain_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`stream` sent a body")
+            .body;
+        let none_body = none_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("`stream_with` sent a body")
+            .body;
+        assert_eq!(
+            none_body, plain_body,
+            "`CallOptions::NONE` must encode the identical body `stream` encodes"
         );
     }
 

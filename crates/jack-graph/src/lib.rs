@@ -1163,6 +1163,7 @@ mod tests {
             pick: Some("A".to_string()),
             source: Some(PickSource::DecisionCall),
             fell_back: false,
+            decision_failed: false,
             abstained: false,
             abstain_reason: None,
             calls: Calls {
