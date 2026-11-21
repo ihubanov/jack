@@ -3522,7 +3522,7 @@ impl Agent {
             // a later ending unverified for an earlier turn's reason. Declaring it here rather than
             // above the loop is also what keeps it from being a dead store (`unused_assignments`).
             let mut code_unjudged: Option<String> = None;
-            // #663: a spent-budget ending OWED by the stop gate, held back so A.4 (below) runs
+            // #654: a spent-budget ending OWED by the stop gate, held back so A.4 (below) runs
             // first. Declared per model call for the same reason as `code_unjudged`: the debt
             // belongs to THIS turn's gate decision, so a turn that continues without it cannot
             // carry it into the next one.
@@ -4801,7 +4801,7 @@ impl Agent {
                 // authority instead. Both are refusals; neither is a pass. They differ in WHICH
                 // cause ended the run, which is the fact a per-trial record has to count.
                 //
-                // #663 (#645): the ending is unchanged, but this is NOT where it is emitted.
+                // #654 (#645): the ending is unchanged, but this is NOT where it is emitted.
                 // Deferring it past the A.4 block below is the whole fix. A.4 sits after this
                 // `stop_verify` arm, and in the shape every benchmark container has — no judge
                 // reachable — this branch is reached on the very next turn, so returning here ended
@@ -4894,7 +4894,7 @@ impl Agent {
                     continue;
                 }
             }
-            // #663 (#645): settle the debt the stop gate left above. This point is after A.4's
+            // #654 (#645): settle the debt the stop gate left above. This point is after A.4's
             // block, so an unproved goal with budget remaining has already been given its bounded
             // continuation (`continue` never reaches here); what lands here is the case where A.4
             // had nothing left to ask — the goal proved out, a hand-off turn, a live child, not
@@ -14005,15 +14005,15 @@ mod tests {
         );
     }
 
-    /// #663 (#645): with **no judge armed** the fix set must not end a run sooner than it did
+    /// #654 (#645): with **no judge armed** the fix set must not end a run sooner than it did
     /// before it. `stop_verify` is asked first, and a spent refusal budget used to RETURN its
     /// ending inline — above A.4 — so a run whose goal was merely unproved ended on its second
     /// turn without #650 ever asking whether the end-state had been reached. Every benchmark
     /// container is that shape (no judge reachable), which is why the ab645 arms stopped about ten
-    /// turns early. The ending is unchanged by #663; only its emission point moved, past A.4.
+    /// turns early. The ending is unchanged by #654; only its emission point moved, past A.4.
     ///
     /// The invariant under test: an unproved goal with budget remaining CONTINUES, whatever ended
-    /// the gate's refusal budget. Note the ending this row reaches on the pre-#663 ordering is
+    /// the gate's refusal budget. Note the ending this row reaches on the pre-#654 ordering is
     /// `BudgetExhausted`, not `JudgeUnreachable`: the task names `report.html`, so rung 1 refuses
     /// before rung 4 is ever asked (`unexercised_end_state` returns `judge_unreachable: false`).
     /// The deferral therefore has to cover the spent-budget ending in general, not one branch.
@@ -14087,7 +14087,7 @@ mod tests {
             nudges,
             crate::narration::MAX_CONTINUATIONS as usize,
             "A.4 must get to ask with no judge armed: a spent gate refusal may not end the run \
-             before it has. Zero nudges IS the pre-#663 regression — the gate's ending returned \
+             before it has. Zero nudges IS the pre-#654 regression — the gate's ending returned \
              inline, above the A.4 block."
         );
         assert!(
@@ -14107,12 +14107,12 @@ mod tests {
         );
         assert!(!result.verified, "a refused run is never recorded verified");
         witness(
-            "WITNESS #663 judge=unarmed gate=armed nudges=max outcome=budget-exhausted \
+            "WITNESS #654 judge=unarmed gate=armed nudges=max outcome=budget-exhausted \
              ends-early=no",
         );
     }
 
-    /// #663 (#645), the other half: `judge_unreachable` must STILL be the ending when A.4 has
+    /// #654 (#645), the other half: `judge_unreachable` must STILL be the ending when A.4 has
     /// nothing to ask. The deferral is not a reprieve — a run whose task names no end-state has no
     /// continuation A.4 could demand, so the gate's debt settles on the same turn it did before,
     /// with the same name. Without this row the ordering fix could be "A.4 always wins", which
@@ -14195,7 +14195,7 @@ mod tests {
         );
         assert!(!result.verified);
         witness(
-            "WITNESS #663 judge=unarmed gate=armed a4=nothing-to-ask outcome=judge-unreachable",
+            "WITNESS #654 judge=unarmed gate=armed a4=nothing-to-ask outcome=judge-unreachable",
         );
     }
 
