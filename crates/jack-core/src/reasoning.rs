@@ -43,9 +43,11 @@
 //!   per option per choice needs and what lets a failure abstain **with its reason** instead of
 //!   ranking a zero. Exact vector identity with the scored run is not attainable; the reproduction's
 //!   pass bar judges that, and the embedded text stays a stated difference ([`TokenOverlap`]).
-//! - **N — a cost tie-break in the outcome rank.** [`attempt_order`] compares by class and then by
-//!   fewer steps, because [`Outcome`] carries no cost. A completed candidate that took more steps
-//!   than the incumbent is worse and is not adopted.
+//! - **N — a cost tie-break in the outcome rank.** [`attempt_order`] compares by class, and by fewer
+//!   steps **only inside the `completed` class**, because [`Outcome`] carries no cost. A completed
+//!   candidate that took more steps than the incumbent is worse and is not adopted; two `stuck` (or
+//!   two `out-of-budget`) runs are a tie whatever their step counts, because finishing sooner is not
+//!   the same as doing better.
 
 use jack_graph::choice::{
     Adoptions, Bounds, ChoiceBound, ChoiceOption, CodePick, Decides, Directive, DirectiveVerb,
@@ -405,9 +407,13 @@ pub fn prefilter(options: &[ChoiceOption], lessons: &[Lesson]) -> Prefilter {
 ///
 /// # Errors
 ///
-/// The similarity failed to rank (item L). The string is the abstain reason — the caller turns it
-/// into [`abstain`] rather than into an empty selection, because "the embedding call timed out" and
-/// "no lesson matched" must not read the same in a run's abstain share.
+/// The similarity failed to rank (item L), **or answered something that is not a ranking**: a
+/// duplicated index, an index outside `lessons`, or a non-finite score. Both are the same kind of
+/// failure — the caller cannot select from that answer — so both abstain with the reason rather
+/// than selecting from a set the caller had to guess at. The distinction matters: silently dropping
+/// a bad pair (the first version's `filter_map`) would shrink an option's candidate list without a
+/// word, which reads in the trace as "fewer lessons matched" when the truth is "the ranking was
+/// malformed".
 pub fn select(
     domain: &DomainSpec,
     options: &[ChoiceOption],
@@ -425,13 +431,36 @@ pub fn select(
     for option in options {
         let query = format!("{}{}", domain.match_text, option.match_text);
         let scored = similarity.rank(&query, lessons)?;
-        // `rank` answers positions in `lessons`, while the eligibility filter chose a subset, so
-        // the lookup goes through the original slice rather than assuming the two line up.
-        let mut ranked: Vec<(&Lesson, f32)> = scored
-            .into_iter()
-            .filter_map(|(index, score)| lessons.get(index).map(|lesson| (lesson, score)))
-            .filter(|(lesson, _)| lesson.eligible(options))
-            .collect();
+        let mut ranked: Vec<(&Lesson, f32)> = Vec::with_capacity(scored.len());
+        for (seen_index, (index, score)) in scored.iter().enumerate() {
+            // A ranking is `(position in lessons, score)`. Anything else is not a ranking the
+            // selector can use, and each way it can be wrong is named below rather than dropped.
+            if scored[..seen_index]
+                .iter()
+                .any(|(earlier, _)| earlier == index)
+            {
+                return Err(format!(
+                    "similarity ranked lesson index {index} more than once"
+                ));
+            }
+            let Some(lesson) = lessons.get(*index) else {
+                return Err(format!(
+                    "similarity ranked lesson index {index}, but only {} lessons were given",
+                    lessons.len()
+                ));
+            };
+            if !score.is_finite() {
+                return Err(format!(
+                    "similarity scored lesson {} as {score}, which is not a number",
+                    lesson.id
+                ));
+            }
+            // The eligibility filter chose a subset, so the lookup goes through the original slice
+            // rather than assuming the two line up.
+            if lesson.eligible(options) {
+                ranked.push((lesson, *score));
+            }
+        }
         // Deterministic tie order: higher similarity, then stored rank, then id — so the selection
         // never depends on hash or insertion order.
         ranked.sort_by(|a, b| {
@@ -469,27 +498,62 @@ pub fn select(
 /// wording puts a lesson about the first option in. Without this step, making the calls concurrent
 /// silently reorders every directive list in the trace.
 ///
-/// `answers` is `(lesson_id, parsed)` in **completion** order; the result is one [`Proposal`] per
-/// answering lesson, ordered by `selected`. A lesson the provider answered "not relevant" for issues
-/// nothing, so it contributes no proposal — the call was still spent, and the caller counts it as a
-/// directive call that produced no directive.
-#[must_use]
+/// `answers` is `(lesson_id, parsed)` in **completion** order. The result is the proposals ordered by
+/// `selected`, paired with the **selected lesson ids that got no answer at all**.
+///
+/// The two absences are deliberately not merged, because they are different facts about the run:
+/// a lesson the provider answered `not relevant` for was **asked and declined** — the call was spent
+/// and it counts as a directive call that produced no directive; a lesson with no entry in `answers`
+/// at all was **never answered**, which is a failed or dropped call. Counting them together would
+/// read a provider outage as a lesson that had nothing to say, and the directive-call counter would
+/// overstate how many calls the provider actually served.
+///
+/// # Errors
+///
+/// Two answers for one lesson id. The caller cannot join that deterministically — either answer could
+/// be the one the provider meant — so it is refused rather than resolved by taking the first, which
+/// would silently discard an answer and make the trace disagree with the calls that were made.
 pub fn proposals_in_selection_order(
     lessons: &[Lesson],
     selected: &[MatchedLesson],
     answers: &[(String, ParsedDirective)],
-) -> Vec<Proposal> {
+) -> Result<(Vec<Proposal>, Vec<String>), String> {
     let mut proposals = Vec::new();
+    let mut unanswered = Vec::new();
+    // Duplicates are detected in `answers` itself, not in the join: the loop below walks `selected`
+    // and takes the first match, so a second answer for one lesson would never be looked at again —
+    // the check has to see the answers, not the joins.
+    let mut seen_answer: Vec<&String> = Vec::new();
+    for (lesson_id, _) in answers {
+        if seen_answer
+            .iter()
+            .any(|earlier| *earlier == lesson_id)
+        {
+            return Err(format!(
+                "two answers for lesson {lesson_id}, which one call cannot produce"
+            ));
+        }
+        seen_answer.push(lesson_id);
+    }
     for matched in selected {
-        let Some(ParsedDirective::Instruction {
+        let Some(parsed) = answers
+            .iter()
+            .find(|(lesson_id, _)| lesson_id == &matched.lesson_id)
+            .map(|(_, parsed)| parsed)
+        else {
+            // No answer for a lesson that WAS asked: a dropped or failed call.
+            unanswered.push(matched.lesson_id.clone());
+            continue;
+        };
+
+        // A `not relevant` answer is a spent call with nothing to say; it issues no proposal and it
+        // is NOT unanswered.
+        let ParsedDirective::Instruction {
             verb,
             label,
             reason,
             raw,
-        }) = answers
-            .iter()
-            .find(|(lesson_id, _)| lesson_id == &matched.lesson_id)
-            .map(|(_, parsed)| parsed)
+        } = parsed
         else {
             continue;
         };
@@ -509,16 +573,22 @@ pub fn proposals_in_selection_order(
             },
         });
     }
-    proposals
+    Ok((proposals, unanswered))
 }
 
-/// Order two finished attempts for adoption (§9.5, review item N): by **outcome class first, then by
-/// fewer steps**.
+/// Order two finished attempts for adoption (§9.5, review item N): by **outcome class first, and by
+/// fewer steps only inside the `completed` class**.
 ///
-/// [`Outcome`] carries no cost, so the class alone is not enough. A `completed` candidate that took
-/// more steps than the incumbent is *worse*, and adopting it would let a rewrite win by finishing
-/// later — the v4 failure (29/30 fell to 23/30) in one line. `cost` is the step count the caller
-/// measured, the one number two attempts can be compared on without changing the substrate's type.
+/// [`Outcome`] carries no cost, so the class alone is not enough — but the tested rule does not make
+/// steps a tie-break in every class. §9.5 ranks `completed (fewer steps better) > out of budget >
+/// stuck`, and the parenthesised cost rule belongs to `completed` **alone**: a cheaper `stuck` run
+/// did not do better than a dearer one, it just gave up sooner, and treating it as the better attempt
+/// would adopt a set because it failed faster. So `Stuck@40` and `Stuck@55` are [`Ordering::Equal`],
+/// and because a tie adopts, the incumbent stands on evidence rather than on step count.
+///
+/// The cost comparison exists at all because the v4 failure (29/30 fell to 23/30) was a `completed`
+/// candidate adopted despite taking more steps than the incumbent: within `completed`, finishing
+/// later is worse.
 ///
 /// Returns [`Ordering::Greater`] when `a` is the better attempt. An outcome absent from `rank` ranks
 /// below every outcome in it, so a domain that grows an outcome and forgets to rank it is treated as
@@ -530,9 +600,19 @@ pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> 
             .position(|candidate| *candidate == outcome)
             .unwrap_or(rank.len())
     };
-    // A **lower** position in `rank` is the better class, and fewer steps is better, so both
-    // comparisons are reversed to express "Greater means a is the better attempt".
-    class(b.0).cmp(&class(a.0)).then(b.1.cmp(&a.1))
+    // A **lower** position in `rank` is the better class, so the comparison is reversed to express
+    // "Greater means a is the better attempt".
+    let by_class = class(b.0).cmp(&class(a.0));
+    if by_class != Ordering::Equal {
+        return by_class;
+    }
+    // Same class. Steps decide **only** among completed attempts (see the note above); every other
+    // class is a tie, and a tie adopts the incumbent (§9.5).
+    if a.0 == Outcome::Completed && b.0 == Outcome::Completed {
+        // Fewer steps is better, so reversed again.
+        return b.1.cmp(&a.1);
+    }
+    Ordering::Equal
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1979,6 +2059,76 @@ mod tests {
         assert_eq!(verdict.pick, None, "an abstention decides nothing");
     }
 
+    /// A ranking that is not a ranking — a duplicated index — must be refused, not silently
+    /// de-duplicated. Dropping the second pair would shrink an option's candidate list with no
+    /// trace, which reads as "fewer lessons matched" when the truth is "the ranking was malformed".
+    #[test]
+    fn a_duplicated_index_is_refused_not_dropped() {
+        struct Duplicates;
+        impl Similarity for Duplicates {
+            fn rank(&self, _query: &str, _lessons: &[Lesson]) -> Result<Vec<(usize, f32)>, String> {
+                Ok(vec![(0, 1.0), (0, 0.5)])
+            }
+        }
+        let options = vec![alternative("A", "retry")];
+        let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
+        let refused = select(&test_domain(), &options, &lessons, &Duplicates);
+        assert!(
+            refused.is_err(),
+            "a duplicated index is not a ranking: {refused:?}"
+        );
+        // And the reason names the duplication, so the abstain trace says what was wrong.
+        let reason = refused.unwrap_err();
+        assert!(
+            reason.contains("more than once"),
+            "the reason must say what was malformed: {reason}"
+        );
+    }
+
+    /// An index outside `lessons` is refused for the same reason: the pair cannot be resolved to a
+    /// lesson, so silently skipping it would look like a lesson that did not match.
+    #[test]
+    fn an_out_of_range_index_is_refused() {
+        struct OutOfRange;
+        impl Similarity for OutOfRange {
+            fn rank(&self, _query: &str, _lessons: &[Lesson]) -> Result<Vec<(usize, f32)>, String> {
+                Ok(vec![(0, 1.0), (7, 0.9)])
+            }
+        }
+        let options = vec![alternative("A", "retry")];
+        let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
+        let refused = select(&test_domain(), &options, &lessons, &OutOfRange);
+        assert!(
+            refused.is_err(),
+            "index 7 does not exist among one lesson: {refused:?}"
+        );
+    }
+
+    /// A non-finite score (a NaN from a zero vector, or an infinity) is refused: it cannot be sorted
+    /// against the others, and `partial_cmp` would silently order it as equal to everything.
+    #[test]
+    fn a_non_finite_score_is_refused() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            struct NonFinite(f32);
+            impl Similarity for NonFinite {
+                fn rank(
+                    &self,
+                    _query: &str,
+                    lessons: &[Lesson],
+                ) -> Result<Vec<(usize, f32)>, String> {
+                    Ok(lessons.iter().enumerate().map(|(i, _)| (i, self.0)).collect())
+                }
+            }
+            let options = vec![alternative("A", "retry")];
+            let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
+            let refused = select(&test_domain(), &options, &lessons, &NonFinite(bad));
+            assert!(
+                refused.is_err(),
+                "{bad} is not a score the selector can order: {refused:?}"
+            );
+        }
+    }
+
     /// Item D: the directive list follows **selection** order, not completion order. The calls run
     /// concurrently, so the provider answers them in an arbitrary order; the directive list must not.
     #[test]
@@ -2020,7 +2170,8 @@ mod tests {
                 },
             ),
         ];
-        let proposals = proposals_in_selection_order(&lessons, &selected, &answers);
+        let (proposals, unanswered) = proposals_in_selection_order(&lessons, &selected, &answers)
+            .expect("one answer per lesson is a valid join");
         let ids: Vec<_> = proposals.iter().map(|p| p.lesson.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -2030,10 +2181,15 @@ mod tests {
         assert_eq!(proposals[0].directive.label, "A");
         // The join is by lesson id, so the body comes from the live set.
         assert_eq!(proposals[1].lesson.instruction, "avoid narrow");
+        assert!(
+            unanswered.is_empty(),
+            "every selected lesson was answered: {unanswered:?}"
+        );
     }
 
     /// A lesson the provider answered "not relevant" for issues no proposal — the call was spent, and
-    /// the caller counts it, but it adds nothing to the directive list.
+    /// the caller counts it, but it adds nothing to the directive list. Crucially it is **not**
+    /// unanswered: the provider answered.
     #[test]
     fn a_not_relevant_answer_contributes_no_proposal() {
         let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
@@ -2043,12 +2199,79 @@ mod tests {
             stored_rank: 0,
         }];
         let answers = vec![("l".to_string(), ParsedDirective::NotRelevant)];
-        assert!(proposals_in_selection_order(&lessons, &selected, &answers).is_empty());
+        let (proposals, unanswered) = proposals_in_selection_order(&lessons, &selected, &answers)
+            .expect("one answer per lesson is a valid join");
+        assert!(proposals.is_empty());
+        assert!(
+            unanswered.is_empty(),
+            "`not relevant` was an answer; it must not be counted as a missing call"
+        );
     }
 
-    /// Item N: outcomes rank by **class, then by fewer steps**. A completed candidate that took more
-    /// steps than the incumbent is worse, so the incumbent stands — the v4 failure (adopting a
-    /// rewrite that only finished later) in one assertion.
+    /// A selected lesson with no answer at all is a **failed or dropped call**, and it is reported
+    /// separately from `not relevant` so the directive-call counter cannot overstate what the
+    /// provider served.
+    #[test]
+    fn a_selected_lesson_with_no_answer_is_reported_apart_from_not_relevant() {
+        let lessons = vec![
+            scored_lesson("asked", "retry one", "retry", 0),
+            scored_lesson("dropped", "narrow one", "narrow", 1),
+        ];
+        let selected = vec![
+            MatchedLesson {
+                lesson_id: "asked".into(),
+                similarity: 1.0,
+                stored_rank: 0,
+            },
+            MatchedLesson {
+                lesson_id: "dropped".into(),
+                similarity: 0.9,
+                stored_rank: 1,
+            },
+        ];
+        // Only the first was answered — and with `not relevant`. The second never answered.
+        let answers = vec![("asked".to_string(), ParsedDirective::NotRelevant)];
+        let (proposals, unanswered) = proposals_in_selection_order(&lessons, &selected, &answers)
+            .expect("duplicate ids are the only error");
+        assert!(proposals.is_empty());
+        assert_eq!(
+            unanswered,
+            ["dropped"],
+            "the unanswered lesson is named, and the `not relevant` one is not"
+        );
+    }
+
+    /// Two answers for one lesson cannot be joined deterministically, so they are refused rather
+    /// than resolved by keeping the first — which would discard an answer the provider gave.
+    #[test]
+    fn two_answers_for_one_lesson_are_refused() {
+        let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
+        let selected = vec![MatchedLesson {
+            lesson_id: "l".into(),
+            similarity: 1.0,
+            stored_rank: 0,
+        }];
+        let answers = vec![
+            (
+                "l".to_string(),
+                ParsedDirective::Instruction {
+                    verb: DirectiveVerb::Prefer,
+                    label: "A".into(),
+                    reason: "it is cheap".into(),
+                    raw: "PREFER A: it is cheap".into(),
+                },
+            ),
+            ("l".to_string(), ParsedDirective::NotRelevant),
+        ];
+        let refused = proposals_in_selection_order(&lessons, &selected, &answers);
+        assert!(
+            refused.is_err(),
+            "two answers for one lesson must be an error, not a silent first-wins: {refused:?}"
+        );
+    }
+
+    /// Item N: outcomes rank by **class**, and by fewer steps **only inside `completed`**. A cheaper
+    /// `stuck` run did not do better than a dearer one — it gave up sooner — so it must not win.
     #[test]
     fn the_outcome_rank_breaks_ties_on_cost() {
         let spec = jack_domain_spec("ladder", &["retry"], "recovery");
@@ -2073,6 +2296,27 @@ mod tests {
             attempt_order((Outcome::Completed, 12), (Outcome::Completed, 12), rank),
             Ordering::Equal,
             "equal outcome and equal cost is a tie — and a tie adopts (§9.5)"
+        );
+        // The cost rule does NOT reach the other classes: two stuck runs are a tie whatever their
+        // step counts, and a tie adopts the incumbent. Making the cheaper one "better" would adopt
+        // a set because it failed sooner (§9.5 ranks `completed (fewer steps better) > out of
+        // budget > stuck` — the parenthesised rule belongs to `completed` alone).
+        assert_eq!(
+            attempt_order((Outcome::Stuck, 40), (Outcome::Stuck, 55), rank),
+            Ordering::Equal,
+            "steps do not rank one stuck run above another"
+        );
+        assert_eq!(
+            attempt_order((Outcome::OutOfBudget, 40), (Outcome::OutOfBudget, 55), rank),
+            Ordering::Equal,
+            "steps do not rank one out-of-budget run above another"
+        );
+        // The same holds for a Jack-only tier, where the absence of a cost rule is equally load
+        // bearing: a stalled-out run is a wall, not a better or worse attempt.
+        assert_eq!(
+            attempt_order((Outcome::StalledOut, 12), (Outcome::StalledOut, 90), rank),
+            Ordering::Equal,
+            "steps do not rank one stalled-out run above another"
         );
         // An outcome the domain forgot to rank is treated as WORST, not best.
         assert_eq!(
