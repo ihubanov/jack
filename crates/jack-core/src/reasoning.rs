@@ -48,7 +48,6 @@
 //!   completed candidate that took more steps than the incumbent is *worse* and is not adopted.
 //!   [`Outcome`] carries no cost, so the adoption half must compare steps separately.
 
-
 use jack_graph::choice::{
     Adoptions, Bounds, ChoiceBound, ChoiceOption, CodePick, Decides, Directive, DirectiveVerb,
     DomainPrompts, DomainSpec, DropCheck, DroppedDirective, LatencyBound, MatchedLesson, Outcome,
@@ -971,9 +970,10 @@ pub fn structural_violations(prompts: &DomainPrompts, kinds: &[&str]) -> Vec<Pro
     // kind*, so detection looks for the kind word in a framing that predicates something of it.
     let directive_lower = prompts.directive.to_lowercase();
     let decision_lower = prompts.decision.to_lowercase();
-    if kinds.iter().any(|kind| {
-        states_a_kind(&directive_lower, kind) || states_a_kind(&decision_lower, kind)
-    }) {
+    if kinds
+        .iter()
+        .any(|kind| states_a_kind(&directive_lower, kind) || states_a_kind(&decision_lower, kind))
+    {
         defects.push(PromptDefect::KindHint);
     }
     defects
@@ -985,8 +985,15 @@ pub fn structural_violations(prompts: &DomainPrompts, kinds: &[&str]) -> Vec<Pro
 /// (`retry is not the goal`), or naming it in an instruction to prefer, avoid, choose or pick.
 /// Deliberately not a bare-word match — see the call site for what that broke.
 const KIND_STATEMENT_FRAMES: [&str; 9] = [
-    "{k} is", "{k} are", "{k} was", "prefer {k}", "avoid {k}", "choose {k}", "pick {k}",
-    "kind {k}", "{k} kind",
+    "{k} is",
+    "{k} are",
+    "{k} was",
+    "prefer {k}",
+    "avoid {k}",
+    "choose {k}",
+    "pick {k}",
+    "kind {k}",
+    "{k} kind",
 ];
 
 /// Whether `prompt_lower` states something about `kind`.
@@ -1651,9 +1658,7 @@ mod tests {
         fn new(rows: &[(&str, &str, f32)]) -> Self {
             Self(
                 rows.iter()
-                    .map(|(marker, cue, score)| {
-                        ((*marker).to_string(), (*cue).to_string(), *score)
-                    })
+                    .map(|(marker, cue, score)| ((*marker).to_string(), (*cue).to_string(), *score))
                     .collect(),
             )
         }
@@ -1964,7 +1969,9 @@ mod tests {
             "naming a kind in ordinary prose is not telling the model about the kind"
         );
         // The same words in a predicating frame ARE the hint.
-        prompts.directive.push_str(" Narrow is the wrong move here.");
+        prompts
+            .directive
+            .push_str(" Narrow is the wrong move here.");
         assert!(structural_violations(&prompts, &kinds).contains(&PromptDefect::KindHint));
     }
 
