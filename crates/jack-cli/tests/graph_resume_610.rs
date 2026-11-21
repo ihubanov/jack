@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 const ITEM_ONE: &str = "GRAPH-610: wire the write-through";
 const ITEM_TWO: &str = "GRAPH-610: prove the kill";
 
+/// The prompt process 2 types. The lead's own request is the only one that carries it, so it is
+/// what identifies the request under test among every request the resumed run makes.
+const RESUME_PROMPT: &str = "what is left to do?";
+
 fn sse_text(reply: &str) -> String {
     let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
     format!(
@@ -202,6 +206,12 @@ fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
         .env("JACK_BASE_URL", base_url)
         // #445: these scripted stubs have no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
+        // #652: keep the #612 worker pool out of this fixture. `pool_workers()` returns the width
+        // CAP, and `run_graph_pool` returns before touching the pool when that is `<= 1`, so this
+        // disables the pool rather than shrinking it — it does NOT just run one worker. Without it
+        // a ready subtask left `in_progress` by the killed process 1 may be claimed and issue its
+        // own sub-agent model call, which is extra traffic this test does not mean to assert on.
+        .env("JACK_GRAPH_MAX_WORKERS", "1")
         .env("JACK_CONFIG_DIR", home)
         .env("HOME", home)
         .current_dir(home)
@@ -210,6 +220,34 @@ fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn jack --print")
+}
+
+/// Replay a journal and return the content of every subtask in it, or `None` when the file does not
+/// replay (yet).
+///
+/// This is deliberately the SAME read the resume performs, not a byte scan. `TodoWrite` appends
+/// SEVERAL records per call (node, edge, state) and a `write_all` can be observed mid-line, so
+/// `text.contains(ITEM_TWO)` can be true while the line it matched is a torn final line — which
+/// `Journal::replay` deliberately DROPS. A poll on the raw bytes could therefore "see" the item,
+/// let the kill happen, and leave a journal the restore reads as empty, which fails later as a much
+/// more confusing message. Replaying makes "the poll succeeded" and "the restore will see it" the
+/// same fact.
+fn journalled_subtasks(path: &Path) -> Option<Vec<String>> {
+    let graph = jack_graph::Journal::new(path).replay().ok()?;
+    Some(
+        graph
+            .nodes()
+            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
+            .map(|node| node.fields["content"].as_str().unwrap_or_default().to_owned())
+            .collect(),
+    )
+}
+
+/// Whether `path` replays to a graph holding BOTH witness items.
+fn has_both_items(path: &Path) -> bool {
+    journalled_subtasks(path).is_some_and(|items| {
+        items.iter().any(|c| c == ITEM_ONE) && items.iter().any(|c| c == ITEM_TWO)
+    })
 }
 
 /// Process 1: drive a `TodoWrite` call, then SIGKILL the process as soon as the journal shows the
@@ -232,9 +270,13 @@ fn write_then_kill(home: &Path, session_id: &str) {
         ],
     );
 
-    // Poll for the journal to appear with the second item in it, then kill immediately. The
-    // journal's own `sync_data`-before-return contract means its presence implies durability; this
-    // wait is only for the append to have happened at all.
+    // Poll until the journal REPLAYS to a graph carrying both items, then kill immediately.
+    //
+    // Neither a bare sleep nor a byte scan will do. `Journal::append` holds the
+    // `write_all`/`flush`/`sync_data`-before-return contract (`crates/jack-graph/src/lib.rs`), so
+    // once a record's append has RETURNED the SIGKILL cannot lose it — the remaining question is
+    // only whether the append happened at all, and whether the file is readable as a graph. The
+    // replay answers both, and it is the same read the resume side performs.
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut saw_item = false;
     while Instant::now() < deadline {
@@ -243,12 +285,7 @@ fn write_then_kill(home: &Path, session_id: &str) {
                 "process 1 exited before the kill ({child_status:?}); the test means to SIGKILL it"
             );
         }
-        let journals = graph_journals(home);
-        if journals.iter().any(|path| {
-            std::fs::read_to_string(path)
-                .map(|text| text.contains(ITEM_TWO))
-                .unwrap_or(false)
-        }) {
+        if graph_journals(home).iter().any(|path| has_both_items(path)) {
             saw_item = true;
             break;
         }
@@ -261,11 +298,30 @@ fn write_then_kill(home: &Path, session_id: &str) {
     assert!(killed.is_ok(), "SIGKILL the first process");
     assert!(
         saw_item,
-        "the list never reached the journal before the kill; the write-through did not append"
+        "the list never became a replayable graph record before the kill; the write-through did \
+         not append"
     );
 }
 
-/// Process 2: resume and return the FIRST request body it sends.
+/// Process 2: resume and return the LEAD's first request body, plus every request the run made.
+///
+/// The lead's request is identified by the prompt this test typed, **not** by position. The resumed
+/// run is not guaranteed to open with the lead's request: a journal that still holds a ready subtask
+/// (`ITEM_TWO` is `in_progress`, and `ready_subtasks` filters only `done`/`exhausted`) is claimed by
+/// the #612 worker pool, whose sub-agent child issues its own model call **before** the lead's first
+/// one. Whether that child runs at all depends on whether the SIGKILLed process 1 had already
+/// written its 90 s claim, so `rows[0]` is sometimes the child.
+///
+/// That is exactly what failed on `main` (pipeline 10871, job 265741): the offending body's only
+/// user turn was `todo-6254335c2ac14af8-0` — `todo_id(ITEM_TWO)` — under the sub-agent system
+/// prompt, with no lead history in it at all. Position was the race; the restore had run correctly.
+///
+/// `wait_with_output` is the signal this waits on: the process has exited, so every request it will
+/// ever make has been SENT, and the selection below is over that set rather than a guess about
+/// ordering. Sent is not quite the same as logged, though: `serve` pushes a body from its handler
+/// thread, which can still be between reading the socket and taking the mutex when the process
+/// exits. So the body is awaited rather than snapshotted once — a real condition with a deadline,
+/// not a fixed delay.
 fn resume_and_capture_first_request(home: &Path, session_id: &str) -> (String, Vec<String>) {
     let (base_url, bodies) = serve(sse_text("GRAPH-610-RESUMED"), Duration::ZERO);
     let out = spawn_print(
@@ -273,7 +329,7 @@ fn resume_and_capture_first_request(home: &Path, session_id: &str) -> (String, V
         &base_url,
         &[
             "--print",
-            "what is left to do?",
+            RESUME_PROMPT,
             "--resume",
             session_id,
             "--permission-mode",
@@ -285,13 +341,41 @@ fn resume_and_capture_first_request(home: &Path, session_id: &str) -> (String, V
     .wait_with_output()
     .expect("run jack --print --resume");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let rows = bodies.lock().unwrap().clone();
+    // Await the body instead of snapshotting once. `wait_with_output` proves every request was
+    // SENT, but `serve` logs a body from its handler thread, which can still be between reading the
+    // socket and taking the mutex when the child exits — so the parent can observe an empty (or
+    // short) log for a request that really was made. This waits on that condition, not on a guess
+    // about how long the log should take.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let seen = bodies.lock().unwrap().clone();
+        if seen.iter().any(|body| body.contains(RESUME_PROMPT)) || Instant::now() >= deadline {
+            break seen;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(
         !rows.is_empty(),
         "the resumed run made no request. status: {:?}\nstderr: {stderr}",
         out.status
     );
-    (rows[0].clone(), rows)
+    // The lead's own request is the only one carrying the typed prompt; a pool child's carries its
+    // subtask id instead. Take the FIRST such body, which is the lead's first request — the one the
+    // graph restore has to have reached.
+    let first = rows
+        .iter()
+        .find(|body| body.contains(RESUME_PROMPT))
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "the resumed run made {} request(s) but none was the lead's (no body carried the \
+                 prompt {RESUME_PROMPT:?}), so the lead never ran. status: {:?}\nstderr: {stderr}\n\
+                 bodies: {rows:?}",
+                rows.len(),
+                out.status
+            )
+        });
+    (first, rows)
 }
 
 #[test]
