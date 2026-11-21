@@ -59,6 +59,27 @@
 //!   candidate that took more steps than the incumbent is worse and is not adopted; two `stuck` (or
 //!   two `out-of-budget`) runs are a tie whatever their step counts, because finishing sooner is not
 //!   the same as doing better.
+//!
+//! ## The learning half — the rewrite, the trial and the adoption (§9.3, §9.5)
+//!
+//! [`parse_rewrite`] and [`consider_adoption`] are the agent learning its own lesson set. They are
+//! again **pure logic around one seam**: the rewrite takes a [`RewriteInput`] and the caller's
+//! answer *as text*, so its prompt, its ladder ([`REWRITE_LADDER`]) and its validation are testable
+//! with no network, and the adoption decision reads [`attempt_order`] and a [`PhaseBudget`] rather
+//! than talking to anything.
+//!
+//! Three properties are the point of the code and each has a pinned test:
+//!
+//! - **A tie adopts the candidate.** `adopted = new_rank >= old_rank` (§9.5): the rewritten set goes
+//!   live unless its trial is **strictly** worse. [`consider_adoption`] states it in that direction
+//!   so the prose cannot drift the way it already did once — see [`attempt_order`]'s TODO.
+//! - **An unparseable rewrite keeps the old set.** A [`Rewrite::Rejected`] candidate never blanks
+//!   the lessons: it is stored and numbered, and the live pointer does not move.
+//! - **An evaluation run writes nothing** ([`RunKind`]). Refused at the entry point, so no caller
+//!   can half-write a generation on a scored run.
+//!
+//! The rewrite is the **only** call in this module with thinking ON (§9.3); it runs only after a
+//! task is FAILED and at most once per failed task ([`RewriteTrigger`]).
 
 use futures_util::Stream;
 use jack_graph::choice::{
@@ -1745,43 +1766,127 @@ const TRIAL_RECORD: &str = "trial";
 /// A generation's lifecycle status, **last line wins** (G3).
 const STATUS_RECORD: &str = "status";
 
-/// How the paired trial's attempt actually ended, carried on the status record.
+// ROOM LEFT, DELIBERATELY NOT BUILT (review carry-over): a per-lesson, or per-lesson-per-kind,
+// counter record that OUTLIVES generations.
+//
+// The shape is already compatible with it: every record here is a `{"record": <tag>, ...}` line
+// addressed by generation number, and last-line-wins is how both `trial` and `status` are updated
+// in place. A counter record would be a fourth tag keyed by something stabler than a generation
+// number, read the same way. Two things are NOT yet true and are what would have to change:
+//
+//   1. **There is no stable lesson identity to key it on.** A rewrite renumbers positionally
+//      (`l{index}` — see `lesson_from_rewrite`), so a counter keyed on `Lesson::id` would reset
+//      whenever the lesson moved position in the next set.
+//   2. **Nothing counts per lesson today.** `Trial` counts per GENERATION (`successes`, `tasks`,
+//      `matched_tasks`), and `bump_trial` is the atomic increment for it.
+//
+// So the work is the identity question first and the record second. Not built here on purpose:
+// the tie rule and the paired result are what this MR is for, and a counter with a positional key
+// would be a number that silently resets.
+
+/// One side of a paired trial: how that attempt ended and at what step.
 ///
-/// The status alone says *that* a candidate was adopted or rejected; this says **how each attempt
-/// ended and at what step**, which is what makes an adoption auditable after the fact (§9.5). It
-/// rides on the status record rather than the immutable generation, because it is a fact about the
-/// trial, not about the lesson set.
+/// This is the unit [`PairedOutcome`] carries twice — once for the incumbent, once for the
+/// candidate — so "how each attempt ended" has one shape rather than two parallel field sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PairedOutcome {
+pub struct Attempt {
     /// The class the attempt ended in.
     pub outcome: Outcome,
     /// Steps the attempt took, which is the cost tie-break inside `completed` (§9.5 N).
     pub steps: u32,
 }
 
-impl PairedOutcome {
-    /// The trial result as the stored object.
+impl Attempt {
+    /// The attempt as the stored object.
     #[must_use]
     pub fn to_value(self) -> Value {
         json!({ "outcome": self.outcome.as_str(), "steps": self.steps })
     }
 
-    /// Read a stored paired result back. An unreadable one is reported rather than guessed at.
+    /// Read a stored attempt. The outcome word must be one the enum knows.
     ///
     /// # Errors
     ///
-    /// The outcome word is outside the domain's closed list.
+    /// The outcome word is outside the domain's closed list, or `steps` is not a step count.
     pub fn from_value(value: &Value) -> Result<Self, StoreError> {
         let word = value
             .get("outcome")
             .and_then(Value::as_str)
-            .ok_or_else(|| StoreError::Malformed("a paired result needs an outcome".into()))?;
+            .ok_or_else(|| StoreError::Malformed("an attempt needs an outcome".into()))?;
         let outcome = Outcome::parse(word)
             .ok_or_else(|| StoreError::Malformed(format!("'{word}' is not a trial outcome")))?;
         let steps = value.get("steps").and_then(Value::as_u64).unwrap_or(0);
         let steps = u32::try_from(steps)
             .map_err(|_| StoreError::Malformed(format!("{steps} steps is not a step count")))?;
         Ok(Self { outcome, steps })
+    }
+}
+
+/// **Both sides** of the paired trial, carried on the status record (§9.5, review carry-over 3).
+///
+/// The status alone says *that* a candidate was adopted or rejected; this says **which generation it
+/// was measured against and how each attempt ended**, which is what makes an adoption auditable
+/// after the fact. Recording only the candidate's side was the gap: a rejection then read as
+/// "the candidate was worse" with no record of worse *than what*, so a later reader could not tell
+/// a fair comparison from a trial run against a set the pointer had already left.
+///
+/// It rides on the status record rather than the immutable generation, because it is a fact about
+/// the trial, not about the lesson set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedOutcome {
+    /// The live generation the candidate was measured against (`expected_live` at commit time).
+    /// Carried so a stale commit can be recognised from the record alone.
+    pub incumbent_gen: u64,
+    /// How the incumbent's attempt ended.
+    pub incumbent: Attempt,
+    /// How the candidate's attempt ended.
+    pub candidate: Attempt,
+}
+
+impl PairedOutcome {
+    /// The trial result as the stored object.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        json!({
+            "incumbent_gen": self.incumbent_gen,
+            "incumbent": self.incumbent.to_value(),
+            "candidate": self.candidate.to_value(),
+        })
+    }
+
+    /// Read a stored paired result back. An unreadable one is reported rather than guessed at.
+    ///
+    /// A record written before both sides were carried has only `outcome`/`steps` at the top level.
+    /// That shape is **refused** rather than read as one side: it does not say which generation was
+    /// the yardstick, so reading it would invent the very fact this type exists to record. Nothing in
+    /// the wild is in that shape — the one-sided field shipped the same day as the store, behind a
+    /// switch that is off by default — so refusing costs no real record, and a trial that needs the
+    /// missing side can simply be re-run.
+    ///
+    /// # Errors
+    ///
+    /// The record is one-sided, a side is missing, or an outcome word is outside the closed list.
+    pub fn from_value(value: &Value) -> Result<Self, StoreError> {
+        let Some(incumbent) = value.get("incumbent") else {
+            return Err(StoreError::Malformed(
+                "a paired result must carry BOTH sides; this one predates the incumbent record"
+                    .into(),
+            ));
+        };
+        let candidate = value.get("candidate").ok_or_else(|| {
+            StoreError::Malformed("a paired result must carry the candidate's side".into())
+        })?;
+        let incumbent_gen = value
+            .get("incumbent_gen")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                StoreError::Malformed("a paired result must name the incumbent generation".into())
+            })?;
+        Ok(Self {
+            incumbent_gen,
+            incumbent: Attempt::from_value(incumbent)?,
+            candidate: Attempt::from_value(candidate)?,
+        })
     }
 }
 
@@ -3733,6 +3838,861 @@ pub fn consult(
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// The LEARNING half (#640), part 2: the rewrite call (§9.3).
+//
+// Runs only after a FAILED task, at most once per failed task, and it is the **only** call in this
+// module with thinking ON. The call itself goes through the same `one_call` seam as the other two,
+// so nothing here creates a transport; what is tested here is the ladder, the prompt, and the
+// validation that decides whether a rewritten set may go live at all.
+// ---------------------------------------------------------------------------------------------
+
+/// What kind of run this is, which decides whether anything may be written (§12.4).
+///
+/// A scored **evaluation** run must leave no trace: no rewrite, no adoption, no pointer move. If it
+/// did, the thing being measured would change while it was being measured, which is the whole reason
+/// the dodge is refused rather than noted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RunKind {
+    /// An ordinary run: the agent may rewrite, trial and adopt.
+    #[default]
+    Training,
+    /// A scored evaluation: **nothing** is written.
+    Evaluation,
+}
+
+impl RunKind {
+    /// The wire word, for the trace row that records the run (§10).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Training => "training",
+            Self::Evaluation => "evaluation",
+        }
+    }
+
+    /// Whether this run may write at all.
+    #[must_use]
+    pub fn may_write(self) -> bool {
+        matches!(self, Self::Training)
+    }
+}
+
+/// One rewrite per failed task (§6.3). The A.7 parse ladder is **one** rewrite retried, not several,
+/// which is why this is a constant and not a cap the domain tunes.
+pub const MAX_REWRITES_PER_TASK: u32 = 1;
+
+/// The rewrite trigger: task-**END** failure only (§5.1, §5.3).
+///
+/// The trigger is the important half of the mechanism: lessons written after a clean success collapse
+/// into one platitude (§4.3), and mid-task events (F5/F6) are **evidence the rewrite is shown**, never
+/// a trigger. Both distinctions live in [`Self::fires`] rather than in a caller's judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewriteTrigger {
+    /// Whether the task has ended. A rewrite is never started mid-task.
+    pub at_task_end: bool,
+    /// The task's final outcome (F1–F4), with `Completed` being "not failed".
+    pub outcome: Outcome,
+    /// How many rewrites this task has already spent.
+    pub rewrites_this_task: u32,
+}
+
+impl RewriteTrigger {
+    /// The trigger for a task that has just ended on `outcome`.
+    #[must_use]
+    pub fn new(outcome: Outcome, rewrites_this_task: u32, at_task_end: bool) -> Self {
+        Self {
+            at_task_end,
+            outcome,
+            rewrites_this_task,
+        }
+    }
+
+    /// Whether the task is FAILED in the spec's sense: it ended on a wall.
+    ///
+    /// `Completed` is the only outcome that is not a wall. Jack's `Outcome` carries no `Aborted` and no
+    /// "unavailable judge" variant because neither is an attempt outcome (§5.2), so this is a total
+    /// rule rather than a list that can fall behind the enum.
+    #[must_use]
+    pub fn task_failed(self) -> bool {
+        self.outcome != Outcome::Completed
+    }
+
+    /// Whether the rewrite fires: at task end, the task failed, and it has not already spent its one.
+    #[must_use]
+    pub fn fires(self) -> bool {
+        self.at_task_end && self.task_failed() && self.rewrites_this_task < MAX_REWRITES_PER_TASK
+    }
+}
+
+/// Whether the agent may learn on this run at all: the gate is on, the run is not a scored one, and
+/// the trigger fires.
+#[must_use]
+pub fn rewrite_permitted(
+    settings: ReasoningSettings,
+    kind: RunKind,
+    trigger: RewriteTrigger,
+) -> bool {
+    settings.is_on() && kind.may_write() && trigger.fires()
+}
+
+/// One rung of [`REWRITE_LADDER`] as the call needs it: the output cap and the wire knobs.
+///
+/// The ladder itself is the already-merged [`REWRITE_LADDER`] tuple, so there is one statement of the
+/// tested values rather than two; this is the view that turns a rung into a call. The rewrite is the
+/// only call in this module that ever runs thinking **ON**, and only on the first two rungs (§9.3).
+#[must_use]
+pub fn rewrite_rung(index: usize) -> Option<(u32, CallOptions)> {
+    let (thinking_on, max_tokens) = *REWRITE_LADDER.get(index)?;
+    let thinking = if thinking_on { "enabled" } else { "disabled" };
+    Some((
+        max_tokens,
+        CallOptions::side(thinking, REWRITE_TEMPERATURE_TENTHS),
+    ))
+}
+
+/// One choice as the rewrite sees it, in **short form** (§9.3, A.10).
+///
+/// `outcome` is attached rather than read from the record because a choice's result arrives as a
+/// separate journal event that points back at [`ChoiceRecord::seq`]; the rewrite is the consumer of
+/// that pairing, so this is where the two are joined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceLine {
+    /// The choice's journal position, so the pairing back to its record is explicit.
+    pub seq: u64,
+    /// The code-known state at the choice, as the producer rendered it.
+    ///
+    /// Left empty by [`Self::from_record`]: the journal records the **goal id**, not the rendered
+    /// state, so the harness that holds the [`Choice`] fills this from `Choice::known` when it builds
+    /// the input. Filling it with the goal id here would put a task name where the rewrite expects
+    /// state, which is exactly the task-specific context §9.3 asks it not to learn from.
+    pub state: String,
+    /// The options offered, as `(label, kind)`.
+    pub options: Vec<(String, Option<String>)>,
+    /// What the lessons said, one entry per directive **including the dropped ones**, as
+    /// `(lesson_id, raw, stood)` — the rewrite cannot blame and drop a bad lesson without it.
+    pub memory: Vec<(String, String, bool)>,
+    /// What was picked.
+    pub pick: Option<String>,
+    /// What happened next, when that is known.
+    pub outcome: Option<Outcome>,
+}
+
+impl ChoiceLine {
+    /// Render one record in short form.
+    ///
+    /// The record carries no outcome of its own (that is a later `choice-outcome` event), so the
+    /// outcome starts absent; [`Self::with_outcome`] attaches it.
+    #[must_use]
+    pub fn from_record(record: &ChoiceRecord) -> Self {
+        let options = record
+            .options
+            .iter()
+            .map(|option| (option.label.clone(), option.kind.clone()))
+            .collect();
+        let mut memory = Vec::new();
+        for directive in &record.directives {
+            memory.push((
+                directive.lesson_id.clone(),
+                directive.raw.clone(),
+                true,
+            ));
+        }
+        for dropped in &record.dropped {
+            memory.push((
+                dropped.directive.lesson_id.clone(),
+                dropped.directive.raw.clone(),
+                false,
+            ));
+        }
+        Self {
+            seq: record.seq,
+            // The journal records the goal id, not the rendered state; the harness that holds the
+            // `Choice` fills this in. See the field docs.
+            state: String::new(),
+            options,
+            memory,
+            pick: record.pick.clone(),
+            outcome: None,
+        }
+    }
+
+    /// Attach what happened after this pick.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: Outcome) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+}
+
+/// Everything the rewrite is shown about one failed attempt (§9.3 input shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteInput {
+    /// The last [`REWRITE_CONTEXT_CHOICES`] choices, oldest first.
+    pub choices: Vec<ChoiceLine>,
+    /// The final state.
+    pub final_state: String,
+    /// The task's outcome — always a wall, never `Completed`.
+    pub outcome: Outcome,
+    /// How much work was wasted.
+    pub wasted: String,
+    /// The lessons that were live going in.
+    pub lessons: Vec<Lesson>,
+}
+
+impl RewriteInput {
+    /// Take the last [`REWRITE_CONTEXT_CHOICES`] of `choices`, oldest first, and attach the rest.
+    ///
+    /// The cut keeps the **newest** choices, not the first ones: the fatal choice is often late, and a
+    /// window that dropped the end of the attempt would hide exactly what the rewrite exists to find.
+    #[must_use]
+    pub fn new(
+        mut choices: Vec<ChoiceLine>,
+        final_state: String,
+        outcome: Outcome,
+        wasted: String,
+        lessons: Vec<Lesson>,
+    ) -> Self {
+        let excess = choices.len().saturating_sub(REWRITE_CONTEXT_CHOICES);
+        if excess > 0 {
+            choices.drain(..excess);
+        }
+        Self {
+            choices,
+            final_state,
+            outcome,
+            wasted,
+            lessons,
+        }
+    }
+}
+
+/// Why a rewritten set was refused. A refused set is **still a stored, numbered generation**; it just
+/// never becomes the live one (§6.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteRejection {
+    /// The reply was not a JSON array of lesson objects.
+    Unparseable(String),
+    /// More lessons than the domain's `lessons_per_set`.
+    TooMany {
+        /// How many the reply held.
+        found: usize,
+        /// The domain's limit.
+        limit: usize,
+    },
+    /// A declared kind that is not in the domain's closed list (M1).
+    KindOutsideList(String),
+    /// A task-specific identifier, a label or a path (§9.3: "No identifiers, no labels").
+    TaskSpecificIdentifier(String),
+}
+
+impl RewriteRejection {
+    /// The wire word for the trace.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unparseable(_) => "unparseable",
+            Self::TooMany { .. } => "too-many-lessons",
+            Self::KindOutsideList(_) => "kind-outside-list",
+            Self::TaskSpecificIdentifier(_) => "task-specific-identifier",
+        }
+    }
+}
+
+/// The result of reading one rewrite reply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rewrite {
+    /// A complete new set, ready to be stored as the candidate generation.
+    Accepted(Vec<Lesson>),
+    /// Refused, with the check that refused it.
+    Rejected(RewriteRejection),
+}
+
+impl Rewrite {
+    /// Whether the reply produced a candidate set.
+    #[must_use]
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted(_))
+    }
+
+    /// The refusal, when there was one.
+    #[must_use]
+    pub fn rejection(&self) -> Option<&RewriteRejection> {
+        match self {
+            Self::Accepted(_) => None,
+            Self::Rejected(reason) => Some(reason),
+        }
+    }
+
+    /// The set that goes live: the new one when accepted, the **old** one when refused.
+    ///
+    /// This is the "an unparseable rewrite keeps the old set" rule expressed once, so no caller has to
+    /// remember it and no caller can blank the lessons by taking `Accepted`'s payload blindly.
+    #[must_use]
+    pub fn live_or(self, old: Vec<Lesson>) -> Vec<Lesson> {
+        match self {
+            Self::Accepted(new) => new,
+            Self::Rejected(_) => old,
+        }
+    }
+}
+
+/// Truncate to `max` **characters**, which is the unit the length limits are stated in (cue 200,
+/// lesson 300, §9.6). Cutting bytes would split a multi-byte character.
+fn capped(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Find the JSON array inside a reply that may be fenced or wrapped in prose.
+fn json_array_body(answer: &str) -> Option<&str> {
+    let start = answer.find('[')?;
+    let end = answer.rfind(']')?;
+    if end < start {
+        return None;
+    }
+    answer.get(start..=end)
+}
+
+/// The closed-list check for one declared kind (§3.2, M1): `Some` means the kind is not the domain's.
+fn kind_outside_list(kind: &str, domain: &DomainSpec) -> bool {
+    !domain.knows_kind(kind)
+}
+
+/// Whether a lesson's text carries something task-specific, and what was seen.
+///
+/// The spec forbids identifiers and labels so a lesson generalises to a **different** task of the same
+/// kind (§9.3). This is a **heuristic, not a proof**: it refuses the shapes a model actually emits when
+/// it copies from the attempt (a backticked name, a path or URL, a `#123` reference, a hex hash, or a
+/// long mixed alphanumeric token like a function name). It deliberately does not refuse ordinary words
+/// or percentages, because a lesson that says "after a repetition loop" is the good case.
+fn task_specific_shape(text: &str) -> Option<String> {
+    if text.contains('`') {
+        return Some("a backtick-quoted token".to_string());
+    }
+    if text.contains('/') || text.contains("://") {
+        return Some("a path or URL".to_string());
+    }
+    for word in text.split_whitespace() {
+        let bytes = word.as_bytes();
+        let is_reference = bytes.len() > 1 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_digit);
+        if is_reference {
+            return Some(format!("an issue reference `{word}`"));
+        }
+        let is_hash = bytes.len() >= 8
+            && bytes.iter().all(u8::is_ascii_hexdigit)
+            && bytes.iter().any(u8::is_ascii_digit);
+        if is_hash {
+            return Some(format!("a hex hash `{word}`"));
+        }
+        let is_identifier = bytes.len() >= 12
+            && bytes.iter().any(u8::is_ascii_digit)
+            && bytes.iter().any(u8::is_ascii_alphabetic);
+        if is_identifier {
+            return Some(format!("an identifier `{word}`"));
+        }
+    }
+    None
+}
+
+/// Read one lesson object out of a rewrite reply.
+/// Build one lesson from the rewrite's object, and give it its id.
+///
+/// **A lesson kept verbatim by a rewrite does NOT keep its id.** Ids are positional —
+/// `l{index}` — so a set that carries one lesson forward unchanged from an earlier set still
+/// renumbers it if its position moved. That is deliberate: an id here names a *slot in this set*,
+/// and the rewrite returns a whole new set rather than a patch against the old one. Nothing durable
+/// keys off these ids — the stored generation holds them, but no counter, trial or pointer record
+/// does — so renumbering loses nothing today.
+///
+/// It is recorded here because it is what makes the per-lesson counter record (review carry-over,
+/// **not built yet**) a real question rather than a mechanical one: a counter that outlives
+/// generations needs an identity that survives a rewrite, and `l{index}` is not one. If that record
+/// is ever built, the rewrite has to either match on [`Lesson::text_key`] (the same identity the
+/// selection de-dup already uses) or carry a caller-supplied stable id. Neither is done now.
+fn lesson_from_rewrite(
+    value: &Value,
+    index: usize,
+    domain: &DomainSpec,
+) -> Result<Lesson, RewriteRejection> {
+    let object = value.as_object().ok_or_else(|| {
+        RewriteRejection::Unparseable(format!("lesson {index} is not a JSON object"))
+    })?;
+    let cue = object
+        .get("when")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let instruction = object
+        .get("lesson")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if instruction.is_empty() {
+        return Err(RewriteRejection::Unparseable(format!(
+            "lesson {index} has no `lesson` text"
+        )));
+    }
+    let mut kinds = [None, None];
+    for (slot, key) in kinds.iter_mut().zip(["prefer", "avoid"]) {
+        let Some(kind) = object.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        if kind_outside_list(kind, domain) {
+            return Err(RewriteRejection::KindOutsideList(format!(
+                "`{kind}` in lesson {index} is not one of this domain's kinds"
+            )));
+        }
+        *slot = Some(kind.to_string());
+    }
+    let cue = capped(cue.trim(), 200);
+    let instruction = capped(instruction, 300);
+    for text in [&cue, &instruction] {
+        if let Some(shape) = task_specific_shape(text) {
+            return Err(RewriteRejection::TaskSpecificIdentifier(format!(
+                "lesson {index} names {shape}"
+            )));
+        }
+    }
+    Ok(Lesson {
+        id: format!("l{index}"),
+        cue,
+        instruction,
+        prefer: kinds[0].take(),
+        avoid: kinds[1].take(),
+        stored_rank: u32::try_from(index).unwrap_or(u32::MAX),
+    })
+}
+
+/// Read one rewrite reply into a candidate set, applying every check that may refuse it (§9.3).
+///
+/// The checks, in the order the reply can fail them: the reply must be a JSON array; it must hold at
+/// most the domain's `lessons_per_set` lessons; every declared kind must be in the domain's closed
+/// list; and no lesson may carry a task-specific identifier. Any failure returns [`Rewrite::Rejected`],
+/// and [`Rewrite::live_or`] then keeps the old set.
+#[must_use]
+pub fn parse_rewrite(domain: &DomainSpec, answer: &str) -> Rewrite {
+    let Some(body) = json_array_body(answer) else {
+        return Rewrite::Rejected(RewriteRejection::Unparseable(
+            "the reply held no JSON array".to_string(),
+        ));
+    };
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(error) => {
+            return Rewrite::Rejected(RewriteRejection::Unparseable(format!(
+                "the reply was not valid JSON: {error}"
+            )))
+        }
+    };
+    let Some(items) = parsed.as_array() else {
+        return Rewrite::Rejected(RewriteRejection::Unparseable(
+            "the reply was not a JSON array".to_string(),
+        ));
+    };
+    if items.len() > domain.lessons_per_set {
+        return Rewrite::Rejected(RewriteRejection::TooMany {
+            found: items.len(),
+            limit: domain.lessons_per_set,
+        });
+    }
+    let mut lessons = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match lesson_from_rewrite(item, index, domain) {
+            Ok(lesson) => lessons.push(lesson),
+            Err(reason) => return Rewrite::Rejected(reason),
+        }
+    }
+    Rewrite::Accepted(lessons)
+}
+
+/// The user message the rewrite call is sent (§9.3).
+///
+/// The **whole attempt**: every choice with its options, what the lessons said at each one, what was
+/// picked and what happened; then the final state, the outcome and the waste, then the lessons held.
+/// The `domain.prompts.rewrite` string is the system half and is not repeated here.
+#[must_use]
+pub fn rewrite_user_message(input: &RewriteInput) -> String {
+    let mut out = String::new();
+    for (index, line) in input.choices.iter().enumerate() {
+        let options = line
+            .options
+            .iter()
+            .map(|(label, kind)| match kind {
+                Some(kind) => format!("{label}={kind}"),
+                None => label.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("{}. options: {options}\n", index + 1));
+        for (lesson_id, raw, stood) in &line.memory {
+            let mark = if *stood { "memory" } else { "memory (dropped)" };
+            out.push_str(&format!("   {mark} [{lesson_id}]: {raw}\n"));
+        }
+        let pick = line.pick.as_deref().unwrap_or("nothing");
+        let happened = line
+            .outcome
+            .map_or("unrecorded", Outcome::as_str);
+        out.push_str(&format!("   pick: {pick}; then: {happened}\n"));
+        if !line.state.is_empty() {
+            out.push_str(&format!("   state: {}\n", line.state));
+        }
+    }
+    out.push_str(&format!(
+        "Final state:\n{}\n",
+        input.final_state.trim()
+    ));
+    out.push_str(&format!("Outcome: {}\n", input.outcome.as_str()));
+    out.push_str(&format!("Work wasted: {}\n", input.wasted.trim()));
+    out.push_str("Lessons held:\n");
+    if input.lessons.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for lesson in &input.lessons {
+        out.push_str(&format!(
+            "- when {}: {}\n",
+            lesson.cue.trim(),
+            lesson.instruction.trim()
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LEARNING half (#640), part 3: the trial and the adoption (§9.5).
+//
+// A candidate is tried on the SAME task, and adopted iff `attempt_order` says it is not worse. The
+// direction is load-bearing and has drifted in prose once already: **a tie adopts the candidate**
+// (`adopted = new_rank >= old_rank`), so the rewritten set goes live unless its trial is strictly
+// worse.
+// ---------------------------------------------------------------------------------------------
+
+/// One paired trial: the live set's attempt and the candidate's attempt on the same task (§9.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialRun {
+    /// The live set's attempt, as `(outcome, steps)`.
+    pub incumbent: (Outcome, u32),
+    /// The candidate's attempt, or `None` when the task could not be replayed identically (S3), in
+    /// which case the candidate is stored but never adopted.
+    pub candidate: Option<(Outcome, u32)>,
+}
+
+impl TrialRun {
+    /// A replayable trial: both sets ran the same task.
+    #[must_use]
+    pub fn paired(incumbent: (Outcome, u32), candidate: (Outcome, u32)) -> Self {
+        Self {
+            incumbent,
+            candidate: Some(candidate),
+        }
+    }
+
+    /// A task that cannot be replayed, so the candidate is `rejected-untrialled` (§9.5, S3).
+    #[must_use]
+    pub fn untrialled(incumbent: (Outcome, u32)) -> Self {
+        Self {
+            incumbent,
+            candidate: None,
+        }
+    }
+}
+
+/// What a tie does, as a **setting** rather than a hardcoded comparison.
+///
+/// The tested rule is [`Self::Candidate`] — `adopted = new_rank >= old_rank` (§9.5), the rewritten set
+/// goes live unless its trial is **strictly** worse — and it is the default. It is a setting because
+/// the research track's reference may move it after a follow-up run, and a rule that can only be
+/// changed by editing the comparator cannot be A/B'd. Making it a value also means the pinned test
+/// asserts the *default's* direction rather than the only direction that exists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TieRule {
+    /// A tie adopts the **candidate** (§9.5, the tested default).
+    #[default]
+    Candidate,
+    /// A tie keeps the **incumbent**: only a strictly better candidate goes live.
+    Incumbent,
+}
+
+/// The domain's budget for adopting generations in one scope, for one training phase (§6.3).
+///
+/// Both numbers the spec calls domain parameters are here: the **cap on adoptions** (`Adoptions`, the
+/// axis the churn was actually on) and the run's kind, which decides whether anything may be written.
+/// `end_of_phase_revert` stays on [`DomainSpec`] because it is read once, at the phase boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseBudget {
+    /// The cap on adopted generations per scope per phase.
+    pub adoptions: Adoptions,
+    /// How many this scope has already adopted in the current phase.
+    pub adopted_so_far: u32,
+    /// Whether this run may write.
+    pub kind: RunKind,
+    /// What an `Equal` trial does. Default [`TieRule::Candidate`] — see that type.
+    pub tie_rule: TieRule,
+}
+
+impl PhaseBudget {
+    /// An uncapped training budget.
+    #[must_use]
+    pub fn training() -> Self {
+        Self {
+            adoptions: Adoptions::Unlimited,
+            adopted_so_far: 0,
+            kind: RunKind::Training,
+            tie_rule: TieRule::Candidate,
+        }
+    }
+}
+
+/// Why a candidate did or did not go live, recorded on the `generation` row (§10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionReason {
+    /// The candidate was strictly better.
+    Better,
+    /// The trial was a tie, and **a tie adopts the candidate** (§9.5).
+    Tie,
+    /// The candidate was strictly worse.
+    StrictlyWorse,
+    /// The task could not be replayed, so there was no trial (S3).
+    Untrialled,
+    /// The domain's adoption cap for this phase is spent.
+    CapReached,
+    /// A scored evaluation run writes nothing.
+    NotTraining,
+}
+
+impl AdoptionReason {
+    /// The wire word for the `generation` row.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Better => "better",
+            Self::Tie => "tie",
+            Self::StrictlyWorse => "strictly-worse",
+            Self::Untrialled => "untrialled",
+            Self::CapReached => "cap-reached",
+            Self::NotTraining => "not-training",
+        }
+    }
+}
+
+/// What to do with a candidate generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptionDecision {
+    /// Whether the pointer moves to the candidate.
+    pub adopted: bool,
+    /// Why, for the trace.
+    pub reason: AdoptionReason,
+}
+
+impl AdoptionDecision {
+    /// Whether the candidate is **written** as a generation.
+    ///
+    /// Always yes, and that is the point: a rejected candidate stays stored and **numbered**, so the
+    /// next candidate is `max + 1` and nothing is deleted (§6.3). Adoption moves the pointer; it does
+    /// not decide whether the set exists.
+    #[must_use]
+    pub fn stores_generation(self) -> bool {
+        self.reason != AdoptionReason::NotTraining
+    }
+
+    /// Whether the live pointer moves — the **single commit point** (§6.3, A.8).
+    #[must_use]
+    pub fn moves_pointer(self) -> bool {
+        self.adopted
+    }
+}
+
+/// Decide whether a candidate generation goes live (§9.5).
+///
+/// The order of the tests matters only for the reason recorded: an evaluation run writes nothing, an
+/// untrialled candidate is never adopted, a spent cap refuses, and only then does the trial decide.
+/// The comparison is [`attempt_order`] **unmodified**, so "a tie adopts the candidate" is the
+/// comparator's `Equal` arm rather than a second rule that could disagree with it.
+#[must_use]
+pub fn consider_adoption(
+    trial: TrialRun,
+    rank: &[Outcome],
+    budget: PhaseBudget,
+) -> AdoptionDecision {
+    let refuse = |reason| AdoptionDecision {
+        adopted: false,
+        reason,
+    };
+    if !budget.kind.may_write() {
+        return refuse(AdoptionReason::NotTraining);
+    }
+    let Some(candidate) = trial.candidate else {
+        return refuse(AdoptionReason::Untrialled);
+    };
+    if let Adoptions::Limited(cap) = budget.adoptions {
+        if budget.adopted_so_far >= cap {
+            return refuse(AdoptionReason::CapReached);
+        }
+    }
+    match attempt_order(candidate, trial.incumbent, rank) {
+        Ordering::Less => refuse(AdoptionReason::StrictlyWorse),
+        // The tie is the ONE place the setting is read. `attempt_order` stays a pure comparator: it
+        // says the two attempts are equal and nothing about which set should be live.
+        Ordering::Equal => AdoptionDecision {
+            adopted: budget.tie_rule == TieRule::Candidate,
+            reason: AdoptionReason::Tie,
+        },
+        Ordering::Greater => AdoptionDecision {
+            adopted: true,
+            reason: AdoptionReason::Better,
+        },
+    }
+}
+
+/// What the adoption writer did, for the caller and the trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionWrite {
+    /// The pointer moved to the candidate and the status says `adopted`.
+    Adopted,
+    /// The candidate was refused by [`consider_adoption`]; it is stored, numbered and `rejected`.
+    Rejected,
+    /// The commit found the pointer already moved (a peer lane won the race). The candidate is
+    /// stored, numbered and `rejected-stale`. **No retry**: the peer's set is live, and re-running
+    /// this lane's commit would overwrite a decision that was not ours to make.
+    RejectedStale,
+    /// A scored run writes nothing.
+    NotTraining,
+}
+
+/// Write the outcome of a trial: the status record and, if adopted, the pointer (§9.5, §6.3).
+///
+/// **The pointer moves only through [`LessonStorage::commit_pointer`]** and only against the
+/// generation this lane's trial measured. `put_pointer` is never called here, and a test asserts
+/// that by watching the store rather than by reading this comment. The distinction is the whole
+/// point of the commit: `put_pointer` writes unconditionally, so a lane that trialled against
+/// generation 2 could silently overwrite a peer's adoption of generation 3. `commit_pointer` takes
+/// the expected live generation and refuses with [`StoreError::Stale`] instead.
+///
+/// A `Stale` outcome is recorded as `rejected-stale` and **not retried**: the peer's pointer is a
+/// decision this lane did not make and must not undo. The candidate keeps its number and stays
+/// stored, so nothing is lost.
+///
+/// # Errors
+///
+/// The store could not be read or written. A stale commit is **not** an error — it is the
+/// [`AdoptionWrite::RejectedStale`] outcome, because it is an expected result of racing.
+pub fn apply_adoption(
+    store: &dyn LessonStorage,
+    scope: &LessonScope,
+    incumbent_gen: u64,
+    candidate_gen: u64,
+    trial: TrialRun,
+    decision: AdoptionDecision,
+    min_tasks: u64,
+) -> Result<AdoptionWrite, StoreError> {
+    if !decision.stores_generation() {
+        return Ok(AdoptionWrite::NotTraining);
+    }
+    // A refusal writes only the status: the candidate exists, it simply did not win.
+    let Some(candidate) = trial.candidate else {
+        store.put_status(scope, candidate_gen, GenerationStatus::Rejected, None)?;
+        return Ok(AdoptionWrite::Rejected);
+    };
+    let paired = PairedOutcome {
+        incumbent_gen,
+        incumbent: Attempt {
+            outcome: trial.incumbent.0,
+            steps: trial.incumbent.1,
+        },
+        candidate: Attempt {
+            outcome: candidate.0,
+            steps: candidate.1,
+        },
+    };
+    if !decision.adopted {
+        store.put_status(
+            scope,
+            candidate_gen,
+            GenerationStatus::Rejected,
+            Some(paired),
+        )?;
+        return Ok(AdoptionWrite::Rejected);
+    }
+
+    // `best` is `best_of`'s answer, computed from the counter records rather than assumed to be the
+    // candidate: a generation that has not cleared `min_tasks` is never ranked (§6.3, S3).
+    let best = best_generation(store, scope, incumbent_gen, candidate_gen, min_tasks)?;
+    let pointer = LessonPointer {
+        scope: scope.clone(),
+        live: candidate_gen,
+        best,
+    };
+    match store.commit_pointer(&pointer, Some(incumbent_gen)) {
+        Ok(()) => {
+            store.put_status(scope, candidate_gen, GenerationStatus::Adopted, Some(paired))?;
+            Ok(AdoptionWrite::Adopted)
+        }
+        Err(StoreError::Stale { .. }) => {
+            // The peer moved the pointer. Record the candidate as stale and leave the peer's
+            // decision alone — no second commit attempt.
+            store.put_status(
+                scope,
+                candidate_gen,
+                GenerationStatus::RejectedStale,
+                Some(paired),
+            )?;
+            Ok(AdoptionWrite::RejectedStale)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Which generation `best` should name, read from the stored counters (§6.3, S3).
+///
+/// [`best_of`] is the rule; this only supplies its inputs. A generation with no trial record reads
+/// as all-zero, which is below the minimum sample and so is never ranked above one that has data.
+fn best_generation(
+    store: &dyn LessonStorage,
+    scope: &LessonScope,
+    incumbent_gen: u64,
+    candidate_gen: u64,
+    min_tasks: u64,
+) -> Result<u64, StoreError> {
+    let generations = store.generations(scope)?;
+    let with_trial = |gen: u64| -> Result<Option<Generation>, StoreError> {
+        let found = generations.iter().find(|g| g.gen == gen).cloned();
+        match found {
+            Some(mut generation) => {
+                generation.trial = store.trial_of(scope, gen)?;
+                Ok(Some(generation))
+            }
+            None => Ok(None),
+        }
+    };
+    let (Some(incumbent), Some(candidate)) =
+        (with_trial(incumbent_gen)?, with_trial(candidate_gen)?)
+    else {
+        // A generation this lane thought it stored is gone; `commit_pointer` would refuse anyway.
+        // Name the candidate: it was measured against the incumbent and won.
+        return Ok(candidate_gen);
+    };
+    Ok(best_of(&incumbent, &candidate, min_tasks))
+}
+
+/// Whether the end-of-phase revert applies: move the pointer **back to `best`** (§6.3).
+///
+/// Not automatic in v1 — a set is live because it won its trial, so there is no revert-on-failure — and
+/// a revert is a pointer move, which is a write, so a scored run does nothing here either. The rates are
+/// `Option<f64>` because a generation below `MIN_TASKS_FOR_COMPARISON` has no rate to compare yet.
+#[must_use]
+pub fn end_of_phase_revert(
+    domain: &DomainSpec,
+    kind: RunKind,
+    live_rate: Option<f64>,
+    best_rate: Option<f64>,
+) -> bool {
+    if !domain.end_of_phase_revert || !kind.may_write() {
+        return false;
+    }
+    match (live_rate, best_rate) {
+        (Some(live), Some(best)) => live < best,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5271,6 +6231,243 @@ mod tests {
         }
     }
 
+    /// A store that RECORDS WHICH pointer method ran, so "adoption never calls `put_pointer`" is
+    /// measured rather than asserted from a comment (review carry-over 1).
+    ///
+    /// `CountingStore` cannot serve this: it counts reads and writes, and `put_pointer` and
+    /// `commit_pointer` are both one write. The distinction that matters is *which* write, because
+    /// only `commit_pointer` compares the expected live generation — the whole reason a racing lane
+    /// can lose safely rather than overwrite a peer's adoption.
+    struct PointerSpy {
+        inner: MemoryLessonStore,
+        pointer_calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl PointerSpy {
+        fn new() -> Self {
+            Self {
+                inner: MemoryLessonStore::new(),
+                pointer_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.pointer_calls.lock_ok().clone()
+        }
+    }
+
+    impl LessonStorage for PointerSpy {
+        fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+            self.inner.generations(scope)
+        }
+
+        fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+            self.inner.pointer(scope)
+        }
+
+        fn put_generation(
+            &self,
+            scope: &LessonScope,
+            generation: &Generation,
+        ) -> Result<(), StoreError> {
+            self.inner.put_generation(scope, generation)
+        }
+
+        fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+            self.pointer_calls.lock_ok().push("put_pointer");
+            self.inner.put_pointer(pointer)
+        }
+
+        fn commit_pointer(
+            &self,
+            pointer: &LessonPointer,
+            expected_live: Option<u64>,
+        ) -> Result<(), StoreError> {
+            self.pointer_calls.lock_ok().push("commit_pointer");
+            self.inner.commit_pointer(pointer, expected_live)
+        }
+
+        fn append_generation(
+            &self,
+            scope: &LessonScope,
+            lessons: Vec<Lesson>,
+            from_failure: Option<String>,
+            cap: usize,
+        ) -> Result<Generation, StoreError> {
+            self.inner
+                .append_generation(scope, lessons, from_failure, cap)
+        }
+
+        fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+            self.inner.trial_of(scope, gen)
+        }
+
+        fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+            self.inner.put_trial(scope, gen, trial)
+        }
+
+        fn bump_trial(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            successes: u64,
+            tasks: u64,
+            matched_tasks: u64,
+        ) -> Result<Trial, StoreError> {
+            self.inner
+                .bump_trial(scope, gen, successes, tasks, matched_tasks)
+        }
+
+        fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+            self.inner.status_of(scope, gen)
+        }
+
+        fn paired_of(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+        ) -> Result<Option<PairedOutcome>, StoreError> {
+            self.inner.paired_of(scope, gen)
+        }
+
+        fn put_status(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            status: GenerationStatus,
+            paired: Option<PairedOutcome>,
+        ) -> Result<(), StoreError> {
+            self.inner.put_status(scope, gen, status, paired)
+        }
+    }
+
+    /// Carry-over 1, the load-bearing half: adoption moves the pointer **only** through
+    /// `commit_pointer`. A `put_pointer` here would be an unconditional write, so a lane that
+    /// trialled against generation 2 could overwrite a peer's adoption of generation 3.
+    #[test]
+    fn the_adoption_path_never_calls_put_pointer() {
+        let store = PointerSpy::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        let candidate = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l1")],
+                Some("fail-1".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        // Only the calls the ADOPTION makes are under test, not the fixture's own setup.
+        *store.pointer_calls.lock_ok() = Vec::new();
+
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 40), (Outcome::Completed, 12));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        let wrote = apply_adoption(
+            &store,
+            &scope,
+            1,
+            candidate.gen,
+            trial,
+            decision,
+            domain.min_tasks_for_comparison,
+        )
+        .unwrap();
+        assert_eq!(wrote, AdoptionWrite::Adopted);
+        assert_eq!(
+            store.calls(),
+            vec!["commit_pointer"],
+            "the adoption pointer write is the compare-and-set, never the unconditional write"
+        );
+        assert_eq!(store.pointer(&scope).unwrap().unwrap().live, candidate.gen);
+    }
+
+    /// Carry-over 2: on a stale commit the candidate is recorded `rejected-stale`, the peer's
+    /// pointer is left exactly where the peer put it, and there is **no retry**.
+    #[test]
+    fn a_stale_commit_records_rejected_stale_and_does_not_retry() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        // The candidate this lane measured against generation 1...
+        let stale = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l1")],
+                Some("fail-1".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        // ...while a PEER adopted its own candidate, moving the pointer to generation 2.
+        let peer = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l2")],
+                Some("fail-2".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: peer.gen,
+                    best: peer.gen,
+                },
+                Some(1),
+            )
+            .unwrap();
+
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 40), (Outcome::Completed, 12));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        let wrote = apply_adoption(
+            &store,
+            &scope,
+            // The trial measured against generation 1, which is no longer live.
+            1,
+            stale.gen,
+            trial,
+            decision,
+            domain.min_tasks_for_comparison,
+        )
+        .unwrap();
+
+        assert_eq!(
+            wrote,
+            AdoptionWrite::RejectedStale,
+            "a peer that moved the pointer makes this lane's candidate stale, not adopted"
+        );
+        assert_eq!(
+            store.status_of(&scope, stale.gen).unwrap(),
+            GenerationStatus::RejectedStale,
+            "the stale candidate is kept, numbered and marked rejected-stale"
+        );
+        assert_eq!(
+            store.pointer(&scope).unwrap().unwrap().live,
+            peer.gen,
+            "the peer's decision stands: a stale lane must not overwrite it"
+        );
+    }
+
     /// §6.3: a generation holds at most the scope's cap, refused at the one door it comes in by.
     #[test]
     fn a_generation_refuses_a_ninth_lesson() {
@@ -6806,8 +8003,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The status record carries HOW the paired trial ended, so an adoption is auditable after the
-    /// fact (§9.5) — not just that it happened.
+    /// The status record carries HOW the paired trial ended — **both sides** — so an adoption is
+    /// auditable after the fact (§9.5), not just that it happened.
     #[test]
     fn a_status_record_carries_the_paired_trial_result() {
         let root = temp_root();
@@ -6822,8 +8019,15 @@ mod tests {
             "nothing recorded yet"
         );
         let paired = PairedOutcome {
-            outcome: Outcome::Stuck,
-            steps: 40,
+            incumbent_gen: 1,
+            incumbent: Attempt {
+                outcome: Outcome::Stuck,
+                steps: 40,
+            },
+            candidate: Attempt {
+                outcome: Outcome::Completed,
+                steps: 12,
+            },
         };
         store
             .put_status(&scope, 1, GenerationStatus::Adopted, Some(paired))
@@ -6835,9 +8039,24 @@ mod tests {
         assert_eq!(
             store.paired_of(&scope, 1).unwrap(),
             Some(paired),
-            "how the attempt ended is recorded with the status"
+            "both sides of the trial are recorded with the status"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The paired record names the generation it measured against, so a rejection can be told from
+    /// a trial against a set the pointer had already left. A one-sided record predates the
+    /// incumbent's side and is refused rather than read as a guess.
+    #[test]
+    fn a_one_sided_paired_record_is_refused() {
+        let legacy = serde_json::json!({ "outcome": "stuck", "steps": 40 });
+        assert!(
+            matches!(
+                PairedOutcome::from_value(&legacy),
+                Err(StoreError::Malformed(_))
+            ),
+            "a record without the incumbent's side must not be read as if it had one"
+        );
     }
 
     /// `best` names a generation, so it must be one that is stored (S3): a recorded best that is
@@ -6916,5 +8135,482 @@ mod tests {
             "an unparseable final line is the crash tail S1 tolerates"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The LEARNING half — the rewrite, the trial and the adoption (#640 §9.3, §9.5, §6.3).
+    // -----------------------------------------------------------------------------------------
+
+    /// The ladder is the merged tuple: two rungs thinking **ON**, the third **OFF** (§9.3, A.7), and
+    /// it is the only call in the module that ever thinks on.
+    #[test]
+    fn the_rewrite_ladder_thinks_on_until_the_last_rung() {
+        let first = rewrite_rung(0).expect("rung 0 exists");
+        assert_eq!(first.0, 5_000);
+        assert_eq!(
+            first.1,
+            CallOptions::side("enabled", REWRITE_TEMPERATURE_TENTHS),
+            "the first rung thinks on at the tested rewrite temperature"
+        );
+        assert_eq!(
+            rewrite_rung(1).expect("rung 1 exists").1.thinking,
+            Some("enabled"),
+            "the second rung still thinks on"
+        );
+        let last = rewrite_rung(2).expect("rung 2 exists");
+        assert_eq!(last.0, 1_400);
+        assert_eq!(
+            last.1.thinking,
+            Some("disabled"),
+            "the third rung thinks off"
+        );
+        assert!(rewrite_rung(3).is_none(), "the ladder is exactly three rungs");
+    }
+
+    /// A completed task never triggers a rewrite (§5.1, §5.3): success is not evidence of a wall.
+    #[test]
+    fn a_completed_task_never_rewrites() {
+        let trigger = RewriteTrigger::new(Outcome::Completed, 0, true);
+        assert!(!trigger.task_failed());
+        assert!(!trigger.fires(), "a success must not teach a lesson (§4.3)");
+        assert!(
+            !rewrite_permitted(
+                ReasoningSettings {
+                    gate: true,
+                    parts: false,
+                },
+                RunKind::Training,
+                trigger,
+            ),
+            "even with the gate on, a completed task does not rewrite"
+        );
+    }
+
+    /// Exactly **one** rewrite per failed task (§6.3): the parse ladder is one rewrite retried.
+    #[test]
+    fn one_rewrite_per_failed_task() {
+        let first = RewriteTrigger::new(Outcome::Stuck, 0, true);
+        assert!(first.fires(), "a failed task rewrites once");
+        let spent = RewriteTrigger::new(Outcome::Stuck, MAX_REWRITES_PER_TASK, true);
+        assert!(!spent.fires(), "the one rewrite this task has is already spent");
+    }
+
+    /// A rewrite is never started mid-task, whatever the outcome (§5.1).
+    #[test]
+    fn no_rewrite_before_the_task_ends() {
+        assert!(
+            !RewriteTrigger::new(Outcome::Stuck, 0, false).fires(),
+            "the rewrite fires at task END only"
+        );
+    }
+
+    /// The gate stays off by default, so a default run never learns (#640 §13).
+    #[test]
+    fn the_gate_off_permits_no_rewrite() {
+        assert!(!rewrite_permitted(
+            ReasoningSettings::default(),
+            RunKind::Training,
+            RewriteTrigger::new(Outcome::Stuck, 0, true),
+        ));
+    }
+
+    /// The tie rule is a SETTING, and its default is the tested one. `PhaseBudget::training()`
+    /// carries it, so every existing caller gets the tested direction without saying so.
+    #[test]
+    fn the_tie_rule_is_a_setting_whose_default_adopts_the_candidate() {
+        assert_eq!(
+            TieRule::default(),
+            TieRule::Candidate,
+            "the tested rule is the default: a rewritten set goes live unless it is strictly worse"
+        );
+        assert_eq!(
+            PhaseBudget::training().tie_rule,
+            TieRule::Candidate,
+            "an uncapped training budget carries the default tie rule"
+        );
+    }
+
+    /// The OTHER tie rule is reachable, so the setting is a real setting and not a constant with a
+    /// doc comment. With `Incumbent`, an `Equal` trial keeps the live set.
+    #[test]
+    fn the_incumbent_tie_rule_keeps_the_live_set_on_a_tie() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 40), (Outcome::Stuck, 55));
+        let budget = PhaseBudget {
+            tie_rule: TieRule::Incumbent,
+            ..PhaseBudget::training()
+        };
+        let decision = consider_adoption(trial, &domain.outcome_rank, budget);
+        assert_eq!(
+            decision.reason,
+            AdoptionReason::Tie,
+            "the reason is still a tie: the setting decides what a tie DOES"
+        );
+        assert!(
+            !decision.adopted,
+            "under the incumbent rule a tie keeps the live set"
+        );
+        assert!(
+            decision.stores_generation(),
+            "the candidate is stored and numbered whatever the tie rule says"
+        );
+    }
+
+    /// The default's direction is asserted through the setting, so flipping the default fails here
+    /// rather than silently changing what ships.
+    #[test]
+    fn the_default_tie_rule_still_adopts_the_candidate() {
+        let domain = test_domain();
+        for (incumbent, candidate) in [
+            ((Outcome::Stuck, 40), (Outcome::Stuck, 55)),
+            ((Outcome::OutOfBudget, 12), (Outcome::OutOfBudget, 99)),
+            ((Outcome::StalledOut, 3), (Outcome::StalledOut, 4)),
+        ] {
+            let trial = TrialRun::paired(incumbent, candidate);
+            let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+            assert_eq!(decision.reason, AdoptionReason::Tie);
+            assert!(
+                decision.adopted,
+                "{incumbent:?} vs {candidate:?}: the default tie rule adopts the candidate"
+            );
+        }
+    }
+
+    /// **A tie adopts the CANDIDATE** (§9.5). `Stuck@40` old vs `Stuck@55` new is `Equal`, because
+    /// `attempt_order` compares steps only inside `Completed`, so the rewritten set goes live.
+    /// Pinned deliberately: the prose drifted once in the other direction.
+    #[test]
+    fn a_tie_adopts_the_candidate() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 40), (Outcome::Stuck, 55));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert_eq!(
+            decision.reason,
+            AdoptionReason::Tie,
+            "two stuck attempts are Equal whatever their step counts"
+        );
+        assert!(decision.adopted, "a tie adopts the candidate, not the incumbent");
+        assert!(decision.moves_pointer(), "an adopted candidate moves the pointer");
+        assert!(decision.stores_generation());
+    }
+
+    /// The same rule holds in the other two non-completed classes, so the step count never decides
+    /// there either.
+    #[test]
+    fn ties_in_every_non_completed_class_adopt_the_candidate() {
+        let domain = test_domain();
+        for outcome in [Outcome::OutOfBudget, Outcome::StalledOut] {
+            let trial = TrialRun::paired((outcome, 12), (outcome, 99));
+            let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+            assert_eq!(
+                decision.reason,
+                AdoptionReason::Tie,
+                "{outcome:?} vs {outcome:?} is not a step comparison"
+            );
+            assert!(decision.adopted, "{outcome:?}: a tie adopts the candidate");
+        }
+    }
+
+    /// A strictly worse candidate is refused — and is still a stored, numbered generation (§6.3).
+    #[test]
+    fn a_strictly_worse_candidate_is_rejected_but_still_stored() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Completed, 10), (Outcome::Stuck, 5));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert_eq!(decision.reason, AdoptionReason::StrictlyWorse);
+        assert!(!decision.adopted);
+        assert!(!decision.moves_pointer(), "the pointer is the single commit point");
+        assert!(
+            decision.stores_generation(),
+            "a rejected candidate is stored and numbered, not discarded"
+        );
+    }
+
+    /// A better candidate goes live.
+    #[test]
+    fn a_better_candidate_is_adopted() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 5), (Outcome::Completed, 10));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert_eq!(decision.reason, AdoptionReason::Better);
+        assert!(decision.adopted);
+    }
+
+    /// Inside `Completed`, fewer steps is better — the one class where the step count decides.
+    #[test]
+    fn fewer_steps_wins_inside_the_completed_class() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Completed, 10), (Outcome::Completed, 11));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert_eq!(
+            decision.reason,
+            AdoptionReason::StrictlyWorse,
+            "a slower completion is worse, so it is not a tie"
+        );
+        assert!(!decision.adopted);
+    }
+
+    /// A task that cannot be replayed is never trialled, so its candidate never goes live (§9.5, S3).
+    #[test]
+    fn an_untrialled_candidate_never_goes_live() {
+        let domain = test_domain();
+        let trial = TrialRun::untrialled((Outcome::Stuck, 5));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert_eq!(decision.reason, AdoptionReason::Untrialled);
+        assert!(!decision.adopted, "untrialled means rejected-untrialled");
+    }
+
+    /// An evaluation run writes **nothing**: no rewrite, no adoption, no generation (§12.4).
+    #[test]
+    fn an_evaluation_run_writes_nothing() {
+        let domain = test_domain();
+        let budget = PhaseBudget {
+            adoptions: Adoptions::Unlimited,
+            adopted_so_far: 0,
+            kind: RunKind::Evaluation,
+            tie_rule: TieRule::Candidate,
+        };
+        let trial = TrialRun::paired((Outcome::Completed, 10), (Outcome::Completed, 2));
+        let decision = consider_adoption(trial, &domain.outcome_rank, budget);
+        assert_eq!(decision.reason, AdoptionReason::NotTraining);
+        assert!(!decision.adopted, "a scored run must not adopt");
+        assert!(
+            !decision.stores_generation(),
+            "a scored run must persist no generation"
+        );
+        assert!(!RunKind::Evaluation.may_write());
+        assert!(
+            !rewrite_permitted(
+                ReasoningSettings {
+                    gate: true,
+                    parts: false,
+                },
+                RunKind::Evaluation,
+                RewriteTrigger::new(Outcome::Stuck, 0, true),
+            ),
+            "a scored run must not rewrite"
+        );
+    }
+
+    /// The adoption cap is a DOMAIN PARAMETER counted per scope per phase (§6.3, S3).
+    #[test]
+    fn the_adoption_cap_is_the_domains() {
+        let domain = test_domain();
+        let trial = TrialRun::paired((Outcome::Stuck, 1), (Outcome::Stuck, 2));
+        let under = PhaseBudget {
+            adoptions: Adoptions::Limited(3),
+            adopted_so_far: 2,
+            kind: RunKind::Training,
+            tie_rule: TieRule::Candidate,
+        };
+        assert!(
+            consider_adoption(trial, &domain.outcome_rank, under).adopted,
+            "two of three adoptions spent still allows one"
+        );
+        let spent = PhaseBudget {
+            adoptions: Adoptions::Limited(3),
+            adopted_so_far: 3,
+            kind: RunKind::Training,
+            tie_rule: TieRule::Candidate,
+        };
+        let decision = consider_adoption(trial, &domain.outcome_rank, spent);
+        assert_eq!(decision.reason, AdoptionReason::CapReached);
+        assert!(!decision.adopted);
+        assert!(
+            decision.stores_generation(),
+            "a capped candidate is still stored and numbered"
+        );
+    }
+
+    /// The revert is a domain parameter, applies only at the phase boundary, and never on a scored
+    /// run (§6.3).
+    #[test]
+    fn the_end_of_phase_revert_is_a_domain_parameter() {
+        let domain = test_domain();
+        assert!(
+            end_of_phase_revert(&domain, RunKind::Training, Some(0.4), Some(0.6)),
+            "a live rate below best reverts to best"
+        );
+        assert!(
+            !end_of_phase_revert(&domain, RunKind::Training, Some(0.6), Some(0.6)),
+            "equal is not below, so the pointer stays put (ties go to the earlier set)"
+        );
+        assert!(
+            !end_of_phase_revert(&domain, RunKind::Training, None, Some(0.6)),
+            "a generation below the comparison minimum has no rate to revert on"
+        );
+        assert!(
+            !end_of_phase_revert(&domain, RunKind::Evaluation, Some(0.4), Some(0.6)),
+            "a scored run writes nothing, including a revert"
+        );
+        let mut declines = test_domain();
+        declines.end_of_phase_revert = false;
+        assert!(
+            !end_of_phase_revert(&declines, RunKind::Training, Some(0.1), Some(0.9)),
+            "a domain that declines the revert never gets one"
+        );
+    }
+
+    /// A well-formed reply becomes the candidate set (§9.3).
+    #[test]
+    fn a_valid_rewrite_is_accepted() {
+        let domain = test_domain();
+        let reply = r#"[{"when":"after a repetition loop","lesson":"AVOID retry after a loop","prefer":null,"avoid":"retry"}]"#;
+        match parse_rewrite(&domain, reply) {
+            Rewrite::Accepted(lessons) => {
+                assert_eq!(lessons.len(), 1);
+                assert_eq!(lessons[0].avoid.as_deref(), Some("retry"));
+                assert_eq!(lessons[0].prefer, None);
+                assert!(lessons[0].instruction.starts_with("AVOID"));
+                assert_eq!(lessons[0].stored_rank, 0);
+            }
+            Rewrite::Rejected(reason) => panic!("a valid set must be accepted, got {reason:?}"),
+        }
+    }
+
+    /// An unparseable reply keeps the **old** set: it must never blank the lessons (§9.3).
+    #[test]
+    fn an_unparseable_rewrite_keeps_the_old_set() {
+        let domain = test_domain();
+        let old = vec![lesson("l0", None, Some("retry"))];
+        for reply in ["", "not json at all", "{oops}", "[{bad json}]", "no array here"] {
+            let parsed = parse_rewrite(&domain, reply);
+            assert!(!parsed.is_accepted(), "reply {reply:?} must be refused");
+            assert_eq!(
+                parsed.live_or(old.clone()),
+                old,
+                "an unparseable rewrite keeps the old set, never blanks it"
+            );
+        }
+    }
+
+    /// A declared kind outside the domain's closed list is refused (§3.2, M1).
+    #[test]
+    fn a_kind_outside_the_closed_list_is_rejected() {
+        let domain = test_domain();
+        let reply = r#"[{"when":"x","lesson":"PREFER escalate always","prefer":"escalate","avoid":null}]"#;
+        match parse_rewrite(&domain, reply) {
+            Rewrite::Rejected(RewriteRejection::KindOutsideList(message)) => {
+                assert!(
+                    message.contains("escalate"),
+                    "the refusal names the kind: {message}"
+                );
+            }
+            other => panic!("`escalate` is not a recovery kind, got {other:?}"),
+        }
+    }
+
+    /// A lesson carrying a task-specific identifier is refused (§9.3 "No identifiers, no labels").
+    #[test]
+    fn a_task_specific_identifier_is_rejected() {
+        let domain = test_domain();
+        for reply in [
+            r#"[{"when":"x","lesson":"AVOID running `cargo_test_runner` again","prefer":null,"avoid":"retry"}]"#,
+            r#"[{"when":"x","lesson":"AVOID editing /src/planner.rs again","prefer":null,"avoid":"retry"}]"#,
+            r#"[{"when":"x","lesson":"AVOID retrying issue #647","prefer":null,"avoid":"retry"}]"#,
+        ] {
+            match parse_rewrite(&domain, reply) {
+                Rewrite::Rejected(RewriteRejection::TaskSpecificIdentifier(message)) => {
+                    assert!(!message.is_empty(), "the refusal names what it saw");
+                }
+                other => panic!("{reply} names something task-specific, got {other:?}"),
+            }
+        }
+    }
+
+    /// More lessons than the domain's set holds is refused (§9.3 "At most 8").
+    #[test]
+    fn too_many_lessons_is_rejected() {
+        let domain = test_domain();
+        let items = (0..domain.lessons_per_set + 1)
+            .map(|i| {
+                format!(
+                    r#"{{"when":"situation {i}","lesson":"AVOID retry in case {i}","prefer":null,"avoid":"retry"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        match parse_rewrite(&domain, &format!("[{items}]")) {
+            Rewrite::Rejected(RewriteRejection::TooMany { found, limit }) => {
+                assert_eq!(found, domain.lessons_per_set + 1);
+                assert_eq!(limit, domain.lessons_per_set);
+            }
+            other => panic!("one lesson over the set must be refused, got {other:?}"),
+        }
+    }
+
+    /// The rewrite is shown the last 60 choices — and the **newest** ones, because the fatal choice is
+    /// often late (§9.3, A.10).
+    #[test]
+    fn the_rewrite_input_keeps_the_newest_sixty_choices() {
+        let lines = (0..70_u64)
+            .map(|i| ChoiceLine {
+                seq: i,
+                state: String::new(),
+                options: vec![("A".into(), Some("retry".into()))],
+                memory: Vec::new(),
+                pick: Some("A".into()),
+                outcome: None,
+            })
+            .collect::<Vec<_>>();
+        let input = RewriteInput::new(
+            lines,
+            "final".into(),
+            Outcome::Stuck,
+            "wasted".into(),
+            Vec::new(),
+        );
+        assert_eq!(input.choices.len(), REWRITE_CONTEXT_CHOICES);
+        assert_eq!(
+            input.choices.first().map(|line| line.seq),
+            Some(10),
+            "the first ten are dropped, not the last ten"
+        );
+        assert_eq!(input.choices.last().map(|line| line.seq), Some(69));
+    }
+
+    /// The message carries the whole attempt, including what each lesson's directive **said** and what
+    /// happened after the pick — without that the rewrite cannot blame and drop a bad lesson (§9.3).
+    #[test]
+    fn the_rewrite_message_shows_the_attempt_and_the_lessons_held() {
+        let line = ChoiceLine {
+            seq: 3,
+            state: "step 3".into(),
+            options: vec![
+                ("A".into(), Some("retry".into())),
+                ("B".into(), Some("narrow".into())),
+            ],
+            memory: vec![
+                ("l0".into(), "AVOID A: it loops".into(), true),
+                ("l1".into(), "PREFER B: it narrows".into(), false),
+            ],
+            pick: Some("A".into()),
+            outcome: Some(Outcome::Stuck),
+        };
+        let input = RewriteInput::new(
+            vec![line],
+            "gate still red".into(),
+            Outcome::Stuck,
+            "two turns".into(),
+            vec![lesson("l0", None, Some("retry"))],
+        );
+        let message = rewrite_user_message(&input);
+        for expected in [
+            "options: A=retry, B=narrow",
+            "state: step 3",
+            "memory [l0]: AVOID A: it loops",
+            "memory (dropped) [l1]: PREFER B: it narrows",
+            "pick: A; then: stuck",
+            "Final state:\ngate still red",
+            "Outcome: stuck",
+            "Work wasted: two turns",
+            "Lessons held:",
+            "when choosing between running the check and editing more: avoid retrying the same call",
+        ] {
+            assert!(
+                message.contains(expected),
+                "the rewrite message must carry {expected:?}; got {message}"
+            );
+        }
     }
 }
