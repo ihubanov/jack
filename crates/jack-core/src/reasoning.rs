@@ -70,8 +70,11 @@ use jack_graph::choice::{
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::MutexExt;
 
 /// The environment switch. Default **off**; off must be byte-identical to today (§13).
 pub const ENV_REASONING_AGENT: &str = "JACK_REASONING_AGENT";
@@ -1296,6 +1299,1734 @@ impl LessonScope {
             "jack-lessons/{}/{}/{}",
             self.project, self.role, self.domain
         )
+    }
+
+    /// The scope as the stored pointer carries it (§6.1: all three are **fields** in the record,
+    /// never keys).
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "project": self.project,
+            "role": self.role,
+            "domain": self.domain,
+        })
+    }
+
+    /// Read a stored scope back.
+    ///
+    /// # Errors
+    ///
+    /// A component is missing. All three are required: a scope with two of them is a different
+    /// scope, and inferring the third would load one lane's lessons into another's run.
+    pub fn from_value(value: &Value) -> Result<Self, StoreError> {
+        let field = |name: &str| -> Result<String, StoreError> {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    StoreError::Malformed(format!("a lesson scope needs a '{name}' string"))
+                })
+        };
+        Ok(Self {
+            project: field("project")?,
+            role: field("role")?,
+            domain: field("domain")?,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The STORE half (#640 part 1): generations, the pointer, and the harness's loaded set.
+// ---------------------------------------------------------------------------------------------
+
+/// One stored generation: a numbered lesson set for one scope (§6.3).
+///
+/// A generation is **immutable once written**. The only thing that ever changes about it is its
+/// trial score, which the adoption rule appends; the lessons themselves are never rewritten in
+/// place, because a candidate set is compared against the one that was live when the trial began
+/// (§6.4) and an in-place edit would destroy the half of that comparison that was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Generation {
+    /// The generation number, **1-based** and per scope. Numbers are never reused: the next
+    /// candidate is `max + 1` even when every earlier one was rejected (§6.3).
+    pub gen: u64,
+    /// The set. At most [`JACK_LESSONS_PER_SET`] lessons (§6.3) — enforced at construction, so a
+    /// stored generation can never hold a ninth.
+    pub lessons: Vec<Lesson>,
+    /// The attempt id the rewrite that produced this set came from (§6.3 `from_failure`), or
+    /// `None` for a hand-authored seed set. Carried so the trace can say which failure taught it.
+    pub from_failure: Option<String>,
+    /// How the set has scored while it was live (§6.3 `trial`).
+    pub trial: Trial,
+}
+
+impl Generation {
+    /// A generation, refusing a set larger than the cap (§6.3).
+    ///
+    /// The cap is checked **here**, at the one door a generation comes in through, rather than by
+    /// each writer: a generation that could hold nine lessons would make every downstream count
+    /// (the prompt's "at most 8", the rewrite's own array length) a claim about the writer rather
+    /// than about the record.
+    ///
+    /// # Errors
+    ///
+    /// The set holds more than `cap` lessons.
+    pub fn new(
+        gen: u64,
+        lessons: Vec<Lesson>,
+        from_failure: Option<String>,
+        cap: usize,
+    ) -> Result<Self, StoreError> {
+        if lessons.len() > cap {
+            return Err(StoreError::TooManyLessons {
+                held: lessons.len(),
+                cap,
+            });
+        }
+        Ok(Self {
+            gen,
+            lessons,
+            from_failure,
+            trial: Trial::default(),
+        })
+    }
+
+    /// The generation as the stored JSON record (§6.3's shape).
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "record": GENERATION_RECORD,
+            "gen": self.gen,
+            "lessons": self
+                .lessons
+                .iter()
+                .map(|lesson| json!({
+                    "id": lesson.id,
+                    "when": lesson.cue,
+                    "lesson": lesson.instruction,
+                    "prefer": lesson.prefer,
+                    "avoid": lesson.avoid,
+                    "stored_rank": lesson.stored_rank,
+                }))
+                .collect::<Vec<_>>(),
+            "from_failure": self.from_failure,
+            "trial": self.trial.to_value(),
+        })
+    }
+
+    /// Read a stored generation back.
+    ///
+    /// # Errors
+    ///
+    /// The record is not a generation, or a lesson in it is missing a required field. A malformed
+    /// line is reported rather than skipped: silently dropping a generation would renumber nothing
+    /// and leave a hole the next writer would fill, which is the reuse §6.3 forbids.
+    pub fn from_value(value: &Value) -> Result<Self, StoreError> {
+        if value.get("record").and_then(Value::as_str) != Some(GENERATION_RECORD) {
+            return Err(StoreError::Malformed("not a generation record".to_string()));
+        }
+        let gen = value
+            .get("gen")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| StoreError::Malformed("a generation needs a number".to_string()))?;
+        let lessons = value
+            .get("lessons")
+            .and_then(Value::as_array)
+            .ok_or_else(|| StoreError::Malformed("a generation needs a lesson array".to_string()))?
+            .iter()
+            .map(lesson_from_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let from_failure = value
+            .get("from_failure")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let trial = value
+            .get("trial")
+            .map_or_else(Trial::default, Trial::from_value);
+        Ok(Self {
+            gen,
+            lessons,
+            from_failure,
+            trial,
+        })
+    }
+}
+
+/// Read one stored lesson out of a generation's JSON.
+fn lesson_from_value(value: &Value) -> Result<Lesson, StoreError> {
+    let field = |name: &str| -> Result<String, StoreError> {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| StoreError::Malformed(format!("a lesson needs a '{name}' string")))
+    };
+    let optional = |name: &str| -> Option<String> {
+        value.get(name).and_then(Value::as_str).map(str::to_string)
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let stored_rank = value
+        .get("stored_rank")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    Ok(Lesson {
+        id: field("id")?,
+        cue: field("when")?,
+        instruction: field("lesson")?,
+        prefer: optional("prefer"),
+        avoid: optional("avoid"),
+        stored_rank,
+    })
+}
+
+/// A generation's trial record: how often it was live and how often the task ended well (§6.3).
+///
+/// The score is **`{successes, tasks}`, never a bare count** — a raw count favours whichever set
+/// happened to live longest, and the rate is the only comparison `best` may be ranked on (S3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trial {
+    /// Tasks that ended well while this generation was live.
+    pub successes: u64,
+    /// Tasks it was live for.
+    pub tasks: u64,
+    /// Tasks in which this generation **matched at least one lesson**. Zero is the fact the spec
+    /// calls "a run where the agent never fired", which reads as inconclusive rather than as
+    /// evidence the lessons did not help (§12.2, M6).
+    pub matched_tasks: u64,
+}
+
+impl Trial {
+    /// Whether this generation has the minimum sample to be **ranked** for `best` (§6.3, S3).
+    /// It governs ranking only, **never** adoption.
+    #[must_use]
+    pub fn comparable(&self, min_tasks: u64) -> bool {
+        self.tasks >= min_tasks
+    }
+
+    /// The success **rate**, or `None` with no tasks behind it — the absence is reported rather
+    /// than answered as `0.0`, which would rank an untested set below a measured bad one.
+    #[must_use]
+    pub fn success_rate(&self) -> Option<f64> {
+        if self.tasks == 0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        Some(self.successes as f64 / self.tasks as f64)
+    }
+
+    /// The trial as the stored object.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        json!({
+            "successes": self.successes,
+            "tasks": self.tasks,
+            "matched_tasks": self.matched_tasks,
+        })
+    }
+
+    /// Read a stored trial back; a missing or partial object is an all-zero trial rather than an
+    /// error, because a generation written before a field existed is still a valid generation.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Self {
+        let field = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or(0);
+        Self {
+            successes: field("successes"),
+            tasks: field("tasks"),
+            matched_tasks: field("matched_tasks"),
+        }
+    }
+}
+
+/// Where a generation sits in the rewrite lifecycle (G3).
+///
+/// The tested harness records, per rewrite, the trial outcome of both attempts and whether the
+/// candidate was adopted. A generation's lesson list is immutable and its [`Trial`] only counts;
+/// neither can say *what happened to this candidate*, so the status is its own record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationStatus {
+    /// Written but not yet trialled. It is inert until a pointer names it (§6.3).
+    Candidate,
+    /// Trialled and adopted: the pointer named it.
+    Adopted,
+    /// Trialled and kept out because the incumbent was strictly better (§9.5).
+    Rejected,
+    /// Stored but **not trialled**, because another lane moved the pointer while the trial ran
+    /// (§6.4 S4) or the task could not be replayed (§9.5 S3). It is kept and numbered.
+    RejectedStale,
+}
+
+impl GenerationStatus {
+    /// The stored spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Adopted => "adopted",
+            Self::Rejected => "rejected",
+            Self::RejectedStale => "rejected-stale",
+        }
+    }
+
+    /// Read a stored spelling back.
+    ///
+    /// # Errors
+    ///
+    /// The spelling is not one of the four. An unknown status is reported rather than defaulted:
+    /// silently reading a corrupt status as `Candidate` would let a rejected set look triallable.
+    pub fn from_stored(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "candidate" => Ok(Self::Candidate),
+            "adopted" => Ok(Self::Adopted),
+            "rejected" => Ok(Self::Rejected),
+            "rejected-stale" => Ok(Self::RejectedStale),
+            other => Err(StoreError::Malformed(format!(
+                "'{other}' is not a generation status"
+            ))),
+        }
+    }
+}
+
+/// The pointer record: one per scope, and the **single commit point** (§6.3, A.8).
+///
+/// Nothing else in the store makes a generation visible. A candidate is written in full first and
+/// is inert until a pointer names it, so a half-written generation can never be read — and a
+/// crashed rewrite leaves the previous generation live, always.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonPointer {
+    /// The scope this pointer governs.
+    pub scope: LessonScope,
+    /// The generation the harness must load (§6.3 `live`).
+    pub live: u64,
+    /// The best-scoring generation recorded for this scope (§6.3 `best`). It is **recorded**, not
+    /// followed: a revert is an explicit pointer move back to it at a phase boundary, never an
+    /// automatic one (§6.3, S3).
+    pub best: u64,
+}
+
+impl LessonPointer {
+    /// The pointer as the stored JSON record.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "record": POINTER_RECORD,
+            "scope": self.scope.to_value(),
+            "live": self.live,
+            "best": self.best,
+        })
+    }
+
+    /// Read a stored pointer back.
+    ///
+    /// # Errors
+    ///
+    /// The record is not a pointer, or it names no scope. A pointer whose scope cannot be read is
+    /// refused rather than guessed at: attributing it to the wrong scope would load one lane's
+    /// lessons into another's run.
+    pub fn from_value(value: &Value) -> Result<Self, StoreError> {
+        if value.get("record").and_then(Value::as_str) != Some(POINTER_RECORD) {
+            return Err(StoreError::Malformed("not a pointer record".to_string()));
+        }
+        let scope = value
+            .get("scope")
+            .ok_or_else(|| StoreError::Malformed("a pointer needs a scope".to_string()))
+            .and_then(LessonScope::from_value)?;
+        let live = value.get("live").and_then(Value::as_u64).ok_or_else(|| {
+            StoreError::Malformed("a pointer needs a live generation".to_string())
+        })?;
+        let best = value.get("best").and_then(Value::as_u64).unwrap_or(live);
+        Ok(Self { scope, live, best })
+    }
+}
+
+/// What went wrong talking to the lesson store.
+///
+/// A plain enum rather than a boxed error: the two failure classes the caller must react to
+/// differently — "the write was refused, the pointer did not move" and "the pointer names a
+/// generation that is not there" — are distinguishable without downcasting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The store could not be read or written.
+    Io(String),
+    /// A stored line is not the record it claims to be.
+    Malformed(String),
+    /// A set was offered with more lessons than the scope's cap allows (§6.3).
+    TooManyLessons {
+        /// How many it held.
+        held: usize,
+        /// The cap it exceeded.
+        cap: usize,
+    },
+    /// The pointer names a generation the store does not hold, so loading it would invent a set.
+    /// The previous generation stays live: an unreadable pointer is not a pointer move.
+    MissingGeneration {
+        /// The scope.
+        scope: String,
+        /// The number the pointer named.
+        gen: u64,
+    },
+    /// A compare-and-set commit found the pointer already moved. The adoption path commits only
+    /// against the live generation its paired trial measured, so a peer lane moving the pointer
+    /// makes this lane's candidate stale: it is kept and numbered, not adopted (§6.4 S4).
+    Stale {
+        /// The scope.
+        scope: String,
+        /// The generation the writer measured its candidate against; `None` is the cold start.
+        expected: Option<u64>,
+        /// The generation that is actually live now; `None` if the pointer was never written.
+        found: Option<u64>,
+    },
+    /// A number is already taken for this scope. Numbers are never reused (§6.3). It is its own
+    /// variant rather than `Malformed` because it is a **refused write** the caller resolves by
+    /// re-reading and allocating again, not a corrupt line it should report.
+    NumberTaken {
+        /// The scope.
+        scope: String,
+        /// The number already stored.
+        gen: u64,
+    },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(reason) => write!(f, "lesson store i/o: {reason}"),
+            Self::Malformed(reason) => write!(f, "lesson store record: {reason}"),
+            Self::TooManyLessons { held, cap } => {
+                write!(
+                    f,
+                    "a lesson set holds {held}, which is over the cap of {cap}"
+                )
+            }
+            Self::MissingGeneration { scope, gen } => {
+                write!(
+                    f,
+                    "the pointer for {scope} names generation {gen}, which is not stored"
+                )
+            }
+            Self::Stale {
+                scope,
+                expected,
+                found,
+            } => {
+                let name = |gen: Option<u64>| match gen {
+                    Some(gen) => format!("generation {gen}"),
+                    None => "no pointer".to_string(),
+                };
+                write!(
+                    f,
+                    "the pointer for {scope} moved: this trial measured {} and {} is live",
+                    name(*expected),
+                    name(*found)
+                )
+            }
+            Self::NumberTaken { scope, gen } => {
+                write!(
+                    f,
+                    "generation {gen} is already stored for {scope}, and numbers are never reused"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// The stored records' own type tags, so one file per scope can hold both kinds and each line is
+/// read as the record it claims to be. A line with neither tag is refused rather than guessed at.
+const GENERATION_RECORD: &str = "generation";
+/// See [`GENERATION_RECORD`].
+const POINTER_RECORD: &str = "pointer";
+/// A generation's trial score, **last line wins** (G2). A generation's lesson list is immutable,
+/// but its score changes every time it is live, and an append-only file with an immutable
+/// generation line had nowhere to put that. Keeping the score in its own record is what lets the
+/// generation stay immutable while the score is updated.
+const TRIAL_RECORD: &str = "trial";
+/// A generation's lifecycle status, **last line wins** (G3).
+const STATUS_RECORD: &str = "status";
+
+/// How the paired trial's attempt actually ended, carried on the status record.
+///
+/// The status alone says *that* a candidate was adopted or rejected; this says **how each attempt
+/// ended and at what step**, which is what makes an adoption auditable after the fact (§9.5). It
+/// rides on the status record rather than the immutable generation, because it is a fact about the
+/// trial, not about the lesson set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedOutcome {
+    /// The class the attempt ended in.
+    pub outcome: Outcome,
+    /// Steps the attempt took, which is the cost tie-break inside `completed` (§9.5 N).
+    pub steps: u32,
+}
+
+impl PairedOutcome {
+    /// The trial result as the stored object.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        json!({ "outcome": self.outcome.as_str(), "steps": self.steps })
+    }
+
+    /// Read a stored paired result back. An unreadable one is reported rather than guessed at.
+    ///
+    /// # Errors
+    ///
+    /// The outcome word is outside the domain's closed list.
+    pub fn from_value(value: &Value) -> Result<Self, StoreError> {
+        let word = value
+            .get("outcome")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StoreError::Malformed("a paired result needs an outcome".into()))?;
+        let outcome = Outcome::parse(word)
+            .ok_or_else(|| StoreError::Malformed(format!("'{word}' is not a trial outcome")))?;
+        let steps = value.get("steps").and_then(Value::as_u64).unwrap_or(0);
+        let steps = u32::try_from(steps)
+            .map_err(|_| StoreError::Malformed(format!("{steps} steps is not a step count")))?;
+        Ok(Self { outcome, steps })
+    }
+}
+
+/// The store's seam: the operations the rest of the module needs, and nothing else.
+///
+/// It is a trait for the same reason [`Similarity`] is: the durable half must be swappable for an
+/// in-memory double in a test, and a store that could only be the file implementation would put a
+/// filesystem in every unit test — including the ones whose whole point is that **no store call is
+/// made** (§7.1, §13.2 T4). A transport recorder implementing this trait is how that zero is
+/// asserted rather than assumed.
+pub trait LessonStorage: Send + Sync {
+    /// Every generation stored for `scope`, in number order.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or a line is not a generation.
+    fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError>;
+
+    /// The pointer for `scope`, or `None` when the scope has never been written (§6.3: **no
+    /// pointer = no lessons**).
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or a line is not a pointer.
+    fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError>;
+
+    /// Store a whole generation. It is **inert**: nothing reads it until a pointer names it.
+    ///
+    /// # Errors
+    ///
+    /// The set is over the cap, the number is already taken (§6.3: numbers are never reused), or
+    /// the write failed.
+    fn put_generation(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<(), StoreError>;
+
+    /// Move the pointer — **the single commit point**. Before this returns, the named generation
+    /// is live; before it is called, it is not.
+    ///
+    /// # Errors
+    ///
+    /// The named generation is not stored, or the write failed. Either way the pointer has not
+    /// moved.
+    fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError>;
+
+    /// **Compare-and-set commit** — the adoption path's only way to move the pointer (B2b).
+    ///
+    /// [`Self::put_pointer`] commits unconditionally, so between the stale check a caller does and
+    /// the write it performs a peer lane can move the pointer and this lane commits over it. The
+    /// re-read and the write here are one atomic section: `expected_live` is the generation the
+    /// paired trial measured, and a `None` means the cold start, which must still be absent.
+    ///
+    /// # Errors
+    ///
+    /// The pointer moved ([`StoreError::Stale`]), the named generation or `best` is not stored, or
+    /// the write failed. In every case the pointer has not moved.
+    fn commit_pointer(
+        &self,
+        pointer: &LessonPointer,
+        expected_live: Option<u64>,
+    ) -> Result<(), StoreError>;
+
+    /// **Allocate the next number and store the generation, atomically** (B2).
+    ///
+    /// This is the write the rewrite path uses. It exists because [`Self::put_generation`] takes a
+    /// number the caller already chose, and a caller that reads `max` and then writes is exactly
+    /// the two-writer race B2 names: both compute `n`, and the loser's refusal is a re-read away
+    /// from being correct but leaves a wasted attempt. Here the `+1` and the append happen inside
+    /// one locked section, so concurrent writers on a scope get distinct numbers by construction.
+    ///
+    /// # Errors
+    ///
+    /// The set is over `cap`, the store could not be read or written.
+    fn append_generation(
+        &self,
+        scope: &LessonScope,
+        lessons: Vec<Lesson>,
+        from_failure: Option<String>,
+        cap: usize,
+    ) -> Result<Generation, StoreError>;
+
+    /// The trial score recorded for `gen`, or an all-zero trial when none has been written (G2).
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError>;
+
+    /// Record a generation's trial score. **Last write wins** — a score is updated, never edited
+    /// into the generation, which is immutable (§6.3).
+    ///
+    /// # Errors
+    ///
+    /// The generation is not stored, or the write failed.
+    fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError>;
+
+    /// **Add to** a generation's trial counters, under the same lock as the read (G2).
+    ///
+    /// [`Self::put_trial`] writes absolute counts, so two lanes that each read a trial and write it
+    /// back lose one lane's task. A live generation gains a task on every run, and those runs are
+    /// not serialised, so the increment has to be the atomic operation rather than the read.
+    ///
+    /// # Errors
+    ///
+    /// The generation is not stored, or the write failed.
+    fn bump_trial(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        successes: u64,
+        tasks: u64,
+        matched_tasks: u64,
+    ) -> Result<Trial, StoreError>;
+
+    /// A generation's lifecycle status, or [`GenerationStatus::Candidate`] before anything is
+    /// written (G3).
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError>;
+
+    /// How the paired trial's attempt ended, if one was recorded with the status.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn paired_of(&self, scope: &LessonScope, gen: u64)
+        -> Result<Option<PairedOutcome>, StoreError>;
+
+    /// Record a generation's lifecycle status. **Last write wins.**
+    ///
+    /// # Errors
+    ///
+    /// The generation is not stored, or the write failed.
+    fn put_status(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        status: GenerationStatus,
+        paired: Option<PairedOutcome>,
+    ) -> Result<(), StoreError>;
+}
+
+/// The generation rule: the number a new candidate must take (§6.3).
+///
+/// `max + 1`, never a reused number and never `len + 1`. The distinction matters exactly when a
+/// candidate is rejected: `len` would hand the next candidate a number an earlier one already has
+/// as soon as anything is dropped, and nothing is dropped.
+#[must_use]
+pub fn next_generation(stored: &[Generation]) -> u64 {
+    stored.iter().map(|g| g.gen).max().unwrap_or(0) + 1
+}
+
+/// Which of two generations `best` should name (§6.3, S3).
+///
+/// The incumbent, the challenger and the domain's minimum sample go in; the generation number
+/// `best` should name comes out. **Ties go to the earlier generation**, so an equal set cannot
+/// make the pointer oscillate, and a generation with fewer than `min_tasks` behind it is never
+/// ranked at all — it was recorded, and that is all, until it has a sample.
+///
+/// This is **not** the adoption test. Adoption is decided by the one paired same-task trial
+/// (§9.5) and never consults this function; merging the two would let a single lucky task move the
+/// pointer.
+#[must_use]
+pub fn best_of(incumbent: &Generation, challenger: &Generation, min_tasks: u64) -> u64 {
+    // BOTH sides must clear the minimum sample. Checking only the challenger let an incumbent at
+    // 1-of-1 outrank a comparable challenger at 7-of-8, which is the same single-lucky-task move
+    // this rule exists to prevent — it just arrived from the other side.
+    let incumbent_ranked = incumbent.trial.comparable(min_tasks);
+    let challenger_ranked = challenger.trial.comparable(min_tasks);
+    match (incumbent_ranked, challenger_ranked) {
+        (true, false) => incumbent.gen,
+        (false, true) => challenger.gen,
+        // Neither has a sample: NOTHING is ranked, so the incumbent stays — the same answer the
+        // rule gave before the minimum was applied symmetrically.
+        (false, false) => incumbent.gen,
+        (true, true) => {
+            let (Some(incumbent_rate), Some(challenger_rate)) = (
+                incumbent.trial.success_rate(),
+                challenger.trial.success_rate(),
+            ) else {
+                return incumbent.gen;
+            };
+            // Ties to the EARLIER generation — by number, which is also the writing order.
+            if challenger_rate > incumbent_rate
+                || (challenger_rate == incumbent_rate && challenger.gen < incumbent.gen)
+            {
+                challenger.gen
+            } else {
+                incumbent.gen
+            }
+        }
+    }
+}
+
+/// The in-memory generation store: the implementation the tests pin the rules against, and the one
+/// an embedder or an A/B harness can use with no filesystem.
+///
+/// It is not a cache over the file store; it is a store. The file implementation is
+/// [`LessonFileStore`], written from this one so the rules are tested once, without a disk.
+#[derive(Debug, Default)]
+pub struct MemoryLessonStore {
+    /// Per-scope state, keyed by the scope's store namespace ([`LessonScope::lesson_domain`]).
+    scopes: Mutex<HashMap<String, StoredScope>>,
+}
+
+/// What one scope holds, in either store.
+#[derive(Debug, Default, Clone)]
+struct StoredScope {
+    /// The generations, in number order.
+    generations: Vec<Generation>,
+    /// The pointer, when one has ever been written.
+    pointer: Option<LessonPointer>,
+    /// Trial scores by generation number, last write wins (G2). Kept apart from the generation line
+    /// so a score can be updated without editing the immutable lesson list.
+    trials: HashMap<u64, Trial>,
+    /// Lifecycle status by generation number, last write wins (G3).
+    statuses: HashMap<u64, GenerationStatus>,
+    /// How the paired trial ended, by generation number, last write wins with the status.
+    paireds: HashMap<u64, PairedOutcome>,
+}
+
+/// Fold the last-wins trial records into the generations a reader sees (G2).
+///
+/// The score lives in its own record so the lesson list stays immutable, but every reader —
+/// [`best_of`] most of all — takes a [`Generation`] and reads `.trial`. Without this fold a stored
+/// score would never reach a ranking decision, and `best` would compare zeros forever.
+fn with_trials(mut stored: StoredScope) -> Vec<Generation> {
+    for generation in &mut stored.generations {
+        if let Some(trial) = stored.trials.get(&generation.gen) {
+            generation.trial = *trial;
+        }
+    }
+    stored.generations
+}
+
+impl MemoryLessonStore {
+    /// An empty store. The spec asserts it empty at the start of a unit so a leak from a previous
+    /// unit is a loud failure rather than a quiet confound (§12.2, B).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every generation stored for `scope`, in number order — the read the tests use to prove a
+    /// generation was written without being committed.
+    #[must_use]
+    pub fn stored(&self, scope: &LessonScope) -> Vec<Generation> {
+        let scopes = self.scopes.lock_ok();
+        scopes
+            .get(&scope.lesson_domain())
+            .map(|stored| with_trials(stored.clone()))
+            .unwrap_or_default()
+    }
+}
+
+impl LessonStorage for MemoryLessonStore {
+    fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+        Ok(self.stored(scope))
+    }
+
+    fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+        Ok(self
+            .scopes
+            .lock_ok()
+            .get(&scope.lesson_domain())
+            .and_then(|stored| stored.pointer.clone()))
+    }
+
+    fn put_generation(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<(), StoreError> {
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(scope.lesson_domain()).or_default();
+        if stored.generations.iter().any(|g| g.gen == generation.gen) {
+            return Err(StoreError::NumberTaken {
+                scope: scope.lesson_domain(),
+                gen: generation.gen,
+            });
+        }
+        stored.generations.push(generation.clone());
+        stored.generations.sort_by_key(|g| g.gen);
+        Ok(())
+    }
+
+    fn append_generation(
+        &self,
+        scope: &LessonScope,
+        lessons: Vec<Lesson>,
+        from_failure: Option<String>,
+        cap: usize,
+    ) -> Result<Generation, StoreError> {
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(scope.lesson_domain()).or_default();
+        let generation = Generation::new(
+            next_generation(&stored.generations),
+            lessons,
+            from_failure,
+            cap,
+        )?;
+        stored.generations.push(generation.clone());
+        stored.generations.sort_by_key(|g| g.gen);
+        Ok(generation)
+    }
+
+    fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+        Ok(self
+            .scopes
+            .lock_ok()
+            .get(&scope.lesson_domain())
+            .and_then(|stored| stored.trials.get(&gen).copied())
+            .unwrap_or_default())
+    }
+
+    fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(scope.lesson_domain()).or_default();
+        if !stored.generations.iter().any(|g| g.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        stored.trials.insert(gen, trial);
+        Ok(())
+    }
+
+    fn bump_trial(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        successes: u64,
+        tasks: u64,
+        matched_tasks: u64,
+    ) -> Result<Trial, StoreError> {
+        // The READ and the WRITE are one locked section, which is the whole point: a caller that
+        // read the trial and wrote it back would lose a concurrent lane's task.
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(scope.lesson_domain()).or_default();
+        if !stored.generations.iter().any(|g| g.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let trial = stored.trials.entry(gen).or_default();
+        trial.successes += successes;
+        trial.tasks += tasks;
+        trial.matched_tasks += matched_tasks;
+        Ok(*trial)
+    }
+
+    fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+        Ok(self
+            .scopes
+            .lock_ok()
+            .get(&scope.lesson_domain())
+            .and_then(|stored| stored.statuses.get(&gen).copied())
+            .unwrap_or(GenerationStatus::Candidate))
+    }
+
+    fn paired_of(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+    ) -> Result<Option<PairedOutcome>, StoreError> {
+        Ok(self
+            .scopes
+            .lock_ok()
+            .get(&scope.lesson_domain())
+            .and_then(|stored| stored.paireds.get(&gen).copied()))
+    }
+
+    fn put_status(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        status: GenerationStatus,
+        paired: Option<PairedOutcome>,
+    ) -> Result<(), StoreError> {
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(scope.lesson_domain()).or_default();
+        if !stored.generations.iter().any(|g| g.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        stored.statuses.insert(gen, status);
+        // A status and its paired result are ONE fact about ONE trial, so they are replaced
+        // together: a re-trial that writes a status with no result must not keep answering the
+        // previous trial's ending for this generation.
+        match paired {
+            Some(paired) => {
+                stored.paireds.insert(gen, paired);
+            }
+            None => {
+                stored.paireds.remove(&gen);
+            }
+        }
+        Ok(())
+    }
+
+    fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(pointer.scope.lesson_domain()).or_default();
+        // `best` is a generation number too, so it must name one that is stored (S3): a recorded
+        // best that does not exist makes a revert an unloadable pointer.
+        for gen in [pointer.live, pointer.best] {
+            if !stored.generations.iter().any(|g| g.gen == gen) {
+                return Err(StoreError::MissingGeneration {
+                    scope: pointer.scope.lesson_domain(),
+                    gen,
+                });
+            }
+        }
+        // THE COMMIT POINT: up to the previous call nothing read the candidate, and after this
+        // assignment it is live. There is exactly one such place in each store, which is what makes
+        // a half-written generation unreadable rather than merely unlikely.
+        stored.pointer = Some(pointer.clone());
+        Ok(())
+    }
+
+    fn commit_pointer(
+        &self,
+        pointer: &LessonPointer,
+        expected_live: Option<u64>,
+    ) -> Result<(), StoreError> {
+        // The compare and the assignment are ONE locked section (B2b).
+        let mut scopes = self.scopes.lock_ok();
+        let stored = scopes.entry(pointer.scope.lesson_domain()).or_default();
+        let found = stored.pointer.as_ref().map(|live| live.live);
+        if found != expected_live {
+            return Err(StoreError::Stale {
+                scope: pointer.scope.lesson_domain(),
+                expected: expected_live,
+                found,
+            });
+        }
+        for gen in [pointer.live, pointer.best] {
+            if !stored.generations.iter().any(|g| g.gen == gen) {
+                return Err(StoreError::MissingGeneration {
+                    scope: pointer.scope.lesson_domain(),
+                    gen,
+                });
+            }
+        }
+        stored.pointer = Some(pointer.clone());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The harness's loaded set — the whole of §7.1's "no store call per choice".
+// ---------------------------------------------------------------------------------------------
+
+/// The lesson set the **harness** holds: one scope's live generation, in memory.
+///
+/// This type is the entire answer to "there must be no store call per choice" (§7.1). It holds
+/// **no store handle** and therefore *cannot* reach the store: a choice reads [`Self::lessons`] and
+/// matches against that slice, so the per-choice path is a slice iteration and nothing else. The
+/// store is touched at exactly the two points §6.4 names — once when the set is loaded at session
+/// start, and once on the pre-commit re-read — and both are explicit calls on a store the caller
+/// passes in.
+///
+/// A scope with **no pointer** loads as an empty set (§6.3 "no pointer = no lessons"), which is why
+/// a flag-on run with a fresh store spends nothing at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LessonSet {
+    /// The scope this set was loaded for.
+    scope: LessonScope,
+    /// The generation number the lessons came from, or `None` when the scope has no pointer.
+    generation: Option<u64>,
+    /// The pointer's `best` at load time, carried so the pre-commit re-read can tell "the live set
+    /// moved" from "the ranking changed" (§6.4).
+    best: Option<u64>,
+    /// The lessons, in stored order. Empty is the normal cold-start state.
+    lessons: Vec<Lesson>,
+}
+
+impl LessonSet {
+    /// An empty set for `scope` — the cold start, and the shape a flag-on run with no pointer
+    /// holds. Constructing one touches no store.
+    #[must_use]
+    pub fn empty(scope: LessonScope) -> Self {
+        Self {
+            scope,
+            generation: None,
+            best: None,
+            lessons: Vec::new(),
+        }
+    }
+
+    /// **Load at session start** (§6.4 point 2): one pointer read and at most one generation read.
+    ///
+    /// The two calls are the whole cost. If the scope has never been written, the pointer read is
+    /// the only one made and the result is the empty set — never an error, because "this lane has
+    /// not learned anything yet" is the ordinary starting state and not a fault.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or its pointer names a generation it does not hold. A pointer
+    /// naming a missing generation is refused rather than loaded as empty: loading it as empty
+    /// would silently discard a live set the peer lane just adopted.
+    pub fn load(store: &dyn LessonStorage, scope: LessonScope) -> Result<Self, StoreError> {
+        let Some(pointer) = store.pointer(&scope)? else {
+            return Ok(Self::empty(scope));
+        };
+        let generation = store
+            .generations(&scope)?
+            .into_iter()
+            .find(|generation| generation.gen == pointer.live)
+            .ok_or_else(|| StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen: pointer.live,
+            })?;
+        Ok(Self {
+            scope,
+            generation: Some(generation.gen),
+            best: Some(pointer.best),
+            lessons: generation.lessons,
+        })
+    }
+
+    /// **Load a stored generation by number** — the trial's door (G1).
+    ///
+    /// The trial runs the CANDIDATE while the incumbent stays live, so it needs a set built from a
+    /// generation the pointer does not name — and it must get it **without a pointer write**. This
+    /// is that constructor: it reads the generation and nothing else, and the pointer is untouched,
+    /// so a candidate being trialled is not live for any other reader.
+    ///
+    /// `best` is carried from the pointer when there is one, so the returned set answers the same
+    /// question [`Self::load`] would about the scope's ranking; it is `None` for a cold scope.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or it holds no generation with that number.
+    pub fn from_generation(
+        store: &dyn LessonStorage,
+        scope: LessonScope,
+        gen: u64,
+    ) -> Result<Self, StoreError> {
+        let best = store.pointer(&scope)?.map(|pointer| pointer.best);
+        let generation = store
+            .generations(&scope)?
+            .into_iter()
+            .find(|generation| generation.gen == gen)
+            .ok_or_else(|| StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            })?;
+        Ok(Self {
+            scope,
+            generation: Some(generation.gen),
+            best,
+            lessons: generation.lessons,
+        })
+    }
+
+    /// **The session-start door, with the gate in it** (§13.2 T4).
+    ///
+    /// [`Self::load`] is the rule; this is the whole off path, and it is **structural** rather than
+    /// conventional: with the gate off the store is never touched, because this returns before the
+    /// first read. That is what makes "off is byte-identical" a property of the code shape and not
+    /// a thing a later caller has to remember — there is no sequence of calls that reaches the
+    /// store with the gate off, because this cannot return a set the caller could then consult on.
+    ///
+    /// `Ok(None)` and `Ok(Some(empty))` are deliberately different answers: the first is "the agent
+    /// is off", the second is "the agent is on and this scope has not learned anything yet". The
+    /// second still costs zero calls at the choice point (§6.3, A.9), and the trace must be able to
+    /// tell them apart.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or its pointer names a generation it does not hold. A store
+    /// fault with the gate ON is reported rather than swallowed: a lane running without the
+    /// lessons it believes it loaded is a confound in the A/B, not a graceful degradation.
+    pub fn load_at_session_start(
+        store: &dyn LessonStorage,
+        scope: LessonScope,
+        settings: ReasoningSettings,
+    ) -> Result<Option<Self>, StoreError> {
+        if !settings.is_on() {
+            return Ok(None);
+        }
+        Self::load(store, scope).map(Some)
+    }
+
+    /// The set that was live when this one was loaded — the half of a paired trial that must stay
+    /// fixed while the trial runs (§6.4 point 1).
+    #[must_use]
+    pub fn scope(&self) -> &LessonScope {
+        &self.scope
+    }
+
+    /// The live generation number, or `None` for a scope with no pointer.
+    #[must_use]
+    pub fn generation(&self) -> Option<u64> {
+        self.generation
+    }
+
+    /// The pointer's `best` when this set was loaded.
+    #[must_use]
+    pub fn best(&self) -> Option<u64> {
+        self.best
+    }
+
+    /// The lessons to match against — the slice [`consult`] takes.
+    #[must_use]
+    pub fn lessons(&self) -> &[Lesson] {
+        &self.lessons
+    }
+
+    /// Whether this scope has no live generation, the zero-cost case (§6.3, §13.2).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lessons.is_empty()
+    }
+
+    /// **Reload on pointer change, at the one moment it is safe** (§6.4 point 3).
+    ///
+    /// Called immediately before this lane commits a rewrite. If the pointer's `live` is still the
+    /// generation this set was loaded with, the in-memory set is returned untouched and no
+    /// generation is read; if a peer lane moved it, the new generation is loaded.
+    ///
+    /// The `Ok(None)` case is the spec's `rejected-stale` trigger (§6.4 S4): the caller must store
+    /// its candidate, number it, mark it `rejected-stale`, and **not** move the pointer. It is a
+    /// distinct return value rather than a boolean so the caller cannot read "reloaded" as "the
+    /// trial was valid".
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read, or the pointer names a missing generation.
+    pub fn reload_if_moved(&self, store: &dyn LessonStorage) -> Result<Reload, StoreError> {
+        let Some(pointer) = store.pointer(&self.scope)? else {
+            // A scope that has never had a pointer is the COLD START, not a stale trial. The set
+            // was loaded empty (generation `None`) and the pointer is still absent, so nothing has
+            // moved: the very first candidate must be trialled and adopted like any other. Calling
+            // this stale would mean no scope ever got its first live set, because every first
+            // candidate would be stored `rejected-stale` and the pointer would never move.
+            if self.generation.is_none() {
+                return Ok(Reload::Unchanged);
+            }
+            // The pointer was removed under us after this lane loaded a set. Nothing can be
+            // adopted against a scope with no live set, so this is stale for the same reason a
+            // moved pointer is.
+            return Ok(Reload::Moved {
+                set: Self::empty(self.scope.clone()),
+                previous: self.generation,
+            });
+        };
+        if Some(pointer.live) == self.generation {
+            return Ok(Reload::Unchanged);
+        }
+        let next = Self::load(store, self.scope.clone())?;
+        Ok(Reload::Moved {
+            set: next,
+            previous: self.generation,
+        })
+    }
+
+    /// Restate the counters' `live_generation` (§10) from this set — so a run's trace names the
+    /// generation it actually ran under, and a run with no lessons reports `0` rather than a stale
+    /// number.
+    pub fn stamp(&self, counters: &mut Counters) {
+        counters.live_generation = self.generation.unwrap_or(0);
+    }
+}
+
+/// What [`LessonSet::reload_if_moved`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reload {
+    /// The pointer still names the generation this lane trialled against: the in-memory set stands
+    /// and **no** generation read was made.
+    Unchanged,
+    /// The pointer moved (or vanished) since this set was loaded, so the paired trial this lane was
+    /// running is **stale** (§6.4 S4): the caller stores its candidate, numbers it, marks it
+    /// `rejected-stale`, and does not move the pointer. The variant carries no `stale` flag because
+    /// it is the only move v1 has — the end-of-phase revert is a deliberate pointer write, not a
+    /// reload — and a field that is always `true` is a field a reader would still branch on.
+    Moved {
+        /// The set now live, loaded.
+        set: LessonSet,
+        /// The generation this lane had been running under.
+        previous: Option<u64>,
+    },
+}
+
+// ---------------------------------------------------------------------------------------------
+// The durable store: one JSONL file per scope, outside the memory gate's facts domain (§6.2).
+// ---------------------------------------------------------------------------------------------
+
+/// A held per-scope lock. Dropping it releases the lock, because the kernel releases `flock` when
+/// the last fd to the file closes.
+struct ScopeLock {
+    #[cfg(unix)]
+    _file: Option<std::fs::File>,
+    #[cfg(not(unix))]
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+/// The file the lesson store writes, beside the dynmem store and under its own directory.
+pub const LESSONS_DIR: &str = "lessons";
+/// The record file inside that directory. One per scope, so a scope's generations and its pointer
+/// live together and a pointer can never be read against another scope's sets.
+pub const LESSONS_FILE: &str = "lessons.jsonl";
+
+/// The durable lesson store: newline-delimited JSON, one file per scope, **outside** the memory
+/// gate's facts namespace (§6.2).
+///
+/// The store is its own directory and its own records on purpose. Lessons filed as facts would be
+/// judged by the REPLACES supersession check, which asks whether a new value replaces an old one —
+/// a question about facts, and the wrong one for experience. A lesson the judge rejected would be
+/// gone before the trial mechanism could compare its generation, destroying exactly the sets the
+/// adoption rule exists to rank. The quality control here is the trial and the pointer instead.
+///
+/// Every write is append-or-atomic-replace and every read tolerates a short file: a crash can lose
+/// a candidate, and it can never make a half-written set live, because the pointer is the last line
+/// to land and a truncated tail is dropped on read.
+#[derive(Debug, Clone)]
+pub struct LessonFileStore {
+    /// The directory scopes are written under.
+    root: std::path::PathBuf,
+}
+
+impl LessonFileStore {
+    /// A store rooted at `root` — the caller passes `<config_home>/lessons`, so the lessons sit
+    /// beside the dynmem data and not inside it.
+    #[must_use]
+    pub fn open(root: impl Into<std::path::PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// This store's directory.
+    #[must_use]
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// The file one scope is written to.
+    ///
+    /// Scope components are percent-free on purpose: they come from a project name, a role name and
+    /// a domain id, all of which the caller controls, and a `/` or `..` in one would otherwise let a
+    /// scope escape the store directory. Anything outside `[A-Za-z0-9._-]` is replaced, so the
+    /// mapping is total and the file name is always one path component.
+    #[must_use]
+    pub fn path_for(&self, scope: &LessonScope) -> std::path::PathBuf {
+        // INJECTIVE, because two scopes sharing a file would share generations and numbers (S3).
+        // THREE bytes are escaped, not two: `/` because it is a path separator, `%` because it is
+        // the escape character, and `~` because it is the field separator in the name below. Leaving
+        // `~` alone would let project `a~b`, role `c` forge the same name as project `a`, role `b~c`.
+        // A lossy sanitiser mapped `a/b` and `a_b` to the same name, which is what this replaces.
+        let encode = |part: &str| -> String {
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(part.len());
+            for byte in part.bytes() {
+                match byte {
+                    b'/' | b'%' | b'~' => {
+                        let _ = write!(out, "%{byte:02X}");
+                    }
+                    _ => out.push(char::from(byte)),
+                }
+            }
+            out
+        };
+        let name = format!(
+            "{}~{}~{}",
+            encode(&scope.project),
+            encode(&scope.role),
+            encode(&scope.domain)
+        );
+        self.root.join(format!("{name}.{LESSONS_FILE}"))
+    }
+
+    /// Read one scope's file as `(generations, pointer)`. A missing file is an empty scope; the
+    /// **final** line is skipped if it is *unparseable*, because the last writer's final line is
+    /// exactly what a crash truncates and the generation the pointer named before that crash is
+    /// still a valid, whole set.
+    ///
+    /// Nothing else is skipped. A line that parses as JSON but is not the record its `record` field
+    /// claims is corruption **even as the final line**: a crash truncates bytes, it does not write a
+    /// complete object with a field missing. Tolerating that would let a schema bug drop a record
+    /// silently, and for a generation line it would hide a number that `max + 1` then hands out
+    /// again.
+    fn read_scope(&self, scope: &LessonScope) -> Result<StoredScope, StoreError> {
+        let path = self.path_for(scope);
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StoredScope::default());
+            }
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", path.display()))),
+        };
+        let mut stored = StoredScope::default();
+        let lines: Vec<&str> = body.lines().collect();
+        let last_index = lines.iter().rposition(|line| !line.trim().is_empty());
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let value = match serde_json::from_str::<Value>(line) {
+                Ok(value) => value,
+                Err(error) => {
+                    // ONLY the final line may be unparseable (S1). A crash truncates the tail and
+                    // nothing else, so a bad line anywhere in the middle is corruption — and
+                    // skipping it can hide a generation number, after which `max + 1` would hand
+                    // out a number that is already taken.
+                    if Some(index) == last_index {
+                        continue;
+                    }
+                    return Err(StoreError::Malformed(format!(
+                        "line {} of {} is not a record: {error}",
+                        index + 1,
+                        path.display()
+                    )));
+                }
+            };
+            match value.get("record").and_then(Value::as_str) {
+                Some(GENERATION_RECORD) => {
+                    // A valid-JSON line that is not a generation is corruption EVEN as the final
+                    // line: a crash truncates bytes, it does not write a whole object with a field
+                    // missing. Only the unparseable tail above is tolerated (S1, N1).
+                    let generation = match Generation::from_value(&value) {
+                        Ok(generation) => generation,
+                        Err(error) => {
+                            return Err(StoreError::Malformed(format!(
+                                "line {} of {} is not a generation: {error}",
+                                index + 1,
+                                path.display()
+                            )));
+                        }
+                    };
+                    let duplicated = stored.generations.iter().any(|g| g.gen == generation.gen);
+                    if duplicated {
+                        continue;
+                    }
+                    stored.generations.push(generation);
+                }
+                // The LAST pointer line wins, which is what makes the committed pointer the one a
+                // reader sees even though the file only ever grows. A pointer written for a scope
+                // that is not this file's is ignored rather than adopted: attributing one lane's
+                // pointer to another is the mix-up the per-scope file already exists to prevent.
+                Some(POINTER_RECORD) => {
+                    let pointer = match LessonPointer::from_value(&value) {
+                        Ok(pointer) => pointer,
+                        Err(error) => {
+                            return Err(StoreError::Malformed(format!(
+                                "line {} of {} is not a pointer: {error}",
+                                index + 1,
+                                path.display()
+                            )));
+                        }
+                    };
+                    if pointer.scope == *scope {
+                        stored.pointer = Some(pointer);
+                    }
+                }
+                // Last line for a number wins, which is what makes a score/status update an append
+                // rather than an edit of the immutable generation (G2, G3).
+                Some(TRIAL_RECORD) => {
+                    if let Some(gen) = value.get("gen").and_then(Value::as_u64) {
+                        if let Some(trial) = value.get("trial") {
+                            stored.trials.insert(gen, Trial::from_value(trial));
+                        }
+                    }
+                }
+                Some(STATUS_RECORD) => {
+                    let Some(gen) = value.get("gen").and_then(Value::as_u64) else {
+                        return Err(StoreError::Malformed(format!(
+                            "line {} of {} is a status with no generation",
+                            index + 1,
+                            path.display()
+                        )));
+                    };
+                    let Some(word) = value.get("status").and_then(Value::as_str) else {
+                        return Err(StoreError::Malformed(format!(
+                            "line {} of {} is a status with no status word",
+                            index + 1,
+                            path.display()
+                        )));
+                    };
+                    // `from_stored` reports an unknown word rather than defaulting it to
+                    // Candidate, and this rule is what makes that report reach the caller.
+                    let status = match GenerationStatus::from_stored(word) {
+                        Ok(status) => status,
+                        Err(error) => {
+                            return Err(StoreError::Malformed(format!(
+                                "line {} of {}: {error}",
+                                index + 1,
+                                path.display()
+                            )));
+                        }
+                    };
+                    // REPLACE-OR-CLEAR, matching the memory store: a status and its paired result
+                    // are one fact about one trial. Keeping a previous record's `paired` when the
+                    // last status has none would answer the wrong trial's ending.
+                    stored.statuses.insert(gen, status);
+                    match value.get("paired").map(PairedOutcome::from_value) {
+                        Some(Ok(paired)) => {
+                            stored.paireds.insert(gen, paired);
+                        }
+                        _ => {
+                            stored.paireds.remove(&gen);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        stored.generations.sort_by_key(|g| g.gen);
+        Ok(stored)
+    }
+
+    /// The lock file for one scope — **beside** the record file, not inside it, so the record file
+    /// itself is never opened for writing by the lock.
+    fn lock_path(&self, scope: &LessonScope) -> std::path::PathBuf {
+        let path = self.path_for(scope);
+        path.with_extension("lock")
+    }
+
+    /// An exclusive cross-process lock on one scope, held for the whole read-modify-write (B2).
+    ///
+    /// Without it two writers on one scope both compute `max + 1 = n` and both append generation
+    /// `n`; the reader keeps the first and drops the second, and the second writer's
+    /// `put_pointer(live = n)` then passes its "is stored" check and makes the OTHER writer's
+    /// lessons live under its own trial result. That window is reachable in production — the design
+    /// expects a peer lane to move the pointer — so the allocation and the commit each need one
+    /// atomic section. This is the same `flock(2)` pattern `team.rs` uses for #465.
+    fn lock(&self, scope: &LessonScope) -> Result<ScopeLock, StoreError> {
+        let path = self.lock_path(scope);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| StoreError::Io(format!("{}: {error}", parent.display())))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
+            // SAFETY: `file` owns a valid fd for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(StoreError::Io(format!(
+                    "{}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+            Ok(ScopeLock { _file: Some(file) })
+        }
+        #[cfg(not(unix))]
+        {
+            // A process-local guard: it orders writers inside one process, which is all a non-Unix
+            // build can do without a second dependency. The single-writer-per-scope rule still has
+            // to hold across processes there, and it is stated in the type's docs.
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Ok(ScopeLock {
+                _guard: Some(guard),
+            })
+        }
+    }
+
+    /// Cut a crash tail back to the last newline, so the next append starts a fresh line (N1).
+    ///
+    /// A crash leaves a partial final line with no trailing newline. The reader tolerates it (S1),
+    /// but an append onto it would produce ONE line holding a truncated record followed by a whole
+    /// one — and that line is not the final line any more, so the reader refuses the file: a
+    /// truncated tail would poison every later write. Trimming under the same lock, before any
+    /// append, is what keeps the file single-record-per-line.
+    fn trim_crash_tail(&self, scope: &LessonScope) -> Result<(), StoreError> {
+        let path = self.path_for(scope);
+        let body = match std::fs::read(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", path.display()))),
+        };
+        let Some(last) = body.last().copied() else {
+            return Ok(());
+        };
+        if last == b'\n' {
+            return Ok(());
+        }
+        // Keep everything up to and including the last newline; with no newline at all the whole
+        // file is a crash tail and is dropped.
+        let keep = body
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
+        // `append` opens its own handle at end-of-file, so truncating is the whole job.
+        file.set_len(keep as u64)
+            .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))
+    }
+
+    /// Append one record line, creating the directory and file as needed.
+    fn append(&self, scope: &LessonScope, record: &Value) -> Result<(), StoreError> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(&self.root)
+            .map_err(|error| StoreError::Io(format!("{}: {error}", self.root.display())))?;
+        let line = serde_json::to_string(record)
+            .map_err(|error| StoreError::Io(format!("encode: {error}")))?;
+        let path = self.path_for(scope);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
+        writeln!(file, "{line}")
+            .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))
+    }
+}
+
+impl LessonStorage for LessonFileStore {
+    fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+        Ok(with_trials(self.read_scope(scope)?))
+    }
+
+    fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+        Ok(self.read_scope(scope)?.pointer)
+    }
+
+    fn put_generation(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<(), StoreError> {
+        // The check-and-append is ONE atomic section (B2). Splitting it is what let two writers
+        // both take number n and left the reader silently keeping the first.
+        let _lock = self.lock(scope)?;
+        // The whole set is written in ONE line, so the append either lands entirely or (on a crash)
+        // as a truncated line the reader skips. There is no window in which half a set is parseable.
+        // The crash tail goes first, or this append would be glued onto it (N1).
+        self.trim_crash_tail(scope)?;
+        let already = self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|stored| stored.gen == generation.gen);
+        if already {
+            return Err(StoreError::NumberTaken {
+                scope: scope.lesson_domain(),
+                gen: generation.gen,
+            });
+        }
+        self.append(scope, &generation.to_value())
+    }
+
+    fn append_generation(
+        &self,
+        scope: &LessonScope,
+        lessons: Vec<Lesson>,
+        from_failure: Option<String>,
+        cap: usize,
+    ) -> Result<Generation, StoreError> {
+        // One locked section for read-max, choose number, and append (B2).
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        let stored = self.read_scope(scope)?;
+        let generation = Generation::new(
+            next_generation(&stored.generations),
+            lessons,
+            from_failure,
+            cap,
+        )?;
+        self.append(scope, &generation.to_value())?;
+        Ok(generation)
+    }
+
+    fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+        Ok(self
+            .read_scope(scope)?
+            .trials
+            .get(&gen)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        if !self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|g| g.gen == gen)
+        {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        // Its own record, appended: the reader keeps the LAST one, so a score is updated without
+        // editing the immutable generation (G2).
+        self.append(
+            scope,
+            &json!({ "record": TRIAL_RECORD, "gen": gen, "trial": trial.to_value() }),
+        )
+    }
+
+    fn bump_trial(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        successes: u64,
+        tasks: u64,
+        matched_tasks: u64,
+    ) -> Result<Trial, StoreError> {
+        // Read, add and append are ONE locked section: an absolute write of a read-back trial
+        // loses a concurrent lane's task, and the increment is what has to be atomic (G2).
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        let stored = self.read_scope(scope)?;
+        if !stored.generations.iter().any(|g| g.gen == gen) {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let mut trial = stored.trials.get(&gen).copied().unwrap_or_default();
+        trial.successes += successes;
+        trial.tasks += tasks;
+        trial.matched_tasks += matched_tasks;
+        self.append(
+            scope,
+            &json!({ "record": TRIAL_RECORD, "gen": gen, "trial": trial.to_value() }),
+        )?;
+        Ok(trial)
+    }
+
+    fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+        Ok(self
+            .read_scope(scope)?
+            .statuses
+            .get(&gen)
+            .copied()
+            .unwrap_or(GenerationStatus::Candidate))
+    }
+
+    fn paired_of(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+    ) -> Result<Option<PairedOutcome>, StoreError> {
+        Ok(self.read_scope(scope)?.paireds.get(&gen).copied())
+    }
+
+    fn put_status(
+        &self,
+        scope: &LessonScope,
+        gen: u64,
+        status: GenerationStatus,
+        paired: Option<PairedOutcome>,
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        if !self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|g| g.gen == gen)
+        {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen,
+            });
+        }
+        let mut record = json!({
+            "record": STATUS_RECORD,
+            "gen": gen,
+            "status": status.as_str(),
+        });
+        // The paired result rides on the same line, so status and trial ending are one fact (G3).
+        if let Some(paired) = paired {
+            if let Some(object) = record.as_object_mut() {
+                object.insert("paired".to_string(), paired.to_value());
+            }
+        }
+        self.append(scope, &record)
+    }
+
+    fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+        // THE COMMIT POINT for the durable store. The generation must already be readable, and the
+        // pointer lands as one appended line: before it, `pointer()` answers with the previous
+        // generation; after it, with this one. Never a state with neither.
+        // The re-read and the append are ONE atomic section (B2). Between them a peer lane could
+        // move the pointer, and this writer would then commit over it having validated against a
+        // state that no longer exists.
+        let _lock = self.lock(&pointer.scope)?;
+        self.trim_crash_tail(&pointer.scope)?;
+        let stored = self.read_scope(&pointer.scope)?;
+        // `best` must name a stored generation too (S3): a recorded best that is not there makes
+        // a later revert an unloadable pointer.
+        for gen in [pointer.live, pointer.best] {
+            if !stored.generations.iter().any(|g| g.gen == gen) {
+                return Err(StoreError::MissingGeneration {
+                    scope: pointer.scope.lesson_domain(),
+                    gen,
+                });
+            }
+        }
+        self.append(&pointer.scope, &pointer.to_value())
+    }
+
+    fn commit_pointer(
+        &self,
+        pointer: &LessonPointer,
+        expected_live: Option<u64>,
+    ) -> Result<(), StoreError> {
+        // THE COMMIT POINT for the adoption path. The COMPARE, the checks and the append are ONE
+        // locked section (B2b): a stale check outside the lock is a check against a state that a
+        // peer lane can replace before this writer commits over it.
+        let _lock = self.lock(&pointer.scope)?;
+        self.trim_crash_tail(&pointer.scope)?;
+        let stored = self.read_scope(&pointer.scope)?;
+        let found = stored.pointer.as_ref().map(|live| live.live);
+        if found != expected_live {
+            return Err(StoreError::Stale {
+                scope: pointer.scope.lesson_domain(),
+                expected: expected_live,
+                found,
+            });
+        }
+        for gen in [pointer.live, pointer.best] {
+            if !stored.generations.iter().any(|g| g.gen == gen) {
+                return Err(StoreError::MissingGeneration {
+                    scope: pointer.scope.lesson_domain(),
+                    gen,
+                });
+            }
+        }
+        self.append(&pointer.scope, &pointer.to_value())
     }
 }
 
@@ -3388,6 +5119,519 @@ mod tests {
         }
     }
 
+    // --- the store half: generations, the pointer, the loaded set -----------------------------
+    //
+    // The rules are pinned on `MemoryLessonStore`, which is the same code the durable store runs,
+    // so the numbering/commit/load rules are tested once without a disk. The file store gets one
+    // round-trip test of its own, because being the SAME rules on disk is the one thing it claims.
+
+    fn store_scope() -> LessonScope {
+        LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: "recovery".into(),
+        }
+    }
+
+    fn a_lesson(id: &str) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "the prompt is too long".into(),
+            instruction: format!("prefer narrowing ({id})"),
+            prefer: Some("narrow".into()),
+            avoid: None,
+            stored_rank: 0,
+        }
+    }
+
+    /// A generation built through the one door, so a fixture cannot accidentally hold a ninth.
+    fn a_generation(gen: u64, ids: &[&str]) -> Generation {
+        let lessons = ids.iter().map(|id| a_lesson(id)).collect();
+        Generation::new(gen, lessons, None, JACK_LESSONS_PER_SET)
+            .expect("the fixture is within the cap")
+    }
+
+    /// A store that COUNTS its reads and writes, so "no store call" is measured rather than
+    /// assumed (§13.2 T4). Counting reads and writes apart names which half of the off path leaked.
+    #[derive(Default)]
+    struct CountingStore {
+        inner: MemoryLessonStore,
+        reads: Mutex<u64>,
+        writes: Mutex<u64>,
+    }
+
+    impl CountingStore {
+        fn reads(&self) -> u64 {
+            *self.reads.lock_ok()
+        }
+
+        fn writes(&self) -> u64 {
+            *self.writes.lock_ok()
+        }
+
+        /// Zero the counters, so a test can assert about the calls IT causes.
+        fn reset(&self) {
+            *self.reads.lock_ok() = 0;
+            *self.writes.lock_ok() = 0;
+        }
+    }
+
+    impl LessonStorage for CountingStore {
+        fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+            *self.reads.lock_ok() += 1;
+            self.inner.generations(scope)
+        }
+
+        fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+            *self.reads.lock_ok() += 1;
+            self.inner.pointer(scope)
+        }
+
+        fn put_generation(
+            &self,
+            scope: &LessonScope,
+            generation: &Generation,
+        ) -> Result<(), StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner.put_generation(scope, generation)
+        }
+
+        fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner.put_pointer(pointer)
+        }
+
+        fn commit_pointer(
+            &self,
+            pointer: &LessonPointer,
+            expected_live: Option<u64>,
+        ) -> Result<(), StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner.commit_pointer(pointer, expected_live)
+        }
+
+        fn append_generation(
+            &self,
+            scope: &LessonScope,
+            lessons: Vec<Lesson>,
+            from_failure: Option<String>,
+            cap: usize,
+        ) -> Result<Generation, StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner
+                .append_generation(scope, lessons, from_failure, cap)
+        }
+
+        fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+            *self.reads.lock_ok() += 1;
+            self.inner.trial_of(scope, gen)
+        }
+
+        fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner.put_trial(scope, gen, trial)
+        }
+
+        fn bump_trial(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            successes: u64,
+            tasks: u64,
+            matched_tasks: u64,
+        ) -> Result<Trial, StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner
+                .bump_trial(scope, gen, successes, tasks, matched_tasks)
+        }
+
+        fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+            *self.reads.lock_ok() += 1;
+            self.inner.status_of(scope, gen)
+        }
+
+        fn paired_of(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+        ) -> Result<Option<PairedOutcome>, StoreError> {
+            *self.reads.lock_ok() += 1;
+            self.inner.paired_of(scope, gen)
+        }
+
+        fn put_status(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            status: GenerationStatus,
+            paired: Option<PairedOutcome>,
+        ) -> Result<(), StoreError> {
+            *self.writes.lock_ok() += 1;
+            self.inner.put_status(scope, gen, status, paired)
+        }
+    }
+
+    /// §6.3: a generation holds at most the scope's cap, refused at the one door it comes in by.
+    #[test]
+    fn a_generation_refuses_a_ninth_lesson() {
+        let nine: Vec<Lesson> = (0..JACK_LESSONS_PER_SET + 1)
+            .map(|i| a_lesson(&format!("l{i}")))
+            .collect();
+        let refused = Generation::new(1, nine, None, JACK_LESSONS_PER_SET);
+        assert!(
+            matches!(refused, Err(StoreError::TooManyLessons { held, cap })
+                if held == JACK_LESSONS_PER_SET + 1 && cap == JACK_LESSONS_PER_SET),
+            "the ninth lesson is refused: {refused:?}"
+        );
+        let exactly: Vec<Lesson> = (0..JACK_LESSONS_PER_SET)
+            .map(|i| a_lesson(&format!("l{i}")))
+            .collect();
+        assert!(
+            Generation::new(1, exactly, None, JACK_LESSONS_PER_SET).is_ok(),
+            "exactly the cap is allowed"
+        );
+    }
+
+    /// §6.3: numbers are never reused — the next candidate is `max + 1`, not `len + 1`. With a
+    /// rejected generation leaving a gap, `len + 1` would hand out a number already taken.
+    #[test]
+    fn generation_numbering_is_max_plus_one_never_a_reused_number() {
+        assert_eq!(next_generation(&[]), 1, "an empty scope starts at 1");
+        let stored = vec![a_generation(1, &["a"]), a_generation(3, &["b"])];
+        assert_eq!(
+            next_generation(&stored),
+            4,
+            "the gap at 2 is not refilled, because nothing is deleted"
+        );
+    }
+
+    /// A.8 / §6.3: a written generation is INERT. Storing it does not make it live; only the
+    /// pointer write does. This is what makes a half-written set unreadable rather than unlikely.
+    #[test]
+    fn a_generation_is_not_live_until_the_pointer_moves() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0", "l1"]))
+            .unwrap();
+        assert_eq!(store.stored(&scope).len(), 1, "the whole set is stored");
+        assert_eq!(store.pointer(&scope).unwrap(), None, "and nothing is live");
+        assert!(
+            LessonSet::load(&store, scope.clone()).unwrap().is_empty(),
+            "no pointer = no lessons"
+        );
+
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        let loaded = LessonSet::load(&store, scope).unwrap();
+        assert_eq!(loaded.generation(), Some(1), "the pointer made it live");
+        assert_eq!(loaded.lessons().len(), 2);
+    }
+
+    /// §6.3: the pointer cannot name a set that is not stored. It is refused rather than loaded as
+    /// empty, and the generation that was live stays live.
+    #[test]
+    fn a_pointer_to_an_unstored_generation_is_refused() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let refused = store.put_pointer(&LessonPointer {
+            scope: scope.clone(),
+            live: 2,
+            best: 2,
+        });
+        assert!(
+            matches!(refused, Err(StoreError::MissingGeneration { gen: 2, .. })),
+            "a pointer to a set that is not there is refused: {refused:?}"
+        );
+        assert_eq!(
+            store.pointer(&scope).unwrap().unwrap().live,
+            1,
+            "the previous generation is still live"
+        );
+    }
+
+    /// §13.2 T4, the load-bearing one: with the gate OFF the store is never touched. Measured on a
+    /// counting store, so a refactor that reads the pointer first and checks the flag second fails
+    /// here instead of silently costing a read on the off path.
+    #[test]
+    fn the_gate_off_makes_no_store_call_at_session_start() {
+        let store = CountingStore::default();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        store.reset();
+
+        let loaded = LessonSet::load_at_session_start(&store, scope, ReasoningSettings::default())
+            .expect("off is not a store fault");
+        assert!(loaded.is_none(), "off is no set at all, not an empty one");
+        assert_eq!(store.reads(), 0, "off must not read the store");
+        assert_eq!(store.writes(), 0, "off must not write the store");
+    }
+
+    /// A.9 / §6.3: the agent ON with a scope that has never learned anything is the empty set at
+    /// the cost of ONE pointer read — no generation read, and nothing per choice afterwards.
+    #[test]
+    fn the_gate_on_with_no_pointer_loads_empty_after_one_pointer_read() {
+        let store = CountingStore::default();
+        let loaded = LessonSet::load_at_session_start(&store, store_scope(), on())
+            .unwrap()
+            .expect("the gate is on, so there is a set");
+        assert!(loaded.is_empty(), "no pointer = no lessons");
+        assert_eq!(loaded.generation(), None, "and no generation number");
+        assert_eq!(store.reads(), 1, "one pointer read is the whole cost");
+        assert_eq!(store.writes(), 0, "loading never writes");
+    }
+
+    /// §6.4 point 3: while the pointer still names the loaded generation the reload is UNCHANGED
+    /// and reads only the pointer. The in-memory set stands — which is what keeps the per-choice
+    /// path a slice iteration.
+    #[test]
+    fn a_reload_while_the_pointer_stands_is_unchanged() {
+        let store = CountingStore::default();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        let loaded = LessonSet::load(&store, scope).unwrap();
+        store.reset();
+
+        assert_eq!(
+            loaded.reload_if_moved(&store).unwrap(),
+            Reload::Unchanged,
+            "the pointer did not move, so the trial is not stale"
+        );
+        assert_eq!(store.reads(), 1, "a pointer read, and no generation read");
+    }
+
+    /// §6.4 S4: if a peer lane moved the pointer, this lane's paired trial is STALE. The reload
+    /// reports the generation the trial began under as well as the set that is live now, so the
+    /// candidate can be stored as `rejected-stale` without moving the pointer.
+    #[test]
+    fn a_pointer_move_makes_the_trial_stale() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        let loaded = LessonSet::load(&store, scope.clone()).unwrap();
+
+        store
+            .put_generation(&scope, &a_generation(2, &["l1"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 2,
+                best: 1,
+            })
+            .unwrap();
+
+        let Reload::Moved { set, previous } = loaded.reload_if_moved(&store).unwrap() else {
+            panic!("a moved pointer must report the stale trial");
+        };
+        assert_eq!(previous, Some(1), "the generation the trial began under");
+        assert_eq!(set.generation(), Some(2), "and the set that is live now");
+    }
+
+    /// The durable store is the same rules on disk: an append-only log per scope, where the pointer
+    /// line is what makes a generation live, and a second reader over the directory sees it.
+    #[test]
+    fn the_file_store_round_trips_a_generation_and_its_pointer() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-640-lessons-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0", "l1"]))
+            .unwrap();
+        assert!(
+            store.pointer(&scope).unwrap().is_none(),
+            "a written generation is not live"
+        );
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let loaded = LessonSet::load(&store, scope.clone()).unwrap();
+        assert_eq!(loaded.generation(), Some(1));
+        assert_eq!(
+            loaded
+                .lessons()
+                .iter()
+                .map(|lesson| lesson.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["l0", "l1"],
+            "the lesson order is the stored order"
+        );
+
+        let reopened = LessonFileStore::open(root.join(LESSONS_DIR));
+        assert_eq!(reopened.generations(&scope).unwrap().len(), 1);
+        assert_eq!(reopened.pointer(&scope).unwrap().unwrap().live, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// §6.1: one file per scope is what stops one lane's pointer being read as another's. A pointer
+    /// line written for a different scope is ignored rather than adopted.
+    #[test]
+    fn a_pointer_for_another_scope_is_ignored() {
+        let root =
+            std::env::temp_dir().join(format!("jack-640-scope-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+
+        // Write ANOTHER scope's pointer line into this scope's file, then read it back.
+        let other = LessonScope {
+            project: "jack".into(),
+            role: "someone-else".into(),
+            domain: "recovery".into(),
+        };
+        let line = serde_json::to_string(
+            &LessonPointer {
+                scope: other,
+                live: 1,
+                best: 1,
+            }
+            .to_value(),
+        )
+        .unwrap();
+        let path = store.path_for(&scope);
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str(&line);
+        body.push('\n');
+        std::fs::write(&path, body).unwrap();
+
+        assert_eq!(
+            store.pointer(&scope).unwrap(),
+            None,
+            "another scope's pointer is not this scope's"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// §10: the counters name the generation the run actually loaded, so a trace can attribute a
+    /// choice to the set it was made under — and a cold start reports `0`, not a stale number.
+    #[test]
+    fn stamp_records_the_live_generation_in_the_counters() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(3, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 3,
+                // `best` must name a STORED generation: `put_pointer` refuses one that is not, and
+                // this fixture stores only generation 3 (a `best: 1` here panicked the unwrap).
+                best: 3,
+            })
+            .unwrap();
+        let loaded = LessonSet::load(&store, scope).unwrap();
+        let mut counters = Counters::default();
+        loaded.stamp(&mut counters);
+        assert_eq!(counters.live_generation, 3);
+
+        let mut cold = Counters {
+            live_generation: 7,
+            ..Counters::default()
+        };
+        LessonSet::empty(store_scope()).stamp(&mut cold);
+        assert_eq!(cold.live_generation, 0, "no lessons reports 0");
+    }
+
+    /// §6.3 S3: the `best` ranking. A challenger below the minimum sample is recorded but never
+    /// ranked; a tie goes to the EARLIER generation so the pointer cannot oscillate; a strictly
+    /// higher rate wins. Adoption is a different test and never calls this.
+    #[test]
+    fn best_ranks_by_rate_and_ties_go_to_the_earlier_generation() {
+        let mut incumbent = a_generation(1, &["a"]);
+        incumbent.trial = Trial {
+            successes: 6,
+            tasks: 8,
+            matched_tasks: 8,
+        };
+        let mut challenger = a_generation(2, &["b"]);
+
+        challenger.trial = Trial {
+            successes: 2,
+            tasks: 2,
+            matched_tasks: 2,
+        };
+        assert_eq!(
+            best_of(&incumbent, &challenger, 3),
+            1,
+            "below the minimum sample it is never ranked, however good the rate"
+        );
+
+        challenger.trial = Trial {
+            successes: 3,
+            tasks: 4,
+            matched_tasks: 4,
+        };
+        assert_eq!(
+            best_of(&incumbent, &challenger, 3),
+            1,
+            "equal rates go to the earlier generation"
+        );
+
+        challenger.trial = Trial {
+            successes: 4,
+            tasks: 4,
+            matched_tasks: 4,
+        };
+        assert_eq!(best_of(&incumbent, &challenger, 3), 2, "a higher rate wins");
+    }
+
     // --- the call half, driven through a stub provider ---------------------------------------
     //
     // The half makes real threads and real joins, so its tests drive the SAME seam the judge path
@@ -3911,5 +6155,766 @@ mod tests {
             consultation.record.abstain_reason.is_some(),
             "the record names its own overrun rather than relying on the verdict"
         );
+    }
+
+    // --- the review's blockers and gaps, each pinned --------------------------------
+
+    /// B1: the COLD START is not stale. A scope that has never had a pointer, loaded as the empty
+    /// set, must report `Unchanged` at commit time — otherwise its first candidate is stored
+    /// `rejected-stale` and the pointer never moves, so no scope could ever get its first live set.
+    /// The whole first-adoption path follows from this one branch.
+    #[test]
+    fn the_cold_start_commit_is_not_stale() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        let loaded = LessonSet::load(&store, scope.clone()).unwrap();
+        assert_eq!(
+            loaded.generation(),
+            None,
+            "the cold start has no generation"
+        );
+
+        assert_eq!(
+            loaded.reload_if_moved(&store).unwrap(),
+            Reload::Unchanged,
+            "pointer None and generation None is the cold start, not a moved pointer"
+        );
+
+        // And the cold start's first candidate can then be committed like any other.
+        let candidate = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l0")],
+                Some("fail-1".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        assert_eq!(candidate.gen, 1, "the first generation of a scope is 1");
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            LessonSet::load(&store, scope).unwrap().generation(),
+            Some(1),
+            "the first candidate is live, which is what the cold-start branch protects"
+        );
+    }
+
+    /// B1, the other half: a pointer that was REMOVED after this lane loaded a set is still stale.
+    /// The fix must not turn "the pointer vanished" into "nothing moved".
+    #[test]
+    fn a_vanished_pointer_after_a_load_is_still_stale() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        let loaded = LessonSet::load(&store, scope.clone()).unwrap();
+        assert_eq!(loaded.generation(), Some(1));
+
+        // A peer removes the pointer by writing a scope state with none — the file store's shape.
+        let bare = MemoryLessonStore::new();
+        bare.put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert!(
+            matches!(loaded.reload_if_moved(&bare).unwrap(), Reload::Moved { .. }),
+            "a loaded set whose pointer vanished is stale, not unchanged"
+        );
+    }
+
+    /// B2: allocation is atomic — concurrent writers on one scope get DISTINCT numbers. Without
+    /// the lock both compute max+1 and the loser's generation is silently dropped by the reader.
+    #[test]
+    fn concurrent_appends_on_one_scope_never_share_a_number() {
+        let root =
+            std::env::temp_dir().join(format!("jack-640-race-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = std::sync::Arc::new(LessonFileStore::open(&root));
+        let scope = store_scope();
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let store = std::sync::Arc::clone(&store);
+                let scope = scope.clone();
+                std::thread::spawn(move || {
+                    store
+                        .append_generation(
+                            &scope,
+                            vec![a_lesson(&format!("l{i}"))],
+                            Some(format!("fail-{i}")),
+                            JACK_LESSONS_PER_SET,
+                        )
+                        .unwrap()
+                        .gen
+                })
+            })
+            .collect();
+        let mut numbers: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        numbers.sort_unstable();
+        assert_eq!(
+            numbers,
+            (1..=8).collect::<Vec<u64>>(),
+            "eight concurrent writers take eight distinct numbers"
+        );
+        assert_eq!(
+            store.generations(&scope).unwrap().len(),
+            8,
+            "and every one of them is readable afterwards"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G1: a generation can be loaded by NUMBER without the pointer moving, which is how the trial
+    /// runs a candidate while the incumbent stays live.
+    #[test]
+    fn a_stored_generation_loads_by_number_without_moving_the_pointer() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["old"]))
+            .unwrap();
+        store
+            .put_generation(&scope, &a_generation(2, &["new"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let candidate = LessonSet::from_generation(&store, scope.clone(), 2).unwrap();
+        assert_eq!(candidate.generation(), Some(2));
+        assert_eq!(
+            candidate
+                .lessons()
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new"],
+            "the candidate's own lessons are loaded"
+        );
+        assert_eq!(
+            store.pointer(&scope).unwrap().unwrap().live,
+            1,
+            "and the pointer still names the incumbent — a trial is not a commit"
+        );
+        assert!(
+            matches!(
+                LessonSet::from_generation(&store, scope, 9),
+                Err(StoreError::MissingGeneration { gen: 9, .. })
+            ),
+            "a number the store does not hold is refused rather than invented"
+        );
+    }
+
+    /// G2: a generation's trial score is its own record and the LAST one wins, so a score is
+    /// updated without editing the immutable lesson list.
+    #[test]
+    fn a_trial_score_is_its_own_record_and_the_last_one_wins() {
+        let root =
+            std::env::temp_dir().join(format!("jack-640-trial-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert_eq!(
+            store.trial_of(&scope, 1).unwrap(),
+            Trial::default(),
+            "no score yet is an all-zero trial, not an error"
+        );
+
+        let first = Trial {
+            successes: 1,
+            tasks: 2,
+            matched_tasks: 2,
+        };
+        store.put_trial(&scope, 1, first).unwrap();
+        let second = Trial {
+            successes: 3,
+            tasks: 4,
+            matched_tasks: 4,
+        };
+        store.put_trial(&scope, 1, second).unwrap();
+        assert_eq!(
+            store.trial_of(&scope, 1).unwrap(),
+            second,
+            "the last written score is the one read back"
+        );
+        assert_eq!(
+            store.generations(&scope).unwrap()[0].lessons.len(),
+            1,
+            "and the generation's lesson list is untouched by a score update"
+        );
+        assert!(
+            matches!(
+                store.put_trial(&scope, 7, first),
+                Err(StoreError::MissingGeneration { gen: 7, .. })
+            ),
+            "a score for a generation that is not stored is refused"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// G3: a generation carries a lifecycle status, last write wins, defaulting to `candidate`.
+    #[test]
+    fn a_generation_status_is_recorded_and_last_write_wins() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-640-status-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Candidate,
+            "a freshly stored generation is a candidate"
+        );
+
+        store
+            .put_status(&scope, 1, GenerationStatus::Rejected, None)
+            .unwrap();
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Rejected
+        );
+
+        store
+            .put_status(&scope, 1, GenerationStatus::Adopted, None)
+            .unwrap();
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Adopted,
+            "the last status written is the one read back"
+        );
+        for status in [
+            GenerationStatus::Candidate,
+            GenerationStatus::Adopted,
+            GenerationStatus::Rejected,
+            GenerationStatus::RejectedStale,
+        ] {
+            assert_eq!(
+                GenerationStatus::from_stored(status.as_str()).unwrap(),
+                status,
+                "every status round-trips through its stored spelling"
+            );
+        }
+        assert!(
+            GenerationStatus::from_stored("triumphant").is_err(),
+            "an unknown status is reported, not defaulted to candidate"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S1: ONLY a truncated FINAL line is tolerated. A bad line in the middle is corruption, and
+    /// skipping it can hide a generation number that max+1 would then hand out again.
+    #[test]
+    fn only_a_truncated_final_line_is_tolerated() {
+        let root =
+            std::env::temp_dir().join(format!("jack-640-trunc-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        let path = store.path_for(&scope);
+
+        // A truncated tail is what a crash leaves: the earlier record still reads.
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str("{\"record\":\"generation\",\"gen\":2,\"lessons\":[{\"id\"");
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(
+            store.generations(&scope).unwrap().len(),
+            1,
+            "the truncated FINAL line is dropped and the whole line before it survives"
+        );
+
+        // A corrupt line with a good one after it is not a crash shape: refuse it.
+        std::fs::write(&path, "not json\n{\"record\":\"pointer\",\"live\":1}\n").unwrap();
+        assert!(
+            matches!(store.generations(&scope), Err(StoreError::Malformed(_))),
+            "an unparseable line that is not the final one is corruption, not a crash tail"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S3: the scope-to-file mapping is INJECTIVE. A lossy sanitiser mapped `a/b` and `a_b` to one
+    /// file, which would have shared generations numbers between two unrelated scopes.
+    #[test]
+    fn two_distinct_scopes_never_share_a_file() {
+        let store = LessonFileStore::open("/tmp/jack-640-injective");
+        let scope = |project: &str, role: &str, domain: &str| LessonScope {
+            project: project.into(),
+            role: role.into(),
+            domain: domain.into(),
+        };
+        let pairs = [
+            (scope("a/b", "r", "d"), scope("a_b", "r", "d")),
+            (scope("a%b", "r", "d"), scope("a/b", "r", "d")),
+            (scope("a~b", "c", "d"), scope("a", "b~c", "d")),
+        ];
+        for (left, right) in pairs {
+            assert_ne!(
+                store.path_for(&left),
+                store.path_for(&right),
+                "{} and {} must not collide",
+                left.lesson_domain(),
+                right.lesson_domain()
+            );
+        }
+        assert_eq!(
+            store.path_for(&scope("jack", "jack-dev", "recovery")),
+            store.path_for(&scope("jack", "jack-dev", "recovery")),
+            "and one scope always maps to one file"
+        );
+    }
+
+    /// S3: a round-trip through the file store really does keep two scopes apart, not just their
+    /// names — the end-to-end version of the injectivity proof above.
+    #[test]
+    fn two_scopes_round_trip_through_separate_files() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-640-two-scopes-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(&root);
+        let first = LessonScope {
+            project: "a/b".into(),
+            role: "r".into(),
+            domain: "d".into(),
+        };
+        let second = LessonScope {
+            project: "a_b".into(),
+            role: "r".into(),
+            domain: "d".into(),
+        };
+        store
+            .put_generation(&first, &a_generation(1, &["first"]))
+            .unwrap();
+        store
+            .put_generation(&second, &a_generation(1, &["second"]))
+            .unwrap();
+        assert_eq!(store.generations(&first).unwrap()[0].lessons[0].id, "first");
+        assert_eq!(
+            store.generations(&second).unwrap()[0].lessons[0].id,
+            "second"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// S2: the INCUMBENT must also clear the minimum sample. Checking only the challenger let an
+    /// incumbent at 1-of-1 outrank a comparable challenger at 7-of-8.
+    #[test]
+    fn best_never_ranks_an_incumbent_below_the_minimum_sample() {
+        let mut incumbent = a_generation(1, &["a"]);
+        incumbent.trial = Trial {
+            successes: 1,
+            tasks: 1,
+            matched_tasks: 1,
+        };
+        let mut challenger = a_generation(2, &["b"]);
+        challenger.trial = Trial {
+            successes: 7,
+            tasks: 8,
+            matched_tasks: 8,
+        };
+        assert_eq!(
+            best_of(&incumbent, &challenger, 5),
+            2,
+            "a 1-of-1 incumbent is not ranked against a comparable 7-of-8 challenger"
+        );
+
+        // Neither comparable: nothing is ranked, and the earlier generation is named so the
+        // pointer cannot oscillate between two unmeasured sets.
+        let mut small = a_generation(3, &["c"]);
+        small.trial = Trial {
+            successes: 2,
+            tasks: 2,
+            matched_tasks: 2,
+        };
+        assert_eq!(best_of(&incumbent, &small, 5), 1);
+    }
+
+    /// S3: a taken number is a REFUSED WRITE with its own error, not a "malformed line" — the
+    /// caller re-reads and allocates again, rather than reporting corruption.
+    #[test]
+    fn a_taken_generation_number_is_a_refused_write() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert!(
+            matches!(
+                store.put_generation(&scope, &a_generation(1, &["other"])),
+                Err(StoreError::NumberTaken { gen: 1, .. })
+            ),
+            "the duplicate is its own variant, not Malformed"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // B2b: compare-and-set commit. The stale check is INSIDE the lock, so a peer lane moving the
+    // pointer between this lane's measurement and its commit refuses the commit instead of being
+    // overwritten by it.
+    // -----------------------------------------------------------------------------------------
+
+    fn temp_root() -> std::path::PathBuf {
+        // A counter, not `line!()`: `line!()` here is this function's own line, so every caller
+        // would get the SAME path and the `remove_dir_all` below would delete a sibling's root.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("jack-640-cas-{}-{nth}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    /// Two lanes on one scope. Lane A measures generation 1 as live and commits its candidate;
+    /// lane B measured the SAME generation 1 but now finds A's commit there, so its own commit is
+    /// refused as stale — and its candidate is still stored and numbered.
+    #[test]
+    fn two_lanes_race_and_the_second_commit_is_refused() {
+        let root = temp_root();
+        let lane_a = LessonFileStore::open(root.join(LESSONS_DIR));
+        let lane_b = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        lane_a
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        lane_a
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: 1,
+                    best: 1,
+                },
+                None,
+            )
+            .unwrap();
+        // Both lanes now hold the same live generation in their loaded set.
+        assert_eq!(lane_b.pointer(&scope).unwrap().unwrap().live, 1);
+
+        // Lane A commits its trialled candidate.
+        lane_a
+            .put_generation(&scope, &a_generation(2, &["l1"]))
+            .unwrap();
+        lane_a
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: 2,
+                    best: 2,
+                },
+                Some(1),
+            )
+            .unwrap();
+
+        // Lane B was trialled against generation 1 too, and tries to commit generation 3.
+        lane_b
+            .put_generation(&scope, &a_generation(3, &["l2"]))
+            .unwrap();
+        let refused = lane_b.commit_pointer(
+            &LessonPointer {
+                scope: scope.clone(),
+                live: 3,
+                best: 3,
+            },
+            Some(1),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::Stale {
+                    expected: Some(1),
+                    found: Some(2),
+                    ..
+                })
+            ),
+            "the second commit is refused against the state it measured: {refused:?}"
+        );
+        assert_eq!(
+            lane_b.pointer(&scope).unwrap().unwrap().live,
+            2,
+            "the refused commit did not move the pointer"
+        );
+        assert_eq!(
+            lane_b.generations(&scope).unwrap().len(),
+            3,
+            "the refused candidate stays stored and numbered (§6.4 S4)"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cold start is a compare too: `expected_live = None` succeeds only while no pointer has
+    /// ever been written. If one has, it is stale rather than a silent overwrite.
+    #[test]
+    fn the_cold_start_commit_expects_an_absent_pointer() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: 1,
+                    best: 1,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.pointer(&scope).unwrap().unwrap().live, 1);
+
+        let refused = store.commit_pointer(
+            &LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            },
+            None,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(StoreError::Stale {
+                    expected: None,
+                    found: Some(1),
+                    ..
+                })
+            ),
+            "a cold-start commit over a written pointer is stale: {refused:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // N1: a crash tail must not poison the file. A truncated final line is legal to READ (S1), but
+    // appending onto it would make one line out of two records, and that line is not final any
+    // more — so the reader would refuse the whole file.
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_crash_tail_does_not_poison_the_next_write() {
+        let root = temp_root();
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_generation(&scope, &a_generation(2, &["l1"]))
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        // A crash: a partial record with no trailing newline.
+        let path = store.path_for(&scope);
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str("{\"record\":\"pointer\",\"scope\":");
+        std::fs::write(&path, &body).unwrap();
+
+        // The next write must cut the tail first, not append onto it.
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 2,
+                best: 2,
+            })
+            .unwrap();
+        assert_eq!(
+            store.pointer(&scope).unwrap().unwrap().live,
+            2,
+            "the pointer committed after a crash tail is live"
+        );
+        assert_eq!(
+            store.generations(&scope).unwrap().len(),
+            2,
+            "and the scope still reads"
+        );
+
+        // And another append after that is still readable, which is what "not poisoned" means.
+        store.put_trial(&scope, 2, Trial::default()).unwrap();
+        assert_eq!(
+            store.pointer(&scope).unwrap().unwrap().live,
+            2,
+            "a later append reads the file it just wrote"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The small items.
+    // -----------------------------------------------------------------------------------------
+
+    /// `bump_trial` is read-add-write in ONE locked section, so two live runs both count. Writing
+    /// an absolute trial back would lose one of them.
+    #[test]
+    fn bump_trial_accumulates_under_the_lock() {
+        let root = temp_root();
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        let first = store.bump_trial(&scope, 1, 1, 1, 1).unwrap();
+        assert_eq!(
+            first,
+            Trial {
+                successes: 1,
+                tasks: 1,
+                matched_tasks: 1,
+            }
+        );
+        let second = store.bump_trial(&scope, 1, 0, 1, 0).unwrap();
+        assert_eq!(
+            second,
+            Trial {
+                successes: 1,
+                tasks: 2,
+                matched_tasks: 1,
+            },
+            "the second run adds to the first rather than replacing it"
+        );
+        assert_eq!(store.trial_of(&scope, 1).unwrap(), second);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The status record carries HOW the paired trial ended, so an adoption is auditable after the
+    /// fact (§9.5) — not just that it happened.
+    #[test]
+    fn a_status_record_carries_the_paired_trial_result() {
+        let root = temp_root();
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        assert_eq!(
+            store.paired_of(&scope, 1).unwrap(),
+            None,
+            "nothing recorded yet"
+        );
+        let paired = PairedOutcome {
+            outcome: Outcome::Stuck,
+            steps: 40,
+        };
+        store
+            .put_status(&scope, 1, GenerationStatus::Adopted, Some(paired))
+            .unwrap();
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Adopted
+        );
+        assert_eq!(
+            store.paired_of(&scope, 1).unwrap(),
+            Some(paired),
+            "how the attempt ended is recorded with the status"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `best` names a generation, so it must be one that is stored (S3): a recorded best that is
+    /// not there makes a revert an unloadable pointer.
+    #[test]
+    fn a_pointer_whose_best_is_not_stored_is_refused() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        let refused = store.put_pointer(&LessonPointer {
+            scope: scope.clone(),
+            live: 1,
+            best: 7,
+        });
+        assert!(
+            matches!(refused, Err(StoreError::MissingGeneration { gen: 7, .. })),
+            "the recorded best must be stored: {refused:?}"
+        );
+        assert_eq!(
+            store.pointer(&scope).unwrap(),
+            None,
+            "and the pointer did not move"
+        );
+    }
+
+    /// A valid-JSON line that is not the record it claims to be is CORRUPTION unless it is the
+    /// final line. Skipping it in the middle would hide a generation number, and `max + 1` would
+    /// then hand that number out again — the reuse §6.3 forbids.
+    #[test]
+    fn a_mid_file_line_that_is_not_a_generation_is_corruption() {
+        let root = temp_root();
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+        store
+            .put_generation(&scope, &a_generation(2, &["l1"]))
+            .unwrap();
+
+        // A valid-JSON line that claims to be a generation but has no number, in the MIDDLE.
+        let path = store.path_for(&scope);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        lines.insert(1, "{\"record\":\"generation\"}".to_string());
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let read = store.generations(&scope);
+        assert!(
+            matches!(read, Err(StoreError::Malformed(_))),
+            "a mid-file non-generation is an error, not skipped: {read:?}"
+        );
+
+        // The SAME line at the END is STILL an error. Only an UNPARSEABLE final line is a crash
+        // tail; a well-formed object with a field missing is a schema bug, and a crash cannot
+        // produce one.
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        lines.push("{\"record\":\"generation\"}".to_string());
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let read = store.generations(&scope);
+        assert!(
+            matches!(read, Err(StoreError::Malformed(_))),
+            "a schema-bad FINAL line is corruption too: {read:?}"
+        );
+
+        // What the tail tolerance is actually for: bytes a crash cut in half. This one does not
+        // parse as JSON at all, and the whole records before it still read.
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        lines.push("{\"record\":\"generation\",\"gen\":3,\"lessons\":[{\"id\"".to_string());
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert_eq!(
+            store.generations(&scope).unwrap().len(),
+            2,
+            "an unparseable final line is the crash tail S1 tolerates"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
