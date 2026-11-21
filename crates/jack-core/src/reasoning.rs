@@ -334,9 +334,15 @@ pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
 /// prompt names the closed kind list as its required **output vocabulary**, which §9.4 states is
 /// not a domain hint; the directive and decision prompts state nothing about any kind.
 ///
-/// The `frames` are [`CallFrames::tested`] — the tested strings, already on main in
-/// `jack-graph::choice`. They are **not** guessed here; their byte-exact confirmation waits on the
-/// same `prompts.json`.
+/// The `frames` are [`CallFrames::tested`], which is **not** this module's invention: it is defined
+/// in `crates/jack-graph/src/choice.rs` and that definition is on main (introduced by `2ba571355`,
+/// the model-call half's review fix). But being elsewhere on main does not make the literals
+/// *evidenced*: none of `"Map:"`, `"Memory:"`, `"When:"`, `"Do:"`, `"Instruction:"`,
+/// `"Instructions from your past experience:"` or `"Your choice (one letter):"` appears in
+/// `docs/spec/dynmem/reasoning-agent.md`, and `PROMPTS-section5.md` quotes only the three SYSTEM
+/// prompts — it gives no user-message frames at all. So the frame strings trace to a sibling
+/// module, not to a source this tree can show; treat them as unverified against the reference until
+/// `prompts.json` carries them.
 #[must_use]
 pub fn maze_prompts() -> DomainPrompts {
     DomainPrompts {
@@ -10437,7 +10443,7 @@ mod tests {
 
     // -----------------------------------------------------------------------------------------
     // The MAZE domain (§2.4 for the values; PROTOCOL.md and the repo spec §9 for the structure —
-    // the prompt STRINGS are reconstructed, see the PROVENANCE block above the constants).
+    // the prompt STRINGS come from research brief §5 — see the PROVENANCE block above).
     // -----------------------------------------------------------------------------------------
 
     /// §9.4 + §9: the maze's three prompts carry the forms their parsers depend on, the rewrite's
