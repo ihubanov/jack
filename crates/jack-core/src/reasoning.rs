@@ -594,6 +594,13 @@ pub fn proposals_in_selection_order(
 /// Returns [`Ordering::Greater`] when `a` is the better attempt. An outcome absent from `rank` ranks
 /// below every outcome in it, so a domain that grows an outcome and forgets to rank it is treated as
 /// worst rather than silently best.
+///
+/// TODO(adoption half, review pinned test): this function is the comparator only — it says which
+/// attempt is better, not whether the candidate goes live. When the adoption predicate lands it must
+/// be pinned by a test that `Ordering::Equal` means the **candidate** is adopted, not the incumbent:
+/// `Stuck@40` old vs `Stuck@55` new -> `Equal` -> the NEW set goes live (§9.5
+/// `adopted = new_rank >= old_rank`). The prose here already drifted once in exactly that direction,
+/// which is why the rule needs a test rather than a sentence.
 #[must_use]
 pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> Ordering {
     let class = |outcome: Outcome| {
