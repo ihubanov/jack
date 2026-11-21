@@ -1776,9 +1776,8 @@ impl PairedOutcome {
             .get("outcome")
             .and_then(Value::as_str)
             .ok_or_else(|| StoreError::Malformed("a paired result needs an outcome".into()))?;
-        let outcome = Outcome::parse(word).ok_or_else(|| {
-            StoreError::Malformed(format!("'{word}' is not a trial outcome"))
-        })?;
+        let outcome = Outcome::parse(word)
+            .ok_or_else(|| StoreError::Malformed(format!("'{word}' is not a trial outcome")))?;
         let steps = value.get("steps").and_then(Value::as_u64).unwrap_or(0);
         let steps = u32::try_from(steps)
             .map_err(|_| StoreError::Malformed(format!("{steps} steps is not a step count")))?;
@@ -1912,7 +1911,8 @@ pub trait LessonStorage: Send + Sync {
     /// # Errors
     ///
     /// The store could not be read.
-    fn paired_of(&self, scope: &LessonScope, gen: u64) -> Result<Option<PairedOutcome>, StoreError>;
+    fn paired_of(&self, scope: &LessonScope, gen: u64)
+        -> Result<Option<PairedOutcome>, StoreError>;
 
     /// Record a generation's lifecycle status. **Last write wins.**
     ///
@@ -2081,8 +2081,12 @@ impl LessonStorage for MemoryLessonStore {
     ) -> Result<Generation, StoreError> {
         let mut scopes = self.scopes.lock_ok();
         let stored = scopes.entry(scope.lesson_domain()).or_default();
-        let generation =
-            Generation::new(next_generation(&stored.generations), lessons, from_failure, cap)?;
+        let generation = Generation::new(
+            next_generation(&stored.generations),
+            lessons,
+            from_failure,
+            cap,
+        )?;
         stored.generations.push(generation.clone());
         stored.generations.sort_by_key(|g| g.gen);
         Ok(generation)
@@ -2557,10 +2561,16 @@ impl LessonFileStore {
         self.root.join(format!("{name}.{LESSONS_FILE}"))
     }
 
-    /// Read one scope's file as `(generations, pointer)`. A missing file is an empty scope; an
-    /// unparseable or truncated line is skipped rather than failing the read, because the last
-    /// writer's final line is exactly what a crash truncates and the generation the pointer named
-    /// before that crash is still a valid, whole set.
+    /// Read one scope's file as `(generations, pointer)`. A missing file is an empty scope; the
+    /// **final** line is skipped if it is *unparseable*, because the last writer's final line is
+    /// exactly what a crash truncates and the generation the pointer named before that crash is
+    /// still a valid, whole set.
+    ///
+    /// Nothing else is skipped. A line that parses as JSON but is not the record its `record` field
+    /// claims is corruption **even as the final line**: a crash truncates bytes, it does not write a
+    /// complete object with a field missing. Tolerating that would let a schema bug drop a record
+    /// silently, and for a generation line it would hide a number that `max + 1` then hands out
+    /// again.
     fn read_scope(&self, scope: &LessonScope) -> Result<StoredScope, StoreError> {
         let path = self.path_for(scope);
         let body = match std::fs::read_to_string(&path) {
@@ -2596,12 +2606,11 @@ impl LessonFileStore {
             };
             match value.get("record").and_then(Value::as_str) {
                 Some(GENERATION_RECORD) => {
-                    // A valid-JSON line that will not parse as a generation is corruption, not a
-                    // crash tail — ONLY the final line may be one (S1, N1). Skipping it in the
-                    // middle would hide a number that `max + 1` then hands out again.
+                    // A valid-JSON line that is not a generation is corruption EVEN as the final
+                    // line: a crash truncates bytes, it does not write a whole object with a field
+                    // missing. Only the unparseable tail above is tolerated (S1, N1).
                     let generation = match Generation::from_value(&value) {
                         Ok(generation) => generation,
-                        Err(_) if Some(index) == last_index => continue,
                         Err(error) => {
                             return Err(StoreError::Malformed(format!(
                                 "line {} of {} is not a generation: {error}",
@@ -2623,7 +2632,6 @@ impl LessonFileStore {
                 Some(POINTER_RECORD) => {
                     let pointer = match LessonPointer::from_value(&value) {
                         Ok(pointer) => pointer,
-                        Err(_) if Some(index) == last_index => continue,
                         Err(error) => {
                             return Err(StoreError::Malformed(format!(
                                 "line {} of {} is not a pointer: {error}",
@@ -2647,9 +2655,6 @@ impl LessonFileStore {
                 }
                 Some(STATUS_RECORD) => {
                     let Some(gen) = value.get("gen").and_then(Value::as_u64) else {
-                        if Some(index) == last_index {
-                            continue;
-                        }
                         return Err(StoreError::Malformed(format!(
                             "line {} of {} is a status with no generation",
                             index + 1,
@@ -2657,9 +2662,6 @@ impl LessonFileStore {
                         )));
                     };
                     let Some(word) = value.get("status").and_then(Value::as_str) else {
-                        if Some(index) == last_index {
-                            continue;
-                        }
                         return Err(StoreError::Malformed(format!(
                             "line {} of {} is a status with no status word",
                             index + 1,
@@ -2670,7 +2672,6 @@ impl LessonFileStore {
                     // Candidate, and this rule is what makes that report reach the caller.
                     let status = match GenerationStatus::from_stored(word) {
                         Ok(status) => status,
-                        Err(_) if Some(index) == last_index => continue,
                         Err(error) => {
                             return Err(StoreError::Malformed(format!(
                                 "line {} of {}: {error}",
@@ -2748,7 +2749,9 @@ impl LessonFileStore {
             // to hold across processes there, and it is stated in the type's docs.
             static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            Ok(ScopeLock { _guard: Some(guard) })
+            Ok(ScopeLock {
+                _guard: Some(guard),
+            })
         }
     }
 
@@ -2851,8 +2854,12 @@ impl LessonStorage for LessonFileStore {
         let _lock = self.lock(scope)?;
         self.trim_crash_tail(scope)?;
         let stored = self.read_scope(scope)?;
-        let generation =
-            Generation::new(next_generation(&stored.generations), lessons, from_failure, cap)?;
+        let generation = Generation::new(
+            next_generation(&stored.generations),
+            lessons,
+            from_failure,
+            cap,
+        )?;
         self.append(scope, &generation.to_value())?;
         Ok(generation)
     }
@@ -2869,7 +2876,12 @@ impl LessonStorage for LessonFileStore {
     fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
         let _lock = self.lock(scope)?;
         self.trim_crash_tail(scope)?;
-        if !self.read_scope(scope)?.generations.iter().any(|g| g.gen == gen) {
+        if !self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|g| g.gen == gen)
+        {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen,
@@ -2939,7 +2951,12 @@ impl LessonStorage for LessonFileStore {
     ) -> Result<(), StoreError> {
         let _lock = self.lock(scope)?;
         self.trim_crash_tail(scope)?;
-        if !self.read_scope(scope)?.generations.iter().any(|g| g.gen == gen) {
+        if !self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|g| g.gen == gen)
+        {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen,
@@ -5201,7 +5218,8 @@ mod tests {
             cap: usize,
         ) -> Result<Generation, StoreError> {
             *self.writes.lock_ok() += 1;
-            self.inner.append_generation(scope, lessons, from_failure, cap)
+            self.inner
+                .append_generation(scope, lessons, from_failure, cap)
         }
 
         fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
@@ -5227,11 +5245,7 @@ mod tests {
                 .bump_trial(scope, gen, successes, tasks, matched_tasks)
         }
 
-        fn status_of(
-            &self,
-            scope: &LessonScope,
-            gen: u64,
-        ) -> Result<GenerationStatus, StoreError> {
+        fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
             *self.reads.lock_ok() += 1;
             self.inner.status_of(scope, gen)
         }
@@ -5557,7 +5571,9 @@ mod tests {
             .put_pointer(&LessonPointer {
                 scope: scope.clone(),
                 live: 3,
-                best: 1,
+                // `best` must name a STORED generation: `put_pointer` refuses one that is not, and
+                // this fixture stores only generation 3 (a `best: 1` here panicked the unwrap).
+                best: 3,
             })
             .unwrap();
         let loaded = LessonSet::load(&store, scope).unwrap();
@@ -6152,7 +6168,11 @@ mod tests {
         let store = MemoryLessonStore::new();
         let scope = store_scope();
         let loaded = LessonSet::load(&store, scope.clone()).unwrap();
-        assert_eq!(loaded.generation(), None, "the cold start has no generation");
+        assert_eq!(
+            loaded.generation(),
+            None,
+            "the cold start has no generation"
+        );
 
         assert_eq!(
             loaded.reload_if_moved(&store).unwrap(),
@@ -6217,11 +6237,8 @@ mod tests {
     /// the lock both compute max+1 and the loser's generation is silently dropped by the reader.
     #[test]
     fn concurrent_appends_on_one_scope_never_share_a_number() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-640-race-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-640-race-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&root);
         let store = std::sync::Arc::new(LessonFileStore::open(&root));
         let scope = store_scope();
@@ -6281,7 +6298,11 @@ mod tests {
         let candidate = LessonSet::from_generation(&store, scope.clone(), 2).unwrap();
         assert_eq!(candidate.generation(), Some(2));
         assert_eq!(
-            candidate.lessons().iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            candidate
+                .lessons()
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["new"],
             "the candidate's own lessons are loaded"
         );
@@ -6303,11 +6324,8 @@ mod tests {
     /// updated without editing the immutable lesson list.
     #[test]
     fn a_trial_score_is_its_own_record_and_the_last_one_wins() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-640-trial-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-640-trial-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&root);
         let store = LessonFileStore::open(&root);
         let scope = store_scope();
@@ -6375,7 +6393,10 @@ mod tests {
         store
             .put_status(&scope, 1, GenerationStatus::Rejected, None)
             .unwrap();
-        assert_eq!(store.status_of(&scope, 1).unwrap(), GenerationStatus::Rejected);
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Rejected
+        );
 
         store
             .put_status(&scope, 1, GenerationStatus::Adopted, None)
@@ -6408,11 +6429,8 @@ mod tests {
     /// skipping it can hide a generation number that max+1 would then hand out again.
     #[test]
     fn only_a_truncated_final_line_is_tolerated() {
-        let root = std::env::temp_dir().join(format!(
-            "jack-640-trunc-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("jack-640-trunc-{}-{}", std::process::id(), line!()));
         let _ = std::fs::remove_dir_all(&root);
         let store = LessonFileStore::open(&root);
         let scope = store_scope();
@@ -6492,12 +6510,17 @@ mod tests {
             role: "r".into(),
             domain: "d".into(),
         };
-        store.put_generation(&first, &a_generation(1, &["first"])).unwrap();
+        store
+            .put_generation(&first, &a_generation(1, &["first"]))
+            .unwrap();
         store
             .put_generation(&second, &a_generation(1, &["second"]))
             .unwrap();
         assert_eq!(store.generations(&first).unwrap()[0].lessons[0].id, "first");
-        assert_eq!(store.generations(&second).unwrap()[0].lessons[0].id, "second");
+        assert_eq!(
+            store.generations(&second).unwrap()[0].lessons[0].id,
+            "second"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6563,10 +6586,7 @@ mod tests {
         // would get the SAME path and the `remove_dir_all` below would delete a sibling's root.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nth = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "jack-640-cas-{}-{nth}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("jack-640-cas-{}-{nth}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         root
     }
@@ -6740,9 +6760,7 @@ mod tests {
         );
 
         // And another append after that is still readable, which is what "not poisoned" means.
-        store
-            .put_trial(&scope, 2, Trial::default())
-            .unwrap();
+        store.put_trial(&scope, 2, Trial::default()).unwrap();
         assert_eq!(
             store.pointer(&scope).unwrap().unwrap().live,
             2,
@@ -6798,7 +6816,11 @@ mod tests {
         store
             .put_generation(&scope, &a_generation(1, &["l0"]))
             .unwrap();
-        assert_eq!(store.paired_of(&scope, 1).unwrap(), None, "nothing recorded yet");
+        assert_eq!(
+            store.paired_of(&scope, 1).unwrap(),
+            None,
+            "nothing recorded yet"
+        );
         let paired = PairedOutcome {
             outcome: Outcome::Stuck,
             steps: 40,
@@ -6806,7 +6828,10 @@ mod tests {
         store
             .put_status(&scope, 1, GenerationStatus::Adopted, Some(paired))
             .unwrap();
-        assert_eq!(store.status_of(&scope, 1).unwrap(), GenerationStatus::Adopted);
+        assert_eq!(
+            store.status_of(&scope, 1).unwrap(),
+            GenerationStatus::Adopted
+        );
         assert_eq!(
             store.paired_of(&scope, 1).unwrap(),
             Some(paired),
@@ -6833,7 +6858,11 @@ mod tests {
             matches!(refused, Err(StoreError::MissingGeneration { gen: 7, .. })),
             "the recorded best must be stored: {refused:?}"
         );
-        assert_eq!(store.pointer(&scope).unwrap(), None, "and the pointer did not move");
+        assert_eq!(
+            store.pointer(&scope).unwrap(),
+            None,
+            "and the pointer did not move"
+        );
     }
 
     /// A valid-JSON line that is not the record it claims to be is CORRUPTION unless it is the
@@ -6864,16 +6893,28 @@ mod tests {
             "a mid-file non-generation is an error, not skipped: {read:?}"
         );
 
-        // The SAME line at the END is a crash tail and is tolerated (S1).
+        // The SAME line at the END is STILL an error. Only an UNPARSEABLE final line is a crash
+        // tail; a well-formed object with a field missing is a schema bug, and a crash cannot
+        // produce one.
         let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
         lines.push("{\"record\":\"generation\"}".to_string());
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let read = store.generations(&scope);
+        assert!(
+            matches!(read, Err(StoreError::Malformed(_))),
+            "a schema-bad FINAL line is corruption too: {read:?}"
+        );
+
+        // What the tail tolerance is actually for: bytes a crash cut in half. This one does not
+        // parse as JSON at all, and the whole records before it still read.
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        lines.push("{\"record\":\"generation\",\"gen\":3,\"lessons\":[{\"id\"".to_string());
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
         assert_eq!(
             store.generations(&scope).unwrap().len(),
             2,
-            "a final bad line is tolerated as a crash tail"
+            "an unparseable final line is the crash tail S1 tolerates"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }
