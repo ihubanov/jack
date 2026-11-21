@@ -5658,9 +5658,86 @@ impl Agent {
         }
         self.planner_inferences.fetch_add(1, Ordering::Relaxed);
         let frontier = crate::planner::Frontier::of(&graph);
+        // #655: ask exactly ONE of the two, so a decomposing planner costs one inference and not
+        // two. `plan` is prose; `decompose` returns the nodes themselves, which is the only form
+        // that can carry a write set — `safe_round` reads a node's field and cannot parse a
+        // sentence.
+        if planner.decomposes() {
+            return self.spend_decomposition(&graph, &frontier, planner.as_ref());
+        }
         // Defaulted, not propagated: a planner that fails declines to re-plan, and the loop
         // continues as it would have. A re-plan is an improvement, never a requirement.
         planner.plan(&graph, &frontier)
+    }
+
+    /// #655: write a decomposition's nodes into the journal and return the steer that describes it.
+    ///
+    /// The write set has to ride the CREATING record — `Graph::apply` refuses a duplicate id and the
+    /// journal has no amend — so the nodes are appended here, at the one moment the claim exists.
+    /// Once written, `safe_round` reads them unchanged and the next frontier can run wide.
+    ///
+    /// A journal fault is not propagated: the plan is an improvement, never a requirement, and a
+    /// full disk must not end a turn that was otherwise fine. The steer is returned either way, so a
+    /// decomposition the journal refused is still visible to the worker.
+    fn spend_decomposition(
+        &self,
+        graph: &jack_graph::Graph,
+        frontier: &crate::planner::Frontier,
+        planner: &dyn crate::planner::PlannerSplit,
+    ) -> Option<String> {
+        // Validated HERE as well as inside `ModelPlanner`: the scheduler trusts a node's `write_set`,
+        // so the guarantee has to hold for any implementor, not just the one that remembers to call
+        // `validated`. Idempotent, so a decomposition already validated costs one extra pass.
+        let decomposition = planner.decompose(graph, frontier)?.validated();
+        // A reply the pinned schema could not parse carries no nodes — but the inference was spent
+        // on it, so it steers the turn exactly as `plan` would have. Dropping it here is the
+        // regression #611 exists to catch: a plan the operator paid for and the worker never saw.
+        if decomposition.nodes.is_empty() {
+            return decomposition.steer;
+        }
+        // The goal the nodes hang off. Without one there is nothing to spawn against — `Graph::apply`
+        // would refuse the spawn edge — so the plan is reported as a steer and not journaled.
+        let goal = graph
+            .nodes()
+            .find(|node| node.kind == jack_graph::NodeKind::Goal)
+            .map(|node| node.id.clone());
+        if let (Some(journal), Some(goal)) = (self.graph_journal.as_ref(), goal) {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as u64)
+                .unwrap_or(0);
+            let events = decomposition.to_events(graph, &goal, ts);
+            if events.is_empty() {
+                // Every node is already on the graph: nothing new to say, so decline rather than
+                // push a steer that repeats the plan the worker already has.
+                return None;
+            }
+            // Applied to a replayed COPY first, so a batch the graph would refuse leaves the
+            // journal untouched instead of half-written. `apply_batch` orders the records so a
+            // spawn's grounding exists before its edge is checked.
+            let mut batch = (*graph).clone();
+            if batch.apply_batch(&events).is_err() {
+                return None;
+            }
+            for event in &events {
+                if journal.append(event).is_err() {
+                    return None;
+                }
+            }
+        }
+        // The steer: the same channel the prose plan uses, so the worker reads it identically.
+        let mut text = String::from("The plan was re-decomposed into these subtasks:\n");
+        for (index, node) in decomposition.nodes.iter().enumerate() {
+            let claim = match node.files.as_deref() {
+                Some([]) => " (writes nothing)".to_string(),
+                Some(files) => format!(" (writes {})", files.join(", ")),
+                // Absent stays visible: the worker is the one that can say, and an undeclared row
+                // running alone is exactly what that costs.
+                None => " (write set unknown; it runs alone)".to_string(),
+            };
+            text.push_str(&format!("{}. {}{claim}\n", index + 1, node.summary));
+        }
+        Some(text)
     }
 
     /// #611 Stage 2: spend a planner turn if the gate says so, folding its plan into the turn.

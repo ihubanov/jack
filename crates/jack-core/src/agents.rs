@@ -549,7 +549,7 @@ pub fn write_set_violation(
 /// has no inode to canonicalise, and resolving symlinks here would make the verdict depend on the
 /// checkout's current state. Lexical is also what makes the comparison total: `..` is always resolved,
 /// so `src/a/../b/x.rs` can never be read as living under `src/a/`.
-fn normalise_relative(path: &str) -> Option<String> {
+pub(crate) fn normalise_relative(path: &str) -> Option<String> {
     let mut out: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {

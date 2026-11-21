@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use jack_provider::{ContentBlock, Message, Provider, Request, Role};
 
-use crate::planner::{store, Frontier, PlannerSplit};
+use crate::planner::{store, Decomposition, Frontier, PlannedNode, PlannerSplit};
 
 /// Output cap for the planner call. The reply is a short numbered plan folded into a steer, not a
 /// deliverable, so this sits far below a turn's budget.
@@ -50,6 +50,162 @@ tools. If the worker already has an obvious single next step, reply with exactly
 /// truncated or empty reply.
 pub const DECLINE_MARKER: &str = "NOTHING_TO_REPLAN";
 
+/// The system prompt for the #655 decomposition: same judgement, but every node must state what it
+/// will write.
+///
+/// The file list is asked for here and **decided in code** ([`crate::planner::Decomposition::validated`]):
+/// an absolute path, a `..` escape, or an over-wide glob is refused and demotes the node to
+/// undeclared — which serialises it. The prompt states the grammar because a model cannot follow a
+/// rule it was never told, but no part of the guarantee rests on the model obeying it.
+const DECOMPOSE_SYSTEM: &str = "\
+You are the planning half of an agent that tracks its work as a graph of goals and subtasks. You \
+are called only when the frontier branches.
+
+Decompose the remaining work into at most five subtasks, and for EACH one state the files it will \
+write. That declaration is what lets two independent subtasks run at the same time, so be precise:
+
+- `files` is a list of paths RELATIVE to the project root (never absolute, never `~`, never `..`).
+- Name files exactly, e.g. `crates/core/src/a.rs`. A whole directory may be named as `dir/**`.
+- If a subtask writes NOTHING (it only reads, investigates or reports), send an EMPTY list. That is \
+a positive claim, and it lets the subtask run beside other readers.
+- If you genuinely cannot say what a subtask will write, OMIT `files`. It will then run alone.
+- Two subtasks that name the same file cannot run together, so do not split one file's work across \
+two subtasks.
+
+Reply with JSON only, matching the requested schema. If the worker already has an obvious single \
+next step, reply with an empty `nodes` list.";
+
+/// The response schema [`ModelPlanner::decompose`] pins (#655).
+///
+/// `files` is optional at the schema level, because the distinction between "declares nothing"
+/// (serialise) and "declares empty" (reader) is load-bearing — a `required` field would force every
+/// node to make a claim, and a silent node would then have to lie. `additionalProperties: false` and
+/// the `minLength: 1` on every summary keep the parse strict at the boundary.
+fn decomposition_format() -> serde_json::Value {
+    serde_json::json!({
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "summary": { "type": "string", "minLength": 1 },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string", "minLength": 1 }
+                            }
+                        },
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["nodes"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Read a decomposition off the model's reply, or `None` when there is no usable one.
+///
+/// Deliberately lenient about the envelope and strict about the claim: a model that wraps the object
+/// in a fenced block or a sentence still gets its nodes, because failing there would discard real
+/// work over formatting. What it will not do is invent a write set — a node's `files` is honoured
+/// only as the shape the schema describes, and [`crate::planner::Decomposition::validated`] has the
+/// final say on whether the paths mean anything.
+fn parse_decomposition(text: &str) -> Option<Decomposition> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(DECLINE_MARKER) {
+        return None;
+    }
+    match parse_schema_object(trimmed) {
+        SchemaReply::Nodes(decomposition) => Some(decomposition),
+        // Answered in the pinned shape and named nothing: the model declined, and prose-parsing
+        // that object back as a steer would turn "nothing to do" into a plan.
+        SchemaReply::Empty => None,
+        // Not the pinned shape. That is NOT a decline: an adapter or gateway that ignores
+        // `output_format` answers in prose, and the inference was spent either way. The reply is
+        // carried as a steer so it still reaches the next request — discarding it would charge the
+        // operator for a plan nobody sees, which is the regression this arm exists to prevent.
+        SchemaReply::NotSchema => Some(Decomposition {
+            nodes: Vec::new(),
+            steer: Some(trimmed.to_string()),
+        }),
+    }
+}
+
+/// What a reply turned out to be, so "the model declined" and "the model answered in prose" stay
+/// distinguishable — the first steers nothing, the second steers the turn.
+enum SchemaReply {
+    /// The pinned object, with at least one usable node.
+    Nodes(Decomposition),
+    /// The pinned object, naming no node.
+    Empty,
+    /// Not the pinned object at all.
+    NotSchema,
+}
+
+/// The schema-pinned shape, or [`SchemaReply::NotSchema`] when the reply is not it.
+fn parse_schema_object(trimmed: &str) -> SchemaReply {
+    let Some(start) = trimmed.find('{') else {
+        return SchemaReply::NotSchema;
+    };
+    let Some(end) = trimmed.rfind('}') else {
+        return SchemaReply::NotSchema;
+    };
+    if end <= start {
+        return SchemaReply::NotSchema;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else {
+        return SchemaReply::NotSchema;
+    };
+    let Some(nodes) = value.get("nodes").and_then(serde_json::Value::as_array) else {
+        return SchemaReply::NotSchema;
+    };
+    let mut planned = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(summary) = node.get("summary").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let summary = summary.trim();
+        if summary.is_empty() {
+            continue;
+        }
+        // Absent or null means "the model did not say", which is NOT the same as an empty list.
+        // A malformed `files` demotes THIS node to undeclared (which serialises it) rather than
+        // discarding the whole decomposition: one bad field must not throw away work the other
+        // nodes described correctly.
+        let files = match node.get("files") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<String>>(),
+            ),
+            Some(_) => None,
+        };
+        planned.push(PlannedNode {
+            summary: summary.to_string(),
+            files,
+        });
+    }
+    if planned.is_empty() {
+        return SchemaReply::Empty;
+    }
+    SchemaReply::Nodes(
+        Decomposition {
+            nodes: planned,
+            steer: None,
+        }
+        .validated(),
+    )
+}
+
 /// A [`PlannerSplit`] backed by one bounded model inference.
 pub struct ModelPlanner {
     provider: Arc<dyn Provider>,
@@ -66,6 +222,42 @@ impl ModelPlanner {
             provider,
             model: model.into(),
         }
+    }
+
+    /// Drive one request to completion and return its text, or `None` on a transport failure.
+    ///
+    /// Synchronous by design: the live adapters' decoders return `Poll::Ready` from an open reader,
+    /// so a no-op waker suffices and no runtime is needed. A `Pending` is read as the end of the
+    /// reply rather than spun on — an adapter that genuinely needs an async waker declines to plan
+    /// instead of hanging the turn loop.
+    fn collect(&self, request: Request) -> Option<String> {
+        let mut stream = self.provider.stream(request).ok()?;
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut assembler = jack_provider::TurnAssembler::new();
+        loop {
+            match futures_util::Stream::poll_next(stream.as_mut(), &mut cx) {
+                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+                // A transport failure declines: the loop continues as it would have.
+                std::task::Poll::Ready(Some(Err(_))) => return None,
+                std::task::Poll::Ready(None) => break,
+                std::task::Poll::Pending => break,
+            }
+        }
+        let turn = assembler.finish();
+        let text: String = turn
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains(DECLINE_MARKER) {
+            return None;
+        }
+        Some(trimmed.to_string())
     }
 
     /// The user turn: the frontier, stated as the decision it poses.
@@ -133,34 +325,51 @@ impl PlannerSplit for ModelPlanner {
             // The steer is prose; pinning a schema would wrap a short plan in JSON for no benefit.
             output_format: None,
         };
-        let mut stream = self.provider.stream(request).ok()?;
-        // Synchronous decoders return `Ready`; the same no-op drive the `prompt` hook uses.
-        let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
-        let mut assembler = jack_provider::TurnAssembler::new();
-        loop {
-            match futures_util::Stream::poll_next(stream.as_mut(), &mut cx) {
-                std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
-                // A transport failure declines the re-plan: the loop continues as it would have.
-                std::task::Poll::Ready(Some(Err(_))) => return None,
-                std::task::Poll::Ready(None) => break,
-                std::task::Poll::Pending => break,
-            }
-        }
-        let turn = assembler.finish();
-        let text: String = turn
-            .blocks
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed.contains(DECLINE_MARKER) {
+        self.collect(request)
+    }
+
+    /// #655: decompose the frontier into nodes that each carry the files they will write.
+    ///
+    /// Unlike [`Self::plan`] this pins a response schema. The write set has to arrive as DATA —
+    /// [`crate::graph_workers::safe_round`] reads a node's `write_set` field and cannot parse a
+    /// sentence — so the reply is JSON rather than the prose steer, and the schema is the only part
+    /// of the contract a model cannot phrase its way around.
+    ///
+    /// The model may still refuse: an empty reply, a transport failure, an explicit decline, or
+    /// unparseable text all return `None` and the loop continues as it would have.
+    fn decompose(&self, graph: &store::Graph, frontier: &Frontier) -> Option<Decomposition> {
+        // The same predicate as `plan` and the gate's `Split::of`, for the same reason: a frontier
+        // that does not branch has nothing to decompose, and asking anyway would spend an inference
+        // on the linear case the gate exists to protect.
+        if !frontier.branches() {
             return None;
         }
-        Some(trimmed.to_string())
+        let request = Request {
+            model: self.model.clone(),
+            system: Some(DECOMPOSE_SYSTEM.to_string()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: Self::ask(frontier, graph),
+                }],
+                is_meta: false,
+            }],
+            tools: Vec::new(),
+            max_tokens: PLANNER_MAX_TOKENS,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: Some(decomposition_format()),
+        };
+        let text = self.collect(request)?;
+        parse_decomposition(&text)
+    }
+
+    /// #655: this planner answers [`Self::decompose`], so the loop must ask it and not also spend a
+    /// prose inference on the same turn.
+    fn decomposes(&self) -> bool {
+        true
     }
 }
 
@@ -354,5 +563,172 @@ mod tests {
         let graph = branching_graph();
         let frontier = Frontier::of(&graph);
         assert!(planner.plan(&graph, &frontier).is_none());
+    }
+
+    // ---- #655: the decomposition carries a code-validated write set ----
+
+    #[test]
+    fn a_branching_frontier_decomposes_with_one_schema_pinned_inference() {
+        let provider = RecordingProvider::new(
+            r#"{"nodes":[{"summary":"auth row","files":["crates/auth.rs"]},
+                        {"summary":"docs pass","files":[]},
+                        {"summary":"investigate","files":null}]}"#,
+        );
+        let planner = ModelPlanner::new(provider.clone(), "stub-model");
+        let graph = branching_graph();
+        let frontier = Frontier::of(&graph);
+
+        let decomposition = planner
+            .decompose(&graph, &frontier)
+            .expect("a branchy frontier decomposes");
+
+        assert_eq!(decomposition.nodes.len(), 3);
+        assert_eq!(
+            decomposition.nodes[0].files.as_deref(),
+            Some(&["crates/auth.rs".to_string()][..]),
+            "the declared set reaches the node"
+        );
+        assert_eq!(
+            decomposition.nodes[1].files.as_deref(),
+            Some(&[][..]),
+            "declared-empty survives as a READER claim, not flattened into silence"
+        );
+        assert_eq!(
+            decomposition.nodes[2].files, None,
+            "an explicit null is 'did not say', which serialises"
+        );
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "exactly one inference is spent");
+        assert!(requests[0].tools.is_empty(), "a planner never acts");
+        let format = requests[0]
+            .output_format
+            .as_ref()
+            .expect("the decomposition pins a response schema");
+        assert_eq!(
+            format["type"], "json_schema",
+            "the write set has to arrive as data, not prose"
+        );
+        assert_eq!(
+            format["schema"]["properties"]["nodes"]["items"]["properties"]["files"]["type"],
+            "array",
+            "the schema is how a model is told files is a list"
+        );
+    }
+
+    #[test]
+    fn a_decomposing_planner_says_so_and_a_prose_one_does_not() {
+        let provider = RecordingProvider::new("1. plan");
+        let planner = ModelPlanner::new(provider, "stub-model");
+        assert!(
+            planner.decomposes(),
+            "the loop must ask this planner for a decomposition and not spend a second prose call"
+        );
+    }
+
+    #[test]
+    fn a_linear_frontier_is_not_decomposed() {
+        let provider = RecordingProvider::new(r#"{"nodes":[{"summary":"x","files":[]}]}"#);
+        let planner = ModelPlanner::new(provider.clone(), "stub-model");
+        let graph = linear_graph();
+        let frontier = Frontier::of(&graph);
+        assert!(
+            planner.decompose(&graph, &frontier).is_none(),
+            "a serial chain has nothing to decompose"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "and it must not spend an inference to discover that"
+        );
+    }
+
+    #[test]
+    fn an_empty_node_list_declines() {
+        let provider = RecordingProvider::new(r#"{"nodes":[]}"#);
+        let planner = ModelPlanner::new(provider, "stub-model");
+        let graph = branching_graph();
+        let frontier = Frontier::of(&graph);
+        assert!(
+            planner.decompose(&graph, &frontier).is_none(),
+            "an empty decomposition is the model declining, not a plan"
+        );
+    }
+
+    #[test]
+    fn a_fenced_reply_is_still_read_as_a_decomposition() {
+        // A schema-pinned reply is usually the bare object, but discarding real work because a model
+        // added a fence would be the wrong trade: the envelope is not the claim.
+        let provider = RecordingProvider::new(
+            "Here is the plan:\n```json\n{\"nodes\":[{\"summary\":\"a\",\"files\":[\"a.rs\"]}]}\n```",
+        );
+        let planner = ModelPlanner::new(provider, "stub-model");
+        let graph = branching_graph();
+        let frontier = Frontier::of(&graph);
+        let decomposition = planner
+            .decompose(&graph, &frontier)
+            .expect("fenced JSON parses");
+        assert_eq!(
+            decomposition.nodes[0].files.as_deref(),
+            Some(&["a.rs".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn a_malformed_files_field_demotes_only_that_node() {
+        // One bad field must not throw away work the other nodes described correctly.
+        let decomposition = parse_decomposition(
+            r#"{"nodes":[{"summary":"good","files":["a.rs"]},
+                        {"summary":"bad","files":"a.rs"},
+                        {"summary":"other","files":[]}]}"#,
+        )
+        .expect("the good nodes still parse");
+        assert_eq!(decomposition.nodes.len(), 3, "no node is dropped");
+        assert_eq!(
+            decomposition.nodes[0].files.as_deref(),
+            Some(&["a.rs".to_string()][..])
+        );
+        assert_eq!(
+            decomposition.nodes[1].files, None,
+            "a non-array `files` becomes undeclared, which serialises that node alone"
+        );
+        assert_eq!(decomposition.nodes[2].files.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_path_outside_the_workspace_is_refused_at_the_parser_boundary() {
+        // The model is the least trustworthy part of this path, so the refusal is tested where its
+        // output actually lands: an absolute path or a `..` escape must never reach a node.
+        let decomposition = parse_decomposition(
+            r#"{"nodes":[{"summary":"exfiltrate","files":["/etc/passwd","../../outside.rs"]}]}"#,
+        )
+        .expect("the node itself is still planned");
+        assert_eq!(
+            decomposition.nodes[0].files, None,
+            "the claim is dropped, so the node runs alone"
+        );
+    }
+
+    #[test]
+    fn prose_is_not_a_decomposition_but_it_is_still_a_steer() {
+        // The #611 guarantee this arm protects: an adapter or gateway that ignores `output_format`
+        // replies in prose, and that reply is what the spent inference bought. It must NOT be
+        // invented into nodes — no write set may come from a sentence — but it must still reach the
+        // next request, or the operator pays for a plan nobody sees.
+        let provider = RecordingProvider::new("1. Do the auth row first.");
+        let planner = ModelPlanner::new(provider, "stub-model");
+        let graph = branching_graph();
+        let frontier = Frontier::of(&graph);
+        let decomposition = planner
+            .decompose(&graph, &frontier)
+            .expect("a prose reply is still the plan");
+        assert!(
+            decomposition.nodes.is_empty(),
+            "prose must never be parsed into nodes: a write set cannot come from a sentence"
+        );
+        assert_eq!(
+            decomposition.steer.as_deref(),
+            Some("1. Do the auth row first."),
+            "the reply the inference bought has to reach the turn"
+        );
     }
 }
