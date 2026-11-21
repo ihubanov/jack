@@ -1173,7 +1173,9 @@ mod tests {
 
         // Interleave a task-graph record, so the test also proves a choice does not disturb the
         // fold of the nodes around it.
-        journal.append(&node("s1", NodeKind::Subtask)).expect("node");
+        journal
+            .append(&node("s1", NodeKind::Subtask))
+            .expect("node");
         journal
             .append(&GraphEvent::Choice(Box::new(record.clone())))
             .expect("choice append");

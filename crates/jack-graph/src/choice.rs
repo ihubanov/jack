@@ -1079,9 +1079,10 @@ impl ChoiceRecord {
     /// is.
     pub fn from_value(v: &Value) -> Result<Self, GraphError> {
         let source = match v.get("source").and_then(Value::as_str) {
-            Some(text) => Some(PickSource::parse(text).ok_or_else(|| {
-                malformed(&format!("choice: unknown `source` `{text}`"))
-            })?),
+            Some(text) => Some(
+                PickSource::parse(text)
+                    .ok_or_else(|| malformed(&format!("choice: unknown `source` `{text}`")))?,
+            ),
             Option::None => Option::None,
         };
         let mut options = Vec::new();
@@ -1349,7 +1350,11 @@ mod tests {
     #[test]
     fn one_mechanism_serves_two_domains_that_differ_only_in_parameters() {
         let mut maze = Choice {
-            domain: domain("maze", &["unexplored", "one-way", "beacon", "goal"], Some("goal")),
+            domain: domain(
+                "maze",
+                &["unexplored", "one-way", "beacon", "goal"],
+                Some("goal"),
+            ),
             goal: ChoiceGoal {
                 id: "exit".to_string(),
                 summary: "reach the exit tile".to_string(),
@@ -1414,7 +1419,9 @@ mod tests {
         let mut choice = recovery_choice();
         while choice.options.len() < MAX_OPTIONS {
             let label = OPTION_LABELS[choice.options.len()].to_string();
-            choice.options.push(alternative(&label, "retry", "recovery"));
+            choice
+                .options
+                .push(alternative(&label, "retry", "recovery"));
         }
         assert_eq!(choice.validate(), Ok(()), "six is legal");
         choice.options.push(alternative("G", "retry", "recovery"));
