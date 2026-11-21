@@ -1289,7 +1289,8 @@ pub fn jack_prompts(domain_noun: &str, kinds: &[&str], set_cap: usize) -> Domain
              option descriptions you are shown; 'lesson' — a direct instruction starting with \
              PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to prefer \
              or avoid, each one of {kind_list} or null. No identifiers, no labels. Answer with ONLY \
-             a JSON array [...]."
+             a JSON array of those objects, e.g. [{{\"when\": \"...\", \"lesson\": \"PREFER A: \
+             ...\", \"prefer\": \"...\", \"avoid\": null}}], and nothing else."
         ),
         frames: CallFrames::tested(),
     }
@@ -1769,7 +1770,7 @@ const STATUS_RECORD: &str = "status";
 // ROOM LEFT, DELIBERATELY NOT BUILT (review carry-over): a per-lesson, or per-lesson-per-kind,
 // counter record that OUTLIVES generations.
 //
-// The shape is already compatible with it: every record here is a `{"record": <tag>, ...}` line
+// The shape already admits it: every record here is a `{"record": <tag>, ...}` line
 // addressed by generation number, and last-line-wins is how both `trial` and `status` are updated
 // in place. A counter record would be a fourth tag keyed by something stabler than a generation
 // number, read the same way. Two things are NOT yet true and are what would have to change:
@@ -1834,22 +1835,32 @@ impl Attempt {
 /// the trial, not about the lesson set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairedOutcome {
-    /// The live generation the candidate was measured against (`expected_live` at commit time).
-    /// Carried so a stale commit can be recognised from the record alone.
-    pub incumbent_gen: u64,
-    /// How the incumbent's attempt ended.
-    pub incumbent: Attempt,
+    /// The live generation the candidate was measured against (`expected_live` at commit time), or
+    /// `None` on a **cold start** where there was no live generation at all.
+    ///
+    /// Carried so a stale commit can be recognised from the record alone, and so a cold-start
+    /// adoption is not misread as an adoption against a generation 0 that never existed.
+    pub incumbent_gen: Option<u64>,
+    /// How the incumbent's attempt ended, or `None` on a cold start.
+    ///
+    /// Tied to [`Self::incumbent_gen`]: both are `None` together or both are present. A cold start
+    /// had no live set, so there is no incumbent attempt to record — inventing a zero-outcome
+    /// attempt would put a fabricated trial in the audit trail this record exists to preserve.
+    pub incumbent: Option<Attempt>,
     /// How the candidate's attempt ended.
     pub candidate: Attempt,
 }
 
 impl PairedOutcome {
     /// The trial result as the stored object.
+    ///
+    /// A cold start writes `incumbent_gen: null` and `incumbent: null` **together** — the absence is
+    /// the fact, and writing a zero where the generation would be would read back as generation 0.
     #[must_use]
     pub fn to_value(self) -> Value {
         json!({
             "incumbent_gen": self.incumbent_gen,
-            "incumbent": self.incumbent.to_value(),
+            "incumbent": self.incumbent.map(Attempt::to_value),
             "candidate": self.candidate.to_value(),
         })
     }
@@ -1863,11 +1874,15 @@ impl PairedOutcome {
     /// switch that is off by default — so refusing costs no real record, and a trial that needs the
     /// missing side can simply be re-run.
     ///
+    /// A cold start is the **explicit** `null`/`null` pair, which is a different thing from a
+    /// missing key: absent means the record predates both sides, null means "there was no incumbent".
+    ///
     /// # Errors
     ///
-    /// The record is one-sided, a side is missing, or an outcome word is outside the closed list.
+    /// The record is one-sided (no `incumbent` key at all), the two incumbent halves disagree, or an
+    /// outcome word is outside the closed list.
     pub fn from_value(value: &Value) -> Result<Self, StoreError> {
-        let Some(incumbent) = value.get("incumbent") else {
+        let Some(incumbent_value) = value.get("incumbent") else {
             return Err(StoreError::Malformed(
                 "a paired result must carry BOTH sides; this one predates the incumbent record"
                     .into(),
@@ -1876,15 +1891,36 @@ impl PairedOutcome {
         let candidate = value.get("candidate").ok_or_else(|| {
             StoreError::Malformed("a paired result must carry the candidate's side".into())
         })?;
-        let incumbent_gen = value
-            .get("incumbent_gen")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                StoreError::Malformed("a paired result must name the incumbent generation".into())
-            })?;
+        // `null` is the cold start; a number is a real generation.
+        let incumbent_gen = match value.get("incumbent_gen") {
+            Some(Value::Null) => None,
+            Some(gen) => Some(gen.as_u64().ok_or_else(|| {
+                StoreError::Malformed(
+                    "a paired result named a non-integer incumbent generation".into(),
+                )
+            })?),
+            None => {
+                return Err(StoreError::Malformed(
+                    "a paired result must name the incumbent generation, or null for a cold start"
+                        .into(),
+                ))
+            }
+        };
+        let incumbent = match incumbent_value {
+            Value::Null => None,
+            other => Some(Attempt::from_value(other)?),
+        };
+        // The two halves encode one fact, so they must agree: a generation with no attempt, or an
+        // attempt with no generation, is a record that cannot be read as either state.
+        if incumbent_gen.is_some() != incumbent.is_some() {
+            return Err(StoreError::Malformed(
+                "a paired result's incumbent generation and attempt disagree: a cold start has neither, a trial has both"
+                    .into(),
+            ));
+        }
         Ok(Self {
             incumbent_gen,
-            incumbent: Attempt::from_value(incumbent)?,
+            incumbent,
             candidate: Attempt::from_value(candidate)?,
         })
     }
@@ -3882,6 +3918,29 @@ impl RunKind {
 /// which is why this is a constant and not a cap the domain tunes.
 pub const MAX_REWRITES_PER_TASK: u32 = 1;
 
+/// When the rewrite fires, as a **domain parameter** (§9.3, review D1).
+///
+/// Jack's rule is [`Self::FailedOnly`] and stays the default. The tested agent fires on two more
+/// occasions, and they are not cosmetic: two of the three reference sets were shaped by
+/// **wasteful-success** rewrites, so a domain that only learns from failure never produces them.
+/// The trigger is a value for the same reason the tie rule is — a rule that can only change by editing
+/// [`RewriteTrigger::fires`] cannot be A/B'd, and the maze must reproduce the tested rule exactly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TriggerPolicy {
+    /// Only a task that ended on a wall (§5.1, §5.3 — Jack's domain).
+    #[default]
+    FailedOnly,
+    /// The tested agent: a failure, a **wasteful success**, or any attempt while holding no lessons.
+    ///
+    /// Only a clean success **with lessons held** is skipped, which is the case lessons would collapse
+    /// into a platitude (§4.3).
+    Tested,
+}
+
+/// How many times the route the attempt actually took may exceed the best route known before a
+/// success counts as **wasteful** (§9.3, D1: the tested factor is 1.5).
+pub const WASTEFUL_SUCCESS_FACTOR_TENTHS: u32 = 15;
+
 /// The rewrite trigger: task-**END** failure only (§5.1, §5.3).
 ///
 /// The trigger is the important half of the mechanism: lessons written after a clean success collapse
@@ -3895,17 +3954,59 @@ pub struct RewriteTrigger {
     pub outcome: Outcome,
     /// How many rewrites this task has already spent.
     pub rewrites_this_task: u32,
+    /// Which rule decides whether this trigger fires.
+    pub policy: TriggerPolicy,
+    /// How many steps the attempt took, when the producer counted them.
+    ///
+    /// Needed only by [`TriggerPolicy::Tested`], to tell a clean success from a wasteful one.
+    pub steps: Option<u32>,
+    /// The length of the best route the agent **now** knows, when there is one.
+    ///
+    /// `None` means no route is known, so a success cannot be measured against one and is treated as
+    /// clean. It is the yardstick the tested "more than 1.5x" rule is measured against.
+    pub known_route_steps: Option<u32>,
+    /// How many lessons the live set holds.
+    ///
+    /// `0` is what makes the tested rule fire even on a clean success: with nothing held, the attempt
+    /// had no guidance at all, so what happened is worth learning from regardless of its outcome.
+    pub lessons_held: usize,
 }
 
 impl RewriteTrigger {
-    /// The trigger for a task that has just ended on `outcome`.
+    /// The trigger for a task that has just ended on `outcome`, under Jack's failed-only rule.
     #[must_use]
     pub fn new(outcome: Outcome, rewrites_this_task: u32, at_task_end: bool) -> Self {
         Self {
             at_task_end,
             outcome,
             rewrites_this_task,
+            policy: TriggerPolicy::FailedOnly,
+            steps: None,
+            known_route_steps: None,
+            lessons_held: 0,
         }
+    }
+
+    /// Choose which rule decides (§9.3, D1).
+    #[must_use]
+    pub fn with_policy(mut self, policy: TriggerPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Supply what the tested rule needs to tell a clean success from a wasteful one.
+    #[must_use]
+    pub fn with_route(mut self, steps: Option<u32>, known_route_steps: Option<u32>) -> Self {
+        self.steps = steps;
+        self.known_route_steps = known_route_steps;
+        self
+    }
+
+    /// How many lessons the live set holds.
+    #[must_use]
+    pub fn with_lessons_held(mut self, lessons_held: usize) -> Self {
+        self.lessons_held = lessons_held;
+        self
     }
 
     /// Whether the task is FAILED in the spec's sense: it ended on a wall.
@@ -3918,10 +4019,44 @@ impl RewriteTrigger {
         self.outcome != Outcome::Completed
     }
 
-    /// Whether the rewrite fires: at task end, the task failed, and it has not already spent its one.
+    /// Whether this success was **wasteful**: it finished, but took more than the tested factor over
+    /// the best route known (§9.3, D1).
+    ///
+    /// A success with no route known, or with no step count, is **not** wasteful: "more than 1.5x the
+    /// route it now knows" has no meaning without a route, and reading a missing yardstick as
+    /// wasteful would rewrite after every first success.
+    #[must_use]
+    pub fn wasteful_success(self) -> bool {
+        if self.outcome != Outcome::Completed {
+            return false;
+        }
+        let (Some(steps), Some(route)) = (self.steps, self.known_route_steps) else {
+            return false;
+        };
+        if route == 0 {
+            return false;
+        }
+        u64::from(steps) * 10 > u64::from(route) * u64::from(WASTEFUL_SUCCESS_FACTOR_TENTHS)
+    }
+
+    /// Whether the completed task is the one case the tested rule skips: a clean success with lessons
+    /// held (§4.3, D1).
+    #[must_use]
+    pub fn clean_success_with_lessons(self) -> bool {
+        self.outcome == Outcome::Completed && !self.wasteful_success() && self.lessons_held > 0
+    }
+
+    /// Whether the rewrite fires, under this trigger's own [`TriggerPolicy`].
     #[must_use]
     pub fn fires(self) -> bool {
-        self.at_task_end && self.task_failed() && self.rewrites_this_task < MAX_REWRITES_PER_TASK
+        if !self.at_task_end || self.rewrites_this_task >= MAX_REWRITES_PER_TASK {
+            return false;
+        }
+        match self.policy {
+            TriggerPolicy::FailedOnly => self.task_failed(),
+            // The tested rule: everything except a clean success with lessons held.
+            TriggerPolicy::Tested => !self.clean_success_with_lessons(),
+        }
     }
 }
 
@@ -3951,6 +4086,156 @@ pub fn rewrite_rung(index: usize) -> Option<(u32, CallOptions)> {
     ))
 }
 
+/// One rung's outcome, kept so the trace can say which rung produced the live set (§9.3, D4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RungAttempt {
+    /// The rung index, `0` up to the length of [`REWRITE_LADDER`].
+    pub rung: usize,
+    /// The set-level refusal this rung's reply earned, when it produced a reply that was refused.
+    pub refusal: Option<RewriteRejection>,
+    /// The call's own failure, when it never produced a reply at all.
+    pub failure: Option<String>,
+}
+
+impl RungAttempt {
+    /// Whether this rung produced no usable set. Both a refusal and a failed call do — the ladder
+    /// advances on either, because the point of the next rung is to get a usable set.
+    #[must_use]
+    pub fn yielded_nothing(self) -> bool {
+        self.refusal.is_some() || self.failure.is_some()
+    }
+
+    /// The wire word for the trace.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        if let Some(failure) = &self.failure {
+            return failure;
+        }
+        match &self.refusal {
+            Some(refusal) => refusal.as_str(),
+            None => "accepted",
+        }
+    }
+}
+
+/// What the ladder ended with (§9.3, D4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LadderOutcome {
+    /// A rung produced a usable set, and this is the rung that did.
+    Accepted {
+        /// The rung index the set came from.
+        rung: usize,
+        /// The lessons, as parsed.
+        lessons: Vec<Lesson>,
+    },
+    /// Every rung yielded nothing: the **old set stays live and nothing is written**. Not an error —
+    /// a bad rewrite is an expected outcome of asking a model to rewrite a lesson set.
+    KeptOld,
+}
+
+impl LadderOutcome {
+    /// The set that goes live: the accepted one, or the **old** one when every rung failed.
+    #[must_use]
+    pub fn live_or(self, old: Vec<Lesson>) -> Vec<Lesson> {
+        match self {
+            Self::Accepted { lessons, .. } => lessons,
+            Self::KeptOld => old,
+        }
+    }
+
+    /// Whether a generation should be **written**. A ladder that yielded nothing writes nothing —
+    /// there is no set to number (D3, D4).
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+}
+
+/// What one walk of the ladder produced: every rung tried, and the result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LadderRun {
+    /// The rungs tried, in order. Stops at the first rung that produced a usable set.
+    pub attempts: Vec<RungAttempt>,
+    /// What to do with the lesson set.
+    pub outcome: LadderOutcome,
+}
+
+/// Walk [`REWRITE_LADDER`] until a rung yields a usable set, and report what was tried (§9.3, D4).
+///
+/// **A validation refusal advances the rung, exactly like a parse failure.** The tested rule is "any
+/// reply that yields no usable set advances", and that rule is about the *set*, not about which
+/// check refused it: a reply that parsed but named a kind outside the domain's list is no more usable
+/// than one that did not parse. A **failed call** also advances — it, too, yielded no set — and the
+/// cap in [`one_call`] means an unconfigured model spends no requests doing so.
+///
+/// After the last rung the old set stays live and **nothing is written**: no generation is numbered,
+/// which is what makes a bad rewrite invisible to the store rather than an empty set in it (D3).
+///
+/// `strictness` is threaded to [`parse_rewrite_with`] so a domain that needs the tested leniency gets
+/// it at every rung; the ladder's own rule is unchanged by it, because **any** refusal advances (D2).
+#[must_use]
+pub fn rewrite_with_ladder(
+    provider: &dyn Provider,
+    model: &str,
+    system: &str,
+    domain: &DomainSpec,
+    input: &RewriteInput,
+    strictness: ParseStrictness,
+) -> LadderRun {
+    let user = rewrite_user_message(input);
+    let mut attempts = Vec::new();
+    for rung in 0..REWRITE_LADDER.len() {
+        let Some((max_tokens, options)) = rewrite_rung(rung) else {
+            break;
+        };
+        match one_call(provider, model, system, &user, max_tokens, options) {
+            Ok(answer) => match parse_rewrite_with(domain, &answer.text, strictness) {
+                Rewrite::Accepted(lessons) => {
+                    attempts.push(RungAttempt {
+                        rung,
+                        refusal: None,
+                        failure: None,
+                    });
+                    return LadderRun {
+                        attempts,
+                        outcome: LadderOutcome::Accepted { rung, lessons },
+                    };
+                }
+                Rewrite::Rejected(refusal) => attempts.push(RungAttempt {
+                    rung,
+                    refusal: Some(refusal),
+                    failure: None,
+                }),
+            },
+            // The call itself never produced a reply, which is still no usable set from this rung.
+            Err(failure) => attempts.push(RungAttempt {
+                rung,
+                refusal: None,
+                failure: Some(failure),
+            }),
+        }
+    }
+    LadderRun {
+        attempts,
+        outcome: LadderOutcome::KeptOld,
+    }
+}
+
+/// One option as the rewrite sees it (§9.3, review B2).
+///
+/// The rewrite is asked to word its `when` clause "like the option descriptions you are shown", so it
+/// has to be **shown** them. A `label=kind` pair was enough to say what was on the table and nothing
+/// about what each option *was* — the one thing the cue has to be able to echo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionLine {
+    /// The label as offered (`A`–`F`).
+    pub label: String,
+    /// The kind as assigned, `None` when code could not assign one.
+    pub kind: Option<String>,
+    /// The description the calls were shown, including the task-specific target.
+    pub description: String,
+}
+
 /// One choice as the rewrite sees it, in **short form** (§9.3, A.10).
 ///
 /// `outcome` is attached rather than read from the record because a choice's result arrives as a
@@ -3967,8 +4252,8 @@ pub struct ChoiceLine {
     /// the input. Filling it with the goal id here would put a task name where the rewrite expects
     /// state, which is exactly the task-specific context §9.3 asks it not to learn from.
     pub state: String,
-    /// The options offered, as `(label, kind)`.
-    pub options: Vec<(String, Option<String>)>,
+    /// The options offered, with the description each was shown by (review B2).
+    pub options: Vec<OptionLine>,
     /// What the lessons said, one entry per directive **including the dropped ones**, as
     /// `(lesson_id, raw, stood)` — the rewrite cannot blame and drop a bad lesson without it.
     pub memory: Vec<(String, String, bool)>,
@@ -3976,27 +4261,39 @@ pub struct ChoiceLine {
     pub pick: Option<String>,
     /// What happened next, when that is known.
     pub outcome: Option<Outcome>,
+    /// What the pick **produced**, in the producer's own words (review B3).
+    ///
+    /// An outcome class (`stuck`) says how the attempt ended; it does not say what this step did.
+    /// "the gate was still red" is the fact the rewrite needs to blame a lesson, and only the
+    /// producer can supply it, so it is carried as free text rather than inferred from the class.
+    pub result: Option<String>,
+    /// What the choice **cost**, in the producer's own terms (review B3).
+    ///
+    /// The maze agent's cost was *input tokens*, so a bare class understates it by the factor that
+    /// matters (§8.1, S6). A string for the same reason `result` is one: the unit is the domain's.
+    pub cost: Option<String>,
 }
 
 impl ChoiceLine {
     /// Render one record in short form.
     ///
     /// The record carries no outcome of its own (that is a later `choice-outcome` event), so the
-    /// outcome starts absent; [`Self::with_outcome`] attaches it.
+    /// outcome, result and cost start absent; [`Self::with_outcome`] and [`Self::with_result`]
+    /// attach them.
     #[must_use]
     pub fn from_record(record: &ChoiceRecord) -> Self {
         let options = record
             .options
             .iter()
-            .map(|option| (option.label.clone(), option.kind.clone()))
+            .map(|option| OptionLine {
+                label: option.label.clone(),
+                kind: option.kind.clone(),
+                description: option.description.clone(),
+            })
             .collect();
         let mut memory = Vec::new();
         for directive in &record.directives {
-            memory.push((
-                directive.lesson_id.clone(),
-                directive.raw.clone(),
-                true,
-            ));
+            memory.push((directive.lesson_id.clone(), directive.raw.clone(), true));
         }
         for dropped in &record.dropped {
             memory.push((
@@ -4014,6 +4311,8 @@ impl ChoiceLine {
             memory,
             pick: record.pick.clone(),
             outcome: None,
+            result: None,
+            cost: None,
         }
     }
 
@@ -4023,21 +4322,58 @@ impl ChoiceLine {
         self.outcome = Some(outcome);
         self
     }
+
+    /// Attach what the pick produced and what the choice cost (review B3).
+    #[must_use]
+    pub fn with_result(mut self, result: impl Into<String>, cost: impl Into<String>) -> Self {
+        self.result = Some(result.into());
+        self.cost = Some(cost.into());
+        self
+    }
+
+    /// Whether this step was **forced**: exactly one option was on the table, so no decision call
+    /// happened (§7.4.5). Such a step is rendered as its own line (§9.3, A.10, review B3).
+    #[must_use]
+    pub fn forced_step(&self) -> bool {
+        self.options.len() == 1
+    }
+
+    /// The description of the picked option, if the pick names one that was offered.
+    #[must_use]
+    pub fn picked_text(&self) -> Option<&str> {
+        let pick = self.pick.as_deref()?;
+        self.options
+            .iter()
+            .find(|option| option.label == pick)
+            .map(|option| option.description.as_str())
+    }
 }
 
 /// Everything the rewrite is shown about one failed attempt (§9.3 input shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewriteInput {
+    /// The task's outcome, and how many steps it took when that is known.
+    ///
+    /// The tested user message **leads** with the outcome sentence, before the choices, so the
+    /// rewrite reads the verdict before the trace that led to it.
+    pub outcome: Outcome,
+    /// The step count, when the producer counts steps. `None` renders without the count.
+    pub steps: Option<u32>,
     /// The last [`REWRITE_CONTEXT_CHOICES`] choices, oldest first.
     pub choices: Vec<ChoiceLine>,
     /// The final state.
     pub final_state: String,
-    /// The task's outcome — always a wall, never `Completed`.
-    pub outcome: Outcome,
     /// How much work was wasted.
     pub wasted: String,
     /// The lessons that were live going in.
     pub lessons: Vec<Lesson>,
+    /// A free-text **track record** rendered after the lessons held, or `None` for nothing.
+    ///
+    /// Left empty deliberately (review, "one request, not built"): the research follow-up may show
+    /// that a code-counted track record (`best so far: 14/20 at 9 steps`) helps the rewrite pick a
+    /// lesson set, and that is a code-counted string rather than a lesson. The slot exists so adding
+    /// it later is a producer change and not a change to this type or to the message's shape.
+    pub track_record: Option<String>,
 }
 
 impl RewriteInput {
@@ -4058,17 +4394,24 @@ impl RewriteInput {
             choices.drain(..excess);
         }
         Self {
+            outcome,
+            steps: None,
             choices,
             final_state,
-            outcome,
             wasted,
             lessons,
+            track_record: None,
         }
     }
 }
 
-/// Why a rewritten set was refused. A refused set is **still a stored, numbered generation**; it just
-/// never becomes the live one (§6.3).
+/// Why a rewritten set was refused (§9.3).
+///
+/// A refusal means **nothing is stored**: no generation is numbered and the old set stays live. The
+/// tested agent stores nothing when no usable set came back, and that direction is deliberate — a
+/// refused reply holds no lessons, so a generation written for it would be an empty set in the
+/// store, indistinguishable from a real one but un-triallable. Only an **accepted** set takes a
+/// generation number (§6.3, review D3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewriteRejection {
     /// The reply was not a JSON array of lesson objects.
@@ -4084,6 +4427,12 @@ pub enum RewriteRejection {
     KindOutsideList(String),
     /// A task-specific identifier, a label or a path (§9.3: "No identifiers, no labels").
     TaskSpecificIdentifier(String),
+    /// The reply yielded no usable lesson at all.
+    ///
+    /// This is its own refusal because it is reachable in a way the others are not: under the tested
+    /// leniency every defect is skipped, so a reply can be refused by the repairs leaving nothing
+    /// behind. An empty set is not usable, and accepting it would let the ladder stop on nothing.
+    NoUsableLessons,
 }
 
 impl RewriteRejection {
@@ -4095,6 +4444,7 @@ impl RewriteRejection {
             Self::TooMany { .. } => "too-many-lessons",
             Self::KindOutsideList(_) => "kind-outside-list",
             Self::TaskSpecificIdentifier(_) => "task-specific-identifier",
+            Self::NoUsableLessons => "no-usable-lessons",
         }
     }
 }
@@ -4169,12 +4519,26 @@ fn task_specific_shape(text: &str) -> Option<String> {
     if text.contains('`') {
         return Some("a backtick-quoted token".to_string());
     }
-    if text.contains('/') || text.contains("://") {
-        return Some("a path or URL".to_string());
+    if text.contains("://") {
+        return Some("a URL".to_string());
     }
     for word in text.split_whitespace() {
         let bytes = word.as_bytes();
-        let is_reference = bytes.len() > 1 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_digit);
+        // A path is a token with a separator **and** the shape of one: an absolute or home-relative
+        // prefix, or a dotted final segment. `/` alone is not enough — "and/or" and "N/S" are
+        // ordinary prose, and refusing them spends a failed task's one rewrite on nothing (review,
+        // D2: `contains("/")` refuses ordinary prose).
+        let is_path = word.contains('/')
+            && (word.starts_with('/')
+                || word.starts_with("~/")
+                || word.starts_with("./")
+                || word.starts_with("../")
+                || word.rsplit('/').next().is_some_and(|leaf| leaf.contains('.')));
+        if is_path {
+            return Some(format!("a path `{word}`"));
+        }
+        let is_reference =
+            bytes.len() > 1 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_digit);
         if is_reference {
             return Some(format!("an issue reference `{word}`"));
         }
@@ -4212,10 +4576,13 @@ fn task_specific_shape(text: &str) -> Option<String> {
 fn lesson_from_rewrite(
     value: &Value,
     index: usize,
+    reply_index: usize,
     domain: &DomainSpec,
+    strictness: ParseStrictness,
 ) -> Result<Lesson, RewriteRejection> {
+    let lenient = strictness == ParseStrictness::Lenient;
     let object = value.as_object().ok_or_else(|| {
-        RewriteRejection::Unparseable(format!("lesson {index} is not a JSON object"))
+        RewriteRejection::Unparseable(format!("lesson {reply_index} is not a JSON object"))
     })?;
     let cue = object
         .get("when")
@@ -4228,7 +4595,7 @@ fn lesson_from_rewrite(
         .trim();
     if instruction.is_empty() {
         return Err(RewriteRejection::Unparseable(format!(
-            "lesson {index} has no `lesson` text"
+            "lesson {reply_index} has no `lesson` text"
         )));
     }
     let mut kinds = [None, None];
@@ -4236,20 +4603,25 @@ fn lesson_from_rewrite(
         let Some(kind) = object.get(key).and_then(Value::as_str) else {
             continue;
         };
-        if kind_outside_list(kind, domain) {
-            return Err(RewriteRejection::KindOutsideList(format!(
-                "`{kind}` in lesson {index} is not one of this domain's kinds"
-            )));
+        match resolve_kind(kind, domain, strictness) {
+            Ok(Some(kind)) => *slot = Some(kind),
+            // A lenient read nulls a kind it cannot resolve and KEEPS the lesson (§9.3, D2): the
+            // lesson's text is still usable even when its kind is not the domain's.
+            Ok(None) => {}
+            Err(reason) => return Err(reason),
         }
-        *slot = Some(kind.to_string());
     }
     let cue = capped(cue.trim(), 200);
     let instruction = capped(instruction, 300);
-    for text in [&cue, &instruction] {
-        if let Some(shape) = task_specific_shape(text) {
-            return Err(RewriteRejection::TaskSpecificIdentifier(format!(
-                "lesson {index} names {shape}"
-            )));
+    // The task-specific check has no tested counterpart, and it is a **Jack-domain** rule: the
+    // leniency omits it so a maze reply is judged by the tested checks alone (§9.3, D2).
+    if !lenient {
+        for text in [&cue, &instruction] {
+            if let Some(shape) = task_specific_shape(text) {
+                return Err(RewriteRejection::TaskSpecificIdentifier(format!(
+                    "lesson {reply_index} names {shape}"
+                )));
+            }
         }
     }
     Ok(Lesson {
@@ -4262,14 +4634,96 @@ fn lesson_from_rewrite(
     })
 }
 
+/// Resolve one declared kind against the domain's closed list (§9.3, review D2).
+///
+/// Strict: a kind outside the list refuses the set. Lenient (the tested rule): match exactly, then
+/// case-insensitively, then by prefix, and otherwise return `Ok(None)` so the lesson is kept with a
+/// null kind.
+fn resolve_kind(
+    kind: &str,
+    domain: &DomainSpec,
+    strictness: ParseStrictness,
+) -> Result<Option<String>, RewriteRejection> {
+    if !kind_outside_list(kind, domain) {
+        return Ok(Some(kind.to_string()));
+    }
+    if strictness == ParseStrictness::Strict {
+        return Err(RewriteRejection::KindOutsideList(format!(
+            "`{kind}` is not one of this domain's kinds"
+        )));
+    }
+    let lowered = kind.trim().to_lowercase();
+    // An empty (or whitespace-only) declaration names nothing. Falling through to the prefix match
+    // would make it "resolve" to whichever kind the domain happens to list first.
+    if lowered.is_empty() {
+        return Ok(None);
+    }
+    if let Some(found) = domain
+        .kinds
+        .iter()
+        .find(|known| known.to_lowercase() == lowered)
+    {
+        // Return the domain's OWN spelling: `knows_kind` is an exact match, so a canonicalisation
+        // that returned the reply's spelling would leave `prefer` set to a kind the domain does not
+        // agree it has, and eligibility would silently never match.
+        return Ok(Some(found.clone()));
+    }
+    Ok(domain
+        .kinds
+        .iter()
+        .find(|known| known.to_lowercase().starts_with(&lowered))
+        .cloned())
+}
+
+/// How a reply's defects are treated (§9.3, review D2).
+///
+/// Jack's rule is strict because a set the rewrite could not state cleanly is a **signal** about the
+/// call, and silently repairing it would hide that signal. The tested agent repairs instead, and each
+/// of its repairs is a shape a real model reply takes. For the maze domain the tested leniency is
+/// required, so the choice is a value rather than hardcoded policy — and Jack's value stays
+/// [`Self::Strict`].
+///
+/// **A validation refusal advances the ladder exactly like a parse failure**, under either value: the
+/// tested rule is "any reply that yields no usable set advances", which is a statement about the *set*,
+/// not about which check refused it. `the_ladder_advances_on_a_validation_refusal_too` pins it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParseStrictness {
+    /// One defect refuses the whole set, so the ladder advances (Jack's domain).
+    #[default]
+    Strict,
+    /// Repair what can be repaired, and skip what cannot (the tested agent, for the maze).
+    Lenient,
+}
+
 /// Read one rewrite reply into a candidate set, applying every check that may refuse it (§9.3).
 ///
 /// The checks, in the order the reply can fail them: the reply must be a JSON array; it must hold at
 /// most the domain's `lessons_per_set` lessons; every declared kind must be in the domain's closed
 /// list; and no lesson may carry a task-specific identifier. Any failure returns [`Rewrite::Rejected`],
 /// and [`Rewrite::live_or`] then keeps the old set.
+///
+/// This is [`parse_rewrite_with`] under Jack's strictness; a domain that needs the tested leniency
+/// calls that directly.
 #[must_use]
 pub fn parse_rewrite(domain: &DomainSpec, answer: &str) -> Rewrite {
+    parse_rewrite_with(domain, answer, ParseStrictness::Strict)
+}
+
+/// Read one rewrite reply, repairing or refusing its defects as `strictness` says (§9.3, review D2).
+///
+/// Under [`ParseStrictness::Lenient`] the tested repairs apply: the set is truncated to
+/// `lessons_per_set` rather than refused; an unknown kind is matched case-insensitively and by
+/// prefix before it is nulled and the lesson kept; a non-object item or an item with no `lesson` text
+/// is skipped rather than refusing the set; and the task-specific check does not run at all (it has no
+/// tested counterpart). A lenient read that yields **no** lessons is still a refusal: an empty set is
+/// not a usable one, and returning it as accepted would let the ladder stop on nothing.
+#[must_use]
+pub fn parse_rewrite_with(
+    domain: &DomainSpec,
+    answer: &str,
+    strictness: ParseStrictness,
+) -> Rewrite {
+    let lenient = strictness == ParseStrictness::Lenient;
     let Some(body) = json_array_body(answer) else {
         return Rewrite::Rejected(RewriteRejection::Unparseable(
             "the reply held no JSON array".to_string(),
@@ -4288,63 +4742,132 @@ pub fn parse_rewrite(domain: &DomainSpec, answer: &str) -> Rewrite {
             "the reply was not a JSON array".to_string(),
         ));
     };
-    if items.len() > domain.lessons_per_set {
+    if items.len() > domain.lessons_per_set && !lenient {
         return Rewrite::Rejected(RewriteRejection::TooMany {
             found: items.len(),
             limit: domain.lessons_per_set,
         });
     }
-    let mut lessons = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        match lesson_from_rewrite(item, index, domain) {
+    let mut lessons = Vec::with_capacity(items.len().min(domain.lessons_per_set));
+    for (reply_index, item) in items.iter().enumerate() {
+        // The tested rule keeps the FIRST `lessons_per_set`, and stops reading at the cap.
+        if lenient && lessons.len() >= domain.lessons_per_set {
+            break;
+        }
+        // The id is the lesson's **position in the set**, not its position in the reply: under the
+        // leniency a skipped item must not leave a hole, because ids are the positional identity
+        // (`l{index}`) the counters key off.
+        match lesson_from_rewrite(item, lessons.len(), reply_index, domain, strictness) {
             Ok(lesson) => lessons.push(lesson),
+            Err(_) if lenient => continue,
             Err(reason) => return Rewrite::Rejected(reason),
         }
     }
+    // Under the leniency the repairs can skip every item, leaving nothing: an empty set is not a
+    // usable one, and accepting it would let the ladder stop on nothing (D2, D4). Strict mode keeps
+    // its old behaviour — an empty array there is a deliberate "no lessons apply", which the strict
+    // checks never refused.
+    if lenient && lessons.is_empty() {
+        return Rewrite::Rejected(RewriteRejection::NoUsableLessons);
+    }
     Rewrite::Accepted(lessons)
+}
+
+/// The outcome sentence the rewrite reads first: what the attempt ended as, and in how many steps.
+///
+/// The step count is the half that makes "fewer steps wins inside completed" visible to the rewrite,
+/// so it is rendered whenever the producer counted steps (review, small item).
+#[must_use]
+pub fn outcome_sentence(outcome: Outcome, steps: Option<u32>) -> String {
+    match steps {
+        Some(steps) => format!(
+            "You ended this attempt {} after {steps} steps.",
+            outcome_phrase(outcome)
+        ),
+        None => format!("You ended this attempt {}.", outcome_phrase(outcome)),
+    }
+}
+
+/// The words for one outcome class, in the phrase the outcome sentence uses.
+fn outcome_phrase(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed => "successfully",
+        Outcome::OutOfBudget => "out of budget",
+        Outcome::StalledOut => "stalled out",
+        Outcome::Stuck => "stuck",
+    }
 }
 
 /// The user message the rewrite call is sent (§9.3).
 ///
 /// The **whole attempt**: every choice with its options, what the lessons said at each one, what was
-/// picked and what happened; then the final state, the outcome and the waste, then the lessons held.
-/// The `domain.prompts.rewrite` string is the system half and is not repeated here.
+/// picked and what happened; then the final state, the waste, and the lessons held. The outcome
+/// sentence leads, and `domain.prompts.rewrite` is the system half and is not repeated here.
 #[must_use]
 pub fn rewrite_user_message(input: &RewriteInput) -> String {
     let mut out = String::new();
+    // The tested message LEADS with the outcome sentence, before the trace (review, small item):
+    // the rewrite reads the verdict first and the trace that produced it second.
+    out.push_str(&outcome_sentence(input.outcome, input.steps));
+    out.push('\n');
     for (index, line) in input.choices.iter().enumerate() {
-        let options = line
-            .options
-            .iter()
-            .map(|(label, kind)| match kind {
-                Some(kind) => format!("{label}={kind}"),
-                None => label.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!("{}. options: {options}\n", index + 1));
+        // A FORCED step is its own line (§9.3 / A.10, review B3): one option is no choice, and
+        // rendering it as an ordinary choice would show the rewrite a decision the agent never made.
+        if line.forced_step() {
+            let only = &line.options[0];
+            out.push_str(&format!(
+                "{}. only one option: {} -> {} ({})\n",
+                index + 1,
+                only.description.trim(),
+                line.result.as_deref().unwrap_or("unrecorded"),
+                line.cost.as_deref().unwrap_or("cost unrecorded"),
+            ));
+            for (lesson_id, raw, stood) in &line.memory {
+                let mark = if *stood { "memory" } else { "memory (dropped)" };
+                out.push_str(&format!("   {mark} [{lesson_id}]: {raw}\n"));
+            }
+            continue;
+        }
+        // Every option's FULL description, not just `label=kind` (review B2): the rewrite is asked
+        // to word its `when` clause like the descriptions it is shown, so it must be shown them.
+        out.push_str(&format!("{}. options:\n", index + 1));
+        for option in &line.options {
+            let kind = option.kind.as_deref().unwrap_or("unclassified");
+            out.push_str(&format!(
+                "   {} [{}]: {}\n",
+                option.label,
+                kind,
+                option.description.trim()
+            ));
+        }
         for (lesson_id, raw, stood) in &line.memory {
             let mark = if *stood { "memory" } else { "memory (dropped)" };
             out.push_str(&format!("   {mark} [{lesson_id}]: {raw}\n"));
         }
-        let pick = line.pick.as_deref().unwrap_or("nothing");
-        let happened = line
-            .outcome
-            .map_or("unrecorded", Outcome::as_str);
-        out.push_str(&format!("   pick: {pick}; then: {happened}\n"));
+        // What was picked (with its text), what it produced, and what it cost (review B3).
+        let picked = match (line.pick.as_deref(), line.picked_text()) {
+            (Some(label), Some(text)) => format!("{label}: {}", text.trim()),
+            (Some(label), None) => label.to_string(),
+            (None, _) => "nothing".to_string(),
+        };
+        out.push_str(&format!(
+            "   picked {picked} -> {} ({})\n",
+            line.result.as_deref().unwrap_or("unrecorded"),
+            line.cost.as_deref().unwrap_or("cost unrecorded"),
+        ));
+        let happened = line.outcome.map_or("unrecorded", Outcome::as_str);
+        out.push_str(&format!("   outcome of the attempt so far: {happened}\n"));
         if !line.state.is_empty() {
             out.push_str(&format!("   state: {}\n", line.state));
         }
     }
-    out.push_str(&format!(
-        "Final state:\n{}\n",
-        input.final_state.trim()
-    ));
-    out.push_str(&format!("Outcome: {}\n", input.outcome.as_str()));
+    out.push_str(&format!("Final state:\n{}\n", input.final_state.trim()));
     out.push_str(&format!("Work wasted: {}\n", input.wasted.trim()));
     out.push_str("Lessons held:\n");
     if input.lessons.is_empty() {
-        out.push_str("(none)\n");
+        // "(none yet)" rather than "(none)" (review, small item): the tested wording tells the
+        // rewrite it is on a FIRST attempt, which is exactly when a whole-set rewrite is expected.
+        out.push_str("(none yet)\n");
     }
     for lesson in &input.lessons {
         out.push_str(&format!(
@@ -4352,6 +4875,10 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
             lesson.cue.trim(),
             lesson.instruction.trim()
         ));
+    }
+    // The reserved free-text block, after the lessons held. Nothing writes it yet.
+    if let Some(track_record) = &input.track_record {
+        out.push_str(&format!("Track record:\n{}\n", track_record.trim()));
     }
     out
 }
@@ -4369,7 +4896,12 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrialRun {
     /// The live set's attempt, as `(outcome, steps)`.
-    pub incumbent: (Outcome, u32),
+    ///
+    /// `None` on a **cold start**: the scope has no live generation, so there was nothing to run
+    /// against and nothing to be worse than. A `None` here is what makes the first candidate of an
+    /// empty scope adoptable at all; folding it into "untrialled" would leave no scope able to
+    /// write its first live set.
+    pub incumbent: Option<(Outcome, u32)>,
     /// The candidate's attempt, or `None` when the task could not be replayed identically (S3), in
     /// which case the candidate is stored but never adopted.
     pub candidate: Option<(Outcome, u32)>,
@@ -4380,7 +4912,20 @@ impl TrialRun {
     #[must_use]
     pub fn paired(incumbent: (Outcome, u32), candidate: (Outcome, u32)) -> Self {
         Self {
-            incumbent,
+            incumbent: Some(incumbent),
+            candidate: Some(candidate),
+        }
+    }
+
+    /// The **cold start**: this scope had no live set, and this is the first candidate's own run.
+    ///
+    /// There is no paired run because there is nothing to pair with — the candidate's attempt is
+    /// the only attempt, and it is adopted on its own. Distinct from
+    /// [`Self::untrialled`], which means a *live* set existed and the task could not be replayed.
+    #[must_use]
+    pub fn first(candidate: (Outcome, u32)) -> Self {
+        Self {
+            incumbent: None,
             candidate: Some(candidate),
         }
     }
@@ -4389,7 +4934,7 @@ impl TrialRun {
     #[must_use]
     pub fn untrialled(incumbent: (Outcome, u32)) -> Self {
         Self {
-            incumbent,
+            incumbent: Some(incumbent),
             candidate: None,
         }
     }
@@ -4446,6 +4991,9 @@ impl PhaseBudget {
 pub enum AdoptionReason {
     /// The candidate was strictly better.
     Better,
+    /// The scope had **no live set**, so this is the first candidate and there was nothing to be
+    /// worse than. Distinguishes "went live on its own merits" from "beat the incumbent".
+    ColdStart,
     /// The trial was a tie, and **a tie adopts the candidate** (§9.5).
     Tie,
     /// The candidate was strictly worse.
@@ -4464,6 +5012,7 @@ impl AdoptionReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Better => "better",
+            Self::ColdStart => "cold-start",
             Self::Tie => "tie",
             Self::StrictlyWorse => "strictly-worse",
             Self::Untrialled => "untrialled",
@@ -4527,7 +5076,16 @@ pub fn consider_adoption(
             return refuse(AdoptionReason::CapReached);
         }
     }
-    match attempt_order(candidate, trial.incumbent, rank) {
+    // COLD START: no live set, so nothing to be worse than. The candidate goes live on its own
+    // attempt. This is checked after the cap (a cold start still obeys it) and before the
+    // comparison (there is nothing to compare against).
+    let Some(incumbent) = trial.incumbent else {
+        return AdoptionDecision {
+            adopted: true,
+            reason: AdoptionReason::ColdStart,
+        };
+    };
+    match attempt_order(candidate, incumbent, rank) {
         Ordering::Less => refuse(AdoptionReason::StrictlyWorse),
         // The tie is the ONE place the setting is read. `attempt_order` stays a pure comparator: it
         // says the two attempts are equal and nothing about which set should be live.
@@ -4547,8 +5105,19 @@ pub fn consider_adoption(
 pub enum AdoptionWrite {
     /// The pointer moved to the candidate and the status says `adopted`.
     Adopted,
+    /// The pointer **moved** but the status record could not be written, so the store still says
+    /// `candidate` for a generation that is live.
+    ///
+    /// Its own outcome rather than an `Err`, because the two halves have already diverged: the
+    /// pointer is the commit point and it moved, so reporting a plain error would invite a caller to
+    /// retry the commit and find it `Stale` against its own earlier success. The pointer is live and
+    /// the set is usable; only the audit status is behind, and this says so.
+    AdoptedUnrecorded,
     /// The candidate was refused by [`consider_adoption`]; it is stored, numbered and `rejected`.
     Rejected,
+    /// The candidate was **never trialled** (the task could not be replayed) and is stored as
+    /// `rejected-stale`. A `rejected` status would claim a comparison that never happened.
+    RejectedUntrialled,
     /// The commit found the pointer already moved (a peer lane won the race). The candidate is
     /// stored, numbered and `rejected-stale`. **No retry**: the peer's set is live, and re-running
     /// this lane's commit would overwrite a decision that was not ours to make.
@@ -4577,7 +5146,7 @@ pub enum AdoptionWrite {
 pub fn apply_adoption(
     store: &dyn LessonStorage,
     scope: &LessonScope,
-    incumbent_gen: u64,
+    incumbent_gen: Option<u64>,
     candidate_gen: u64,
     trial: TrialRun,
     decision: AdoptionDecision,
@@ -4586,17 +5155,22 @@ pub fn apply_adoption(
     if !decision.stores_generation() {
         return Ok(AdoptionWrite::NotTraining);
     }
-    // A refusal writes only the status: the candidate exists, it simply did not win.
+    // An UNTRIALLED candidate is stored as `rejected-stale`, not `rejected`: `rejected` means the
+    // trial ran and the incumbent was strictly better, which would be a comparison this candidate
+    // never got. There is no paired result to record because there was no pair (§9.5, S3; the
+    // `GenerationStatus::RejectedStale` doc already names "the task could not be replayed").
     let Some(candidate) = trial.candidate else {
-        store.put_status(scope, candidate_gen, GenerationStatus::Rejected, None)?;
-        return Ok(AdoptionWrite::Rejected);
+        store.put_status(
+            scope,
+            candidate_gen,
+            GenerationStatus::RejectedStale,
+            None,
+        )?;
+        return Ok(AdoptionWrite::RejectedUntrialled);
     };
     let paired = PairedOutcome {
         incumbent_gen,
-        incumbent: Attempt {
-            outcome: trial.incumbent.0,
-            steps: trial.incumbent.1,
-        },
+        incumbent: trial.incumbent.map(|(outcome, steps)| Attempt { outcome, steps }),
         candidate: Attempt {
             outcome: candidate.0,
             steps: candidate.1,
@@ -4620,9 +5194,22 @@ pub fn apply_adoption(
         live: candidate_gen,
         best,
     };
-    match store.commit_pointer(&pointer, Some(incumbent_gen)) {
+    match store.commit_pointer(&pointer, incumbent_gen) {
         Ok(()) => {
-            store.put_status(scope, candidate_gen, GenerationStatus::Adopted, Some(paired))?;
+            // The pointer already moved, so a failed status write cannot be reported as an error
+            // that invites a retry of the commit: `AdoptedUnrecorded` says the set is live and only
+            // the audit status lagged.
+            if store
+                .put_status(
+                    scope,
+                    candidate_gen,
+                    GenerationStatus::Adopted,
+                    Some(paired),
+                )
+                .is_err()
+            {
+                return Ok(AdoptionWrite::AdoptedUnrecorded);
+            }
             Ok(AdoptionWrite::Adopted)
         }
         Err(StoreError::Stale { .. }) => {
@@ -4647,10 +5234,15 @@ pub fn apply_adoption(
 fn best_generation(
     store: &dyn LessonStorage,
     scope: &LessonScope,
-    incumbent_gen: u64,
+    incumbent_gen: Option<u64>,
     candidate_gen: u64,
     min_tasks: u64,
 ) -> Result<u64, StoreError> {
+    // COLD START: there is no incumbent to rank against, so the first candidate is trivially the
+    // best — nothing else has ever been live. Ranking needs two sides; with one, the answer is it.
+    let Some(incumbent_gen) = incumbent_gen else {
+        return Ok(candidate_gen);
+    };
     let generations = store.generations(scope)?;
     let with_trial = |gen: u64| -> Result<Option<Generation>, StoreError> {
         let found = generations.iter().find(|g| g.gen == gen).cloned();
@@ -6375,7 +6967,7 @@ mod tests {
         let wrote = apply_adoption(
             &store,
             &scope,
-            1,
+            Some(1),
             candidate.gen,
             trial,
             decision,
@@ -6389,6 +6981,82 @@ mod tests {
             "the adoption pointer write is the compare-and-set, never the unconditional write"
         );
         assert_eq!(store.pointer(&scope).unwrap().unwrap().live, candidate.gen);
+    }
+
+    /// B1: **cold start can adopt.** An empty scope has no live set, so there is nothing for the
+    /// first candidate to be worse than; without this, no scope could ever write its first live set
+    /// and the whole learning half would be unreachable on a fresh install.
+    #[test]
+    fn the_first_candidate_of_an_empty_scope_goes_live() {
+        let store = PointerSpy::new();
+        let scope = store_scope();
+        // The scope has never been written: no pointer, no generations.
+        assert_eq!(store.pointer(&scope).unwrap(), None, "a cold scope has no pointer");
+
+        let candidate = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l0")],
+                Some("fail-1".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        *store.pointer_calls.lock_ok() = Vec::new();
+
+        let domain = test_domain();
+        // The candidate's own run is the only attempt; there is no incumbent to pair with.
+        let trial = TrialRun::first((Outcome::Completed, 9));
+        let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
+        assert!(
+            decision.adopted,
+            "a cold start adopts: nothing was live to be worse than"
+        );
+        assert_eq!(
+            decision.reason,
+            AdoptionReason::ColdStart,
+            "the reason says why, so the trace does not read it as beating an incumbent"
+        );
+
+        let wrote = apply_adoption(
+            &store,
+            &scope,
+            None,
+            candidate.gen,
+            trial,
+            decision,
+            domain.min_tasks_for_comparison,
+        )
+        .unwrap();
+
+        assert_eq!(wrote, AdoptionWrite::Adopted);
+        assert_eq!(
+            store.calls(),
+            vec!["commit_pointer"],
+            "even the first commit is the compare-and-set, with expected None"
+        );
+        let pointer = store.pointer(&scope).unwrap().expect("the pointer now exists");
+        assert_eq!(pointer.live, candidate.gen, "the first candidate is live");
+        assert_eq!(
+            pointer.best, candidate.gen,
+            "with nothing to rank against, the only generation is also the best"
+        );
+    }
+
+    /// B1, the other half: a cold-start adoption still honours the **cap**. A cold scope is not a
+    /// loop-hole around `adoptions_per_phase`.
+    #[test]
+    fn a_cold_start_still_obeys_the_adoption_cap() {
+        let domain = test_domain();
+        let trial = TrialRun::first((Outcome::Completed, 9));
+        let budget = PhaseBudget {
+            adoptions: Adoptions::Limited(1),
+            adopted_so_far: 1,
+            kind: RunKind::Training,
+            tie_rule: TieRule::Candidate,
+        };
+        let decision = consider_adoption(trial, &domain.outcome_rank, budget);
+        assert!(!decision.adopted, "the cap is spent");
+        assert_eq!(decision.reason, AdoptionReason::CapReached);
     }
 
     /// Carry-over 2: on a stale commit the candidate is recorded `rejected-stale`, the peer's
@@ -6443,7 +7111,7 @@ mod tests {
             &store,
             &scope,
             // The trial measured against generation 1, which is no longer live.
-            1,
+            Some(1),
             stale.gen,
             trial,
             decision,
@@ -8019,11 +8687,11 @@ mod tests {
             "nothing recorded yet"
         );
         let paired = PairedOutcome {
-            incumbent_gen: 1,
-            incumbent: Attempt {
+            incumbent_gen: Some(1),
+            incumbent: Some(Attempt {
                 outcome: Outcome::Stuck,
                 steps: 40,
-            },
+            }),
             candidate: Attempt {
                 outcome: Outcome::Completed,
                 steps: 12,
@@ -8164,7 +8832,10 @@ mod tests {
             Some("disabled"),
             "the third rung thinks off"
         );
-        assert!(rewrite_rung(3).is_none(), "the ladder is exactly three rungs");
+        assert!(
+            rewrite_rung(3).is_none(),
+            "the ladder is exactly three rungs"
+        );
     }
 
     /// A completed task never triggers a rewrite (§5.1, §5.3): success is not evidence of a wall.
@@ -8192,7 +8863,10 @@ mod tests {
         let first = RewriteTrigger::new(Outcome::Stuck, 0, true);
         assert!(first.fires(), "a failed task rewrites once");
         let spent = RewriteTrigger::new(Outcome::Stuck, MAX_REWRITES_PER_TASK, true);
-        assert!(!spent.fires(), "the one rewrite this task has is already spent");
+        assert!(
+            !spent.fires(),
+            "the one rewrite this task has is already spent"
+        );
     }
 
     /// A rewrite is never started mid-task, whatever the outcome (§5.1).
@@ -8289,8 +8963,14 @@ mod tests {
             AdoptionReason::Tie,
             "two stuck attempts are Equal whatever their step counts"
         );
-        assert!(decision.adopted, "a tie adopts the candidate, not the incumbent");
-        assert!(decision.moves_pointer(), "an adopted candidate moves the pointer");
+        assert!(
+            decision.adopted,
+            "a tie adopts the candidate, not the incumbent"
+        );
+        assert!(
+            decision.moves_pointer(),
+            "an adopted candidate moves the pointer"
+        );
         assert!(decision.stores_generation());
     }
 
@@ -8319,7 +8999,10 @@ mod tests {
         let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
         assert_eq!(decision.reason, AdoptionReason::StrictlyWorse);
         assert!(!decision.adopted);
-        assert!(!decision.moves_pointer(), "the pointer is the single commit point");
+        assert!(
+            !decision.moves_pointer(),
+            "the pointer is the single commit point"
+        );
         assert!(
             decision.stores_generation(),
             "a rejected candidate is stored and numbered, not discarded"
@@ -8473,7 +9156,13 @@ mod tests {
     fn an_unparseable_rewrite_keeps_the_old_set() {
         let domain = test_domain();
         let old = vec![lesson("l0", None, Some("retry"))];
-        for reply in ["", "not json at all", "{oops}", "[{bad json}]", "no array here"] {
+        for reply in [
+            "",
+            "not json at all",
+            "{oops}",
+            "[{bad json}]",
+            "no array here",
+        ] {
             let parsed = parse_rewrite(&domain, reply);
             assert!(!parsed.is_accepted(), "reply {reply:?} must be refused");
             assert_eq!(
@@ -8488,7 +9177,8 @@ mod tests {
     #[test]
     fn a_kind_outside_the_closed_list_is_rejected() {
         let domain = test_domain();
-        let reply = r#"[{"when":"x","lesson":"PREFER escalate always","prefer":"escalate","avoid":null}]"#;
+        let reply =
+            r#"[{"when":"x","lesson":"PREFER escalate always","prefer":"escalate","avoid":null}]"#;
         match parse_rewrite(&domain, reply) {
             Rewrite::Rejected(RewriteRejection::KindOutsideList(message)) => {
                 assert!(
@@ -8547,10 +9237,16 @@ mod tests {
             .map(|i| ChoiceLine {
                 seq: i,
                 state: String::new(),
-                options: vec![("A".into(), Some("retry".into()))],
+                options: vec![OptionLine {
+                    label: "A".into(),
+                    kind: Some("retry".into()),
+                    description: "A: retry the same call".into(),
+                }],
                 memory: Vec::new(),
                 pick: Some("A".into()),
                 outcome: None,
+                result: None,
+                cost: None,
             })
             .collect::<Vec<_>>();
         let input = RewriteInput::new(
@@ -8577,8 +9273,16 @@ mod tests {
             seq: 3,
             state: "step 3".into(),
             options: vec![
-                ("A".into(), Some("retry".into())),
-                ("B".into(), Some("narrow".into())),
+                OptionLine {
+                    label: "A".into(),
+                    kind: Some("retry".into()),
+                    description: "A: run the same failing check again".into(),
+                },
+                OptionLine {
+                    label: "B".into(),
+                    kind: Some("narrow".into()),
+                    description: "B: narrow the check to one file".into(),
+                },
             ],
             memory: vec![
                 ("l0".into(), "AVOID A: it loops".into(), true),
@@ -8586,6 +9290,8 @@ mod tests {
             ],
             pick: Some("A".into()),
             outcome: Some(Outcome::Stuck),
+            result: Some("the gate was still red".into()),
+            cost: Some("1200 prompt tokens".into()),
         };
         let input = RewriteInput::new(
             vec![line],
@@ -8596,13 +9302,18 @@ mod tests {
         );
         let message = rewrite_user_message(&input);
         for expected in [
-            "options: A=retry, B=narrow",
+            // The outcome sentence LEADS the message (review, small item).
+            "You ended this attempt stuck.",
+            // B2: the FULL description of every option, not a `label=kind` pair.
+            "A [retry]: A: run the same failing check again",
+            "B [narrow]: B: narrow the check to one file",
             "state: step 3",
             "memory [l0]: AVOID A: it loops",
             "memory (dropped) [l1]: PREFER B: it narrows",
-            "pick: A; then: stuck",
+            // B3: the picked option's own text, what it produced, and what it cost.
+            "picked A: A: run the same failing check again -> the gate was still red (1200 prompt tokens)",
+            "outcome of the attempt so far: stuck",
             "Final state:\ngate still red",
-            "Outcome: stuck",
             "Work wasted: two turns",
             "Lessons held:",
             "when choosing between running the check and editing more: avoid retrying the same call",
@@ -8611,6 +9322,499 @@ mod tests {
                 message.contains(expected),
                 "the rewrite message must carry {expected:?}; got {message}"
             );
+        }
+        assert!(
+            message.starts_with("You ended this attempt stuck."),
+            "the outcome sentence is the FIRST thing the rewrite reads; got {message}"
+        );
+        assert_eq!(
+            message.matches("stuck").count(),
+            2,
+            "the outcome is stated once in the lead sentence and once per choice; got {message}"
+        );
+    }
+
+    /// A FORCED step is its own line (§9.3 / A.10, review): one option is no choice, and the rewrite
+    /// must still see the step — the one that trapped the attempt is often exactly this one.
+    #[test]
+    fn a_forced_step_renders_as_its_own_line_with_its_result_and_cost() {
+        let line = ChoiceLine {
+            seq: 7,
+            state: String::new(),
+            options: vec![OptionLine {
+                label: "A".into(),
+                kind: Some("stop".into()),
+                description: "A: stop and report the gate is red".into(),
+            }],
+            memory: Vec::new(),
+            pick: Some("A".into()),
+            outcome: Some(Outcome::Stuck),
+            result: Some("nothing else was startable".into()),
+            cost: Some("40 prompt tokens".into()),
+        };
+        assert!(line.forced_step(), "one option is a forced step");
+        let input = RewriteInput::new(
+            vec![line],
+            "gate still red".into(),
+            Outcome::Stuck,
+            "two turns".into(),
+            Vec::new(),
+        );
+        let message = rewrite_user_message(&input);
+        assert!(
+            message.contains(
+                "1. only one option: A: stop and report the gate is red -> nothing else was \
+                 startable (40 prompt tokens)"
+            ),
+            "a forced step is one line naming the only option, its result and its cost; got {message}"
+        );
+        assert!(
+            !message.contains("options:"),
+            "a forced step has no option list to show; got {message}"
+        );
+    }
+
+    /// The step count is rendered when the producer counts steps, because "fewer steps wins inside
+    /// completed" is only visible to the rewrite if the count is in front of it (review, small item).
+    #[test]
+    fn the_outcome_sentence_carries_the_step_count_when_there_is_one() {
+        assert_eq!(
+            outcome_sentence(Outcome::Completed, Some(9)),
+            "You ended this attempt successfully after 9 steps."
+        );
+        assert_eq!(
+            outcome_sentence(Outcome::Stuck, None),
+            "You ended this attempt stuck.",
+            "an uncounted attempt renders without a count rather than with a fake zero"
+        );
+    }
+
+    /// The free-text track-record slot exists and renders AFTER the lessons held, so adding a
+    /// code-counted track record later is a producer change and not a change to this shape.
+    #[test]
+    fn the_track_record_slot_renders_after_the_lessons_held() {
+        let input = RewriteInput {
+            track_record: Some("best so far: 14/20 at 9 steps".into()),
+            ..RewriteInput::new(
+                Vec::new(),
+                "final".into(),
+                Outcome::Stuck,
+                "none".into(),
+                vec![lesson("l0", None, Some("retry"))],
+            )
+        };
+        let message = rewrite_user_message(&input);
+        let held_at = message
+            .find("when choosing")
+            .expect("the lesson held is rendered");
+        let lessons_at = message.find("Lessons held:").expect("the lessons section");
+        let record_at = message.find("Track record:").expect("the track-record slot");
+        assert!(
+            record_at > held_at && record_at > lessons_at,
+            "the track record follows the lessons held, and those follow the header; got {message}"
+        );
+
+        // With NO lessons the tested wording is `(none yet)`, not `(none)`.
+        let empty = RewriteInput::new(
+            Vec::new(),
+            "final".into(),
+            Outcome::Stuck,
+            "none".into(),
+            Vec::new(),
+        );
+        let empty_message = rewrite_user_message(&empty);
+        assert!(
+            empty_message.contains("Lessons held:\n(none yet)\n"),
+            "a first attempt says so, which is when a whole-set rewrite is expected; got \
+             {empty_message}"
+        );
+        assert!(
+            !empty_message.contains("Track record:"),
+            "an unset track record renders nothing rather than an empty heading; got \
+             {empty_message}"
+        );
+    }
+
+    // --- D1: the trigger as a domain parameter ------------------------------------------------
+
+    /// Jack's default rule is unchanged: a clean success never rewrites, and the tested rule is a
+    /// value a domain opts into (§9.3, D1).
+    #[test]
+    fn the_tested_trigger_is_a_setting_and_jack_defaults_to_failed_only() {
+        assert_eq!(TriggerPolicy::default(), TriggerPolicy::FailedOnly);
+        let clean = RewriteTrigger::new(Outcome::Completed, 0, true).with_lessons_held(4);
+        assert!(
+            !clean.fires(),
+            "Jack's rule: a completed task does not rewrite, lessons held or not"
+        );
+        assert!(
+            !clean.with_policy(TriggerPolicy::Tested).fires(),
+            "the tested rule skips exactly this case: a clean success WITH lessons held"
+        );
+    }
+
+    /// The tested rule fires on a **wasteful** success: more than 1.5x the route now known (§9.3,
+    /// D1 — two of the three reference sets were shaped by exactly this case).
+    #[test]
+    fn a_wasteful_success_fires_under_the_tested_rule() {
+        let wasteful = RewriteTrigger::new(Outcome::Completed, 0, true)
+            .with_policy(TriggerPolicy::Tested)
+            .with_route(Some(16), Some(10))
+            .with_lessons_held(3);
+        assert!(wasteful.wasteful_success(), "16 steps against a known 10");
+        assert!(
+            wasteful.fires(),
+            "a wasteful success is the case the tested rule exists to learn from"
+        );
+
+        // Exactly 1.5x is NOT more than 1.5x.
+        let at_factor = RewriteTrigger::new(Outcome::Completed, 0, true)
+            .with_policy(TriggerPolicy::Tested)
+            .with_route(Some(15), Some(10))
+            .with_lessons_held(3);
+        assert!(!at_factor.wasteful_success(), "15 is not MORE than 1.5x of 10");
+
+        // With no route known there is no yardstick, so a success cannot be wasteful.
+        let unknown = RewriteTrigger::new(Outcome::Completed, 0, true)
+            .with_policy(TriggerPolicy::Tested)
+            .with_route(Some(99), None)
+            .with_lessons_held(3);
+        assert!(
+            !unknown.wasteful_success(),
+            "reading a missing yardstick as wasteful would rewrite after every first success"
+        );
+    }
+
+    /// With no lessons held, the tested rule fires even on a clean success: the attempt had no
+    /// guidance at all, so what happened is worth learning from (§9.3, D1).
+    #[test]
+    fn the_tested_rule_fires_on_a_first_success_while_holding_no_lessons() {
+        let bare = RewriteTrigger::new(Outcome::Completed, 0, true)
+            .with_policy(TriggerPolicy::Tested)
+            .with_lessons_held(0);
+        assert!(!bare.clean_success_with_lessons());
+        assert!(bare.fires(), "no lessons held, so nothing was learned yet");
+    }
+
+    /// The one-rewrite-per-task cap and the task-end rule hold under BOTH policies: the policy
+    /// decides which attempts fire, never whether the cap can be exceeded (§6.3).
+    #[test]
+    fn the_cap_and_task_end_hold_under_the_tested_policy() {
+        assert!(
+            !RewriteTrigger::new(Outcome::Stuck, MAX_REWRITES_PER_TASK, true)
+                .with_policy(TriggerPolicy::Tested)
+                .fires(),
+            "the tested policy does not grant a second rewrite"
+        );
+        assert!(
+            !RewriteTrigger::new(Outcome::Stuck, 0, false)
+                .with_policy(TriggerPolicy::Tested)
+                .fires(),
+            "and it still fires at task END only"
+        );
+    }
+
+    // --- D2: parsing leniency as a setting ----------------------------------------------------
+
+    /// Jack's strict value is unchanged: one defect refuses the set. Both refused shapes here are
+    /// the ones the tested agent repairs (§9.3, D2).
+    #[test]
+    fn strict_parsing_refuses_what_lenient_parsing_repairs() {
+        let domain = test_domain();
+
+        // More lessons than the cap.
+        let over = format!(
+            "[{}]",
+            (0..domain.lessons_per_set + 1)
+                .map(|i| format!(r#"{{"when":"w{i}","lesson":"AVOID retry {i}","avoid":null}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(matches!(
+            parse_rewrite(&domain, &over),
+            Rewrite::Rejected(RewriteRejection::TooMany { .. })
+        ));
+        // Lenient keeps the FIRST cap-many and accepts.
+        match parse_rewrite_with(&domain, &over, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons.len(),
+                domain.lessons_per_set,
+                "the tested rule truncates to the cap rather than refusing"
+            ),
+            other => panic!("a lenient read truncates, it does not refuse; got {other:?}"),
+        }
+
+        // An unknown kind.
+        let unknown = r#"[{"when":"x","lesson":"PREFER escalate always","prefer":"escalate"}]"#;
+        assert!(matches!(
+            parse_rewrite(&domain, unknown),
+            Rewrite::Rejected(RewriteRejection::KindOutsideList(_))
+        ));
+        match parse_rewrite_with(&domain, unknown, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].prefer, None,
+                "an unresolvable kind is nulled and the lesson KEPT"
+            ),
+            other => panic!("a lenient read keeps the lesson; got {other:?}"),
+        }
+
+        // An item with no lesson text.
+        let empty = r#"[{"when":"x","lesson":""}]"#;
+        assert!(matches!(
+            parse_rewrite(&domain, empty),
+            Rewrite::Rejected(RewriteRejection::Unparseable(_))
+        ));
+        assert!(
+            matches!(
+                parse_rewrite_with(&domain, empty, ParseStrictness::Lenient),
+                Rewrite::Rejected(RewriteRejection::NoUsableLessons)
+            ),
+            "lenient skips the bad item, and a set left empty is refused, not accepted"
+        );
+    }
+
+    /// The tested leniency resolves a kind case-insensitively and by prefix before it nulls it.
+    #[test]
+    fn lenient_parsing_resolves_a_kind_by_case_and_prefix() {
+        let domain = test_domain();
+        let cased = r#"[{"when":"x","lesson":"AVOID Retrying","avoid":"RETRY"}]"#;
+        match parse_rewrite_with(&domain, cased, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].avoid.as_deref(),
+                Some("retry"),
+                "`RETRY` resolves to the domain's own spelling"
+            ),
+            other => panic!("a case difference must not lose the kind; got {other:?}"),
+        }
+
+        // A TRUNCATED declaration resolves by prefix to the domain's kind.
+        let prefixed = r#"[{"when":"x","lesson":"PREFER narr","prefer":"narr"}]"#;
+        match parse_rewrite_with(&domain, prefixed, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].prefer.as_deref(),
+                Some("narrow"),
+                "`narr` is a prefix of `narrow`, and the domain's spelling is what is stored"
+            ),
+            other => panic!("a prefix must resolve rather than be lost; got {other:?}"),
+        }
+
+        // Whitespace-only resolves to nothing rather than to the first kind in the list.
+        let blank = r#"[{"when":"x","lesson":"AVOID loops","avoid":"  "}]"#;
+        match parse_rewrite_with(&domain, blank, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].avoid, None,
+                "an empty declaration names nothing and must not match the first kind"
+            ),
+            other => panic!("the lesson is still kept with a null kind; got {other:?}"),
+        }
+    }
+
+    /// The task-specific check is a Jack-domain rule with no tested counterpart, so the leniency
+    /// omits it: a maze reply is judged by the tested checks alone (§9.3, D2).
+    #[test]
+    fn the_task_specific_check_runs_only_under_strict_parsing() {
+        let domain = test_domain();
+        let named = r#"[{"when":"x","lesson":"AVOID retrying the call in /src/main.rs"}]"#;
+        assert!(matches!(
+            parse_rewrite(&domain, named),
+            Rewrite::Rejected(RewriteRejection::TaskSpecificIdentifier(_))
+        ));
+        assert!(
+            matches!(
+                parse_rewrite_with(&domain, named, ParseStrictness::Lenient),
+                Rewrite::Accepted(_)
+            ),
+            "the leniency has no equivalent check, so it applies none"
+        );
+    }
+
+    // --- D4: the ladder LOOP ------------------------------------------------------------------
+
+    /// A provider that answers each call with the next scripted reply, in call order.
+    ///
+    /// The ladder sends the SAME user text on every rung, so a stub that routed by text could not
+    /// distinguish them; this one answers by sequence, which is what a ladder test needs.
+    struct RungProvider {
+        replies: Mutex<Vec<Result<&'static str, &'static str>>>,
+        seen: Mutex<Vec<(u32, CallOptions)>>,
+    }
+
+    impl RungProvider {
+        fn new(replies: Vec<Result<&'static str, &'static str>>) -> Self {
+            Self {
+                replies: Mutex::new(replies),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(u32, CallOptions)> {
+            self.seen.lock_ok().clone()
+        }
+    }
+
+    impl Provider for RungProvider {
+        fn name(&self) -> &str {
+            "rung-stub"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            self.stream_with(request, CallOptions::NONE)
+        }
+
+        fn stream_with(
+            &self,
+            request: Request,
+            options: CallOptions,
+        ) -> Result<EventStream, ProviderError> {
+            self.seen.lock_ok().push((request.max_tokens, options));
+            let next = {
+                let mut replies = self.replies.lock_ok();
+                if replies.is_empty() {
+                    None
+                } else {
+                    Some(replies.remove(0))
+                }
+            };
+            match next {
+                Some(Ok(reply)) => {
+                    let frames = vec![
+                        Ok(Event::TextDelta {
+                            text: reply.to_string(),
+                        }),
+                        Ok(Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }),
+                    ];
+                    let stream: EventStream = Box::pin(futures_util::stream::iter(frames));
+                    Ok(stream)
+                }
+                Some(Err(reason)) => Err(ProviderError::Transport(reason.to_string())),
+                None => Err(ProviderError::Transport(
+                    "the ladder asked for more rungs than were scripted".to_string(),
+                )),
+            }
+        }
+    }
+
+    fn a_rewrite_input() -> RewriteInput {
+        RewriteInput::new(
+            Vec::new(),
+            "final".into(),
+            Outcome::Stuck,
+            "one turn".into(),
+            Vec::new(),
+        )
+    }
+
+    /// The tested ladder rule: a garbage rung advances, and the next usable rung is adopted
+    /// (§9.3, D4). The rung that produced the set is reported so the trace can say which one.
+    #[test]
+    fn the_ladder_advances_past_a_garbage_rung_to_the_next_usable_one() {
+        let provider = RungProvider::new(vec![
+            Ok("no array here at all"),
+            Ok(r#"[{"when":"after a loop","lesson":"AVOID retrying","avoid":"retry"}]"#),
+        ]);
+        let domain = test_domain();
+        let run = rewrite_with_ladder(
+            &provider,
+            "m",
+            "S",
+            &domain,
+            &a_rewrite_input(),
+            ParseStrictness::Strict,
+        );
+        assert_eq!(run.attempts.len(), 2, "rung 0 was tried and refused, rung 1 accepted");
+        assert!(
+            run.attempts[0].refusal.is_some(),
+            "the first rung's refusal is recorded, not discarded"
+        );
+        assert!(run.outcome.writes(), "a usable set is written");
+        match &run.outcome {
+            LadderOutcome::Accepted { rung, .. } => {
+                assert_eq!(*rung, 1, "the set came from rung 1");
+            }
+            other => panic!("a usable rung must be accepted; got {other:?}"),
+        }
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 2, "one call per rung, and it stopped at the first usable one");
+        assert_eq!(
+            calls[0].0,
+            REWRITE_LADDER[0].1,
+            "the first call used rung 0's output cap"
+        );
+        assert_eq!(calls[1].0, REWRITE_LADDER[1].1);
+    }
+
+    /// All three rungs failing leaves the OLD set live and writes **nothing** (§9.3, D3/D4).
+    #[test]
+    fn a_ladder_that_exhausts_every_rung_keeps_the_old_set_and_writes_nothing() {
+        let provider = RungProvider::new(vec![
+            Ok("garbage"),
+            Err("the call could not start"),
+            Ok("still not json"),
+        ]);
+        let domain = test_domain();
+        let old = vec![lesson("l0", None, Some("retry"))];
+        let run = rewrite_with_ladder(
+            &provider,
+            "m",
+            "S",
+            &domain,
+            &a_rewrite_input(),
+            ParseStrictness::Strict,
+        );
+        assert_eq!(run.attempts.len(), REWRITE_LADDER.len(), "every rung was tried");
+        assert!(
+            !run.outcome.writes(),
+            "three bad rungs write nothing: no generation is numbered"
+        );
+        assert_eq!(
+            run.outcome.clone().live_or(old.clone()),
+            old,
+            "and the old set is exactly what stays live"
+        );
+        assert_eq!(
+            provider.calls().len(),
+            REWRITE_LADDER.len(),
+            "the ladder spends one call per rung and no more"
+        );
+    }
+
+    /// A **validation** refusal advances the rung exactly like a parse failure (§9.3, D2/D4): the
+    /// rule is about producing no usable set, not about which check refused it.
+    #[test]
+    fn the_ladder_advances_on_a_validation_refusal_too() {
+        let provider = RungProvider::new(vec![
+            // Parses, but names a kind outside the domain's closed list.
+            Ok(r#"[{"when":"x","lesson":"PREFER escalate always","prefer":"escalate"}]"#),
+            Ok(r#"[{"when":"x","lesson":"AVOID retrying","avoid":"retry"}]"#),
+        ]);
+        let domain = test_domain();
+        let run = rewrite_with_ladder(
+            &provider,
+            "m",
+            "S",
+            &domain,
+            &a_rewrite_input(),
+            ParseStrictness::Strict,
+        );
+        assert!(
+            matches!(
+                &run.attempts[0].refusal,
+                Some(RewriteRejection::KindOutsideList(_))
+            ),
+            "the first rung was refused by VALIDATION, not by parsing"
+        );
+        match &run.outcome {
+            LadderOutcome::Accepted { rung, .. } => assert_eq!(
+                *rung, 1,
+                "and it advanced to the rung that produced a usable set"
+            ),
+            other => panic!("a validation refusal must still advance; got {other:?}"),
         }
     }
 }
