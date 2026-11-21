@@ -1136,6 +1136,7 @@ mod tests {
         let dir = scratch("choice-replay");
         let journal = Journal::new(dir.join("graph.jsonl"));
         let record = ChoiceRecord {
+            seq: 3,
             ts: 1_700_000_000_123,
             domain: "recovery".to_string(),
             goal_id: GOAL_ID.to_string(),

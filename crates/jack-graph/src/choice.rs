@@ -405,6 +405,14 @@ pub struct Choice {
     /// The option whose **completion code has proved**, if one has (§7.4.1). This is the only
     /// exemption from `AVOID`, and it is set from the same acceptance-surface proof the stop gate
     /// uses — never from an option merely being called "done".
+    ///
+    /// **Producer rule (§7.4.1, acceptance A.1, "even if not among the options shown"):** when
+    /// code proves a completing option, the producer MUST place it among the six it offers,
+    /// replacing the sixth if the cost/position/direction cut had dropped it. This is what lets a
+    /// completion beyond the six stay expressible without breaking the `A`–`F` label range: code
+    /// takes a completing option without consulting a model, so no model ever sees the list, and
+    /// the rewrite's forced line names only the option that was taken. Behaviour is therefore
+    /// identical to taking it outside the six, and the record stays lossless.
     pub completing: Option<String>,
 }
 
@@ -547,6 +555,11 @@ pub struct Directive {
     pub verb: DirectiveVerb,
     /// At most ten words, as the directive call was asked for.
     pub reason: String,
+    /// The model's **raw first line**, verbatim, exactly as the directive call returned it. The
+    /// reference shows this string — not a re-render — to the decision call and to the rewrite, so
+    /// `PREFER B — reason` rebuilt from the fields above is close but is not the scored wording.
+    /// Kept on dropped directives too.
+    pub raw: String,
     /// The lesson that issued it.
     pub lesson_id: String,
 }
@@ -559,6 +572,7 @@ impl Directive {
             "label": self.label,
             "verb": self.verb.as_str(),
             "reason": self.reason,
+            "raw": self.raw,
             "lesson_id": self.lesson_id,
         })
     }
@@ -578,6 +592,7 @@ impl Directive {
             label: need_str(v, "label", "directive")?.to_string(),
             verb,
             reason: need_str(v, "reason", "directive")?.to_string(),
+            raw: need_str(v, "raw", "directive")?.to_string(),
             lesson_id: need_str(v, "lesson_id", "directive")?.to_string(),
         })
     }
@@ -638,6 +653,11 @@ pub enum CodePick {
     /// Removals left exactly one option, so code took it and no decision call happened (§7.4.4,
     /// A.5).
     LastRemaining,
+    /// Exactly one option was on the table to begin with, so the step was forced and no decision
+    /// call happened. Recorded because §9.3 / A.10 put forced choices ("only one option: <option>
+    /// -> <result>") into the rewrite input: the step must reach the journal even though it spent
+    /// no calls.
+    OnlyOption,
 }
 
 impl CodePick {
@@ -647,6 +667,7 @@ impl CodePick {
         match self {
             Self::Completed => "completed",
             Self::LastRemaining => "last-remaining",
+            Self::OnlyOption => "only-option",
         }
     }
 
@@ -656,6 +677,7 @@ impl CodePick {
         match s {
             "completed" => Some(Self::Completed),
             "last-remaining" => Some(Self::LastRemaining),
+            "only-option" => Some(Self::OnlyOption),
             _ => None,
         }
     }
@@ -676,8 +698,8 @@ pub enum PickSource {
 }
 
 impl PickSource {
-    /// The wire form: `"code:completed"`, `"code:last-remaining"`, `"decision-call"`,
-    /// `"domain-default"`.
+    /// The wire form: `"code:completed"`, `"code:last-remaining"`, `"code:only-option"`,
+    /// `"decision-call"`, `"domain-default"`.
     #[must_use]
     pub fn as_str(self) -> String {
         match self {
@@ -998,6 +1020,10 @@ impl Calls {
 /// go stale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChoiceRecord {
+    /// This record's position in the journal, counting from 0. A later `choice-outcome` record
+    /// points back with this number, so "what happened after the pick" can be attached to the
+    /// choice that made it.
+    pub seq: u64,
     /// Wall clock, milliseconds since the Unix epoch.
     pub ts: u64,
     /// The domain's id (§6.1 scope). Never interpreted; recorded so a replay can scope the lesson set.
@@ -1015,9 +1041,11 @@ pub struct ChoiceRecord {
     pub prefilter: Prefilter,
     /// The lessons the matcher selected, per-option top two, de-duplicated, cut to four (§7.2).
     pub matched: Vec<MatchedLesson>,
-    /// Every directive issued.
+    /// The directives that STOOD — the ones the checks passed. An `AVOID` that removed an option
+    /// is among them: it was not refused, and the rewrite must see it.
     pub directives: Vec<Directive>,
-    /// Every directive dropped, with the check that dropped it (§7.3).
+    /// The directives the checks REFUSED, with the check that refused each (§7.3). A directive is
+    /// in exactly one of `directives` and `dropped`; "issued" is both lists together.
     pub dropped: Vec<DroppedDirective>,
     /// Every option removed, with the lesson that removed it.
     pub removed: Vec<Removal>,
@@ -1046,6 +1074,7 @@ impl ChoiceRecord {
     pub fn to_value(&self) -> Value {
         json!({
             "t": "choice",
+            "seq": self.seq,
             "ts": self.ts,
             "domain": self.domain,
             "goal_id": self.goal_id,
@@ -1110,6 +1139,7 @@ impl ChoiceRecord {
             Option::None => Calls::default(),
         };
         Ok(Self {
+            seq: need_u64(v, "seq", "choice")?,
             ts: need_u64(v, "ts", "choice")?,
             domain: need_str(v, "domain", "choice")?.to_string(),
             goal_id: need_str(v, "goal_id", "choice")?.to_string(),
@@ -1510,6 +1540,7 @@ mod tests {
         for source in [
             PickSource::Code(CodePick::Completed),
             PickSource::Code(CodePick::LastRemaining),
+            PickSource::Code(CodePick::OnlyOption),
             PickSource::DecisionCall,
             PickSource::DomainDefault,
         ] {
@@ -1527,6 +1558,49 @@ mod tests {
         assert_eq!(WhenNoDirective::TodaysPath.as_str(), "todays-path");
     }
 
+    /// **Gap 1: a forced step is a record, not an absence.** When exactly one option is on the
+    /// table no decision call happens (§7.4.5), but §9.3 / A.10 still put the forced choice into
+    /// the rewrite input ("only one option: <option> -> <result>"). So it must reach the journal
+    /// with `seq` to be pointed at and zero calls to spend — and it must not be confused with
+    /// "removals left one", which is a different history of the same final state.
+    #[test]
+    fn a_forced_single_option_step_is_recorded_with_no_calls() {
+        let record = ChoiceRecord {
+            seq: 0,
+            ts: 1,
+            domain: "recovery".to_string(),
+            goal_id: "goal".to_string(),
+            generation: Some(1),
+            options: vec![RecordedOption {
+                label: "A".to_string(),
+                kind: Some("retry".to_string()),
+                description: "A: retry".to_string(),
+                match_text: "retry".to_string(),
+            }],
+            completing: Option::None,
+            prefilter: Prefilter::default(),
+            matched: Vec::new(),
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: Some(PickSource::Code(CodePick::OnlyOption)),
+            abstained: false,
+            abstain_reason: Option::None,
+            calls: Calls::default(),
+            prompt_tokens: 0,
+            output_tokens: 0,
+        };
+        assert_eq!(record.calls.total(), 0, "a forced step spends no calls");
+        assert_eq!(
+            record.source.map(PickSource::as_str).as_deref(),
+            Some("code:only-option")
+        );
+        let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
+        assert_eq!(parsed, record);
+        assert_eq!(parsed.seq, 0, "seq is what a later outcome record points at");
+    }
+
     /// The bounds round-trip too: `unlimited` is a word, a share is a number.
     #[test]
     fn the_choice_bound_round_trips() {
@@ -1542,6 +1616,7 @@ mod tests {
     #[test]
     fn a_choice_record_round_trips_through_json() {
         let record = ChoiceRecord {
+            seq: 7,
             ts: 1_700_000_000_123,
             domain: "recovery".to_string(),
             goal_id: "goal".to_string(),
@@ -1574,6 +1649,7 @@ mod tests {
                 label: "B".to_string(),
                 verb: DirectiveVerb::Prefer,
                 reason: "the ladder ran out".to_string(),
+                raw: "PREFER B — the ladder ran out".to_string(),
                 lesson_id: "l1".to_string(),
             }],
             dropped: vec![DroppedDirective {
@@ -1581,13 +1657,14 @@ mod tests {
                     label: "A".to_string(),
                     verb: DirectiveVerb::Avoid,
                     reason: "it already failed".to_string(),
+                    raw: "AVOID A — it already failed".to_string(),
                     lesson_id: "l2".to_string(),
                 },
                 check: DropCheck::KindMismatch,
             }],
             removed: vec![Removal {
                 label: "A".to_string(),
-                lesson_id: "l2".to_string(),
+                lesson_id: "l3".to_string(),
             }],
             pick: Some("B".to_string()),
             source: Some(PickSource::DecisionCall),
@@ -1610,6 +1687,7 @@ mod tests {
     #[test]
     fn a_choice_that_matched_nothing_round_trips() {
         let record = ChoiceRecord {
+            seq: 0,
             ts: 1,
             domain: "stagnation".to_string(),
             goal_id: "goal".to_string(),
@@ -1638,6 +1716,7 @@ mod tests {
     #[test]
     fn an_unknown_source_is_malformed() {
         let mut value = ChoiceRecord {
+            seq: 0,
             ts: 1,
             domain: "recovery".to_string(),
             goal_id: "goal".to_string(),
