@@ -134,6 +134,12 @@ pub mod narration;
 // order, the matching selection, the bounds and the counters. Off by default (`ReasoningSettings`),
 // and it makes no model call: the transport half is a separate slice.
 pub mod reasoning;
+// #640: the REAL embedding similarity for the reasoning agent's lesson ranking. [`reasoning::Similarity`]
+// declares the seam and ships [`reasoning::TokenOverlap`] as a stated stand-in; the maze instrument
+// check may not run on a stand-in, so this module ranks through Jack's gateway `POST /v1/embeddings`
+// (the wire `jack-dynmem` owns). Failure is loud — every fault is an `Err` naming it, never a
+// fabricated score and never `Ok(vec![])`. Not wired into any Jack choice point.
+pub mod lesson_embed;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.
