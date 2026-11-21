@@ -161,8 +161,8 @@ pub struct TokenBound {
 
 /// The wall-clock budget for one choice, or off (§8.3).
 ///
-/// The maze switches this **off**: the reference ran with no such budget, so imposing one would
-/// change the thing being reproduced and could manufacture abstentions the frozen run never had.
+/// The maze switches this **off**: the frozen run had no such budget, so imposing one would
+/// change the thing being reproduced and could manufacture abstentions that run never had.
 /// That is a parameter, not a special case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatencyBound {
@@ -249,7 +249,8 @@ impl WhenNoDirective {
 ///
 /// The cap is on **adoptions**, not rewrites, and that is the correction: the churn was across
 /// tasks, and a per-task rewrite cap limited nothing that hurt. The maze declares
-/// [`Self::Unlimited`] so the reproduction is not stopped before the reference's own rewrite count.
+/// [`Self::Unlimited`] so the reproduction is not stopped short of the frozen run's own rewrite
+/// count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adoptions {
     /// No cap.
