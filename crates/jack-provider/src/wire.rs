@@ -948,7 +948,9 @@ mod tests {
         let recorded = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
         let seen = std::sync::Arc::clone(&recorded.0);
         let adapter = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(recorded));
-        adapter
+        // The stream is what carries the reply; this test reads the SENT body instead, so it is
+        // bound and dropped rather than drained.
+        let _stream = adapter
             .stream_with(request, CallOptions::side("disabled", 3))
             .unwrap();
 
@@ -1010,15 +1012,16 @@ mod tests {
         };
         let plain = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
         let plain_seen = std::sync::Arc::clone(&plain.0);
-        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(plain))
+        let _plain_stream = AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(plain))
             .stream(request.clone())
             .unwrap();
 
         let with_none = RecordingTransport(std::sync::Arc::new(std::sync::Mutex::new(None)));
         let none_seen = std::sync::Arc::clone(&with_none.0);
-        AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(with_none))
-            .stream_with(request, CallOptions::NONE)
-            .unwrap();
+        let _none_stream =
+            AnthropicWire::with_transport("http://127.0.0.1:8789", Box::new(with_none))
+                .stream_with(request, CallOptions::NONE)
+                .unwrap();
 
         let plain_body = plain_seen
             .lock()

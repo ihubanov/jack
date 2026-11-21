@@ -1591,6 +1591,18 @@ fn recorded_options(choice: &Choice) -> Vec<RecordedOption> {
         .collect()
 }
 
+/// What one choice spent: the calls made and both token counts (§8.1, §10.1).
+///
+/// Grouped rather than passed as three loose parameters because every arm of [`consult`] hands the
+/// same three values on in the same order, and two `u64`s in a row transpose silently. This is a
+/// parameter-carrying struct only: it changes no behaviour and no field of [`ChoiceRecord`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Spend {
+    calls: Calls,
+    prompt_tokens: u64,
+    output_tokens: u64,
+}
+
 /// The journal line for one choice, built once so no arm of [`consult`] can omit a field.
 ///
 /// Every arm of the call half ends here — the abstain, the hand-back, the forced step, the overrun
@@ -1603,10 +1615,13 @@ fn build_record(
     prefilter: Prefilter,
     matched: &[MatchedLesson],
     verdict: &Verdict,
-    calls: Calls,
-    prompt_tokens: u64,
-    output_tokens: u64,
+    spent: Spend,
 ) -> ChoiceRecord {
+    let Spend {
+        calls,
+        prompt_tokens,
+        output_tokens,
+    } = spent;
     ChoiceRecord {
         seq,
         ts: now_ms(),
@@ -1693,9 +1708,7 @@ pub fn consult(
             },
             &[],
             &verdict,
-            Calls::default(),
-            0,
-            0,
+            Spend::default(),
         );
         return Some(Consultation {
             verdict,
@@ -1722,9 +1735,7 @@ pub fn consult(
             prefilter_outcome,
             &[],
             &verdict,
-            Calls::default(),
-            0,
-            0,
+            Spend::default(),
         );
         return Some(Consultation {
             verdict,
@@ -1745,9 +1756,7 @@ pub fn consult(
                     prefilter_outcome,
                     &[],
                     &verdict,
-                    Calls::default(),
-                    0,
-                    0,
+                    Spend::default(),
                 );
                 return Some(Consultation {
                     verdict,
@@ -1824,23 +1833,20 @@ pub fn consult(
             let Some((lesson_id, outcome)) = received else {
                 break;
             };
-            match outcome {
-                Ok(answer) => {
-                    prompt_tokens += answer.prompt_tokens;
-                    output_tokens += answer.output_tokens;
-                    answers.push((lesson_id, parse_directive(&answer.text)));
-                }
-                // A call that FAILED produced no answer, so its lesson is reported in `unanswered`
-                // (it sends nothing to the join) while its call stays spent above. That is what
-                // keeps "the call failed" and "the lesson had nothing to say" counted apart.
-                //
-                // A3: a call **abandoned at the deadline** is billed by the provider but its tokens
-                // are not counted here — nothing arrives for it, and the counts come from what
-                // arrived. So `prompt_tokens` / `output_tokens` are a **lower bound** on the cost of
-                // a choice that overran; `calls.directive` still counts the request. Stated in the
-                // record's doc rather than guessed at, because an A/B that read the counts as exact
-                // would under-report exactly the overrunning choices it is meant to price.
-                Err(_) => {}
+            // A call that FAILED produced no answer, so its lesson is reported in `unanswered`
+            // (it sends nothing to the join) while its call stays spent above. That is what
+            // keeps "the call failed" and "the lesson had nothing to say" counted apart.
+            //
+            // A3: a call **abandoned at the deadline** is billed by the provider but its tokens
+            // are not counted here — nothing arrives for it, and the counts come from what
+            // arrived. So `prompt_tokens` / `output_tokens` are a **lower bound** on the cost of
+            // a choice that overran; `calls.directive` still counts the request. Stated in the
+            // record's doc rather than guessed at, because an A/B that read the counts as exact
+            // would under-report exactly the overrunning choices it is meant to price.
+            if let Ok(answer) = outcome {
+                prompt_tokens += answer.prompt_tokens;
+                output_tokens += answer.output_tokens;
+                answers.push((lesson_id, parse_directive(&answer.text)));
             }
             outstanding -= 1;
         }
@@ -1858,9 +1864,11 @@ pub fn consult(
                 prefilter_outcome,
                 &matched,
                 &verdict,
-                calls,
-                prompt_tokens,
-                output_tokens,
+                Spend {
+                    calls,
+                    prompt_tokens,
+                    output_tokens,
+                },
             );
             return Some(Consultation {
                 verdict,
@@ -1961,9 +1969,11 @@ pub fn consult(
                 prefilter_outcome,
                 &matched,
                 &record_verdict,
-                calls,
-                prompt_tokens,
-                output_tokens,
+                Spend {
+                    calls,
+                    prompt_tokens,
+                    output_tokens,
+                },
             );
             return Some(Consultation {
                 verdict,
@@ -1979,9 +1989,11 @@ pub fn consult(
         prefilter_outcome,
         &matched,
         &verdict,
-        calls,
-        prompt_tokens,
-        output_tokens,
+        Spend {
+            calls,
+            prompt_tokens,
+            output_tokens,
+        },
     );
     Some(Consultation {
         verdict,
@@ -3510,7 +3522,9 @@ mod tests {
     /// the provider was actually asked.
     ///
     /// `consult` takes `&Arc<dyn Provider>`; a `&Arc<SideProvider>` does not coerce to that, so the
-    /// unsizing happens once here rather than at eight call sites.
+    /// unsizing happens once here rather than at eight call sites. It has to be two steps: the
+    /// coercion applies to an **owned** `Arc<SideProvider>` being assigned to `Arc<dyn Provider>`,
+    /// not to `Arc::clone`'s own argument, which must already be the trait-object type.
     fn ask(
         seq: u64,
         provider: &Arc<SideProvider>,
@@ -3518,7 +3532,8 @@ mod tests {
         lessons: &[Lesson],
         settings: ReasoningSettings,
     ) -> Option<Consultation> {
-        let seam: Arc<dyn Provider> = Arc::clone(provider);
+        let concrete: Arc<SideProvider> = Arc::clone(provider);
+        let seam: Arc<dyn Provider> = concrete;
         consult(seq, choice, lessons, &seam, "m", &TokenOverlap, settings)
     }
 
