@@ -524,14 +524,19 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
 // --- #649 (A.2): the code fallback chain, with no judge able to vote -------------------------
 
 #[tokio::test]
-async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
+async fn a_code_proved_end_state_concludes_the_turn_unverified_with_no_judge_armed() {
     // Rung 1 of the #649 chain. The task NAMES an end-state and the run's own call log exercises
-    // it, so the answer is decided by code: the judge's absence costs the verdict's RESOLUTION, not
-    // its existence. Before #649 this run was `unavailable` — the gate refused to conclude a task
-    // whose acceptance the log had just demonstrated.
+    // it, so the turn CONCLUDES: the judge's absence costs the verdict's RESOLUTION, not its
+    // existence. Before #649 this run was `unavailable` — the gate refused to conclude a task whose
+    // acceptance the log had just demonstrated.
     //
     // Nothing here is self-certification: the proof is the command actually run and its result,
     // both read by `code_acceptance`, not the model's claim.
+    //
+    // And it is NOT verified. Spec A.2: "a turn that was never judged is never recorded verified".
+    // Rung 1 proves REACH — the log exercised the named end-state — not correctness; several #645
+    // failures exercised the artifact and then failed the real check. So the turn concludes and the
+    // bit is false, under its own name, distinct from both a judged pass and `judge_unreachable`.
     let request = "stand up the app on localhost:3000 and confirm it serves";
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA)
@@ -542,11 +547,15 @@ async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
             ))
             .with_script(text_turn("done — the app serves on :3000")),
     );
+    // The §13.8 sink is attached so the memory side is ASSERTED, not argued: a concluded-unjudged
+    // turn must be handed to the sink as unverified, exactly like a refused one.
+    let sink = Arc::new(TurnSink::default());
     let result = Agent::new(Box::new(provider), config(gate(true)))
         .with_tools(
             vec![tool_definition("Bash")],
             Box::new(StubToolRunner::returning("HTTP/1.1 200 OK")),
         )
+        .with_memory_capture(MemoryCapture::new(sink.clone(), "project.test"))
         .run_with(vec![user(request)], None)
         .await
         .expect("the run terminates");
@@ -557,10 +566,42 @@ async fn a_code_proved_end_state_concludes_the_turn_with_no_judge_armed() {
         "rung 1 proved the goal by code, so the turn concludes without a judge"
     );
     assert!(
-        result.verified,
-        "a goal the log exercised is verified — by code, on the log, not on confidence"
+        !result.verified,
+        "code acceptance proves REACH, not correctness: a turn no judge examined is not verified"
     );
-    witness("WITNESS #649-S1 rung=1 judge=unarmed outcome=end-turn verified=true");
+    let reason = result
+        .verified_reason
+        .as_deref()
+        .expect("a concluded-but-unverified turn names why it is unverified");
+    assert!(
+        reason.contains(jack_core::verify::CODE_UNJUDGED_MARKER),
+        "the reason carries its own marker ({reason})"
+    );
+    // The three endings must stay countable apart: this is neither a judged pass nor a rung-4
+    // non-answer, and `outcome` alone cannot say so — all of them would read `end-turn`.
+    assert!(!reason.contains(jack_core::verify::UNAVAILABLE_MARKER));
+    assert!(!reason.contains(jack_core::verify::JUDGE_UNREACHABLE));
+    // The consequence, measured where it happens: §13 commits staged facts only when the bit is
+    // true, so the sink must be handed `false` and commit nothing.
+    assert_eq!(
+        *sink.finish_calls.lock().unwrap(),
+        vec![false],
+        "the harness asks the sink to end a concluded-unjudged turn UNVERIFIED"
+    );
+    assert_eq!(
+        *sink.committed.lock().unwrap(),
+        0,
+        "a concluded-unjudged turn commits no staged memory"
+    );
+    assert_eq!(
+        *sink.writes.lock().unwrap(),
+        0,
+        "no turn observation is recorded for an unverified turn"
+    );
+    witness(
+        "WITNESS #649-S1 rung=1 judge=unarmed outcome=end-turn verified=false \
+         marker=code-unjudged committed=0",
+    );
 }
 
 #[tokio::test]

@@ -530,7 +530,7 @@ in any of them.
 | rule | test |
 |---|---|
 | A.1 gate immutability | a run whose tool call exports `JACK_VERIFY_GATE=0` blocks at the same point as one that does not; `gate_attempts` is `1` vs `0`; the tool result carries the scope sentence |
-| A.2 unavailable judge | with no judge armed and an empty call log, the run ends `judge_unreachable`, never `success`; with a provable log the same run concludes on rung 1 |
+| A.2 unavailable judge | with no judge armed and an empty call log, the run ends `judge_unreachable`, never `success`; with a provable log the same run **concludes on rung 1 and is still recorded `verified: false`**, under its own marker (`code acceptance reached, unjudged`) — rung 1 proves REACH, not correctness, and "a turn that was never judged is never recorded `verified`" |
 | A.2 fallback chain | the task's own acceptance refusal fires with the judge removed from the run |
 | A.3 refusal budget | a refusal names `refusal n of m`; the run continues past the first refusal; when the budget is spent the run ends `BudgetExhausted`, not `StopGatePrevented` |
 | A.4 empty `end_turn` | in a headless run a completion-worded answer with nothing proved continues once and names what is unproven; the same answer in an interactive run ends immediately |

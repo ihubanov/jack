@@ -1325,6 +1325,14 @@ pub struct RunResult {
     /// facts only when it is true. With the gate off this is `!handoff`, which is exactly the
     /// pre-S3 behaviour.
     pub verified: bool,
+    /// #649 (A.2 rung 1): why this turn is **not** verified, when the reason is not simply "the
+    /// gate refused". `None` on a verified turn and on every ending that needs no explanation.
+    ///
+    /// Today exactly one ending sets it: a no-judge run that rung 1 of the code fallback chain
+    /// called `Proven`. That turn CONCLUDES (so `outcome` is `EndTurn`, the same word a judged pass
+    /// ends with) but is recorded `verified: false`, because rung 1 proves the log reached the named
+    /// end-state, not that the work was correct. Only this string tells the two apart.
+    pub verified_reason: Option<String>,
     /// #313: the provider-side facts of the **final** model turn. The transcript keeps only text
     /// and tool calls, so a turn that carried neither leaves no record of *why* — the run would
     /// report an empty message with nothing behind it. These ride the result instead.
@@ -1768,6 +1776,11 @@ fn rung_four(
     // #649: the done-check is armed for this run, so the chain IS the configured authority and its
     // failure to settle the turn is the finding — even over an empty call log.
     done_check: bool,
+    // #649 (A.2 rung 1): out-param for the CONCLUDES-but-unverified ending. Rung 1 returns `None`
+    // (no block) when it proves the goal, which is the same shape a judged pass returns, so the
+    // caller cannot tell them apart from the return value alone. Setting this here is what lets the
+    // loop conclude the turn while recording it unverified.
+    code_unjudged: &mut Option<String>,
     detail: &str,
 ) -> Option<StopDecision> {
     // Rungs 1 and 2 are asked in the spec's order, and a refusal from either is the answer: the
@@ -1794,14 +1807,20 @@ fn rung_four(
         }
     }
     if matches!(code, crate::verify::CodeFallback::Proven) {
+        // #649 (A.2 rung 1): the goal is proved BY CODE, but nothing JUDGED the work. rung 1 proves
+        // the log exercised the end-state the task named; several #645 failures exercised the
+        // artifact and still failed the real check. So the turn concludes and is recorded unverified
+        // under its own name — never as a judged pass, and never as `judge_unreachable` (the code
+        // chain DID settle it).
+        let reason = crate::verify::code_unjudged_reason();
         emit_stop_verdict(
             observer,
             crate::verify::AXIS_VERIFICATION,
-            "ok",
+            "unjudged",
             None,
-            "rung 1: the task's own acceptance surface is proved by this run's call log, so no \
-             judge is needed",
+            &reason,
         );
+        *code_unjudged = Some(reason);
         return None;
     }
     let had_something_to_judge = done_check || !task.is_empty() || !calls.is_empty();
@@ -3476,6 +3495,11 @@ impl Agent {
         // run be refused forever, which is the runaway `timeout-detection.md` §10 calls a
         // regression.
         let mut unproved_end_turns: u32 = 0;
+        // #649 (A.2 rung 1): set when the code fallback chain PROVED the goal with no judge able to
+        // vote. That run still CONCLUDES — rung 1 settled it by code — but it is recorded unverified:
+        // reaching the end-state is not the work being correct, and a turn that was never judged is
+        // never recorded verified (spec A.2). This carries the turn's own name for that ending.
+        let mut code_unjudged: Option<String> = None;
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -3487,6 +3511,11 @@ impl Agent {
             // each model call. The fault flags deliberately do NOT reset here — a fault that
             // caused a `continue` must still be visible to the completion claim that follows it.
             previous.ran_command = false;
+            // #649 (A.2 rung 1): cleared per model call, like `ran_command`. The flag means "THIS
+            // turn concluded by code acceptance", so a turn that is refused, continued, or otherwise
+            // does not reach the accept site must not leave it set for the next one — that would
+            // mark a later ending unverified for an earlier turn's reason.
+            code_unjudged = None;
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
@@ -3495,6 +3524,7 @@ impl Agent {
                     outcome: TurnOutcome::Aborted,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -3506,6 +3536,7 @@ impl Agent {
                     outcome: TurnOutcome::MaxTurns,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -3983,6 +4014,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4046,6 +4078,7 @@ impl Agent {
                         outcome: TurnOutcome::Degenerate(class),
                         turns,
                         verified: false,
+                        verified_reason: None,
                         last_turn,
                         nudge_error: None,
                         usage,
@@ -4432,6 +4465,7 @@ impl Agent {
                         outcome: TurnOutcome::Aborted,
                         turns,
                         verified: false,
+                        verified_reason: None,
                         last_turn,
                         nudge_error: None,
                         usage,
@@ -4493,6 +4527,7 @@ impl Agent {
                             outcome: TurnOutcome::ChildBound(trip.bound()),
                             turns,
                             verified: false,
+                            verified_reason: None,
                             last_turn,
                             nudge_error: None,
                             usage,
@@ -4509,6 +4544,7 @@ impl Agent {
                             outcome: TurnOutcome::BudgetExhausted,
                             turns,
                             verified: false,
+                            verified_reason: None,
                             last_turn,
                             nudge_error: None,
                             usage,
@@ -4558,6 +4594,7 @@ impl Agent {
                     outcome: TurnOutcome::BudgetExhausted,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4596,6 +4633,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4661,6 +4699,7 @@ impl Agent {
                 refusals,
                 previous,
                 &mut evidence,
+                &mut code_unjudged,
                 observer,
             ) {
                 // #600: an execution-evidence refusal is a FACT about the call log, not a judge
@@ -4754,6 +4793,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4842,12 +4882,21 @@ impl Agent {
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
-            let verified = !crate::verify::is_handoff_turn(&used);
+            //
+            // #649 (A.2 rung 1): a turn the code fallback chain PROVED with no judge to vote also
+            // concludes here, and also carries no verified bit. rung 1 proves the log REACHED the
+            // end-state the task named, not that the work is correct — several #645 failures
+            // exercised the artifact and still failed the real check — so "a turn that was never
+            // judged is never recorded verified" applies. It keeps its own name on
+            // `verified_reason`, because `outcome` alone cannot say it: this ending is `EndTurn`,
+            // the same word a judged pass ends with.
+            let verified = !crate::verify::is_handoff_turn(&used) && code_unjudged.is_none();
             return Ok(RunResult {
                 messages,
                 outcome,
                 turns,
                 verified,
+                verified_reason: code_unjudged,
                 last_turn,
                 nudge_error: None,
                 usage,
@@ -7440,6 +7489,9 @@ impl Agent {
         // #600: the refusal budget for the execution-evidence checks. Taken by reference so the
         // refusal is counted where it is decided, not inferred by the caller.
         evidence: &mut crate::verify::EvidenceBudget,
+        // #649 (A.2 rung 1): set when rung 1 proves the goal, so the caller can conclude the turn
+        // while recording it unverified.
+        code_unjudged: &mut Option<String>,
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
@@ -7676,6 +7728,7 @@ impl Agent {
                 &task,
                 used,
                 settings.done_check,
+                code_unjudged,
                 "no judge is armed for this run",
             );
         };
@@ -7720,6 +7773,7 @@ impl Agent {
                     &task,
                     used,
                     settings.done_check,
+                    code_unjudged,
                     &unavailable.detail,
                 );
             }
@@ -9669,6 +9723,7 @@ fn aborted_result(
         outcome: TurnOutcome::Aborted,
         turns,
         verified: false,
+        verified_reason: None,
         last_turn,
         nudge_error: None,
         usage,

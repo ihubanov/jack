@@ -2209,6 +2209,7 @@ mod tests {
             }),
             turns: 1,
             verified: false,
+            verified_reason: None,
             last_turn: Default::default(),
             nudge_error: None,
             usage: Default::default(),

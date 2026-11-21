@@ -2756,6 +2756,31 @@ pub fn judge_unreachable_reason(detail: &str) -> String {
     )
 }
 
+/// #649 (A.2 rung 1): the marker for a turn that CONCLUDED on code acceptance alone.
+///
+/// Deliberately neither the #445 [`UNAVAILABLE_MARKER`] nor [`JUDGE_UNREACHABLE`]: the code chain
+/// did settle this turn, so it is not a non-answer. What it did not do is **judge** the work. Rung 1
+/// proves the log exercised the end-state the task named; several #645 failures exercised the
+/// artifact and still failed the real check. So the turn concludes — under its own name — and is
+/// recorded unverified, because a turn that was never judged is never recorded verified (spec A.2).
+pub const CODE_UNJUDGED_MARKER: &str = "code acceptance reached, unjudged";
+
+/// #649 (A.2 rung 1): the reason reported for a turn that concluded on code acceptance alone.
+///
+/// This is the one ending that both CONCLUDES and is UNVERIFIED, which is why it needs a name of its
+/// own rather than being read off the outcome: such a turn ends [`crate::TurnOutcome::EndTurn`], the
+/// same word a judged pass ends with, so only this string separates them.
+#[must_use]
+pub fn code_unjudged_reason() -> String {
+    format!(
+        "({axis}) {marker}: rung 1 proved this run's call log reaches the task's own acceptance \
+         surface, so the turn concludes with no judge. Reaching the end-state is not the work being \
+         correct — no judge examined it — so the turn is not recorded as verified.",
+        axis = AXIS_VERIFICATION,
+        marker = CODE_UNJUDGED_MARKER,
+    )
+}
+
 /// The result of asking the three axes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Evaluation {
