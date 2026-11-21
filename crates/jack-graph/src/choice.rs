@@ -1599,7 +1599,10 @@ mod tests {
         );
         let parsed = ChoiceRecord::from_value(&record.to_value()).expect("round trip");
         assert_eq!(parsed, record);
-        assert_eq!(parsed.seq, 0, "seq is what a later outcome record points at");
+        assert_eq!(
+            parsed.seq, 0,
+            "seq is what a later outcome record points at"
+        );
     }
 
     /// The bounds round-trip too: `unlimited` is a word, a share is a number.
