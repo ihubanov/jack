@@ -315,7 +315,7 @@ pub const MAZE_DECISION_MAX_TOKENS: u32 = 4;
 
 /// The maze fires the rewrite on the **tested** rule (PROTOCOL.md:100-101): a failure, or a solve
 /// in more than 1.5x the route the agent now knows. [`TriggerPolicy::FailedOnly`] would never
-/// produce the wasteful-success sets the reference run contained.
+/// produce the wasteful-success sets the tested run contained.
 pub const MAZE_TRIGGER_POLICY: TriggerPolicy = TriggerPolicy::Tested;
 
 /// The maze reads rewrite replies **leniently** (review D2, the tested repairs).
@@ -341,8 +341,8 @@ pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
 /// `"Instructions from your past experience:"` or `"Your choice (one letter):"` appears in
 /// `docs/spec/dynmem/reasoning-agent.md`, and `PROMPTS-section5.md` quotes only the three SYSTEM
 /// prompts — it gives no user-message frames at all. So the frame strings trace to a sibling
-/// module, not to a source this tree can show; treat them as unverified against the reference until
-/// `prompts.json` carries them.
+/// module, not to a source this tree can show; treat them as unverified against the tested strings
+/// until `prompts.json` carries them.
 #[must_use]
 pub fn maze_prompts() -> DomainPrompts {
     DomainPrompts {
