@@ -328,7 +328,12 @@ impl Similarity for TokenOverlap {
         Ok(lessons
             .iter()
             .enumerate()
-            .map(|(index, lesson)| (index, token_overlap_similarity(query, &lesson.record_text())))
+            .map(|(index, lesson)| {
+                (
+                    index,
+                    token_overlap_similarity(query, &lesson.record_text()),
+                )
+            })
             .collect())
     }
 }
@@ -527,9 +532,7 @@ pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> 
     };
     // A **lower** position in `rank` is the better class, and fewer steps is better, so both
     // comparisons are reversed to express "Greater means a is the better attempt".
-    class(b.0)
-        .cmp(&class(a.0))
-        .then(b.1.cmp(&a.1))
+    class(b.0).cmp(&class(a.0)).then(b.1.cmp(&a.1))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1969,7 +1972,10 @@ mod tests {
         // And the abstain value the caller builds from it names the same reason.
         let verdict = abstain(&failed.unwrap_err());
         assert!(verdict.abstained);
-        assert_eq!(verdict.abstain_reason.as_deref(), Some("embedding call timed out"));
+        assert_eq!(
+            verdict.abstain_reason.as_deref(),
+            Some("embedding call timed out")
+        );
         assert_eq!(verdict.pick, None, "an abstention decides nothing");
     }
 
@@ -2070,7 +2076,11 @@ mod tests {
         );
         // An outcome the domain forgot to rank is treated as WORST, not best.
         assert_eq!(
-            attempt_order((Outcome::StalledOut, 1), (Outcome::Stuck, 99), &[Outcome::Stuck]),
+            attempt_order(
+                (Outcome::StalledOut, 1),
+                (Outcome::Stuck, 99),
+                &[Outcome::Stuck]
+            ),
             Ordering::Less,
             "an unranked outcome must never win by being absent"
         );
