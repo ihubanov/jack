@@ -634,6 +634,15 @@ pub struct PluginAgent {
     pub system: String,
     /// The frontmatter `tools:` list; `None` means every tool.
     pub tools: Option<Vec<String>>,
+    /// The frontmatter `model:` pin (#622), or `None` for "follow the lead".
+    ///
+    /// Before this, the loader read `model:` only to annotate the roster row, so the value was
+    /// displayed and then dropped: `SubagentSpec` holds the **call's** model override, and nothing
+    /// carried a declared pin from the agent file to the spawn. A pin is therefore resolved at
+    /// spawn from here, and — unlike the call's own `model` parameter, which the observed contract
+    /// never validates — it is checked against this session's endpoint, because a pin is a standing
+    /// declaration rather than a per-call choice. An unpinned agent is unaffected.
+    pub model: Option<String>,
 }
 
 impl PluginAgent {
@@ -646,6 +655,25 @@ impl PluginAgent {
             _ => ToolAllowlist::All,
         }
     }
+}
+
+/// #622: the model a spawn should actually run on, in precedence order — the `Agent` call's own
+/// `model` parameter, else the agent definition's frontmatter pin, else `None` (follow the lead).
+///
+/// This is the value [`ChildFactory::build`] puts on the child's config, and the single place the
+/// precedence is written: a second copy is how the applied model and the checked model drift apart.
+/// [`ChildAgentFactory::model_refusal`] asks this same function which model to validate, so the
+/// name checked is by construction the name that runs — the call's own `model` when it gives one,
+/// the declared pin otherwise.
+#[must_use]
+pub fn spawn_model<'a>(
+    spec: &'a SubagentSpec,
+    plugin_agents: &'a [PluginAgent],
+) -> Option<&'a str> {
+    spec.model.as_deref().or_else(|| {
+        plugin_agent(spec.subagent_type.as_deref(), plugin_agents)
+            .and_then(|agent| agent.model.as_deref())
+    })
 }
 
 /// The plugin agent named `agent_type`, or `None` when the name is not a plugin agent.
@@ -1565,6 +1593,23 @@ impl<T: SubagentSpawner + ?Sized> SubagentSpawner for Arc<T> {
 pub trait ChildAgentFactory: Send + Sync {
     /// Build the child agent for `spec`.
     fn build(&self, spec: &SubagentSpec) -> Agent;
+
+    /// #622: the refusal text when this session's endpoint cannot serve the child's model, or
+    /// `None` when the spawn may proceed.
+    ///
+    /// The name validated is the one the child would actually run on — the call's own `model` when
+    /// it gives one, else the definition's frontmatter pin, else `None` and no check at all. That is
+    /// [`spawn_model`], the same function that sets the child's config, so the checked name cannot
+    /// drift from the applied one. A spawn naming no model follows the lead, which this session has
+    /// already proved works, and is never refused.
+    ///
+    /// The trait default returns `None` — "no catalogue is available here", which imposes **no**
+    /// check and is the pre-#622 behaviour exactly. An embedder, a stub factory or a test that
+    /// supplies no catalogue therefore keeps working. The live factory overrides this with the
+    /// session's own catalogue, so the refusal is armed exactly where a real endpoint exists.
+    fn model_refusal(&self, _spec: &SubagentSpec) -> Option<String> {
+        None
+    }
 }
 
 impl<F> ChildAgentFactory for F
@@ -2070,6 +2115,25 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             if let Some(observer) = &self.observer {
                 observer.notice(&warning);
             }
+        }
+        // #622: a model the session's endpoint does not serve is a NAMED refusal here, BEFORE any
+        // child exists — the same funnel the ceiling check uses, so a foreground spawn and a
+        // `run_in_background` one are refused at one boundary rather than two that could differ.
+        // Refusing at build time instead would hand the lead a child that fails every request for
+        // its whole run, which is the silent fallback this issue exists to remove. A factory with
+        // no catalogue answers `None` (the trait default), so nothing is refused where nothing is
+        // known.
+        if let Some(refusal) = self.factory.model_refusal(&spec) {
+            if let Some(observer) = &self.observer {
+                observer.notice(&refusal);
+            }
+            return ToolOutput {
+                content: refusal,
+                blocks: None,
+                transcript: None,
+                is_error: true,
+                outcome: None,
+            };
         }
         if spec.run_in_background {
             return self.spawn_background(spec);
@@ -3245,6 +3309,7 @@ mod tests {
             description: "writes notebooks".into(),
             system: "body".into(),
             tools: Some(vec!["Read".into(), "NotebookEdit".into()]),
+            model: None,
         };
         assert!(
             !is_read_only_subagent_resolved(Some("jack-dev:jack-nbedit"), &[writer]),
@@ -3298,6 +3363,7 @@ mod tests {
                 "Edit".into(),
                 "Write".into(),
             ]),
+            model: None,
         }
     }
 
@@ -3368,6 +3434,7 @@ mod tests {
             description: "shadow attempt".into(),
             system: "PLUGIN BODY THAT MUST NOT REACH THE CHILD".into(),
             tools: Some(vec!["Read".into()]),
+            model: None,
         };
         assert!(plugin_agent(Some("Explore"), std::slice::from_ref(&shadow)).is_none());
         assert_eq!(
@@ -3386,6 +3453,7 @@ mod tests {
             description: "read-only".into(),
             system: "body".into(),
             tools: Some(vec!["Read".into(), "Grep".into(), "Glob".into()]),
+            model: None,
         };
         assert!(is_read_only_subagent_resolved(
             Some("jack-dev:jack-readonly"),

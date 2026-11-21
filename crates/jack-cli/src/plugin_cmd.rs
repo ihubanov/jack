@@ -417,12 +417,20 @@ pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
         for agent in agent_files(root) {
             let agent_name = agent.name;
             let name = format!("{plugin}:{agent_name}");
-            out.agents.push((name.clone(), agent.model));
+            // The roster row keeps its existing shape and the raw frontmatter spelling (the
+            // `inherit` sentinel included), so `plugin agents` output does not change.
+            out.agents.push((name.clone(), agent.model.clone()));
+            // #622: `model:` is a standing pin, so it must reach the spawn rather than only
+            // annotate the roster row. The parser renders an omitted `model:` as the sentinel
+            // `inherit`, which means "follow the lead" — carried as `None`, so an unpinned agent
+            // takes today's path exactly and only a real pin changes the route.
+            let model = Some(agent.model).filter(|model| !model.is_empty() && model != "inherit");
             out.agent_defs.push(jack_core::PluginAgent {
                 name,
                 description: agent.description,
                 system: agent.system,
                 tools: agent.tools,
+                model,
             });
         }
         for skill in skill_dirs(root) {
@@ -958,10 +966,51 @@ mod tests {
             "You are **jack-core**.\n\n**You build:** the agent loop."
         );
         assert!(!agent.system.contains("tools:"));
+        // #622: no `model:` in this file, so the payload carries no pin and the child follows the
+        // lead — the roster row's `inherit` sentinel must NOT leak through as a model name.
+        assert_eq!(
+            agent.model, None,
+            "an omitted `model:` means follow the lead"
+        );
         // The roster row still names the same entry (the model defaults to `inherit`).
         assert_eq!(
             plugin_agents(std::slice::from_ref(&root.0)),
             vec![("jack-dev:jack-core".to_string(), "inherit".to_string())]
+        );
+    }
+
+    /// #622: a declared frontmatter `model:` reaches the payload, so the spawn can apply it.
+    ///
+    /// Before this, the loader read `model:` only to annotate the roster row: the value was listed
+    /// and then dropped, so a pinned agent ran on the lead's model. This asserts the payload — the
+    /// object the child factory actually resolves a spawn through — carries the pin.
+    #[test]
+    fn a_declared_model_reaches_the_spawn_payload() {
+        let root = ScratchRoot::new("modelpin");
+        let manifest = format!(
+            "{}/{}",
+            crate::plugin_ident::MANIFEST_DIR,
+            crate::plugin_ident::PLUGIN_FILE
+        );
+        root.write(&manifest, r#"{"name":"translator"}"#);
+        root.write(
+            "agents/translate.md",
+            "---\nname: translate\nmodel: cheap-model\ndescription: translates\n---\nbody\n",
+        );
+        let defs = plugin_agent_definitions(std::slice::from_ref(&root.0));
+        assert_eq!(defs.len(), 1);
+        assert_eq!(
+            defs[0].model.as_deref(),
+            Some("cheap-model"),
+            "the declared pin must reach the payload the factory resolves spawns through"
+        );
+        // The roster row keeps its existing shape and value.
+        assert_eq!(
+            plugin_agents(std::slice::from_ref(&root.0)),
+            vec![(
+                "translator:translate".to_string(),
+                "cheap-model".to_string()
+            )]
         );
     }
 
