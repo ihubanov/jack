@@ -1,11 +1,22 @@
-//! #640: the built-in **reasoning agent** — the code half.
+//! #640: the built-in **reasoning agent** — the code half and the model-call half.
 //!
-//! This module holds the part of the agent that is **code and only code**: the checks a directive
-//! must survive, the removal rule, the precedence order, the matching selection, the cost and
-//! latency bounds, the three prompt strings' structure, the two output parsers, and the counters.
-//! It makes **no model call** and holds **no store handle** — the call/transport half is a separate
-//! slice, and keeping the rules here is what lets every acceptance item on #640 be a unit test that
-//! needs no network.
+//! The module is in two parts, and the split is deliberate.
+//!
+//! **The code half** is everything that is rules: the checks a directive must survive, the removal
+//! rule, the precedence order, the matching selection, the cost and latency bounds, the three
+//! prompt strings' structure, the two output parsers, and the counters. Every acceptance item on
+//! #640 that can be a pure unit test is one, and none of those tests needs a network.
+//!
+//! **The model-call half** ([`consult`]) is the calls themselves: one directive call per selected
+//! lesson in parallel under the domain's latency bound, the short decision call, the join through
+//! [`proposals_in_selection_order`], and the [`ChoiceRecord`] that journals what was spent. It runs
+//! on the **existing** provider seam — the same side-call path the hunch judge and the criteria
+//! deriver use — so it creates no HTTP client and no second transport. Its tests drive a stub
+//! provider rather than a wire.
+//!
+//! Neither half holds a store handle, and **neither is armed at any Jack choice point**: nothing in
+//! the tree calls [`consult`] yet, so with the gate off the run is byte-identical to today and with
+//! it on the function is one an A/B harness can drive.
 //!
 //! ## Built on the #642 substrate, with no second vocabulary
 //!
@@ -28,11 +39,11 @@
 //! Jack domains' **default values**: they fill a [`DomainSpec`] in [`jack_domain_spec`] and no rule
 //! in this module reads them. Nothing here names a domain id or branches on one.
 //!
-//! ## The review items this MR closes — D, L, N
+//! ## The review items the code half closed — D, L, N
 //!
-//! The research track's review of the code half named three items that could not be closed in a
-//! module that makes no call. Each is a contract here, with a test that pins it, so the call half
-//! cannot get the shape wrong by accident:
+//! The research track's review named three items that could not be closed without a caller. Each is
+//! a contract the code half had to state, with a test that pins it, and [`consult`] is now the
+//! caller that relies on all three:
 //!
 //! - **D — proposals in selection order.** [`proposals_in_selection_order`] rebuilds the directive
 //!   list from the answers keyed by lesson id, ordered by [`select`]. The directive calls run
@@ -49,13 +60,18 @@
 //!   two `out-of-budget`) runs are a tie whatever their step counts, because finishing sooner is not
 //!   the same as doing better.
 
+use futures_util::Stream;
 use jack_graph::choice::{
-    Adoptions, Bounds, ChoiceBound, ChoiceOption, CodePick, Decides, Directive, DirectiveVerb,
-    DomainPrompts, DomainSpec, DropCheck, DroppedDirective, LatencyBound, MatchedLesson, Outcome,
-    PickSource, Prefilter, Relation, Removal, TokenBound, Verdict, WhenNoDirective,
+    Adoptions, Bounds, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord, CodePick, Decides,
+    Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck, DroppedDirective, LatencyBound,
+    MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption, Relation, Removal, TokenBound,
+    Verdict, WhenNoDirective,
 };
+use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The environment switch. Default **off**; off must be byte-identical to today (§13).
 pub const ENV_REASONING_AGENT: &str = "JACK_REASONING_AGENT";
@@ -264,14 +280,16 @@ impl Lesson {
         text
     }
 
-    /// The **lesson text** — the de-duplication key (§7.2, tested; review item J).
+    /// The **lesson instruction** — the de-duplication key (§7.2, tested; review item J).
     ///
-    /// Not the whole record: the key is the prose a lesson says (its `when` cue and its `lesson`
-    /// instruction), so the same advice stored twice with different declared kinds still collapses.
-    /// The record adds the kinds, and the kinds are what the key deliberately leaves out.
+    /// The key is the instruction ALONE, which is what the scored run keyed on: two lessons saying
+    /// "avoid retrying the same call" are one lesson even when their `when` cues were written
+    /// differently, because the cue is the retrieval side and the instruction is the advice. Not the
+    /// whole record either: the kinds are left out on purpose, so the same advice stored twice with
+    /// different declared kinds still collapses.
     #[must_use]
     pub fn text_key(&self) -> String {
-        format!("{} {}", self.cue, self.instruction)
+        self.instruction.clone()
     }
 
     /// Whether this lesson is eligible at a choice: **at least one** declared kind must be among the
@@ -320,8 +338,11 @@ pub trait Similarity {
 /// option, the similarity of the option's `match_text` to the lesson's whole record using lesson
 /// vectors built once at load. Token overlap is a cheap deterministic substitute for that number.
 /// The selection **rule** — pre-filter, then per option, then de-duplicate, then cut to four — is
-/// the tested rule and is what the tests below pin. The maze reproduction must run with the tested
-/// similarity, so the call half supplies a [`Similarity`] over real vectors.
+/// the tested rule and is what the tests below pin.
+///
+/// **The maze reproduction must run with the tested similarity**, and nothing here supplies one: a
+/// [`Similarity`] over real vectors is the harness's to provide, and until it does the reproduction
+/// is not faithful. [`TokenOverlap`] is a stand-in for these tests, not for the frozen run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenOverlap;
 
@@ -394,7 +415,7 @@ pub fn prefilter(options: &[ChoiceOption], lessons: &[Lesson]) -> Prefilter {
 ///    directive;
 /// 2. **per option**, take that option's two most similar lessons — which is what keeps the lesson
 ///    about the dangerous option from being crowded out by lessons about cheap ones (v3);
-/// 3. **de-duplicate** by **lesson text**, keeping the **first** occurrence. The quota is spent
+/// 3. **de-duplicate** by **instruction**, keeping the **first** occurrence. The quota is spent
 ///    BEFORE de-duplication (item I): an option takes its top two, and a lesson already seen still
 ///    counts against that two. Walking past a seen lesson to find a new one instead — the first
 ///    version — fills all four slots almost every time, which means more directive calls and a
@@ -673,8 +694,8 @@ pub fn adjudicate(
             });
             continue;
         };
-        // Check 3: a lesson declaring no kind may issue **neither** direction — the rule note 33594
-        // A.2 flags as "do not copy from the observed CLI".
+        // Check 3: a lesson declaring no kind may issue **neither** direction — note 33594 A.2 marks
+        // this as a behaviour of the maze experiment's agent that must not be copied.
         let declared = match directive.verb {
             DirectiveVerb::Prefer => proposal.lesson.prefer.as_deref(),
             DirectiveVerb::Avoid => proposal.lesson.avoid.as_deref(),
@@ -816,11 +837,11 @@ pub fn adjudicate(
 ///
 /// The split exists because the two consumers need different things from one list. The **rewrite**
 /// gets the whole verdict — an AVOID that worked is the lesson the rewrite must be able to keep, and
-/// the observed CLI prints it as "your memories said: AVOID B: ...". The **decision call** gets only
-/// what is still actionable: once the option is gone, re-stating its avoidance is a wasted line that
-/// invites the actuator to reason about what is no longer there. AVOIDs that removed nothing (a PART,
-/// or an option spared because it was the last one) stay shown, because they are then the only signal
-/// left.
+/// the maze experiment's agent prints it as "your memories said: AVOID B: ...". The **decision call**
+/// gets only what is still actionable: once the option is gone, re-stating its avoidance is a wasted
+/// line that invites the actuator to reason about what is no longer there. AVOIDs that removed
+/// nothing (a PART, or an option spared because it was the last one) stay shown, because they are then
+/// the only signal left.
 #[must_use]
 pub fn shown(verdict: &Verdict) -> Vec<&Directive> {
     verdict
@@ -886,9 +907,9 @@ pub enum ParsedDirective {
         label: String,
         /// The reason after the colon.
         reason: String,
-        /// The reply's **first line, verbatim** — not a re-render. The observed CLI shows this string
-        /// to the decision call and the rewrite, so `PREFER B: reason` rebuilt from the fields above
-        /// is close but is not the scored wording (§2.2).
+        /// The reply's **first line, verbatim** — not a re-render. The maze experiment's agent shows
+        /// this string to the decision call and the rewrite, so `PREFER B: reason` rebuilt from the
+        /// fields above is close but is not the scored wording (§2.2).
         raw: String,
     },
     /// Anything else — including an empty reply.
@@ -901,7 +922,8 @@ const END_OF_TEXT_TOKEN: &str = "<|endoftext|>";
 /// Strip the leaked end-of-text token, and the whitespace around it, before either parser sees the
 /// reply (item F).
 ///
-/// The observed CLI does this before parsing, and the leak is not hypothetical: with thinking off
+/// The maze experiment's agent does this before parsing, and the leak is not hypothetical: with
+/// thinking off
 /// the model emits it, typically followed by a newline. Left in, a reply that begins with the token
 /// and a newline parses as "not relevant", and in the decision parser the token's own letters
 /// (`endoftext` -> `e`, `t`, ...) are read as option labels.
@@ -1276,10 +1298,564 @@ impl LessonScope {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The CALL half (#640): the model calls, behind the gate, ending at Verdict + ChoiceRecord.
+// ---------------------------------------------------------------------------------------------
+
+/// What one consultation produced: the verdict the caller acts on, and the record it journals.
+///
+/// The two travel together because they are the same fact seen twice — a verdict with no record is
+/// an unaccounted pick, and a record with no verdict is a trace of a decision nobody took.
+#[derive(Debug, Clone)]
+pub struct Consultation {
+    /// The decision this choice reached.
+    pub verdict: Verdict,
+    /// The journal line for it, carrying the calls and both token counts.
+    pub record: ChoiceRecord,
+    /// The selected lesson ids whose directive call **never answered** — a failed or abandoned
+    /// call, as opposed to one that answered "not relevant".
+    ///
+    /// Carried here rather than on the record because [`ChoiceRecord`] is the merged substrate's
+    /// type and a new field there is a separate change: this MR ends at the agent, and widening the
+    /// journal line is the journal's own decision. Counted rather than dropped, so "call failed" and
+    /// "lesson had nothing to say" can never be read as the same fact.
+    pub unanswered: Vec<String>,
+}
+
+/// The reading of one finished sub-call.
+struct Answer {
+    /// The assistant text, joined across its text blocks exactly as the judge path does.
+    text: String,
+    /// Prompt-side tokens, when the provider reported them.
+    prompt_tokens: u64,
+    /// Output-side tokens, when the provider reported them.
+    output_tokens: u64,
+}
+
+/// Run one non-streaming model call on the **existing** provider seam and read its answer.
+///
+/// This is the same path the criteria deriver and the hunch judge already use: one [`Request`]
+/// through [`Provider::stream`], drained on the calling thread, folded by
+/// [`jack_provider::TurnAssembler`]. No HTTP client is created here and no new transport exists —
+/// the adapter behind the seam owns the wire, the deadline and the retry.
+///
+/// It uses [`Provider::stream_with`] rather than [`Provider::stream`] so the call states its own
+/// thinking mode and temperature ([`CallOptions`], #640): the spec's sub-calls run thinking **off**
+/// regardless of what the session's `JACK_THINKING` says (§9.7), and an adapter that does not
+/// thread the options keeps its old behaviour through the trait's default.
+fn one_call(
+    provider: &dyn Provider,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    options: CallOptions,
+) -> Result<Answer, String> {
+    if model.trim().is_empty() {
+        // An unconfigured model is a configuration fact, not a transient failure: say so rather
+        // than spending a call that cannot be addressed.
+        return Err("no model is configured for the reasoning agent".to_string());
+    }
+    let request = Request {
+        model: model.trim().to_string(),
+        system: Some(system.to_string()),
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: user.to_string(),
+            }],
+            is_meta: false,
+        }],
+        tools: Vec::new(),
+        max_tokens,
+        // The adapters decode SSE only, so a non-streaming request yields no frames and reads as
+        // "the stream ended before a stop reason" — the same reason the deriver asks for the
+        // stream. The answer is still assembled in one place.
+        stream: true,
+        effort: None,
+        logprobs: false,
+        top_logprobs: None,
+        output_format: None,
+    };
+    let mut stream = provider
+        .stream_with(request, options)
+        .map_err(|error| format!("the reasoning sub-call could not start: {error}"))?;
+    let mut assembler = jack_provider::TurnAssembler::new();
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    loop {
+        match std::pin::Pin::new(&mut stream).poll_next(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+            // A mid-stream failure is "no usable answer", not a partial one: a directive parsed from
+            // half a turn could name a label the model never finished writing.
+            std::task::Poll::Ready(Some(Err(error))) => {
+                return Err(format!("the call failed mid-stream: {error}"))
+            }
+            std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
+        }
+    }
+    let turn = assembler.finish();
+    let text: String = turn
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (prompt_tokens, output_tokens) = turn
+        .usage
+        .map_or((0, 0), |usage| {
+            (
+                u64::from(usage.input_tokens),
+                u64::from(usage.output_tokens),
+            )
+        });
+    Ok(Answer {
+        text,
+        prompt_tokens,
+        output_tokens,
+    })
+}
+
+/// The user message a **directive** call sees: the option descriptions and ONE lesson (§9.1).
+///
+/// Only those two things. No task state, no history, no map — that is the cost argument (§8) and
+/// also what keeps the answer attributable to the one memory it was given.
+fn directive_user_text(choice: &Choice, lesson: &Lesson) -> String {
+    let mut text = String::from("options:\n");
+    for option in &choice.options {
+        text.push_str(&option.description);
+        text.push('\n');
+    }
+    text.push_str("\nmemory:\n");
+    text.push_str("when: ");
+    text.push_str(&lesson.cue);
+    text.push('\n');
+    text.push_str("lesson: ");
+    text.push_str(&lesson.instruction);
+    text.push('\n');
+    text
+}
+
+/// The user message a **decision** call sees: the code-known state, the remaining options and the
+/// standing directives (§9.2).
+///
+/// The directives are rendered from [`Directive::raw`] — the model's own first line, verbatim —
+/// because that is the wording the scored run was shown, and a re-render from the parsed fields is
+/// close but is not the same string (§2.2).
+fn decision_user_text(choice: &Choice, remaining: &[String], standing: &[&Directive]) -> String {
+    let mut text = String::from("state: ");
+    text.push_str(&choice.goal.summary);
+    text.push('\n');
+    if !choice.known.is_empty() {
+        text.push_str("known:\n");
+        for fact in &choice.known {
+            text.push_str("- ");
+            text.push_str(fact);
+            text.push('\n');
+        }
+    }
+    text.push_str("options:\n");
+    for label in remaining {
+        match choice.option(label) {
+            Some(option) => text.push_str(&option.description),
+            // Unreachable for a validated choice; stated rather than skipped so a malformed choice
+            // cannot silently shrink the list the model is asked to choose from.
+            None => text.push_str(label),
+        }
+        text.push('\n');
+    }
+    text.push_str("instructions:\n");
+    if standing.is_empty() {
+        // Not an omission: the tested control arm was exactly this call with `(none)` as the
+        // instructions (§8.1 / N1), so "no directive" must be a state the call can see.
+        text.push_str("(none)\n");
+    } else {
+        for directive in standing {
+            text.push_str("- ");
+            text.push_str(&directive.raw);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The remaining options after the code half removed what a standing AVOID took (§7.4.3).
+fn remaining_labels(choice: &Choice, verdict: &Verdict) -> Vec<String> {
+    choice
+        .options
+        .iter()
+        .filter(|option| !verdict.removed.iter().any(|r| r.label == option.label))
+        .map(|option| option.label.clone())
+        .collect()
+}
+
+/// Milliseconds since the Unix epoch, for the record's `ts`.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// The options as the record stores them (§10.1: label, kind, description, match_text).
+fn recorded_options(choice: &Choice) -> Vec<RecordedOption> {
+    choice
+        .options
+        .iter()
+        .map(|option| RecordedOption {
+            label: option.label.clone(),
+            kind: option.kind.clone(),
+            description: option.description.clone(),
+            match_text: option.match_text.clone(),
+        })
+        .collect()
+}
+
+/// The journal line for one choice, built once so no arm of [`consult`] can omit a field.
+///
+/// Every arm of the call half ends here — the abstain, the hand-back, the forced step, the overrun
+/// and the ordinary finish — which is what keeps the record's shape identical across them. An arm
+/// that assembled its own literal could silently drop `calls` or a token count, and the trace would
+/// then report a choice as free when it was not.
+fn build_record(
+    seq: u64,
+    choice: &Choice,
+    prefilter: Prefilter,
+    matched: &[MatchedLesson],
+    verdict: &Verdict,
+    calls: Calls,
+    prompt_tokens: u64,
+    output_tokens: u64,
+) -> ChoiceRecord {
+    ChoiceRecord {
+        seq,
+        ts: now_ms(),
+        domain: choice.domain.id.clone(),
+        goal_id: choice.goal.id.clone(),
+        // `None` is the substrate's own "no pointer was live" case (§6.3): this half is handed the
+        // lesson set by its caller and is deliberately not the thing that owns the generation
+        // pointer, so writing a number here would be a claim it cannot make.
+        generation: None,
+        options: recorded_options(choice),
+        completing: choice.completing.clone(),
+        prefilter,
+        matched: matched.to_vec(),
+        directives: verdict.directives.clone(),
+        dropped: verdict.dropped.clone(),
+        removed: verdict.removed.clone(),
+        pick: verdict.pick.clone(),
+        source: verdict.source,
+        fell_back: verdict.fell_back,
+        abstained: verdict.abstained,
+        abstain_reason: verdict.abstain_reason.clone(),
+        calls,
+        prompt_tokens,
+        output_tokens,
+    }
+}
+
+/// The reasoning agent's whole contribution to **one choice**: match, call, join, decide, record.
+///
+/// This is the end of the half: it takes a [`Choice`] and the loaded lesson set, and returns a
+/// [`Verdict`] plus the [`ChoiceRecord`] to journal. It is **not armed at any Jack choice point** —
+/// nothing in the tree calls it yet, so with the gate off the run is byte-identical to today (§13);
+/// with the gate on it is a function an A/B harness can drive.
+///
+/// Returns `None` when [`ReasoningSettings::is_on`] is false. That is the whole off path: no match,
+/// no call, no record, and the caller takes today's path exactly as before.
+///
+/// The order is the spec's, and each step's failure has its own answer:
+///
+/// 1. **pre-filter** (§7.2) — no lesson whose kind is on the table means no call at all;
+/// 2. **matching** — a similarity that cannot rank makes the choice **abstain with its reason**
+///    (item L), never rank a zero;
+/// 3. **directive calls**, one per selected lesson, **in parallel** against one deadline, joined by
+///    [`proposals_in_selection_order`] so the directive list follows selection order rather than
+///    whichever call finished first (item D);
+/// 4. **adjudication** — the code half, unchanged: checks, removals, code picks;
+/// 5. **the decision call**, when the domain says a call picks and there is something left to pick;
+/// 6. **the record**, carrying `Calls` and **both** token counts.
+///
+/// **The latency bound is enforced on the join, and the transport's own deadline is what interrupts
+/// a single hung call.** The directive calls are detached OS threads so the join can give up on
+/// time; a thread that never reports is abandoned rather than joined, exactly as
+/// [`crate::agent`]'s judge path documents (#593) — a bound that could not be enforced without
+/// bringing back an unbounded `join` is not a bound.
+#[must_use]
+pub fn consult(
+    seq: u64,
+    choice: &Choice,
+    lessons: &[Lesson],
+    provider: &Arc<dyn Provider>,
+    model: &str,
+    similarity: &dyn Similarity,
+    settings: ReasoningSettings,
+) -> Option<Consultation> {
+    if !settings.is_on() {
+        return None;
+    }
+    let domain = &choice.domain;
+    let started = Instant::now();
+
+    // --- 1. the pre-filter (§7.2): zero cost when no lesson's kind is on the table.
+    let prefilter_outcome = prefilter(&choice.options, lessons);
+
+    // --- 2. the matching (§7.2). A ranking that cannot be computed abstains with its reason.
+    let matched = if prefilter_outcome.passed {
+        match select(domain, &choice.options, lessons, similarity) {
+            Ok(matched) => matched,
+            Err(reason) => {
+                let verdict = abstain(&format!("the lessons could not be ranked: {reason}"));
+                let record = build_record(
+                    seq,
+                    choice,
+                    prefilter_outcome,
+                    &[],
+                    &verdict,
+                    Calls::default(),
+                    0,
+                    0,
+                );
+                return Some(Consultation {
+                    verdict,
+                    record,
+                    unanswered: Vec::new(),
+                });
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // A choice with nothing to choose between is not consulted (§7.4.5), and neither is one where
+    // code has already proved a completion (§7.4.1). Both still produce a record: the forced step
+    // reaches the rewrite's input (§9.3 / A.10), and it spent nothing.
+    if !consults(&choice.options, choice.completing.as_deref()) {
+        let verdict = adjudicate(&choice.options, &[], choice.completing.as_deref());
+        let record = build_record(
+            seq,
+            choice,
+            prefilter_outcome,
+            &matched,
+            &verdict,
+            Calls::default(),
+            0,
+            0,
+        );
+        return Some(Consultation {
+            verdict,
+            record,
+            unanswered: Vec::new(),
+        });
+    }
+
+    let mut calls = Calls::default();
+    let mut prompt_tokens = 0u64;
+    let mut output_tokens = 0u64;
+
+    // --- 3. the directive calls: one per selected lesson, in PARALLEL under one deadline (§8.1).
+    //
+    // Detached threads rather than `thread::scope`: scope joins every worker before it returns, so
+    // a deadline inside it could not abandon a call that never answers. The provider is held behind
+    // an `Arc`, which is how the core already holds it, so a worker can own its handle.
+    let mut answers: Vec<(String, ParsedDirective)> = Vec::new();
+    if !matched.is_empty() {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Result<Answer, String>)>();
+        let mut spawned: u32 = 0;
+        for record in &matched {
+            let Some(lesson) = lessons.iter().find(|l| l.id == record.lesson_id).cloned() else {
+                continue;
+            };
+            let sender = tx.clone();
+            let provider = Arc::clone(provider);
+            let model = model.to_string();
+            let system = domain.prompts.directive.clone();
+            let user = directive_user_text(choice, &lesson);
+            let cap = domain.bounds.tokens.directive;
+            let lesson_id = lesson.id.clone();
+            let options = CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS);
+            let worker = std::thread::Builder::new()
+                .name("jack-reasoning-directive".to_string())
+                .spawn(move || {
+                    let outcome = one_call(
+                        provider.as_ref(),
+                        &model,
+                        &system,
+                        &user,
+                        cap,
+                        options,
+                    );
+                    let _ = sender.send((lesson_id, outcome));
+                });
+            if worker.is_ok() {
+                spawned += 1;
+                // The call is **spent** at dispatch, not at answer (§8.1): a request that was made
+                // and then failed or timed out still cost the provider a request, and a record that
+                // counted only answers would report an overrun as a free choice.
+                calls.directive += 1;
+            }
+            // A thread that could not spawn is an unanswered lesson, not a silent zero: it sends
+            // nothing, so `proposals_in_selection_order` reports it among the unanswered ids. It
+            // also spends nothing, because no request was ever made.
+        }
+        drop(tx);
+
+        let budget = match domain.bounds.latency {
+            LatencyBound::Budget { directive_ms, .. } => Some(Duration::from_millis(directive_ms)),
+            LatencyBound::None => None,
+        };
+        let join_start = Instant::now();
+        let mut outstanding = spawned;
+        while outstanding > 0 {
+            let received = match budget {
+                Some(budget) => match budget.checked_sub(join_start.elapsed()) {
+                    Some(remaining) if !remaining.is_zero() => rx.recv_timeout(remaining).ok(),
+                    // The deadline is spent: stop collecting. Whatever never reported is
+                    // unanswered.
+                    _ => None,
+                },
+                // No bound declared: wait for each call without a deadline.
+                None => rx.recv().ok(),
+            };
+            let Some((lesson_id, outcome)) = received else {
+                break;
+            };
+            match outcome {
+                Ok(answer) => {
+                    prompt_tokens += answer.prompt_tokens;
+                    output_tokens += answer.output_tokens;
+                    answers.push((lesson_id, parse_directive(&answer.text)));
+                }
+                // A call that FAILED produced no answer, so its lesson is reported in `unanswered`
+                // (it sends nothing to the join) while its call stays spent above. That is what
+                // keeps "the call failed" and "the lesson had nothing to say" counted apart.
+                Err(_) => {}
+            }
+            outstanding -= 1;
+        }
+    }
+
+    // --- 4. the join and the code half. The directive list follows SELECTION order, not the order
+    // the calls happened to finish in (item D).
+    let (proposals, unanswered) = match proposals_in_selection_order(lessons, &matched, &answers) {
+        Ok(joined) => joined,
+        Err(reason) => {
+            let verdict = abstain(&reason);
+            let record = build_record(
+                seq,
+                choice,
+                prefilter_outcome,
+                &matched,
+                &verdict,
+                calls,
+                prompt_tokens,
+                output_tokens,
+            );
+            return Some(Consultation {
+                verdict,
+                record,
+                // The join itself failed, so no proposal can be attributed to a lesson: every
+                // selected id is reported as unanswered rather than silently dropped.
+                unanswered: matched
+                    .iter()
+                    .map(|matched| matched.lesson_id.clone())
+                    .collect(),
+            });
+        }
+    };
+
+    let mut verdict = adjudicate(&choice.options, &proposals, choice.completing.as_deref());
+
+    // --- 5. the decision call (§9.2): the short thinking-off call makes the pick.
+    //
+    // It runs only when the domain arms it, no code rule already picked, and either something
+    // stands or the domain says to ask anyway with `(none)` (§8.1, N1).
+    let code_picked = verdict.pick.is_some();
+    let standing = shown(&verdict);
+    let asks_without_directive = domain.when_no_directive == WhenNoDirective::DecisionCall;
+    let should_ask = domain.decides == Decides::DecisionCall
+        && !code_picked
+        && (!standing.is_empty() || asks_without_directive);
+    if should_ask {
+        let remaining = remaining_labels(choice, &verdict);
+        if !remaining.is_empty() {
+            let user = decision_user_text(choice, &remaining, &standing);
+            let answer = one_call(
+                provider.as_ref(),
+                model,
+                &domain.prompts.decision,
+                &user,
+                domain.bounds.tokens.decision,
+                CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS),
+            );
+            calls.decision += 1;
+            // A failed decision call still lets the choice proceed: an invalid or missing label
+            // takes the first remaining option, which is the same definite fallback the parser
+            // applies to a reply with no usable label (§9.2 / A.6).
+            let reply = answer.as_ref().map(|answer| answer.text.as_str()).unwrap_or("");
+            if let Some(answer) = &answer {
+                prompt_tokens += answer.prompt_tokens;
+                output_tokens += answer.output_tokens;
+            }
+            if let Some((label, fell_back)) = parse_decision(reply, &remaining) {
+                verdict.pick = Some(label);
+                verdict.source = Some(PickSource::DecisionCall);
+                verdict.fell_back = fell_back;
+            }
+        }
+    }
+
+    // --- 6. the overrun check (§8.3): a choice that spent its budget abstains, naming the
+    // overrun, so the abstain *share* can be read against the A/B's validity gate (M6).
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let LatencyBound::Budget { choice_ms, .. } = domain.bounds.latency {
+        if overran(choice_ms, elapsed_ms) {
+            let verdict = abstain(&format!(
+                "the choice overran its {choice_ms} ms budget after {elapsed_ms} ms"
+            ));
+            let record = build_record(
+                seq,
+                choice,
+                prefilter_outcome,
+                &matched,
+                &verdict,
+                calls,
+                prompt_tokens,
+                output_tokens,
+            );
+            return Some(Consultation {
+                verdict,
+                record,
+                unanswered,
+            });
+        }
+    }
+
+    let record = build_record(
+        seq,
+        choice,
+        prefilter_outcome,
+        &matched,
+        &verdict,
+        calls,
+        prompt_tokens,
+        output_tokens,
+    );
+    Some(Consultation {
+        verdict,
+        record,
+        unanswered,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jack_graph::choice::Relation;
+    use crate::MutexExt;
+    use jack_graph::choice::{ChoiceGoal, Relation};
+    use jack_provider::{Event, EventStream, ProviderError, Quirks, StopReason};
+    use std::sync::Mutex;
 
     fn option(label: &str, kind: &str, relation: Relation) -> ChoiceOption {
         ChoiceOption {
@@ -1537,8 +2113,9 @@ mod tests {
         );
     }
 
-    /// §7.3.3 (A.2, "do not copy from the observed CLI"): a lesson declaring no kind may issue
-    /// neither a PREFER nor an AVOID.
+    /// §7.3.3 (A.2): the maze experiment's agent refuses both directions, and v1 must not copy that
+    /// behaviour for a lesson declaring no kind — a lesson declaring no kind may issue neither a
+    /// PREFER nor an AVOID.
     #[test]
     fn undeclared_kind_issues_nothing() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
@@ -1925,10 +2502,11 @@ mod tests {
         );
     }
 
-    /// Items J: the de-duplication key is the **lesson text** (cue + instruction), not the whole
-    /// record. Two lessons saying the same thing with different declared kinds are one lesson.
+    /// Item J: the de-duplication key is the **instruction alone** — what the scored run keyed on —
+    /// not the whole record and not the cue. Two lessons giving the same advice collapsed even when
+    /// their `when` cues were worded differently and their declared kinds differ.
     #[test]
-    fn dedup_key_is_the_lesson_text_not_the_kinds() {
+    fn dedup_key_is_the_instruction_not_the_cue_or_the_kinds() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
         let lessons = vec![
             Lesson {
@@ -1941,7 +2519,9 @@ mod tests {
             },
             Lesson {
                 id: "same-advice-prefer".into(),
-                cue: "after a repetition loop".into(),
+                // A DIFFERENT cue on purpose: the key is the instruction, so a reworded `when`
+                // must not keep the same advice alive as a second, separate lesson.
+                cue: "when the same call keeps looping".into(),
                 instruction: "avoid retrying the same call".into(),
                 prefer: Some("narrow".into()),
                 avoid: None,
@@ -2367,7 +2947,8 @@ mod tests {
     }
 
     /// The review's carry-over from !1650: the RAW first line is kept **verbatim** — not trimmed and
-    /// not re-rendered from the parsed fields, because the observed CLI shows that string on.
+    /// not re-rendered from the parsed fields, because the maze experiment's agent shows that string
+    /// on.
     #[test]
     fn raw_directive_line_is_kept_verbatim() {
         let reply = "  AVOID A: it loops forever  \nsecond line ignored";
@@ -2638,5 +3219,362 @@ mod tests {
                 "the raw line survives the drop, so the trace can show what was refused"
             );
         }
+    }
+
+    // --- the call half, driven through a stub provider ---------------------------------------
+    //
+    // The half makes real threads and real joins, so its tests drive the SAME seam the judge path
+    // does rather than reaching for a network or a second transport: one `Provider` implementation
+    // answering from a route table.
+
+    /// A provider that answers each side call from a route table keyed by a marker in the user text.
+    ///
+    /// Routing by what the call **asks** — a lesson's instruction for a directive call, `state:`
+    /// for the decision call — keeps every assertion a property of the request rather than of the
+    /// race: the directive calls run in parallel, so a stub answering in dispatch order would make
+    /// the expectations depend on thread scheduling.
+    struct SideProvider {
+        routes: Vec<(&'static str, Result<&'static str, &'static str>)>,
+        usage: Option<(u32, u32)>,
+        seen: Mutex<Vec<(String, u32, CallOptions)>>,
+    }
+
+    impl SideProvider {
+        fn new(routes: Vec<(&'static str, Result<&'static str, &'static str>)>) -> Self {
+            Self {
+                routes,
+                usage: None,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Report token usage on every answering call.
+        fn reporting_usage(mut self, input: u32, output: u32) -> Self {
+            self.usage = Some((input, output));
+            self
+        }
+
+        /// Every call received, as `(user text, output cap, options)`.
+        fn calls(&self) -> Vec<(String, u32, CallOptions)> {
+            self.seen.lock_ok().clone()
+        }
+
+        fn answer(
+            &self,
+            request: &Request,
+            options: CallOptions,
+        ) -> Result<EventStream, ProviderError> {
+            let user = request
+                .messages
+                .first()
+                .and_then(|message| message.content.first())
+                .and_then(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.seen
+                .lock_ok()
+                .push((user.clone(), request.max_tokens, options));
+            let route = self
+                .routes
+                .iter()
+                .find(|(marker, _)| user.contains(marker))
+                .map(|(_, answer)| *answer)
+                .unwrap_or(Err("no route was scripted for this call"));
+            match route {
+                Ok(reply) => {
+                    let mut frames = vec![Ok(Event::TextDelta {
+                        text: reply.to_string(),
+                    })];
+                    if let Some((input_tokens, output_tokens)) = self.usage {
+                        frames.push(Ok(Event::Usage {
+                            input_tokens,
+                            output_tokens,
+                            reasoning_tokens: 0,
+                        }));
+                    }
+                    frames.push(Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }));
+                    let stream: EventStream = Box::pin(futures_util::stream::iter(frames));
+                    Ok(stream)
+                }
+                // A setup failure, which `one_call` reports as the call not starting.
+                Err(reason) => Err(ProviderError::Transport(reason.to_string())),
+            }
+        }
+    }
+
+    impl Provider for SideProvider {
+        fn name(&self) -> &str {
+            "side-stub"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            self.answer(&request, CallOptions::NONE)
+        }
+
+        fn stream_with(
+            &self,
+            request: Request,
+            options: CallOptions,
+        ) -> Result<EventStream, ProviderError> {
+            self.answer(&request, options)
+        }
+    }
+
+    /// A lesson with its own instruction, so a route can target this call and no other.
+    fn lesson_saying(
+        id: &str,
+        instruction: &str,
+        prefer: Option<&str>,
+        avoid: Option<&str>,
+    ) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "choosing between running the check and editing more".into(),
+            instruction: instruction.into(),
+            prefer: prefer.map(Into::into),
+            avoid: avoid.map(Into::into),
+            stored_rank: 0,
+        }
+    }
+
+    fn choice_of(options: Vec<ChoiceOption>) -> Choice {
+        Choice {
+            domain: test_domain(),
+            goal: ChoiceGoal {
+                id: "goal".into(),
+                summary: "the acceptance criteria".into(),
+            },
+            known: Vec::new(),
+            options,
+            completing: None,
+        }
+    }
+
+    fn on() -> ReasoningSettings {
+        ReasoningSettings {
+            gate: true,
+            parts: false,
+        }
+    }
+
+    /// Drive [`consult`] through the seam, keeping the concrete handle so a test can inspect what
+    /// the provider was actually asked.
+    ///
+    /// `consult` takes `&Arc<dyn Provider>`; a `&Arc<SideProvider>` does not coerce to that, so the
+    /// unsizing happens once here rather than at eight call sites.
+    fn ask(
+        seq: u64,
+        provider: &Arc<SideProvider>,
+        choice: &Choice,
+        lessons: &[Lesson],
+        settings: ReasoningSettings,
+    ) -> Option<Consultation> {
+        let seam: Arc<dyn Provider> = Arc::clone(provider);
+        consult(seq, choice, lessons, &seam, "m", &TokenOverlap, settings)
+    }
+
+    /// The gate is the whole off path: off means no call, no record, nothing to journal.
+    #[test]
+    fn the_gate_off_makes_no_call_and_returns_no_consultation() {
+        let provider = Arc::new(SideProvider::new(vec![("memory:", Ok("PREFER A: it loops"))]));
+        let lessons = vec![lesson_saying("l1", "avoid retrying", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consulted = ask(0, &provider, &choice, &lessons, ReasoningSettings::default());
+        assert!(consulted.is_none(), "off must produce nothing at all");
+        assert!(
+            provider.calls().is_empty(),
+            "off must spend no model call, which is the load-bearing property"
+        );
+    }
+
+    /// No lesson whose kind is on the table is the zero-cost case: a record, and no call.
+    #[test]
+    fn a_choice_with_no_eligible_lesson_makes_no_call() {
+        let provider = Arc::new(SideProvider::new(vec![]));
+        // Its declared kind (`stop`) is not among the options' kinds.
+        let lessons = vec![lesson_saying("l1", "stop early", Some("stop"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(7, &provider, &choice, &lessons, on())
+            .expect("the gate is on, so a record is produced");
+        assert!(
+            provider.calls().is_empty(),
+            "the pre-filter must short-circuit BEFORE any call (A.3)"
+        );
+        assert!(!consultation.record.prefilter.passed);
+        assert_eq!(consultation.record.calls, Calls::default());
+        assert_eq!(consultation.record.seq, 7);
+    }
+
+    /// A single option is no choice: recorded, and it spends nothing.
+    #[test]
+    fn a_forced_step_is_recorded_and_spends_nothing() {
+        let provider = Arc::new(SideProvider::new(vec![]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on())
+            .expect("a record is still produced");
+        assert!(provider.calls().is_empty(), "a forced step spends nothing");
+        assert_eq!(consultation.verdict.pick.as_deref(), Some("A"));
+        assert_eq!(consultation.record.calls.total(), 0);
+        assert_eq!(consultation.verdict.removed.len(), 0);
+    }
+
+    /// The whole path: one directive call, then the short decision call, then the record.
+    #[test]
+    fn the_decision_call_makes_the_pick_and_the_record_carries_both_halves() {
+        let provider = Arc::new(
+            SideProvider::new(vec![
+                ("retry later", Ok("PREFER A: it loops")),
+                ("state:", Ok("B")),
+            ])
+            .reporting_usage(900, 7),
+        );
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(3, &provider, &choice, &lessons, on())
+            .expect("the gate is on");
+
+        let verdict = &consultation.verdict;
+        assert_eq!(verdict.directives.len(), 1, "the checked directive stands");
+        assert_eq!(verdict.directives[0].label, "A");
+        assert_eq!(verdict.pick.as_deref(), Some("B"), "the model's label is taken");
+        assert_eq!(verdict.source, Some(PickSource::DecisionCall));
+        assert!(!verdict.fell_back, "a real model label is not a fallback");
+        assert!(!verdict.abstained);
+
+        let record = &consultation.record;
+        assert_eq!(record.calls, Calls { directive: 1, decision: 1 });
+        // Both directions, and the decision call reports too: the total is the sum over calls.
+        assert_eq!(record.prompt_tokens, 1_800);
+        assert_eq!(record.output_tokens, 14);
+        assert!(consultation.unanswered.is_empty());
+
+        // The wire knobs are the spec's, not the session's: thinking off, 0.3, and the caps.
+        let calls = provider.calls();
+        let directive = calls
+            .iter()
+            .find(|(user, _, _)| user.contains("retry later"))
+            .expect("the directive call was made");
+        assert_eq!(directive.1, JACK_DIRECTIVE_MAX_TOKENS);
+        assert_eq!(directive.2, CallOptions::side("disabled", DIRECTIVE_TEMPERATURE_TENTHS));
+        let decision = calls
+            .iter()
+            .find(|(user, _, _)| user.starts_with("state:"))
+            .expect("the decision call was made");
+        assert_eq!(decision.1, JACK_DECISION_MAX_TOKENS);
+        assert_eq!(decision.2, CallOptions::side("disabled", DECISION_TEMPERATURE_TENTHS));
+    }
+
+    /// A reply with no usable label still produces a pick — flagged as the fallback (§9.2 / A.6).
+    #[test]
+    fn a_fallback_pick_is_recorded_as_one() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            // Deliberately free of any A–F letter: a reply that merely *contained* a label would be
+            // a model pick, and this test is about the fallback.
+            ("state:", Ok("???")),
+        ]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on())
+            .expect("the gate is on");
+        assert_eq!(
+            consultation.verdict.pick.as_deref(),
+            Some("A"),
+            "an unusable reply takes the first remaining option"
+        );
+        assert!(
+            consultation.verdict.fell_back,
+            "the flag is what keeps a parser failure from reading as agreement"
+        );
+        assert!(consultation.record.fell_back);
+    }
+
+    /// An answered `not relevant` is a spent call with nothing to say — never "unanswered".
+    #[test]
+    fn a_not_relevant_answer_is_a_spent_call_and_not_unanswered() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("this lesson does not apply")),
+        ]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on())
+            .expect("the gate is on");
+        assert_eq!(consultation.record.calls.directive, 1, "the call was spent");
+        assert!(consultation.verdict.directives.is_empty());
+        assert!(
+            consultation.verdict.dropped.is_empty(),
+            "declining is not a refused directive"
+        );
+        assert!(
+            consultation.unanswered.is_empty(),
+            "the lesson ANSWERED; it simply had nothing to say"
+        );
+    }
+
+    /// A call that failed is spent but unanswered — the two absences counted apart.
+    #[test]
+    fn a_failed_call_is_spent_and_unanswered() {
+        let provider = Arc::new(SideProvider::new(vec![(
+            "retry later",
+            Err("the transport refused"),
+        )]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        let consultation = ask(0, &provider, &choice, &lessons, on())
+            .expect("the gate is on");
+        assert_eq!(
+            consultation.record.calls.directive, 1,
+            "a dispatched call is spent even when it fails"
+        );
+        assert_eq!(
+            consultation.unanswered,
+            vec!["l1".to_string()],
+            "the lesson never answered, which is a different fact from `not relevant`"
+        );
+        assert_eq!(
+            consultation.record.prompt_tokens, 0,
+            "a call that produced no answer billed no tokens"
+        );
+    }
+
+    /// The overrun abstains, names the overrun, and still journals what it spent (§8.3).
+    #[test]
+    fn an_overrun_abstains_with_its_reason_and_journals_the_cost() {
+        let provider = Arc::new(SideProvider::new(vec![("retry later", Ok("PREFER A: it loops"))]));
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let mut choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+        // A zero budget is overrun by any elapsed time, so the arm is reached deterministically.
+        choice.domain.bounds.latency = LatencyBound::Budget {
+            choice_ms: 0,
+            directive_ms: 8_000,
+            decision_ms: 8_000,
+        };
+        let consultation = ask(0, &provider, &choice, &lessons, on())
+            .expect("the gate is on");
+        assert!(consultation.verdict.abstained, "an overrun abstains");
+        let reason = consultation
+            .verdict
+            .abstain_reason
+            .as_deref()
+            .expect("the reason is named, not inferred");
+        assert!(
+            reason.contains("overran"),
+            "the reason must name the overrun so the abstain share is attributable; got {reason:?}"
+        );
+        assert!(consultation.verdict.pick.is_none(), "an abstention picks nothing");
+        assert!(consultation.record.abstained);
+        assert_eq!(
+            consultation.record.calls.directive, 1,
+            "the record keeps the cost the overrun already paid"
+        );
     }
 }

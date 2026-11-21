@@ -200,6 +200,53 @@ use std::pin::Pin;
 /// how the turn really ended.
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<Event, ProviderError>> + Send>>;
 
+/// Per-call wire knobs a **side call** states for itself, which a normal turn must not inherit
+/// (#640, the reasoning agent's call half).
+///
+/// The agent's directive and decision calls run **thinking off** at a fixed temperature (spec
+/// `dynmem/reasoning-agent.md` §9.1/§9.2), while the session's own turn carries whatever
+/// `JACK_THINKING` resolved to. Neither knob lives on [`Request`]: `thinking` was deliberately kept
+/// off the neutral model (#597 — it is a gateway knob resolved at encode time), and a temperature
+/// field would rewrite every request literal in the tree for a value almost no caller sets.
+///
+/// So they travel **beside** the request. [`Self::NONE`] is byte-for-byte the old behaviour, and
+/// [`Provider::stream_with`] defaults to ignoring the options entirely, which is what keeps every
+/// existing caller unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallOptions {
+    /// The `thinking` mode for THIS call (`disabled` / `adaptive` / `enabled`), or `None` to omit
+    /// the field. Deliberately not the session's setting: a side call states its own.
+    pub thinking: Option<&'static str>,
+    /// The sampling temperature in **tenths** (`3` = `0.3`), or `None` to omit the field. Tenths
+    /// rather than `f32` for the same reason the agent's constants are held that way: comparable,
+    /// hashable and assertable without a float-equality lint.
+    pub temperature_tenths: Option<u32>,
+}
+
+impl CallOptions {
+    /// No overrides — the wire is exactly what it would have been without this type.
+    pub const NONE: Self = Self {
+        thinking: None,
+        temperature_tenths: None,
+    };
+
+    /// A side call that runs at `temperature_tenths` with `thinking` set explicitly.
+    #[must_use]
+    pub const fn side(thinking: &'static str, temperature_tenths: u32) -> Self {
+        Self {
+            thinking: Some(thinking),
+            temperature_tenths: Some(temperature_tenths),
+        }
+    }
+
+    /// The temperature as the decimal a wire writes, or `None`.
+    #[must_use]
+    pub fn temperature(self) -> Option<f64> {
+        self.temperature_tenths
+            .map(|tenths| f64::from(tenths) / 10.0)
+    }
+}
+
 /// The seam every wire format is normalized behind (plan §5).
 ///
 /// Object-safe: the core holds an `Arc<dyn Provider>` / `Box<dyn Provider>` and calls
@@ -239,6 +286,24 @@ pub trait Provider: Send + Sync {
         &self,
         request: Request,
         _attempt: u32,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream(request)
+    }
+
+    /// Start one turn with **per-call** wire knobs ([`CallOptions`], #640).
+    ///
+    /// The reasoning agent's side calls state their own thinking mode and temperature, which must
+    /// not be the session's. The default ignores `_options` and forwards to [`Self::stream`], so
+    /// every existing adapter and stub is unchanged; the live adapters override it to carry the
+    /// knobs into their encoder.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stream`].
+    fn stream_with(
+        &self,
+        request: Request,
+        _options: CallOptions,
     ) -> Result<EventStream, ProviderError> {
         self.stream(request)
     }
