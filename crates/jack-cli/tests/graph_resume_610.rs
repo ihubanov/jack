@@ -206,12 +206,12 @@ fn spawn_print(home: &Path, base_url: &str, args: &[&str]) -> Child {
         .env("JACK_BASE_URL", base_url)
         // #445: these scripted stubs have no judge; the gate's default-on would fail closed here.
         .env("JACK_VERIFY_GATE", "0")
-        // #652: keep the #612 worker pool out of this fixture. `pool_workers()` returns the width
-        // CAP, and `run_graph_pool` returns before touching the pool when that is `<= 1`, so this
-        // disables the pool rather than shrinking it — it does NOT just run one worker. Without it
-        // a ready subtask left `in_progress` by the killed process 1 may be claimed and issue its
-        // own sub-agent model call, which is extra traffic this test does not mean to assert on.
-        .env("JACK_GRAPH_MAX_WORKERS", "1")
+        // #652: the #612 worker pool is deliberately NOT pinned off here. Pinning its width to one
+        // would disable the pool rather than shrink it, which is exactly the path this test now has
+        // to tolerate: a ready subtask left `in_progress` by the killed process 1 can be claimed and
+        // issue its own sub-agent model call before the lead's. The lead is found by the prompt this
+        // test typed, so that traffic is absorbed — and keeping it is the point, because it is what
+        // failed on `main` (job 265741).
         .env("JACK_CONFIG_DIR", home)
         .env("HOME", home)
         .current_dir(home)
@@ -238,7 +238,12 @@ fn journalled_subtasks(path: &Path) -> Option<Vec<String>> {
         graph
             .nodes()
             .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
-            .map(|node| node.fields["content"].as_str().unwrap_or_default().to_owned())
+            .map(|node| {
+                node.fields["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect(),
     )
 }
