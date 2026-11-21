@@ -525,10 +525,7 @@ pub fn proposals_in_selection_order(
     // the check has to see the answers, not the joins.
     let mut seen_answer: Vec<&String> = Vec::new();
     for (lesson_id, _) in answers {
-        if seen_answer
-            .iter()
-            .any(|earlier| *earlier == lesson_id)
-        {
+        if seen_answer.iter().any(|earlier| *earlier == lesson_id) {
             return Err(format!(
                 "two answers for lesson {lesson_id}, which one call cannot produce"
             ));
@@ -2125,7 +2122,11 @@ mod tests {
                     _query: &str,
                     lessons: &[Lesson],
                 ) -> Result<Vec<(usize, f32)>, String> {
-                    Ok(lessons.iter().enumerate().map(|(i, _)| (i, self.0)).collect())
+                    Ok(lessons
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| (i, self.0))
+                        .collect())
                 }
             }
             let options = vec![alternative("A", "retry")];
