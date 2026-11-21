@@ -525,7 +525,7 @@ pub fn proposals_in_selection_order(
     // the check has to see the answers, not the joins.
     let mut seen_answer: Vec<&String> = Vec::new();
     for (lesson_id, _) in answers {
-        if seen_answer.iter().any(|earlier| *earlier == lesson_id) {
+        if seen_answer.contains(&lesson_id) {
             return Err(format!(
                 "two answers for lesson {lesson_id}, which one call cannot produce"
             ));
