@@ -57,7 +57,11 @@ CFG_FEATURE = re.compile(r"cfg\([^)]*\bfeature\b")
 # Anchored on start-or-whitespace so it reads a raw `cargo` line as well as a CI trace line,
 # which carries a timestamp/stream prefix. Requiring bare `\s` made the guard reject a run whose
 # names were present, which is a false REFUSAL — the one failure mode a guard must not have.
-RESULT = re.compile(r"(?:^|\s)test\s+(.+?)\s+\.\.\.")
+# #623 second shape (pipeline 10860, job 265348): the witness print has NO trailing newline, so the
+# NEXT test's result line is glued to it with no whitespace: `...kept_out=18330test interactive::…`.
+# So `test` may follow any non-letter, and the name is restricted to what a Rust test path can be
+# (identifier characters and `::`), which is what keeps free text from being read as a name.
+RESULT = re.compile(r"(?:^|[^A-Za-z_])test\s+([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*)\s+\.\.\.")
 # `Running unittests src/main.rs (...)` / `Running tests/cli.rs (...)`
 RUNNING = re.compile(r"Running (?:unittests )?(?:src/(\S+?)|tests/(\S+?))(?:\.rs)? \(")
 # A cargo invocation, so a trace can be split into passes. This is a SPLITTING convenience only:
@@ -408,10 +412,31 @@ def self_test() -> int:
             print("self-test ok: reads a result line interleaved with another test's stdout "
                   "(#623 regression)")
 
+        # 9. THE SECOND SHAPE (pipeline 10860, job 265348): the other test's stdout has no trailing
+        #    newline, so this test's result line is glued to it with NO whitespace before `test`.
+        pkg = _fake_pkg(root / "glued", dependent=False)
+        t = _trace(
+            root,
+            "glued.trace",
+            [
+                "$ cargo test -p jack-cli",
+                "Running tests/sage_setup.rs (target/debug/deps/sage_setup-fff)",
+                "2026-11-21T00:50:16.416014Z 01O WITNESS #310-D3 eager_bytes=45982 "
+                "full_catalogue_bytes=64312 after_load_bytes=47848 deferred_bytes_kept_out=18330"
+                "test interactive::tests::a_running_tool_streams_chunks_into_the_turns_channel ... ok",
+            ],
+        )
+        if verify(pkg, [t]):
+            print("SELF-TEST FAIL: refused a run whose result line was glued to another test's "
+                  "stdout with no whitespace (#623 second shape)", file=sys.stderr)
+            fails += 1
+        else:
+            print("self-test ok: reads a result line glued to another test's stdout (#623 second shape)")
+
     if fails:
         print(f"self-test FAILED ({fails} case(s))", file=sys.stderr)
         return 1
-    print("self-test ok: all 8 cases")
+    print("self-test ok: all 9 cases")
     return 0
 
 
