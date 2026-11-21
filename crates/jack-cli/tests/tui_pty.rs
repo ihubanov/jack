@@ -1574,6 +1574,40 @@ impl Session {
         );
     }
 
+    /// Type `text` into the composer, wait until it is **echoed**, then submit it with `Enter`.
+    ///
+    /// The deterministic replacement for `send(text); sleep(…); send(b"\r")` (#653):
+    ///
+    /// 1. **It arms the key reader.** A wait on `composer_row_index().is_some()` cannot arm
+    ///    anything: the renderer draws the `❯` glyph in its INERT boot state too — the launch keeps
+    ///    the glyph and changes only the colour (`jack-tui/src/tui.rs:4981-4992`) — and it clears
+    ///    that state at `jack-cli/src/interactive.rs:2180`, only after the SAGE node, hunch judge,
+    ///    MCP servers and tool set are built. So a gate that waits on the glyph can type while the
+    ///    session is still pre-reader, and its `starting…` status row (the product's own, honest
+    ///    not-ready signal: `jack-tui/src/status.rs:408`) is the proof that it was not live. The
+    ///    echoed text is the observable that the reader is live AND has consumed these exact bytes:
+    ///    it is painted by the reader's own `on_edit` callback, so it cannot appear before it runs.
+    ///
+    /// 2. **It removes the arbitrary race window.** The old fixed `80 ms` was a bet that the boot
+    ///    finished in time. Under load it did not: pipeline 10891, job 266549 shows ~10 gates
+    ///    simultaneously over the shared `PTY_DEADLINE_SECS`, and gate70's grid froze at `starting…`
+    ///    with no prompt text anywhere — the gate had typed at a session that was still cold-starting,
+    ///    so the turn it waited for was never asked for. The echo-await waits for readiness instead
+    ///    of guessing at it, and does not touch the deadline: that deadline did its job, the gate
+    ///    simply measured nothing.
+    fn submit_prompt(&self, text: &str) {
+        self.send(text.as_bytes());
+        if !self.wait_until(|s| s.composer_row().contains(text)) {
+            fail_blocked(&format!(
+                "the composer never echoed {text:?}, so the prompt was never submitted — the key \
+                 reader was not live for these bytes (a composer PAINTED is not a reader ARMED; \
+                 see submit_prompt); composer row = {:?}",
+                self.composer_row()
+            ));
+        }
+        self.send(b"\r");
+    }
+
     /// Send the `Ctrl-C` **double-press** (§9.5, T-46) that resolves to the exit intent: two
     /// presses within the ~800 ms window — the first hints/interrupts, the second quits. Used by
     /// every gate that needs a clean exit, so a single press no longer suffices.
@@ -9267,14 +9301,20 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
     // first turn's prose is also what breaks the runs, leaving the solo call in a run of its own.
     let base = serve_seq(vec![tool_a, tool_b, prose, solo, think]);
     let sess = Session::start(&base, &temp_home());
+    // #653: a painted composer is NOT an armed key reader. This wait is a DIAGNOSTIC for "no
+    // composer at all" only — the arming is `submit_prompt`'s echo-await below, because the
+    // renderer draws this same `❯` glyph while the launch is still inert (`starting…`).
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
-    sess.send(b"go");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    // #653: type-and-await-echo, then submit — NOT `send; sleep(80ms); send(b"\r")`. The old
+    // fixed sleep was a bet that the boot finished within 80 ms. On pipeline 10891 (job 266549)
+    // ~10 pty gates were over their deadline at once and this session was still pre-reader at
+    // 60 s, which is why its grid froze at `starting…` with no prompt text: nothing was ever
+    // submitted, so the turn this gate waits for was never asked for.
+    sess.submit_prompt("go");
     await_or_block!(
         sess.wait_until(|s| {
             let g = s.grid_text();
@@ -9289,9 +9329,7 @@ fn gate70_a_click_and_tab_enter_toggle_one_row() {
         "the composer did not come back for the second prompt:\n{}",
         sess.grid_text()
     );
-    sess.send(b"again");
-    std::thread::sleep(Duration::from_millis(80));
-    sess.send(b"\r");
+    sess.submit_prompt("again");
     // #442: ONE settled read serves both the fold assertions and the click geometry below. Reading
     // the grid again for the click would sample a frame that can have moved since, and these
     // assertions grade the same screen the press is aimed at — so they must be the same frame.
