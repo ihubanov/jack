@@ -2620,6 +2620,20 @@ mod tests {
         }
     }
 
+    /// [`scored_lesson`], but with an instruction **distinct per lesson**.
+    ///
+    /// `scored_lesson` derives the instruction from the avoid-kind alone, so two lessons that avoid
+    /// the same kind share an instruction — and the de-duplication key is the instruction text
+    /// (item J). A fixture that means "two separate lessons" therefore has to say two separate
+    /// things, or [`select`] correctly collapses them into one and the test measures the wrong set.
+    /// The cue goes in parentheses so the advice still reads as advice.
+    fn scored_lesson_distinct(id: &str, cue: &str, avoid: &str, rank: u32) -> Lesson {
+        Lesson {
+            instruction: format!("avoid {avoid} ({cue})"),
+            ..scored_lesson(id, cue, avoid, rank)
+        }
+    }
+
     /// Item I (BLOCKER): the per-option quota is spent **before** de-duplication. Option B's top two
     /// include a lesson A already took; that seen lesson still counts against B's two, so B adds ONE
     /// lesson and stops — it must not walk down its ranking hunting for a second new one.
@@ -2630,10 +2644,10 @@ mod tests {
     fn a_seen_lesson_spends_the_option_quota() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
         let lessons = vec![
-            scored_lesson("l0", "retry one", "retry", 0),
-            scored_lesson("l1", "retry two", "retry", 1),
-            scored_lesson("l2", "narrow one", "narrow", 2),
-            scored_lesson("l3", "narrow two", "narrow", 3),
+            scored_lesson_distinct("l0", "retry one", "retry", 0),
+            scored_lesson_distinct("l1", "retry two", "retry", 1),
+            scored_lesson_distinct("l2", "narrow one", "narrow", 2),
+            scored_lesson_distinct("l3", "narrow two", "narrow", 3),
         ];
         let table = Table::new(&[
             ("retry", "retry one", 1.0),
@@ -2726,7 +2740,7 @@ mod tests {
             alternative("C", "stop"),
         ];
         let lessons: Vec<Lesson> = (0..6u32)
-            .map(|i| scored_lesson(&format!("l{i}"), &format!("cue{i}"), "retry", i))
+            .map(|i| scored_lesson_distinct(&format!("l{i}"), &format!("cue{i}"), "retry", i))
             .collect();
         // Each option's own top two are a distinct pair, so four distinct lessons fill the cut and
         // the third option is never consulted.
