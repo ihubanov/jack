@@ -559,7 +559,7 @@ pub fn adjudicate(
             let others = options
                 .iter()
                 .filter(|o| o.label != option.label)
-                .filter(|o| !result.removed.iter().any(|r| &r.label == &o.label))
+                .filter(|o| !result.removed.iter().any(|r| r.label == o.label))
                 .count();
             if others == 0 {
                 continue;
