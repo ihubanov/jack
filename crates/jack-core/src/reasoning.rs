@@ -1841,11 +1841,14 @@ pub struct PairedOutcome {
     /// Carried so a stale commit can be recognised from the record alone, and so a cold-start
     /// adoption is not misread as an adoption against a generation 0 that never existed.
     pub incumbent_gen: Option<u64>,
-    /// How the incumbent's attempt ended, or `None` on a cold start.
+    /// How the incumbent's attempt ended.
     ///
-    /// Tied to [`Self::incumbent_gen`]: both are `None` together or both are present. A cold start
-    /// had no live set, so there is no incumbent attempt to record — inventing a zero-outcome
-    /// attempt would put a fabricated trial in the audit trail this record exists to preserve.
+    /// **Independent of [`Self::incumbent_gen`]**, because a cold start has one but not the other:
+    /// there was no live *generation*, yet there **was** an attempt — the one made holding no
+    /// lessons — and the first candidate is measured against it. So `incumbent_gen: None` with
+    /// `incumbent: Some(..)` is the normal cold start, and it is what makes a first set that does
+    /// worse than the lesson-less attempt refuseable. `incumbent: None` alongside a real generation
+    /// is still a contradiction — a named generation whose result was lost — and is refused.
     pub incumbent: Option<Attempt>,
     /// How the candidate's attempt ended.
     pub candidate: Attempt,
@@ -1854,8 +1857,9 @@ pub struct PairedOutcome {
 impl PairedOutcome {
     /// The trial result as the stored object.
     ///
-    /// A cold start writes `incumbent_gen: null` and `incumbent: null` **together** — the absence is
-    /// the fact, and writing a zero where the generation would be would read back as generation 0.
+    /// A cold start writes `incumbent_gen: null` **alone** — no generation existed, so writing a zero
+    /// where the number would be would read back as generation 0 — and still carries its `incumbent`
+    /// attempt, because the lesson-less run is what the first candidate was measured against.
     #[must_use]
     pub fn to_value(self) -> Value {
         json!({
@@ -1874,13 +1878,13 @@ impl PairedOutcome {
     /// switch that is off by default — so refusing costs no real record, and a trial that needs the
     /// missing side can simply be re-run.
     ///
-    /// A cold start is the **explicit** `null`/`null` pair, which is a different thing from a
-    /// missing key: absent means the record predates both sides, null means "there was no incumbent".
+    /// A cold start is `incumbent_gen: null` with an `incumbent` attempt present (review R1): the
+    /// generation is absent, the attempt is not.
     ///
     /// # Errors
     ///
-    /// The record is one-sided (no `incumbent` key at all), the two incumbent halves disagree, or an
-    /// outcome word is outside the closed list.
+    /// The record is one-sided (no `incumbent` key at all), it names a generation but carries no
+    /// attempt for it, or an outcome word is outside the closed list.
     pub fn from_value(value: &Value) -> Result<Self, StoreError> {
         let Some(incumbent_value) = value.get("incumbent") else {
             return Err(StoreError::Malformed(
@@ -1892,29 +1896,29 @@ impl PairedOutcome {
             StoreError::Malformed("a paired result must carry the candidate's side".into())
         })?;
         // `null` is the cold start; a number is a real generation.
-        let incumbent_gen = match value.get("incumbent_gen") {
-            Some(Value::Null) => None,
-            Some(gen) => Some(gen.as_u64().ok_or_else(|| {
-                StoreError::Malformed(
-                    "a paired result named a non-integer incumbent generation".into(),
-                )
-            })?),
-            None => {
-                return Err(StoreError::Malformed(
+        let incumbent_gen =
+            match value.get("incumbent_gen") {
+                Some(Value::Null) => None,
+                Some(gen) => Some(gen.as_u64().ok_or_else(|| {
+                    StoreError::Malformed(
+                        "a paired result named a non-integer incumbent generation".into(),
+                    )
+                })?),
+                None => return Err(StoreError::Malformed(
                     "a paired result must name the incumbent generation, or null for a cold start"
                         .into(),
-                ))
-            }
-        };
+                )),
+            };
         let incumbent = match incumbent_value {
             Value::Null => None,
             other => Some(Attempt::from_value(other)?),
         };
-        // The two halves encode one fact, so they must agree: a generation with no attempt, or an
-        // attempt with no generation, is a record that cannot be read as either state.
-        if incumbent_gen.is_some() != incumbent.is_some() {
+        // The two halves encode different facts, so only ONE pairing is a contradiction: a NAMED
+        // generation whose attempt is missing is a record with its yardstick's result lost. A cold
+        // start legitimately has an attempt and no generation (review R1), so that pairing is valid.
+        if incumbent_gen.is_some() && incumbent.is_none() {
             return Err(StoreError::Malformed(
-                "a paired result's incumbent generation and attempt disagree: a cold start has neither, a trial has both"
+                "a paired result named an incumbent generation but carried no attempt for it"
                     .into(),
             ));
         }
@@ -4025,6 +4029,12 @@ impl RewriteTrigger {
     /// A success with no route known, or with no step count, is **not** wasteful: "more than 1.5x the
     /// route it now knows" has no meaning without a route, and reading a missing yardstick as
     /// wasteful would rewrite after every first success.
+    ///
+    /// **Divergence from the tested agent (review D1 doc):** with lessons held and NO known route,
+    /// the tested agent treats the success as rewritable and this one skips it. The research track
+    /// reports that state as unreachable in the maze domain, so the tested rule is not modelled here.
+    /// Modelling it would mean treating an absent yardstick as wasteful, and that fires on every
+    /// first success in any domain that does not count steps.
     #[must_use]
     pub fn wasteful_success(self) -> bool {
         if self.outcome != Outcome::Completed {
@@ -4221,6 +4231,24 @@ pub fn rewrite_with_ladder(
     }
 }
 
+/// The body of a code-rendered description: everything after its `label:` prefix (review S4).
+///
+/// Descriptions are rendered as `<label>: …` (spec §2.4), so printing the label beside the description
+/// prints it twice — `A [retry]: A: run …` reads as two options. The label is stripped here and
+/// rendered once, by whichever line is showing it.
+fn description_body<'a>(label: &str, description: &'a str) -> &'a str {
+    let trimmed = description.trim();
+    match trimmed
+        .strip_prefix(label)
+        .and_then(|rest| rest.strip_prefix(':'))
+    {
+        Some(body) => body.trim(),
+        // A description that does not open with this option's label is not in the code-rendered
+        // shape, so it is shown whole rather than having a prefix guessed off it.
+        None => trimmed,
+    }
+}
+
 /// One option as the rewrite sees it (§9.3, review B2).
 ///
 /// The rewrite is asked to word its `when` clause "like the option descriptions you are shown", so it
@@ -4254,6 +4282,21 @@ pub struct ChoiceLine {
     pub state: String,
     /// The options offered, with the description each was shown by (review B2).
     pub options: Vec<OptionLine>,
+    /// Whether this step was **forced** (review R3), as a field the **producer** sets.
+    ///
+    /// Not derivable from [`Self::options`]: one option is the obvious case, but a completing step
+    /// that code took is also forced while *several* options were on the table (§7.4.5). Counting
+    /// options would render that step as an ordinary decision the agent never made — and it is
+    /// exactly the step a rewrite needs to see as forced.
+    pub forced: bool,
+    /// The **taken** option's own text, as the producer sets it (review R3).
+    ///
+    /// A producer field and not a lookup, because §7.4.1 lets code take a completing option that was
+    /// **not among those shown**. For that step no lookup by label can recover the text, and the
+    /// label alone would render a forced step as if it were a decision with no reason. When the
+    /// producer does not supply it, [`Self::picked_label_text`] falls back to the offered option the
+    /// pick names, then to the bare label.
+    pub taken: Option<String>,
     /// What the lessons said, one entry per directive **including the dropped ones**, as
     /// `(lesson_id, raw, stood)` — the rewrite cannot blame and drop a bad lesson without it.
     pub memory: Vec<(String, String, bool)>,
@@ -4267,10 +4310,13 @@ pub struct ChoiceLine {
     /// "the gate was still red" is the fact the rewrite needs to blame a lesson, and only the
     /// producer can supply it, so it is carried as free text rather than inferred from the class.
     pub result: Option<String>,
-    /// What the choice **cost**, in the producer's own terms (review B3).
+    /// What the choice **cost**, in the producer's own terms (review B3, S2).
     ///
-    /// The maze agent's cost was *input tokens*, so a bare class understates it by the factor that
-    /// matters (§8.1, S6). A string for the same reason `result` is one: the unit is the domain's.
+    /// In the tested agent what actually reached the rewrite was the **step count**, not a token
+    /// count: `ChoiceRecord` does carry `prompt_tokens`/`output_tokens`, but the cost the rewrite was
+    /// shown was steps. So this is a free-form string and not a token figure — a producer that has
+    /// only steps renders steps, and calling that a token cost would overstate what was measured.
+    /// A string for the same reason `result` is one: the unit is the domain's.
     pub cost: Option<String>,
 }
 
@@ -4308,6 +4354,14 @@ impl ChoiceLine {
             // `Choice` fills this in. See the field docs.
             state: String::new(),
             options,
+            // A record with one option, or with a code-proved completing option, is forced (R3).
+            // The record says which by `completing`; one option is the obvious other case.
+            forced: record.completing.is_some() || record.options.len() == 1,
+            // The journal's `completing` carries the LABEL only, so it cannot supply the taken
+            // option's text; the producer that holds the option fills this through `with_taken`
+            // (review R3). A record with no such producer leaves it absent and the renderer falls
+            // back to the offered option the pick names.
+            taken: None,
             memory,
             pick: record.pick.clone(),
             outcome: None,
@@ -4331,11 +4385,59 @@ impl ChoiceLine {
         self
     }
 
-    /// Whether this step was **forced**: exactly one option was on the table, so no decision call
-    /// happened (§7.4.5). Such a step is rendered as its own line (§9.3, A.10, review B3).
+    /// Attach the **taken** option's own text (review R3).
+    ///
+    /// Needed for a step code forced by taking a completing option: §7.4.1 allows taking one that was
+    /// never among those shown, so no lookup by label can recover its text. The producer that holds
+    /// the option is the only thing that can supply it.
+    #[must_use]
+    pub fn with_taken(mut self, taken: impl Into<String>) -> Self {
+        self.taken = Some(taken.into());
+        self
+    }
+
+    /// Whether this step was **forced**, as the producer set it (review R3).
+    ///
+    /// Read from [`Self::forced`] rather than derived from the option count: a code-taken completing
+    /// step is forced while several options were on the table, so counting would report the one case
+    /// that is a real decision as no decision and this case as an ordinary choice.
     #[must_use]
     pub fn forced_step(&self) -> bool {
-        self.options.len() == 1
+        self.forced
+    }
+
+    /// The picked option rendered as `label: text`, with the label **not repeated** when the
+    /// description already opens with it (review S4).
+    ///
+    /// A domain's descriptions are code-rendered as `<label>: …` (spec §2.4), so the label is already
+    /// inside the text; prefixing it again prints `A: A: run …`, which reads as two options.
+    ///
+    /// The text comes from [`Self::taken`] first (review R3): that is the producer's own statement of
+    /// what was taken, and it is the only source that works for a completing option code took that
+    /// was never among those shown (§7.4.1). Falling back to a lookup by label is correct only when
+    /// the option was offered; when neither yields text the bare label is returned, because a label
+    /// with its text lost is still better than inventing one.
+    #[must_use]
+    pub fn picked_label_text(&self) -> String {
+        if let Some(taken) = self.taken.as_deref() {
+            let label = self.pick.as_deref().unwrap_or_default();
+            let body = description_body(label, taken);
+            return if label.is_empty() {
+                body.to_string()
+            } else {
+                format!("{label}: {body}")
+            };
+        }
+        match self.pick.as_deref() {
+            Some(label) => match self.options.iter().find(|option| option.label == label) {
+                Some(option) => {
+                    let body = description_body(&option.label, &option.description);
+                    format!("{}: {body}", option.label)
+                }
+                None => label.to_string(),
+            },
+            None => "nothing".to_string(),
+        }
     }
 
     /// The description of the picked option, if the pick names one that was offered.
@@ -4348,7 +4450,6 @@ impl ChoiceLine {
             .map(|option| option.description.as_str())
     }
 }
-
 /// Everything the rewrite is shown about one failed attempt (§9.3 input shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewriteInput {
@@ -4533,7 +4634,10 @@ fn task_specific_shape(text: &str) -> Option<String> {
                 || word.starts_with("~/")
                 || word.starts_with("./")
                 || word.starts_with("../")
-                || word.rsplit('/').next().is_some_and(|leaf| leaf.contains('.')));
+                || word
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|leaf| leaf.contains('.')));
         if is_path {
             return Some(format!("a path `{word}`"));
         }
@@ -4634,11 +4738,19 @@ fn lesson_from_rewrite(
     })
 }
 
-/// Resolve one declared kind against the domain's closed list (§9.3, review D2).
+/// How many characters of a known kind the lenient matcher compares (§9.3, review R2).
 ///
-/// Strict: a kind outside the list refuses the set. Lenient (the tested rule): match exactly, then
-/// case-insensitively, then by prefix, and otherwise return `Ok(None)` so the lesson is kept with a
-/// null kind.
+/// The tested rule is "the reply starts with the first five characters of a known kind". Five is the
+/// tested width: long enough to pin a kind apart from its neighbours in the closed list, short enough
+/// that a reply carrying a trailing noun (`one-way tile`) still resolves to the kind.
+const KIND_PREFIX_CHARS: usize = 5;
+
+/// Resolve one declared kind against the domain's closed list (§9.3, review D2, R2).
+///
+/// Strict: a kind outside the list refuses the set. Lenient (the tested rule): exact, then the
+/// **reply** starts with the first [`KIND_PREFIX_CHARS`] characters of a known kind (first match in
+/// list order, returning the domain's own spelling) — and otherwise `Ok(None)` so the lesson is kept
+/// with a null kind.
 fn resolve_kind(
     kind: &str,
     domain: &DomainSpec,
@@ -4658,20 +4770,22 @@ fn resolve_kind(
     if lowered.is_empty() {
         return Ok(None);
     }
-    if let Some(found) = domain
-        .kinds
-        .iter()
-        .find(|known| known.to_lowercase() == lowered)
-    {
-        // Return the domain's OWN spelling: `knows_kind` is an exact match, so a canonicalisation
-        // that returned the reply's spelling would leave `prefer` set to a kind the domain does not
-        // agree it has, and eligibility would silently never match.
-        return Ok(Some(found.clone()));
-    }
+    // The tested leniency runs ONE way: the REPLY starts with the first five characters of a known
+    // kind, first match in list order (`one-way tile` resolves to `one-way`). The direction is not
+    // symmetric — a reply that only *starts* with the known kind is the matched case, and a known
+    // kind that starts with the reply is NOT a match, because a short reply is a different word.
+    // Five is the tested width: long enough to pin a kind, short enough to survive a trailing noun.
     Ok(domain
         .kinds
         .iter()
-        .find(|known| known.to_lowercase().starts_with(&lowered))
+        .find(|known| {
+            let known_lower = known.to_lowercase();
+            let head: String = known_lower.chars().take(KIND_PREFIX_CHARS).collect();
+            !head.is_empty() && lowered.starts_with(&head)
+        })
+        // Return the domain's OWN spelling: `knows_kind` is an exact match, so a canonicalisation
+        // that returned the reply's spelling would leave `prefer` set to a kind the domain does not
+        // agree it has, and eligibility would silently never match.
         .cloned())
 }
 
@@ -4763,11 +4877,12 @@ pub fn parse_rewrite_with(
             Err(reason) => return Rewrite::Rejected(reason),
         }
     }
-    // Under the leniency the repairs can skip every item, leaving nothing: an empty set is not a
-    // usable one, and accepting it would let the ladder stop on nothing (D2, D4). Strict mode keeps
-    // its old behaviour — an empty array there is a deliberate "no lessons apply", which the strict
-    // checks never refused.
-    if lenient && lessons.is_empty() {
+    // An EMPTY set is refused under BOTH strictnesses (review S1). It is not a usable set either
+    // way: a generation written for it would be an empty set in the store, indistinguishable from a
+    // real one and impossible to trial, and leaving the ladder to stop on nothing would report a
+    // successful rewrite that teaches nothing. Under the leniency the repairs can also leave nothing
+    // after skipping every item, which lands here for the same reason.
+    if lessons.is_empty() {
         return Rewrite::Rejected(RewriteRejection::NoUsableLessons);
     }
     Rewrite::Accepted(lessons)
@@ -4798,6 +4913,22 @@ fn outcome_phrase(outcome: Outcome) -> &'static str {
     }
 }
 
+/// The `-> result (cost)` tail of one step line, omitting whichever half is absent (S3).
+///
+/// An absent half is **left out**, not rendered as `unrecorded`: a missing fact and a fact whose
+/// value is "unrecorded" are different claims, and printing the word asserts the second. A step with
+/// neither renders as no tail at all rather than as an empty ` -> ()`.
+fn step_tail(line: &ChoiceLine) -> String {
+    let result = line.result.as_deref().map(str::trim);
+    let cost = line.cost.as_deref().map(str::trim);
+    match (result, cost) {
+        (Some(result), Some(cost)) => format!(" -> {result} ({cost})"),
+        (Some(result), None) => format!(" -> {result}"),
+        (None, Some(cost)) => format!(" ({cost})"),
+        (None, None) => String::new(),
+    }
+}
+
 /// The user message the rewrite call is sent (§9.3).
 ///
 /// The **whole attempt**: every choice with its options, what the lessons said at each one, what was
@@ -4810,17 +4941,28 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
     // the rewrite reads the verdict first and the trace that produced it second.
     out.push_str(&outcome_sentence(input.outcome, input.steps));
     out.push('\n');
-    for (index, line) in input.choices.iter().enumerate() {
-        // A FORCED step is its own line (§9.3 / A.10, review B3): one option is no choice, and
+    for line in &input.choices {
+        // S5: number each step by its OWN journal position, not by its place in this window. The
+        // window is a trailing cut, so a position-based number would silently renumber the trace and
+        // point a later reader at the wrong journal record.
+        //
+        // A FORCED step is its own line (§9.3 / A.10, review B3, R3): no decision call happened, and
         // rendering it as an ordinary choice would show the rewrite a decision the agent never made.
         if line.forced_step() {
-            let only = &line.options[0];
+            // R3: the line carries the TAKEN option's text, which is not `options[0]` — a forced
+            // step can have several options on the table when code took a completing one.
+            // S4: `picked_label_text` renders the label once, so a code-rendered description does
+            // not print its own label a second time.
+            let taken = line.picked_label_text();
+            let head = if line.options.len() == 1 {
+                "only one option"
+            } else {
+                "forced by code"
+            };
             out.push_str(&format!(
-                "{}. only one option: {} -> {} ({})\n",
-                index + 1,
-                only.description.trim(),
-                line.result.as_deref().unwrap_or("unrecorded"),
-                line.cost.as_deref().unwrap_or("cost unrecorded"),
+                "{}. {head}: {taken}{}\n",
+                line.seq,
+                step_tail(line)
             ));
             for (lesson_id, raw, stood) in &line.memory {
                 let mark = if *stood { "memory" } else { "memory (dropped)" };
@@ -4830,14 +4972,16 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
         }
         // Every option's FULL description, not just `label=kind` (review B2): the rewrite is asked
         // to word its `when` clause like the descriptions it is shown, so it must be shown them.
-        out.push_str(&format!("{}. options:\n", index + 1));
+        // S4: the label is printed once — the description's own `<label>:` prefix is stripped, or the
+        // line reads as `A [retry]: A: run …`, which looks like two options.
+        out.push_str(&format!("{}. options:\n", line.seq));
         for option in &line.options {
             let kind = option.kind.as_deref().unwrap_or("unclassified");
             out.push_str(&format!(
                 "   {} [{}]: {}\n",
                 option.label,
                 kind,
-                option.description.trim()
+                description_body(&option.label, &option.description)
             ));
         }
         for (lesson_id, raw, stood) in &line.memory {
@@ -4845,18 +4989,21 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
             out.push_str(&format!("   {mark} [{lesson_id}]: {raw}\n"));
         }
         // What was picked (with its text), what it produced, and what it cost (review B3).
-        let picked = match (line.pick.as_deref(), line.picked_text()) {
-            (Some(label), Some(text)) => format!("{label}: {}", text.trim()),
-            (Some(label), None) => label.to_string(),
-            (None, _) => "nothing".to_string(),
-        };
+        // S4: the label is rendered ONCE, by `picked_label_text` — a code-rendered description
+        // already opens with its label, so prefixing it again prints `picked A: A: ...`.
         out.push_str(&format!(
-            "   picked {picked} -> {} ({})\n",
-            line.result.as_deref().unwrap_or("unrecorded"),
-            line.cost.as_deref().unwrap_or("cost unrecorded"),
+            "   picked {}{}\n",
+            line.picked_label_text(),
+            step_tail(line)
         ));
-        let happened = line.outcome.map_or("unrecorded", Outcome::as_str);
-        out.push_str(&format!("   outcome of the attempt so far: {happened}\n"));
+        // S3: an absent outcome is omitted rather than rendered as the word "unrecorded" — a missing
+        // fact and a fact whose value is "unrecorded" are different, and only one of them is true.
+        if let Some(outcome) = line.outcome {
+            out.push_str(&format!(
+                "   outcome of the attempt so far: {}\n",
+                outcome.as_str()
+            ));
+        }
         if !line.state.is_empty() {
             out.push_str(&format!("   state: {}\n", line.state));
         }
@@ -4895,38 +5042,46 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
 /// One paired trial: the live set's attempt and the candidate's attempt on the same task (§9.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrialRun {
-    /// The live set's attempt, as `(outcome, steps)`.
+    /// The incumbent's attempt, as `(outcome, steps)`.
     ///
-    /// `None` on a **cold start**: the scope has no live generation, so there was nothing to run
-    /// against and nothing to be worse than. A `None` here is what makes the first candidate of an
-    /// empty scope adoptable at all; folding it into "untrialled" would leave no scope able to
-    /// write its first live set.
-    pub incumbent: Option<(Outcome, u32)>,
+    /// **A cold start is trialled too.** With no live generation there is nothing to run the tests
+    /// against, but there IS an attempt: the one made holding no lessons. That attempt is the
+    /// incumbent here, and the candidate is compared against it exactly as any other candidate is —
+    /// so a first set that does **worse** than the lesson-less attempt is not adopted. Treating a
+    /// cold start as an automatic adoption would let the very first rewrite install a set that made
+    /// the task harder.
+    pub incumbent: (Outcome, u32),
     /// The candidate's attempt, or `None` when the task could not be replayed identically (S3), in
     /// which case the candidate is stored but never adopted.
     pub candidate: Option<(Outcome, u32)>,
+    /// Whether this trial had **no live generation** to measure against. It changes only the
+    /// [`AdoptionReason`] label recorded (`ColdStart` rather than `Better`), never the comparison:
+    /// the call is still made, and a worse candidate is still refused.
+    pub cold_start: bool,
 }
 
 impl TrialRun {
-    /// A replayable trial: both sets ran the same task.
+    /// A replayable trial against a live generation: both sets ran the same task.
     #[must_use]
     pub fn paired(incumbent: (Outcome, u32), candidate: (Outcome, u32)) -> Self {
         Self {
-            incumbent: Some(incumbent),
+            incumbent,
             candidate: Some(candidate),
+            cold_start: false,
         }
     }
 
-    /// The **cold start**: this scope had no live set, and this is the first candidate's own run.
+    /// The **cold start**: this scope had no live set, and `incumbent` is the attempt made holding
+    /// no lessons. The candidate is compared against it like any other — a tie adopts the candidate
+    /// (the first set goes live on a tie), and only a strictly worse candidate is refused.
     ///
-    /// There is no paired run because there is nothing to pair with — the candidate's attempt is
-    /// the only attempt, and it is adopted on its own. Distinct from
-    /// [`Self::untrialled`], which means a *live* set existed and the task could not be replayed.
+    /// Distinct from [`Self::untrialled`], which means the task could not be replayed at all.
     #[must_use]
-    pub fn first(candidate: (Outcome, u32)) -> Self {
+    pub fn first(incumbent: (Outcome, u32), candidate: (Outcome, u32)) -> Self {
         Self {
-            incumbent: None,
+            incumbent,
             candidate: Some(candidate),
+            cold_start: true,
         }
     }
 
@@ -4934,8 +5089,9 @@ impl TrialRun {
     #[must_use]
     pub fn untrialled(incumbent: (Outcome, u32)) -> Self {
         Self {
-            incumbent: Some(incumbent),
+            incumbent,
             candidate: None,
+            cold_start: false,
         }
     }
 }
@@ -4991,8 +5147,9 @@ impl PhaseBudget {
 pub enum AdoptionReason {
     /// The candidate was strictly better.
     Better,
-    /// The scope had **no live set**, so this is the first candidate and there was nothing to be
-    /// worse than. Distinguishes "went live on its own merits" from "beat the incumbent".
+    /// The scope had **no live set**, so the candidate was measured against the attempt made holding
+    /// no lessons rather than against a generation. Distinguishes "went live with no set to beat"
+    /// from "beat the incumbent" (review R1: the comparison still runs, only the label differs).
     ColdStart,
     /// The trial was a tie, and **a tie adopts the candidate** (§9.5).
     Tie,
@@ -5076,27 +5233,27 @@ pub fn consider_adoption(
             return refuse(AdoptionReason::CapReached);
         }
     }
-    // COLD START: no live set, so nothing to be worse than. The candidate goes live on its own
-    // attempt. This is checked after the cap (a cold start still obeys it) and before the
-    // comparison (there is nothing to compare against).
-    let Some(incumbent) = trial.incumbent else {
-        return AdoptionDecision {
-            adopted: true,
-            reason: AdoptionReason::ColdStart,
-        };
-    };
-    match attempt_order(candidate, incumbent, rank) {
-        Ordering::Less => refuse(AdoptionReason::StrictlyWorse),
+    // COLD START: there is no live generation, but there IS an attempt to measure against — the one
+    // made holding no lessons (`trial.incumbent`). The comparison runs exactly as it does for any
+    // other candidate, so a first set that does WORSE than the lesson-less attempt is refused. Only
+    // the recorded reason differs, so a reader can tell "went live with nothing to beat" from "beat
+    // the previous set".
+    let verdict = attempt_order(candidate, trial.incumbent, rank);
+    let reason = match (verdict, trial.cold_start) {
+        (Ordering::Less, _) => AdoptionReason::StrictlyWorse,
         // The tie is the ONE place the setting is read. `attempt_order` stays a pure comparator: it
         // says the two attempts are equal and nothing about which set should be live.
-        Ordering::Equal => AdoptionDecision {
-            adopted: budget.tie_rule == TieRule::Candidate,
-            reason: AdoptionReason::Tie,
+        (Ordering::Equal, _) => AdoptionReason::Tie,
+        (Ordering::Greater, true) => AdoptionReason::ColdStart,
+        (Ordering::Greater, false) => AdoptionReason::Better,
+    };
+    AdoptionDecision {
+        adopted: match verdict {
+            Ordering::Less => false,
+            Ordering::Greater => true,
+            Ordering::Equal => budget.tie_rule == TieRule::Candidate,
         },
-        Ordering::Greater => AdoptionDecision {
-            adopted: true,
-            reason: AdoptionReason::Better,
-        },
+        reason,
     }
 }
 
@@ -5160,17 +5317,18 @@ pub fn apply_adoption(
     // never got. There is no paired result to record because there was no pair (§9.5, S3; the
     // `GenerationStatus::RejectedStale` doc already names "the task could not be replayed").
     let Some(candidate) = trial.candidate else {
-        store.put_status(
-            scope,
-            candidate_gen,
-            GenerationStatus::RejectedStale,
-            None,
-        )?;
+        store.put_status(scope, candidate_gen, GenerationStatus::RejectedStale, None)?;
         return Ok(AdoptionWrite::RejectedUntrialled);
     };
     let paired = PairedOutcome {
         incumbent_gen,
-        incumbent: trial.incumbent.map(|(outcome, steps)| Attempt { outcome, steps }),
+        // The incumbent attempt is always recorded, including on a cold start: there WAS an attempt
+        // (the one made holding no lessons), and it is what the first candidate was measured
+        // against. Only its generation number is absent, because no generation existed.
+        incumbent: Some(Attempt {
+            outcome: trial.incumbent.0,
+            steps: trial.incumbent.1,
+        }),
         candidate: Attempt {
             outcome: candidate.0,
             steps: candidate.1,
@@ -6991,7 +7149,11 @@ mod tests {
         let store = PointerSpy::new();
         let scope = store_scope();
         // The scope has never been written: no pointer, no generations.
-        assert_eq!(store.pointer(&scope).unwrap(), None, "a cold scope has no pointer");
+        assert_eq!(
+            store.pointer(&scope).unwrap(),
+            None,
+            "a cold scope has no pointer"
+        );
 
         let candidate = store
             .append_generation(
@@ -7004,17 +7166,18 @@ mod tests {
         *store.pointer_calls.lock_ok() = Vec::new();
 
         let domain = test_domain();
-        // The candidate's own run is the only attempt; there is no incumbent to pair with.
-        let trial = TrialRun::first((Outcome::Completed, 9));
+        // A cold start is still TRIALLED (review R1): with no live generation, the yardstick is the
+        // attempt made holding no lessons. Here that attempt was stuck, and the candidate completed.
+        let trial = TrialRun::first((Outcome::Stuck, 20), (Outcome::Completed, 9));
         let decision = consider_adoption(trial, &domain.outcome_rank, PhaseBudget::training());
         assert!(
             decision.adopted,
-            "a cold start adopts: nothing was live to be worse than"
+            "a cold start adopts when the candidate beats the lesson-less attempt"
         );
         assert_eq!(
             decision.reason,
             AdoptionReason::ColdStart,
-            "the reason says why, so the trace does not read it as beating an incumbent"
+            "the reason says why, so the trace does not read it as beating a live generation"
         );
 
         let wrote = apply_adoption(
@@ -7034,7 +7197,10 @@ mod tests {
             vec!["commit_pointer"],
             "even the first commit is the compare-and-set, with expected None"
         );
-        let pointer = store.pointer(&scope).unwrap().expect("the pointer now exists");
+        let pointer = store
+            .pointer(&scope)
+            .unwrap()
+            .expect("the pointer now exists");
         assert_eq!(pointer.live, candidate.gen, "the first candidate is live");
         assert_eq!(
             pointer.best, candidate.gen,
@@ -7047,7 +7213,7 @@ mod tests {
     #[test]
     fn a_cold_start_still_obeys_the_adoption_cap() {
         let domain = test_domain();
-        let trial = TrialRun::first((Outcome::Completed, 9));
+        let trial = TrialRun::first((Outcome::Stuck, 20), (Outcome::Completed, 9));
         let budget = PhaseBudget {
             adoptions: Adoptions::Limited(1),
             adopted_so_far: 1,
@@ -9242,6 +9408,8 @@ mod tests {
                     kind: Some("retry".into()),
                     description: "A: retry the same call".into(),
                 }],
+                forced: false,
+                taken: None,
                 memory: Vec::new(),
                 pick: Some("A".into()),
                 outcome: None,
@@ -9284,6 +9452,8 @@ mod tests {
                     description: "B: narrow the check to one file".into(),
                 },
             ],
+            forced: false,
+            taken: None,
             memory: vec![
                 ("l0".into(), "AVOID A: it loops".into(), true),
                 ("l1".into(), "PREFER B: it narrows".into(), false),
@@ -9304,14 +9474,16 @@ mod tests {
         for expected in [
             // The outcome sentence LEADS the message (review, small item).
             "You ended this attempt stuck.",
-            // B2: the FULL description of every option, not a `label=kind` pair.
-            "A [retry]: A: run the same failing check again",
-            "B [narrow]: B: narrow the check to one file",
+            // B2 + S4: the FULL description of every option, not a `label=kind` pair — and the label
+            // is printed once, so the description's own `A:` prefix is stripped rather than doubled.
+            "A [retry]: run the same failing check again",
+            "B [narrow]: narrow the check to one file",
             "state: step 3",
             "memory [l0]: AVOID A: it loops",
             "memory (dropped) [l1]: PREFER B: it narrows",
-            // B3: the picked option's own text, what it produced, and what it cost.
-            "picked A: A: run the same failing check again -> the gate was still red (1200 prompt tokens)",
+            // B3 + S4: the picked option's own text, its result and its cost — and the label is
+            // rendered ONCE, since the description already begins with it.
+            "picked A: run the same failing check again -> the gate was still red (1200 prompt tokens)",
             "outcome of the attempt so far: stuck",
             "Final state:\ngate still red",
             "Work wasted: two turns",
@@ -9346,13 +9518,15 @@ mod tests {
                 kind: Some("stop".into()),
                 description: "A: stop and report the gate is red".into(),
             }],
+            forced: true,
+            taken: None,
             memory: Vec::new(),
             pick: Some("A".into()),
             outcome: Some(Outcome::Stuck),
             result: Some("nothing else was startable".into()),
             cost: Some("40 prompt tokens".into()),
         };
-        assert!(line.forced_step(), "one option is a forced step");
+        assert!(line.forced_step(), "the producer set this step forced");
         let input = RewriteInput::new(
             vec![line],
             "gate still red".into(),
@@ -9361,16 +9535,158 @@ mod tests {
             Vec::new(),
         );
         let message = rewrite_user_message(&input);
+        // S5: the line is numbered by the step's OWN journal position, not by its place in the window.
         assert!(
             message.contains(
-                "1. only one option: A: stop and report the gate is red -> nothing else was \
+                "7. only one option: A: stop and report the gate is red -> nothing else was \
                  startable (40 prompt tokens)"
             ),
-            "a forced step is one line naming the only option, its result and its cost; got {message}"
+            "a forced step is one line naming the taken option, its result and its cost; got {message}"
         );
         assert!(
             !message.contains("options:"),
             "a forced step has no option list to show; got {message}"
+        );
+    }
+
+    /// R3, the case a count cannot see: code took a completing option while several were on the
+    /// table. That step is forced too, and its line carries the **taken** option's text — not
+    /// `options[0]`, which is a different option.
+    #[test]
+    fn a_code_forced_step_with_several_options_names_the_taken_option() {
+        let line = ChoiceLine {
+            seq: 4,
+            state: String::new(),
+            options: vec![
+                OptionLine {
+                    label: "A".into(),
+                    kind: Some("retry".into()),
+                    description: "A: run the check again".into(),
+                },
+                OptionLine {
+                    label: "B".into(),
+                    kind: Some("finish".into()),
+                    description: "B: report the gate is green".into(),
+                },
+            ],
+            forced: true,
+            // R3: the producer states the taken option's text. On this step the option WAS offered,
+            // so a lookup would also work — the field is set anyway, because the producer is the
+            // source the renderer trusts, and the A.1 test below covers the case where it is not.
+            taken: Some("B: report the gate is green".into()),
+            memory: Vec::new(),
+            pick: Some("B".into()),
+            outcome: Some(Outcome::Completed),
+            result: Some("the gate went green".into()),
+            cost: Some("12 steps".into()),
+        };
+        assert!(
+            line.forced_step(),
+            "several options, but code took the completing one: still forced"
+        );
+        let input = RewriteInput::new(
+            vec![line],
+            "green".into(),
+            Outcome::Completed,
+            "none".into(),
+            Vec::new(),
+        );
+        let message = rewrite_user_message(&input);
+        assert!(
+            message.contains("4. forced by code: B: report the gate is green -> the gate went green (12 steps)"),
+            "a code-forced step names the TAKEN option and says why it is not a choice; got {message}"
+        );
+    }
+
+    /// R3, the case no lookup can serve: §7.4.1 lets code take a completing option that was **never
+    /// among those shown**. The pick then names no offered option, so the text can only come from the
+    /// producer's `taken` field — without it the line would render a bare label.
+    #[test]
+    fn a_completing_option_taken_outside_the_shown_set_still_renders_its_text() {
+        let line = ChoiceLine {
+            seq: 9,
+            state: String::new(),
+            // Neither option is the one code took.
+            options: vec![
+                OptionLine {
+                    label: "A".into(),
+                    kind: Some("retry".into()),
+                    description: "A: run the check again".into(),
+                },
+                OptionLine {
+                    label: "B".into(),
+                    kind: Some("narrow".into()),
+                    description: "B: narrow to one file".into(),
+                },
+            ],
+            forced: true,
+            taken: Some("C: the acceptance surface was satisfied outright".into()),
+            memory: Vec::new(),
+            pick: Some("C".into()),
+            outcome: Some(Outcome::Completed),
+            result: Some("the gate went green".into()),
+            cost: Some("3 steps".into()),
+        };
+        assert_eq!(
+            line.picked_label_text(),
+            "C: the acceptance surface was satisfied outright",
+            "the producer's taken text is used, not a lookup that cannot find `C`"
+        );
+        let input = RewriteInput::new(
+            vec![line],
+            "green".into(),
+            Outcome::Completed,
+            "none".into(),
+            Vec::new(),
+        );
+        let message = rewrite_user_message(&input);
+        assert!(
+            message.contains(
+                "9. forced by code: C: the acceptance surface was satisfied outright -> the gate went green (3 steps)"
+            ),
+            "an unshown completing option still names its own text on the forced line; got {message}"
+        );
+    }
+
+    /// S3: an absent result or cost is **omitted**, not rendered as `unrecorded` — a missing fact and
+    /// a fact whose value is "unrecorded" are different claims.
+    #[test]
+    fn an_absent_result_or_cost_is_omitted_rather_than_rendered_as_unrecorded() {
+        let line = ChoiceLine {
+            seq: 2,
+            state: String::new(),
+            options: vec![OptionLine {
+                label: "A".into(),
+                kind: Some("retry".into()),
+                description: "A: run the check again".into(),
+            }],
+            forced: false,
+            taken: None,
+            memory: Vec::new(),
+            pick: Some("A".into()),
+            outcome: None,
+            result: None,
+            cost: None,
+        };
+        let input = RewriteInput::new(
+            vec![line],
+            "red".into(),
+            Outcome::Stuck,
+            "one turn".into(),
+            Vec::new(),
+        );
+        let message = rewrite_user_message(&input);
+        assert!(
+            message.contains("   picked A: run the check again\n"),
+            "a step with no result or cost renders as the pick alone; got {message}"
+        );
+        assert!(
+            !message.contains("unrecorded"),
+            "an absent fact is omitted, never asserted as the value `unrecorded`; got {message}"
+        );
+        assert!(
+            !message.contains("outcome of the attempt so far"),
+            "an unknown outcome is omitted rather than printed as a word; got {message}"
         );
     }
 
@@ -9408,7 +9724,9 @@ mod tests {
             .find("when choosing")
             .expect("the lesson held is rendered");
         let lessons_at = message.find("Lessons held:").expect("the lessons section");
-        let record_at = message.find("Track record:").expect("the track-record slot");
+        let record_at = message
+            .find("Track record:")
+            .expect("the track-record slot");
         assert!(
             record_at > held_at && record_at > lessons_at,
             "the track record follows the lessons held, and those follow the header; got {message}"
@@ -9472,7 +9790,10 @@ mod tests {
             .with_policy(TriggerPolicy::Tested)
             .with_route(Some(15), Some(10))
             .with_lessons_held(3);
-        assert!(!at_factor.wasteful_success(), "15 is not MORE than 1.5x of 10");
+        assert!(
+            !at_factor.wasteful_success(),
+            "15 is not MORE than 1.5x of 10"
+        );
 
         // With no route known there is no yardstick, so a success cannot be wasteful.
         let unknown = RewriteTrigger::new(Outcome::Completed, 0, true)
@@ -9573,7 +9894,9 @@ mod tests {
         );
     }
 
-    /// The tested leniency resolves a kind case-insensitively and by prefix before it nulls it.
+    /// The leniency resolves a kind case-insensitively, then by the **tested** prefix rule: the reply
+    /// starts with the first five characters of a known kind (review R2). The direction is NOT
+    /// symmetric, and the reverse one is what r2 had.
     #[test]
     fn lenient_parsing_resolves_a_kind_by_case_and_prefix() {
         let domain = test_domain();
@@ -9587,15 +9910,29 @@ mod tests {
             other => panic!("a case difference must not lose the kind; got {other:?}"),
         }
 
-        // A TRUNCATED declaration resolves by prefix to the domain's kind.
-        let prefixed = r#"[{"when":"x","lesson":"PREFER narr","prefer":"narr"}]"#;
-        match parse_rewrite_with(&domain, prefixed, ParseStrictness::Lenient) {
+        // R2: a REAL reply is the LONG form — the kind followed by the situation word — so the reply
+        // starts with the kind's first five characters and resolves. `narrow` is 6 characters, so the
+        // head is `narro`.
+        let long_form = r#"[{"when":"x","lesson":"PREFER narrowing only the failing test","prefer":"narrowing"}]"#;
+        match parse_rewrite_with(&domain, long_form, ParseStrictness::Lenient) {
             Rewrite::Accepted(lessons) => assert_eq!(
                 lessons[0].prefer.as_deref(),
                 Some("narrow"),
-                "`narr` is a prefix of `narrow`, and the domain's spelling is what is stored"
+                "`narrowing` starts with `narro` and resolves to the domain's own spelling"
             ),
-            other => panic!("a prefix must resolve rather than be lost; got {other:?}"),
+            other => panic!("the long form is the real reply and must resolve; got {other:?}"),
+        }
+
+        // The REVERSE direction must NOT match (that was r2's defect): `narr` is a truncation of
+        // `narrow`, not a reply that starts with it. It resolves to nothing and the lesson is kept
+        // with a null kind rather than being silently bound to a kind the reply did not name.
+        let truncated = r#"[{"when":"x","lesson":"PREFER narr","prefer":"narr"}]"#;
+        match parse_rewrite_with(&domain, truncated, ParseStrictness::Lenient) {
+            Rewrite::Accepted(lessons) => assert_eq!(
+                lessons[0].prefer, None,
+                "a truncated declaration is NOT the tested match; the lesson is kept with null"
+            ),
+            other => panic!("an unmatched kind nulls and keeps the lesson; got {other:?}"),
         }
 
         // Whitespace-only resolves to nothing rather than to the first kind in the list.
@@ -9727,7 +10064,11 @@ mod tests {
             &a_rewrite_input(),
             ParseStrictness::Strict,
         );
-        assert_eq!(run.attempts.len(), 2, "rung 0 was tried and refused, rung 1 accepted");
+        assert_eq!(
+            run.attempts.len(),
+            2,
+            "rung 0 was tried and refused, rung 1 accepted"
+        );
         assert!(
             run.attempts[0].refusal.is_some(),
             "the first rung's refusal is recorded, not discarded"
@@ -9740,13 +10081,29 @@ mod tests {
             other => panic!("a usable rung must be accepted; got {other:?}"),
         }
         let calls = provider.calls();
-        assert_eq!(calls.len(), 2, "one call per rung, and it stopped at the first usable one");
         assert_eq!(
-            calls[0].0,
-            REWRITE_LADDER[0].1,
+            calls.len(),
+            2,
+            "one call per rung, and it stopped at the first usable one"
+        );
+        assert_eq!(
+            calls[0].0, REWRITE_LADDER[0].1,
             "the first call used rung 0's output cap"
         );
         assert_eq!(calls[1].0, REWRITE_LADDER[1].1);
+        // S5: the THINKING flag per rung, asserted on the calls the ladder actually made rather than
+        // only on the ladder tuple. Rung 0 is refused and rung 1 accepted, so these are the two
+        // calls the loop made — and both must have thought ON, because the off rung is the third.
+        assert_eq!(
+            calls[0].1.thinking,
+            Some("enabled"),
+            "rung 0 thinks on; the off rung is only ever the last"
+        );
+        assert_eq!(
+            calls[1].1.thinking,
+            Some("enabled"),
+            "rung 1 also thinks on — a refusal does not drop the ladder onto the cheap rung"
+        );
     }
 
     /// All three rungs failing leaves the OLD set live and writes **nothing** (§9.3, D3/D4).
@@ -9767,7 +10124,11 @@ mod tests {
             &a_rewrite_input(),
             ParseStrictness::Strict,
         );
-        assert_eq!(run.attempts.len(), REWRITE_LADDER.len(), "every rung was tried");
+        assert_eq!(
+            run.attempts.len(),
+            REWRITE_LADDER.len(),
+            "every rung was tried"
+        );
         assert!(
             !run.outcome.writes(),
             "three bad rungs write nothing: no generation is numbered"
