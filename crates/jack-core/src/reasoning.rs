@@ -84,9 +84,9 @@
 use futures_util::Stream;
 use jack_graph::choice::{
     Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceGoal, ChoiceOption,
-    ChoiceRecord, CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
-    DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
-    Relation, Removal, TokenBound, Verdict, WhenNoDirective,
+    ChoiceRecord, CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec,
+    DropCheck, DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter,
+    RecordedOption, Relation, Removal, TokenBound, Verdict, WhenNoDirective,
 };
 use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
 use serde_json::{json, Value};
@@ -10570,11 +10570,19 @@ mod tests {
             // re-ordered by the fact renderer.
             known: Vec::new(),
             options: vec![
-                maze_option("A", "unexplored", "exit E from the cell you are in, leading into an \
-                                                 unexplored cell; 3 cells from the nearest beacon"),
-                maze_option("B", "one-way", "exit S from the cell you are in, leading onto a \
+                maze_option(
+                    "A",
+                    "unexplored",
+                    "exit E from the cell you are in, leading into an \
+                                                 unexplored cell; 3 cells from the nearest beacon",
+                ),
+                maze_option(
+                    "B",
+                    "one-way",
+                    "exit S from the cell you are in, leading onto a \
                                               one-way tile (you cannot see from outside which way \
-                                              it lets you leave)"),
+                                              it lets you leave)",
+                ),
             ],
             completing: None,
         };
@@ -10638,10 +10646,7 @@ mod tests {
             incumbent_gen: None,
             cold_start: true,
         }
-        .trial(
-            (Outcome::Completed, 10),
-            Some((Outcome::Stuck, 5)),
-        );
+        .trial((Outcome::Completed, 10), Some((Outcome::Stuck, 5)));
         let decision = consider_adoption(trial, &rank, maze_phase_budget(0, RunKind::Training));
         assert!(!decision.adopted, "a worse first set must not go live");
         assert_eq!(decision.reason, AdoptionReason::StrictlyWorse);
@@ -10749,7 +10754,11 @@ mod tests {
         let Rewrite::Accepted(lessons) = parse_maze_rewrite(&domain, &reply) else {
             panic!("a lenient read keeps what it can: {reply}");
         };
-        assert_eq!(lessons.len(), 8, "the first eight are kept, the rest dropped");
+        assert_eq!(
+            lessons.len(),
+            8,
+            "the first eight are kept, the rest dropped"
+        );
         assert_eq!(
             lessons[0].id, "l0",
             "ids are positions in the SET, so a skipped item leaves no hole"
