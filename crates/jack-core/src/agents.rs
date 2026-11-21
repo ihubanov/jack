@@ -509,17 +509,13 @@ pub fn write_set_violation(
         ));
     };
     let inside = declared.iter().any(|entry| {
-        let entry = entry.trim().trim_end_matches('/');
+        let entry = entry.trim();
         let Some(entry) = normalise_relative(entry) else {
             return false;
         };
-        match entry
-            .strip_suffix("/**")
-            .or_else(|| entry.strip_suffix("/*"))
-        {
-            Some(dir) => relative == dir || relative.starts_with(&format!("{dir}/")),
-            None => relative == entry,
-        }
+        // The SAME rule the scheduler uses to decide whether two nodes may share a round: a plan
+        // admitted for a file must not have that file refused here (see `claim_covers`).
+        claim_covers(&entry, &relative)
     });
     if inside {
         return None;
@@ -563,6 +559,40 @@ pub(crate) fn normalise_relative(path: &str) -> Option<String> {
         }
     }
     Some(out.join("/"))
+}
+
+/// Whether `claim` names `other`, or a directory containing it.
+///
+/// **One rule, two callers.** The planner's overlap check (which nodes may share a round,
+/// `graph_workers::paths_overlap`) and the write-set ENFORCEMENT (`write_set_violation`, #1643) must
+/// agree on what a declared path means, or a plan can be admitted for a file its own worker is then
+/// refused. Both call this function; neither keeps a second copy of the rule.
+///
+/// **Any path is treated as possibly a directory.** A claim only fired for a subtree when it was
+/// spelled `dir/**` or `dir/*`, so a plan that declared the directory plainly (`crates/a`) was read
+/// as naming one file and did not overlap `crates/a/x.rs`. The scheduling half then put two writers
+/// in one round over the same file, and the enforcement half refused a write the plan had allowed.
+/// Being conservative here costs a little width; being wrong the other way loses a worker's output.
+///
+/// The boundary is a path COMPONENT, not a string prefix: `crates/a` covers `crates/a/x.rs` but not
+/// `crates/ab/x.rs`.
+///
+/// Both arguments are expected normalised (see [`normalise_relative`]); the trailing `/` of a
+/// hand-written claim is tolerated, and the historical `/**` / `/*` form still reduces to its
+/// directory so data written before this rule keeps its meaning.
+#[must_use]
+pub(crate) fn claim_covers(claim: &str, other: &str) -> bool {
+    let claim = claim.trim_end_matches('/');
+    let claim = claim
+        .strip_suffix("/**")
+        .or_else(|| claim.strip_suffix("/*"))
+        .unwrap_or(claim);
+    // An empty claim would otherwise read as the project root and cover everything; nothing
+    // produces one (`validate_files` refuses it), so refuse rather than admit the whole tree.
+    if claim.is_empty() {
+        return false;
+    }
+    other == claim || other.starts_with(&format!("{claim}/"))
 }
 
 /// Whether a subagent type is **read-only** — it must not modify the workspace.
@@ -6126,6 +6156,89 @@ mod tests {
             None,
             "Bash has no `file_path`, so this guard does not claim to police it"
         );
+    }
+
+    /// #655 follow-up: a claim that names a DIRECTORY with no glob admits the files under it.
+    ///
+    /// The scheduler's overlap check and this enforcement now share one rule (`claim_covers`), and
+    /// this is the direction where disagreeing did real damage: a plan that declared `crates/core`
+    /// plainly was admitted as covering `crates/core/src/agent.rs`, so refusing the write here would
+    /// block work the plan had explicitly allowed.
+    #[test]
+    fn a_plain_directory_claim_admits_a_write_under_it() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core".to_string()];
+        assert_eq!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "a file under a plainly-named directory is inside the claim"
+        );
+        // The historical glob spelling must keep its meaning, so a plan written before this rule
+        // is enforced identically.
+        assert_eq!(
+            write_set_violation(
+                &["crates/core/**".to_string()],
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "`dir/**` and `dir` are the same claim written two ways"
+        );
+        // A trailing `/` is tolerated rather than read as a different path.
+        assert_eq!(
+            write_set_violation(
+                &["crates/core/".to_string()],
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/core/src/agent.rs"}),
+                cwd
+            ),
+            None,
+            "a trailing slash does not escape the claim"
+        );
+    }
+
+    /// The component boundary holds in the enforcement too: `crates/core` must NOT admit a write to
+    /// `crates/corex/x.rs`, or "covers" would degrade to a string prefix.
+    #[test]
+    fn a_plain_directory_claim_does_not_reach_a_sibling_prefix() {
+        let cwd = std::path::Path::new("/work/repo");
+        let declared = vec!["crates/core".to_string()];
+        assert!(
+            write_set_violation(
+                &declared,
+                "Write",
+                &serde_json::json!({"file_path": "/work/repo/crates/corex/x.rs"}),
+                cwd
+            )
+            .is_some(),
+            "`crates/corex` is not inside `crates/core`: the boundary is a path component"
+        );
+    }
+
+    /// The shared predicate read directly, so a future edit to one caller cannot silently restore
+    /// the asymmetry without a test naming it.
+    ///
+    /// `claim_covers` is deliberately DIRECTIONAL — it asks whether the claim covers the other path,
+    /// which is the question the enforcement poses. A file does not cover the directory above it, so
+    /// the reversed pair is `false` here; OVERLAP is symmetric because `graph_workers::paths_overlap`
+    /// ORs the two directions (`the_shared_overlap_rule_holds_in_both_directions` asserts that).
+    #[test]
+    fn the_shared_rule_covers_the_paths_under_a_claim() {
+        assert!(claim_covers("crates/core", "crates/core/src/agent.rs"));
+        // Directional: a file claim does not reach up to its parent directory.
+        assert!(!claim_covers("crates/core/src/agent.rs", "crates/core"));
+        assert!(claim_covers("crates/core/**", "crates/core/src/agent.rs"));
+        assert!(claim_covers("crates/core", "crates/core"));
+        assert!(!claim_covers("crates/core", "crates/corex/x.rs"));
+        assert!(!claim_covers("crates/corex/x.rs", "crates/core"));
+        // An empty claim covers nothing rather than reading as the project root.
+        assert!(!claim_covers("", "crates/core/src/agent.rs"));
     }
 }
 
