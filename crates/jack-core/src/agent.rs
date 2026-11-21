@@ -1767,6 +1767,10 @@ fn rung_two(
     crate::verify::code_evidence(used, previous, evidence)
 }
 
+// #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
+// a distinct fact the chain reads (task, log, both rungs, the budget, the observer); bundling them
+// into a struct would add a type to thread through both call sites for no reader's benefit.
+#[allow(clippy::too_many_arguments)]
 fn rung_four(
     observer: Option<&dyn TurnObserver>,
     code: &crate::verify::CodeFallback,
@@ -7477,6 +7481,9 @@ impl Agent {
     /// runtime — so both calls run on a dedicated OS thread and are joined, exactly as
     /// [`Self::report_back_gate_fires`] does. A panicked judge thread is treated as unavailable
     /// (fail closed), never as a pass.
+    // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold, as it does for
+    // `rung_four`. Same reason: each argument is a distinct fact about the turn being judged.
+    #[allow(clippy::too_many_arguments)]
     fn stop_verify(
         &self,
         used: &[crate::verify::ToolCall],
