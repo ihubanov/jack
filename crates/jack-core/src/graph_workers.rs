@@ -239,10 +239,75 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
         return ready.first().cloned().into_iter().collect();
     }
     let mut round = readers;
-    round.extend(isolated_writers);
-    // AT MOST ONE non-isolated writer: the structural half of the rule.
-    round.extend(shared_writers.into_iter().take(1));
+    // OVERLAP is a second, orthogonal reason to serialise, and it is the one a worktree does NOT
+    // fix: two subtasks that declare the same path are the same file however many checkouts they
+    // get, so admitting both would let the round's second writer discard the first's work at
+    // integration time. Admission is first-come in `ready` order and is judged against everything
+    // already admitted, so the answer stays reproducible.
+    let mut admitted: Vec<std::collections::BTreeSet<String>> = Vec::new();
+    for id in isolated_writers {
+        let Some(node) = graph.node(&id) else {
+            continue;
+        };
+        let Some(files) = write_set_of(&node.fields) else {
+            continue;
+        };
+        if admitted.iter().any(|taken| sets_overlap(taken, &files)) {
+            continue;
+        }
+        admitted.push(files);
+        round.push(id);
+    }
+    // AT MOST ONE non-isolated writer (the structural half), and only one that overlaps nothing
+    // already admitted: a shared-checkout writer is the one that cannot be fenced from a peer it
+    // declares a file with.
+    for id in shared_writers {
+        let Some(node) = graph.node(&id) else {
+            continue;
+        };
+        let Some(files) = write_set_of(&node.fields) else {
+            continue;
+        };
+        if admitted.iter().any(|taken| sets_overlap(taken, &files)) {
+            continue;
+        }
+        round.push(id);
+        break;
+    }
     round
+}
+
+/// Whether two declared write sets name any file in common.
+fn sets_overlap(
+    a: &std::collections::BTreeSet<String>,
+    b: &std::collections::BTreeSet<String>,
+) -> bool {
+    a.iter()
+        .any(|left| b.iter().any(|right| paths_overlap(left, right)))
+}
+
+/// Whether two declared entries name a common file: they are equal, or one is a `dir/**` (or
+/// `dir/*`) subtree claim that contains the other.
+///
+/// The subtree form is the only glob the producer accepts (see `jack-tools`' `normalise_files`), so
+/// honouring it here is what keeps "overlap" from silently degrading to string equality — a plan
+/// that declares `crates/jack-core/**` and `crates/jack-core/src/agent.rs` is declaring a collision,
+/// and reporting it as two disjoint claims would widen a round over the same file.
+fn paths_overlap(left: &str, right: &str) -> bool {
+    left == right || covers(left, right) || covers(right, left)
+}
+
+/// Whether `claim` names a directory subtree containing `other`.
+fn covers(claim: &str, other: &str) -> bool {
+    let Some(dir) = claim
+        .strip_suffix("/**")
+        .or_else(|| claim.strip_suffix("/*"))
+    else {
+        return false;
+    };
+    // The boundary is a path COMPONENT, not a string prefix: `crates/a` must not cover
+    // `crates/ab/x.rs`.
+    other == dir || other.starts_with(&format!("{dir}/"))
 }
 
 /// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
@@ -974,6 +1039,173 @@ mod tests {
             round.len(),
             2,
             "a reader plus AT MOST ONE non-isolated writer: {round:?}"
+        );
+    }
+
+    /// #655: isolation fixes the checkout, not the file. Two worktree-isolated subtasks that declare
+    /// the SAME path are still one file at integration time, so the overlap has to serialise them
+    /// even though each asked for its own tree.
+    #[test]
+    fn isolated_writers_that_declare_the_same_file_still_serialise() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, files)) in [
+            ("w1", json!(["shared.rs"])),
+            ("w2", json!(["shared.rs"])),
+            ("w3", json!(["own.rs"])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": files, "isolation": "worktree" }),
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        let round = safe_round(&graph, &ready_subtasks(&graph));
+        assert!(
+            round.contains(&"w1".to_string()),
+            "the first to claim shared.rs runs: {round:?}"
+        );
+        assert!(
+            !round.contains(&"w2".to_string()),
+            "a second claim on the same file must not share the round, even isolated: {round:?}"
+        );
+        assert!(
+            round.contains(&"w3".to_string()),
+            "a disjoint isolated writer is unaffected: {round:?}"
+        );
+    }
+
+    /// #655: a subtree declaration covers the files under it, so `dir/**` and `dir/x.rs` are the
+    /// same claim written two ways. Comparing only whole strings would call them disjoint and widen
+    /// a round over one file.
+    #[test]
+    fn a_subtree_claim_overlaps_a_file_inside_it() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, files)) in [
+            ("wide", json!(["crates/core/**"])),
+            ("narrow", json!(["crates/core/src/agent.rs"])),
+            // A prefix that is NOT a path component boundary must not count as covered.
+            ("sibling", json!(["crates/corex/x.rs"])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": files, "isolation": "worktree" }),
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        // `ready_subtasks` sorts, so the admission order is `narrow`, `sibling`, `wide` — the file
+        // claim is considered BEFORE the subtree that covers it.
+        let round = safe_round(&graph, &ready_subtasks(&graph));
+        assert!(
+            round.contains(&"narrow".to_string()),
+            "the file claim is admitted first: {round:?}"
+        );
+        assert!(
+            !round.contains(&"wide".to_string()),
+            "a subtree that covers an admitted file is an overlap: {round:?}"
+        );
+        assert!(
+            round.contains(&"sibling".to_string()),
+            "`crates/corex` is not inside `crates/core/**`: {round:?}"
+        );
+    }
+
+    /// #655: the acceptance criterion, end to end — the DECLARATION is what raises the width, not
+    /// the graph shape. The same decomposition with its file lists stripped runs at one, so a green
+    /// assertion here cannot be explained by the topology alone.
+    #[test]
+    fn a_decomposition_s_write_sets_raise_the_width_and_stripping_them_drops_it() {
+        use crate::planner::{Decomposition, PlannedNode};
+        let declared = Decomposition {
+            nodes: ["auth", "docs", "tests"]
+                .into_iter()
+                .map(|summary| PlannedNode {
+                    summary: summary.to_string(),
+                    files: Some(Vec::new()),
+                })
+                .collect(),
+        };
+        // Byte-identical nodes, minus the claim: this is the pre-#655 planner.
+        let stripped = Decomposition {
+            nodes: declared
+                .nodes
+                .iter()
+                .map(|node| PlannedNode {
+                    summary: node.summary.clone(),
+                    files: None,
+                })
+                .collect(),
+        };
+        let width = |decomposition: &Decomposition| {
+            let mut graph = Graph::default();
+            graph
+                .apply(&GraphEvent::Node {
+                    id: "goal".into(),
+                    kind: NodeKind::Goal,
+                    ts: 1,
+                    fields: json!({}),
+                })
+                .expect("goal");
+            let events = decomposition.to_events(&graph, "goal", 2);
+            for event in &events {
+                graph.apply(event).expect("the decomposition must apply");
+            }
+            planned_width(
+                &graph,
+                &ready_subtasks(&graph),
+                jack_graph::workers::MAX_WORKERS,
+            )
+        };
+        assert_eq!(
+            width(&declared),
+            3,
+            "three declared readers run together: the write set is what licensed it"
+        );
+        assert_eq!(
+            width(&stripped),
+            1,
+            "the same three nodes with no declared set serialise, exactly as before #655"
         );
     }
 

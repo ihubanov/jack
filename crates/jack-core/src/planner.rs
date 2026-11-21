@@ -1245,6 +1245,183 @@ pub trait PlannerSplit: Send + Sync {
     /// Re-plan the frontier: prioritise, prune, or spawn. The returned text is folded into the
     /// turn as a steer. `None` declines to re-plan, and the loop continues as it would have.
     fn plan(&self, graph: &store::Graph, frontier: &Frontier) -> Option<String>;
+
+    /// Decompose the frontier into nodes, **each carrying the files it will write** (#655).
+    ///
+    /// [`Self::plan`] returns prose, so a node it describes is undeclared and
+    /// [`crate::graph_workers::safe_round`] serialises it ("unknown means serialise") — which is why
+    /// the computed width stayed at one in practice even though the rule was correct. This is the
+    /// seam that gives a node a claim at the only moment a claim can exist: its CREATING record.
+    /// `Graph::apply` refuses a duplicate id and the journal has no amend, so a write set added by a
+    /// later record is not representable.
+    ///
+    /// Defaulted to `None` on purpose: every existing implementor compiles unchanged, and a planner
+    /// that does not decompose keeps today's behaviour byte for byte.
+    fn decompose(&self, _graph: &store::Graph, _frontier: &Frontier) -> Option<Decomposition> {
+        None
+    }
+
+    /// Whether this planner answers [`Self::decompose`] rather than [`Self::plan`].
+    ///
+    /// The loop asks exactly ONE of the two, so a decomposing planner spends one inference and not
+    /// two. Without a capability bit the loop could not tell "this planner decomposed and declined"
+    /// from "this planner only speaks prose", and would spend a second call on every decline —
+    /// doubling the planner's cost on the path where it says nothing at all.
+    fn decomposes(&self) -> bool {
+        false
+    }
+}
+
+/// One node a decomposition proposes, with the files it declares it will write.
+///
+/// `files` is the SAME shape `TodoWrite` already uses (#609): `None` means the plan did not say,
+/// which serialises the round; `Some(empty)` is a positive claim that the node writes nothing, which
+/// makes it a reader any number of peers may run beside. Keeping those two distinct is what makes
+/// the dynamic width reachable at all, so it is preserved here rather than flattened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedNode {
+    /// What the node is for. Becomes the node's `summary`, and the sub-agent's prompt.
+    pub summary: String,
+    /// Repo-relative paths this node will write, or `None` when the plan did not say.
+    pub files: Option<Vec<String>>,
+}
+
+/// A planner's decomposition of the frontier into nodes, each carrying its own write set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decomposition {
+    /// The proposed nodes, in priority order.
+    pub nodes: Vec<PlannedNode>,
+}
+
+impl Decomposition {
+    /// Validate every declared write set and **demote** what cannot be represented.
+    ///
+    /// "The model judges, code decides": the model may name paths, and this decides which of those
+    /// names is a usable claim. A node whose set fails validation becomes *undeclared* — which
+    /// [`crate::graph_workers::safe_round`] serialises — and never a writer. Dropping the claim
+    /// rather than widening on it is the safe direction: an unvalidated path could name a file
+    /// outside the workspace, and a round that runs on such a path is a round nothing can fence.
+    #[must_use]
+    pub fn validated(self) -> Self {
+        Self {
+            nodes: self
+                .nodes
+                .into_iter()
+                .map(|node| PlannedNode {
+                    files: node.files.and_then(|files| validate_files(&files)),
+                    summary: node.summary,
+                })
+                .collect(),
+        }
+    }
+
+    /// The journal records that create these nodes under `goal`.
+    ///
+    /// One [`store::Event::Node`] per planned node — with its validated `write_set` on the CREATING
+    /// record — followed by the `spawns` edge that anchors it to the goal. Ids are derived from the
+    /// summary so the same decomposition replays to the same graph, which is what lets a report
+    /// written before a kill be compared with the one after it.
+    ///
+    /// Nodes the graph **already holds** are skipped rather than re-emitted: `Graph::apply` refuses
+    /// a duplicate id, and `write_through` records that a claim has to ride the first record
+    /// because the journal has no amend. Skipping is what makes two planner turns asking for the
+    /// same work idempotent instead of a hard error.
+    #[must_use]
+    pub fn to_events(&self, graph: &store::Graph, goal: &str, ts: u64) -> Vec<store::Event> {
+        let mut events = Vec::with_capacity(self.nodes.len() * 2);
+        for (index, node) in self.nodes.iter().enumerate() {
+            let id = planned_id(&node.summary, index);
+            if graph.node(&id).is_some() {
+                continue;
+            }
+            let mut fields = serde_json::json!({
+                "summary": node.summary,
+                "source": "planner-decomposition",
+            });
+            // Absent when undeclared, so the width reads it as "did not say" rather than as a
+            // claim of independence.
+            if let Some(files) = &node.files {
+                fields["write_set"] = serde_json::json!(files);
+            }
+            events.push(store::Event::Node {
+                id: id.clone(),
+                kind: store::NodeKind::Subtask,
+                ts,
+                fields,
+            });
+            events.push(store::Event::Edge {
+                from: goal.to_string(),
+                to: id,
+                kind: store::EdgeKind::Spawns,
+            });
+        }
+        events
+    }
+}
+
+/// The id a planned node is journaled under: stable across processes, dependency-free, and distinct
+/// for two nodes that happen to share a summary.
+fn planned_id(summary: &str, index: usize) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in summary.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("plan-{hash:016x}-{index}")
+}
+
+/// Validate one node's declared files, or refuse the whole claim (`None`).
+///
+/// The rules mirror what `TodoWrite`'s producer already enforces, so a path means the same thing
+/// wherever it is declared: repo-relative (no absolute path, no `~`), no lexical escape (`..`
+/// resolved without touching the filesystem), and at most the one glob form that names a discoverable
+/// set — a directory subtree written `dir/**` or `dir/*`.
+fn validate_files(files: &[String]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in files {
+        let path = raw.trim();
+        if path.is_empty() {
+            return None;
+        }
+        if std::path::Path::new(path).is_absolute() || path.starts_with('~') {
+            return None;
+        }
+        // Lexical, so this decides from the declared STRING: a path a plan names need not exist yet,
+        // and resolving symlinks here would make the verdict depend on the checkout's state.
+        let normalised = crate::agents::normalise_relative(path)?;
+        if normalised.is_empty() || normalised.starts_with("..") {
+            return None;
+        }
+        if !is_subtree_claim(&normalised) && has_wildcard(&normalised) {
+            return None;
+        }
+        if !out.contains(&normalised) {
+            out.push(normalised);
+        }
+    }
+    Some(out)
+}
+
+/// The characters that make a declared path a glob rather than a name.
+const WILDCARD_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
+
+/// Whether `path` contains any glob metacharacter.
+fn has_wildcard(path: &str) -> bool {
+    path.contains(WILDCARD_CHARS)
+}
+
+/// Whether `path` is the ONE glob form the scheduler can compare: a trailing directory subtree,
+/// written `dir/**` or `dir/*`, with no wildcard in the directory part.
+///
+/// Anything else (`src/*.rs`, `a?b.rs`, `{x,y}.rs`) is refused rather than approximated: the overlap
+/// check decides which nodes may share a round, so a claim it cannot evaluate has to be dropped, not
+/// guessed at.
+fn is_subtree_claim(path: &str) -> bool {
+    let dir = path
+        .strip_suffix("/**")
+        .or_else(|| path.strip_suffix("/*"))
+        .unwrap_or_default();
+    !dir.is_empty() && !has_wildcard(dir)
 }
 
 #[cfg(test)]
@@ -2517,6 +2694,169 @@ mod tests {
         assert!(
             gate.take_deliver(t1 + Duration::from_secs(700)),
             "the latch was reset, so the new run can deliver its own once"
+        );
+    }
+
+    // ---- #655: the decomposition's write sets, decided in code ----
+
+    fn planned(summary: &str, files: Option<&[&str]>) -> PlannedNode {
+        PlannedNode {
+            summary: summary.to_string(),
+            files: files.map(|files| files.iter().map(|f| (*f).to_string()).collect()),
+        }
+    }
+
+    #[test]
+    fn a_declared_write_set_survives_validation_and_an_undeclared_one_stays_undeclared() {
+        let validated = Decomposition {
+            nodes: vec![
+                planned("writes one file", Some(&["crates/a.rs"])),
+                planned("writes nothing", Some(&[])),
+                planned("will not say", None),
+            ],
+        }
+        .validated();
+        assert_eq!(
+            validated.nodes[0].files.as_deref(),
+            Some(&["crates/a.rs".to_string()][..])
+        );
+        assert_eq!(
+            validated.nodes[1].files.as_deref(),
+            Some(&[][..]),
+            "a declared-empty set is a READER claim, and must not be flattened into silence"
+        );
+        assert_eq!(
+            validated.nodes[2].files, None,
+            "a node that declares nothing keeps today's behaviour: it serialises"
+        );
+    }
+
+    #[test]
+    fn a_path_outside_the_workspace_demotes_the_node_to_undeclared() {
+        // Never widened into a writer: an unvalidated path could name a file the round cannot
+        // fence, so the safe direction is to drop the claim and let the node run alone.
+        for bad in [
+            "/etc/passwd",
+            "~/.ssh/id_rsa",
+            "../../outside.rs",
+            "a/../../outside.rs",
+            "src/*.rs",
+            "   ",
+        ] {
+            let validated = Decomposition {
+                nodes: vec![planned("suspect", Some(&[bad]))],
+            }
+            .validated();
+            assert_eq!(
+                validated.nodes[0].files, None,
+                "`{bad}` must be refused, leaving the node undeclared"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lexical_escape_is_resolved_before_it_is_judged() {
+        // `src/a/../b/x.rs` denotes `src/b/x.rs`, which is inside the workspace — so it is a usable
+        // claim, normalised. The refusal above is for paths that CLIMB OUT, not for `..` per se.
+        let validated = Decomposition {
+            nodes: vec![planned("climbs back in", Some(&["src/a/../b/x.rs"]))],
+        }
+        .validated();
+        assert_eq!(
+            validated.nodes[0].files.as_deref(),
+            Some(&["src/b/x.rs".to_string()][..]),
+            "the claim is normalised, so two spellings of one file compare equal"
+        );
+    }
+
+    #[test]
+    fn a_subtree_claim_is_the_one_glob_form_accepted() {
+        let validated = Decomposition {
+            nodes: vec![planned("owns a tree", Some(&["crates/core/**"]))],
+        }
+        .validated();
+        assert_eq!(
+            validated.nodes[0].files.as_deref(),
+            Some(&["crates/core/**".to_string()][..]),
+            "`dir/**` is accepted because the scheduler can compare it"
+        );
+    }
+
+    #[test]
+    fn the_write_set_rides_the_creating_record() {
+        // The reason the claim has to be emitted HERE: `Graph::apply` refuses a duplicate id, so a
+        // write set added by a later record is not representable.
+        let decomposition = Decomposition {
+            nodes: vec![
+                planned("writer", Some(&["crates/a.rs"])),
+                planned("reader", Some(&[])),
+                planned("silent", None),
+            ],
+        }
+        .validated();
+        let mut graph = store::Graph::default();
+        // The goal has to exist before the spawn edges that point at it: `Graph::apply` refuses an
+        // edge whose `from` end does not resolve, which is the same invariant the planner relies on.
+        graph
+            .apply(&node("goal", store::NodeKind::Goal))
+            .expect("goal");
+        let events = decomposition.to_events(&graph, "goal", 7);
+        assert_eq!(
+            events.len(),
+            6,
+            "one node and one spawn edge per planned node"
+        );
+        for event in &events {
+            graph
+                .apply(event)
+                .expect("the decomposition must apply to its own graph");
+        }
+        let writer = graph
+            .nodes()
+            .find(|node| node.fields.get("summary") == Some(&json!("writer")))
+            .expect("the writer node");
+        assert_eq!(
+            writer.fields.get("write_set"),
+            Some(&json!(["crates/a.rs"])),
+            "the declared set is on the node the scheduler will read"
+        );
+        let reader = graph
+            .nodes()
+            .find(|node| node.fields.get("summary") == Some(&json!("reader")))
+            .expect("the reader node");
+        assert_eq!(
+            reader.fields.get("write_set"),
+            Some(&json!([])),
+            "declared-empty is written as an empty array, not omitted"
+        );
+        let silent = graph
+            .nodes()
+            .find(|node| node.fields.get("summary") == Some(&json!("silent")))
+            .expect("the silent node");
+        assert!(
+            silent.fields.get("write_set").is_none(),
+            "an undeclared node must carry NO field, so the width reads it as 'did not say'"
+        );
+    }
+
+    #[test]
+    fn a_node_the_graph_already_holds_is_not_emitted_twice() {
+        // Two planner turns asking for the same work must be idempotent: re-emitting the id would
+        // be a hard `Graph::apply` error, which would turn a harmless repeat into a failed turn.
+        let decomposition = Decomposition {
+            nodes: vec![planned("the same work", Some(&["a.rs"]))],
+        }
+        .validated();
+        let mut graph = store::Graph::default();
+        graph
+            .apply(&node("goal", store::NodeKind::Goal))
+            .expect("goal");
+        for event in &decomposition.to_events(&graph, "goal", 1) {
+            graph.apply(event).expect("first write");
+        }
+        assert!(
+            decomposition.to_events(&graph, "goal", 2).is_empty(),
+            "the second turn must add nothing"
         );
     }
 }
