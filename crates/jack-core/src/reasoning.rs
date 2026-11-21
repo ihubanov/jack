@@ -83,8 +83,8 @@
 
 use futures_util::Stream;
 use jack_graph::choice::{
-    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceOption, ChoiceRecord,
-    CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
+    Adoptions, Bounds, CallFrames, Calls, Choice, ChoiceBound, ChoiceGoal, ChoiceOption,
+    ChoiceRecord, CodePick, Decides, Directive, DirectiveVerb, DomainPrompts, DomainSpec, DropCheck,
     DroppedDirective, LatencyBound, MatchedLesson, Outcome, PickSource, Prefilter, RecordedOption,
     Relation, Removal, TokenBound, Verdict, WhenNoDirective,
 };
@@ -255,6 +255,255 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         end_of_phase_revert: true,
         lessons_per_set: JACK_LESSONS_PER_SET,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The MAZE domain — the instrument check's own `DomainSpec`, transcribed from the frozen run.
+// ---------------------------------------------------------------------------------------------
+//
+// Nothing here is tested for `id`, and [`jack_domain_spec`] is untouched: the maze supplies its
+// own values, which is exactly the seam §2.4 exists for. Every literal below is transcribed from
+// a source named beside it. Where that source is the read-only handover bundle, the line is cited.
+//
+// PROVENANCE — THE THREE PROMPT STRINGS ARE RECONSTRUCTED, NOT VERBATIM.
+//
+// `PROTOCOL.md:100-102` does NOT contain the maze prompt text. It defers the three prompts to
+// "the research brief, section 5" — a document that is NOT in the supplied handover bundle (nine
+// files: PROTOCOL.md, PREREG_GRAPH_SCORED.md, layout.json, mazes.jsonl, maze_env_server.py,
+// reference_outcomes.jsonl, reference_final_memories.json, graph_scored_analyze.py,
+// graph_scored_config.json) and is not present on this machine. `docs/spec/dynmem/reasoning-agent.md`
+// does not hold it either: §9.1/9.2/9.3 give the GENERIC Jack wording with a `<domain-noun>` slot,
+// and §12.4 defers the maze wording back to a source that is not in the tree.
+//
+// So the strings in [`maze_prompts`] are a RECONSTRUCTION, built from (a) the §9 template with the
+// domain noun substituted, (b) the option-description vocabulary in PROTOCOL.md:59-98, and (c) the
+// lesson vocabulary in `reference_final_memories.json`. They are faithful to the documented
+// STRUCTURE and vocabulary, but they are not evidence of the words the reference agent was shown.
+//
+// CONSEQUENCE, stated plainly: until the research brief §5 is supplied, this domain cannot claim to
+// run the TESTED wording, and the instrument check's fidelity to the reference is UNVERIFIED. The
+// parameters, the trigger, the tie rule and the parsers below do not depend on that gap.
+
+/// The maze's closed kind list, **in the tested order** (PROTOCOL.md:69-70): the known tile of an
+/// option's target cell, and `unexplored` for anything else.
+pub const MAZE_KINDS: [&str; 4] = ["unexplored", "one-way", "beacon", "goal"];
+
+/// The kind whose presence means code has **proved** completion (PROTOCOL.md:71: "If any reachable
+/// option (shown or not) leads straight onto the goal, code takes it").
+pub const MAZE_COMPLETING_KIND: &str = "goal";
+
+/// The embedding query's prefix (PROTOCOL.md:92: `"an option leads " + <everything after "leading ">`).
+/// The space is part of the parameter, exactly as it is for [`jack_domain_spec`] (item K).
+pub const MAZE_MATCH_TEXT: &str = "an option leads ";
+
+/// A maze lesson set holds at most 8. Source: the rewrite template in
+/// `docs/spec/dynmem/reasoning-agent.md:1001` ("At most 8, most important first"), which is the
+/// repo spec's own wording — NOT a quote from the absent research brief §5.
+pub const MAZE_LESSONS_PER_SET: usize = 8;
+
+/// The directive call's output cap. Source: `docs/spec/dynmem/reasoning-agent.md` §9.1 ("≤32
+/// tokens"), the repo spec's value for this call. NOT a quote from the absent research brief §5.
+pub const MAZE_DIRECTIVE_MAX_TOKENS: u32 = 32;
+
+/// The decision call's output cap. Source: `docs/spec/dynmem/reasoning-agent.md` §9.2 ("≤4
+/// tokens"); the answer is one letter. NOT a quote from the absent research brief §5.
+pub const MAZE_DECISION_MAX_TOKENS: u32 = 4;
+
+/// The maze fires the rewrite on the **tested** rule (PROTOCOL.md:100-101): a failure, or a solve
+/// in more than 1.5x the route the agent now knows. [`TriggerPolicy::FailedOnly`] would never
+/// produce the wasteful-success sets the reference run contained.
+pub const MAZE_TRIGGER_POLICY: TriggerPolicy = TriggerPolicy::Tested;
+
+/// The maze reads rewrite replies **leniently** (review D2, the tested repairs).
+pub const MAZE_PARSE_STRICTNESS: ParseStrictness = ParseStrictness::Lenient;
+
+/// The tie rule the reproduction runs: a tie adopts the candidate. Source: the repo spec's adoption
+/// rule, `docs/spec/dynmem/reasoning-agent.md` (a candidate "becomes live only if the outcome is
+/// not worse" — a tie is not worse). NOT a quote from the absent research brief §5.
+pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
+
+/// The three maze prompt strings, **RECONSTRUCTED** — see the PROVENANCE block above.
+///
+/// These are NOT verbatim from the absent research brief §5. They are built from the §9 template in
+/// `docs/spec/dynmem/reasoning-agent.md` with `<domain-noun>` substituted, the option-description
+/// vocabulary in `PROTOCOL.md:59-98`, and the lesson vocabulary in `reference_final_memories.json`.
+///
+/// The strings are literals rather than a template over a noun so the wording can be diffed against
+/// a real §5 the moment one is supplied. The rewrite prompt names the closed kind list as its
+/// required **output vocabulary**, which §9.4 states is not a domain hint; the directive and
+/// decision prompts state nothing about any kind.
+#[must_use]
+pub fn maze_prompts() -> DomainPrompts {
+    DomainPrompts {
+        directive: "You are exploring a maze. Below are the options open to you right now, each \
+                    with a label, and ONE memory from your earlier attempts. Write the single \
+                    instruction this memory gives for THIS choice, in exactly one of these forms \
+                    and nothing else:\n\
+                    PREFER <label>: <reason, at most 10 words>\n\
+                    AVOID <label>: <reason, at most 10 words>\n\
+                    not relevant\n\
+                    Use only labels from the list, and apply the memory ONLY to an option whose \
+                    description matches what the memory is about. Be definite; no 'maybe', no \
+                    restating the memory."
+            .to_string(),
+        decision: "You are exploring a maze to reach the goal. Choose which open option to take \
+                   next. The instructions listed come from your own past experience: follow them. \
+                   If two conflict, obey the AVOID. With no instruction, prefer the option most \
+                   likely to lead to the goal, then the closest one. Respond with ONLY the \
+                   option's label letter."
+            .to_string(),
+        rewrite: "You just finished one attempt at a maze. Below is the WHOLE attempt: every choice \
+                  you faced, the options you had, what you picked and what happened, then the final \
+                  map, the outcome, how many moves you wasted, and the memories you held going in. \
+                  Work out which choices cost you the attempt or wasted moves, and which memory \
+                  (if any) pushed you into them. Then rewrite your COMPLETE set of memories for a \
+                  DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the \
+                  ones that still hold, merge ones that say the same thing, fix or DROP any that \
+                  caused wasted moves or contradict each other, add what is new. At most 8, most \
+                  important first. Each memory is an object with: 'when' — the trigger, worded like \
+                  the option descriptions you are shown; 'lesson' — a direct instruction starting \
+                  with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to \
+                  prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or \
+                  null. No coordinates, no labels. Answer with ONLY a JSON array of those objects, \
+                  e.g. [{{\"when\": \"...\", \"lesson\": \"PREFER ...\", \"prefer\": \"...\", \
+                  \"avoid\": null}}], and nothing else."
+            .to_string(),
+        frames: CallFrames::tested(),
+    }
+}
+
+/// A complete maze-domain [`DomainSpec`], with the frozen run's values.
+///
+/// The parameters that are **not** `DomainSpec` fields — the rewrite trigger, the parse strictness
+/// and the tie rule — are values too, exposed as [`MAZE_TRIGGER_POLICY`],
+/// [`MAZE_PARSE_STRICTNESS`] and [`MAZE_TIE_RULE`], so a driver reads them instead of restating
+/// them. Nothing here is consulted by [`jack_domain_spec`], and no rule in this module inspects
+/// [`DomainSpec::id`].
+#[must_use]
+pub fn maze_domain_spec() -> DomainSpec {
+    DomainSpec {
+        id: "maze".to_string(),
+        kinds: MAZE_KINDS.iter().map(|kind| (*kind).to_string()).collect(),
+        prompts: maze_prompts(),
+        match_text: MAZE_MATCH_TEXT.to_string(),
+        // The maze's rank has THREE classes (repo spec `reasoning-agent.md` §2.4 / §12.4): reached
+        // the goal, with fewer or equal moves first > ran out of moves > stuck. `StalledOut` is
+        // Jack's extra tier for a child stopped by a harness cap and has no maze counterpart, so it
+        // is absent rather than placed somewhere it would silently rank a maze attempt.
+        outcome_rank: vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
+        bounds: Bounds {
+            // PROTOCOL.md:71-72: the model is called only when there are two or more options, so
+            // there is no choice budget to spend.
+            choices: ChoiceBound::Unlimited,
+            tokens: TokenBound {
+                directive: MAZE_DIRECTIVE_MAX_TOKENS,
+                decision: MAZE_DECISION_MAX_TOKENS,
+            },
+            // The frozen run had no wall-clock budget, so imposing one would manufacture abstentions
+            // it never had (see [`LatencyBound`]).
+            latency: LatencyBound::None,
+        },
+        completing_kind: Some(MAZE_COMPLETING_KIND.to_string()),
+        decides: Decides::DecisionCall,
+        // PROTOCOL.md:100: the tested CONTROL arm was this call with `(none)` as the instructions,
+        // so the no-directive case must still make the call.
+        when_no_directive: WhenNoDirective::DecisionCall,
+        // The reproduction is not stopped short of the frozen run's own rewrite count.
+        adoptions_per_phase: Adoptions::Unlimited,
+        // No automatic revert in the frozen run: a set is live because it won its trial.
+        end_of_phase_revert: false,
+        lessons_per_set: MAZE_LESSONS_PER_SET,
+        min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
+    }
+}
+
+/// The maze's rewrite trigger, with every tested value applied.
+///
+/// A constructor rather than a caller-assembled [`RewriteTrigger`], because the policy is the half
+/// that is easy to lose: [`RewriteTrigger::new`] defaults to [`TriggerPolicy::FailedOnly`], and a
+/// driver that forgets [`Self`]'s setting reproduces a different experiment while looking correct.
+/// `steps` and `known_route_steps` are what the 1.5x rule measures (PROTOCOL.md:101,114).
+#[must_use]
+pub fn maze_trigger(
+    outcome: Outcome,
+    rewrites_this_task: u32,
+    at_task_end: bool,
+    lessons_held: usize,
+    steps: Option<u32>,
+    known_route_steps: Option<u32>,
+) -> RewriteTrigger {
+    RewriteTrigger::new(outcome, rewrites_this_task, at_task_end)
+        .with_policy(MAZE_TRIGGER_POLICY)
+        .with_lessons_held(lessons_held)
+        .with_route(steps, known_route_steps)
+}
+
+/// A maze phase's adoption budget: unlimited adoptions, the maze's tie rule, and the run's kind.
+#[must_use]
+pub fn maze_phase_budget(adopted_so_far: u32, kind: RunKind) -> PhaseBudget {
+    PhaseBudget {
+        adoptions: Adoptions::Unlimited,
+        adopted_so_far,
+        kind,
+        tie_rule: MAZE_TIE_RULE,
+    }
+}
+
+/// Read one maze rewrite reply under the maze's leniency (review D2).
+///
+/// [`parse_rewrite`] is the strict door; the maze's tested repairs — keep the first eight, null an
+/// unknown kind and keep the lesson, skip a bad item — are [`ParseStrictness::Lenient`], and this
+/// names them once so no driver has to remember which door to use.
+#[must_use]
+pub fn parse_maze_rewrite(domain: &DomainSpec, answer: &str) -> Rewrite {
+    parse_rewrite_with(domain, answer, MAZE_PARSE_STRICTNESS)
+}
+
+/// The live generation a paired trial measures against, read **once** (review note 2).
+///
+/// `cold_start` and `incumbent_gen` are one fact seen two ways, and reading the pointer twice lets
+/// them disagree: a peer lane can move the pointer between the two reads, so a trial could record
+/// "there was no incumbent" alongside an incumbent generation number. Both fields are therefore
+/// filled from a single [`LessonStorage::pointer`] call, and the only way to obtain one is
+/// [`Self::read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialBaseline {
+    /// The live generation, or `None` for a scope with no pointer.
+    pub incumbent_gen: Option<u64>,
+    /// Whether this trial has **no live generation** to measure against.
+    pub cold_start: bool,
+}
+
+impl TrialBaseline {
+    /// The one pointer read both answers come from.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    pub fn read(store: &dyn LessonStorage, scope: &LessonScope) -> Result<Self, StoreError> {
+        let live = store.pointer(scope)?.map(|pointer| pointer.live);
+        Ok(Self {
+            incumbent_gen: live,
+            cold_start: live.is_none(),
+        })
+    }
+
+    /// The [`TrialRun`] baseline, with both attempts supplied by the producer.
+    ///
+    /// The candidate is `None` when the task could not be replayed (§9.5, S3), which is the only
+    /// case [`apply_adoption`] stores as `rejected-stale` without a comparison.
+    #[must_use]
+    pub fn trial(self, incumbent: (Outcome, u32), candidate: Option<(Outcome, u32)>) -> TrialRun {
+        match candidate {
+            Some(candidate_attempt) if self.cold_start => {
+                TrialRun::first(incumbent, candidate_attempt)
+            }
+            Some(candidate_attempt) => TrialRun::paired(incumbent, candidate_attempt),
+            // `cold_start` is not carried on the untrialled run: `consider_adoption` refuses it
+            // before it reads that field, so the label would be a value nobody consults.
+            None => TrialRun::untrialled(incumbent),
+        }
     }
 }
 
@@ -10176,6 +10425,310 @@ mod tests {
                 "and it advanced to the rung that produced a usable set"
             ),
             other => panic!("a validation refusal must still advance; got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The MAZE domain (§2.4 for the values; PROTOCOL.md and the repo spec §9 for the structure —
+    // the prompt STRINGS are reconstructed, see the PROVENANCE block above the constants).
+    // -----------------------------------------------------------------------------------------
+
+    /// §9.4 + §9: the maze's three prompts carry the forms their parsers depend on, the rewrite's
+    /// declared keys, and NO statement about an option kind outside the rewrite's output
+    /// vocabulary. This is the same regression test the Jack prompts pass, run over the maze's
+    /// literals — a transcribed prompt that drifted would fail here rather than in the run.
+    #[test]
+    fn the_maze_prompts_pass_the_structural_test() {
+        assert_eq!(
+            structural_violations(&maze_prompts(), &MAZE_KINDS),
+            Vec::new(),
+            "the maze prompts must be structurally sound with no kind hint"
+        );
+    }
+
+    /// The frozen parameters, each in one place so a change is a deliberate edit rather than a
+    /// quiet drift.
+    #[test]
+    fn the_maze_domain_declares_the_frozen_parameters() {
+        let domain = maze_domain_spec();
+        assert_eq!(
+            domain.kinds,
+            vec![
+                "unexplored".to_string(),
+                "one-way".to_string(),
+                "beacon".to_string(),
+                "goal".to_string()
+            ],
+            "the kinds, in the tested order (PROTOCOL.md:69-70)"
+        );
+        assert_eq!(
+            domain.completing_kind.as_deref(),
+            Some("goal"),
+            "a reachable option onto the goal is taken by code"
+        );
+        assert_eq!(domain.match_text, MAZE_MATCH_TEXT);
+        assert_eq!(domain.match_text, "an option leads ");
+        assert_eq!(
+            domain.when_no_directive,
+            WhenNoDirective::DecisionCall,
+            "the tested control arm was this call with (none)"
+        );
+        assert_eq!(domain.decides, Decides::DecisionCall);
+        assert_eq!(domain.bounds.choices, ChoiceBound::Unlimited);
+        assert_eq!(domain.bounds.latency, LatencyBound::None, "no wall clock");
+        assert_eq!(domain.bounds.tokens.directive, 32);
+        assert_eq!(domain.bounds.tokens.decision, 4);
+        assert_eq!(domain.adoptions_per_phase, Adoptions::Unlimited);
+        assert!(!domain.end_of_phase_revert, "no automatic revert");
+        assert_eq!(domain.lessons_per_set, 8);
+        assert_eq!(
+            domain.outcome_rank,
+            vec![Outcome::Completed, Outcome::OutOfBudget, Outcome::Stuck],
+            "three tiers: no maze verdict is a harness cap"
+        );
+        assert_eq!(MAZE_PARSE_STRICTNESS, ParseStrictness::Lenient);
+        assert_eq!(MAZE_TIE_RULE, TieRule::Candidate);
+    }
+
+    /// Review note 1: the WHOLE rendered map goes in `goal.summary` with `known` empty, and a
+    /// multi-line summary must survive into the decision message intact. The bug this pins is a
+    /// summary shape that only accepts one line: the map is the state, so flattening it or
+    /// re-rendering it into bullets would show the model a string the scored run never used.
+    #[test]
+    fn a_multi_line_map_survives_into_the_goal_summary_intact() {
+        // PROTOCOL.md:95-98: one character per cell, then the position line, then the legend.
+        let map = "A.?\n..G\n\nat (0, 0); exits here: ES\n\
+                   A=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown";
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: map.to_string(),
+            },
+            // The map is the state; a `known` fact list is empty, so the map cannot be bulleted or
+            // re-ordered by the fact renderer.
+            known: Vec::new(),
+            options: vec![
+                maze_option("A", "unexplored", "exit E from the cell you are in, leading into an \
+                                                 unexplored cell; 3 cells from the nearest beacon"),
+                maze_option("B", "one-way", "exit S from the cell you are in, leading onto a \
+                                              one-way tile (you cannot see from outside which way \
+                                              it lets you leave)"),
+            ],
+            completing: None,
+        };
+        choice.validate().expect("the choice is well formed");
+        assert_eq!(choice.goal.summary, map, "the summary is the map, verbatim");
+        assert!(choice.known.is_empty(), "and `known` is empty");
+
+        let text = decision_user_text(&choice, &["A".to_string(), "B".to_string()], &[]);
+        assert!(
+            text.contains(map),
+            "every map line survives, unbulleted and in order; got:\n{text}"
+        );
+        assert!(
+            text.starts_with("Map:\nA.?"),
+            "the map is the first thing under the Map heading; got:\n{text}"
+        );
+    }
+
+    /// Review note 2: `cold_start` and `incumbent_gen` are one fact from ONE pointer read. Two
+    /// reads let a peer lane move the pointer between them, so a trial could record "no incumbent"
+    /// beside an incumbent generation number.
+    #[test]
+    fn cold_start_and_incumbent_gen_come_from_one_pointer_read() {
+        let scope = store_scope();
+
+        // COLD: an absent pointer is the cold start, and it costs exactly ONE store read.
+        // `CountingStore` counts every read, so a second `pointer` call would show up as two.
+        let store = CountingStore::default();
+        let cold = TrialBaseline::read(&store, &scope).unwrap();
+        assert_eq!(cold.incumbent_gen, None);
+        assert!(cold.cold_start, "absent pointer IS the cold start");
+        assert_eq!(store.reads(), 1, "one pointer read, not two");
+
+        // LIVE: still one read, and both fields are derived from it, so they cannot disagree.
+        let live_store = MemoryLessonStore::new();
+        let generation = live_store
+            .append_generation(&scope, vec![maze_lesson("l0", "one-way")], None, 8)
+            .unwrap();
+        live_store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: scope.clone(),
+                    live: generation.gen,
+                    best: generation.gen,
+                },
+                None,
+            )
+            .unwrap();
+
+        let live = TrialBaseline::read(&live_store, &scope).unwrap();
+        assert_eq!(live.incumbent_gen, Some(generation.gen));
+        assert!(!live.cold_start);
+    }
+
+    /// Review note 3a: a first candidate that does WORSE than the attempt made holding no lessons
+    /// is refused. A cold start is not an automatic adoption.
+    #[test]
+    fn a_worse_cold_start_candidate_is_refused_strictly_worse() {
+        let rank = maze_domain_spec().outcome_rank;
+        let trial = TrialBaseline {
+            incumbent_gen: None,
+            cold_start: true,
+        }
+        .trial(
+            (Outcome::Completed, 10),
+            Some((Outcome::Stuck, 5)),
+        );
+        let decision = consider_adoption(trial, &rank, maze_phase_budget(0, RunKind::Training));
+        assert!(!decision.adopted, "a worse first set must not go live");
+        assert_eq!(decision.reason, AdoptionReason::StrictlyWorse);
+    }
+
+    /// Review note 3b: a cold-start TIE follows the configured rule. `attempt_order` says the two
+    /// attempts are equal and nothing more, so this test reads the maze's own setting rather than
+    /// asserting one hardcoded direction — and it checks the OTHER direction too, which is what
+    /// makes it a test of the setting.
+    #[test]
+    fn a_cold_start_tie_follows_the_configured_tie_rule() {
+        let rank = maze_domain_spec().outcome_rank;
+        let trial = TrialBaseline {
+            incumbent_gen: None,
+            cold_start: true,
+        }
+        .trial((Outcome::Stuck, 40), Some((Outcome::Stuck, 55)));
+
+        let adopting = consider_adoption(trial, &rank, maze_phase_budget(0, RunKind::Training));
+        assert_eq!(MAZE_TIE_RULE, TieRule::Candidate);
+        assert!(adopting.adopted, "a tie adopts the candidate");
+        assert_eq!(adopting.reason, AdoptionReason::Tie);
+
+        let keeping = consider_adoption(
+            trial,
+            &rank,
+            PhaseBudget {
+                tie_rule: TieRule::Incumbent,
+                ..maze_phase_budget(0, RunKind::Training)
+            },
+        );
+        assert!(
+            !keeping.adopted,
+            "the same trial is refused when the setting says so"
+        );
+    }
+
+    /// Review note 3c: the third rung is thinking-DISABLED. The ladder's first two rungs run with
+    /// thinking on; the third is the last chance and runs it off.
+    #[test]
+    fn the_third_rewrite_rung_is_thinking_disabled() {
+        let (first_tokens, first) = rewrite_rung(0).expect("rung 1 exists");
+        assert_eq!(first_tokens, 5_000);
+        assert_eq!(first.thinking, Some("enabled"));
+        let (second_tokens, second) = rewrite_rung(1).expect("rung 2 exists");
+        assert_eq!(second_tokens, 8_000);
+        assert_eq!(second.thinking, Some("enabled"));
+        let (third_tokens, third) = rewrite_rung(2).expect("rung 3 exists");
+        assert_eq!(third_tokens, 1_400);
+        assert_eq!(
+            third.thinking,
+            Some("disabled"),
+            "the third rung runs thinking OFF (A.7)"
+        );
+        assert!(rewrite_rung(3).is_none(), "the ladder has three rungs");
+    }
+
+    /// The maze's trigger is the tested one: a failure fires, a wasteful success fires, a clean
+    /// success WITH lessons held is skipped, and an attempt holding none always fires.
+    #[test]
+    fn the_maze_trigger_is_the_tested_policy() {
+        assert!(
+            maze_trigger(Outcome::OutOfBudget, 0, true, 3, None, None).fires(),
+            "a failure fires"
+        );
+        assert!(
+            maze_trigger(Outcome::Completed, 0, true, 3, Some(70), Some(45)).fires(),
+            "45 * 1.5 = 67.5, and 70 moves is more than that"
+        );
+        assert!(
+            !maze_trigger(Outcome::Completed, 0, true, 3, Some(45), Some(45)).fires(),
+            "a clean success with lessons held is the one skipped case"
+        );
+        assert!(
+            maze_trigger(Outcome::Completed, 0, true, 0, Some(45), Some(45)).fires(),
+            "with no lessons there was no guidance, so the attempt is worth learning from"
+        );
+    }
+
+    /// The maze reads replies leniently (D2): keep the first eight, null an unknown kind and keep
+    /// the lesson, skip a bad item — and never refuse the set for any of those.
+    #[test]
+    fn maze_rewrites_are_read_leniently() {
+        let domain = maze_domain_spec();
+        let items = (0..10)
+            .map(|i| {
+                if i == 2 {
+                    // An unknown kind is nulled and the lesson KEPT.
+                    format!("{{\"when\":\"w{i}\",\"lesson\":\"PREFER unexplored x\",\"prefer\":\"teleport\"}}")
+                } else if i == 3 {
+                    // A bad item is SKIPPED, and leaves no hole in the positional ids. It must be
+                    // VALID JSON that is merely not an object (`123`): a bare non-JSON item would
+                    // fail the whole-array parse instead of reaching the per-item skip.
+                    "123".to_string()
+                } else {
+                    format!(
+                        "{{\"when\":\"w{i}\",\"lesson\":\"PREFER unexplored {i}\",\
+                         \"prefer\":\"unexplored\",\"avoid\":null}}"
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let reply = format!("[{items}]");
+        let Rewrite::Accepted(lessons) = parse_maze_rewrite(&domain, &reply) else {
+            panic!("a lenient read keeps what it can: {reply}");
+        };
+        assert_eq!(lessons.len(), 8, "the first eight are kept, the rest dropped");
+        assert_eq!(
+            lessons[0].id, "l0",
+            "ids are positions in the SET, so a skipped item leaves no hole"
+        );
+        assert_eq!(lessons[2].id, "l2");
+        assert_eq!(
+            lessons[2].prefer, None,
+            "the unknown kind is nulled and the lesson kept"
+        );
+        // The same reply is REFUSED by the strict door, which is what makes the two doors distinct.
+        assert!(matches!(
+            parse_rewrite(&domain, &reply),
+            Rewrite::Rejected(_)
+        ));
+    }
+
+    /// A maze option with the shape the producer supplies. `relation` is `Part`: a maze option is
+    /// never one of a set of alternatives.
+    fn maze_option(label: &str, kind: &str, description: &str) -> ChoiceOption {
+        ChoiceOption {
+            label: label.to_string(),
+            kind: Some(kind.to_string()),
+            description: description.to_string(),
+            match_text: description
+                .split_once("leading ")
+                .map_or_else(|| description.to_string(), |(_, rest)| rest.to_string()),
+            relation: Relation::Part,
+            group: None,
+        }
+    }
+
+    /// A maze lesson of `kind`, with a distinct instruction so de-duplication keeps them apart.
+    fn maze_lesson(id: &str, kind: &str) -> Lesson {
+        Lesson {
+            id: id.to_string(),
+            cue: format!("choosing between an unexplored exit and a {kind} tile"),
+            instruction: format!("PREFER unexplored exits over {kind} tiles ({id})"),
+            prefer: Some("unexplored".to_string()),
+            avoid: Some(kind.to_string()),
+            stored_rank: 0,
         }
     }
 }
