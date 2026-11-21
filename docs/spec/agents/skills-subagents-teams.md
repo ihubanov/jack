@@ -239,6 +239,47 @@ The rules that matter to an operator, and they are deliberately asymmetric:
 - Values are read **per spawn**, so a change between runs takes effect on the next spawn rather than
   requiring a restart.
 
+#### 2.2.2 A declared `model:` selects the child's route (#622)
+
+An agent definition's frontmatter `model:` is a **standing pin**: it names the model that sub-agent
+type runs on, whichever session spawns it. Before this it was parsed only to annotate the roster
+row — the value was displayed and then dropped, so a pinned agent silently ran on the lead's model
+unless the *call* happened to override it, and a call's choice is the lead model's per-call
+decision rather than a pin.
+
+The precedence is fixed and has exactly one implementation (`jack_core::spawn_model`, which both the
+child's config and the refusal read):
+
+| `Agent` call's `model` | definition's `model:` | child runs on |
+|---|---|---|
+| given | any | **the call's value** — a per-call override still wins |
+| absent | given | **the definition's pin** |
+| absent | absent | **the lead's model** — today's behaviour, unchanged |
+
+This is rule 7 of `orchestration.md` ("model unset = follow the leader") read precisely: *unset*
+means follow the lead, and an explicit value means do not. Nothing here introduces a default or a
+hardcoded fallback model, which is the failure rule 7 exists to prevent.
+
+**The model must be served by the session's own endpoint.** A child has no endpoint, credential or
+base-URL surface of its own (out of scope for #622; a separate decision) — it reuses the session's
+provider. So a pin is checked against that endpoint's own `GET {base_url}/v1/models`, resolved once
+at launch, and an unserved name is a **named refusal at spawn**, before any child exists: the result
+names the model, lists what is served, and tells the lead what to do. A silent fallback to the
+lead's model is exactly what this removes — it is indistinguishable from a working pin, so the
+operator only discovers it on the bill or on a missing capability.
+
+Two cases are deliberately **not** refusals, and both matter:
+
+- **No catalogue ⇒ no check.** An endpoint that advertises nothing, a launch that could not reach it,
+  or a caller with no catalogue at all (an embedder, a stub factory, a test) knows nothing, and
+  refusing every spawn on that basis would be a worse failure than the silence being fixed. The list
+  is empty in exactly those cases and nothing is refused.
+- **No pin ⇒ no check.** A spawn naming no model follows the lead, which the session has already
+  proved works.
+
+The catalogue request is **lazy**: it is issued only when some advertised agent actually declares a
+`model:`, so a session with no pins pays nothing for this.
+
 ### 2.3 Subagent transcript records
 
 Subagent turns are written to the session transcript as **sidechain** records, marked

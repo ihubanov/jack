@@ -464,9 +464,44 @@ struct ChildFactory {
     /// inside a child lands on the SAME cell the terminal frame reads. Counting a copy here would
     /// report a number nobody aggregates.
     write_set_violations: Arc<AtomicU32>,
+    /// #622: the model ids this session's endpoint serves (`GET {base_url}/v1/models`), resolved by
+    /// the async launch path and carried here because [`ChildAgentFactory::model_refusal`] is
+    /// synchronous — a spawn is answered inline on the lead's turn and cannot await a catalogue.
+    ///
+    /// **Empty means "no catalogue", and no catalogue imposes NO check.** That is the fail-open
+    /// this seam needs: an endpoint that advertises nothing (or a launch that could not reach it)
+    /// must not turn every spawn into a refusal, and it keeps every embedder and test that supplies
+    /// no list behaving exactly as before #622.
+    models: Vec<String>,
 }
 
 impl ChildAgentFactory for ChildFactory {
+    /// #622: an unserved model name is a NAMED refusal at spawn — never a silent fallback.
+    ///
+    /// The name checked is the one [`jack_core::spawn_model`] says the child would actually run on
+    /// (the call's own `model` if given, else the definition's frontmatter pin), so the value
+    /// validated is by construction the value that runs — there is no second copy of the precedence
+    /// to drift. A spawn naming no model at all follows the lead, which this session has already
+    /// proved works, so it is never refused.
+    ///
+    /// **No catalogue means no check.** An empty list is the honest "nothing is known here" (an
+    /// endpoint that advertises nothing, a launch that could not reach it, an embedder or test that
+    /// supplies none), and refusing every spawn on that basis would be worse than the silence this
+    /// issue removes. That is also why the caller resolves the catalogue lazily and passes it in:
+    /// a session whose agents declare no pin never pays for the request.
+    fn model_refusal(&self, spec: &SubagentSpec) -> Option<String> {
+        let model = jack_core::spawn_model(spec, &self.plugin_agents)?;
+        if self.models.is_empty() || self.models.iter().any(|served| served == model) {
+            return None;
+        }
+        Some(format!(
+            "model `{model}` is not served by this session's endpoint, so this sub-agent was not \
+             spawned. Available: {}. Set a served model in the agent's frontmatter `model:`, or \
+             omit it to follow the lead.",
+            self.models.join(", ")
+        ))
+    }
+
     fn build(&self, spec: &SubagentSpec) -> Agent {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
@@ -649,8 +684,14 @@ impl ChildAgentFactory for ChildFactory {
         // refuse `jack` anyway, but with a reason that names no route, so the worker retries.
         let engine: Arc<dyn PermissionEngine> = Arc::new(NoNestedJackEngine::new(inner));
         let mut config = self.config.clone();
-        if let Some(model) = &spec.model {
-            config.model = model.clone();
+        // #622: the child's model, resolved by ONE rule — the `Agent` call's own `model` wins, else
+        // the agent definition's frontmatter pin, else the lead's. Before this the pin was parsed
+        // only to annotate the roster row, so a declared model was displayed and then ignored: the
+        // child ran on the lead's model unless the *call* asked otherwise, which is the lead
+        // model's per-call choice and therefore not a deterministic pin. `spawn_model` is the same
+        // function `model_refusal` validates through, so the value checked is the value that runs.
+        if let Some(model) = jack_core::spawn_model(spec, &self.plugin_agents) {
+            config.model = model.to_string();
         }
         // #220 thread key: the child shares the lead's session id but is NOT the main thread — its
         // own agent id namespaces every fold-cache entry it writes, so it can neither see nor
@@ -1039,6 +1080,25 @@ fn arm_child_selector(
     crate::deferred::arm_child(set, defs, judge)
 }
 
+/// #622: the endpoint's model ids, resolved for a session that could actually use them.
+///
+/// A session whose agent definitions declare no `model:` pin never pays for this. The list exists
+/// to check a **declared pin** against the service that serves this session's turns, so asking for
+/// it when nothing is pinned would be a request with no reader — and a call's own `model`
+/// parameter keeps today's pass-through either way. Any failure (no base URL, unreachable
+/// endpoint, non-2xx, empty body) yields an empty list, which
+/// [`ChildAgentFactory::model_refusal`] reads as "nothing is known" and therefore refuses nothing:
+/// an unreachable catalogue must not turn every spawn into a refusal.
+pub async fn spawn_model_catalogue(plugin_agents: &[jack_core::PluginAgent]) -> Vec<String> {
+    if !plugin_agents.iter().any(|agent| agent.model.is_some()) {
+        return Vec::new();
+    }
+    match jack_provider::base_url_from_env() {
+        Ok(base) => jack_provider::list_models(&base).await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Build the `Agent`-tool runner for a session: a [`SubagentRunner`] over [`ChildFactory`] with the
 /// real [`RuntimeDispatcher`] attached, wrapped around the `inner` runner so every other tool still
 /// dispatches normally.
@@ -1092,6 +1152,10 @@ pub fn agent_tool_runner(
     // #609 (3): the lead's own write-set-violation counter. Every graph subtask's guard increments
     // this exact cell, so `graph_counts` reports refusals that happened in a child.
     write_set_violations: Arc<AtomicU32>,
+    // #622: the model ids this session's endpoint serves. Resolved by the ASYNC launch path (a
+    // `GET {base_url}/v1/models`) and handed here because a spawn is answered inline on the lead's
+    // turn and cannot await one. Empty means "no catalogue", which imposes no check at all.
+    models: Vec<String>,
     inner: Box<dyn ToolRunner>,
 ) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
     let factory = ChildFactory {
@@ -1113,6 +1177,8 @@ pub fn agent_tool_runner(
         // #466: the same report channel the dispatcher deposits into, so a child's mid-run
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
+        // #622: the endpoint's model list, resolved by the caller while it could await one.
+        models,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let mut spawner = SubagentRunner::new(factory)
@@ -1201,6 +1267,15 @@ mod tests {
     }
 
     fn factory(facts: Facts) -> ChildFactory {
+        factory_with(Vec::new(), Vec::new(), facts)
+    }
+
+    /// The same factory carrying a plugin-agent set and an endpoint catalogue (#622).
+    fn factory_with(
+        plugin_agents: Vec<jack_core::PluginAgent>,
+        models: Vec<String>,
+        facts: Facts,
+    ) -> ChildFactory {
         let provider: Arc<dyn Provider> = Arc::new(jack_core::testing::StubProvider::default());
         let engine: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
         ChildFactory {
@@ -1215,8 +1290,8 @@ mod tests {
             denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
             // #346: no store in these wiring tests — the child fold stays inert (fail-open).
             dynmem: None,
-            // #388d: no plugin roots in these wiring tests.
-            plugin_agents: Vec::new(),
+            // #388d: no plugin roots in these wiring tests unless the test supplies one.
+            plugin_agents,
             // #445: no judge in these wiring tests; their configs are the neutral (gate-off) default.
             verify_judge: None,
             // #466: no child in these wiring tests reports; an inert channel is the neutral shape.
@@ -1224,7 +1299,141 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: empty unless the test supplies an endpoint catalogue, which imposes no check.
+            models,
         }
+    }
+
+    /// A plugin agent definition declaring a frontmatter `model:` pin.
+    fn pinned_agent(model: Option<&str>) -> jack_core::PluginAgent {
+        jack_core::PluginAgent {
+            name: "translator:translate".into(),
+            description: "translates text".into(),
+            system: "You are a translator.".into(),
+            tools: Some(vec!["Read".into()]),
+            model: model.map(str::to_string),
+        }
+    }
+
+    /// #622: a declared frontmatter `model:` actually SELECTS the child's model — the issue's ask.
+    ///
+    /// Before this the pin was parsed for the roster row and dropped, so the child ran on the lead's
+    /// model unless the *call* asked otherwise. Asserted at the child seam (`Agent::config`), which
+    /// is the config the provider is built from — not on the payload alone.
+    #[test]
+    fn a_declared_model_pin_selects_the_child_model() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("cheap-model"))],
+            vec!["cheap-model".to_string(), "lead-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.build(&spec).config().model,
+            "cheap-model",
+            "the frontmatter pin must select the child's model, not the lead's"
+        );
+    }
+
+    /// #622: the `Agent` call's own `model` still WINS over the pin (the issue's precedence).
+    #[test]
+    fn the_call_model_still_wins_over_the_declared_pin() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("cheap-model"))],
+            vec!["cheap-model".to_string(), "call-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate",
+            "model": "call-model"
+        }))
+        .unwrap();
+        assert_eq!(factory.build(&spec).config().model, "call-model");
+    }
+
+    /// #622: no `model:` anywhere is today's behaviour — the child inherits the lead's model.
+    ///
+    /// This is the non-regression that matters most: an unpinned agent must be byte-identical to
+    /// the pre-#622 path, including when a catalogue is present and does not list the lead's model.
+    #[test]
+    fn an_unpinned_agent_keeps_the_leads_model() {
+        let mut factory = factory_with(
+            vec![pinned_agent(None)],
+            vec!["only-served-model".to_string()],
+            facts(),
+        );
+        // A real lead model, so "kept the lead's" cannot pass on two empty strings agreeing.
+        factory.config.model = "lead-model".into();
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(factory.build(&spec).config().model, "lead-model");
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "a spawn naming no model must never be refused"
+        );
+    }
+
+    /// #622: an unserved model is a NAMED error at spawn, and it names the model and the fix.
+    ///
+    /// The refused name comes from the same function that sets the child's config, so the error can
+    /// only name the model that would actually have run.
+    #[test]
+    fn an_unserved_model_is_refused_by_name() {
+        let factory = factory_with(
+            vec![pinned_agent(Some("ghost-model"))],
+            vec!["cheap-model".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        let refusal = factory
+            .model_refusal(&spec)
+            .expect("an unserved pin must be refused at spawn");
+        assert!(
+            refusal.contains("ghost-model"),
+            "the refusal must name the offending model: {refusal}"
+        );
+        assert!(
+            refusal.contains("cheap-model"),
+            "the refusal must say what IS served: {refusal}"
+        );
+    }
+
+    /// #622: no catalogue is "nothing known", and nothing is refused on that basis.
+    ///
+    /// An endpoint that advertises nothing (or one the launch could not reach) must not turn every
+    /// pinned spawn into a refusal — that would be a worse failure than the silent fallback this
+    /// issue removes, and it is why the catalogue is fail-open by construction.
+    #[test]
+    fn no_catalogue_refuses_nothing() {
+        let factory = factory_with(vec![pinned_agent(Some("ghost-model"))], Vec::new(), facts());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "translate it",
+            "prompt": "translate",
+            "subagent_type": "translator:translate"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "an unknown catalogue must never refuse a spawn"
+        );
     }
 
     /// THE P-22 GOLDEN TEST — asserted at the **child seam**, the string a spawned child is actually
@@ -1338,6 +1547,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "write attempt".into(),
@@ -1562,6 +1773,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "denied probe".into(),
@@ -1723,6 +1936,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "plugin probe".into(),
@@ -1815,6 +2030,7 @@ mod tests {
             // None of these names exist in the child's assembled set (the #406 shape: an MCP
             // tool the lead is offered, but the child factory cannot provide).
             tools: Some(vec!["NotBridged".into(), "mcp__unbridged__probe".into()]),
+            model: None,
         };
         let requests = run_child_with_plugin_agents("probe:no-such-tool-agent", vec![plugin]).await;
         let advertised: BTreeSet<&str> =
@@ -1898,6 +2114,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "scope probe".into(),
@@ -2591,6 +2809,8 @@ mod tests {
             // #491: these wiring tests carry no session monitor sink (the neutral unwired shape).
             monitor_sink: None,
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            // #622: these tests carry no endpoint catalogue, which imposes no model check.
+            models: Vec::new(),
         };
         let spec = SubagentSpec {
             description: "isolated edit".into(),
@@ -2742,6 +2962,8 @@ mod tests {
                 reports: reports.clone(),
                 monitor_sink: None,
                 write_set_violations: Arc::new(AtomicU32::new(0)),
+                // #622: no endpoint catalogue here, so the model check is inert.
+                models: Vec::new(),
             };
             let spec = SubagentSpec {
                 description: "survey the parser".into(),
