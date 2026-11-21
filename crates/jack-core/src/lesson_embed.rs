@@ -128,9 +128,11 @@ fn json_string(text: &str) -> String {
 /// still goes through [`json_string`], so escaping is the library's rather than this function's.
 ///
 /// `v`, `kind`, `family` and `gen` come from [`LessonEnvelope`] because they are properties of the
-/// stored document, not of a loaded lesson. They are constant across the lessons of one set, so
-/// they add the same prefix to every lesson's text and do not change which lesson ranks nearest a
-/// query — the ordering is the only thing `select` reads.
+/// stored document, not of a loaded lesson. They are included because **the tested text had them** —
+/// reproducing that string is the whole point, since a different string is a different vector.
+/// Whether they change the ranking order was **not measured**: an embedding is not additive, so a
+/// prefix shared by every lesson of a set is not inert and may still move the cosine order. That is
+/// not a reason to drop them, only a reason not to claim more than the reproduction gives.
 #[must_use]
 pub fn lesson_text(lesson: &Lesson, form: LessonText, envelope: &LessonEnvelope) -> String {
     match form {
@@ -1522,7 +1524,7 @@ mod tests {
         // the generation follows the envelope rather than any field on the lesson.
         let avoiding = Lesson {
             prefer: None,
-            avoid: Some("oneway".into()),
+            avoid: Some("one-way".into()),
             ..lesson
         };
         let later = LessonEnvelope {
@@ -1533,7 +1535,7 @@ mod tests {
             lesson_text(&avoiding, LessonText::RecordJson, &later),
             "{\"v\":1,\"kind\":\"insight\",\"family\":\"oneway-goalregion-v1\",\"gen\":12,\
              \"when\":\"when an exit leads straight onto the goal\",\
-             \"lesson\":\"PREFER taking the exit onto the goal\",\"prefer\":null,\"avoid\":\"oneway\"}"
+             \"lesson\":\"PREFER taking the exit onto the goal\",\"prefer\":null,\"avoid\":\"one-way\"}"
         );
     }
 }
