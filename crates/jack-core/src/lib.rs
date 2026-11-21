@@ -130,6 +130,10 @@ pub mod promised_resume;
 // #596: a headless run has no reader to answer "go on", so a turn that announces work and makes no
 // call would end the run having done none of it — detected here, bounded, headless only.
 pub mod narration;
+// #640: the built-in reasoning agent's CODE half — the checks, the removal rule, the precedence
+// order, the matching selection, the bounds and the counters. Off by default (`ReasoningSettings`),
+// and it makes no model call: the transport half is a separate slice.
+pub mod reasoning;
 // #430(3): scrub token-shaped strings from a tool result before it reaches the transcript.
 pub mod redact;
 // #373: the sub-agent read budget — one nudge to produce after too many reads without an edit.

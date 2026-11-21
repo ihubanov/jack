@@ -145,6 +145,22 @@ impl ChoiceBound {
         }
         v.as_f64().map(|share| Self::Share(share as f32))
     }
+
+    /// Whether the choice at `ordinal` (0-based) among `eligible` is inside the bound.
+    ///
+    /// A share is spent in choice order: the first `share × eligible` choices are consulted and the
+    /// rest are not. The `EPSILON` is what makes a half share over ten choices consult exactly the
+    /// first five — `3/6` and friends are not exact in binary, and a bound that consulted four of
+    /// six at a half share would read as a bug in the trace.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn allows(self, ordinal: u64, eligible: u64) -> bool {
+        match self {
+            Self::Unlimited => true,
+            Self::Share(_) if eligible == 0 => false,
+            Self::Share(share) => (ordinal + 1) as f32 / eligible as f32 <= share + f32::EPSILON,
+        }
+    }
 }
 
 /// The per-call output caps, in tokens (§8.1, §9.6).
@@ -300,6 +316,16 @@ pub struct DomainSpec {
     pub adoptions_per_phase: Adoptions,
     /// Whether to revert to `best` at a phase boundary (§6.3, S3).
     pub end_of_phase_revert: bool,
+    /// The most lessons one stored **set** may hold, which is also the cap the rewrite prompt asks
+    /// for (§6.3, §9.6: 8 in the tested configuration). A domain parameter because the rewrite
+    /// prompt is the domain's own string: a prompt asking for more than the domain's set holds
+    /// would produce sets the loader must truncate.
+    pub lessons_per_set: usize,
+    /// How many tasks a generation must have been live for before it may be **ranked** against the
+    /// incumbent for `best` (§6.3, S3: 5 in the tested configuration). It governs ranking only,
+    /// **never** adoption — the two are deliberately separate tests, and merging them would let a
+    /// single lucky task move the pointer.
+    pub min_tasks_for_comparison: u64,
 }
 
 impl DomainSpec {
@@ -727,17 +753,30 @@ impl PickSource {
 /// What the agent returned for one choice (§2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    /// The labels removed for this decision. Only ever among `ALTERNATIVE` siblings, and only
-    /// while another remains — the last option is never removed. Among `PART`s, nothing is
-    /// removed: the subtask stays open and is offered again next time.
-    pub removed: Vec<String>,
+    /// The options removed for this decision, **each with the lesson that removed it** — §10.1
+    /// requires the removal event to name its cause, and a bare label could not be attributed to a
+    /// lesson or priced against the A/B's removal risk (§4). Only ever among `ALTERNATIVE`
+    /// siblings, and only while another remains — the last option is never removed, and when
+    /// **every** option is avoided, none is. Among `PART`s, nothing is removed: the subtask stays
+    /// open and is offered again next time.
+    pub removed: Vec<Removal>,
     /// The directives that survived the checks — at most four, one line each.
     pub directives: Vec<Directive>,
+    /// The directives the checks **refused**, each with the check that refused it. A directive is
+    /// in exactly one of [`Self::directives`] and this list; "issued" is both together, and no drop
+    /// is ever silently discarded (§7.3, §10.3).
+    pub dropped: Vec<DroppedDirective>,
     /// The pick, or `None` when the choice was handed to today's path.
     pub pick: Option<String>,
     /// Who picked. `None` only alongside [`Self::abstained`], because an abstention decides
     /// nothing.
     pub source: Option<PickSource>,
+    /// Whether the pick came from the decision call exactly as the model answered, or from the
+    /// **fallback** — the first remaining option, taken because the reply carried no usable label
+    /// (§9.2 / A.6). Recorded rather than inferred: a fallback pick and a model pick carry the same
+    /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
+    /// Always `false` when code picked.
+    pub fell_back: bool,
     /// Whether the agent stood down. `true` means the choice is handed to today's path unchanged:
     /// nothing removed, nothing emitted (§8.3).
     pub abstained: bool,
@@ -757,8 +796,10 @@ impl Verdict {
         Self {
             removed: Vec::new(),
             directives: Vec::new(),
+            dropped: Vec::new(),
             pick: None,
             source: None,
+            fell_back: false,
             abstained: false,
             abstain_reason: None,
         }
@@ -1054,6 +1095,12 @@ pub struct ChoiceRecord {
     pub pick: Option<String>,
     /// Who picked (§2.2, M8).
     pub source: Option<PickSource>,
+    /// Whether the pick came from the decision call exactly as the model answered, or from the
+    /// **fallback** — the first remaining option, taken because the reply carried no usable label
+    /// (§9.2 / A.6). Recorded rather than inferred: a fallback pick and a model pick are the same
+    /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
+    /// Always `false` when code picked.
+    pub fell_back: bool,
     /// Whether the agent stood down (§8.3).
     pub abstained: bool,
     /// Why it stood down, when it did.
@@ -1089,6 +1136,7 @@ impl ChoiceRecord {
             "removed": self.removed.iter().map(Removal::to_value).collect::<Vec<_>>(),
             "pick": self.pick,
             "source": self.source.map(PickSource::as_str),
+            "fell_back": self.fell_back,
             "abstained": self.abstained,
             "abstain_reason": self.abstain_reason,
             "calls": self.calls.to_value(),
@@ -1157,6 +1205,7 @@ impl ChoiceRecord {
             removed,
             pick: opt_str(v, "pick"),
             source,
+            fell_back: v.get("fell_back").and_then(Value::as_bool).unwrap_or(false),
             abstained: v.get("abstained").and_then(Value::as_bool).unwrap_or(false),
             abstain_reason: opt_str(v, "abstain_reason"),
             calls,
@@ -1339,6 +1388,8 @@ mod tests {
             when_no_directive: WhenNoDirective::TodaysPath,
             adoptions_per_phase: Adoptions::Limited(3),
             end_of_phase_revert: true,
+            lessons_per_set: 8,
+            min_tasks_for_comparison: 5,
         }
     }
 
@@ -1513,6 +1564,7 @@ mod tests {
         let verdict = Verdict::todays_path();
         assert!(verdict.removed.is_empty());
         assert!(verdict.directives.is_empty());
+        assert!(verdict.dropped.is_empty());
         assert_eq!(verdict.pick, Option::None);
         assert_eq!(verdict.source, Option::None);
         assert!(!verdict.abstained, "todays_path is not an abstention");
@@ -1586,6 +1638,7 @@ mod tests {
             removed: Vec::new(),
             pick: Some("A".to_string()),
             source: Some(PickSource::Code(CodePick::OnlyOption)),
+            fell_back: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),
@@ -1672,6 +1725,7 @@ mod tests {
             }],
             pick: Some("B".to_string()),
             source: Some(PickSource::DecisionCall),
+            fell_back: true,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls {
@@ -1705,6 +1759,7 @@ mod tests {
             removed: Vec::new(),
             pick: Option::None,
             source: Option::None,
+            fell_back: false,
             abstained: true,
             abstain_reason: Some("overran the choice budget".to_string()),
             calls: Calls::default(),
@@ -1734,6 +1789,7 @@ mod tests {
             removed: Vec::new(),
             pick: Option::None,
             source: Option::None,
+            fell_back: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),

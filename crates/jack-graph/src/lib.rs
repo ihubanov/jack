@@ -1162,6 +1162,7 @@ mod tests {
             removed: Vec::new(),
             pick: Some("A".to_string()),
             source: Some(PickSource::DecisionCall),
+            fell_back: false,
             abstained: false,
             abstain_reason: None,
             calls: Calls {
