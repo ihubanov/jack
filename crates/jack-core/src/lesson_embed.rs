@@ -119,9 +119,9 @@ impl EmbedTransport for StdHttp {
         let target = Target::parse(url)?;
         let deadline = Instant::now() + timeout;
         let mut stream = connect(&target, timeout)?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| format!("the embedding call to {url} could not set a read timeout: {e}"))?;
+        stream.set_read_timeout(Some(timeout)).map_err(|e| {
+            format!("the embedding call to {url} could not set a read timeout: {e}")
+        })?;
         stream.set_write_timeout(Some(timeout)).map_err(|e| {
             format!("the embedding call to {url} could not set a write timeout: {e}")
         })?;
@@ -200,7 +200,12 @@ impl Target {
 fn connect(target: &Target, timeout: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (target.host.as_str(), target.port)
         .to_socket_addrs()
-        .map_err(|e| format!("the embedding call to {} could not resolve: {e}", target.label()))?
+        .map_err(|e| {
+            format!(
+                "the embedding call to {} could not resolve: {e}",
+                target.label()
+            )
+        })?
         .collect();
     if addrs.is_empty() {
         return Err(format!(
@@ -320,7 +325,11 @@ fn read_response(stream: &mut TcpStream, deadline: Instant, url: &str) -> Result
                     "the embedding call to {url} timed out before the response frame completed"
                 ));
             }
-            Err(e) => return Err(format!("the embedding call to {url} failed while reading: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "the embedding call to {url} failed while reading: {e}"
+                ))
+            }
         }
     }
     Ok(raw)
@@ -422,10 +431,7 @@ pub fn config_with(get: impl Fn(&[&str]) -> Option<String>) -> Result<EmbedConfi
 /// The first set, non-empty value among `keys`, or an error naming them.
 ///
 /// Takes the getter by reference so [`config_with`] can call it once per knob without moving it.
-fn required<F: Fn(&[&str]) -> Option<String>>(
-    get: &F,
-    keys: &[&str],
-) -> Result<String, String> {
+fn required<F: Fn(&[&str]) -> Option<String>>(get: &F, keys: &[&str]) -> Result<String, String> {
     get(keys).ok_or_else(|| {
         format!(
             "the embedding endpoint is not configured: `{}` is unset, so the lessons cannot be \
@@ -471,7 +477,11 @@ impl EmbeddingSimilarity {
     /// A knob is unset or empty — see [`config_from_env`]. This is the instrument check's entry
     /// point, so it refuses rather than degrading to token overlap.
     pub fn from_env() -> Result<Self, String> {
-        Ok(Self::new(config_from_env()?, EMBED_TIMEOUT, Box::new(StdHttp)))
+        Ok(Self::new(
+            config_from_env()?,
+            EMBED_TIMEOUT,
+            Box::new(StdHttp),
+        ))
     }
 }
 
@@ -501,15 +511,11 @@ impl Similarity for EmbeddingSimilarity {
 
         // #475: the key is used ONLY on the wire. It is a `Secret`, so the header value is built
         // here and this value cannot reach an error string.
-        let headers: Vec<(&'static str, String)> = match self
-            .config
-            .api_key
-            .as_ref()
-            .filter(|key| !key.is_empty())
-        {
-            Some(key) => vec![("Authorization", format!("Bearer {}", key.expose()))],
-            None => Vec::new(),
-        };
+        let headers: Vec<(&'static str, String)> =
+            match self.config.api_key.as_ref().filter(|key| !key.is_empty()) {
+                Some(key) => vec![("Authorization", format!("Bearer {}", key.expose()))],
+                None => Vec::new(),
+            };
 
         let reply = self
             .transport
@@ -776,7 +782,10 @@ mod tests {
         let sent = transport.sent().expect("a request was made");
         assert!(sent.contains("an option leads retry"), "{sent}");
         assert!(sent.contains("PREFER retrying once"), "{sent}");
-        assert!(sent.contains("prefer retry"), "the kind is embedded: {sent}");
+        assert!(
+            sent.contains("prefer retry"),
+            "the kind is embedded: {sent}"
+        );
         assert!(sent.contains("avoid widen"), "the kind is embedded: {sent}");
         assert!(sent.contains("gte-Qwen2-1.5B-instruct"), "{sent}");
     }
@@ -847,10 +856,7 @@ mod tests {
     #[test]
     fn a_vector_count_that_does_not_match_the_lessons_is_an_error() {
         // Two lessons need three vectors (the query plus two); this body has two.
-        let transport = Canned::new(
-            200,
-            r#"{"data":[{"embedding":[1.0]},{"embedding":[1.0]}]}"#,
-        );
+        let transport = Canned::new(200, r#"{"data":[{"embedding":[1.0]},{"embedding":[1.0]}]}"#);
         let reason = similarity(&transport)
             .rank("an option leads retry", &lessons())
             .expect_err("two vectors cannot answer for two lessons and a query");
@@ -905,8 +911,8 @@ mod tests {
     fn a_width_mismatch_is_refused() {
         let lessons = lessons();
         let vectors = vec![vec![1.0, 0.0], vec![1.0, 0.0, 0.0]];
-        let reason = score_lessons(&[1.0, 0.0], &lessons, &vectors)
-            .expect_err("two widths are two spaces");
+        let reason =
+            score_lessons(&[1.0, 0.0], &lessons, &vectors).expect_err("two widths are two spaces");
         assert!(reason.contains("two embedding spaces"), "{reason}");
     }
 
@@ -919,7 +925,10 @@ mod tests {
             .rank("an option leads retry", &[])
             .expect("nothing to rank is not a failure");
         assert!(ranked.is_empty(), "{ranked:?}");
-        assert!(transport.sent().is_none(), "no request is made for no lessons");
+        assert!(
+            transport.sent().is_none(),
+            "no request is made for no lessons"
+        );
     }
 
     /// The config refusal names the knob, so an operator reading an abstain reason knows which
