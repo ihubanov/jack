@@ -275,10 +275,13 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
 // three strings in [`maze_prompts`] were taken from it. That file was an excerpt and left two
 // details open — the directive prompt's whitespace and the elided tail of the rewrite prompt.
 //
-// Both are now settled, not guessed. `prompts.json` (the research track's own dump of the scorable
-// run) holds the three system strings, the user-message templates and a rendered example of each,
-// and it is vendored at `conformance/fixtures/core/maze-prompts.json`. `maze_prompts_match_prompts_json`
-// is a live gate — not ignored — asserting every string byte for byte, and
+// Both are now settled, not guessed. `prompts.json` holds the three system strings and the
+// user-message templates **as taken from the research code**, plus a rendered example of each
+// recorded from ONE attempt run afterwards with that same code — a stand-in memory store and a 1x
+// budget, not the scored run itself. The examples are therefore a real message from the same
+// renderer, not a dump of the scored episodes. The file is vendored at
+// `conformance/fixtures/core/maze-prompts.json`. `maze_prompts_match_prompts_json` is a live gate —
+// not ignored — asserting every string byte for byte, and
 // `the_maze_rewrite_user_message_reproduces_the_recorded_message` does the same for the whole
 // 34,800-character rewrite message. The `frames` ([`CallFrames::tested`]) are likewise confirmed by
 // the fixture's `user_templates`, which spells the same headings and closing cues.
@@ -377,14 +380,17 @@ pub fn maze_prompts() -> DomainPrompts {
 /// [`DomainSpec::id`].
 ///
 /// **The driver must supply its options with `Relation::Alternative`** and one shared `group`
-/// (review M1). The maze's options are the exits from one cell: taking one forecloses the others.
-/// `Relation::Part` would mean "do all of these", and among parts a directive only ranks — nothing
-/// is ever removed — so an AVOID could never take an option off the table and §7.4.3's removal half
-/// would be dead code against the maze. The group is required by validation (an alternative needs a
-/// sibling) and can be any constant string for the cell's exits.
+/// (review M1). An option is one of the **open exits of the visited cells** — up to six, nearest
+/// first — and an exit not taken at one step stays open at the next. They are `Alternative` anyway,
+/// because the question `Relation` answers is what a directive may do at **this** choice: an AVOID
+/// must be able to take an option off the table, and only an alternative sibling may be removed
+/// (§4). `Relation::Part` would mean "do all of these", among which a directive only ranks and
+/// nothing is ever removed, so §7.4.3's removal half would be dead code against the maze. The group
+/// is required by validation (an alternative needs a sibling) and can be any constant string for
+/// the offered exits.
 ///
-/// A **forced step** — exactly one exit — is not a choice (`forced`, zero calls) and validation
-/// refuses a one-member alternative group, so a single-option step is supplied as
+/// A **forced step** — exactly one exit shown — is not a choice (`forced`, zero calls) and
+/// validation refuses a one-member alternative group, so a single-option step is supplied as
 /// `Relation::Part`: it is never offered to a directive, never removed, and code takes it anyway.
 #[must_use]
 pub fn maze_domain_spec() -> DomainSpec {
@@ -11378,13 +11384,15 @@ mod tests {
 
     /// A maze option with the shape the producer supplies.
     ///
-    /// `relation` is **`Alternative`**, not `Part`: the maze's options are the exits from one cell,
-    /// and taking one forecloses the others. `Part` would mean "do all of these", among which a
-    /// directive only ranks and **nothing is ever removed** (`Relation::Part`) — with `Part` here no
-    /// AVOID could ever take an option off the table, and the whole removal half of §7.4.3 would be
-    /// dead code against the maze.
+    /// `relation` is **`Alternative`**, not `Part`. The options are the open exits of the visited
+    /// cells — up to six, nearest first — and an untaken exit stays open at the next step; they are
+    /// not one-shot siblings. `Alternative` is still the right value because what `Relation` decides
+    /// is what a directive may do at **this** choice: an AVOID must be able to take an option off
+    /// the table, and only an alternative may be removed (§4). Under `Part` a directive only ranks
+    /// and **nothing is ever removed**, so no AVOID could ever remove an option and the whole
+    /// removal half of §7.4.3 would be dead code against the maze.
     ///
-    /// All exits of a cell share the group `"exits"`, because validation requires an alternative to
+    /// All offered exits share the group `"exits"`, because validation requires an alternative to
     /// name a group and a group to hold at least two members. A **forced step** — one option, no
     /// choice — therefore cannot be an `Alternative` at all; see the note on
     /// [`maze_domain_spec`] for what the driver does there.
