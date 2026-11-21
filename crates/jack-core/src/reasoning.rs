@@ -27,6 +27,27 @@
 //! because the maze sets several of them to unlimited or off. The `JACK_*` constants below are the
 //! Jack domains' **default values**: they fill a [`DomainSpec`] in [`jack_domain_spec`] and no rule
 //! in this module reads them. Nothing here names a domain id or branches on one.
+//!
+//! ## Owed to the call half — the research track's review, items D, L, N
+//!
+//! These are **call-half** changes, written down here so the TODO cannot drift out of the MR that
+//! owns it. None of them is implementable in a module that makes no call:
+//!
+//! - **D — proposals in selection order.** The observed CLI's directive list follows
+//!   lesson-selection order. This module takes `proposals` in the order it is handed them, so the
+//!   call half must build them in [`select`]'s order, not in completion order. Making the calls
+//!   concurrent without that ordering silently reorders every directive list in the trace.
+//! - **L — the [`Similarity`] seam becomes fallible and rank-shaped.** As shaped here it receives a
+//!   pre-rendered string and returns one number, infallibly. Real use needs `rank(query, &[Lesson])
+//!   -> Result<Vec<(usize, f32)>, E>`: one embedding call per option per choice (network, can fail),
+//!   cached lesson vectors, and the embedded text chosen by the domain. On error the choice
+//!   **abstains with a reason** rather than ranking a zero. Exact vector identity with the scored run
+//!   is not attainable; the reproduction's pass bar judges that, and the embedded text stays a
+//!   stated difference.
+//! - **N — a cost tie-break in the outcome rank.** Outcomes rank by class, then by FEWER steps: a
+//!   completed candidate that took more steps than the incumbent is *worse* and is not adopted.
+//!   [`Outcome`] carries no cost, so the adoption half must compare steps separately.
+
 
 use jack_graph::choice::{
     Adoptions, Bounds, ChoiceBound, ChoiceOption, CodePick, Decides, Directive, DirectiveVerb,
@@ -168,10 +189,10 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         id: id.to_string(),
         kinds: kinds.iter().map(|kind| (*kind).to_string()).collect(),
         prompts: jack_prompts(domain_noun, kinds, JACK_LESSONS_PER_SET),
-        // §9.6 tested wording: the query **prefix**; the per-option match text is supplied by the
-        // producer. Lessons carry no task-specific identifiers, so the target is kept out of the
-        // matched text (§7.5).
-        match_text: "an option leads".to_string(),
+        // §9.6 tested wording: the query **prefix, space included** — the scored query is the prefix
+        // concatenated with the match text ("an option leads " + match_text), so the space is part
+        // of the parameter and not of the producer's string (item K).
+        match_text: "an option leads ".to_string(),
         // Jack adds `StalledOut` between `OutOfBudget` and `Stuck`: a child stopped by a harness cap
         // did not wander, and ranking it with `Stuck` would adopt on the wrong axis (§9.5).
         outcome_rank: vec![
@@ -240,6 +261,16 @@ impl Lesson {
             text.push_str(kind);
         }
         text
+    }
+
+    /// The **lesson text** — the de-duplication key (§7.2, tested; review item J).
+    ///
+    /// Not the whole record: the key is the prose a lesson says (its `when` cue and its `lesson`
+    /// instruction), so the same advice stored twice with different declared kinds still collapses.
+    /// The record adds the kinds, and the kinds are what the key deliberately leaves out.
+    #[must_use]
+    pub fn text_key(&self) -> String {
+        format!("{} {}", self.cue, self.instruction)
     }
 
     /// Whether this lesson is eligible at a choice: **at least one** declared kind must be among the
@@ -337,11 +368,19 @@ pub fn prefilter(options: &[ChoiceOption], lessons: &[Lesson]) -> Prefilter {
 ///    directive;
 /// 2. **per option**, take that option's two most similar lessons — which is what keeps the lesson
 ///    about the dangerous option from being crowded out by lessons about cheap ones (v3);
-/// 3. **de-duplicate** by lesson text, keeping the **first** occurrence, checked as each lesson is
-///    taken so an already-seen lesson does not spend the option's quota;
+/// 3. **de-duplicate** by **lesson text**, keeping the **first** occurrence. The quota is spent
+///    BEFORE de-duplication (item I): an option takes its top two, and a lesson already seen still
+///    counts against that two. Walking past a seen lesson to find a new one instead — the first
+///    version — fills all four slots almost every time, which means more directive calls and a
+///    different lesson set than the scored run;
 /// 4. **cut to four**, in option order.
+///
+/// The query is the domain's **prefix plus the option's own match text** — `"an option leads " +
+/// match_text`, with the space (item K). Scoring the match text alone silently drops the prefix the
+/// tested wording carries.
 #[must_use]
 pub fn select(
+    domain: &DomainSpec,
     options: &[ChoiceOption],
     lessons: &[Lesson],
     similarity: &dyn Similarity,
@@ -355,10 +394,11 @@ pub fn select(
     let mut seen: Vec<String> = Vec::new();
 
     for option in options {
+        let query = format!("{}{}", domain.match_text, option.match_text);
         let mut ranked: Vec<(&Lesson, f32)> = eligible
             .iter()
             .map(|lesson| {
-                let score = similarity.score(&option.match_text, &lesson.record_text());
+                let score = similarity.score(&query, &lesson.record_text());
                 (*lesson, score)
             })
             .collect();
@@ -371,25 +411,21 @@ pub fn select(
                 .then(a.0.id.cmp(&b.0.id))
         });
 
-        let mut taken_here = 0usize;
-        for (lesson, score) in ranked {
-            let record = lesson.record_text();
-            if seen.contains(&record) {
+        // Take this option's top two FIRST, then de-duplicate: a seen lesson spends the quota.
+        for (lesson, score) in ranked.into_iter().take(LESSONS_PER_OPTION) {
+            let key = lesson.text_key();
+            if seen.contains(&key) {
                 continue;
             }
-            seen.push(record);
+            seen.push(key);
             selected.push(MatchedLesson {
                 lesson_id: lesson.id.clone(),
                 similarity: score,
                 stored_rank: lesson.stored_rank,
             });
-            taken_here += 1;
-            if selected.len() == LESSONS_PER_CHOICE || taken_here == LESSONS_PER_OPTION {
-                break;
+            if selected.len() == LESSONS_PER_CHOICE {
+                return selected;
             }
-        }
-        if selected.len() == LESSONS_PER_CHOICE {
-            return selected;
         }
     }
     selected
@@ -448,7 +484,7 @@ pub fn adjudicate(
             continue;
         };
         // Check 3: a lesson declaring no kind may issue **neither** direction — the rule note 33594
-        // A.2 flags as "do not copy from the reference".
+        // A.2 flags as "do not copy from the observed CLI".
         let declared = match directive.verb {
             DirectiveVerb::Prefer => proposal.lesson.prefer.as_deref(),
             DirectiveVerb::Avoid => proposal.lesson.avoid.as_deref(),
@@ -468,15 +504,21 @@ pub fn adjudicate(
             });
             continue;
         }
-        // Check 4 (v5a): an AVOID from a lesson that ALSO declares a prefer kind stands only if an
-        // option of that preferred kind is on offer. Without it, "prefer beacon, avoid unexplored"
-        // removed the only safe exit when no beacon exit existed.
+        // Check 4 (v5a): an AVOID from a lesson that ALSO declares a prefer kind stands only if
+        // **another** option of that preferred kind is on offer — the avoided option itself does not
+        // count. Without the exclusion, a lesson whose prefer and avoid kinds are the same keeps its
+        // AVOID alive on the strength of the very option it is avoiding; without the check at all,
+        // "prefer beacon, avoid unexplored" removed the only safe exit when no beacon exit existed.
         let avoid_with_absent_preferred_kind = directive.verb == DirectiveVerb::Avoid
-            && proposal.lesson.prefer.as_deref().is_some_and(|prefer_kind| {
-                !options
-                    .iter()
-                    .any(|o| o.kind.as_deref() == Some(prefer_kind))
-            });
+            && proposal
+                .lesson
+                .prefer
+                .as_deref()
+                .is_some_and(|prefer_kind| {
+                    !options.iter().any(|o| {
+                        o.label != directive.label && o.kind.as_deref() == Some(prefer_kind)
+                    })
+                });
         if avoid_with_absent_preferred_kind {
             result.dropped.push(DroppedDirective {
                 directive: directive.clone(),
@@ -492,9 +534,9 @@ pub fn adjudicate(
     // keeps a set of confident beliefs from emptying the table: an agent that avoids everything has
     // said nothing useful, and the decision call must still have a choice.
     let every_option_avoided = options.iter().all(|option| {
-        standing.iter().any(|p| {
-            p.directive.verb == DirectiveVerb::Avoid && p.directive.label == option.label
-        })
+        standing
+            .iter()
+            .any(|p| p.directive.verb == DirectiveVerb::Avoid && p.directive.label == option.label)
     });
     if !every_option_avoided {
         for proposal in standing
@@ -533,10 +575,11 @@ pub fn adjudicate(
         }
     }
 
-    // --- §7.4.3: precedence. A PREFER naming a removed option is dropped with its check; once
-    // anything was removed the AVOIDs are NOT shown — the option is gone, so re-stating the
-    // avoidance is a wasted line that invites the actuator to reason about what is no longer there.
-    // They are not "dropped" either: they took effect. They are simply not shown.
+    // --- §7.4.3: precedence. A PREFER naming a removed option is dropped with its check. An AVOID
+    // that **removed** its option is not dropped: it stood and it took effect, so it stays in the
+    // verdict — the rewrite input prints it as "your memories said: AVOID B: ..." (item A). What
+    // changes is only the list the DECISION CALL is shown, and that is [`shown`], derived below.
+    // The invariant this preserves: a directive is in exactly one of `directives` and `dropped`.
     for proposal in standing {
         let directive = &proposal.directive;
         if directive.verb == DirectiveVerb::Prefer
@@ -546,9 +589,6 @@ pub fn adjudicate(
                 directive: directive.clone(),
                 check: DropCheck::NamesRemovedOption,
             });
-            continue;
-        }
-        if directive.verb == DirectiveVerb::Avoid && !result.removed.is_empty() {
             continue;
         }
         result.directives.push(directive.clone());
@@ -581,7 +621,27 @@ pub fn adjudicate(
     result
 }
 
-/// The forced record for a single-option step (§7.4.5 / A.2, §9.3 / A.10).
+/// The directives the **decision call** is shown: every standing directive, minus the AVOIDs that
+/// actually removed their option (item A).
+///
+/// The split exists because the two consumers need different things from one list. The **rewrite**
+/// gets the whole verdict — an AVOID that worked is the lesson the rewrite must be able to keep, and
+/// the observed CLI prints it as "your memories said: AVOID B: ...". The **decision call** gets only
+/// what is still actionable: once the option is gone, re-stating its avoidance is a wasted line that
+/// invites the actuator to reason about what is no longer there. AVOIDs that removed nothing (a PART,
+/// or an option spared because it was the last one) stay shown, because they are then the only signal
+/// left.
+#[must_use]
+pub fn shown(verdict: &Verdict) -> Vec<&Directive> {
+    verdict
+        .directives
+        .iter()
+        .filter(|directive| {
+            !(directive.verb == DirectiveVerb::Avoid
+                && verdict.removed.iter().any(|r| r.label == directive.label))
+        })
+        .collect()
+}
 ///
 /// One option is no choice — no model call, no agent call — but the **step** is still a journal
 /// event, because the rewrite input lists forced choices as `only one option: <option> -> <result>`.
@@ -598,10 +658,11 @@ pub fn forced(options: &[ChoiceOption]) -> Option<Verdict> {
     Some(verdict)
 }
 
-/// Whether the agent is consulted at all: a **single** option is no choice (§7.4.5 / A.2).
+/// Whether the agent is consulted at all: a **single** option is no choice (§7.4.5 / A.2), and a
+/// set with a code-proved completion is taken by code before any recall or model call (item C).
 #[must_use]
-pub fn consults(options: &[ChoiceOption]) -> bool {
-    options.len() > 1
+pub fn consults(options: &[ChoiceOption], completing: Option<&str>) -> bool {
+    options.len() > 1 && completing.is_none_or(|label| !options.iter().any(|o| o.label == label))
 }
 
 /// The abstention value: nothing removed, nothing emitted, the choice proceeds exactly as today
@@ -633,7 +694,7 @@ pub enum ParsedDirective {
         label: String,
         /// The reason after the colon.
         reason: String,
-        /// The reply's **first line, verbatim** — not a re-render. The reference shows this string
+        /// The reply's **first line, verbatim** — not a re-render. The observed CLI shows this string
         /// to the decision call and the rewrite, so `PREFER B: reason` rebuilt from the fields above
         /// is close but is not the scored wording (§2.2).
         raw: String,
@@ -642,11 +703,40 @@ pub enum ParsedDirective {
     NotRelevant,
 }
 
+/// The end-of-text token the model leaks when thinking is off (#640 review, item F).
+const END_OF_TEXT_TOKEN: &str = "<|endoftext|>";
+
+/// Strip the leaked end-of-text token, and the whitespace around it, before either parser sees the
+/// reply (item F).
+///
+/// The observed CLI does this before parsing, and the leak is not hypothetical: with thinking off
+/// the model emits it, typically followed by a newline. Left in, a reply that begins with the token
+/// and a newline parses as "not relevant", and in the decision parser the token's own letters
+/// (`endoftext` -> `e`, `t`, ...) are read as option labels.
+///
+/// The trim is **conditional on the token being present**. Trimming unconditionally would also eat
+/// the leading and trailing spaces of an ordinary directive line, and the stored `raw` deliberately
+/// keeps its own spacing (see `directive_parser_takes_the_first_line_only`) — the raw first line is
+/// evidence of what the model actually wrote, so the cleaner must not quietly normalise it.
+#[must_use]
+fn clean_reply(reply: &str) -> String {
+    if !reply.contains(END_OF_TEXT_TOKEN) {
+        return reply.to_string();
+    }
+    reply.replace(END_OF_TEXT_TOKEN, "").trim().to_string()
+}
+
 /// Parse a directive call's reply: the **first line only**, and anything not starting `PREFER` or
 /// `AVOID` counts as "not relevant" (§9.1 / A.6).
 #[must_use]
 pub fn parse_directive(reply: &str) -> ParsedDirective {
-    let raw = reply.lines().next().unwrap_or("");
+    let cleaned = clean_reply(reply);
+    // The first NON-EMPTY line: leading blank lines are the same leading whitespace the cleaner
+    // strips, and a directive never starts on a blank line.
+    let raw = cleaned
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
     let first = raw.trim();
     for (verb, prefix) in [
         (DirectiveVerb::Prefer, "PREFER"),
@@ -677,10 +767,13 @@ pub fn parse_directive(reply: &str) -> ParsedDirective {
 /// invalid or missing label — the **first remaining option**, so the fallback is definite and
 /// deterministic rather than a second call.
 ///
+/// Returns the label **and whether it was the fallback**, because a fallback pick and a model pick
+/// carry the same label: without the flag an A/B reads a parser failure as agreement (item H).
 /// Returns `None` only when nothing remains to pick.
-pub fn parse_decision(reply: &str, remaining: &[String]) -> Option<String> {
+#[must_use]
+pub fn parse_decision(reply: &str, remaining: &[String]) -> Option<(String, bool)> {
     let first = remaining.first()?;
-    for ch in reply.chars() {
+    for ch in clean_reply(reply).chars() {
         if !ch.is_ascii_alphabetic() {
             continue;
         }
@@ -689,10 +782,10 @@ pub fn parse_decision(reply: &str, remaining: &[String]) -> Option<String> {
             .iter()
             .position(|label| label.eq_ignore_ascii_case(&wanted))
         {
-            return Some(remaining[index].clone());
+            return Some((remaining[index].clone(), false));
         }
     }
-    Some(first.clone())
+    Some((first.clone(), true))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -867,15 +960,44 @@ pub fn structural_violations(prompts: &DomainPrompts, kinds: &[&str]) -> Vec<Pro
         defects.push(PromptDefect::RewriteKeyMissing);
     }
 
-    // No statement about an option kind outside the rewrite's output vocabulary. The rewrite prompt
+    // No STATEMENT about an option kind outside the rewrite's output vocabulary. The rewrite prompt
     // is exempt by design (§9.4); the directive and decision prompts are the two that must carry no
     // domain hint at all, because a hint is what produced harmful AVOIDs.
+    //
+    // The test is a statement, not the bare word (review item M). A bare-word test rejects the
+    // scored maze prompt, whose decision string says "reach the goal" — and `goal` is a maze kind.
+    // It misfires the same way on Jack's plain words (`check`, `stop`, `edit`, `retry`) the moment a
+    // prompt uses one in ordinary prose. What §9.4 forbids is the prompt *telling the model about a
+    // kind*, so detection looks for the kind word in a framing that predicates something of it.
+    let directive_lower = prompts.directive.to_lowercase();
+    let decision_lower = prompts.decision.to_lowercase();
     if kinds.iter().any(|kind| {
-        !kind.is_empty() && (prompts.directive.contains(*kind) || prompts.decision.contains(*kind))
+        states_a_kind(&directive_lower, kind) || states_a_kind(&decision_lower, kind)
     }) {
         defects.push(PromptDefect::KindHint);
     }
     defects
+}
+
+/// The framings that make a kind word a **statement about the kind** (§9.4, review item M).
+///
+/// `{k}` is the kind. These are the shapes a hint takes: predicating something of the kind
+/// (`retry is not the goal`), or naming it in an instruction to prefer, avoid, choose or pick.
+/// Deliberately not a bare-word match — see the call site for what that broke.
+const KIND_STATEMENT_FRAMES: [&str; 9] = [
+    "{k} is", "{k} are", "{k} was", "prefer {k}", "avoid {k}", "choose {k}", "pick {k}",
+    "kind {k}", "{k} kind",
+];
+
+/// Whether `prompt_lower` states something about `kind`.
+fn states_a_kind(prompt_lower: &str, kind: &str) -> bool {
+    if kind.is_empty() {
+        return false;
+    }
+    let kind = kind.to_lowercase();
+    KIND_STATEMENT_FRAMES
+        .iter()
+        .any(|frame| prompt_lower.contains(&frame.replace("{k}", &kind)))
 }
 
 /// The Jack-domain wording for a domain, with its own noun, closed kind list and set cap (§9).
@@ -978,6 +1100,11 @@ mod tests {
         option(label, kind, Relation::Part)
     }
 
+    /// The domain the selection is scoped to: only its query prefix and kinds matter here.
+    fn test_domain() -> DomainSpec {
+        jack_domain_spec("ladder", &["retry", "narrow", "stop"], "recovery")
+    }
+
     fn lesson(id: &str, prefer: Option<&str>, avoid: Option<&str>) -> Lesson {
         Lesson {
             id: id.into(),
@@ -1050,17 +1177,34 @@ mod tests {
             alternative("C", "stop"),
         ];
         let proposals = vec![
-            proposal(lesson("l-prefer", Some("retry"), None), "A", DirectiveVerb::Prefer),
-            proposal(lesson("l-avoid", None, Some("retry")), "A", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-prefer", Some("retry"), None),
+                "A",
+                DirectiveVerb::Prefer,
+            ),
+            proposal(
+                lesson("l-avoid", None, Some("retry")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
         ];
         let verdict = adjudicate(&options, &proposals, None);
         assert!(
             verdict.removed.iter().any(|r| r.label == "A"),
             "the avoided option must be removed"
         );
+        // Item A: the AVOID that removed A STAYS in the verdict — the rewrite must see it as
+        // "your memories said: AVOID A". Only the DECISION call's shown list drops it.
         assert!(
-            !verdict.directives.iter().any(|d| d.label == "A"),
-            "no standing directive may still name the removed option"
+            verdict
+                .directives
+                .iter()
+                .any(|d| d.label == "A" && d.verb == DirectiveVerb::Avoid),
+            "the AVOID that removed the option is kept for the rewrite"
+        );
+        assert!(
+            !shown(&verdict).iter().any(|d| d.label == "A"),
+            "the decision call is not shown an option that is no longer on the table"
         );
         assert!(
             verdict
@@ -1076,7 +1220,11 @@ mod tests {
     #[test]
     fn kind_mismatch_is_dropped() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
-        let proposals = vec![proposal(lesson("l", None, Some("stop")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("stop")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert!(verdict.removed.is_empty());
         assert_eq!(verdict.dropped.len(), 1);
@@ -1110,11 +1258,44 @@ mod tests {
         assert!(verdict.removed.iter().any(|r| r.label == "A"));
     }
 
+    /// Item B: the option of the preferred kind must be a **different** option — the avoided option
+    /// cannot vouch for itself. A lesson whose prefer and avoid kinds are the same keeps its AVOID
+    /// alive on the strength of the very option it is avoiding, which is the failure v5a meant to
+    /// stop.
+    #[test]
+    fn the_avoided_option_cannot_satisfy_its_own_prefer_kind() {
+        // One lesson: prefer `retry`, avoid `retry`. The only retry option is the one being avoided.
+        let proposals = vec![proposal(
+            lesson("l", Some("retry"), Some("retry")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
+        let options = vec![
+            alternative("A", "retry"),
+            alternative("B", "stop"),
+            alternative("C", "narrow"),
+        ];
+        let verdict = adjudicate(&options, &proposals, None);
+        assert!(
+            verdict.removed.is_empty(),
+            "a self-referential prefer kind must not license its own AVOID"
+        );
+        assert_eq!(
+            verdict.dropped[0].check,
+            DropCheck::PreferredKindAbsent,
+            "dropped for the same reason as a wholly absent preferred kind"
+        );
+    }
+
     /// Acceptance 5: the last option is never removed.
     #[test]
     fn last_option_is_never_removed() {
         let options = vec![alternative("A", "retry")];
-        let proposals = vec![proposal(lesson("l", None, Some("retry")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("retry")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         // A single option is a forced step, so nothing is adjudicated at all.
         assert!(verdict.removed.is_empty(), "the only option must survive");
@@ -1124,8 +1305,16 @@ mod tests {
         // is then the last option, which a second AVOID may not take.
         let two = vec![alternative("A", "retry"), alternative("B", "narrow")];
         let both = vec![
-            proposal(lesson("l-1", None, Some("retry")), "A", DirectiveVerb::Avoid),
-            proposal(lesson("l-2", None, Some("narrow")), "B", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-1", None, Some("retry")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-2", None, Some("narrow")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
         ];
         let verdict = adjudicate(&two, &both, None);
         // Both are avoided, so the every-avoided rule removes none at all.
@@ -1136,7 +1325,11 @@ mod tests {
     #[test]
     fn parts_are_never_removed() {
         let options = vec![part("A", "edit"), part("B", "check")];
-        let proposals = vec![proposal(lesson("l", None, Some("edit")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("edit")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert!(
             verdict.removed.is_empty(),
@@ -1144,7 +1337,7 @@ mod tests {
         );
     }
 
-    /// §7.3.3 (A.2, "do not copy from the reference"): a lesson declaring no kind may issue
+    /// §7.3.3 (A.2, "do not copy from the observed CLI"): a lesson declaring no kind may issue
     /// neither a PREFER nor an AVOID.
     #[test]
     fn undeclared_kind_issues_nothing() {
@@ -1166,7 +1359,11 @@ mod tests {
     #[test]
     fn prefer_without_a_declared_prefer_kind_is_dropped() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
-        let proposals = vec![proposal(lesson("l", None, Some("stop")), "A", DirectiveVerb::Prefer)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("stop")),
+            "A",
+            DirectiveVerb::Prefer,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert!(verdict.directives.is_empty());
         assert_eq!(verdict.dropped[0].check, DropCheck::NoKindDeclared);
@@ -1180,7 +1377,11 @@ mod tests {
             alternative("B", "narrow"),
             alternative("C", "goal"),
         ];
-        let proposals = vec![proposal(lesson("l", None, Some("goal")), "C", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("goal")),
+            "C",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, Some("C"));
         assert!(
             verdict.removed.is_empty(),
@@ -1198,7 +1399,11 @@ mod tests {
     #[test]
     fn one_option_left_is_taken_by_code() {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
-        let proposals = vec![proposal(lesson("l", None, Some("retry")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("retry")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert_eq!(verdict.removed.len(), 1);
         assert_eq!(verdict.pick, Some("B".to_string()));
@@ -1213,11 +1418,21 @@ mod tests {
     #[test]
     fn forced_single_option_is_a_zero_call_record() {
         let options = vec![alternative("A", "retry")];
-        assert!(!consults(&options));
-        assert!(consults(&[
-            alternative("A", "retry"),
-            alternative("B", "stop")
-        ]));
+        assert!(!consults(&options, None));
+        assert!(consults(
+            &[alternative("A", "retry"), alternative("B", "stop")],
+            None
+        ));
+        // Item C: a code-proved completion is taken before any recall or model call.
+        let with_completion = [alternative("A", "retry"), alternative("B", "goal")];
+        assert!(
+            !consults(&with_completion, Some("B")),
+            "a proved completion spends no call"
+        );
+        assert!(
+            consults(&with_completion, Some("Z")),
+            "a completing label that is not on the table does not suppress the consult"
+        );
 
         let record = forced(&options).expect("a single option is a forced step");
         assert_eq!(record.pick, Some("A".to_string()));
@@ -1229,7 +1444,11 @@ mod tests {
 
         // `adjudicate` refuses to invent rules for it: the same forced record comes back, even
         // though a proposal would have avoided the only option.
-        let proposals = vec![proposal(lesson("l", None, Some("retry")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("retry")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert_eq!(verdict.source, Some(PickSource::Code(CodePick::OnlyOption)));
         assert!(verdict.removed.is_empty());
@@ -1247,8 +1466,16 @@ mod tests {
             alternative("C", "stop"),
         ];
         let proposals = vec![
-            proposal(lesson("l-a", None, Some("retry")), "A", DirectiveVerb::Avoid),
-            proposal(lesson("l-b", None, Some("narrow")), "B", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-a", None, Some("retry")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-b", None, Some("narrow")),
+                "B",
+                DirectiveVerb::Avoid,
+            ),
             proposal(lesson("l-c", None, Some("stop")), "C", DirectiveVerb::Avoid),
         ];
         let verdict = adjudicate(&options, &proposals, None);
@@ -1265,10 +1492,11 @@ mod tests {
         );
     }
 
-    /// A.4: a PREFER naming an option a standing AVOID removed is dropped with its check, and the
-    /// AVOIDs are not shown once anything was removed.
+    /// A.4: a PREFER naming an option a standing AVOID removed is dropped with its check. The AVOID
+    /// that removed it does **not** drop — it stood and took effect (item A) — so it stays in the
+    /// verdict for the rewrite while [`shown`] withholds it from the decision call.
     #[test]
-    fn after_removal_prefers_drop_and_avoids_are_hidden() {
+    fn after_removal_prefers_drop_and_avoids_leave_the_shown_list() {
         let options = vec![
             alternative("A", "retry"),
             alternative("B", "narrow"),
@@ -1276,10 +1504,26 @@ mod tests {
             alternative("D", "edit"),
         ];
         let proposals = vec![
-            proposal(lesson("l-avoid-a", None, Some("retry")), "A", DirectiveVerb::Avoid),
-            proposal(lesson("l-prefer-a", Some("retry"), None), "A", DirectiveVerb::Prefer),
-            proposal(lesson("l-prefer-b", Some("narrow"), None), "B", DirectiveVerb::Prefer),
-            proposal(lesson("l-avoid-c", None, Some("stop")), "C", DirectiveVerb::Avoid),
+            proposal(
+                lesson("l-avoid-a", None, Some("retry")),
+                "A",
+                DirectiveVerb::Avoid,
+            ),
+            proposal(
+                lesson("l-prefer-a", Some("retry"), None),
+                "A",
+                DirectiveVerb::Prefer,
+            ),
+            proposal(
+                lesson("l-prefer-b", Some("narrow"), None),
+                "B",
+                DirectiveVerb::Prefer,
+            ),
+            proposal(
+                lesson("l-avoid-c", None, Some("stop")),
+                "C",
+                DirectiveVerb::Avoid,
+            ),
         ];
         let verdict = adjudicate(&options, &proposals, None);
 
@@ -1310,13 +1554,23 @@ mod tests {
             verdict.dropped
         );
 
+        // Item A: the two AVOIDs that removed options stay in `directives` — the rewrite must see
+        // them — so the verdict holds three. What the DECISION CALL sees is `shown`, and that is
+        // just the PREFER for a surviving option.
         assert_eq!(
             verdict.directives.len(),
-            1,
-            "only the PREFER for a surviving option is shown"
+            3,
+            "the verdict keeps the AVOIDs that took effect: {:?}",
+            verdict.directives
         );
-        assert_eq!(verdict.directives[0].label, "B");
-        assert_eq!(verdict.directives[0].verb, DirectiveVerb::Prefer);
+        let shown = shown(&verdict);
+        assert_eq!(
+            shown.len(),
+            1,
+            "only the PREFER for a surviving option is shown to the decision call"
+        );
+        assert_eq!(shown[0].label, "B");
+        assert_eq!(shown[0].verb, DirectiveVerb::Prefer);
         // Two options survive (B and D), so the decision call still happens.
         assert_eq!(verdict.pick, None);
     }
@@ -1326,7 +1580,11 @@ mod tests {
     #[test]
     fn avoids_are_shown_when_nothing_was_removed() {
         let options = vec![part("A", "edit"), part("B", "check")];
-        let proposals = vec![proposal(lesson("l", None, Some("edit")), "A", DirectiveVerb::Avoid)];
+        let proposals = vec![proposal(
+            lesson("l", None, Some("edit")),
+            "A",
+            DirectiveVerb::Avoid,
+        )];
         let verdict = adjudicate(&options, &proposals, None);
         assert!(verdict.removed.is_empty());
         assert_eq!(verdict.directives.len(), 1);
@@ -1361,7 +1619,7 @@ mod tests {
             avoid: Some("retry".into()),
             stored_rank: 3,
         });
-        let selected = select(&options, &lessons, &TokenOverlap);
+        let selected = select(&test_domain(), &options, &lessons, &TokenOverlap);
         assert!(
             selected.iter().any(|s| s.lesson_id == "retry-danger"),
             "the dangerous option's lesson must survive the cut: {selected:?}"
@@ -1376,7 +1634,7 @@ mod tests {
         let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
         let lessons = vec![lesson("l", Some("goal"), Some("unexplored"))];
         assert!(
-            select(&options, &lessons, &TokenOverlap).is_empty(),
+            select(&test_domain(), &options, &lessons, &TokenOverlap).is_empty(),
             "a lesson from another domain's kinds matches nothing"
         );
         assert_eq!(directive_calls(0), 0, "no matched lesson means no call");
@@ -1385,8 +1643,139 @@ mod tests {
         assert_eq!(verdict.survivors, 0);
     }
 
-    /// The cut never exceeds four distinct lessons, and de-duplication collapses lessons whose whole
-    /// record is identical — the dedup key is the record text, not the id.
+    /// A similarity that reads a fixed table, so a selection test pins the **rule** and not the
+    /// token metric. Keyed by a marker in the query (which option) and the lesson's cue prefix.
+    struct Table(Vec<(String, String, f32)>);
+
+    impl Table {
+        fn new(rows: &[(&str, &str, f32)]) -> Self {
+            Self(
+                rows.iter()
+                    .map(|(marker, cue, score)| {
+                        ((*marker).to_string(), (*cue).to_string(), *score)
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl Similarity for Table {
+        fn score(&self, query: &str, record: &str) -> f32 {
+            self.0
+                .iter()
+                .find(|(marker, cue, _)| {
+                    query.contains(marker.as_str()) && record.starts_with(cue.as_str())
+                })
+                .map_or(0.0, |(_, _, score)| *score)
+        }
+    }
+
+    fn scored_lesson(id: &str, cue: &str, avoid: &str, rank: u32) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: cue.into(),
+            instruction: format!("avoid {avoid}"),
+            prefer: None,
+            avoid: Some(avoid.into()),
+            stored_rank: rank,
+        }
+    }
+
+    /// Item I (BLOCKER): the per-option quota is spent **before** de-duplication. Option B's top two
+    /// include a lesson A already took; that seen lesson still counts against B's two, so B adds ONE
+    /// lesson and stops — it must not walk down its ranking hunting for a second new one.
+    ///
+    /// The distinction is invisible in a count that does not fix the ranking, which is why the
+    /// similarity is a table here rather than the token metric.
+    #[test]
+    fn a_seen_lesson_spends_the_option_quota() {
+        let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
+        let lessons = vec![
+            scored_lesson("l0", "retry one", "retry", 0),
+            scored_lesson("l1", "retry two", "retry", 1),
+            scored_lesson("l2", "narrow one", "narrow", 2),
+            scored_lesson("l3", "narrow two", "narrow", 3),
+        ];
+        let table = Table::new(&[
+            ("retry", "retry one", 1.0),
+            ("retry", "retry two", 0.9),
+            ("retry", "narrow one", 0.1),
+            ("retry", "narrow two", 0.05),
+            // For B, `l0` is genuinely in the top two — the seen lesson is not an edge case.
+            ("narrow", "narrow one", 1.0),
+            ("narrow", "retry one", 0.9),
+            ("narrow", "narrow two", 0.2),
+            ("narrow", "retry two", 0.1),
+        ]);
+        let selected = select(&test_domain(), &options, &lessons, &table);
+        let ids: Vec<_> = selected.iter().map(|s| s.lesson_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["l0", "l1", "l2"],
+            "B's top two are l2 and the seen l0, so B adds only l2 — not l3 as well"
+        );
+    }
+
+    /// Items J: the de-duplication key is the **lesson text** (cue + instruction), not the whole
+    /// record. Two lessons saying the same thing with different declared kinds are one lesson.
+    #[test]
+    fn dedup_key_is_the_lesson_text_not_the_kinds() {
+        let options = vec![alternative("A", "retry"), alternative("B", "narrow")];
+        let lessons = vec![
+            Lesson {
+                id: "same-advice-avoid".into(),
+                cue: "after a repetition loop".into(),
+                instruction: "avoid retrying the same call".into(),
+                prefer: None,
+                avoid: Some("retry".into()),
+                stored_rank: 0,
+            },
+            Lesson {
+                id: "same-advice-prefer".into(),
+                cue: "after a repetition loop".into(),
+                instruction: "avoid retrying the same call".into(),
+                prefer: Some("narrow".into()),
+                avoid: None,
+                stored_rank: 1,
+            },
+        ];
+        let selected = select(&test_domain(), &options, &lessons, &Table::new(&[]));
+        assert_eq!(
+            selected.len(),
+            1,
+            "the same lesson text is one lesson even when the declared kinds differ: {selected:?}"
+        );
+        assert_eq!(
+            selected[0].lesson_id, "same-advice-avoid",
+            "every score ties, so the stored rank decides and the first occurrence is kept"
+        );
+    }
+
+    /// Item K: the query is the domain's prefix **plus** the option's match text, space included —
+    /// not the match text alone.
+    #[test]
+    fn the_query_is_the_domain_prefix_plus_the_match_text() {
+        struct Recorder(std::cell::RefCell<Vec<String>>);
+        impl Similarity for Recorder {
+            fn score(&self, query: &str, _lesson: &str) -> f32 {
+                self.0.borrow_mut().push(query.to_string());
+                0.0
+            }
+        }
+        let recorder = Recorder(std::cell::RefCell::new(Vec::new()));
+        let options = vec![alternative("A", "retry")];
+        let lessons = vec![scored_lesson("l", "retry one", "retry", 0)];
+        let _ = select(&test_domain(), &options, &lessons, &recorder);
+        let seen = recorder.0.borrow();
+        assert_eq!(
+            seen.first().map(String::as_str),
+            Some("an option leads retry after a repetition loop"),
+            "the prefix and the match text are joined with the prefix's own trailing space"
+        );
+    }
+
+    /// The cut never exceeds four distinct lessons: each option takes its top two, and the third
+    /// option's pair is never reached.
     #[test]
     fn selection_dedups_and_cuts_to_four() {
         let options = vec![
@@ -1394,49 +1783,29 @@ mod tests {
             alternative("B", "narrow"),
             alternative("C", "stop"),
         ];
-        // Distinct instruction text, so the six records are distinct and the CUT is what stops the
-        // selection — not the dedup.
         let lessons: Vec<Lesson> = (0..6u32)
-            .map(|i| Lesson {
-                id: format!("l{i}"),
-                cue: "after a repetition loop".into(),
-                instruction: format!("avoid retry number {i}"),
-                prefer: None,
-                avoid: Some("retry".into()),
-                stored_rank: i,
-            })
+            .map(|i| scored_lesson(&format!("l{i}"), &format!("cue{i}"), "retry", i))
             .collect();
-        let selected = select(&options, &lessons, &TokenOverlap);
+        // Each option's own top two are a distinct pair, so four distinct lessons fill the cut and
+        // the third option is never consulted.
+        let table = Table::new(&[
+            ("retry", "cue0", 1.0),
+            ("retry", "cue1", 0.9),
+            ("narrow", "cue2", 1.0),
+            ("narrow", "cue3", 0.9),
+            ("stop", "cue4", 1.0),
+            ("stop", "cue5", 0.9),
+        ]);
+        let selected = select(&test_domain(), &options, &lessons, &table);
         assert_eq!(selected.len(), LESSONS_PER_CHOICE, "cut to four");
         let mut ids: Vec<_> = selected.iter().map(|s| s.lesson_id.clone()).collect();
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), LESSONS_PER_CHOICE, "no lesson appears twice");
-
-        // Two lessons whose whole record is identical collapse to one, however many options see it.
-        let twins = vec![
-            Lesson {
-                id: "dup-a".into(),
-                cue: "same cue".into(),
-                instruction: "same instruction".into(),
-                prefer: None,
-                avoid: Some("retry".into()),
-                stored_rank: 0,
-            },
-            Lesson {
-                id: "dup-b".into(),
-                cue: "same cue".into(),
-                instruction: "same instruction".into(),
-                prefer: None,
-                avoid: Some("retry".into()),
-                stored_rank: 1,
-            },
-        ];
-        let selected = select(&options, &twins, &TokenOverlap);
         assert_eq!(
-            selected.len(),
-            1,
-            "identical record text is de-duplicated, not counted twice"
+            ids,
+            ["l0", "l1", "l2", "l3"],
+            "each option spends its two before the cut"
         );
     }
 
@@ -1454,7 +1823,7 @@ mod tests {
         let lessons = vec![lesson("l", None, Some("retry"))];
         // Every score equal, so the deterministic tie-break decides — the rule still works with an
         // arbitrary metric.
-        let selected = select(&options, &lessons, &AlwaysZero);
+        let selected = select(&test_domain(), &options, &lessons, &AlwaysZero);
         assert!(!selected.is_empty(), "the metric scores, it does not gate");
         assert_eq!(selected[0].similarity, 0.0);
     }
@@ -1472,7 +1841,10 @@ mod tests {
                 raw: "PREFER B: narrowing avoids the loop".into(),
             }
         );
-        assert_eq!(parse_directive("not relevant"), ParsedDirective::NotRelevant);
+        assert_eq!(
+            parse_directive("not relevant"),
+            ParsedDirective::NotRelevant
+        );
         assert_eq!(parse_directive(""), ParsedDirective::NotRelevant);
         assert_eq!(
             parse_directive("Sure! Here is the instruction: AVOID A"),
@@ -1482,7 +1854,7 @@ mod tests {
     }
 
     /// The review's carry-over from !1650: the RAW first line is kept **verbatim** — not trimmed and
-    /// not re-rendered from the parsed fields, because the reference shows that string on.
+    /// not re-rendered from the parsed fields, because the observed CLI shows that string on.
     #[test]
     fn raw_directive_line_is_kept_verbatim() {
         let reply = "  AVOID A: it loops forever  \nsecond line ignored";
@@ -1498,26 +1870,57 @@ mod tests {
         assert_ne!(raw, format!("AVOID {label}: it loops forever"));
     }
 
-    /// A.6: an invalid or missing decision label takes the first remaining option.
+    /// A.6: an invalid or missing decision label takes the first remaining option — and the pick is
+    /// FLAGGED as the fallback, so an A/B cannot read a parser failure as agreement (item H).
     #[test]
     fn decision_parser_falls_back_to_the_first_remaining() {
         let remaining = vec!["B".to_string(), "C".to_string()];
-        assert_eq!(parse_decision("C", &remaining), Some("C".to_string()));
+        assert_eq!(
+            parse_decision("C", &remaining),
+            Some(("C".to_string(), false)),
+            "a label the model actually wrote is not a fallback"
+        );
         assert_eq!(
             parse_decision("the answer is b", &remaining),
-            Some("B".to_string())
+            Some(("B".to_string(), false))
         );
         assert_eq!(
             parse_decision("nonsense", &remaining),
-            Some("B".to_string()),
-            "an invalid label takes the first remaining option"
+            Some(("B".to_string(), true)),
+            "an invalid label takes the first remaining option, and says so"
         );
         assert_eq!(
             parse_decision("A", &remaining),
-            Some("B".to_string()),
-            "a label that is no longer on the table is invalid"
+            Some(("B".to_string(), true)),
+            "a label that is no longer on the table is a fallback"
         );
         assert_eq!(parse_decision("anything", &[]), None);
+    }
+
+    /// Item F: the leaked end-of-text token and surrounding whitespace are stripped before EITHER
+    /// parser sees the reply. With thinking off the model does leak it, and left in place a decision
+    /// reply's `text` letters read as labels.
+    #[test]
+    fn leaked_end_of_text_token_is_stripped_before_parsing() {
+        // A leading leaked token and a leading newline: the directive still parses.
+        assert!(
+            matches!(
+                parse_directive("<|endoftext|>\n\nPREFER B: narrowing avoids the loop"),
+                ParsedDirective::Instruction {
+                    verb: DirectiveVerb::Prefer,
+                    ..
+                }
+            ),
+            "a leaked token before the instruction must not read as 'not relevant'"
+        );
+        // Without the strip this reply picks E/D/F from the token's own letters; with it, the real
+        // label B is the answer and it is not a fallback.
+        let remaining = vec!["B".to_string(), "E".to_string()];
+        assert_eq!(
+            parse_decision("<|endoftext|>B", &remaining),
+            Some(("B".to_string(), false)),
+            "the token's letters must not be read as a label"
+        );
     }
 
     /// A.12: the Jack wording states the required output forms, names the schema keys, and carries
@@ -1539,7 +1942,29 @@ mod tests {
     fn a_kind_hint_fails_the_structural_test() {
         let kinds = ["retry", "narrow"];
         let mut prompts = jack_prompts("recovery ladder", &kinds, JACK_LESSONS_PER_SET);
-        prompts.directive.push_str(" Remember: retry is NOT the goal.");
+        prompts
+            .directive
+            .push_str(" Remember: retry is NOT the goal.");
+        assert!(structural_violations(&prompts, &kinds).contains(&PromptDefect::KindHint));
+    }
+
+    /// Item M: the test is a **statement about a kind**, not the bare word. A bare-word test rejects
+    /// the scored maze prompt ("reach the goal" with `goal` a maze kind) and misfires on Jack's plain
+    /// words the moment prose uses one — here "retry later, narrow only when you must".
+    #[test]
+    fn a_bare_kind_word_in_prose_is_not_a_hint() {
+        let kinds = ["retry", "narrow"];
+        let mut prompts = jack_prompts("recovery ladder", &kinds, JACK_LESSONS_PER_SET);
+        prompts.decision.push_str(
+            " If the same call fails twice, retry later; narrow only when the error names a field.",
+        );
+        assert_eq!(
+            structural_violations(&prompts, &kinds),
+            Vec::new(),
+            "naming a kind in ordinary prose is not telling the model about the kind"
+        );
+        // The same words in a predicating frame ARE the hint.
+        prompts.directive.push_str(" Narrow is the wrong move here.");
         assert!(structural_violations(&prompts, &kinds).contains(&PromptDefect::KindHint));
     }
 
@@ -1589,7 +2014,10 @@ mod tests {
         assert_eq!(spec.lessons_per_set, 8);
         assert_eq!(spec.min_tasks_for_comparison, 5);
         assert_eq!(spec.adoptions_per_phase, Adoptions::Limited(3));
-        assert_eq!(spec.completing_kind, None, "completion comes from the proof");
+        assert_eq!(
+            spec.completing_kind, None,
+            "completion comes from the proof"
+        );
     }
 
     /// The review's item 2 as a test: the rules read the spec they are handed, so a domain that sets
@@ -1657,10 +2085,7 @@ mod tests {
             role: "jack-dev".into(),
             domain: "recovery".into(),
         };
-        assert_eq!(
-            scope.lesson_domain(),
-            "jack-lessons/jack/jack-dev/recovery"
-        );
+        assert_eq!(scope.lesson_domain(), "jack-lessons/jack/jack-dev/recovery");
         assert!(!scope.lesson_domain().starts_with("facts"));
     }
 

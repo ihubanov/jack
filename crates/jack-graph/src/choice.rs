@@ -771,6 +771,12 @@ pub struct Verdict {
     /// Who picked. `None` only alongside [`Self::abstained`], because an abstention decides
     /// nothing.
     pub source: Option<PickSource>,
+    /// Whether the pick came from the decision call exactly as the model answered, or from the
+    /// **fallback** — the first remaining option, taken because the reply carried no usable label
+    /// (§9.2 / A.6). Recorded rather than inferred: a fallback pick and a model pick carry the same
+    /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
+    /// Always `false` when code picked.
+    pub fell_back: bool,
     /// Whether the agent stood down. `true` means the choice is handed to today's path unchanged:
     /// nothing removed, nothing emitted (§8.3).
     pub abstained: bool,
@@ -793,6 +799,7 @@ impl Verdict {
             dropped: Vec::new(),
             pick: None,
             source: None,
+            fell_back: false,
             abstained: false,
             abstain_reason: None,
         }
@@ -1088,6 +1095,12 @@ pub struct ChoiceRecord {
     pub pick: Option<String>,
     /// Who picked (§2.2, M8).
     pub source: Option<PickSource>,
+    /// Whether the pick came from the decision call exactly as the model answered, or from the
+    /// **fallback** — the first remaining option, taken because the reply carried no usable label
+    /// (§9.2 / A.6). Recorded rather than inferred: a fallback pick and a model pick are the same
+    /// label, and an A/B that could not tell them apart would read a parser failure as agreement.
+    /// Always `false` when code picked.
+    pub fell_back: bool,
     /// Whether the agent stood down (§8.3).
     pub abstained: bool,
     /// Why it stood down, when it did.
@@ -1123,6 +1136,7 @@ impl ChoiceRecord {
             "removed": self.removed.iter().map(Removal::to_value).collect::<Vec<_>>(),
             "pick": self.pick,
             "source": self.source.map(PickSource::as_str),
+            "fell_back": self.fell_back,
             "abstained": self.abstained,
             "abstain_reason": self.abstain_reason,
             "calls": self.calls.to_value(),
@@ -1191,6 +1205,7 @@ impl ChoiceRecord {
             removed,
             pick: opt_str(v, "pick"),
             source,
+            fell_back: v.get("fell_back").and_then(Value::as_bool).unwrap_or(false),
             abstained: v.get("abstained").and_then(Value::as_bool).unwrap_or(false),
             abstain_reason: opt_str(v, "abstain_reason"),
             calls,
@@ -1623,6 +1638,7 @@ mod tests {
             removed: Vec::new(),
             pick: Some("A".to_string()),
             source: Some(PickSource::Code(CodePick::OnlyOption)),
+            fell_back: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),
@@ -1709,6 +1725,7 @@ mod tests {
             }],
             pick: Some("B".to_string()),
             source: Some(PickSource::DecisionCall),
+            fell_back: true,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls {
@@ -1742,6 +1759,7 @@ mod tests {
             removed: Vec::new(),
             pick: Option::None,
             source: Option::None,
+            fell_back: false,
             abstained: true,
             abstain_reason: Some("overran the choice budget".to_string()),
             calls: Calls::default(),
@@ -1771,6 +1789,7 @@ mod tests {
             removed: Vec::new(),
             pick: Option::None,
             source: Option::None,
+            fell_back: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),
