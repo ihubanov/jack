@@ -584,7 +584,8 @@ pub fn proposals_in_selection_order(
 /// stuck`, and the parenthesised cost rule belongs to `completed` **alone**: a cheaper `stuck` run
 /// did not do better than a dearer one, it just gave up sooner, and treating it as the better attempt
 /// would adopt a set because it failed faster. So `Stuck@40` and `Stuck@55` are [`Ordering::Equal`],
-/// and because a tie adopts, the incumbent stands on evidence rather than on step count.
+/// and a tie adopts the **candidate** (the rewritten set goes live unless its trial is strictly
+/// worse) — the step count does not enter into it.
 ///
 /// The cost comparison exists at all because the v4 failure (29/30 fell to 23/30) was a `completed`
 /// candidate adopted despite taking more steps than the incumbent: within `completed`, finishing
@@ -607,7 +608,8 @@ pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> 
         return by_class;
     }
     // Same class. Steps decide **only** among completed attempts (see the note above); every other
-    // class is a tie, and a tie adopts the incumbent (§9.5).
+    // class is a tie, and a tie adopts the **candidate** — the rewritten set goes live unless its
+    // trial is strictly worse (§9.5: `adopted = new_rank >= old_rank`).
     if a.0 == Outcome::Completed && b.0 == Outcome::Completed {
         // Fewer steps is better, so reversed again.
         return b.1.cmp(&a.1);
@@ -2295,10 +2297,11 @@ mod tests {
         assert_eq!(
             attempt_order((Outcome::Completed, 12), (Outcome::Completed, 12), rank),
             Ordering::Equal,
-            "equal outcome and equal cost is a tie — and a tie adopts (§9.5)"
+            "equal outcome and equal cost is a tie — and a tie adopts the candidate (§9.5)"
         );
         // The cost rule does NOT reach the other classes: two stuck runs are a tie whatever their
-        // step counts, and a tie adopts the incumbent. Making the cheaper one "better" would adopt
+        // step counts, and a tie adopts the **candidate** — the rewritten set goes live unless its
+        // trial is strictly worse. Making the cheaper one "better" would adopt
         // a set because it failed sooner (§9.5 ranks `completed (fewer steps better) > out of
         // budget > stuck` — the parenthesised rule belongs to `completed` alone).
         assert_eq!(
