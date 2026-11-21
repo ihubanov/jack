@@ -286,28 +286,16 @@ fn sets_overlap(
         .any(|left| b.iter().any(|right| paths_overlap(left, right)))
 }
 
-/// Whether two declared entries name a common file: they are equal, or one is a `dir/**` (or
-/// `dir/*`) subtree claim that contains the other.
+/// Whether two declared entries name a common file: one is equal to the other, or one names a
+/// directory containing the other.
 ///
-/// The subtree form is the only glob the producer accepts (see `jack-tools`' `normalise_files`), so
-/// honouring it here is what keeps "overlap" from silently degrading to string equality — a plan
-/// that declares `crates/jack-core/**` and `crates/jack-core/src/agent.rs` is declaring a collision,
-/// and reporting it as two disjoint claims would widen a round over the same file.
+/// **The SAME rule the write-set enforcement uses** (`crate::agents::claim_covers`, !1643). Keeping a
+/// second copy here is what let the two disagree: scheduling admitted two writers over one file that
+/// enforcement would then refuse, or vice versa. Any declared path is treated as possibly a
+/// directory, so a plan that declares `crates/core` (no glob) collides with `crates/core/src/agent.rs`
+/// — the case a plain string comparison called disjoint and widened a round over.
 fn paths_overlap(left: &str, right: &str) -> bool {
-    left == right || covers(left, right) || covers(right, left)
-}
-
-/// Whether `claim` names a directory subtree containing `other`.
-fn covers(claim: &str, other: &str) -> bool {
-    let Some(dir) = claim
-        .strip_suffix("/**")
-        .or_else(|| claim.strip_suffix("/*"))
-    else {
-        return false;
-    };
-    // The boundary is a path COMPONENT, not a string prefix: `crates/a` must not cover
-    // `crates/ab/x.rs`.
-    other == dir || other.starts_with(&format!("{dir}/"))
+    crate::agents::claim_covers(left, right) || crate::agents::claim_covers(right, left)
 }
 
 /// Whether a subtask asked for its own worktree (`isolation: "worktree"`, #397).
@@ -1149,6 +1137,84 @@ mod tests {
             round.contains(&"sibling".to_string()),
             "`crates/corex` is not inside `crates/core/**`: {round:?}"
         );
+    }
+
+    /// #655 follow-up: a claim that names a DIRECTORY with no glob (`crates/core`) still covers the
+    /// files under it. `covers` used to fire only for `dir/**`, so a plain directory was read as one
+    /// file and did not overlap `crates/core/src/agent.rs` — two writers into one file, admitted.
+    ///
+    /// This is the SAME case as the test above with the admission order reversed: there the file
+    /// claim was considered first and the subtree refused, here the directory is first and the file
+    /// inside it is refused. Both directions, because the old rule was asymmetric.
+    #[test]
+    fn a_plain_directory_claim_overlaps_a_file_under_it() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, files)) in [
+            // No glob: this is the spelling the old rule could not interpret.
+            ("dir", json!(["crates/core"])),
+            ("file", json!(["crates/core/src/agent.rs"])),
+            // A string prefix that is NOT a component boundary must still not count as covered.
+            ("sibling", json!(["crates/corex/x.rs"])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "write_set": files, "isolation": "worktree" }),
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: id.to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        // Sorted ready order is `dir`, `file`, `sibling`: the plain directory is admitted FIRST, so
+        // the file inside it is the one that must be held back.
+        let round = safe_round(&graph, &ready_subtasks(&graph));
+        assert!(
+            round.contains(&"dir".to_string()),
+            "the plain directory claim is admitted first: {round:?}"
+        );
+        assert!(
+            !round.contains(&"file".to_string()),
+            "a file under a plainly-named directory is an overlap: {round:?}"
+        );
+        assert!(
+            round.contains(&"sibling".to_string()),
+            "`crates/corex` is not inside `crates/core`: {round:?}"
+        );
+    }
+
+    /// The predicate itself, both directions and at the component boundary — the property the
+    /// scheduler and the enforcement now share (`crate::agents::claim_covers`).
+    #[test]
+    fn the_shared_overlap_rule_holds_in_both_directions() {
+        // Directory first, then the file it contains.
+        assert!(paths_overlap("crates/core", "crates/core/src/agent.rs"));
+        // The SAME pair reversed: the old asymmetric rule answered `false` here.
+        assert!(paths_overlap("crates/core/src/agent.rs", "crates/core"));
+        // The historical glob spelling still means its directory.
+        assert!(paths_overlap("crates/core/**", "crates/core/src/agent.rs"));
+        // A prefix that is not a path component does NOT overlap, in either direction.
+        assert!(!paths_overlap("crates/core", "crates/corex/x.rs"));
+        assert!(!paths_overlap("crates/corex/x.rs", "crates/core"));
+        // Two genuinely different files stay disjoint.
+        assert!(!paths_overlap("a.rs", "b.rs"));
     }
 
     /// #655: the acceptance criterion, end to end — the DECLARATION is what raises the width, not
