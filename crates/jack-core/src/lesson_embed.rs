@@ -33,10 +33,14 @@
 //!
 //! The frozen run built lesson vectors **once at load** and embedded only the per-option query.
 //! This seam is handed `(query, lessons)` and owns no load step, so it embeds the query and the
-//! lesson records together, per call. The **scores are the same numbers** (same model, same
-//! records, same cosine); the cost is one round trip per option per choice instead of one per load
-//! plus one per option. That is a cost difference, not a metric difference, and it is written down
-//! here rather than left to be discovered.
+//! lesson records together, per call. The scores are **not** the same numbers in the sense of being
+//! recomputed from a cached vector: the lesson side is embedded again on every call, so a score is
+//! the cosine of the same model over the same text, recomputed rather than reused. What is
+//! guaranteed is the **text** — [`lesson_text`] renders `LessonText::RecordJson` character for
+//! character as the recorded record — and a deterministic embedder returns the same vector for the
+//! same text. The cost is one round trip per option per choice instead of one per load plus one per
+//! option. That is a cost difference, not a wording difference, and it is written down here rather
+//! than left to be discovered.
 //!
 //! # Failure is loud, never a fabricated score
 //!
@@ -74,6 +78,34 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+/// The `v` every stored lesson record is written with.
+const LESSON_RECORD_V: u32 = 1;
+
+/// The `kind` every stored lesson record is written with.
+const LESSON_RECORD_KIND: &str = "insight";
+
+/// The record fields a stored lesson carries that are **not** fields of a loaded [`Lesson`].
+///
+/// They belong to the document, not to the lesson body: `v` and `kind` are constants of the stored
+/// format, `family` is the domain's, and `gen` is the number of the set being ranked (the
+/// incumbent's or the candidate's). Supplying them is what lets one domain embed the record the
+/// store actually holds while another embeds prose, without either side inventing a value — the
+/// alternative, constants baked into the renderer, would silently claim a generation number the
+/// caller never asserted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LessonEnvelope {
+    /// The record family the domain archives under (`"oneway-goalregion-v1"` for the maze).
+    pub family: String,
+    /// The generation number of the set being ranked.
+    pub generation: u64,
+}
+
+/// One value quoted and escaped exactly as `serde_json` writes a JSON string — non-ASCII goes out
+/// raw, which is what the recorded form does. Infallible: a string always has a JSON form.
+fn json_string(text: &str) -> String {
+    Value::String(text.to_string()).to_string()
+}
+
 /// Render a lesson's side of the similarity in the **domain's** chosen form (§7.2).
 ///
 /// This is the domain parameter [`LessonText`] put to work, and the reason it is a parameter rather
@@ -83,30 +115,48 @@ use std::time::{Duration, Instant};
 /// - [`LessonText::Default`] is Jack's rendering, **byte-identical to today**: it calls
 ///   [`Lesson::record_text`] and nothing else, so a domain that says nothing embeds exactly what the
 ///   seam embedded before this parameter existed.
-/// - [`LessonText::RecordJson`] is the maze's: the **whole stored record as compact JSON**, using
-///   the key names the generation record writes, so the text embedded is the record the store holds
-///   rather than a prose flattening of it.
+/// - [`LessonText::RecordJson`] is the maze's: **the whole stored record as compact JSON**, eight
+///   keys in the recorded order `v, kind, family, gen, when, lesson, prefer, avoid`. That is what
+///   the scored run embedded, so it is reproduced character for character rather than being
+///   paraphrased or reordered — a different string is a different vector.
 ///
-/// The renderer lives here rather than beside [`Lesson`] because this module owns the embedding
-/// side; `crate::reasoning` is not touched by the difference at all. Stated difference from the
-/// recorded form: the store's envelope also carries `v`, `kind`, `family` and `gen`, which are
-/// properties of the stored document, not of a loaded lesson — [`Lesson`] holds the six per-lesson
-/// fields, and inventing values for the other four would embed facts the lesson does not have.
+/// # Why this is written out by hand
+///
+/// `serde_json::json!` builds a map that sorts its keys alphabetically (nothing in this workspace
+/// enables `preserve_order`), which would emit `avoid, family, gen, kind, lesson, prefer, v, when`.
+/// The recorded form is not alphabetical, so the literal is assembled in order here. Every value
+/// still goes through [`json_string`], so escaping is the library's rather than this function's.
+///
+/// `v`, `kind`, `family` and `gen` come from [`LessonEnvelope`] because they are properties of the
+/// stored document, not of a loaded lesson. They are constant across the lessons of one set, so
+/// they add the same prefix to every lesson's text and do not change which lesson ranks nearest a
+/// query — the ordering is the only thing `select` reads.
 #[must_use]
-pub fn lesson_text(lesson: &Lesson, form: LessonText) -> String {
+pub fn lesson_text(lesson: &Lesson, form: LessonText, envelope: &LessonEnvelope) -> String {
     match form {
         LessonText::Default => lesson.record_text(),
         // Compact because the embedded text is not read by a human: `,` and `:` without spaces is
-        // the recorded separator set, and whitespace would only spend the model's context.
-        LessonText::RecordJson => serde_json::json!({
-            "id": lesson.id,
-            "when": lesson.cue,
-            "lesson": lesson.instruction,
-            "prefer": lesson.prefer,
-            "avoid": lesson.avoid,
-            "stored_rank": lesson.stored_rank,
-        })
-        .to_string(),
+        // the recorded separator set, and whitespace would only spend the model's context. The key
+        // ORDER is part of the recorded form, so the fields are emitted one by one below.
+        LessonText::RecordJson => {
+            // `prefer`/`avoid` are the kind string or JSON `null`; the key is always present.
+            let kind = |value: Option<&str>| match value {
+                Some(kind) => json_string(kind),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"v\":{},\"kind\":{},\"family\":{},\"gen\":{},\"when\":{},\"lesson\":{},\
+                 \"prefer\":{},\"avoid\":{}}}",
+                LESSON_RECORD_V,
+                json_string(LESSON_RECORD_KIND),
+                json_string(&envelope.family),
+                envelope.generation,
+                json_string(&lesson.cue),
+                json_string(&lesson.instruction),
+                kind(lesson.prefer.as_deref()),
+                kind(lesson.avoid.as_deref()),
+            )
+        }
     }
 }
 
@@ -567,6 +617,9 @@ pub struct EmbeddingSimilarity {
     config: EmbedConfig,
     /// Which text represents a lesson, from the domain that is doing the ranking.
     form: LessonText,
+    /// The record fields no [`Lesson`] carries — the domain's family and the generation being
+    /// ranked. Supplied at construction because one similarity ranks one set.
+    envelope: LessonEnvelope,
     timeout: Duration,
     transport: Box<dyn EmbedTransport + Send + Sync>,
 }
@@ -577,16 +630,22 @@ impl EmbeddingSimilarity {
     /// `form` is the domain's [`LessonText`] parameter — the caller passes the one its
     /// [`jack_graph::choice::DomainSpec`] declares, so the same similarity serves a domain that
     /// embeds prose and one that embeds records. [`LessonText::default`] is Jack's rendering.
+    ///
+    /// `envelope` carries the record fields no [`Lesson`] holds: the domain's family and the
+    /// generation being ranked. A similarity ranks one set, so one envelope is right for it; the
+    /// driver builds a new similarity per set rather than rebuilding lessons.
     #[must_use]
     pub fn new(
         config: EmbedConfig,
         form: LessonText,
+        envelope: LessonEnvelope,
         timeout: Duration,
         transport: Box<dyn EmbedTransport + Send + Sync>,
     ) -> Self {
         Self {
             config,
             form,
+            envelope,
             timeout,
             transport,
         }
@@ -594,16 +653,17 @@ impl EmbeddingSimilarity {
 
     /// Build the live similarity from Jack's knobs ([`config_from_env`]) over [`StdHttp`].
     ///
-    /// `form` is the domain's [`LessonText`] parameter, as in [`Self::new`].
+    /// `form` and `envelope` are as in [`Self::new`].
     ///
     /// # Errors
     ///
     /// A knob is unset or empty — see [`config_from_env`]. This is the instrument check's entry
     /// point, so it refuses rather than degrading to token overlap.
-    pub fn from_env(form: LessonText) -> Result<Self, String> {
+    pub fn from_env(form: LessonText, envelope: LessonEnvelope) -> Result<Self, String> {
         Ok(Self::new(
             config_from_env()?,
             form,
+            envelope,
             EMBED_TIMEOUT,
             Box::new(StdHttp),
         ))
@@ -623,7 +683,11 @@ impl Similarity for EmbeddingSimilarity {
         // The lesson side is the DOMAIN's rendering ([`LessonText`]), passed in at construction.
         let mut inputs: Vec<String> = Vec::with_capacity(lessons.len() + 1);
         inputs.push(query.to_string());
-        inputs.extend(lessons.iter().map(|lesson| lesson_text(lesson, self.form)));
+        inputs.extend(
+            lessons
+                .iter()
+                .map(|lesson| lesson_text(lesson, self.form, &self.envelope)),
+        );
         // Read the count BEFORE the serializer takes ownership of `inputs`.
         let expected = inputs.len();
 
@@ -856,16 +920,23 @@ mod tests {
         EmbeddingSimilarity::new(
             config("http://embed.invalid/v1/embeddings"),
             LessonText::Default,
+            LessonEnvelope::default(),
             EMBED_TIMEOUT,
             Box::new(transport.clone()),
         )
     }
 
-    /// The same similarity over a chosen [`LessonText`] form, for the domain-parameter test.
-    fn similarity_with(transport: &Canned, form: LessonText) -> EmbeddingSimilarity {
+    /// The same similarity over a chosen [`LessonText`] form and envelope, for the domain-parameter
+    /// test.
+    fn similarity_with(
+        transport: &Canned,
+        form: LessonText,
+        envelope: LessonEnvelope,
+    ) -> EmbeddingSimilarity {
         EmbeddingSimilarity::new(
             config("http://embed.invalid/v1/embeddings"),
             form,
+            envelope,
             EMBED_TIMEOUT,
             Box::new(transport.clone()),
         )
@@ -942,6 +1013,7 @@ mod tests {
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
+            LessonEnvelope::default(),
             Duration::from_secs(2),
             Box::new(StdHttp),
         );
@@ -1126,6 +1198,7 @@ mod tests {
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
+            LessonEnvelope::default(),
             Duration::from_secs(5),
             Box::new(StdHttp),
         );
@@ -1159,6 +1232,7 @@ mod tests {
         let similarity = EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
+            LessonEnvelope::default(),
             Duration::from_secs(5),
             Box::new(StdHttp),
         );
@@ -1276,6 +1350,7 @@ mod tests {
         EmbeddingSimilarity::new(
             config(&format!("http://127.0.0.1:{port}/v1/embeddings")),
             LessonText::Default,
+            LessonEnvelope::default(),
             Duration::from_secs(10),
             Box::new(StdHttp),
         )
@@ -1348,9 +1423,13 @@ mod tests {
             avoid: Some("widen".into()),
             stored_rank: 3,
         };
+        let envelope = LessonEnvelope {
+            family: "oneway-goalregion-v1".into(),
+            generation: 8,
+        };
 
         // Default: BYTE-IDENTICAL to the rendering this seam shipped with.
-        let default = lesson_text(&lesson, LessonText::Default);
+        let default = lesson_text(&lesson, LessonText::Default, &envelope);
         assert_eq!(
             default,
             lesson.record_text(),
@@ -1367,34 +1446,32 @@ mod tests {
             ..lesson.clone()
         };
         assert_eq!(
-            lesson_text(&bare, LessonText::Default),
+            lesson_text(&bare, LessonText::Default, &envelope),
             "when the call is retried PREFER retrying once"
         );
 
-        // The maze's form: the whole record, compact JSON, the stored key names. Compact means the
-        // SEPARATORS are unpadded — the values themselves are prose and keep their spaces.
-        let json = lesson_text(&lesson, LessonText::RecordJson);
+        // The maze's form: the whole record, compact JSON, the recorded key order. Compact means
+        // the SEPARATORS are unpadded — the values themselves are prose and keep their spaces.
+        let json = lesson_text(&lesson, LessonText::RecordJson, &envelope);
         assert!(!json.contains(": "), "no padding after a colon: {json}");
         assert!(!json.contains(", "), "no padding after a comma: {json}");
-        for field in [
-            "\"id\":\"l0\"",
-            "\"when\":",
-            "\"lesson\":",
-            "\"prefer\":\"retry\"",
-            "\"avoid\":\"widen\"",
-            "\"stored_rank\":3",
-        ] {
-            assert!(
-                json.contains(field),
-                "the record's `{field}` is embedded: {json}"
-            );
-        }
+        // The two fields a loaded lesson carries that the record does NOT: the id is the trace's
+        // handle and `stored_rank` is the stored position. The scored record has neither.
+        assert!(!json.contains("\"id\""), "no id in the record: {json}");
+        assert!(
+            !json.contains("stored_rank"),
+            "no stored_rank in the record: {json}"
+        );
+        assert!(
+            json.starts_with("{\"v\":1,\"kind\":\"insight\",\"family\":\"oneway-goalregion-v1\",\"gen\":8,\"when\":"),
+            "the keys are in the recorded order, envelope first: {json}"
+        );
 
         // And the parameter is wired through to the wire: the same lesson, two forms, two bodies.
         let body = r#"{"data":[{"embedding":[1.0]},{"embedding":[1.0]}]}"#;
         let one = std::slice::from_ref(&lesson);
         let prose = Canned::new(200, body);
-        similarity_with(&prose, LessonText::Default)
+        similarity_with(&prose, LessonText::Default, envelope.clone())
             .rank("an option leads retry", one)
             .expect("the default form ranks");
         let sent = prose.sent().expect("a request was made");
@@ -1404,13 +1481,59 @@ mod tests {
         );
 
         let records = Canned::new(200, body);
-        similarity_with(&records, LessonText::RecordJson)
+        similarity_with(&records, LessonText::RecordJson, envelope)
             .rank("an option leads retry", one)
             .expect("the record form ranks");
         let sent = records.sent().expect("a request was made");
         assert!(
-            sent.contains("\\\"stored_rank\\\":3"),
+            sent.contains("\\\"family\\\":\\\"oneway-goalregion-v1\\\""),
             "the record body carries the JSON record: {sent}"
+        );
+    }
+
+    /// **The tested record, character for character.**
+    ///
+    /// The scored run embedded exactly this string (quoted on the !1660 review), so anything else
+    /// is a different vector and a different experiment. An equality assertion rather than a
+    /// `contains` set: the field LIST, their ORDER and the separators are all part of the recorded
+    /// form, and a `contains` check would pass while any of the three was wrong.
+    #[test]
+    fn the_record_json_form_is_the_tested_record_character_for_character() {
+        let lesson = Lesson {
+            id: "l0".into(),
+            cue: "when an exit leads straight onto the goal".into(),
+            instruction: "PREFER taking the exit onto the goal".into(),
+            prefer: Some("goal".into()),
+            avoid: None,
+            stored_rank: 0,
+        };
+        let envelope = LessonEnvelope {
+            family: "oneway-goalregion-v1".into(),
+            generation: 8,
+        };
+        assert_eq!(
+            lesson_text(&lesson, LessonText::RecordJson, &envelope),
+            "{\"v\":1,\"kind\":\"insight\",\"family\":\"oneway-goalregion-v1\",\"gen\":8,\
+             \"when\":\"when an exit leads straight onto the goal\",\
+             \"lesson\":\"PREFER taking the exit onto the goal\",\"prefer\":\"goal\",\"avoid\":null}"
+        );
+
+        // The other null arm: `prefer: null` with a declared `avoid`. The key is still present, and
+        // the generation follows the envelope rather than any field on the lesson.
+        let avoiding = Lesson {
+            prefer: None,
+            avoid: Some("oneway".into()),
+            ..lesson
+        };
+        let later = LessonEnvelope {
+            family: "oneway-goalregion-v1".into(),
+            generation: 12,
+        };
+        assert_eq!(
+            lesson_text(&avoiding, LessonText::RecordJson, &later),
+            "{\"v\":1,\"kind\":\"insight\",\"family\":\"oneway-goalregion-v1\",\"gen\":12,\
+             \"when\":\"when an exit leads straight onto the goal\",\
+             \"lesson\":\"PREFER taking the exit onto the goal\",\"prefer\":null,\"avoid\":\"oneway\"}"
         );
     }
 }

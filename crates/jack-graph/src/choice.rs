@@ -441,9 +441,12 @@ pub enum LessonText {
     /// seam shipped with, so a domain that says nothing embeds exactly what it always did.
     #[default]
     Default,
-    /// The **whole stored record** as compact JSON — the same six fields under the same key names
-    /// the generation record writes, so the text embedded *is* the record the store holds rather
-    /// than a prose flattening of it.
+    /// The **whole stored record** as compact JSON — eight keys in the recorded order `v`, `kind`,
+    /// `family`, `gen`, `when`, `lesson`, `prefer`, `avoid`, so the text embedded *is* the record the
+    /// store holds rather than a prose flattening of it. Two of the eight are the fields a loaded
+    /// lesson calls cue and instruction (`when`, `lesson`), and four (`v`, `kind`, `family`, `gen`)
+    /// come from the store's envelope rather than from the lesson at all; the loader's own `id` and
+    /// `stored_rank` are deliberately absent from the text.
     RecordJson,
 }
 
