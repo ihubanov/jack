@@ -57,6 +57,14 @@ use serde_json::{json, Value};
 // sweep that reclaims what a killed worker left behind. MR 2 of the Stage 1 sequence.
 pub mod claims;
 
+// #642 — the reasoning agent's substrate (spec `docs/spec/dynmem/reasoning-agent.md` §2.2, §2.4,
+// §10.1): the choice DOMAIN as a parameter, and the `choice` journal record. Types only — the
+// agent that consumes them is #640. It lives in this crate because the record must be an ordinary
+// journal event, folded and replayed like every other one, and this crate owns the journal.
+pub mod choice;
+
+pub use choice::*;
+
 // §8 Stage 3: N workers over one graph — the loop that turns the CAS on, and the knob that sets
 // the pool size. One worker runs this same code, so there is no second "mode" behind a flag.
 pub mod workers;
@@ -220,6 +228,14 @@ pub enum GraphEvent {
         /// The new round.
         n: u64,
     },
+    /// One reasoning-agent choice (#642, spec §10.1). A whole record rather than a borrowed
+    /// reference, because the journal is the only thing that outlives the run that made it.
+    ///
+    /// Boxed because the record carries ~18 fields (every §10.1 counter, lists included) while the
+    /// other variants top out at a `Node`, and an unboxed payload this large would make every
+    /// `GraphEvent` — including the hot `Node`/`State` ones — pay for it in both size and
+    /// `clippy::large_enum_variant`.
+    Choice(Box<ChoiceRecord>),
 }
 
 impl GraphEvent {
@@ -240,6 +256,9 @@ impl GraphEvent {
                 json!({"t": "state", "id": id, "state": state.as_str(), "ts": ts})
             }
             Self::Round { n } => json!({"t": "round", "n": n}),
+            // The record renders itself: `ChoiceRecord::to_value` writes the `t` tag, because the
+            // choice object IS the journal line and its own parser is the one that reads it back.
+            Self::Choice(record) => record.to_value(),
         }
     }
 
@@ -323,6 +342,7 @@ impl GraphEvent {
                     .ok_or_else(|| malformed("round: no `n`"))?;
                 Ok(Self::Round { n })
             }
+            "choice" => Ok(Self::Choice(Box::new(ChoiceRecord::from_value(v)?))),
             other => Err(malformed(&format!("unknown record `{other}`"))),
         }
     }
@@ -357,6 +377,10 @@ pub struct Graph {
     edges: Vec<Edge>,
     states: HashMap<String, NodeState>,
     round: u64,
+    /// The reasoning agent's `choice` records, in applied order (#642). An ordinary journal record
+    /// like the rest: appended, folded, and replayed, so a run can answer "which choice did I make
+    /// and which lesson pushed it" from the journal alone (§10.1, §10.3).
+    choices: Vec<ChoiceRecord>,
 }
 
 impl Graph {
@@ -398,6 +422,10 @@ impl Graph {
                 self.states.insert(id.clone(), *state);
             }
             GraphEvent::Round { n } => self.round = *n,
+            // Never mutates the task graph: a choice is the record of a decision, not a node, an
+            // edge or a state. Nothing here can fail, which is why an absent pointer and a pick
+            // by code need no special record shape.
+            GraphEvent::Choice(record) => self.choices.push((**record).clone()),
         }
         Ok(())
     }
@@ -535,6 +563,17 @@ impl Graph {
     #[must_use]
     pub fn round(&self) -> u64 {
         self.round
+    }
+
+    /// Every reasoning-agent choice, in the order the journal applied them (#642, §10.1).
+    ///
+    /// This is what makes the record **replayable rather than merely logged**: a replay folds the
+    /// same `choice` lines back into the same sequence, so "which lesson pushed this pick" (§10.3)
+    /// is answerable from the journal with no side log. Empty on every run that never armed the
+    /// agent, which is what keeps off byte-identical.
+    #[must_use]
+    pub fn choices(&self) -> &[ChoiceRecord] {
+        &self.choices
     }
 
     /// The journal's live subtasks, rendered as the checklist a resumed session owes its model —
@@ -1086,5 +1125,75 @@ mod tests {
         let mut graph = Graph::default();
         graph.apply(&GraphEvent::Round { n: 3 }).expect("round");
         assert_eq!(graph.resumable_todos(), None);
+    }
+
+    /// **#642's load-bearing test: a choice is REPLAYED, not merely logged.** The record goes
+    /// through the real journal — append to a file, fold it back — and the fold must reproduce it.
+    /// If this passes only for `apply` but not for `replay`, the record is a log line and §10.3's
+    /// "which lesson pushed this pick" cannot be answered from the journal on a resume.
+    #[test]
+    fn a_choice_survives_the_journal_and_replays() {
+        let dir = scratch("choice-replay");
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        let record = ChoiceRecord {
+            ts: 1_700_000_000_123,
+            domain: "recovery".to_string(),
+            goal_id: GOAL_ID.to_string(),
+            generation: Some(2),
+            options: vec![RecordedOption {
+                label: "A".to_string(),
+                kind: Some("retry".to_string()),
+                description: "A: retry".to_string(),
+                match_text: "retry".to_string(),
+            }],
+            completing: None,
+            prefilter: Prefilter {
+                passed: true,
+                survivors: 1,
+            },
+            matched: vec![MatchedLesson {
+                lesson_id: "l1".to_string(),
+                similarity: 0.75,
+                stored_rank: 0,
+            }],
+            directives: Vec::new(),
+            dropped: Vec::new(),
+            removed: Vec::new(),
+            pick: Some("A".to_string()),
+            source: Some(PickSource::DecisionCall),
+            abstained: false,
+            abstain_reason: None,
+            calls: Calls {
+                directive: 1,
+                decision: 1,
+            },
+            prompt_tokens: 400,
+            output_tokens: 12,
+        };
+
+        // Interleave a task-graph record, so the test also proves a choice does not disturb the
+        // fold of the nodes around it.
+        journal.append(&node("s1", NodeKind::Subtask)).expect("node");
+        journal
+            .append(&GraphEvent::Choice(Box::new(record.clone())))
+            .expect("choice append");
+
+        let folded = journal.replay().expect("replay");
+        assert_eq!(folded.choices(), std::slice::from_ref(&record));
+        // The choice is not a node and not an edge: the task graph is exactly what it was.
+        assert_eq!(folded.nodes().count(), 1);
+        assert!(folded.edges().is_empty());
+        assert_eq!(folded.state("s1"), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A journal that never saw a choice folds to an empty list — which is what makes a run with
+    /// the agent off byte-identical: nothing is appended, so nothing replays.
+    #[test]
+    fn a_journal_with_no_choices_replays_an_empty_list() {
+        let mut graph = Graph::default();
+        graph.apply(&node("g", NodeKind::Goal)).expect("goal");
+        assert!(graph.choices().is_empty());
     }
 }
