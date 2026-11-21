@@ -121,15 +121,50 @@ fn parse_decomposition(text: &str) -> Option<Decomposition> {
     if trimmed.is_empty() || trimmed.contains(DECLINE_MARKER) {
         return None;
     }
-    // The first `{` to the last `}`: a schema-pinned reply is the object itself, but a model may
-    // still fence it, and the widest slice containing the object is the one worth parsing.
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end <= start {
-        return None;
+    match parse_schema_object(trimmed) {
+        SchemaReply::Nodes(decomposition) => Some(decomposition),
+        // Answered in the pinned shape and named nothing: the model declined, and prose-parsing
+        // that object back as a steer would turn "nothing to do" into a plan.
+        SchemaReply::Empty => None,
+        // Not the pinned shape. That is NOT a decline: an adapter or gateway that ignores
+        // `output_format` answers in prose, and the inference was spent either way. The reply is
+        // carried as a steer so it still reaches the next request — discarding it would charge the
+        // operator for a plan nobody sees, which is the regression this arm exists to prevent.
+        SchemaReply::NotSchema => Some(Decomposition {
+            nodes: Vec::new(),
+            steer: Some(trimmed.to_string()),
+        }),
     }
-    let value: serde_json::Value = serde_json::from_str(&trimmed[start..=end]).ok()?;
-    let nodes = value.get("nodes")?.as_array()?;
+}
+
+/// What a reply turned out to be, so "the model declined" and "the model answered in prose" stay
+/// distinguishable — the first steers nothing, the second steers the turn.
+enum SchemaReply {
+    /// The pinned object, with at least one usable node.
+    Nodes(Decomposition),
+    /// The pinned object, naming no node.
+    Empty,
+    /// Not the pinned object at all.
+    NotSchema,
+}
+
+/// The schema-pinned shape, or [`SchemaReply::NotSchema`] when the reply is not it.
+fn parse_schema_object(trimmed: &str) -> SchemaReply {
+    let Some(start) = trimmed.find('{') else {
+        return SchemaReply::NotSchema;
+    };
+    let Some(end) = trimmed.rfind('}') else {
+        return SchemaReply::NotSchema;
+    };
+    if end <= start {
+        return SchemaReply::NotSchema;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) else {
+        return SchemaReply::NotSchema;
+    };
+    let Some(nodes) = value.get("nodes").and_then(serde_json::Value::as_array) else {
+        return SchemaReply::NotSchema;
+    };
     let mut planned = Vec::with_capacity(nodes.len());
     for node in nodes {
         let Some(summary) = node.get("summary").and_then(serde_json::Value::as_str) else {
@@ -160,9 +195,15 @@ fn parse_decomposition(text: &str) -> Option<Decomposition> {
         });
     }
     if planned.is_empty() {
-        return None;
+        return SchemaReply::Empty;
     }
-    Some(Decomposition { nodes: planned }.validated())
+    SchemaReply::Nodes(
+        Decomposition {
+            nodes: planned,
+            steer: None,
+        }
+        .validated(),
+    )
 }
 
 /// A [`PlannerSplit`] backed by one bounded model inference.
@@ -668,14 +709,26 @@ mod tests {
     }
 
     #[test]
-    fn prose_is_not_a_decomposition() {
+    fn prose_is_not_a_decomposition_but_it_is_still_a_steer() {
+        // The #611 guarantee this arm protects: an adapter or gateway that ignores `output_format`
+        // replies in prose, and that reply is what the spent inference bought. It must NOT be
+        // invented into nodes — no write set may come from a sentence — but it must still reach the
+        // next request, or the operator pays for a plan nobody sees.
         let provider = RecordingProvider::new("1. Do the auth row first.");
         let planner = ModelPlanner::new(provider, "stub-model");
         let graph = branching_graph();
         let frontier = Frontier::of(&graph);
+        let decomposition = planner
+            .decompose(&graph, &frontier)
+            .expect("a prose reply is still the plan");
         assert!(
-            planner.decompose(&graph, &frontier).is_none(),
-            "an unpinnable adapter that replies in prose declines rather than inventing nodes"
+            decomposition.nodes.is_empty(),
+            "prose must never be parsed into nodes: a write set cannot come from a sentence"
+        );
+        assert_eq!(
+            decomposition.steer.as_deref(),
+            Some("1. Do the auth row first."),
+            "the reply the inference bought has to reach the turn"
         );
     }
 }

@@ -1165,6 +1165,7 @@ mod tests {
                     files: Some(Vec::new()),
                 })
                 .collect(),
+            steer: None,
         };
         // Byte-identical nodes, minus the claim: this is the pre-#655 planner.
         let stripped = Decomposition {
@@ -1176,6 +1177,7 @@ mod tests {
                     files: None,
                 })
                 .collect(),
+            steer: None,
         };
         let width = |decomposition: &Decomposition| {
             let mut graph = Graph::default();

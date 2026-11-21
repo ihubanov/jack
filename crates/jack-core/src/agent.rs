@@ -5689,6 +5689,12 @@ impl Agent {
         // so the guarantee has to hold for any implementor, not just the one that remembers to call
         // `validated`. Idempotent, so a decomposition already validated costs one extra pass.
         let decomposition = planner.decompose(graph, frontier)?.validated();
+        // A reply the pinned schema could not parse carries no nodes — but the inference was spent
+        // on it, so it steers the turn exactly as `plan` would have. Dropping it here is the
+        // regression #611 exists to catch: a plan the operator paid for and the worker never saw.
+        if decomposition.nodes.is_empty() {
+            return decomposition.steer;
+        }
         // The goal the nodes hang off. Without one there is nothing to spawn against — `Graph::apply`
         // would refuse the spawn edge — so the plan is reported as a steer and not journaled.
         let goal = graph

@@ -1291,6 +1291,13 @@ pub struct PlannedNode {
 pub struct Decomposition {
     /// The proposed nodes, in priority order.
     pub nodes: Vec<PlannedNode>,
+    /// The planner's reply when it **did not** answer in the pinned schema.
+    ///
+    /// A schema is not a guarantee: an adapter, gateway or model that ignores `output_format` replies
+    /// in prose, and that reply is still the plan an inference was spent on. Returning it here is
+    /// what keeps this seam additive rather than a regression — before #655 the prose *was* the
+    /// steer, so dropping it would spend an inference and fold nothing into the turn.
+    pub steer: Option<String>,
 }
 
 impl Decomposition {
@@ -1312,6 +1319,10 @@ impl Decomposition {
                     summary: node.summary,
                 })
                 .collect(),
+            // The fallback steer is prose the model wrote, not a path claim, so validation has
+            // nothing to say about it and must not drop it — that would re-open the very hole this
+            // field exists to close.
+            steer: self.steer,
         }
     }
 
@@ -2714,6 +2725,7 @@ mod tests {
                 planned("writes nothing", Some(&[])),
                 planned("will not say", None),
             ],
+            steer: None,
         }
         .validated();
         assert_eq!(
@@ -2745,6 +2757,7 @@ mod tests {
         ] {
             let validated = Decomposition {
                 nodes: vec![planned("suspect", Some(&[bad]))],
+                steer: None,
             }
             .validated();
             assert_eq!(
@@ -2760,6 +2773,7 @@ mod tests {
         // claim, normalised. The refusal above is for paths that CLIMB OUT, not for `..` per se.
         let validated = Decomposition {
             nodes: vec![planned("climbs back in", Some(&["src/a/../b/x.rs"]))],
+            steer: None,
         }
         .validated();
         assert_eq!(
@@ -2773,6 +2787,7 @@ mod tests {
     fn a_subtree_claim_is_the_one_glob_form_accepted() {
         let validated = Decomposition {
             nodes: vec![planned("owns a tree", Some(&["crates/core/**"]))],
+            steer: None,
         }
         .validated();
         assert_eq!(
@@ -2792,6 +2807,7 @@ mod tests {
                 planned("reader", Some(&[])),
                 planned("silent", None),
             ],
+            steer: None,
         }
         .validated();
         let mut graph = store::Graph::default();
@@ -2845,6 +2861,7 @@ mod tests {
         // be a hard `Graph::apply` error, which would turn a harmless repeat into a failed turn.
         let decomposition = Decomposition {
             nodes: vec![planned("the same work", Some(&["a.rs"]))],
+            steer: None,
         }
         .validated();
         let mut graph = store::Graph::default();

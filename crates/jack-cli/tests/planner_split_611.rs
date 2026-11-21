@@ -157,6 +157,19 @@ fn respond(sock: &mut std::net::TcpStream, body: &str) {
 /// plain text — so the lead cannot loop forever on tool calls, and a planner that IS called returns
 /// something a later request can be checked for.
 fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    serve_with_planner_reply(first, sse_text(PLAN_TEXT))
+}
+
+/// The same gateway, but with the planner's reply chosen by the caller.
+///
+/// #655's decompose path pins a JSON schema, so a planner that honours it answers with NODES rather
+/// than a paragraph. Without this the only shape ever proven to reach a later request is the prose
+/// one, and the decompose path's whole claim — that a decomposition still steers the turn — would go
+/// unwitnessed.
+fn serve_with_planner_reply(
+    first: String,
+    planner_reply: String,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -167,6 +180,7 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
             let Ok(mut sock) = stream else { break };
             let log = Arc::clone(&log);
             let first = first.clone();
+            let planner_reply = planner_reply.clone();
             let n = served;
             served += 1;
             std::thread::spawn(move || {
@@ -181,7 +195,7 @@ fn serve(first: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 let reply = if n == 0 {
                     first
                 } else if body.contains(PLANNER_SYSTEM_MARKER) {
-                    sse_text(PLAN_TEXT)
+                    planner_reply
                 } else {
                     sse_text("PLANNER-611-ACK")
                 };
@@ -249,8 +263,24 @@ fn drive(
     alias: Option<(&str, &str)>,
     session_id: &str,
 ) -> (Vec<String>, PathBuf) {
+    drive_with_planner_reply(label, items, graph, alias, session_id, sse_text(PLAN_TEXT))
+}
+
+/// The same run, with the planner's reply under the test's control.
+///
+/// #655's decompose path answers in a pinned JSON schema, so its nodes arrive as an object rather
+/// than a paragraph. The witness that a decomposition still steers the turn has to script that exact
+/// form — the prose arm cannot stand in for it.
+fn drive_with_planner_reply(
+    label: &str,
+    items: &[(&str, &str)],
+    graph: Option<&str>,
+    alias: Option<(&str, &str)>,
+    session_id: &str,
+    planner_reply: String,
+) -> (Vec<String>, PathBuf) {
     let home = scratch_home(label);
-    let (base_url, bodies) = serve(todo_turn(items));
+    let (base_url, bodies) = serve_with_planner_reply(todo_turn(items), planner_reply);
     let mut command = Command::new(env!("CARGO_BIN_EXE_jack"));
     command
         .args([
@@ -356,6 +386,47 @@ fn a_branching_frontier_spends_a_planner_inference() {
     assert!(
         steered,
         "the planner's plan never reached a later request; the inference was spent and discarded: {rows:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// **The decompose path's steer witness (#655).** Same branching run, but the planner answers in the
+/// pinned JSON schema — nodes, not a paragraph. The decomposition still has to reach a later request.
+///
+/// This is the arm the prose test above cannot cover: `decompose` and `plan` are different seams, and
+/// a regression in one leaves the other green. It is exactly the hole that let a spent decomposition
+/// inference be discarded while `a_branching_frontier_spends_a_planner_inference` still passed on a
+/// gateway that happened to reply in prose.
+#[test]
+fn a_decomposition_spends_its_inference_and_steers_the_next_request() {
+    // The nodes a schema-pinned planner sends: summaries plus the files each will write.
+    let reply = r#"{"nodes":[{"summary":"DECOMP-655 first node","files":["crates/a.rs"]},
+                              {"summary":"DECOMP-655 second node","files":[]}]}"#;
+    let (rows, home) = drive_with_planner_reply(
+        "decomposition",
+        &[(ITEM_ONE, "in_progress"), (ITEM_TWO, "in_progress")],
+        Some("1"),
+        None,
+        "66666666-6666-4666-8666-666666666666",
+        sse_text(reply),
+    );
+
+    let spent = planner_requests(&rows);
+    assert_eq!(
+        spent, 1,
+        "exactly one planner inference, decompose path included, got {spent}: {rows:?}"
+    );
+
+    // The plan the inference bought has to be visible to the worker. Both node summaries must
+    // appear on a LATER request — a decomposition whose nodes nobody is told about is the #611
+    // failure this arm exists to catch.
+    let steered = rows.iter().any(|body| {
+        body.contains("DECOMP-655 first node") && body.contains("DECOMP-655 second node")
+    });
+    assert!(
+        steered,
+        "the decomposition never reached a later request; the inference was spent and discarded: {rows:?}"
     );
 
     let _ = std::fs::remove_dir_all(&home);
