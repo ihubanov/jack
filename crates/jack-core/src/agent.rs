@@ -3522,6 +3522,17 @@ impl Agent {
             // a later ending unverified for an earlier turn's reason. Declaring it here rather than
             // above the loop is also what keeps it from being a dead store (`unused_assignments`).
             let mut code_unjudged: Option<String> = None;
+            // #654: a spent-budget ending OWED by the stop gate, held back so A.4 (below) runs
+            // first. Declared per model call for the same reason as `code_unjudged`: the debt
+            // belongs to THIS turn's gate decision, so a turn that continues without it cannot
+            // carry it into the next one.
+            //
+            // It exists because of an ORDERING bug, not a logic one: the gate's ending used to be
+            // returned inside the `stop_verify` arm, which sits ABOVE the A.4 block — so in the
+            // shape every benchmark container has (no judge reachable) the first spent refusal
+            // ended the run and A.4 could never fire. The ending is unchanged; only its emission
+            // point moved, and only for a decision no judge settled.
+            let mut deferred_ending: Option<StopDecision> = None;
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
@@ -4789,21 +4800,18 @@ impl Agent {
                 // "the budget ran out" misdescribes it and the ending is named for the missing
                 // authority instead. Both are refusals; neither is a pass. They differ in WHICH
                 // cause ended the run, which is the fact a per-trial record has to count.
-                let outcome = if decision.judge_unreachable {
-                    TurnOutcome::JudgeUnreachable
-                } else {
-                    TurnOutcome::BudgetExhausted
-                };
-                return Ok(RunResult {
-                    messages,
-                    outcome,
-                    turns,
-                    verified: false,
-                    verified_reason: None,
-                    last_turn,
-                    nudge_error: None,
-                    usage,
-                });
+                //
+                // #654 (#645): the ending is unchanged, but this is NOT where it is emitted.
+                // Deferring it past the A.4 block below is the whole fix. A.4 sits after this
+                // `stop_verify` arm, and in the shape every benchmark container has — no judge
+                // reachable — this branch is reached on the very next turn, so returning here ended
+                // the run before A.4 could ask whether the goal was in fact proved. Measured on the
+                // ab645 arms: the fix set made Jack stop about ten turns SOONER, because this
+                // ending preempted #650's refusal on every trial. A no-judge run must never end
+                // sooner than it did before the #645 fix set, so the debt is carried to the A.4
+                // site and settled there — after A.4 has had its bounded say, or unchanged when A.4
+                // has nothing left to ask.
+                deferred_ending = Some(decision);
             }
             // #650 (A.4): a headless `end_turn` is REFUSED while the goal has no proving artifact
             // and budget remains. Spec authority: `docs/spec/core/task-acceptance-surface.md` §A.4.
@@ -4885,6 +4893,32 @@ impl Agent {
                     force_non_stream = true;
                     continue;
                 }
+            }
+            // #654 (#645): settle the debt the stop gate left above. This point is after A.4's
+            // block, so an unproved goal with budget remaining has already been given its bounded
+            // continuation (`continue` never reaches here); what lands here is the case where A.4
+            // had nothing left to ask — the goal proved out, a hand-off turn, a live child, not
+            // headless, or `unproved_end_turns` spent. The ending is exactly the one the gate
+            // would have produced inline: `judge_unreachable` when no judge could settle the
+            // block, else `BudgetExhausted`. Nothing about the ending changes — only that A.4 is
+            // asked first, which is what keeps a no-judge run from ending sooner than it did
+            // before the #645 fix set.
+            if let Some(decision) = deferred_ending {
+                let outcome = if decision.judge_unreachable {
+                    TurnOutcome::JudgeUnreachable
+                } else {
+                    TurnOutcome::BudgetExhausted
+                };
+                return Ok(RunResult {
+                    messages,
+                    outcome,
+                    turns,
+                    verified: false,
+                    verified_reason: None,
+                    last_turn,
+                    nudge_error: None,
+                    usage,
+                });
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
@@ -13968,6 +14002,200 @@ mod tests {
                     )
             }),
             "a proved goal needs no refusal: the unproved-end-turn nudge must not appear"
+        );
+    }
+
+    /// #654 (#645): with **no judge armed** the fix set must not end a run sooner than it did
+    /// before it. `stop_verify` is asked first, and a spent refusal budget used to RETURN its
+    /// ending inline — above A.4 — so a run whose goal was merely unproved ended on its second
+    /// turn without #650 ever asking whether the end-state had been reached. Every benchmark
+    /// container is that shape (no judge reachable), which is why the ab645 arms stopped about ten
+    /// turns early. The ending is unchanged by #654; only its emission point moved, past A.4.
+    ///
+    /// The invariant under test: an unproved goal with budget remaining CONTINUES, whatever ended
+    /// the gate's refusal budget. Note the ending this row reaches on the pre-#654 ordering is
+    /// `BudgetExhausted`, not `JudgeUnreachable`: the task names `report.html`, so rung 1 refuses
+    /// before rung 4 is ever asked (`unexercised_end_state` returns `judge_unreachable: false`).
+    /// The deferral therefore has to cover the spent-budget ending in general, not one branch.
+    #[tokio::test]
+    async fn a_no_judge_run_does_not_end_before_a4_has_asked() {
+        let claim = || {
+            vec![
+                Event::TextDelta {
+                    text: "The task is complete: report.html has been written.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // The gate ARMED and no judge armed — the install shape, and the only one in which
+                // this bug is observable. `VerificationSettings::default()` is the neutral
+                // gate-OFF value the other rows here use, and with the gate off `stop_verify`
+                // returns early, so no ending can preempt A.4 at all.
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Write the summary to report.html.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        let nudges = result
+            .messages
+            .iter()
+            .filter(|message| {
+                message.is_meta
+                    && matches!(
+                        message.content.first(),
+                        Some(ContentBlock::Text { text })
+                            if text.contains("the run still has budget")
+                    )
+            })
+            .count();
+        assert_eq!(
+            nudges,
+            crate::narration::MAX_CONTINUATIONS as usize,
+            "A.4 must get to ask with no judge armed: a spent gate refusal may not end the run \
+             before it has. Zero nudges IS the pre-#654 regression — the gate's ending returned \
+             inline, above the A.4 block."
+        );
+        assert!(
+            result.turns > 2,
+            "the run must outlive the gate's single refusal budget (it ended on turn {}): the \
+             first refusal is a correction turn, and the spent budget after it is not the end of \
+             a run whose goal nothing has asked about yet",
+            result.turns
+        );
+        // The ending itself is unchanged: once A.4 has nothing left to ask, the gate's debt is
+        // settled exactly as it was inline. Both halves matter — the ordering fix must not turn a
+        // refusal into a pass, and must not invent a fifth ending name.
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::BudgetExhausted,
+            "the settle keeps the gate's own ending name"
+        );
+        assert!(!result.verified, "a refused run is never recorded verified");
+        witness(
+            "WITNESS #654 judge=unarmed gate=armed nudges=max outcome=budget-exhausted \
+             ends-early=no",
+        );
+    }
+
+    /// #654 (#645), the other half: `judge_unreachable` must STILL be the ending when A.4 has
+    /// nothing to ask. The deferral is not a reprieve — a run whose task names no end-state has no
+    /// continuation A.4 could demand, so the gate's debt settles on the same turn it did before,
+    /// with the same name. Without this row the ordering fix could be "A.4 always wins", which
+    /// would leave rung 4 unreachable and hide the missing-judge fact the operator needs to count.
+    #[tokio::test]
+    async fn a_no_judge_run_still_ends_judge_unreachable_when_a4_has_nothing_to_ask() {
+        let claim = || {
+            vec![
+                Event::TextDelta {
+                    text: "done — the parser bug is fixed".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c0".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"src/parser.rs\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(claim())
+                .with_script(claim()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    // Prose: names no endpoint or artifact, so `unproved_goal` has nothing to
+                    // refuse and A.4 stands down.
+                    text: "look into the flaky release gate".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::JudgeUnreachable,
+            "A.4 had nothing to ask, so the missing-judge ending still names the run"
+        );
+        assert!(
+            !result.messages.iter().any(|message| {
+                message.is_meta
+                    && matches!(
+                        message.content.first(),
+                        Some(ContentBlock::Text { text })
+                            if text.contains("the run still has budget")
+                    )
+            }),
+            "A.4 must not fire on a task that names no end-state"
+        );
+        assert!(!result.verified);
+        witness(
+            "WITNESS #654 judge=unarmed gate=armed a4=nothing-to-ask outcome=judge-unreachable",
         );
     }
 
