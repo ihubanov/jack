@@ -3499,11 +3499,6 @@ impl Agent {
         // run be refused forever, which is the runaway `timeout-detection.md` §10 calls a
         // regression.
         let mut unproved_end_turns: u32 = 0;
-        // #649 (A.2 rung 1): set when the code fallback chain PROVED the goal with no judge able to
-        // vote. That run still CONCLUDES — rung 1 settled it by code — but it is recorded unverified:
-        // reaching the end-state is not the work being correct, and a turn that was never judged is
-        // never recorded verified (spec A.2). This carries the turn's own name for that ending.
-        let mut code_unjudged: Option<String> = None;
         // #598: the run's token total. Every model call of the run adds what the provider reported
         // — including a streamed `usage` chunk — so the terminal `result` frame reports the sum a
         // benchmark compares cost on, not just the final round's figure. A cancelled or capped run
@@ -3515,11 +3510,18 @@ impl Agent {
             // each model call. The fault flags deliberately do NOT reset here — a fault that
             // caused a `continue` must still be visible to the completion claim that follows it.
             previous.ran_command = false;
-            // #649 (A.2 rung 1): cleared per model call, like `ran_command`. The flag means "THIS
-            // turn concluded by code acceptance", so a turn that is refused, continued, or otherwise
-            // does not reach the accept site must not leave it set for the next one — that would
-            // mark a later ending unverified for an earlier turn's reason.
-            code_unjudged = None;
+            // #649 (A.2 rung 1): set when the code fallback chain PROVED the goal with no judge
+            // able to vote. That run still CONCLUDES — rung 1 settled it by code — but it is
+            // recorded unverified: reaching the end-state is not the work being correct, and a
+            // turn that was never judged is never recorded verified (spec A.2). This carries the
+            // turn's own name for that ending.
+            //
+            // Declared per model call, like `ran_command` above: the flag means "THIS turn
+            // concluded by code acceptance", so a turn that is refused, continued, or otherwise
+            // fails to reach the accept site cannot leave it set for the next one — that would mark
+            // a later ending unverified for an earlier turn's reason. Declaring it here rather than
+            // above the loop is also what keeps it from being a dead store (`unused_assignments`).
+            let mut code_unjudged: Option<String> = None;
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
