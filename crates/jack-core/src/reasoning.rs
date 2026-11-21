@@ -268,29 +268,20 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
 // own values, which is exactly the seam §2.4 exists for. Every literal below is transcribed from
 // a source named beside it. Where that source is the read-only handover bundle, the line is cited.
 //
-// PROVENANCE — THE PROMPT STRINGS COME FROM THE RESEARCH BRIEF §5; TWO DETAILS ARE STILL PENDING.
+// PROVENANCE — THE PROMPT STRINGS AND THE USER-MESSAGE FRAMES ARE BYTE-EXACT AGAINST `prompts.json`.
 //
 // `PROTOCOL.md:100-102` does not itself contain the maze prompt text: it defers the three prompts
-// to "the research brief, section 5". That section is now supplied in the handover bundle as
-// `PROMPTS-section5.md` (supervisor copy, 2026-11-21), and the three strings in [`maze_prompts`]
-// are taken from it.
+// to "the research brief, section 5". That section was supplied as `PROMPTS-section5.md`, and the
+// three strings in [`maze_prompts`] were taken from it. That file was an excerpt and left two
+// details open — the directive prompt's whitespace and the elided tail of the rewrite prompt.
 //
-// TWO DETAILS ARE *NOT* SETTLED BY THAT FILE, and neither is guessed here:
-//
-// 1. **Whitespace.** The `.md` is a document excerpt and says so in its own header: "Line wrapping
-//    here is the document's, not the prompt's." The directive prompt therefore keeps the newline
-//    framing it already had — the file cannot decide that the tested prompt is space-separated
-//    rather than line-separated.
-// 2. **The rewrite prompt's tail.** `PROMPTS-section5.md` elides the end of that prompt with a
-//    literal `[...]` (`Answer with ONLY a JSON array [...]`). The text this module carries for the
-//    elided part is its own, marked PROVISIONAL at the string; §5 is not the source of it.
-//
-// Both are waiting on `prompts.json`, which the research track is preparing and which will hold the
-// three strings **and the user-message frames** byte for byte. Until it arrives, do not describe the
-// strings as byte-exact: the *wording* is the brief's, the *framing* is not yet confirmed.
-//
-// `prompts.json` will also let the `maze_prompts_match_prompts_json` test become a real gate; it
-// exists now but is `#[ignore]`d because the fixture it reads is not in the tree yet.
+// Both are now settled, not guessed. `prompts.json` (the research track's own dump of the scorable
+// run) holds the three system strings, the user-message templates and a rendered example of each,
+// and it is vendored at `conformance/fixtures/core/maze-prompts.json`. `maze_prompts_match_prompts_json`
+// is a live gate — not ignored — asserting every string byte for byte, and
+// `the_maze_rewrite_user_message_reproduces_the_recorded_message` does the same for the whole
+// 34,800-character rewrite message. The `frames` ([`CallFrames::tested`]) are likewise confirmed by
+// the fixture's `user_templates`, which spells the same headings and closing cues.
 
 /// The maze's closed kind list, **in the tested order** (PROTOCOL.md:69-70): the known tile of an
 /// option's target cell, and `unexplored` for anything else.
@@ -327,24 +318,17 @@ pub const MAZE_PARSE_STRICTNESS: ParseStrictness = ParseStrictness::Lenient;
 /// the candidate "becomes live only if the outcome is not worse" — a tie is not worse).
 pub const MAZE_TIE_RULE: TieRule = TieRule::Candidate;
 
-/// The three maze prompt strings, taken from the research brief §5 (`PROMPTS-section5.md`) — see the
-/// PROVENANCE block above for the two details that file does not settle.
+/// The three maze prompt strings, taken from the research brief §5 (`PROMPTS-section5.md`) and
+/// confirmed byte for byte against `prompts.json` — see the PROVENANCE block above.
 ///
-/// The strings are literals, in this one place, so that the exact wording can be diffed against
-/// `prompts.json` the moment it arrives; `maze_prompts_match_prompts_json` already does that diff and
-/// is `#[ignore]`d until the fixture is committed. The rewrite
+/// The strings are literals, in this one place, and `maze_prompts_match_prompts_json` asserts each
+/// against the vendored fixture, so an edit here that is not also in the file fails CI. The rewrite
 /// prompt names the closed kind list as its required **output vocabulary**, which §9.4 states is
 /// not a domain hint; the directive and decision prompts state nothing about any kind.
 ///
-/// The `frames` are [`CallFrames::tested`], which is **not** this module's invention: it is defined
-/// in `crates/jack-graph/src/choice.rs` and that definition is on main (introduced by `2ba571355`,
-/// the model-call half's review fix). But being elsewhere on main does not make the literals
-/// *evidenced*: none of `"Map:"`, `"Memory:"`, `"When:"`, `"Do:"`, `"Instruction:"`,
-/// `"Instructions from your past experience:"` or `"Your choice (one letter):"` appears in
-/// `docs/spec/dynmem/reasoning-agent.md`, and `PROMPTS-section5.md` quotes only the three SYSTEM
-/// prompts — it gives no user-message frames at all. So the frame strings trace to a sibling
-/// module, not to a source this tree can show; treat them as unverified against the tested strings
-/// until `prompts.json` carries them.
+/// The `frames` are [`CallFrames::tested`], and the fixture confirms them: `user_templates` spells
+/// the same `Options:` / `Memory:` / `When:` / `Do:` / `Instruction:` headings and the same
+/// `Map:` / `Instructions from your past experience:` / `Your choice (one letter):` frame.
 #[must_use]
 pub fn maze_prompts() -> DomainPrompts {
     DomainPrompts {
@@ -391,6 +375,17 @@ pub fn maze_prompts() -> DomainPrompts {
 /// [`MAZE_PARSE_STRICTNESS`] and [`MAZE_TIE_RULE`], so a driver reads them instead of restating
 /// them. Nothing here is consulted by [`jack_domain_spec`], and no rule in this module inspects
 /// [`DomainSpec::id`].
+///
+/// **The driver must supply its options with `Relation::Alternative`** and one shared `group`
+/// (review M1). The maze's options are the exits from one cell: taking one forecloses the others.
+/// `Relation::Part` would mean "do all of these", and among parts a directive only ranks — nothing
+/// is ever removed — so an AVOID could never take an option off the table and §7.4.3's removal half
+/// would be dead code against the maze. The group is required by validation (an alternative needs a
+/// sibling) and can be any constant string for the cell's exits.
+///
+/// A **forced step** — exactly one exit — is not a choice (`forced`, zero calls) and validation
+/// refuses a one-member alternative group, so a single-option step is supplied as
+/// `Relation::Part`: it is never offered to a directive, never removed, and code takes it anyway.
 #[must_use]
 pub fn maze_domain_spec() -> DomainSpec {
     DomainSpec {
@@ -5358,6 +5353,13 @@ pub fn maze_rewrite_user_message(input: &RewriteInput) -> String {
         })
         .collect();
     out.push_str(&memories.join("\n"));
+    // The reserved free-text block (M5): two newlines and then the text, after the memories. Nothing
+    // writes it yet, so this is inert in a real run, but a producer that does fill it must not have
+    // its block silently dropped — the default layout prints it too, and the two must agree.
+    if let Some(track_record) = &input.track_record {
+        out.push_str("\n\n");
+        out.push_str(track_record.trim_end());
+    }
     out
 }
 
@@ -6364,6 +6366,288 @@ mod tests {
         assert!(verdict.removed.is_empty());
         assert_eq!(verdict.directives.len(), 1);
         assert_eq!(verdict.directives[0].verb, DirectiveVerb::Avoid);
+    }
+
+    /// The two halves of "labels are never re-lettered" (item 3 of the #640 prompt).
+    ///
+    /// Removing an option leaves the others under **their original letters**: `B` and `D` stay `B`
+    /// and `D`, never `A` and `B`. This matters because the labels are the wire between three
+    /// messages — the directive call named the option, the decision call answers with its letter, and
+    /// the journal pairs the answer back by it. Compacting the survivors would silently re-point all
+    /// three at different options.
+    ///
+    /// And with nothing removed the labels are all still there, unchanged.
+    #[test]
+    fn remaining_labels_keep_their_original_letters() {
+        let all = ["A", "B", "C", "D"];
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: all
+                .iter()
+                .map(|label| maze_option(label, "unexplored", "leading into an unexplored cell"))
+                .collect(),
+            completing: None,
+        };
+
+        // Nothing removed: every label, in the order offered.
+        let untouched = adjudicate(&choice.options, &[], None);
+        assert_eq!(
+            remaining_labels(&choice, &untouched),
+            all.iter().map(|l| (*l).to_string()).collect::<Vec<_>>(),
+            "with nothing removed every label survives in place"
+        );
+        assert_eq!(shown(&untouched).len(), 0, "and there is nothing to show");
+
+        // A and C removed: B and D survive, under their OWN letters.
+        let proposals = vec![
+            proposal(lesson("l-a", None, Some("unexplored")), "A", DirectiveVerb::Avoid),
+            proposal(lesson("l-c", None, Some("unexplored")), "C", DirectiveVerb::Avoid),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+        assert_eq!(
+            verdict.removed.len(),
+            2,
+            "the two avoided options are removed: {:?}",
+            verdict.removed
+        );
+        assert_eq!(
+            remaining_labels(&choice, &verdict),
+            vec!["B".to_string(), "D".to_string()],
+            "the survivors keep B and D; they are not compacted to A and B"
+        );
+    }
+
+    /// Review M3: a three-option maze frame. `AVOID B` stands and removes `B`, so the decision call
+    /// is offered `A` and `C` **under their own letters** — never re-lettered to `A` and `B` — and
+    /// is shown no AVOID line (the option it spoke about is gone). A `PREFER B` is dropped with its
+    /// check, because `B` is no longer on the table.
+    #[test]
+    fn a_maze_frame_after_a_removal_lists_the_survivors_by_their_own_letters() {
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: vec![
+                maze_option("A", "unexplored", "leading into an unexplored cell"),
+                maze_option("B", "one-way", "leading onto a one-way tile"),
+                maze_option("C", "beacon", "leading onto a beacon tile"),
+            ],
+            completing: None,
+        };
+        let proposals = vec![
+            proposal(lesson("l-avoid", None, Some("one-way")), "B", DirectiveVerb::Avoid),
+            proposal(lesson("l-prefer", Some("one-way"), None), "B", DirectiveVerb::Prefer),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+
+        assert!(
+            verdict.removed.iter().any(|r| r.label == "B"),
+            "the avoided alternative is removed: {:?}",
+            verdict.removed
+        );
+
+        // The decision call's frame: A and C, in order, with no B and no re-lettering.
+        let remaining = remaining_labels(&choice, &verdict);
+        assert_eq!(remaining, vec!["A".to_string(), "C".to_string()]);
+        let shown = shown(&verdict);
+        assert!(
+            !shown.iter().any(|d| d.verb == DirectiveVerb::Avoid),
+            "no AVOID line names an option that is no longer on the table"
+        );
+        let frame = decision_user_text(&choice, &remaining, &shown);
+        assert!(
+            frame.contains("\nOptions:\nA: "),
+            "the survivors lead the list under their own letters; got:\n{frame}"
+        );
+        assert!(
+            frame.contains("C: "),
+            "the frame lists C under its original letter; got:\n{frame}"
+        );
+        assert!(
+            !frame.contains("\nB: "),
+            "the removed option is not offered; got:\n{frame}"
+        );
+        assert!(
+            !frame.contains("AVOID B"),
+            "the AVOID that took B is not re-stated: it is no longer actionable; got:\n{frame}"
+        );
+
+        // And the PREFER that named the removed B is dropped with its check.
+        assert!(
+            verdict
+                .dropped
+                .iter()
+                .any(|d| d.check == DropCheck::NamesRemovedOption && d.directive.label == "B"),
+            "the PREFER naming the removed option is dropped: {:?}",
+            verdict.dropped
+        );
+    }
+
+    /// Review M3, other half: when **every** option is avoided, nothing is removed and every AVOID
+    /// is still shown. A set of confident beliefs must not empty the table (§4 / §7.4.2).
+    #[test]
+    fn a_maze_frame_with_every_option_avoided_removes_nothing_and_shows_all() {
+        let choice = Choice {
+            domain: maze_domain_spec(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: "A.?\n..G".to_string(),
+            },
+            known: Vec::new(),
+            options: vec![
+                maze_option("A", "unexplored", "leading into an unexplored cell"),
+                maze_option("B", "one-way", "leading onto a one-way tile"),
+            ],
+            completing: None,
+        };
+        let proposals = vec![
+            proposal(lesson("l-a", None, Some("unexplored")), "A", DirectiveVerb::Avoid),
+            proposal(lesson("l-b", None, Some("one-way")), "B", DirectiveVerb::Avoid),
+        ];
+        let verdict = adjudicate(&choice.options, &proposals, None);
+
+        assert!(
+            verdict.removed.is_empty(),
+            "an agent that avoids everything has said nothing useful: nothing is removed"
+        );
+        assert_eq!(
+            remaining_labels(&choice, &verdict),
+            vec!["A".to_string(), "B".to_string()],
+            "both options remain on the table"
+        );
+        assert_eq!(
+            shown(&verdict).len(),
+            2,
+            "both AVOIDs are shown: here they are the only signal the call gets"
+        );
+    }
+
+    /// Review M2: the DIRECTIVE and DECISION user messages are rendered from the fixture's own
+    /// `examples.*.values` and must equal its recorded `rendered_user` byte for byte.
+    ///
+    /// In these two frames an option line carries its **label** (`A: exit E …`), unlike the rewrite
+    /// message's `your memories said:` lines. Both frames share one shape with the code: options
+    /// with their label and description, then the memory or the directives block, then the closing
+    /// cue.
+    #[test]
+    fn the_directive_and_decision_user_messages_reproduce_the_recorded_messages() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let domain = maze_domain_spec();
+
+        // --- DIRECTIVE: one option pair and one lesson, both spelled in the fixture's values.
+        let directive_values = &pinned["examples"]["directive"]["values"];
+        let directive_options: Vec<ChoiceOption> = directive_values["options_block"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (label, description) = line
+                    .split_once(": ")
+                    .unwrap_or_else(|| panic!("an option line with no `: `: {line}"));
+                // `directive_user_text` renders label + description only, so the kind is immaterial
+                // to this frame; it is set to a domain kind so the choice would still validate.
+                maze_option(label, "unexplored", description)
+            })
+            .collect();
+        let directive_choice = Choice {
+            domain: domain.clone(),
+            goal: ChoiceGoal {
+                id: "maze-1".to_string(),
+                summary: String::new(),
+            },
+            known: Vec::new(),
+            options: directive_options,
+            completing: None,
+        };
+        // The memory block is `When: …` / `Do: …`; the lesson is that pair.
+        let memory = directive_values["memory_block"].as_str().unwrap_or_default();
+        let when = memory
+            .lines()
+            .find_map(|l| l.strip_prefix("When: "))
+            .unwrap_or_default();
+        let task = memory
+            .lines()
+            .find_map(|l| l.strip_prefix("Do: "))
+            .unwrap_or_default();
+        let directive_lesson = Lesson {
+            id: "L1".to_string(),
+            cue: when.to_string(),
+            instruction: task.to_string(),
+            prefer: None,
+            avoid: Some("one-way".to_string()),
+            stored_rank: 1,
+        };
+        assert_eq!(
+            directive_user_text(&directive_choice, &directive_lesson),
+            pinned["examples"]["directive"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default(),
+            "the directive user message drifted from prompts.json"
+        );
+
+        // --- DECISION: the recorded map, the live options, one standing PREFER.
+        let decision_values = &pinned["examples"]["decision"]["values"];
+        let live: Vec<ChoiceOption> = decision_values["live_options_block"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let (label, description) = line
+                    .split_once(": ")
+                    .unwrap_or_else(|| panic!("an option line with no `: `: {line}"));
+                maze_option(label, "unexplored", description)
+            })
+            .collect();
+        let decision_choice = Choice {
+            domain,
+            goal: ChoiceGoal {
+                id: "maze-2".to_string(),
+                summary: decision_values["map"].as_str().unwrap_or_default().to_string(),
+            },
+            known: Vec::new(),
+            options: live,
+            completing: None,
+        };
+        let remaining: Vec<String> = decision_choice
+            .options
+            .iter()
+            .map(|o| o.label.clone())
+            .collect();
+        // `- PREFER A: unexplored exits safer than one-way tiles` — the raw first line, minus the
+        // `- ` the frame adds.
+        let raw_line = decision_values["directives_block"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start_matches("- ")
+            .trim_end();
+        let standing = [Directive {
+            label: "A".to_string(),
+            verb: DirectiveVerb::Prefer,
+            reason: "unexplored exits safer than one-way tiles".to_string(),
+            raw: raw_line.to_string(),
+            lesson_id: "L1".to_string(),
+        }];
+        let standing_refs: Vec<&Directive> = standing.iter().collect();
+        assert_eq!(
+            decision_user_text(&decision_choice, &remaining, &standing_refs),
+            pinned["examples"]["decision"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default(),
+            "the decision user message drifted from prompts.json"
+        );
     }
 
     /// Acceptance 2 (v3): matching is per option, so the lesson about the dangerous option is never
@@ -10781,6 +11065,39 @@ mod tests {
         );
     }
 
+    /// Review M5: the reserved `track_record` block is appended after the memories as two newlines
+    /// plus the text, and changing nothing else. Nothing writes it yet, so this pins the placement
+    /// for whichever producer does — a silently dropped block would be invisible otherwise.
+    #[test]
+    fn the_maze_rewrite_appends_the_track_record_after_the_memories() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/maze-prompts.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{} is unreadable ({error})", path.display()));
+        let pinned: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+        let input = maze_rewrite_input_from_fixture(&pinned, &path);
+
+        // With no track record the recorded message is reproduced exactly (M5 changes nothing here).
+        let without = maze_rewrite_user_message(&input);
+        assert_eq!(
+            without,
+            pinned["examples"]["rewrite"]["rendered_user"]
+                .as_str()
+                .unwrap_or_default()
+        );
+
+        // With one, it lands after the memories: two newlines, then the text, at the very end.
+        let mut with = input.clone();
+        with.track_record = Some("Generation 3: 2 tasks, 1 improved, 0 worse.".to_string());
+        let rendered = maze_rewrite_user_message(&with);
+        assert_eq!(
+            rendered,
+            format!("{without}\n\nGeneration 3: 2 tasks, 1 improved, 0 worse."),
+            "the track record is appended after the memories block, separated by two newlines"
+        );
+    }
+
     /// The frozen parameters, each in one place so a change is a deliberate edit rather than a
     /// quiet drift.
     #[test]
@@ -11059,8 +11376,18 @@ mod tests {
         ));
     }
 
-    /// A maze option with the shape the producer supplies. `relation` is `Part`: a maze option is
-    /// never one of a set of alternatives.
+    /// A maze option with the shape the producer supplies.
+    ///
+    /// `relation` is **`Alternative`**, not `Part`: the maze's options are the exits from one cell,
+    /// and taking one forecloses the others. `Part` would mean "do all of these", among which a
+    /// directive only ranks and **nothing is ever removed** (`Relation::Part`) — with `Part` here no
+    /// AVOID could ever take an option off the table, and the whole removal half of §7.4.3 would be
+    /// dead code against the maze.
+    ///
+    /// All exits of a cell share the group `"exits"`, because validation requires an alternative to
+    /// name a group and a group to hold at least two members. A **forced step** — one option, no
+    /// choice — therefore cannot be an `Alternative` at all; see the note on
+    /// [`maze_domain_spec`] for what the driver does there.
     fn maze_option(label: &str, kind: &str, description: &str) -> ChoiceOption {
         ChoiceOption {
             label: label.to_string(),
@@ -11069,8 +11396,8 @@ mod tests {
             match_text: description
                 .split_once("leading ")
                 .map_or_else(|| description.to_string(), |(_, rest)| rest.to_string()),
-            relation: Relation::Part,
-            group: None,
+            relation: Relation::Alternative,
+            group: Some("exits".to_string()),
         }
     }
 
