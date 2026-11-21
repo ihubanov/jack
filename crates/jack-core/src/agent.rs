@@ -1325,6 +1325,14 @@ pub struct RunResult {
     /// facts only when it is true. With the gate off this is `!handoff`, which is exactly the
     /// pre-S3 behaviour.
     pub verified: bool,
+    /// #649 (A.2 rung 1): why this turn is **not** verified, when the reason is not simply "the
+    /// gate refused". `None` on a verified turn and on every ending that needs no explanation.
+    ///
+    /// Today exactly one ending sets it: a no-judge run that rung 1 of the code fallback chain
+    /// called `Proven`. That turn CONCLUDES (so `outcome` is `EndTurn`, the same word a judged pass
+    /// ends with) but is recorded `verified: false`, because rung 1 proves the log reached the named
+    /// end-state, not that the work was correct. Only this string tells the two apart.
+    pub verified_reason: Option<String>,
     /// #313: the provider-side facts of the **final** model turn. The transcript keeps only text
     /// and tool calls, so a turn that carried neither leaves no record of *why* — the run would
     /// report an empty message with nothing behind it. These ride the result instead.
@@ -1695,6 +1703,154 @@ struct StopDecision {
     /// the single correction turn, so the cap of [`crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS`]
     /// can actually be reached — one correction turn would spend the cap after the first refusal.
     evidence_refusal: bool,
+    /// #649 (A.2 rung 4): this block came from the code chain, not from the judge, and the judge
+    /// could not settle it either. The caller ends the run `judge_unreachable` instead of
+    /// `StopGatePrevented`, because the two name different failures: *the gate blocked twice* and
+    /// *the only authority that could have decided never answered*. It is a refusal either way —
+    /// this field can never turn a block into a pass.
+    judge_unreachable: bool,
+}
+
+/// Report one stop-gate decision to the observer and the debug trace.
+///
+/// A free function rather than a closure over `stop_verify`'s locals because the #649 code chain
+/// below reports from outside that function's body, and both halves must emit the same shape: a
+/// gate that never fires must be distinguishable from one that passed, whichever rung decided it.
+fn emit_stop_verdict(
+    observer: Option<&dyn TurnObserver>,
+    axis: &str,
+    decision: &str,
+    score: Option<f64>,
+    reason: &str,
+) {
+    if let Some(observer) = observer {
+        observer.stop_gate_verdict(axis, decision, score, reason);
+    }
+    let score = score.map_or_else(|| "-".to_string(), |p| format!("{p:.2}"));
+    jack_provider::debug::log(&format!(
+        "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
+    ));
+}
+
+/// #649 (A.2 rung 4): the code chain's answer, for the arms where the judge could not give one.
+///
+/// `code` is rung 1 (the task's own acceptance surface, over the call log) and `evidence` is rung 2
+/// (the code-counted execution-evidence checks). Both are computed by the caller: rung 1 is pure,
+/// and rung 2 spends the refusal cap, so it is asked only inside these arms.
+///
+/// **It can never return a pass on nothing.** A refusal from either rung is returned as a refusal,
+/// with the rung's own text so the model is told what the code found. Rung 1 proving the goal
+/// concludes the turn — the judge's absence costs resolution, not the verdict.
+///
+/// The remaining case is rung 4 itself, and it splits on one question: **was the done-check
+/// actually running?** A run with no done-check armed, no end-state named and an empty call log gave
+/// the chain nothing to check — the missing rung is then not the finding, so it keeps #445's plain
+/// `unavailable`. Once the done-check is armed, or the run did something its surface has to account
+/// for, an unproved goal with no judge IS the finding: the ending is named `judge_unreachable`, with
+/// [`crate::verify::judge_unreachable_reason`] saying which rung is missing. Both are refusals;
+/// neither is a pass.
+/// #649 (A.2 rung 2), asked only when there is a log to judge.
+///
+/// The execution-evidence checks are checks OVER the call log: with an empty log there is nothing
+/// for them to find, and asking anyway would let their "too few real actions" refusal take over the
+/// #445 unarmed-judge path (a run that never reached a work tool is the pre-gate's business, and
+/// that path is pinned by the stop-gate rows). An empty log therefore reports `Unreachable` and
+/// leaves the turn to rung 4 without spending the refusal cap.
+fn rung_two(
+    used: &[crate::verify::ToolCall],
+    previous: crate::verify::PreviousTurn,
+    evidence: &mut crate::verify::EvidenceBudget,
+) -> crate::verify::CodeFallback {
+    if used.is_empty() {
+        return crate::verify::CodeFallback::Unreachable;
+    }
+    crate::verify::code_evidence(used, previous, evidence)
+}
+
+// #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
+// a distinct fact the chain reads (task, log, both rungs, the budget, the observer); bundling them
+// into a struct would add a type to thread through both call sites for no reader's benefit.
+#[allow(clippy::too_many_arguments)]
+fn rung_four(
+    observer: Option<&dyn TurnObserver>,
+    code: &crate::verify::CodeFallback,
+    evidence: &crate::verify::CodeFallback,
+    task: &crate::verify::TaskStatement,
+    calls: &[crate::verify::ToolCall],
+    // #649: the done-check is armed for this run, so the chain IS the configured authority and its
+    // failure to settle the turn is the finding — even over an empty call log.
+    done_check: bool,
+    // #649 (A.2 rung 1): out-param for the CONCLUDES-but-unverified ending. Rung 1 returns `None`
+    // (no block) when it proves the goal, which is the same shape a judged pass returns, so the
+    // caller cannot tell them apart from the return value alone. Setting this here is what lets the
+    // loop conclude the turn while recording it unverified.
+    code_unjudged: &mut Option<String>,
+    detail: &str,
+) -> Option<StopDecision> {
+    // Rungs 1 and 2 are asked in the spec's order, and a refusal from either is the answer: the
+    // model is told to fix what the code found. The ending keeps the one that refusal would have
+    // produced on its own — the missing judge did not fail this turn, the work did — so the
+    // refusal text is the rung's own, not rung 4's.
+    for rung in [code, evidence] {
+        if let crate::verify::CodeFallback::Refused(verdict) = rung {
+            emit_stop_verdict(
+                observer,
+                verdict.axis,
+                "block",
+                Some(verdict.score),
+                &verdict.reason,
+            );
+            return Some(StopDecision {
+                axis: verdict.axis,
+                reason: verdict.reason.clone(),
+                score: Some(verdict.score),
+                decision: "confirmed",
+                evidence_refusal: false,
+                judge_unreachable: false,
+            });
+        }
+    }
+    if matches!(code, crate::verify::CodeFallback::Proven) {
+        // #649 (A.2 rung 1): the goal is proved BY CODE, but nothing JUDGED the work. rung 1 proves
+        // the log exercised the end-state the task named; several #645 failures exercised the
+        // artifact and still failed the real check. So the turn concludes and is recorded unverified
+        // under its own name — never as a judged pass, and never as `judge_unreachable` (the code
+        // chain DID settle it).
+        let reason = crate::verify::code_unjudged_reason();
+        emit_stop_verdict(
+            observer,
+            crate::verify::AXIS_VERIFICATION,
+            "unjudged",
+            None,
+            &reason,
+        );
+        *code_unjudged = Some(reason);
+        return None;
+    }
+    let had_something_to_judge = done_check || !task.is_empty() || !calls.is_empty();
+    let reason = if had_something_to_judge {
+        crate::verify::judge_unreachable_reason(detail)
+    } else {
+        crate::verify::Unavailable {
+            detail: detail.to_string(),
+        }
+        .reason()
+    };
+    emit_stop_verdict(
+        observer,
+        crate::verify::AXIS_UNAVAILABLE,
+        "unavailable",
+        None,
+        &reason,
+    );
+    Some(StopDecision {
+        axis: crate::verify::AXIS_UNAVAILABLE,
+        reason,
+        score: None,
+        decision: "unavailable",
+        evidence_refusal: false,
+        judge_unreachable: had_something_to_judge,
+    })
 }
 
 /// #577: the name of the tool whose successful call is a worker's **typed result**.
@@ -3354,6 +3510,18 @@ impl Agent {
             // each model call. The fault flags deliberately do NOT reset here — a fault that
             // caused a `continue` must still be visible to the completion claim that follows it.
             previous.ran_command = false;
+            // #649 (A.2 rung 1): set when the code fallback chain PROVED the goal with no judge
+            // able to vote. That run still CONCLUDES — rung 1 settled it by code — but it is
+            // recorded unverified: reaching the end-state is not the work being correct, and a
+            // turn that was never judged is never recorded verified (spec A.2). This carries the
+            // turn's own name for that ending.
+            //
+            // Declared per model call, like `ran_command` above: the flag means "THIS turn
+            // concluded by code acceptance", so a turn that is refused, continued, or otherwise
+            // fails to reach the accept site cannot leave it set for the next one — that would mark
+            // a later ending unverified for an earlier turn's reason. Declaring it here rather than
+            // above the loop is also what keeps it from being a dead store (`unused_assignments`).
+            let mut code_unjudged: Option<String> = None;
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
@@ -3362,6 +3530,7 @@ impl Agent {
                     outcome: TurnOutcome::Aborted,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -3373,6 +3542,7 @@ impl Agent {
                     outcome: TurnOutcome::MaxTurns,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -3850,6 +4020,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -3913,6 +4084,7 @@ impl Agent {
                         outcome: TurnOutcome::Degenerate(class),
                         turns,
                         verified: false,
+                        verified_reason: None,
                         last_turn,
                         nudge_error: None,
                         usage,
@@ -4299,6 +4471,7 @@ impl Agent {
                         outcome: TurnOutcome::Aborted,
                         turns,
                         verified: false,
+                        verified_reason: None,
                         last_turn,
                         nudge_error: None,
                         usage,
@@ -4360,6 +4533,7 @@ impl Agent {
                             outcome: TurnOutcome::ChildBound(trip.bound()),
                             turns,
                             verified: false,
+                            verified_reason: None,
                             last_turn,
                             nudge_error: None,
                             usage,
@@ -4376,6 +4550,7 @@ impl Agent {
                             outcome: TurnOutcome::BudgetExhausted,
                             turns,
                             verified: false,
+                            verified_reason: None,
                             last_turn,
                             nudge_error: None,
                             usage,
@@ -4425,6 +4600,7 @@ impl Agent {
                     outcome: TurnOutcome::BudgetExhausted,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4463,6 +4639,7 @@ impl Agent {
                     outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4528,6 +4705,7 @@ impl Agent {
                 refusals,
                 previous,
                 &mut evidence,
+                &mut code_unjudged,
                 observer,
             ) {
                 // #600: an execution-evidence refusal is a FACT about the call log, not a judge
@@ -4602,11 +4780,26 @@ impl Agent {
                     "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent",
                     decision.axis, refusals
                 ));
+                // #647 (§A.3): the gate refused as often as it was allowed to, so the run ends
+                // `BudgetExhausted` — "I ran out of turns to fix this" — rather than the anonymous
+                // prevent-continuation. That is the ending whenever the model HAD something to fix.
+                //
+                // #649 (A.2 rung 4) narrows that one case: when the block came from the code chain
+                // with no judge able to settle it, the correction turn could not have helped, so
+                // "the budget ran out" misdescribes it and the ending is named for the missing
+                // authority instead. Both are refusals; neither is a pass. They differ in WHICH
+                // cause ended the run, which is the fact a per-trial record has to count.
+                let outcome = if decision.judge_unreachable {
+                    TurnOutcome::JudgeUnreachable
+                } else {
+                    TurnOutcome::BudgetExhausted
+                };
                 return Ok(RunResult {
                     messages,
-                    outcome: TurnOutcome::BudgetExhausted,
+                    outcome,
                     turns,
                     verified: false,
+                    verified_reason: None,
                     last_turn,
                     nudge_error: None,
                     usage,
@@ -4695,12 +4888,21 @@ impl Agent {
             }
             // A hand-off turn ends normally but has no verified bit: it did no work itself, so
             // anything the model staged is dropped (§13.11).
-            let verified = !crate::verify::is_handoff_turn(&used);
+            //
+            // #649 (A.2 rung 1): a turn the code fallback chain PROVED with no judge to vote also
+            // concludes here, and also carries no verified bit. rung 1 proves the log REACHED the
+            // end-state the task named, not that the work is correct — several #645 failures
+            // exercised the artifact and still failed the real check — so "a turn that was never
+            // judged is never recorded verified" applies. It keeps its own name on
+            // `verified_reason`, because `outcome` alone cannot say it: this ending is `EndTurn`,
+            // the same word a judged pass ends with.
+            let verified = !crate::verify::is_handoff_turn(&used) && code_unjudged.is_none();
             return Ok(RunResult {
                 messages,
                 outcome,
                 turns,
                 verified,
+                verified_reason: code_unjudged,
                 last_turn,
                 nudge_error: None,
                 usage,
@@ -7281,6 +7483,9 @@ impl Agent {
     /// runtime — so both calls run on a dedicated OS thread and are joined, exactly as
     /// [`Self::report_back_gate_fires`] does. A panicked judge thread is treated as unavailable
     /// (fail closed), never as a pass.
+    // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold, as it does for
+    // `rung_four`. Same reason: each argument is a distinct fact about the turn being judged.
+    #[allow(clippy::too_many_arguments)]
     fn stop_verify(
         &self,
         used: &[crate::verify::ToolCall],
@@ -7293,6 +7498,9 @@ impl Agent {
         // #600: the refusal budget for the execution-evidence checks. Taken by reference so the
         // refusal is counted where it is decided, not inferred by the caller.
         evidence: &mut crate::verify::EvidenceBudget,
+        // #649 (A.2 rung 1): set when rung 1 proves the goal, so the caller can conclude the turn
+        // while recording it unverified.
+        code_unjudged: &mut Option<String>,
         observer: Option<&dyn TurnObserver>,
     ) -> Option<StopDecision> {
         let settings = &self.config.verify;
@@ -7300,29 +7508,7 @@ impl Agent {
             return None;
         }
         let emit = |axis: &str, decision: &str, score: Option<f64>, reason: &str| {
-            if let Some(observer) = observer {
-                observer.stop_gate_verdict(axis, decision, score, reason);
-            }
-            let score = score.map_or_else(|| "-".to_string(), |p| format!("{p:.2}"));
-            jack_provider::debug::log(&format!(
-                "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
-            ));
-        };
-        let make_unavailable = |detail: String| {
-            let reason = crate::verify::Unavailable { detail }.reason();
-            emit(
-                crate::verify::AXIS_UNAVAILABLE,
-                "unavailable",
-                None,
-                &reason,
-            );
-            StopDecision {
-                axis: crate::verify::AXIS_UNAVAILABLE,
-                reason,
-                score: None,
-                decision: "unavailable",
-                evidence_refusal: false,
-            }
+            emit_stop_verdict(observer, axis, decision, score, reason);
         };
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
@@ -7345,6 +7531,20 @@ impl Agent {
         // The regex extractor over that same text is the deriver's **hint**, never a verdict:
         // `from_text` bounds the copy it keeps, so the deriver is handed the full `request`.
         let task = crate::verify::TaskStatement::from_text(&request);
+        // #649 (A.2): rungs 1–2 of the four-rung fallback chain are asked HERE, by code, before
+        // rung 3 (the judge) can fail to answer. They already ran earlier when their own axis was
+        // armed; what was missing is that the unavailable path consulted nothing, so the operator's
+        // only options were "restore the judge" or "stop".
+        //
+        // Asked before the judge rather than inside the unavailable arm so the ordering is the
+        // spec's (1, 2, 3, 4) and not "the judge first, the code as a consolation". A code rung that
+        // proves the goal does not skip the judge: with a judge armed the axes still vote, and only
+        // an unavailable one falls back to what these rungs already computed.
+        //
+        // **They can never certify a pass on nothing.** `code_acceptance` returns `Proven` only when
+        // the task NAMES an end-state and the log exercises it; a task that names nothing, or a log
+        // that does not reach what it names, lands on a refusal or on rung 4.
+        let code_rung = crate::verify::code_acceptance(&task, used);
         // #600: the GENERAL done-check. When armed, the request's own acceptance criteria are
         // derived by a bounded model side-call and each cited call is then checked by CODE
         // ([`crate::verify::check_citations`]): it exists, it succeeded, and it ran after the run's
@@ -7384,6 +7584,8 @@ impl Agent {
                     score: Some(refusal.score),
                     decision: "confirmed",
                     evidence_refusal: true,
+                    // rung 2's own refusal, not rung 4's: the code found the fault.
+                    judge_unreachable: false,
                 });
             }
         }
@@ -7433,6 +7635,8 @@ impl Agent {
                     score: Some(0.0),
                     decision: "confirmed",
                     evidence_refusal: true,
+                    // a code refusal about the surface, not a missing-rung ending.
+                    judge_unreachable: false,
                 });
             }
         }
@@ -7482,6 +7686,8 @@ impl Agent {
                     score: Some(0.0),
                     decision: "confirmed",
                     evidence_refusal: false,
+                    // a code refusal about the criteria, not a missing-rung ending.
+                    judge_unreachable: false,
                 });
             }
             emit(
@@ -7512,13 +7718,28 @@ impl Agent {
                     score: Some(verdict.score),
                     decision: "confirmed",
                     evidence_refusal: false,
+                    // the end-state check refused; the judge was not asked.
+                    judge_unreachable: false,
                 });
             }
         }
         let Some(judge) = &self.verify_judge else {
-            return Some(make_unavailable(
-                "no judge is armed for this run".to_string(),
-            ));
+            // #649 (A.2): the judge axis never votes, so the code rungs decide — and when they
+            // cannot, the ending is rung 4's `judge_unreachable`, never a pass.
+            //
+            // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
+            // run whose judge answers perfectly well must not burn that cap for nothing.
+            let code_evidence = rung_two(used, previous, evidence);
+            return rung_four(
+                observer,
+                &code_rung,
+                &code_evidence,
+                &task,
+                used,
+                settings.done_check,
+                code_unjudged,
+                "no judge is armed for this run",
+            );
         };
         let request = messages
             .iter()
@@ -7550,7 +7771,20 @@ impl Agent {
                 return None;
             }
             crate::verify::Evaluation::Unavailable(unavailable) => {
-                return Some(make_unavailable(unavailable.detail))
+                // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
+                // so an unreachable judge degrades the verdict's resolution rather than its
+                // existence.
+                let code_evidence = rung_two(used, previous, evidence);
+                return rung_four(
+                    observer,
+                    &code_rung,
+                    &code_evidence,
+                    &task,
+                    used,
+                    settings.done_check,
+                    code_unjudged,
+                    &unavailable.detail,
+                );
             }
             crate::verify::Evaluation::Blocked(verdict) => verdict,
         };
@@ -7588,6 +7822,8 @@ impl Agent {
             score: Some(verdict.score),
             decision: "confirmed",
             evidence_refusal: false,
+            // the judge itself voted to block.
+            judge_unreachable: false,
         })
     }
 
@@ -9496,6 +9732,7 @@ fn aborted_result(
         outcome: TurnOutcome::Aborted,
         turns,
         verified: false,
+        verified_reason: None,
         last_turn,
         nudge_error: None,
         usage,

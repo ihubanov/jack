@@ -6157,6 +6157,7 @@ mod report_313_tests {
             outcome,
             turns,
             verified: false,
+            verified_reason: None,
             last_turn: Default::default(),
             nudge_error: None,
             usage: Default::default(),

@@ -2656,6 +2656,131 @@ impl Unavailable {
 /// never formed an opinion, so this is a harness failure rather than a failed requirement.
 pub const AXIS_UNAVAILABLE: &str = "U";
 
+/// #649 (A.2 rung 4): the reported cause when the done-check's **code** chain could not settle the
+/// turn and the judge did not answer either.
+///
+/// A value of its own rather than another spelling of `unavailable`. Reaching it means exactly one
+/// fact — *nothing on this run proves the goal, and the judge that was to decide it never
+/// answered* — and a per-trial record must be able to count that on its own. Rung 1 fires by code,
+/// so a run whose call log reaches the task's acceptance surface concludes there instead and never
+/// reaches this value.
+///
+/// **Never a pass.** The value exists so the intersection "the goal has no proving artifact **and**
+/// there is no judge to ask" has a name; `unavailable` alone left the operator's only choices as
+/// "restore the judge" or "stop", which is the defect #649 closes.
+pub const JUDGE_UNREACHABLE: &str = "judge_unreachable";
+
+/// #649 (A.2): where the **code** half of the four-rung fallback chain landed.
+///
+/// The chain is asked when the judge cannot answer. Rungs 1 and 2 are the same code the `#608`
+/// done-check already runs; asking them here is what makes an unreachable judge degrade the
+/// verdict's *resolution* rather than its *existence*.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodeFallback {
+    /// Rung 1 proved the goal by code: the run's call log exercises every end-state the task
+    /// named, so the turn may conclude with no judge at all.
+    Proven,
+    /// A code rung refused — the task's acceptance surface is not reached, or the execution-
+    /// evidence checks fired. The carried verdict is the refusal the caller must enforce.
+    Refused(StopVerdict),
+    /// Nothing in code settled it. Only the judge could have, and it did not answer: rung 4.
+    Unreachable,
+}
+
+/// #649 (A.2): rung 1 of the fallback chain — the task's stated acceptance, decided by **code**.
+///
+/// Pure on purpose: no model side-call and no refusal budget, so a caller may compute it on every
+/// tool-free turn and consult the answer only if the judge turns out not to answer. A task that
+/// names nothing yields [`CodeFallback::Unreachable`] rather than `Proven`, because silence in the
+/// task statement is not a proof of anything.
+#[must_use]
+pub fn code_acceptance(task: &TaskStatement, calls: &[ToolCall]) -> CodeFallback {
+    if task.is_empty() {
+        return CodeFallback::Unreachable;
+    }
+    // The task named this end-state and the log never reached it — or every attempt errored.
+    if let Some(verdict) = unexercised_end_state(task, calls) {
+        return CodeFallback::Refused(verdict);
+    }
+    // The log reached something, but not the surface the task named: a different host or
+    // principal, or history rewritten with nothing shown resolved afterwards (#608).
+    let gaps = surface_gaps(task, calls);
+    if !gaps.is_empty() {
+        return CodeFallback::Refused(StopVerdict {
+            axis: AXIS_VERIFICATION,
+            reason: prove_goal_refusal(&gaps),
+            // A fact about the log, not a probability. `0.0` reuses the confident-failure end
+            // rather than inventing a fourth kind of verdict.
+            score: 0.0,
+        });
+    }
+    CodeFallback::Proven
+}
+
+/// #649 (A.2): rung 2 — the code-counted execution-evidence checks, on the caller's own budget.
+///
+/// Separate from [`code_acceptance`] because it **spends** the refusal cap. A caller that asked
+/// both rungs unconditionally would let a run whose judge answers perfectly well burn that cap for
+/// nothing, so this one is asked only inside the arms where no judge answered.
+#[must_use]
+pub fn code_evidence(
+    calls: &[ToolCall],
+    previous: PreviousTurn,
+    budget: &mut EvidenceBudget,
+) -> CodeFallback {
+    match budget.check(calls, previous) {
+        Some(verdict) => CodeFallback::Refused(verdict),
+        None => CodeFallback::Unreachable,
+    }
+}
+
+/// #649 (A.2 rung 4): the refusal text when the code chain could not settle the turn and the
+/// judge did not answer either.
+///
+/// It keeps the #445 [`UNAVAILABLE_MARKER`] and the operator's off switch on purpose: those are
+/// the two facts an operator (and a test) needs from a non-answer, and rung 4 is still a
+/// non-answer. What it ADDS is the missing rung — the reason names that the *goal* has no proving
+/// artifact and that [`JUDGE_UNREACHABLE`] is the reported cause, so "the judge never voted" is no
+/// longer indistinguishable from "the work was not proved".
+#[must_use]
+pub fn judge_unreachable_reason(detail: &str) -> String {
+    format!(
+        "({axis}) {marker}: {detail}. The task's own acceptance surface does not prove the goal \
+         from this run's call log, so the turn cannot be concluded — reported as {cause}, not as \
+         a pass. Run the task's own check and report its result, or switch the gate off explicitly \
+         with JACK_VERIFY_GATE=0 if this install accepts unverified turns.",
+        axis = AXIS_UNAVAILABLE,
+        marker = UNAVAILABLE_MARKER,
+        detail = detail,
+        cause = JUDGE_UNREACHABLE,
+    )
+}
+
+/// #649 (A.2 rung 1): the marker for a turn that CONCLUDED on code acceptance alone.
+///
+/// Deliberately neither the #445 [`UNAVAILABLE_MARKER`] nor [`JUDGE_UNREACHABLE`]: the code chain
+/// did settle this turn, so it is not a non-answer. What it did not do is **judge** the work. Rung 1
+/// proves the log exercised the end-state the task named; several #645 failures exercised the
+/// artifact and still failed the real check. So the turn concludes — under its own name — and is
+/// recorded unverified, because a turn that was never judged is never recorded verified (spec A.2).
+pub const CODE_UNJUDGED_MARKER: &str = "code acceptance reached, unjudged";
+
+/// #649 (A.2 rung 1): the reason reported for a turn that concluded on code acceptance alone.
+///
+/// This is the one ending that both CONCLUDES and is UNVERIFIED, which is why it needs a name of its
+/// own rather than being read off the outcome: such a turn ends [`crate::TurnOutcome::EndTurn`], the
+/// same word a judged pass ends with, so only this string separates them.
+#[must_use]
+pub fn code_unjudged_reason() -> String {
+    format!(
+        "({axis}) {marker}: rung 1 proved this run's call log reaches the task's own acceptance \
+         surface, so the turn concludes with no judge. Reaching the end-state is not the work being \
+         correct — no judge examined it — so the turn is not recorded as verified.",
+        axis = AXIS_VERIFICATION,
+        marker = CODE_UNJUDGED_MARKER,
+    )
+}
+
 /// The result of asking the three axes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Evaluation {
@@ -2926,6 +3051,71 @@ mod tests {
             (AXIS_C_CHECK, 0.5),
         ]);
         assert_eq!(evaluate(&judge, &json!({}), true), Evaluation::Passed);
+    }
+
+    // --- #649 (A.2): the four-rung code fallback chain -----------------------------------------
+
+    #[test]
+    fn rung_one_proves_nothing_when_the_task_names_no_end_state() {
+        // Silence in the task statement is not a proof of anything. An unstated acceptance has to
+        // yield rung 4 (`Unreachable`), never `Proven` — otherwise a no-judge run would certify
+        // itself off a task that asked nothing in the first place.
+        let task = TaskStatement::from_text("look into why the release gate is flaky");
+        assert_eq!(
+            code_acceptance(&task, &[ToolCall::new("Bash", false, "ok")]),
+            CodeFallback::Unreachable
+        );
+    }
+
+    #[test]
+    fn rung_one_never_touches_the_refusal_budget() {
+        // Why rung 1 and rung 2 are separate functions: `code_acceptance` is pure, so a caller may
+        // compute it on EVERY tool-free turn and consult the answer only if the judge turns out not
+        // to answer. `code_evidence` SPENDS the run's execution-evidence cap, so asking it
+        // unconditionally would let a run whose judge answers perfectly well burn that cap for
+        // nothing. This row pins the split.
+        let task = TaskStatement::from_text("stand up the app on localhost:3000");
+        let calls = [ToolCall::new("Bash", false, "ok")
+            .with_input("{\"command\":\"curl -sS http://localhost:3000/\"}")];
+        let budget = EvidenceBudget::new();
+        let _ = code_acceptance(&task, &calls);
+        assert_eq!(
+            budget.rejections(),
+            0,
+            "rung 1 must leave the execution-evidence budget untouched"
+        );
+    }
+
+    #[test]
+    fn rung_four_names_its_own_cause_and_keeps_the_445_opening() {
+        // Rung 4 has to be countable ON ITS OWN (`judge_unreachable`, not another `unavailable`),
+        // while still being the #445 non-answer: same marker, same operator off switch, same axis.
+        // A harness reading the reason must find all of those facts in it.
+        let reason = judge_unreachable_reason("no judge is armed for this run");
+        assert!(
+            reason.contains(JUDGE_UNREACHABLE),
+            "the reported cause is its own value: {reason}"
+        );
+        assert_ne!(
+            JUDGE_UNREACHABLE, "unavailable",
+            "it must not collapse back into the value it replaces"
+        );
+        assert!(
+            reason.contains(UNAVAILABLE_MARKER),
+            "the #445 marker still identifies the non-answer: {reason}"
+        );
+        assert!(
+            reason.contains("JACK_VERIFY_GATE=0"),
+            "the operator's off switch is still named: {reason}"
+        );
+        assert!(
+            reason.starts_with(&format!("({AXIS_UNAVAILABLE})")),
+            "it still reports on the unavailable axis: {reason}"
+        );
+        assert!(
+            reason.contains("does not prove the goal"),
+            "it says WHAT failed, not merely that something did: {reason}"
+        );
     }
 
     #[test]

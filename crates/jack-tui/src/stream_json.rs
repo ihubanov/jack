@@ -438,6 +438,22 @@ pub struct ResultEvent {
     /// always attaches it, `0` included.
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_attempts: Option<u32>,
+    /// #649 (A.2 rung 1): the run's **verified bit** (§13.8) and, when it is false for a reason
+    /// other than "the gate refused", that reason under its own name.
+    ///
+    /// A turn that rung 1 of the code fallback chain PROVED with no judge able to vote CONCLUDES but
+    /// is not verified: rung 1 proves the log reached the named end-state, not that the work is
+    /// correct, and "a turn that was never judged is never recorded verified" (spec A.2). It cannot
+    /// be inferred from `stop_reason`, which is `end_turn` for this ending exactly as it is for a
+    /// judged pass — so the two facts ride the frame explicitly and a per-trial record can count
+    /// "concluded unjudged" separately from both a pass and a `judge_unreachable` refusal.
+    ///
+    /// Attached by [`Self::with_verified_bits`], same rule as `graph_counts`: omitted until a caller
+    /// attaches them, so a pinned capture or a non-CLI embedder stays byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_reason: Option<String>,
     uuid: String,
 }
 
@@ -526,6 +542,8 @@ impl ResultEvent {
             language_guard: None,
             graph_counts: None,
             gate_attempts: None,
+            verified: None,
+            verified_reason: None,
             uuid: uuid.into(),
         }
     }
@@ -545,6 +563,17 @@ impl ResultEvent {
     #[must_use]
     pub fn with_gate_attempts(mut self, attempts: u32) -> Self {
         self.gate_attempts = Some(attempts);
+        self
+    }
+
+    /// #649 (A.2 rung 1): attach the run's verified bit and, when the turn concluded unjudged, the
+    /// reason. Always attached by the CLI, both `false` and `true`, for the same rule `graph_counts`
+    /// follows: a reader must be able to SEE that a concluded turn was not verified rather than
+    /// infer it from an absent key.
+    #[must_use]
+    pub fn with_verified_bits(mut self, verified: bool, reason: Option<String>) -> Self {
+        self.verified = Some(verified);
+        self.verified_reason = reason;
         self
     }
 

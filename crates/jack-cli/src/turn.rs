@@ -3203,6 +3203,9 @@ fn emit_result(
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::BudgetExhausted
         | TurnOutcome::ChildBound(_)
+        // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
+        // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
+        | TurnOutcome::JudgeUnreachable
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too — the turn
         // produced nothing, so it is an error, never a finish.
         | TurnOutcome::Degenerate(_) => StopReason::Error,
@@ -3234,7 +3237,11 @@ fn emit_result(
     .with_graph_counts(graph_counts(prep))
     // #646: same "surface the zero" rule for the gate-switch attempts. The gate cannot be moved by a
     // command, so this number is the operator's only view of how often a model tries.
-    .with_gate_attempts(gate_attempts());
+    .with_gate_attempts(gate_attempts())
+    // #649 (A.2 rung 1): the run's verified bit, and its own reason when the turn concluded
+    // unjudged. `stop_reason` cannot carry this: a rung-1 conclusion is `end_turn`, the same word a
+    // judged pass ends with, so without this a per-trial record could not tell them apart.
+    .with_verified_bits(result.verified, result.verified_reason.clone());
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
