@@ -252,7 +252,7 @@ fn witness(line: &str) {
     use std::io::Write as _;
     use std::os::unix::io::FromRawFd as _;
     let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
-    let _ = writeln!(fd2, "{line}");
+    let _ = fd2.write_all(format!("{line}\n").as_bytes());
 }
 
 fn tool_names(messages: &[Message]) -> Vec<(String, Value)> {
