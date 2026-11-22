@@ -3623,6 +3623,12 @@ fn emit_hook_refusal(
             .with_graph_counts(graph_counts(prep))
             // #646: a refused turn ran no tool, so this is `0` by measurement, not by omission.
             .with_gate_attempts(gate_attempts())
+            // #660: a refused turn put no `tool_use` on the wire, so nothing could be left
+            // unanswered. `0` here is a measurement, not an omission — and it is the literal `0`
+            // rather than the process tally on purpose: a held session reaches this seam with the
+            // previous turn's counters, and reporting that surplus would blame this turn for a
+            // call it never made.
+            .with_unanswered_calls(0)
             // #659: a hook refusal never reached the loop, so the gate made no evaluation — and
             // `decided: false` says exactly that. This is the fourth emitter the issue names, and
             // the one that previously carried no `verified` key at all: a consumer could not tell

@@ -274,13 +274,41 @@ there is work to show. The terminal `result` frame is still emitted once per tur
  "parent_tool_use_id":null,"session_id":"<uuid>","uuid":"<uuid>"}
 ```
 
-`tool_result` is **not** emitted as its own frame: the observed vocabulary has no tool-result frame,
-and §7 records tool-lifecycle frames as not pinned, so Jack does not invent one. A harness reading
-the stream learns *which* tool ran, with what input, and the final answer — which is what loss
-analysis needs — without a fabricated frame kind.
+**New top-level frame kind: `tool_result` (#660).** The answer to a `tool_use` block the same stream
+already carried, written next to the call it answers:
+
+```
+{"type":"tool_result","tool_use_id":"<call_id>","is_error":<bool>,
+ "exit_code":<n>|null,"timed_out":<bool>|null,
+ "output":"<bounded head+tail>","output_bytes":<true byte count>,"output_truncated":<bool>,
+ "session_id":"<uuid>","uuid":"<uuid>"}
+```
+
+`tool_use_id` is the join key back to the call. `is_error` is the tool's own failure flag and is what
+a failed-command count is taken from. `exit_code` and `timed_out` are `null` unless the tool reported
+them as **structured** values: Bash's observed outcome object carries neither, and its failure form
+states the code in prose (`Exit code 3`), so a number is never parsed back out of that text — an
+unreported value stays absent rather than being reconstructed. `output` is bounded head+tail to
+2 KiB each (`RESULT_FRAME_HEAD_BYTES` / `RESULT_FRAME_TAIL_BYTES`) with
+`\n… [jack: <n> bytes elided] …\n` between, and redacted upstream by `jack-cli` (the scrubber lives
+in `jack-core`, which `jack-tui` does not depend on). `output_bytes` is the size **before** bounding,
+so a cut result is visible as one.
+
+This closes the §7 note that tool-lifecycle frames were unpinned: the observed vocabulary had no
+result frame, so a capture recorded that a command was asked for and never what came back, which is
+why a run's failed commands could not be counted at all. The frame is **additive** — the two pinned
+`-p` captures make no tool call, so their key sets stay byte-identical.
+
+**The terminal `result` frame carries `unanswered_calls` (#660).** Always attached, `0` included, by
+the same "surface the zero" rule `graph_counts` follows: a run stopped between a call and its result
+reports the shortfall instead of leaving a reader to infer it from a truncated transcript. It is the
+one field that separates "the run was interrupted" from "the emitter dropped a result". Every
+terminal emitter attaches it — `emit_result`, `emit_interrupted_result`, and the hook-refusal path.
 
 Pinned by `crates/jack-cli/tests/print_stream_json_kill_605.rs` (a run piped through a reader, then
-`SIGKILL`ed mid-run, must have received the `init` frame first) and
+`SIGKILL`ed mid-run, must have received the `init` frame first),
+`crates/jack-cli/tests/tool_results_660.rs` (failing+succeeding call, oversized result, interrupted
+run), and
 `crates/jack-tui/src/stream_json.rs::tool_use_frame_adds_a_block_without_changing_the_message_shape`.
 
 **Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
