@@ -495,11 +495,20 @@ class JackAgent(BaseInstalledAgent):
                 result = obj
         if result is None:
             return
-        context.metadata = {
+        metadata = {
             **(context.metadata or {}),
             "jack_result": result,
             "jack_deadline_sec": self._deadline,
         }
+        # Surface the three instruments as siblings of ``jack_result`` (main
+        # 87847b6f: usage #657, stop_gate !1676, unanswered_calls !1678) so a
+        # results table reads them without knowing the frame's shape. Absent
+        # keys stay absent: a build older than 87847b6f emits no stop_gate or
+        # unanswered_calls, and a table must see "not recorded", not zero.
+        for key in ("usage", "stop_gate", "unanswered_calls"):
+            if key in result:
+                metadata[key] = result[key]
+        context.metadata = metadata
         cost = result.get("total_cost_usd")
         if isinstance(cost, (int, float)):
             context.cost_usd = float(cost)
