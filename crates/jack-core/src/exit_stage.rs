@@ -35,6 +35,18 @@
 //! **no-op unless `--debug`/`--debug-file` installed a sink** (`jack_provider::debug`'s absent
 //! case), so an ordinary run pays no I/O for any of it.
 //!
+//! # Free when the log is off, including the formatting
+//!
+//! "No I/O" was not the whole cost, and the gap showed up in review: a `debug::log` that discards
+//! the line still receives a `String`, so every line site paid a `format!` — and the hold
+//! heartbeat paid four registry locks (`tasks.running()`/`live_background()`,
+//! `reports.count()`, `prompts.len()`, `monitors.count()`) to build a line that was then dropped
+//! unread, every 10 s for the whole life of a park. Each emitter here therefore asks
+//! [`enabled`] **before** it formats, and the heartbeat's caller asks it **before** it takes the
+//! locks ([`enabled`]'s doc says why the caller and not the emitter). With no sink installed a
+//! line site is one relaxed atomic load and a branch; the renderers ([`exit_line`],
+//! [`hold_line`], …) stay pure so the shapes remain testable without a sink or a clock.
+//!
 //! # Why the elapsed is a real elapsed
 //!
 //! The point of the line is to attribute a 518 s tail. A duration that is budgeted, inferred, or
@@ -63,6 +75,39 @@ pub use jack_dynmem::{EndpointClass, JudgeOutcome};
 /// ~50 lines, coarse enough that a normal two-second hold writes nothing at all.
 pub const HOLD_HEARTBEAT: Duration = Duration::from_secs(10);
 
+/// Whether a debug sink is installed — i.e. whether any line in this module would be written.
+///
+/// The emitters here check it **before** they format (see [`write`]), so a run without
+/// `--debug`/`--debug-file` pays one atomic load and a branch per line site instead of a
+/// `format!` for a line the sink would have dropped. The hold heartbeat's caller must check it
+/// **earlier still**: its four operands come from registry reads that each take a lock, and
+/// `tasks.live_background()` clones every live entry — that is more work than the line it feeds,
+/// so `turn.rs` takes the locks only when this says the line will be written.
+#[must_use]
+pub fn enabled() -> bool {
+    jack_provider::debug::enabled()
+}
+
+/// Emit one line, building it **only** when the log is open.
+///
+/// [`jack_provider::debug::log`] discards the string when no sink is installed, but the `format!`
+/// that produced it has already run by then — and for the heartbeat, so have four registry locks.
+/// A diagnostic nobody can read must cost nothing, so every emitter in this module goes through
+/// this one gate rather than each remembering to check.
+///
+/// Openness is a parameter instead of a call to [`enabled`] inside, so the skip is testable
+/// without installing a process-wide sink (that registry is first-wins and shared by every test
+/// in the binary): [`tests`] drives both arms of the same code the emitters use.
+///
+/// Returns whether the line was built and logged.
+fn write(open: bool, build: impl FnOnce() -> String) -> bool {
+    if !open {
+        return false;
+    }
+    jack_provider::debug::log(&build());
+    true
+}
+
 /// Render the one exit-stage line, e.g. `jack-exit: stage=git-scan ms=51234`.
 ///
 /// Pure, so the format the next failure is read through is itself testable.
@@ -76,7 +121,7 @@ pub fn exit_line(stage: &str, elapsed: Duration) -> String {
 /// The elapsed is read from the clock **here**, not passed in, so no call site can report a duration
 /// it did not measure.
 pub fn log_exit(stage: &str, start: Instant) {
-    jack_provider::debug::log(&exit_line(stage, start.elapsed()));
+    write(enabled(), || exit_line(stage, start.elapsed()));
 }
 
 /// Render a stage **start** marker, e.g. `jack-exit: stage=memory-commit-start started=1`.
@@ -96,7 +141,7 @@ pub fn start_line(stage: &str) -> String {
 /// dies between them leaves the start line with no matching `ms=` line, which names the step it
 /// was in rather than leaving the reader to infer it.
 pub fn log_start(stage: &str) {
-    jack_provider::debug::log(&start_line(stage));
+    write(enabled(), || start_line(stage));
 }
 
 /// Render the one line that reports a whole driver's **total**, e.g.
@@ -119,7 +164,7 @@ pub fn total_line(stage: &str, elapsed: Duration) -> String {
 
 /// Emit the driver's total line, reading the clock here for the same reason [`log_exit`] does.
 pub fn log_total(stage: &str, start: Instant) {
-    jack_provider::debug::log(&total_line(stage, start.elapsed()));
+    write(enabled(), || total_line(stage, start.elapsed()));
 }
 
 /// Render the one per-judge-call line.
@@ -154,7 +199,7 @@ pub fn judge_line(
 /// Emit one judge line. See [`judge_line`] for the shape and [`EndpointClass`] for why the class is
 /// an enum rather than a string.
 pub fn log_judge(site: &str, class: EndpointClass, outcome: JudgeOutcome, elapsed: Duration) {
-    jack_provider::debug::log(&judge_line(site, class, outcome, elapsed));
+    write(enabled(), || judge_line(site, class, outcome, elapsed));
 }
 
 /// Render the hold-loop heartbeat, e.g.
@@ -189,6 +234,11 @@ pub fn hold_line(
 /// A thin wrapper so the heartbeat's one call site names an emitter rather than reaching for
 /// `jack_provider::debug::log` itself — the whole point of this module is that each of the three
 /// line shapes has exactly one writer.
+///
+/// **The caller must check [`enabled`] before it gathers the operands**, not rely on this to skip
+/// them: `reports`/`tasks`/`prompts`/`monitors` arrive as numbers, but producing those numbers
+/// takes four registry locks and `live` clones every live entry. This gate keeps the `format!` (and
+/// the `join`) off a closed log; the locks are the caller's to skip, and `turn.rs` does.
 pub fn log_hold(
     elapsed: Duration,
     reports: usize,
@@ -197,7 +247,9 @@ pub fn log_hold(
     monitors: usize,
     live: &[String],
 ) {
-    jack_provider::debug::log(&hold_line(elapsed, reports, tasks, prompts, monitors, live));
+    write(enabled(), || {
+        hold_line(elapsed, reports, tasks, prompts, monitors, live)
+    });
 }
 
 #[cfg(test)]
@@ -272,7 +324,10 @@ mod tests {
             ("node-detach-start", "node-detach"),
             ("signal-join-start", "signal-join"),
         ] {
-            assert_eq!(start_line(start), format!("jack-exit: stage={start} started=1"));
+            assert_eq!(
+                start_line(start),
+                format!("jack-exit: stage={start} started=1")
+            );
             assert!(
                 !start_line(start).contains("ms="),
                 "a start marker must carry no duration at all: {start}"
@@ -454,5 +509,37 @@ mod tests {
             ),
             "jack-hold: ms=20000 reports=1 tasks=0 prompts=3 monitors=1 live=reports[1]"
         );
+    }
+
+    #[test]
+    fn a_closed_log_never_formats_the_line_at_all() {
+        // MR review item 5: `debug::log` discards the string, but the `format!` that made it has
+        // already run — and for the heartbeat, so have four registry locks. The gate must therefore
+        // sit BEFORE the format, not inside `debug::log`.
+        //
+        // Both arms are driven through `write`, the one gate every emitter in this module uses, so
+        // this is a test of the shared path rather than of one call site. It is deliberately not a
+        // `debug::enabled()` test: that registry is process-wide and first-wins, shared with every
+        // other test in this binary, so asserting on it here would make this test's result depend
+        // on which test installed a sink first.
+        let mut built = 0usize;
+
+        // The closed arm: the builder must NOT run. A `format!` here would be the exact cost the
+        // review asked us to remove, so counting the calls is counting the work.
+        let wrote = write(false, || {
+            built += 1;
+            exit_line("git-scan", Duration::from_millis(5))
+        });
+        assert!(!wrote, "a closed log reports that it wrote nothing");
+        assert_eq!(built, 0, "a closed log must never build the line");
+
+        // The open arm: it builds exactly once and reports the write. (No sink is installed here,
+        // so the line is dropped by jack-provider — this asserts the gate, not the sink.)
+        let wrote = write(true, || {
+            built += 1;
+            start_line("git-scan-start")
+        });
+        assert!(wrote, "an open log reports that it logged");
+        assert_eq!(built, 1, "an open log builds the line exactly once");
     }
 }

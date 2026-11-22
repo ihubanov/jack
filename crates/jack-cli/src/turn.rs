@@ -1022,20 +1022,27 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                             _ = &mut notified => break,
                             _ = cancel.cancelled() => break,
                             _ = tokio::time::sleep(jack_core::exit_stage::HOLD_HEARTBEAT) => {
-                                let live: Vec<String> = prep
-                                    .tasks
-                                    .live_background()
-                                    .iter()
-                                    .map(|entry| format!("tasks[{}]", entry.label()))
-                                    .collect();
-                                jack_core::exit_stage::log_hold(
-                                    park_since.elapsed(),
-                                    prep.reports.count(),
-                                    prep.tasks.running(),
-                                    prep.prompts.len(),
-                                    prep.monitors.count(),
-                                    &live,
-                                );
+                                // #661: the heartbeat's operands are four registry reads (and the
+                                // live list clones every entry), which is more work than the line
+                                // they feed. Ask the log first, so a run WITHOUT `--debug` pays one
+                                // atomic load per tick instead of four locks every 10 s for the
+                                // whole life of a park.
+                                if jack_core::exit_stage::enabled() {
+                                    let live: Vec<String> = prep
+                                        .tasks
+                                        .live_background()
+                                        .iter()
+                                        .map(|entry| format!("tasks[{}]", entry.label()))
+                                        .collect();
+                                    jack_core::exit_stage::log_hold(
+                                        park_since.elapsed(),
+                                        prep.reports.count(),
+                                        prep.tasks.running(),
+                                        prep.prompts.len(),
+                                        prep.monitors.count(),
+                                        &live,
+                                    );
+                                }
                             }
                         }
                     }
