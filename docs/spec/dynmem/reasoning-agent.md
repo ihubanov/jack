@@ -178,7 +178,7 @@ alternative genuinely differ, and hard-coding either one silently changes the ot
 | `kinds` | `unexplored / one-way / beacon / goal` | **the members**: `retry / narrow / change-approach / stop`, … (§3.2) | the maze cannot run without special-casing; v1's members collapse into one kind and no lesson can tell them apart (M2) |
 | `prompts` | maze wording, verbatim | Jack wording, same structure | the reproduction stops being faithful to the frozen run |
 | `match_text` | `"an option leads " + <what is sensed>` | the code-known **situation** (§7.5) | lessons can only be unconditional (M3) |
-| `outcome_rank` | completed > out of budget > stuck | completed > out of budget > stalled-out > stuck | adoption compares on the wrong axis |
+| `outcome_rank` | completed > out of budget > stuck | completed > stalled-out > stopped-unproven > stuck > out of budget | adoption compares on the wrong axis |
 | `bounds` | **unlimited** choices, no latency budget | capped (§8) | capping the maze makes the reproduction exceed the reference's own choice count (M5) |
 | `completing_kind` | `goal` (the exit tile) | **None** for done-or-continue (S1) | "declare done" becomes exempt from AVOID and blocks the most valuable lesson |
 | `decides` | the short decision call | the short decision call | handing directives to a free-form call is the "paste into the prompt" variant that lost (M8) |
@@ -1028,9 +1028,11 @@ template, so a new domain cannot introduce a hint without failing the test.
 
 A rewritten set is a **candidate generation**, tried on the **same task with the same budget**. Rank comes
 from the **domain's `outcome_rank`** (§2.4) — the maze's is
-**completed (fewer steps better) > out of budget > stuck**; the Jack domains' is **completed > out of
-budget > stalled-out > stuck** (the extra tier is `ChildBound`/`MaxTurns`, which is a wall but not a
-stuck one). Only then does the pointer move (§6.3).
+**completed (fewer steps better) > out of budget > stuck**; the Jack domains' is **completed >
+stalled-out > stopped-unproven > stuck > out of budget**. Two tiers are Jack's own: `stalled-out`
+(`ChildBound`/`MaxTurns` — a wall, but not a stuck one) and `stopped-unproven` (the refusal limit
+accepting an unproven end of turn — a chosen stop, not a spent allowance). Only then does the pointer
+move (§6.3).
 
 Two failures of the same kind are **equal whatever their step counts** — steps order attempts only inside
 `completed`, where finishing later is worse. A refusal always means the same thing: the pointer does not
@@ -1357,7 +1359,7 @@ not is a value in its `DomainSpec` (§2.4):
 | `kinds` | `unexplored / one-way / beacon / goal` | the alternative set's members (§3.2) |
 | `prompts` | the maze wording **verbatim** | the Jack wording (§9) |
 | `match_text` | `"an option leads " + <what is sensed>` | the situation, target dropped (§7.5) |
-| `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > out of budget > stalled-out > stuck |
+| `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > stalled-out > stopped-unproven > stuck > out of budget |
 | `bounds.choices` | **Unlimited** | every eligible choice |
 | `bounds.latency` | **None** | 2 000 ms per choice |
 | rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |

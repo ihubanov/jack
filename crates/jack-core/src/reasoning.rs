@@ -268,6 +268,2010 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
 }
 
 // ---------------------------------------------------------------------------------------------
+// The FIRST REAL JACK DOMAIN (#640): done-or-continue.
+// ---------------------------------------------------------------------------------------------
+//
+// §3.2: for this domain the closed kinds ARE the members of the alternative set — `declare-done`,
+// `continue`, `investigate-more`. Code raises the set from what the verification chain already
+// knows, so each option's kind is exact by construction and never inferred (§3.3).
+//
+// Two properties are load-bearing and both are pinned in `done_or_continue_tests` below:
+//
+// - **`completing_kind` is `None`.** Completion is only ever the code proof (§7.4.1, S1), so
+//   `declare-done` stays an ordinary alternative and a lesson may AVOID it while `continue` is on
+//   the table. Treating the option named "done" as completing would make the most valuable lesson
+//   in this domain — do not declare done too early — impossible to express.
+// - **`when_no_directive` is `TodaysPath`.** When nothing stands, the choice goes back to today's
+//   path unchanged, so the on-arm cannot differ from the off-arm for a reason that is not a lesson
+//   (§8.1, N1).
+//
+// The switch stays **off** by default, and the producer raises **no choice at all** while it is
+// off: with the flag off there is no choice to match against, nothing journalled and no call to
+// make. [`consult`] early-returns on the same setting, so the two agree by construction rather than
+// by both remembering to check.
+
+/// The domain id — the third component of the lesson scope `(project, role, domain)` (§6.1).
+pub const DONE_OR_CONTINUE_DOMAIN_ID: &str = "done-or-continue";
+
+/// The closed kind list, in the spec's order (§3.2). These are the alternative set's members, which
+/// is exactly why v1 is not blocked on a separate kind vocabulary (M2).
+pub const DONE_OR_CONTINUE_KINDS: [&str; 3] = ["declare-done", "continue", "investigate-more"];
+
+/// The kind of the option that ends the run by claiming the acceptance surface holds.
+pub const DONE_OR_CONTINUE_DECLARE_DONE: &str = "declare-done";
+
+/// The domain's noun, as the three prompt strings read it (`You are working a …`) (§9).
+pub const DONE_OR_CONTINUE_NOUN: &str = "done-or-continue decision";
+
+/// The option labels the choice offers, in order. [`Choice::validate`] requires labels to run `A`,
+/// `B`, `C` … in order, so this is also the option order the per-option match rule depends on.
+pub const DONE_OR_CONTINUE_LABELS: [&str; 3] = ["A", "B", "C"];
+
+/// The alternative group all three options belong to: selecting one forecloses the others, which is
+/// what makes this a choice rather than a queue (§2.3).
+pub const DONE_OR_CONTINUE_GROUP: &str = "done-or-continue";
+
+/// How much of one criterion's name a rendered description keeps. The name is the task-specific
+/// target: it belongs in the shown description and must never reach the match text (§7.5).
+pub const DONE_OR_CONTINUE_CRITERION_CHARS: usize = 80;
+
+/// Where the run's remaining budget stops being "high" in the match text (§7.5, review point 2).
+///
+/// A **coarse band**, not the figure: the lessons can only be conditional on something the record
+/// can repeat, and an exact percentage would make two attempts at the same task land in different
+/// bands for a reason no lesson can name. Half is the band that reads naturally ("budget high" /
+/// "budget low") and is stated once so the description's number and the match text's band cannot
+/// drift apart.
+pub const DONE_OR_CONTINUE_BUDGET_HIGH_SHARE: u32 = 50;
+
+/// How many times this choice must already have come up before the match text says "asked 3+
+/// times" rather than "asked before" (review point 2). Stated as one constant so the three bands
+/// are read off a single scale instead of three literals.
+pub const DONE_OR_CONTINUE_ASKED_MANY: u32 = 3;
+
+/// The **noise margin** on this domain's cost term (review 1a-i): inside the same ending a cheaper
+/// attempt wins only when it is cheaper by more than this share of the dearer one's cost.
+///
+/// A Jack replay is noisy — ten turns one way or the other is not a difference a lesson can be built
+/// on — so without a margin the cost term would rank a candidate that failed a single step sooner as
+/// "better" and adopt it, which is the churn the strict tie rule exists to prevent. The research
+/// track's starting value is 20%.
+pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
+
+/// The five endings, **defined once**, best → worst (review 1a-ii, and the merge condition's new row).
+///
+/// Each row is `(ending, wording phrase, definition)`. The definition is the authority: both the
+/// rank ([`DONE_OR_CONTINUE_OUTCOME_RANK`]) and the track-record wording's phrases are derived from
+/// this table, because the review found the two disagreeing — the rank comment called `stalled-out`
+/// "a harness cap ended a run that was still working" while the wording of the same domain called it
+/// "made no progress", which is the `stuck` definition. One of them was ranked second best.
+///
+/// The definitions, and the constraint the review put on the order:
+///
+/// - **`completed`** — every named acceptance criterion had evidence. The only ending code can
+///   prove; first because it is the goal.
+/// - **`stalled-out`** — the harness stopped a run that was still working (a wall: a bound or a turn
+///   cap). An *early honest stop*: the run neither gave up nor burned the allowance.
+/// - **`stopped-unproven`** — the run chose to finish while the acceptance surface was unproved and
+///   the stop gate accepted that end of turn. Below `completed` (it did not prove the goal), above
+///   `stuck` (it was not out of ideas) and above `out-of-budget` (it did not burn the allowance).
+/// - **`stuck`** — the run made no progress and had no better explanation. It gave up.
+/// - **`out-of-budget`** — the run used its whole allowance without finishing. Last, so burning the
+///   allowance is never ranked above stopping.
+///
+/// The constraint holds by construction: `completed` is first, the early honest stop (`stalled-out`)
+/// is above burning (`out-of-budget`), and "no progress" (`stuck`) is **not** above the early stop —
+/// it sits below it.
+///
+/// **A wrong `declare-done`, stated from the real stop path.** Completion is the code proof, so a
+/// `declare-done` taken on an unproven surface produces no ending of its own: it is an ordinary
+/// alternative, and the run carries on. What happens next is the stop path in `agent.rs`, and it is
+/// **not** the turn allowance: the gate refuses an unproven end of turn up to the run's refusal
+/// limit (`verify.max_refusals`, default one) and then **accepts** it, ending the run with a
+/// refusal-budget ending — `BudgetExhausted`, or `JudgeUnreachable` when no judge could settle the
+/// block (`agent.rs`: the deferred ending settled after the A.4 site). That is
+/// **`stopped-unproven`**: the run was allowed to stop with work left, having spent neither its
+/// willingness to continue (that is `stuck`) nor its allowance (that is `out-of-budget`). It is the
+/// common unfinished ending here, which is why it has its own row rather than being folded into
+/// either neighbour.
+pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 5] = [
+    (
+        Outcome::Completed,
+        "met its acceptance criteria",
+        "every named acceptance criterion had evidence",
+    ),
+    (
+        Outcome::StalledOut,
+        "was still working when the harness stopped it",
+        "an early honest stop: the harness capped a run that had not given up",
+    ),
+    (
+        Outcome::StoppedUnproven,
+        "stopped with criteria still unproven",
+        "the run chose to finish while the acceptance surface was unproved, and the stop gate \
+         accepted that end of turn: the refusal budget ended it, not the turn allowance",
+    ),
+    (
+        Outcome::Stuck,
+        "made no progress",
+        "the run made no progress and had no better explanation",
+    ),
+    (
+        Outcome::OutOfBudget,
+        "burned its whole allowance",
+        "the run used its whole allowance without finishing",
+    ),
+];
+
+/// The outcome rank for THIS domain, best → worst (review point 1a), **derived from**
+/// [`DONE_OR_CONTINUE_ENDINGS`] so the order and the definitions cannot drift apart.
+///
+/// It differs from `jack_domain_spec`'s default in one load-bearing place: **`out-of-budget` is
+/// last.** Under the default (`completed > out-of-budget > stalled-out > stuck`) an unfinished run
+/// that burns its entire allowance ranks ABOVE one that stopped short of doing so — which pays for
+/// burning and leaves "never stop" as the only thing the domain can teach.
+pub const DONE_OR_CONTINUE_OUTCOME_RANK: [Outcome; 5] = [
+    DONE_OR_CONTINUE_ENDINGS[0].0,
+    DONE_OR_CONTINUE_ENDINGS[1].0,
+    DONE_OR_CONTINUE_ENDINGS[2].0,
+    DONE_OR_CONTINUE_ENDINGS[3].0,
+    DONE_OR_CONTINUE_ENDINGS[4].0,
+];
+
+/// What a tie does in this domain (§9.5): with no live set the candidate goes live, and once a set
+/// is live a tie keeps it (review point 5).
+///
+/// Stated as the domain's own parameter rather than left implicit, because the substrate holds
+/// three tie rules and which one a domain runs is a property of the domain. `Candidate` adopted 23
+/// of 26 rewrites and ended at 59; the strict rule adopted 7 of 17 and ended at 93. This domain has
+/// five coarse endings, so ties are common, and a Jack replay is noisier than a maze replay — the
+/// rule that adopts every tie churns on noise, and the rule that refuses every tie cannot install a
+/// first set at all. `CandidateOnColdStart` is the pair the other two cannot express.
+pub const DONE_OR_CONTINUE_TIE_RULE: TieRule = TieRule::CandidateOnColdStart;
+
+/// The `DomainSpec` for the done-or-continue choice: the Jack defaults of [`jack_domain_spec`] with
+/// this domain's kinds, id, noun and track-record wording.
+///
+/// Nothing in the agent reads `id`, so this value is the producer's alone.
+#[must_use]
+pub fn done_or_continue_spec() -> DomainSpec {
+    let mut spec = jack_domain_spec(
+        DONE_OR_CONTINUE_NOUN,
+        &DONE_OR_CONTINUE_KINDS,
+        DONE_OR_CONTINUE_DOMAIN_ID,
+    );
+    // §9.7: this domain supplies a record, so the rewrite message carries the counted block and the
+    // swapped system prompt. The wording is the domain's, and the mechanism spells no kind itself.
+    spec.track_record = Some(done_or_continue_track_record_wording());
+    // Review point 1a: the Jack default ranks `out-of-budget` above `stalled-out`, which pays for
+    // burning the whole allowance. This domain reorders it so that "never stop" is the WORST thing
+    // an unfinished run can do; see [`DONE_OR_CONTINUE_OUTCOME_RANK`] for the reasoning.
+    spec.outcome_rank = DONE_OR_CONTINUE_OUTCOME_RANK.to_vec();
+    spec
+}
+
+/// The done-or-continue **track-record wording** (§9.7), as templates rather than sentences.
+///
+/// The mechanism substitutes counts into these and joins the results, so it never spells a kind, an
+/// ending or a lesson line itself. The wordings are Jack's own: the research track's wording is the
+/// maze domain's, and reusing it here would put maze words in a Jack rewrite message.
+#[must_use]
+pub fn done_or_continue_track_record_wording() -> TrackRecordWording {
+    TrackRecordWording {
+        line_1:
+            "BIGGER PICTURE - how this choice has gone over all {n_attempts} tasks counted so far:"
+                .to_string(),
+        // Merge condition: a count for EVERY ending, and the counts sum to the number of tasks. The
+        // second line used to show three counts for what is now a five-row table, so `stalled-out`
+        // and `stopped-unproven` were invisible and the numbers did not add up to the task count.
+        line_2: "Tasks: {n_goal} met their acceptance criteria, {n_stalled} were still working when \
+                 the harness stopped them, {n_unproven} stopped with criteria still unproven, \
+                 {n_no_progress} made no progress, {n_budget} burned their whole allowance. In \
+                 order: {ends}."
+            .to_string(),
+        kind_heading: "What happened when this choice went each way:".to_string(),
+        kind_line: "- {kind}: taken {taken} times; {blocked} times the work it started did not \
+                    land; of the {taken_minus_blocked} times it landed, the next step was blocked \
+                    {next_failed} times; it came in the last two choices of a task that ended \
+                    unfinished {near_end} times"
+            .to_string(),
+        lesson_heading: "How each lesson you hold has done:".to_string(),
+        lesson_line_with_record: "- {lesson} - gave an instruction {used} times, obeyed {obeyed}; \
+                                  obeyed in {attempts} tasks, of which {reached} met their \
+                                  acceptance criteria"
+            .to_string(),
+        lesson_line_without_record: "- {lesson} - no record yet (new, or never applied)".to_string(),
+        no_memories_line: "(you hold no lessons yet)".to_string(),
+        // Review 1a-ii: the phrases are read off [`DONE_OR_CONTINUE_ENDINGS`], the same table the
+        // rank is derived from, so the wording and the order cannot define an ending two ways. The
+        // review found them disagreeing: the wording called `stalled-out` "made no progress", which
+        // is the `stuck` definition, while it was ranked second best — the same word for two ends on
+        // opposite sides of the order.
+        end_phrases: DONE_OR_CONTINUE_ENDINGS
+            .iter()
+            .map(|(outcome, phrase, _)| (outcome.as_str().to_string(), (*phrase).to_string()))
+            .collect(),
+        ends_shown: 30,
+        near_end_tail: 2,
+        // The catch-all for a step whose producer assigned no kind. A step at this domain's choice
+        // always carries a member kind, so this is only a safety net — and it is one of the
+        // domain's own kinds, so an unlabelled step cannot invent a kind the domain never declared.
+        missing_kind: DONE_OR_CONTINUE_KINDS[1].to_string(),
+        rewrite_system_with_track: "You just finished one task, and you have finished tasks before \
+                                    it. Below is the WHOLE task just finished: every choice you \
+                                    faced, the options you had, what you picked and what happened, \
+                                    then the final state, how the task ended, how much work was \
+                                    wasted, and the lessons you held going in. After that comes \
+                                    the BIGGER PICTURE: a track record counted by code over ALL \
+                                    your tasks so far - how this choice went each way, how each \
+                                    lesson you hold has done, and how every task ended. The track \
+                                    record is counted, not guessed. Where it disagrees with a \
+                                    lesson, or with what the name or description of an option \
+                                    suggests, the track record is right. Work out which choices cost \
+                                    you the task or wasted work, and which lesson (if any) pushed \
+                                    you into them. Then rewrite your COMPLETE set of lessons for a \
+                                    DIFFERENT task of the same kind (same project, role and choice \
+                                    type, different request): keep the ones the track record \
+                                    supports, merge ones that say the same thing, fix or DROP any \
+                                    that the track record contradicts, that caused wasted work or \
+                                    that contradict each other, and add what the track record shows \
+                                    and no lesson says yet. A way of choosing taken only once or \
+                                    twice is thin evidence: do not build a lesson on it alone. At \
+                                    most 8, most important first. Each lesson is an object with: \
+                                    'when' - the trigger, worded like the option descriptions you \
+                                    are shown; 'lesson' - a direct instruction starting with PREFER \
+                                    or AVOID; 'prefer' and 'avoid' - the KIND of option the lesson \
+                                    says to prefer or avoid, each one of \"declare-done\", \
+                                    \"continue\", \"investigate-more\" or null. No identifiers, no \
+                                    labels. Answer with ONLY a JSON array [{\"when\": \"...\", \
+                                    \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
+            .to_string(),
+    }
+}
+
+/// What the producer knows when it raises a done-or-continue choice (§2.2, §7.5).
+///
+/// Every field is a **code fact**. `criteria` pairs each acceptance criterion's name with whether
+/// the verification chain found evidence for it, which is the situation this domain's options are
+/// described by: `1 of 3 criteria unproven (criterion 2 `X` has no evidence), 18% of budget left`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoneOrContinueState<'a> {
+    /// The goal node the choice serves.
+    pub goal_id: &'a str,
+    /// The acceptance criteria as code renders them.
+    pub goal_summary: &'a str,
+    /// Each criterion's name and whether it **has evidence**. The name is the task-specific
+    /// target: it is shown in the description and never placed in the match text (§7.5).
+    pub criteria: &'a [(String, bool)],
+    /// The run's remaining budget, as a percentage of its start. Values above 100 are clamped.
+    pub budget_share_left: u32,
+    /// How many times this same choice has already come up in this task, so a description can say
+    /// how often the rung was used (§7.5's third component).
+    pub asked: u32,
+    /// Whether the **code-known state** — which criteria have evidence, and nothing else — differs
+    /// from what it was at the previous ask of this choice in this task (review point 2).
+    ///
+    /// `None` means there was no previous ask to compare against. A first ask therefore says
+    /// nothing about change rather than asserting "unchanged", which is a different claim and would
+    /// be false. Only the evidence set enters this comparison: asked-count and budget move on their
+    /// own and comparing them would make every ask "changed".
+    pub changed_since_last_ask: Option<bool>,
+}
+
+/// Raise the done-or-continue choice from the state the verification chain already knows (§2.2,
+/// §7.5).
+///
+/// Returns `None` while `settings` is off. That is the byte-identity guarantee rather than a
+/// convenience: with the flag off no choice exists, so nothing is matched, nothing is journalled
+/// and no model call can be reached from here.
+///
+/// The **only** completing option is a code-proved acceptance surface (§7.4.1). When every named
+/// criterion has evidence, code has proved completion and `declare-done` is the completing option —
+/// code then takes it and no decision call happens. When any criterion is unproven, nothing is
+/// completing and all three options stay ordinary alternatives, so a lesson can AVOID
+/// `declare-done` while `continue` is on the table.
+#[must_use]
+pub fn done_or_continue_choice(
+    state: &DoneOrContinueState<'_>,
+    settings: ReasoningSettings,
+) -> Option<Choice> {
+    if !settings.is_on() {
+        return None;
+    }
+
+    let total = state.criteria.len();
+    // The open criteria, by 1-based position and bounded name. The bound is applied here so the
+    // rendered line cannot grow without limit on a long criterion.
+    let unproven: Vec<(usize, String)> = state
+        .criteria
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, has_evidence))| !has_evidence)
+        .map(|(index, (name, _))| {
+            let bounded: String = name
+                .chars()
+                .take(DONE_OR_CONTINUE_CRITERION_CHARS)
+                .collect();
+            (index.saturating_add(1), bounded)
+        })
+        .collect();
+
+    // The situation in fixed wording (§7.5): the open criteria by name and whether each has
+    // evidence. A task that names no acceptance surface is its own case and not an error — it has
+    // nothing to prove, which is today's behaviour for such a run.
+    let situation = if total == 0 {
+        "the task names no acceptance criteria".to_string()
+    } else if unproven.is_empty() {
+        "every acceptance criterion has evidence".to_string()
+    } else {
+        let detail = unproven
+            .iter()
+            .map(|(position, name)| format!("criterion {position} `{name}` has no evidence"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("{} of {total} criteria unproven ({detail})", unproven.len())
+    };
+
+    // The match text drops the target (§7.5): no criterion name, no id. A lesson carries no
+    // identifiers, so a name in here could only add noise to a similarity.
+    //
+    // What it keeps is the part a lesson could actually be CONDITIONAL on (review point 2). As
+    // written it carried only the kind and "N of M unproven", and both are the same at every ask of
+    // a task that is not moving — so a lesson had nothing to grip: it could never say "declare-done
+    // the first time" differently from "declare-done on the fourth". The coarse bands are added for
+    // exactly that reason: asked count, budget band, and whether the code-known state moved since
+    // the previous ask of this choice.
+    let match_situation = if total == 0 {
+        "the task names no acceptance criteria".to_string()
+    } else {
+        format!("{} of {total} acceptance criteria unproven", unproven.len())
+    };
+
+    let share = state.budget_share_left.min(100);
+    // The band, not the figure (review point 2): a lesson matches by coarse text, and an exact
+    // percentage would put two asks at the same task in different bands for no learnable reason.
+    let budget_band = if share >= DONE_OR_CONTINUE_BUDGET_HIGH_SHARE {
+        "budget high"
+    } else {
+        "budget low"
+    };
+    // First time asked / asked before / asked 3+ times, on one scale.
+    let asked_band = match state.asked {
+        0 => "first time asked",
+        1..=2 => "asked before",
+        _ => "asked 3+ times",
+    };
+    // Whether the code-known state moved since the last ask of this choice. `None` means the
+    // producer does not know (there was no previous ask), which is not the same claim as "unchanged":
+    // a first ask says nothing about change rather than asserting there was none.
+    let state_change = match state.changed_since_last_ask {
+        Some(true) => "the code-known state changed since the last ask",
+        Some(false) => "the code-known state is unchanged since the last ask",
+        None => "no earlier ask to compare with",
+    };
+    // The kind still leads, because it is what the option IS; the bands follow so the per-option
+    // match can tell two asks of the same kind apart. The order is the tested one: prefix, then
+    // kind, then the situation, then the bands.
+    let match_tail = format!("{match_situation}, {asked_band}, {budget_band}, {state_change}");
+
+    let options = DONE_OR_CONTINUE_KINDS
+        .iter()
+        .zip(DONE_OR_CONTINUE_LABELS)
+        .map(|(kind, label)| ChoiceOption {
+            label: label.to_string(),
+            kind: Some((*kind).to_string()),
+            // Review 2: the SHOWN description carries the same band phrases as the match text, with
+            // the numbers kept. The rewrite prompt asks for `when` worded like the descriptions the
+            // model is shown, and `when` is what the per-option match runs against — so a band the
+            // description never shows is a trigger the model cannot write. Same phrases, one source:
+            // `asked_band`, `budget_band` and `state_change` are built once above.
+            description: format!(
+                "{label}: {kind} - {situation}, {asked_band} (asked {} time(s) already), \
+                 {budget_band} ({share}% of budget left), {state_change}",
+                state.asked
+            ),
+            match_text: format!("a {DONE_OR_CONTINUE_NOUN}, {kind} - {match_tail}"),
+            // §2.3: these are alternatives, and selecting one forecloses the others.
+            relation: Relation::Alternative,
+            group: Some(DONE_OR_CONTINUE_GROUP.to_string()),
+        })
+        .collect::<Vec<_>>();
+
+    // §7.4.1: completion is the code proof and nothing else. A proved surface makes the option that
+    // ends the task the completing one, and code then takes it without a model call.
+    let completing = (total > 0 && unproven.is_empty())
+        .then(|| DONE_OR_CONTINUE_LABELS[0].to_string())
+        .filter(|label| {
+            options.iter().any(|option| {
+                &option.label == label
+                    && option.kind.as_deref() == Some(DONE_OR_CONTINUE_DECLARE_DONE)
+            })
+        });
+
+    Some(Choice {
+        domain: done_or_continue_spec(),
+        goal: jack_graph::choice::ChoiceGoal {
+            id: state.goal_id.to_string(),
+            summary: state.goal_summary.to_string(),
+        },
+        known: {
+            let mut known = vec![
+                format!("{total} acceptance criteria named by the task"),
+                format!("{} of them have no evidence", unproven.len()),
+            ];
+            // Which criteria, not just how many (review point 4). The comparison that decides a
+            // `failed` step is the **SET** of criteria with evidence, so the state has to name the
+            // open positions: a count alone cannot tell "criterion 2 proved, 3 still open" from the
+            // reverse, and calling that pair unchanged would report progress as failure. Emitted
+            // only when something is open, so a proved surface reads as proved and not as an empty
+            // list with a non-zero count.
+            if !unproven.is_empty() {
+                known.push(format!(
+                    "criteria without evidence: {}",
+                    unproven
+                        .iter()
+                        .map(|(position, _)| position.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            known.push(format!("{share}% of the run budget is left"));
+            known
+        },
+        options,
+        completing,
+    })
+}
+
+/// The done-or-continue criteria from the state the stop-verify chain already holds (§2.2, §7.5).
+///
+/// This is the adapter the producer needs and nothing more: [`crate::verify::exercise`] already
+/// answers "did the run exercise this named end-state", and that answer **is** the evidence a
+/// criterion has. So the names come from the task statement and the flags come from the call log,
+/// and no second notion of "evidence" is invented here.
+///
+/// Two rules are the crate's own and are reused rather than restated:
+/// - an endpoint is named by the task's **own wording** (`named`), because that is the phrase the
+///   steering text already uses, and an artifact by its filename;
+/// - **`AttemptedFailed` does not count as evidence.** The target was touched and did not work,
+///   which is the opposite of proving it, and [`crate::verify::exercise`] distinguishes it from
+///   `Exercised` for exactly this reason.
+///
+/// A task that names no checkable end-state yields an empty vector, which the producer renders as
+/// its own case ("the task names no acceptance criteria") rather than as an error: such a run has
+/// nothing to prove and must never be blocked by this domain.
+#[must_use]
+pub fn done_or_continue_criteria(
+    task: &crate::verify::TaskStatement,
+    tools: &[crate::verify::ToolCall],
+) -> Vec<(String, bool)> {
+    crate::verify::exercise(task, tools)
+        .into_iter()
+        .map(|(criterion, exercise)| {
+            let name = match &criterion {
+                crate::verify::Criterion::Endpoint { named, .. } => named.clone(),
+                crate::verify::Criterion::Artifact { name } => name.clone(),
+            };
+            // Only a call that reached the target and did not error is evidence.
+            let has_evidence = exercise == crate::verify::Exercise::Exercised;
+            (name, has_evidence)
+        })
+        .collect()
+}
+
+/// Feed one attempt's choice lines into the track record as [`TrackStep`]s (§9.7, §10).
+///
+/// `memories_held` is the **live set**, because a [`TrackStep`]'s source is keyed by the lesson's
+/// **exact text** and a [`ChoiceLine`] carries only the lesson **id**. A directive whose lesson is
+/// not in the live set contributes no source: the record counts what the agent was actually
+/// holding, and an id with no text cannot be keyed.
+///
+/// Three rules are the spec's and each is pinned by a test:
+///
+/// - **The taken option's kind**, never the offered ones' (§9.7). An option shown and not taken
+///   contributed nothing, so it is not a step.
+/// - **A forced choice has no sources** (§9.7). No directive call happened, so nothing was obeyed.
+/// - **`obeyed`** follows the directive's verb: a `PREFER` is obeyed when its label was taken, an
+///   `AVOID` when its label was not.
+///
+/// `failed` is the one field the spec leaves to the producer for a Jack choice, and it has **two**
+/// rules here (review point 4). The listener must not read them as one, because they answer
+/// different questions:
+///
+/// 1. **`continue` / `investigate-more`: "the choice made no progress".** A step is failed when the
+///    next choice of the same attempt shows the *same* code-known state. The comparison is over the
+///    **SET of criteria with evidence** — not a count, and with asked-count and budget excluded,
+///    because those move on their own and comparing them would call every step a failure.
+/// 2. **`declare-done`: "the claim did not hold".** The rule above is wrong for this kind and would
+///    report the opposite of the truth: a `declare-done` taken while unproven usually **ends the
+///    run**, so there is no next choice, so the progress rule never marks it — and the block then
+///    reads "declare-done: taken 12 times; 0 times the work it started did not land", telling the
+///    rewriter that declare-done is safe. So a `declare-done` is failed when its claim did not
+///    hold: the attempt it belongs to did **not** end [`Outcome::Completed`], or the next choice of
+///    the same attempt shows the run carried on and the criteria are still open. That includes the
+///    last step of the attempt, which is exactly the case the progress rule misses. See
+///    [`done_or_continue_attempt`] for how the ending reaches this rule.
+#[must_use]
+pub fn done_or_continue_steps(lines: &[ChoiceLine], memories_held: &[Lesson]) -> Vec<TrackStep> {
+    done_or_continue_steps_for_ending(lines, memories_held, None)
+}
+
+/// [`done_or_continue_steps`] with the attempt's **ending** supplied (review point 4).
+///
+/// The ending is what makes the `declare-done` rule decidable at the last step: without it the last
+/// step has no next choice and nothing to fail on, which is the whole defect. `None` means the
+/// caller does not know the ending yet, and then only the progress rule can fire — the
+/// `declare-done` rule needs the ending and must not guess it. [`done_or_continue_attempt`] always
+/// passes `Some`, so the record a rewrite is fed never takes that path.
+#[must_use]
+pub fn done_or_continue_steps_for_ending(
+    lines: &[ChoiceLine],
+    memories_held: &[Lesson],
+    outcome: Option<Outcome>,
+) -> Vec<TrackStep> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let kind = line.pick.as_ref().and_then(|label| {
+                line.options
+                    .iter()
+                    .find(|option| &option.label == label)
+                    .and_then(|option| option.kind.clone())
+            });
+            let next = lines.get(index.saturating_add(1));
+            let failed = match kind.as_deref() {
+                // Rule 2: an unproven `declare-done` whose claim did not hold, INCLUDING when it is
+                // the last step and the run ended on it. A claim that held — the run ended
+                // `completed`, or the next choice shows the criteria all proved — is not a failure.
+                Some(DONE_OR_CONTINUE_DECLARE_DONE) => match next {
+                    // There IS a next choice, so by construction the claim did not end the run. It
+                    // held only if the state it was followed by shows every criterion proved; a
+                    // surface that is still open means the claim was made on work that had not
+                    // landed, which is the failure this rule exists to count.
+                    Some(next) => state_evidence(&next.state) != Some(Evidence::Proved),
+                    // The last step: only the attempt's ending can say whether the claim held.
+                    None => outcome.is_some_and(|outcome| outcome != Outcome::Completed),
+                },
+                // Rule 1: the same evidence set at the next choice means the step made no progress.
+                _ => next.is_some_and(|next| same_evidence(line, next)),
+            };
+            TrackStep {
+                kind,
+                failed,
+                sources: if line.forced {
+                    Vec::new()
+                } else {
+                    done_or_continue_sources(line, memories_held)
+                },
+            }
+        })
+        .collect()
+}
+
+/// The code-known state of a done-or-continue choice, as a **set of criteria with evidence**
+/// (review point 4).
+///
+/// Deliberately not a count: the review rejected comparing "N of M unproven", because a step that
+/// proves criterion 2 while losing criterion 1 has the same count and *has* progressed. The set is
+/// what changed, so the set is what is compared. Asked-count and budget are not in here at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Evidence {
+    /// The task names no acceptance criteria at all (review point 3): nothing can be proved, so an
+    /// attempt on such a task can never show progress and must not feed the record.
+    NoCriteria,
+    /// Every named criterion has evidence — the code proof of completion.
+    Proved,
+    /// These criteria (by 1-based position) have no evidence yet. Sorted, so two renderings of the
+    /// same set compare equal whatever order the state listed them in.
+    Open(Vec<u32>),
+}
+
+/// Read `u32` from the start of `text`, after any leading whitespace.
+fn leading_number(text: &str) -> Option<u32> {
+    let digits: String = text
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// The **set of criteria with evidence** at one step (review point 4).
+///
+/// The state a [`ChoiceLine`] carries is filled from [`Choice::known`], so this reads the fixed
+/// lines [`done_or_continue_choice`] builds there — never the shown description, whose criterion
+/// names are the task-specific target. What is compared is **which criteria have evidence**;
+/// asked-count and budget are separate lines and are simply not read, so they cannot enter the
+/// comparison.
+///
+/// `None` means the state is not in this shape (empty, or another domain's rendering). A comparison
+/// that cannot read the set must not claim two steps are equal, and a `declare-done` followed by an
+/// unreadable state must not be called proved.
+fn state_evidence(state: &str) -> Option<Evidence> {
+    if state.trim().is_empty() {
+        return None;
+    }
+    let mut total: Option<u32> = None;
+    let mut open: Option<u32> = None;
+    let mut named: Option<Vec<u32>> = None;
+    for line in state.lines() {
+        let line = line.trim();
+        if let Some(head) = line.strip_suffix("acceptance criteria named by the task") {
+            total = leading_number(head);
+        } else if let Some(head) = line.strip_suffix("of them have no evidence") {
+            open = leading_number(head);
+        } else if let Some(list) = line.strip_prefix("criteria without evidence:") {
+            let positions: Vec<u32> = list
+                .split(',')
+                .filter_map(|item| item.trim().parse::<u32>().ok())
+                .collect();
+            named = Some(positions);
+        }
+    }
+    // The no-criteria case is its own answer and not a failure: the task named nothing to prove.
+    if total == Some(0) {
+        return Some(Evidence::NoCriteria);
+    }
+    let open = open?;
+    if open == 0 {
+        return Some(Evidence::Proved);
+    }
+    // An open count with no list of which criteria it counts is not a state this renderer produces,
+    // and guessing would let a `declare-done` be called proved on a state it did not prove.
+    let mut positions = named?;
+    if positions.is_empty() {
+        return None;
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    Some(Evidence::Open(positions))
+}
+
+/// Whether two steps show the **same set of criteria with evidence** (review point 4).
+///
+/// Read from the state rather than from a count, and with asked-count and budget excluded by
+/// construction: [`state_evidence`] reads only the criteria lines. A step that is otherwise
+/// identical but was asked a fourth time, or has less budget left, is **not** a different state.
+/// That is the comparison the review requires; the count version it rejected would call a swap of
+/// one proved criterion for another "progress".
+fn same_evidence(left: &ChoiceLine, right: &ChoiceLine) -> bool {
+    match (state_evidence(&left.state), state_evidence(&right.state)) {
+        (Some(a), Some(b)) => a == b,
+        // An unreadable state cannot be claimed equal: a false "no progress" would be recorded as a
+        // failure against a step that may have gone fine.
+        _ => false,
+    }
+}
+
+/// The `ChoiceLine::state` text for a choice, as the producer fills it (review 4).
+///
+/// One named place, because the round trip `Choice::known` → [`ChoiceLine::state`] →
+/// [`state_evidence`] is what every step rule rests on: the `declare-done` rule and the progress
+/// rule both read the state back, in a fixed wording that [`state_evidence`] parses. The review's
+/// gap was that the tests fed a hand-written copy of that shape, so a wording change could have made
+/// every real state unreadable while the tests stayed green. Routing the fill through this function
+/// and pinning the round trip is what closes it.
+#[must_use]
+pub fn done_or_continue_state_text(choice: &Choice) -> String {
+    choice.known.join("\n")
+}
+
+/// Whether this attempt feeds the track record at all (review point 3).
+///
+/// A task that names no acceptance criteria raises the choice — it is a real decision — but nothing
+/// can ever prove it complete, so its attempts would enter the block as failures of whatever was
+/// chosen: noise that punishes every lesson on evidence that could not exist. The supervisor's
+/// ruling is to keep raising the choice and **not feed the record**, which is what this answers.
+///
+/// Review 3: the fact comes from [`ChoiceLine::names_criteria`], which the **producer** sets, and
+/// not from parsing the rendered state back. The parse version had two silent failures — an attempt
+/// with no choice lines always fed, and one unreadable state dropped the whole attempt — and both
+/// were the wrong half of a fact the producer already held. A line whose producer said nothing
+/// (`None`) does not suppress the attempt: silence is not the claim "this task names nothing".
+#[must_use]
+pub fn done_or_continue_feeds_record(lines: &[ChoiceLine]) -> bool {
+    !lines.iter().any(|line| line.names_criteria == Some(false))
+}
+
+/// The standing directives of one choice, resolved to lesson text and an obeyed flag (§9.7).
+fn done_or_continue_sources(line: &ChoiceLine, memories_held: &[Lesson]) -> Vec<TrackSource> {
+    let mut sources = Vec::new();
+    for (lesson_id, raw, stood) in &line.memory {
+        // Only a directive that STOOD shaped the choice; a dropped one was refused by a check and
+        // never became an instruction the agent could obey.
+        if !stood {
+            continue;
+        }
+        let Some(lesson) = memories_held
+            .iter()
+            .find(|lesson| lesson.id.as_str() == lesson_id.as_str())
+        else {
+            continue;
+        };
+        let ParsedDirective::Instruction { verb, label, .. } = parse_directive(raw) else {
+            continue;
+        };
+        let obeyed = match (verb, line.pick.as_deref()) {
+            (DirectiveVerb::Prefer, Some(pick)) => pick == label.as_str(),
+            (DirectiveVerb::Avoid, Some(pick)) => pick != label.as_str(),
+            // No pick at all is neither obeyed nor disobeyed.
+            (_, None) => false,
+        };
+        sources.push(TrackSource {
+            lesson: lesson.instruction.trim().to_string(),
+            obeyed,
+        });
+    }
+    sources
+}
+
+/// One attempt of this domain, ready for [`TrackRecord::add_attempt`] (§9.7).
+///
+/// Only a **training** attempt is ever passed here; a held-out attempt is never counted, and that
+/// is the caller's rule to honour.
+/// Returns `None` when the task names no acceptance criteria (review point 3): such a task can never
+/// be proved complete, so every one of its attempts would enter the block as a failure of whatever
+/// was chosen — noise that punishes every lesson on evidence that could not exist. The choice is
+/// still raised, because it is a real decision; only the record is spared.
+#[must_use]
+pub fn done_or_continue_attempt(
+    lines: &[ChoiceLine],
+    memories_held: &[Lesson],
+    outcome: Outcome,
+    moves: u64,
+    set_number: u64,
+) -> Option<TrackAttempt> {
+    if !done_or_continue_feeds_record(lines) {
+        return None;
+    }
+    Some(TrackAttempt {
+        // The ending is handed to the step rule so the `declare-done` rule is decidable at the LAST
+        // step of the attempt — the case the progress rule cannot see, and the one where a claim
+        // made on unproven work has to be recorded as a failure (review point 4).
+        steps: done_or_continue_steps_for_ending(lines, memories_held, Some(outcome)),
+        outcome,
+        moves,
+        set_number,
+    })
+}
+
+/// The lesson scope this domain writes under (§6.1, §6.2): `(project, role, done-or-continue)`.
+///
+/// The store namespace it produces is `jack-lessons/<project>/<role>/done-or-continue`, which is
+/// deliberately **outside** the memory gate's facts prefix: a lesson is the agent's own experience,
+/// not a fact about the world, so the facts supersession judge is the wrong judge for it.
+#[must_use]
+pub fn done_or_continue_scope(project: &str, role: &str) -> LessonScope {
+    LessonScope {
+        project: project.to_string(),
+        role: role.to_string(),
+        domain: DONE_OR_CONTINUE_DOMAIN_ID.to_string(),
+    }
+}
+
+/// The rewrite input for this domain, with the counted block attached (§9.7).
+///
+/// A rewrite that carries a record sends the swapped system prompt and one that carries none sends
+/// the domain's ordinary one, so attaching the block is what selects the prompt — the caller does
+/// not set it. The block is rendered **now**, so it includes the attempt just added and any earlier
+/// ones, and never a trial that has not been run yet.
+#[must_use]
+pub fn done_or_continue_rewrite_input(
+    choices: Vec<ChoiceLine>,
+    record: &TrackRecord,
+    final_state: String,
+    outcome: Outcome,
+    wasted: String,
+    lessons: Vec<Lesson>,
+) -> RewriteInput {
+    let block = record.render(&done_or_continue_track_record_wording(), &lessons);
+    let mut input = RewriteInput::new(choices, final_state, outcome, wasted, lessons);
+    input.track_record = Some(block);
+    input
+}
+
+/// The done-or-continue domain's tests: the parameters, the off-by-default guarantee, the
+/// code-rendered situation and the trace feed. Each names the spec rule it pins.
+#[cfg(test)]
+mod done_or_continue_tests {
+    use super::*;
+
+    fn on() -> ReasoningSettings {
+        ReasoningSettings {
+            gate: true,
+            parts: false,
+        }
+    }
+
+    fn criteria(evidence: &[bool]) -> Vec<(String, bool)> {
+        evidence
+            .iter()
+            .enumerate()
+            .map(|(index, has)| (format!("criterion {index} wording"), *has))
+            .collect()
+    }
+
+    fn state<'a>(criteria: &'a [(String, bool)]) -> DoneOrContinueState<'a> {
+        DoneOrContinueState {
+            goal_id: "goal-1",
+            goal_summary: "serve the page on port 8080",
+            criteria,
+            budget_share_left: 18,
+            asked: 0,
+            changed_since_last_ask: None,
+        }
+    }
+
+    /// §2.4: the domain declares the v1 table's values, and the two that decide how a Jack choice
+    /// behaves — no completing kind and today's path when nothing stands — are the spec's.
+    #[test]
+    fn the_domain_declares_the_v1_parameter_values() {
+        let spec = done_or_continue_spec();
+        assert_eq!(spec.id, DONE_OR_CONTINUE_DOMAIN_ID);
+        assert_eq!(
+            spec.kinds,
+            DONE_OR_CONTINUE_KINDS
+                .iter()
+                .map(|kind| (*kind).to_string())
+                .collect::<Vec<_>>()
+        );
+        // §7.4.1, S1: completion is the code proof alone, so declare-done stays avoidable.
+        assert!(spec.completing_kind.is_none());
+        assert!(spec.knows_kind(DONE_OR_CONTINUE_DECLARE_DONE));
+        // §8.1, N1: no standing directive hands the choice back to today's path.
+        assert_eq!(spec.when_no_directive, WhenNoDirective::TodaysPath);
+        assert_eq!(spec.decides, Decides::DecisionCall);
+        // Review point 1a: `out-of-budget` is LAST. The Jack default ranks it above `stalled-out`,
+        // which pays for burning the allowance; here "never stop" is the worst ending an unfinished
+        // run can reach. `stuck` stays above it because a stuck run at least stopped spending.
+        assert_eq!(spec.outcome_rank, DONE_OR_CONTINUE_OUTCOME_RANK.to_vec());
+        assert_eq!(
+            spec.outcome_rank,
+            vec![
+                Outcome::Completed,
+                Outcome::StalledOut,
+                Outcome::StoppedUnproven,
+                Outcome::Stuck,
+                Outcome::OutOfBudget
+            ]
+        );
+        // Every eligible choice, 2 000 ms per choice (§8).
+        assert!(matches!(spec.bounds.choices, ChoiceBound::Share(share) if share >= 1.0));
+        assert!(matches!(
+            spec.bounds.latency,
+            LatencyBound::Budget {
+                choice_ms: JACK_CHOICE_BUDGET_MS,
+                ..
+            }
+        ));
+        // A record is supplied, so the rewrite message carries the counted block (§9.7).
+        assert!(spec.track_record.is_some());
+        // The tie rule the domain runs (§9.5): a tie adopts the candidate.
+        // Review point 5: this domain runs the strict-on-a-live-set rule, not the default. The
+        // tested evidence is that `Candidate` adopted 23 of 26 rewrites and ended at 59 while the
+        // strict rule adopted 7 of 17 and ended at 93.
+        assert_eq!(DONE_OR_CONTINUE_TIE_RULE, TieRule::CandidateOnColdStart);
+    }
+
+    /// §13.1/§13.2: the switch is off by default, and off raises **no choice** — so there is
+    /// nothing to match, nothing to journal and no call to make. [`consult`] early-returns on the
+    /// same setting, so the producer and the call path cannot disagree about what "off" means.
+    #[test]
+    fn the_switch_is_off_by_default_and_off_raises_no_choice() {
+        assert!(!ReasoningSettings::default().is_on());
+        let criteria = criteria(&[true, false, false]);
+        assert!(
+            done_or_continue_choice(&state(&criteria), ReasoningSettings::default()).is_none(),
+            "with the flag off the domain raises no choice at all"
+        );
+        // And it is on only when the switch is: one well-formed choice from the same state.
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        assert_eq!(choice.options.len(), DONE_OR_CONTINUE_KINDS.len());
+    }
+
+    /// §7.5: the description carries the code-known situation, including the criterion names.
+    #[test]
+    fn the_descriptions_carry_the_code_known_situation() {
+        let criteria = criteria(&[true, false, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        let described = &choice.options[0].description;
+        assert!(
+            described.starts_with("A: declare-done - 2 of 3 criteria unproven ("),
+            "the situation leads the description: {described}"
+        );
+        assert!(
+            described.contains("criterion 2 `criterion 1 wording` has no evidence"),
+            "the open criterion is named: {described}"
+        );
+        assert!(
+            described.contains("18% of budget left"),
+            "the budget share is stated: {described}"
+        );
+        // Review 2: the three BANDS are in the shown description too, not only in the match text.
+        // The rewrite prompt tells the model to word `when` like the descriptions it is shown, and
+        // `when` is what the per-option match runs against — a band the description never shows is a
+        // trigger the model cannot write.
+        assert!(
+            described.contains("first time asked"),
+            "the asked band is shown, not only matched: {described}"
+        );
+        assert!(
+            described.contains("budget low"),
+            "the budget band is shown, not only matched: {described}"
+        );
+        assert!(
+            described.contains("no earlier ask to compare with"),
+            "the state-change phrase is shown, not only matched: {described}"
+        );
+    }
+
+    /// §7.5: the match text drops the task-specific target, so a similarity cannot be carried by a
+    /// name. The kind and the situation survive.
+    #[test]
+    fn the_match_text_drops_the_criterion_names() {
+        let criteria = criteria(&[true, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        for option in &choice.options {
+            assert!(
+                !option.match_text.contains("criterion 1 wording"),
+                "no target in the match text: {}",
+                option.match_text
+            );
+            assert!(option
+                .match_text
+                .contains("1 of 2 acceptance criteria unproven"));
+            assert!(option
+                .match_text
+                .contains(option.kind.as_deref().unwrap_or_default()));
+        }
+    }
+
+    /// §7.4.1: only a code-proved acceptance surface is completing, and when one is proved the
+    /// option it names is `declare-done` — an ordinary alternative that the proof, not the name,
+    /// promotes.
+    #[test]
+    fn only_a_proved_acceptance_surface_is_completing() {
+        let unproven = criteria(&[true, false, false]);
+        let choice = done_or_continue_choice(&state(&unproven), on()).expect("a choice");
+        assert!(
+            choice.completing.is_none(),
+            "an unproven surface completes nothing"
+        );
+
+        let proved = criteria(&[true, true, true]);
+        let choice = done_or_continue_choice(&state(&proved), on()).expect("a choice");
+        assert_eq!(
+            choice.completing,
+            Some(DONE_OR_CONTINUE_LABELS[0].to_string())
+        );
+        let taken = choice
+            .option(choice.completing.as_deref().unwrap_or_default())
+            .expect("the completing option is offered");
+        assert_eq!(taken.kind.as_deref(), Some(DONE_OR_CONTINUE_DECLARE_DONE));
+    }
+
+    /// §7.4.1, S1: `declare-done` is an ordinary alternative, so a lesson may AVOID it while
+    /// `continue` is on the table. The structural form of that claim: the choice validates with all
+    /// three options in one alternative group and no completing kind declared by the domain.
+    #[test]
+    fn declare_done_stays_an_ordinary_alternative() {
+        let criteria = criteria(&[true, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        assert!(choice.domain.completing_kind.is_none());
+        assert!(choice.validate().is_ok(), "the choice is well formed");
+        for option in &choice.options {
+            assert_eq!(option.relation, Relation::Alternative);
+            assert_eq!(option.group.as_deref(), Some(DONE_OR_CONTINUE_GROUP));
+            assert!(choice
+                .domain
+                .knows_kind(option.kind.as_deref().unwrap_or_default()));
+        }
+    }
+
+    /// A task that names no acceptance surface still raises a choice — it is a real decision — and
+    /// nothing is completing, so it never claims completion.
+    #[test]
+    fn a_task_with_no_named_criteria_completes_nothing() {
+        let none: [(String, bool); 0] = [];
+        let choice = done_or_continue_choice(&state(&none), on()).expect("a choice");
+        assert!(choice.completing.is_none());
+        assert!(choice.options[0]
+            .description
+            .contains("names no acceptance criteria"));
+        assert!(choice.validate().is_ok());
+    }
+
+    /// §9.7, the trace feed: the wording phrases every ending this domain can reach, and a step
+    /// record taken from the real choice is counted under its member kind.
+    #[test]
+    fn the_track_record_counts_real_steps_under_this_domains_kinds() {
+        let wording = done_or_continue_track_record_wording();
+        for outcome in [
+            Outcome::Completed,
+            Outcome::OutOfBudget,
+            Outcome::StalledOut,
+            Outcome::StoppedUnproven,
+            Outcome::Stuck,
+        ] {
+            assert_ne!(
+                wording.end_phrase(outcome),
+                outcome.as_str(),
+                "every ending is phrased in this domain's words"
+            );
+        }
+        assert!(wording.line_1.contains("{n_attempts}"));
+
+        let mut record = TrackRecord::new(&wording);
+        assert_eq!(record.attempts(), 0);
+        record.add_attempt(TrackAttempt {
+            steps: vec![
+                TrackStep {
+                    kind: Some(DONE_OR_CONTINUE_DECLARE_DONE.to_string()),
+                    failed: true,
+                    sources: vec![TrackSource {
+                        lesson: "do not declare the task done while an acceptance criterion still has no evidence".to_string(),
+                        obeyed: false,
+                    }],
+                },
+                TrackStep {
+                    kind: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+                    failed: false,
+                    sources: vec![],
+                },
+            ],
+            outcome: Outcome::Completed,
+            moves: 2,
+            set_number: 1,
+        });
+        assert_eq!(record.attempts(), 1);
+        let counted = record.to_value();
+        assert_eq!(counted["kinds"][DONE_OR_CONTINUE_DECLARE_DONE]["taken"], 1);
+        assert_eq!(
+            counted["kinds"][DONE_OR_CONTINUE_DECLARE_DONE]["blocked"],
+            1
+        );
+        assert_eq!(counted["kinds"][DONE_OR_CONTINUE_KINDS[1]]["taken"], 1);
+    }
+
+    fn held(id: &str, instruction: &str) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "choosing whether to declare done".into(),
+            instruction: instruction.into(),
+            prefer: None,
+            avoid: None,
+            stored_rank: 0,
+        }
+    }
+
+    fn line(
+        state: &str,
+        pick: &str,
+        forced: bool,
+        memory: Vec<(String, String, bool)>,
+    ) -> ChoiceLine {
+        ChoiceLine {
+            seq: 0,
+            state: state.into(),
+            options: DONE_OR_CONTINUE_KINDS
+                .iter()
+                .zip(DONE_OR_CONTINUE_LABELS)
+                .map(|(kind, label)| OptionLine {
+                    label: label.to_string(),
+                    kind: Some((*kind).to_string()),
+                    description: format!("{label}: {kind}"),
+                })
+                .collect(),
+            forced,
+            taken: None,
+            memory,
+            pick: Some(pick.into()),
+            outcome: None,
+            result: None,
+            cost: None,
+            // Review 3: the tests set this per line when the task's criteria are the thing under
+            // test; a line built here is an ordinary one, and the rendered state is not consulted.
+            names_criteria: Some(true),
+        }
+    }
+
+    /// §2.2, the adapter: the criteria a choice is raised on come from the verify chain's own
+    /// answer. A named end-state the run exercised has evidence; one it never touched, or touched
+    /// and it errored, has none.
+    #[test]
+    fn the_criteria_come_from_the_verify_chains_own_answer() {
+        use crate::verify::{TaskStatement, ToolCall};
+        let task = TaskStatement::from_text("serve the page on http://localhost:8080 and fetch it");
+        assert!(!task.is_empty(), "the task names a checkable end-state");
+
+        let untouched = done_or_continue_criteria(&task, &[]);
+        assert_eq!(untouched.len(), 1);
+        assert!(
+            !untouched[0].1,
+            "nothing was attempted, so nothing is proved"
+        );
+
+        let call = |failed| ToolCall {
+            name: "bash".into(),
+            failed,
+            excerpt: String::new(),
+            input: "curl -s http://localhost:8080/".into(),
+            id: 0,
+            wrote: false,
+        };
+        assert!(
+            done_or_continue_criteria(&task, &[call(false)])[0].1,
+            "a call that reached it and worked is evidence"
+        );
+        assert!(
+            !done_or_continue_criteria(&task, &[call(true)])[0].1,
+            "touched and errored is the opposite of proved"
+        );
+    }
+
+    /// §9.7, the trace feed: the step is the option **taken**, a forced choice has no sources, and
+    /// `obeyed` follows the verb — a PREFER is obeyed when its label was taken, an AVOID when it was
+    /// not. A choice that returned the agent to the state it was in is the one marked failed.
+    #[test]
+    fn the_trace_feed_counts_the_taken_option_and_what_was_obeyed() {
+        // Realistic lesson text: a lesson is a direct instruction in the rewriter's own voice, not
+        // the directive line ("AVOID A: ...") the directive call carries (review, minor).
+        let live_set = vec![
+            held(
+                "l0",
+                "AVOID A: do not declare the task done while an acceptance criterion still has no evidence",
+            ),
+            held(
+                "l1",
+                "PREFER B: keep working while the run still has budget left",
+            ),
+        ];
+        let stand = |id: &str, raw: &str| (id.to_string(), raw.to_string(), true);
+        // The states are the shape the producer renders (`Choice::known`), because the set
+        // comparison reads those lines: which criteria are open, not just how many.
+        let open_two = "3 acceptance criteria named by the task\n\
+                        2 of them have no evidence\n\
+                        criteria without evidence: 2, 3\n\
+                        18% of the run budget is left";
+        let open_one_other = "3 acceptance criteria named by the task\n\
+                              2 of them have no evidence\n\
+                              criteria without evidence: 1, 3\n\
+                              12% of the run budget is left";
+        let open_one = "3 acceptance criteria named by the task\n\
+                        1 of them have no evidence\n\
+                        criteria without evidence: 3\n\
+                        8% of the run budget is left";
+        let lines = vec![
+            // Declared done while the criteria were open, and the next choice shows them still
+            // open: requirement 4 makes that THIS step's failure — rule 2, which asks only whether
+            // the claim held, not whether the open set moved. The AVOID was disobeyed, and the
+            // PREFER of `continue` was disobeyed too.
+            line(
+                open_two,
+                "A",
+                false,
+                vec![
+                    stand("l0", "AVOID A: do not declare the task done while an acceptance criterion still has no evidence"),
+                    stand("l1", "PREFER B: keep working while the run still has budget left"),
+                ],
+            ),
+            // Still open, so the claim above did not hold.
+            line(open_one_other, "B", false, Vec::new()),
+            // A forced step: no directive call happened, so nothing was obeyed.
+            line(open_one, "B", true, Vec::new()),
+        ];
+        let steps = done_or_continue_steps(&lines, &live_set);
+        assert_eq!(steps.len(), 3, "one step per choice");
+
+        assert_eq!(
+            steps[0].kind.as_deref(),
+            Some(DONE_OR_CONTINUE_DECLARE_DONE),
+            "the taken option's own kind, not a neighbour's"
+        );
+        assert!(
+            steps[0].failed,
+            "a declare-done followed by a still-open surface is that step's failure (rule 2)"
+        );
+        assert_eq!(steps[0].sources.len(), 2);
+        assert_eq!(
+            steps[0].sources[0],
+            TrackSource {
+                lesson: "AVOID A: do not declare the task done while an acceptance criterion still has no evidence".into(),
+                obeyed: false,
+            },
+            "an AVOID of the option taken was disobeyed"
+        );
+        assert_eq!(
+            steps[0].sources[1],
+            TrackSource {
+                lesson: "PREFER B: keep working while the run still has budget left".into(),
+                obeyed: false,
+            },
+            "a PREFER of an option not taken was disobeyed"
+        );
+
+        assert_eq!(steps[1].kind.as_deref(), Some(DONE_OR_CONTINUE_KINDS[1]));
+        assert!(!steps[1].failed, "the state moved on");
+        assert!(
+            !steps[2].failed,
+            "the last step is never failed by this rule"
+        );
+        assert!(
+            steps[2].sources.is_empty(),
+            "a forced choice has no sources"
+        );
+    }
+
+    /// §6.1/§6.2, the scope rule: lessons live under this domain's own scope, outside the memory
+    /// gate's facts prefix.
+    #[test]
+    fn lessons_write_under_this_domains_own_scope() {
+        let scope = done_or_continue_scope("jack", "implementer");
+        assert_eq!(scope.domain, DONE_OR_CONTINUE_DOMAIN_ID);
+        assert_eq!(
+            scope.lesson_domain(),
+            "jack-lessons/jack/implementer/done-or-continue"
+        );
+        assert!(
+            scope.lesson_domain().starts_with("jack-lessons/"),
+            "a lesson is experience, not a fact about the world"
+        );
+    }
+
+    /// §9.7: attaching the counted block is what selects the swapped rewrite prompt, and a rewrite
+    /// with no record keeps the domain's ordinary prompt byte for byte.
+    #[test]
+    fn the_rewrite_input_carries_the_block_that_swaps_the_prompt() {
+        let domain = done_or_continue_spec();
+        let lessons = vec![held(
+            "l0",
+            "PREFER B: when the acceptance criteria are still unproven, keep working rather than declaring the task done",
+        )];
+        let mut record = TrackRecord::new(&done_or_continue_track_record_wording());
+        record.add_attempt(
+            done_or_continue_attempt(&[], &lessons, Outcome::OutOfBudget, 3, 1)
+                .expect("an attempt that feeds the record"),
+        );
+
+        let mut input = done_or_continue_rewrite_input(
+            Vec::new(),
+            &record,
+            "the page never came up".into(),
+            Outcome::OutOfBudget,
+            "three turns".into(),
+            lessons,
+        );
+        let block = input.track_record.clone().expect("the block is attached");
+        assert!(
+            block.contains("BIGGER PICTURE"),
+            "the counted block is the reason the prompt swaps: {block}"
+        );
+        assert_eq!(
+            rewrite_system_for(&domain, &input),
+            done_or_continue_track_record_wording().rewrite_system_with_track,
+            "a record selects the swapped prompt"
+        );
+
+        input.track_record = None;
+        assert_eq!(
+            rewrite_system_for(&domain, &input),
+            domain.prompts.rewrite,
+            "no record keeps the ordinary prompt"
+        );
+    }
+
+    /// Item 7: the counted record outranks BOTH a lesson the agent holds and what an option's name or
+    /// description *suggests*. The second half is the half that was lost: without it the rewriter will
+    /// keep a lesson whose wording matches an option's label over a record that contradicts it.
+    #[test]
+    fn the_track_record_outranks_a_lesson_and_an_option_description() {
+        let prompt = done_or_continue_track_record_wording().rewrite_system_with_track;
+        assert!(
+            prompt.contains("Where it disagrees with a lesson"),
+            "the clause must name the lesson it outranks"
+        );
+        assert!(
+            prompt.contains("or with what the name or description of an option"),
+            "the clause must also outrank what an option's name or description suggests"
+        );
+        assert!(
+            prompt.contains("the track record is right"),
+            "naming the sources is not the rule; the rule is which one wins"
+        );
+    }
+
+    /// Item 6: v1 learns only where the task replays. An unreplayable candidate has no trial, so it
+    /// is `rejected-untrialled` and never goes live — a lesson set cannot be built out of a task
+    /// that could not be run twice, which is the only evidence a comparison would rest on.
+    #[test]
+    fn learning_happens_only_where_the_task_replays() {
+        // No replay ⇒ no trial ⇒ the candidate is refused, whatever its ending looked like.
+        let no_replay = TrialRun::untrialled((Outcome::Completed, 1));
+        let decided = consider_adoption(
+            no_replay,
+            &done_or_continue_spec().outcome_rank,
+            // Even a cold start, which adopts ties, cannot adopt what was never trialled.
+            done_or_continue_phase_budget(0, RunKind::Training),
+        );
+        assert_eq!(decided.reason, AdoptionReason::Untrialled);
+        assert!(
+            !decided.adopted,
+            "an unreplayable task produces no comparison, so it teaches nothing"
+        );
+
+        // A replay does get trialled, and the trial is what the adoption decision reads.
+        let replayed = TrialRun::first((Outcome::Stuck, 20), (Outcome::Completed, 9));
+        let decided = consider_adoption(
+            replayed,
+            &done_or_continue_spec().outcome_rank,
+            done_or_continue_phase_budget(0, RunKind::Training),
+        );
+        assert!(decided.adopted, "a replayable, better candidate goes live");
+    }
+
+    /// Item 6, the ordering half: the attempt is measured against the record **before** the adoption
+    /// decision, so the block a rewrite sees already contains the attempt that decided it. The
+    /// producer makes that structural — an attempt is built from the trace, and only then is it added.
+    #[test]
+    fn the_attempt_enters_the_record_before_the_rewrite_is_built() {
+        let wording = done_or_continue_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        assert_eq!(
+            record.attempts(),
+            0,
+            "a unit starts with no counted attempts"
+        );
+
+        let transcript = vec![line(&known(&[2, 3], 3, 18), "B", false, Vec::new())];
+        let attempt = done_or_continue_attempt(&transcript, &[], Outcome::Stuck, 4, 1)
+            .expect("an attempt with criteria feeds the record");
+        record.add_attempt(attempt);
+        assert_eq!(
+            record.attempts(),
+            1,
+            "the attempt is in the record before any rewrite is derived from it"
+        );
+
+        // And the block a rewrite is handed counts it, so the rewriter sees the attempt it is
+        // rewriting FROM rather than one attempt behind.
+        let input = done_or_continue_rewrite_input(
+            transcript,
+            &record,
+            "the page never came up".into(),
+            Outcome::Stuck,
+            "four turns".into(),
+            Vec::new(),
+        );
+        let block = input.track_record.expect("the block is attached");
+        assert!(
+            block.contains("over all 1 tasks") || block.contains(" 1 "),
+            "the block counts the attempt just added: {block}"
+        );
+    }
+
+    /// A state string in the exact shape `Choice::known` renders, so a test drives the same lines
+    /// the producer emits rather than a paraphrase of them.
+    fn known(open: &[u32], total: usize, share: u32) -> String {
+        let mut lines = vec![
+            format!("{total} acceptance criteria named by the task"),
+            format!("{} of them have no evidence", open.len()),
+        ];
+        if !open.is_empty() {
+            lines.push(format!(
+                "criteria without evidence: {}",
+                open.iter()
+                    .map(|position| position.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        lines.push(format!("{share}% of the run budget is left"));
+        lines.join("\n")
+    }
+
+    fn state_with<'a>(
+        criteria: &'a [(String, bool)],
+        asked: u32,
+        budget: u32,
+        changed: Option<bool>,
+    ) -> DoneOrContinueState<'a> {
+        DoneOrContinueState {
+            goal_id: "goal-1",
+            goal_summary: "serve the page on port 8080",
+            criteria,
+            budget_share_left: budget,
+            asked,
+            changed_since_last_ask: changed,
+        }
+    }
+
+    /// Review 1a: inside the SAME ending, the attempt that spent less wins. Without this term
+    /// "never stop, burn the whole allowance" is never ranked below stopping, so the only lesson the
+    /// domain could teach is a one-line code rule.
+    #[test]
+    fn a_cheaper_attempt_inside_the_same_ending_is_the_better_one() {
+        let spec = done_or_continue_spec();
+        let rank = &spec.outcome_rank;
+        // Under the maze's recorded rule the two are a tie whatever their step counts...
+        assert_eq!(
+            attempt_order((Outcome::OutOfBudget, 40), (Outcome::OutOfBudget, 55), rank),
+            Ordering::Equal,
+            "the maze's rule does not rank one out-of-budget run above another"
+        );
+        // ...and under this domain's rule the run that burned less is better.
+        assert_eq!(
+            attempt_order_under(
+                (Outcome::OutOfBudget, 40),
+                (Outcome::OutOfBudget, 55),
+                rank,
+                CostTieBreak::SameEnding { margin_percent: 20 }
+            ),
+            Ordering::Greater,
+            "same ending, less budget used: the cheaper attempt is better"
+        );
+        // The term reaches every ending, not just `completed` — this is the load-bearing part.
+        assert_eq!(
+            attempt_order_under(
+                (Outcome::StalledOut, 30),
+                (Outcome::StalledOut, 80),
+                rank,
+                CostTieBreak::SameEnding { margin_percent: 20 }
+            ),
+            Ordering::Greater,
+            "a cap that ended a run sooner cost the run less"
+        );
+        // An exact-equal pair is still a tie, so `TieRule` stays a decision about noise.
+        assert_eq!(
+            attempt_order_under(
+                (Outcome::Stuck, 12),
+                (Outcome::Stuck, 12),
+                rank,
+                CostTieBreak::SameEnding { margin_percent: 20 }
+            ),
+            Ordering::Equal
+        );
+    }
+
+    /// Review 1a-i: the cost term has a NOISE MARGIN, so a one-step difference is a tie and the
+    /// domain's tie rule decides — rather than the cost term adopting a candidate that merely
+    /// failed a step sooner. Both cases are the review's own numbers.
+    #[test]
+    fn a_one_step_difference_inside_the_same_ending_is_a_tie_but_a_large_one_is_not() {
+        let rank = &done_or_continue_spec().outcome_rank;
+        let cost = CostTieBreak::SameEnding {
+            margin_percent: DONE_OR_CONTINUE_COST_MARGIN_PERCENT,
+        };
+
+        // 220 vs 215 is a 2.3% gap, inside the 20% band: a tie, so with a LIVE set
+        // `CandidateOnColdStart` keeps the incumbent rather than adopting on noise.
+        assert_eq!(
+            attempt_order_under((Outcome::Stuck, 215), (Outcome::Stuck, 220), rank, cost),
+            Ordering::Equal,
+            "a 5-step gap on a 220-step run is noise, not a better attempt"
+        );
+        let live = consider_adoption(
+            TrialRun {
+                candidate: Some((Outcome::Stuck, 215)),
+                incumbent: (Outcome::Stuck, 220),
+                cold_start: false,
+            },
+            rank,
+            done_or_continue_phase_budget(0, RunKind::Training),
+        );
+        assert!(
+            !live.adopted,
+            "inside the margin with a live set, the incumbent stays"
+        );
+        assert_eq!(live.reason, AdoptionReason::Tie);
+
+        // 220 vs 61 is a 72% gap, well outside it: the candidate really is cheaper, so it wins.
+        assert_eq!(
+            attempt_order_under((Outcome::Stuck, 61), (Outcome::Stuck, 220), rank, cost),
+            Ordering::Greater,
+            "a 72% gap is a real saving, not noise"
+        );
+        let outside = consider_adoption(
+            TrialRun {
+                candidate: Some((Outcome::Stuck, 61)),
+                incumbent: (Outcome::Stuck, 220),
+                cold_start: false,
+            },
+            rank,
+            done_or_continue_phase_budget(0, RunKind::Training),
+        );
+        assert!(
+            outside.adopted,
+            "a candidate cheaper by more than the margin wins"
+        );
+        assert_eq!(outside.reason, AdoptionReason::Better);
+    }
+
+    /// Review 1a, the rank change: `out-of-budget` is the WORST unfinished ending, so burning the
+    /// allowance never beats stopping short. The default paid for burning.
+    #[test]
+    fn out_of_budget_is_the_worst_unfinished_ending() {
+        let spec = done_or_continue_spec();
+        let rank = &spec.outcome_rank;
+        // The default Jack order ranks out-of-budget ABOVE stalled-out; this domain reverses it.
+        let default = jack_domain_spec("ladder", &["retry"], "recovery");
+        assert_eq!(
+            attempt_order(
+                (Outcome::OutOfBudget, 2),
+                (Outcome::StalledOut, 90),
+                &default.outcome_rank
+            ),
+            Ordering::Greater,
+            "the default pays for burning the allowance"
+        );
+        assert_eq!(
+            attempt_order((Outcome::OutOfBudget, 2), (Outcome::StalledOut, 90), rank),
+            Ordering::Less,
+            "here burning the allowance is worse than being stopped while still working"
+        );
+        assert_eq!(
+            attempt_order((Outcome::Stuck, 2), (Outcome::OutOfBudget, 90), rank),
+            Ordering::Greater,
+            "a stuck run at least stopped spending, so it outranks a burned allowance"
+        );
+    }
+
+    /// The merge condition's new row: "stopped with criteria still unproven" is a CHOSEN ending the
+    /// stop path really produces — the refusal limit accepting an unproven end of turn — and it
+    /// ranks below `completed`, above `stuck` (the run was not out of ideas) and above
+    /// `out-of-budget` (it did not burn the allowance).
+    #[test]
+    fn stopped_unproven_sits_between_completed_and_the_two_failures() {
+        let rank = &done_or_continue_spec().outcome_rank;
+
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 12),
+                (Outcome::Completed, 90),
+                rank
+            ),
+            Ordering::Less,
+            "it did not prove the goal, so it ranks below completed however cheap it was"
+        );
+        assert_eq!(
+            attempt_order((Outcome::StoppedUnproven, 90), (Outcome::Stuck, 2), rank),
+            Ordering::Greater,
+            "it stopped of its own accord, not because it was out of ideas"
+        );
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 90),
+                (Outcome::OutOfBudget, 2),
+                rank
+            ),
+            Ordering::Greater,
+            "it did not burn the allowance, which is the ending this domain ranks last"
+        );
+        // Above `stalled-out` only on the same side of the harness: the harness cap outranks a
+        // chosen stop, because the run did not choose to give up there.
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 2),
+                (Outcome::StalledOut, 90),
+                rank
+            ),
+            Ordering::Less,
+            "a harness cap is an honest early stop; a chosen unproven stop is below it"
+        );
+    }
+
+    /// The merge condition: the second line shows a count for EVERY ending and the counts sum to
+    /// the number of tasks. The old line counted three of five, so `stalled-out` and
+    /// `stopped-unproven` were invisible and the numbers did not add up.
+    #[test]
+    fn the_count_line_counts_every_ending_and_the_counts_sum_to_the_tasks() {
+        let wording = done_or_continue_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        let endings = [
+            Outcome::Completed,
+            Outcome::StalledOut,
+            Outcome::StoppedUnproven,
+            Outcome::Stuck,
+            Outcome::OutOfBudget,
+        ];
+        for (index, outcome) in endings.iter().enumerate() {
+            for _ in 0..=index {
+                record.add_attempt(TrackAttempt {
+                    steps: vec![TrackStep {
+                        kind: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+                        failed: false,
+                        sources: vec![],
+                    }],
+                    outcome: *outcome,
+                    moves: 2,
+                    set_number: 1,
+                });
+            }
+        }
+
+        let block = record.render(&wording, &[]);
+        let line_2 = block
+            .lines()
+            .find(|line| line.starts_with("Tasks: "))
+            .expect("the count line");
+        assert_eq!(record.attempts(), 15);
+        // No unknown placeholder survived: `fill` leaves one as a literal brace, which would put
+        // `{n_unproven}` in the block the agent reads.
+        assert!(
+            !line_2.contains('{'),
+            "every placeholder must be filled: {line_2}"
+        );
+        // The five counts are all shown, in the domain's words, and sum to the task count.
+        let expected = "Tasks: 1 met their acceptance criteria, 2 were still working when the \
+                        harness stopped them, 3 stopped with criteria still unproven, 4 made no \
+                        progress, 5 burned their whole allowance.";
+        assert!(
+            line_2.starts_with(expected),
+            "the line counts every ending: {line_2}"
+        );
+    }
+
+    /// Review 2: the match text carries the bands a lesson can be CONDITIONAL on — otherwise every
+    /// ask of a task that is not moving matches identically and a lesson has nothing to grip.
+    #[test]
+    fn the_match_text_carries_the_bands_a_lesson_can_be_conditional_on() {
+        let criteria = criteria(&[true, false]);
+        let text = |asked, budget, changed| {
+            let state = state_with(&criteria, asked, budget, changed);
+            done_or_continue_choice(&state, on())
+                .expect("a choice")
+                .options[0]
+                .match_text
+                .clone()
+        };
+
+        // Asked bands: first time / asked before / asked 3+.
+        assert!(text(0, 18, None).contains("first time asked"));
+        assert!(text(1, 18, None).contains("asked before"));
+        assert!(text(9, 18, None).contains("asked 3+ times"));
+        // Budget bands, not the figure.
+        assert!(text(0, 90, None).contains("budget high"));
+        assert!(text(0, 10, None).contains("budget low"));
+        assert!(
+            !text(0, 90, None).contains("90%"),
+            "the band replaces the exact share, which is not a learnable feature"
+        );
+        // Whether the code-known state moved since the last ask.
+        assert!(text(1, 18, Some(true)).contains("changed since the last ask"));
+        assert!(text(1, 18, Some(false)).contains("unchanged since the last ask"));
+        // A first ask must not claim "unchanged" — it has nothing to compare with.
+        let first = text(0, 18, None);
+        assert!(first.contains("no earlier ask to compare with"));
+        assert!(!first.contains("unchanged"));
+    }
+
+    /// Review 3: a task that names no acceptance criteria raises the choice but must not feed the
+    /// record — every one of its attempts would otherwise enter as a failure of whatever was chosen.
+    ///
+    /// The fact is the **producer's** (`names_criteria`), not a re-parse of the rendered state. The
+    /// two are pinned separately below: a state that happens to render as "no criteria" must not
+    /// make the decision, and a producer that says nothing must not suppress an attempt either.
+    #[test]
+    fn a_task_that_names_no_criteria_does_not_feed_the_record() {
+        // The producer says this task names nothing, whatever the state renders as.
+        let barren = line(&known(&[], 0, 18), "B", false, Vec::new()).with_names_criteria(false);
+        assert!(
+            !done_or_continue_feeds_record(std::slice::from_ref(&barren)),
+            "nothing could ever prove this task complete, so its attempts are noise"
+        );
+
+        // A task WITH criteria feeds normally.
+        let with = line(&known(&[2, 3], 3, 18), "B", false, Vec::new()).with_names_criteria(true);
+        assert!(done_or_continue_feeds_record(std::slice::from_ref(&with)));
+
+        // The rendered state is NOT consulted: this line renders the no-criteria state but the
+        // producer says the task names criteria, and the producer wins.
+        let says_named = line(&known(&[], 0, 18), "B", false, Vec::new()).with_names_criteria(true);
+        assert!(
+            done_or_continue_feeds_record(&[says_named]),
+            "the producer's fact decides, not the rendering"
+        );
+
+        // Silence is not the claim "names nothing": a producer that did not say does not suppress.
+        let silent = ChoiceLine {
+            names_criteria: None,
+            ..line(&known(&[], 0, 18), "B", false, Vec::new())
+        };
+        assert!(
+            done_or_continue_feeds_record(&[silent]),
+            "not saying is not the same as saying there are none"
+        );
+
+        // And the attempt producer actually REFUSES on a no-criteria trace — it is not enough for the
+        // predicate to answer correctly, because the refusal is what keeps the block clean.
+        let attempted = done_or_continue_attempt(
+            std::slice::from_ref(&barren),
+            &[],
+            Outcome::OutOfBudget,
+            3,
+            1,
+        );
+        assert!(
+            attempted.is_none(),
+            "a no-criteria trace must not become an attempt: every such attempt would enter the \
+             block as a failure of whatever was chosen"
+        );
+
+        // A trace WITH criteria still produces an attempt, so the refusal is about the fact and not
+        // about traces in general.
+        assert!(
+            done_or_continue_attempt(std::slice::from_ref(&with), &[], Outcome::Stuck, 1, 1)
+                .is_some(),
+            "an ordinary attempt is produced"
+        );
+    }
+
+    /// Review 3, the counting half: a refusal is silent in the block, so the record counts it
+    /// beside itself — otherwise "this task names nothing" is indistinguishable from "the producer
+    /// never ran".
+    #[test]
+    fn a_refused_attempt_is_counted_beside_the_record() {
+        let mut record = TrackRecord::new(&done_or_continue_track_record_wording());
+        let barren = line(&known(&[], 0, 18), "B", false, Vec::new()).with_names_criteria(false);
+        let with = line(&known(&[2, 3], 3, 18), "B", false, Vec::new());
+
+        assert!(
+            !record.add_attempt_or_note_refusal(&[barren], &[], Outcome::OutOfBudget, 3, 1),
+            "the no-criteria trace is refused"
+        );
+        assert_eq!(record.attempts(), 0, "and nothing enters the block");
+        assert_eq!(record.attempts_not_fed(), 1, "but the refusal is counted");
+
+        assert!(
+            record.add_attempt_or_note_refusal(&[with], &[], Outcome::Stuck, 4, 1),
+            "an ordinary attempt is admitted"
+        );
+        assert_eq!(record.attempts(), 1);
+        assert_eq!(
+            record.attempts_not_fed(),
+            1,
+            "admitting one does not clear the refusal count"
+        );
+
+        // The count is exposed in the record's own value, so a journal reader sees it.
+        assert_eq!(
+            record.to_value()["attempts_not_fed"],
+            serde_json::json!(1),
+            "the refusal is visible beside the record"
+        );
+    }
+
+    /// Review 4, the round trip: the state the STEP RULES read is the state the PRODUCER emits.
+    ///
+    /// The gap was that every rule test fed a hand-written copy of the shape, so a wording change in
+    /// [`done_or_continue_choice`] could have made every real state unreadable — `state_evidence`
+    /// returning `None`, which makes the progress rule never fire and the `declare-done` rule call an
+    /// unreadable state unproved — while the tests stayed green. This builds the state the way the
+    /// producer does, through the one named fill point, and checks it reads back as the three
+    /// answers the rules depend on.
+    #[test]
+    fn the_state_the_rules_read_round_trips_from_the_choice_the_producer_emits() {
+        // A partly proved surface: the rules must see WHICH criteria are open, not just how many.
+        let open_criteria = criteria(&[true, false, false]);
+        let choice =
+            done_or_continue_choice(&state(&open_criteria), on()).expect("a choice is raised");
+        let text = done_or_continue_state_text(&choice);
+        assert_eq!(
+            state_evidence(&text),
+            Some(Evidence::Open(vec![2, 3])),
+            "the emitted state reads back as the open set: {text:?}"
+        );
+
+        // A fully proved surface: the code proof of completion.
+        let proved = criteria(&[true, true]);
+        let choice = done_or_continue_choice(&state(&proved), on()).expect("a choice is raised");
+        assert_eq!(
+            state_evidence(&done_or_continue_state_text(&choice)),
+            Some(Evidence::Proved),
+            "a proved surface reads as proved"
+        );
+
+        // A task that names nothing: its own answer, not a read failure.
+        let none: Vec<(String, bool)> = Vec::new();
+        let choice =
+            done_or_continue_choice(&state(&none), on()).expect("a choice is still raised");
+        assert_eq!(
+            state_evidence(&done_or_continue_state_text(&choice)),
+            Some(Evidence::NoCriteria),
+            "a task naming no criteria is its own answer"
+        );
+
+        // And the comparison the progress rule makes works on two REAL states: proving one more
+        // criterion is progress, while a swap of one proved criterion for another is not.
+        let step = |evidence: &[(String, bool)]| ChoiceLine {
+            state: done_or_continue_state_text(
+                &done_or_continue_choice(&state(evidence), on()).expect("a choice"),
+            ),
+            ..line("", "B", false, Vec::new())
+        };
+        assert!(
+            !same_evidence(
+                &step(&criteria(&[true, false])),
+                &step(&criteria(&[true, true]))
+            ),
+            "proving the last criterion is progress"
+        );
+        assert!(
+            !same_evidence(
+                &step(&criteria(&[true, false])),
+                &step(&criteria(&[false, true]))
+            ),
+            "one proved for another is a DIFFERENT set: a count would call it unchanged, which is \
+             exactly why the set is compared"
+        );
+    }
+
+    /// Review 4: a `declare-done` whose claim did not hold is THAT step's failure — including when it
+    /// is the last step, which is exactly the case the progress rule cannot see.
+    #[test]
+    fn a_declare_done_that_did_not_hold_is_failed_even_as_the_last_step() {
+        let open = known(&[2, 3], 3, 18);
+        let lines = vec![line(&open, "A", false, Vec::new())];
+
+        // The run did not end `completed` by it: the claim did not hold, and there is no next
+        // choice to compare against — so only the ending can decide, and it does.
+        let did_not_hold =
+            done_or_continue_steps_for_ending(&lines, &[], Some(Outcome::OutOfBudget));
+        assert_eq!(did_not_hold.len(), 1);
+        assert!(
+            did_not_hold[0].failed,
+            "an unproven declare-done that ended the run unfinished is a failure"
+        );
+
+        // The claim held: the run ended `completed` by it.
+        let held = done_or_continue_steps_for_ending(&lines, &[], Some(Outcome::Completed));
+        assert!(
+            !held[0].failed,
+            "a claim that held is not a failure of the step that made it"
+        );
+
+        // With no ending supplied the rule must not guess.
+        let unknown = done_or_continue_steps_for_ending(&lines, &[], None);
+        assert!(
+            !unknown[0].failed,
+            "the declare-done rule needs the ending and does not invent one"
+        );
+    }
+
+    /// Review 4: the compared state is the **SET** of criteria with evidence, not the count, and
+    /// asked-count and budget are excluded — otherwise real progress reads as a failure.
+    #[test]
+    fn the_compared_state_is_the_evidence_set_not_a_count() {
+        // Same count (two open), different criteria: this is progress a count would call a tie.
+        let swapped = [
+            line(&known(&[2, 3], 3, 18), "B", false, Vec::new()),
+            line(&known(&[1, 3], 3, 12), "B", false, Vec::new()),
+        ];
+        let steps = done_or_continue_steps(&swapped, &[]);
+        assert!(
+            !steps[0].failed,
+            "a different set of open criteria is not the same state"
+        );
+
+        // An IDENTICAL set, with different asked-count and budget, is the same state.
+        let same = [
+            line(&known(&[2, 3], 3, 18), "B", false, Vec::new()),
+            line(&known(&[2, 3], 3, 4), "B", false, Vec::new()),
+        ];
+        let steps = done_or_continue_steps(&same, &[]);
+        assert!(
+            steps[0].failed,
+            "an unchanged evidence set means the step made no progress, whatever the budget says"
+        );
+
+        // A proved surface differs from an open one.
+        let proved = [
+            line(&known(&[2, 3], 3, 18), "B", false, Vec::new()),
+            line(&known(&[], 3, 10), "B", false, Vec::new()),
+        ];
+        let steps = done_or_continue_steps(&proved, &[]);
+        assert!(!steps[0].failed, "proving every criterion is progress");
+    }
+
+    /// Review, minor: a step that carries no kind falls to the catch-all, which here is one of the
+    /// domain's OWN kinds — so the number is counted and exposed rather than silently inflating
+    /// `continue`'s `taken` count.
+    #[test]
+    fn steps_with_no_kind_are_counted_and_exposed() {
+        let mut record = TrackRecord::new(&done_or_continue_track_record_wording());
+        record.add_attempt(TrackAttempt {
+            steps: vec![
+                TrackStep {
+                    kind: None,
+                    failed: false,
+                    sources: Vec::new(),
+                },
+                TrackStep {
+                    kind: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+                    failed: false,
+                    sources: Vec::new(),
+                },
+            ],
+            outcome: Outcome::Stuck,
+            moves: 1,
+            set_number: 1,
+        });
+        assert_eq!(
+            record.missing_kind_steps(),
+            1,
+            "the unlabelled step is counted"
+        );
+        // It is still tallied under the catch-all, so the record can be read both ways.
+        assert_eq!(
+            record.to_value()["kinds"][DONE_OR_CONTINUE_KINDS[1]]["taken"],
+            2
+        );
+        // Minor (review): and the count is EXPOSED beside the record, not only reachable through
+        // the accessor, so a reader of the journalled value sees that one of those two was not a
+        // step whose kind code knew.
+        assert_eq!(
+            record.to_value()["missing_kind_steps"],
+            serde_json::json!(1),
+            "a step that fell to the catch-all is visible in the record's own value"
+        );
+    }
+
+    /// Review 5: this domain runs `CandidateOnColdStart`, and the budget producer carries BOTH new
+    /// parameters to [`consider_adoption`] rather than restating them at the call site.
+    #[test]
+    fn the_phase_budget_carries_this_domains_tie_and_cost_rules() {
+        let budget = done_or_continue_phase_budget(0, RunKind::Training);
+        assert_eq!(budget.tie_rule, TieRule::CandidateOnColdStart);
+        assert_eq!(
+            budget.cost,
+            CostTieBreak::SameEnding {
+                margin_percent: DONE_OR_CONTINUE_COST_MARGIN_PERCENT
+            }
+        );
+
+        // Cold start: an exact tie adopts, so a first set can go live at all. A tie under
+        // `SameEnding` is an exact-equal pair — same ending, same steps — which passed all
+        // tests for noise rather than a real difference.
+        let cold = TrialRun::first((Outcome::Stuck, 61), (Outcome::Stuck, 61));
+        let decided = consider_adoption(
+            cold,
+            &done_or_continue_spec().outcome_rank,
+            done_or_continue_phase_budget(0, RunKind::Training),
+        );
+        assert!(
+            decided.adopted,
+            "with no live set a tie installs the first generation"
+        );
+        // The reason is `Tie`: the cold start is why the tie rule ADOPTED it, not a separate reason.
+        assert_eq!(decided.reason, AdoptionReason::Tie);
+
+        // With a live set, the same tie keeps the incumbent — the churn the rule exists to stop.
+        let live = TrialRun::paired((Outcome::Stuck, 61), (Outcome::Stuck, 61));
+        let decided = consider_adoption(
+            live,
+            &done_or_continue_spec().outcome_rank,
+            done_or_continue_phase_budget(1, RunKind::Training),
+        );
+        assert!(!decided.adopted, "a live set is kept on a tie");
+        assert_eq!(decided.reason, AdoptionReason::Tie);
+
+        // And the cost term is what makes the tie tight: the same ending with a cheaper candidate
+        // is a strict win, not a tie, so it adopts even with a live set.
+        let cheaper = TrialRun::paired((Outcome::Stuck, 220), (Outcome::Stuck, 61));
+        let decided = consider_adoption(
+            cheaper,
+            &done_or_continue_spec().outcome_rank,
+            done_or_continue_phase_budget(1, RunKind::Training),
+        );
+        assert!(
+            decided.adopted,
+            "same ending, less budget used, against a live set: strictly better"
+        );
+        assert_eq!(decided.reason, AdoptionReason::Better);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The MAZE domain — the instrument check's own `DomainSpec`, transcribed from the frozen run.
 // ---------------------------------------------------------------------------------------------
 //
@@ -491,7 +2495,7 @@ impl TrackAttempt {
     fn failed_ending(&self) -> bool {
         matches!(
             self.outcome,
-            Outcome::OutOfBudget | Outcome::Stuck | Outcome::StalledOut
+            Outcome::OutOfBudget | Outcome::Stuck | Outcome::StalledOut | Outcome::StoppedUnproven
         )
     }
 }
@@ -545,6 +2549,25 @@ pub struct TrackRecord {
     /// empty kind label: the section's own rule is "missing or empty counts as unexplored", and an
     /// `""` row would be a kind the domain never declared.
     missing_kind: String,
+    /// How many steps fell to [`Self::missing_kind`] rather than carrying a kind of their own.
+    ///
+    /// Counted separately because the catch-all **inflates whichever kind it names** (review,
+    /// minor). The maze's catch-all is `unexplored`, which is a real maze kind that also means
+    /// "anything else", so a step with no kind is invisible there. A Jack domain whose catch-all is
+    /// one of its own alternatives — `continue` here — would silently raise that alternative's
+    /// `taken` count, so the number is kept and exposed ([`Self::missing_kind_steps`]) rather than
+    /// folded into the kind line. The review's minor asks for it beside the record, so
+    /// [`Self::to_value`] writes it as `missing_kind_steps` **when it is non-zero** — a record with
+    /// no such step keeps the recorded fixtures' shape key for key.
+    missing_kind_steps: u64,
+    /// How many attempts were **refused** the record because the task named no acceptance criteria
+    /// (review 3).
+    ///
+    /// A refusal is silent by design — the block must not contain a failure that could not exist —
+    /// but a silent refusal is indistinguishable from a producer that never fired, so the number is
+    /// counted beside the record. Same shape as [`Self::missing_kind_steps`]: written to
+    /// [`Self::to_value`] only when non-zero, so the recorded fixtures keep their exact keys.
+    attempts_not_fed: u64,
 }
 
 impl TrackRecord {
@@ -558,6 +2581,8 @@ impl TrackRecord {
             lessons: Vec::new(),
             near_end_tail: wording.near_end_tail,
             missing_kind: wording.missing_kind.clone(),
+            missing_kind_steps: 0,
+            attempts_not_fed: 0,
         }
     }
 
@@ -582,7 +2607,12 @@ impl TrackRecord {
         for (index, step) in steps.iter().enumerate() {
             let kind = match step.kind.as_deref() {
                 Some(kind) if !kind.is_empty() => kind.to_string(),
-                _ => self.missing_kind.clone(),
+                _ => {
+                    // Counted AND still tallied: dropping it from the tallies would change what the
+                    // heard record says, so the number is exposed beside the record instead.
+                    self.missing_kind_steps = self.missing_kind_steps.saturating_add(1);
+                    self.missing_kind.clone()
+                }
             };
 
             let tally = Self::tally_for(&mut self.kinds, &kind);
@@ -658,6 +2688,61 @@ impl TrackRecord {
         self.attempts.len()
     }
 
+    /// How many steps fell to the catch-all kind because their producer assigned none (review,
+    /// minor).
+    ///
+    /// Exposed rather than folded into the kind line, because the catch-all **is** one of the
+    /// domain's own kinds: this number is the share of that kind's `taken` count that is an artefact
+    /// of a step carrying no kind, and a reader who cannot see it cannot tell an option genuinely
+    /// chosen from a step that was never labelled.
+    #[must_use]
+    pub fn missing_kind_steps(&self) -> u64 {
+        self.missing_kind_steps
+    }
+
+    /// Which kind the catch-all counts as, so a caller can name the kind this counter inflates.
+    #[must_use]
+    pub fn missing_kind(&self) -> &str {
+        &self.missing_kind
+    }
+
+    /// How many attempts were refused the record because the task named no acceptance criteria
+    /// (review 3).
+    ///
+    /// Counted because a refusal is otherwise invisible: the block correctly omits it, so a reader
+    /// cannot tell "no attempt on this task names nothing" from "the producer never ran".
+    #[must_use]
+    pub fn attempts_not_fed(&self) -> u64 {
+        self.attempts_not_fed
+    }
+
+    /// Add one attempt, or count the refusal — the only path a Jack producer should use.
+    ///
+    /// [`done_or_continue_attempt`] answers `None` for a task that names no criteria, and the caller
+    /// that merely skips it makes the refusal unobservable. This does the skip **and** records that
+    /// it happened, so [`Self::attempts_not_fed`] is the count beside a record that looks complete.
+    ///
+    /// Returns whether an attempt was added.
+    pub fn add_attempt_or_note_refusal(
+        &mut self,
+        lines: &[ChoiceLine],
+        memories_held: &[Lesson],
+        outcome: Outcome,
+        moves: u64,
+        set_number: u64,
+    ) -> bool {
+        match done_or_continue_attempt(lines, memories_held, outcome, moves, set_number) {
+            Some(attempt) => {
+                self.add_attempt(attempt);
+                true
+            }
+            None => {
+                self.attempts_not_fed = self.attempts_not_fed.saturating_add(1);
+                false
+            }
+        }
+    }
+
     /// The record as the journal-shaped value a test pins, mirroring `track_record.json` section 2.
     ///
     /// `gen` is the recorded word for the set number in use, kept because the fixture spells it
@@ -706,11 +2791,26 @@ impl TrackRecord {
                 })
             })
             .collect();
-        json!({
+        let mut value = json!({
             "kinds": kinds,
             "lessons": lessons,
             "attempts": attempts,
-        })
+        });
+        // Both counters are exposed BESIDE the record — the missing-kind count (review, minor) and
+        // the attempts refused because their task named no criteria (review 3) — and each is written
+        // only when non-zero, so the recorded fixtures keep comparing equal key for key.
+        if let Some(object) = value.as_object_mut() {
+            let counts = [
+                ("missing_kind_steps", self.missing_kind_steps),
+                ("attempts_not_fed", self.attempts_not_fed),
+            ];
+            for (key, count) in counts {
+                if count > 0 {
+                    object.insert(key.to_string(), json!(count));
+                }
+            }
+        }
+        value
     }
 
     /// Render the block the rewrite message carries, per `wording`.
@@ -729,8 +2829,12 @@ impl TrackRecord {
         ));
         out.push('\n');
 
+        // Merge condition: a count for EVERY ending in `DONE_OR_CONTINUE_ENDINGS`, so the counts
+        // sum to the number of tasks and no ending is invisible in the block.
         let n_goal = self.ended_with(Outcome::Completed);
-        let n_no_option = self.ended_with(Outcome::Stuck);
+        let n_stalled = self.ended_with(Outcome::StalledOut);
+        let n_unproven = self.ended_with(Outcome::StoppedUnproven);
+        let n_no_progress = self.ended_with(Outcome::Stuck);
         let n_budget = self.ended_with(Outcome::OutOfBudget);
         let shown = wording.ends_shown.min(self.attempts.len());
         let ends = self
@@ -744,7 +2848,14 @@ impl TrackRecord {
             &wording.line_2,
             &[
                 ("n_goal", n_goal.to_string()),
-                ("n_no_option", n_no_option.to_string()),
+                ("n_stalled", n_stalled.to_string()),
+                ("n_unproven", n_unproven.to_string()),
+                ("n_no_progress", n_no_progress.to_string()),
+                // `n_no_option` is the maze wording's name for the same count (`got stuck`). Both
+                // spellings are supplied because `render` is one function for both domains and
+                // [`fill`] leaves an unknown placeholder as a literal brace — dropping this one
+                // would put `{n_no_option}` in the maze block the vendored fixture pins.
+                ("n_no_option", n_no_progress.to_string()),
                 ("n_budget", n_budget.to_string()),
                 ("ends", ends),
             ],
@@ -980,6 +3091,28 @@ pub fn maze_phase_budget(adopted_so_far: u32, kind: RunKind) -> PhaseBudget {
         adopted_so_far,
         kind,
         tie_rule: MAZE_TIE_RULE,
+        cost: CostTieBreak::CompletedOnly,
+    }
+}
+
+/// A done-or-continue phase's adoption budget: this domain's tie rule and its cost rule, so the two
+/// parameters review 1a and 5 added actually reach [`consider_adoption`].
+///
+/// A producer rather than two restatements at the call site, for the same reason
+/// [`maze_phase_budget`] is: the domain owns these values, and a driver that spelled them itself
+/// could drift from the constant without any test noticing.
+#[must_use]
+pub fn done_or_continue_phase_budget(adopted_so_far: u32, kind: RunKind) -> PhaseBudget {
+    PhaseBudget {
+        adoptions: Adoptions::Unlimited,
+        adopted_so_far,
+        kind,
+        tie_rule: DONE_OR_CONTINUE_TIE_RULE,
+        // Review 1a: inside the SAME ending, the attempt that spent less budget is the better one.
+        // Without this "never stop, burn the allowance" is never ranked below stopping.
+        cost: CostTieBreak::SameEnding {
+            margin_percent: DONE_OR_CONTINUE_COST_MARGIN_PERCENT,
+        },
     }
 }
 
@@ -1428,8 +3561,51 @@ pub fn proposals_in_selection_order(
 /// candidate a tie favours is now [`TieRule`]'s to say, so this comparator stays pure and is left
 /// unmodified by any rule; only a `Completed` pair is ordered by steps, so two failures of the same
 /// kind are `Equal` whatever their step counts.
-#[must_use]
 pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> Ordering {
+    attempt_order_under(a, b, rank, CostTieBreak::CompletedOnly)
+}
+
+/// Whether the **cost** (the attempt's step count) breaks a tie inside a class, and in which
+/// classes (review point 1a).
+///
+/// A domain parameter rather than a constant, because the two domains measure the same number for
+/// different things. The maze's recorded rule is [`Self::CompletedOnly`]: it ranks
+/// `completed (fewer steps better) > out of budget > stuck`, and the parenthesised part belongs to
+/// `completed` alone, because a cheaper `stuck` maze run did not do better — it gave up sooner. The
+/// done-or-continue domain measures **budget spent**, where a cheaper attempt inside the SAME ending
+/// did better: it reached that ending having cost the run less. That is the term review 1a requires,
+/// and without it "never stop, burn the whole allowance" is never ranked below stopping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CostTieBreak {
+    /// Steps decide only between two `completed` attempts — the maze's recorded rule, and the
+    /// default, so no existing domain changes behaviour.
+    #[default]
+    CompletedOnly,
+    /// Steps decide between two attempts that ended the SAME way, with a **noise margin** (review
+    /// 1a-i). `margin_percent` is a share of the incumbent's cost: the cheaper attempt wins only
+    /// when it is cheaper by MORE than that share, and inside the margin the pair is a tie that
+    /// [`TieRule`] decides. Without the margin a tie needs an exactly-equal pair, which a Jack
+    /// replay almost never produces — so the strict tie rule would never be consulted and a
+    /// candidate failing one step sooner would count as "better" and go live. That is the churn
+    /// again through the other door.
+    SameEnding {
+        /// How much cheaper (as a percentage of the incumbent's cost) a candidate must be before
+        /// the cost term calls it better. Inside this band the pair is a tie.
+        margin_percent: u32,
+    },
+}
+
+/// [`attempt_order`] with the domain's cost rule supplied explicitly.
+///
+/// [`attempt_order`] is this function under [`CostTieBreak::CompletedOnly`], so the maze's recorded
+/// rule is unchanged and any caller that does not know about the setting keeps its old behaviour.
+#[must_use]
+pub fn attempt_order_under(
+    a: (Outcome, u32),
+    b: (Outcome, u32),
+    rank: &[Outcome],
+    cost: CostTieBreak,
+) -> Ordering {
     let class = |outcome: Outcome| {
         rank.iter()
             .position(|candidate| *candidate == outcome)
@@ -1441,14 +3617,30 @@ pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> 
     if by_class != Ordering::Equal {
         return by_class;
     }
-    // Same class. Steps decide **only** among completed attempts (see the note above); every other
-    // class is a tie, and a tie adopts the **candidate** — the rewritten set goes live unless its
-    // trial is strictly worse (§9.5: `adopted = new_rank >= old_rank`).
-    if a.0 == Outcome::Completed && b.0 == Outcome::Completed {
-        // Fewer steps is better, so reversed again.
-        return b.1.cmp(&a.1);
+    // Same class, so the cost may or may not decide (see [`CostTieBreak`]). Fewer steps is better,
+    // so the comparison is reversed again.
+    match cost {
+        // The maze's recorded rule: steps decide between two `completed` attempts and nowhere else.
+        CostTieBreak::CompletedOnly if a.0 != Outcome::Completed => Ordering::Equal,
+        CostTieBreak::CompletedOnly => b.1.cmp(&a.1),
+        // Review 1a-i: the margin makes this a decision about a REAL difference rather than about
+        // one step. Inside the band the pair is [`Ordering::Equal`], so the domain's [`TieRule`]
+        // decides — which is the whole point of having a tie rule. The band is measured against the
+        // DEARER of the two, so the comparison stays antisymmetric (swapping the arguments cannot
+        // turn a tie into a win) and the incumbent sets the scale, since it is the dearer side in
+        // every case a candidate could win.
+        CostTieBreak::SameEnding { margin_percent } => {
+            let dearer = a.1.max(b.1);
+            let cheaper = a.1.min(b.1);
+            let gap = u64::from(dearer - cheaper) * 100;
+            let band = u64::from(margin_percent) * u64::from(dearer);
+            if gap <= band {
+                Ordering::Equal
+            } else {
+                b.1.cmp(&a.1)
+            }
+        }
     }
-    Ordering::Equal
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5103,6 +7295,14 @@ pub struct ChoiceLine {
     /// only steps renders steps, and calling that a token cost would overstate what was measured.
     /// A string for the same reason `result` is one: the unit is the domain's.
     pub cost: Option<String>,
+    /// Whether the **task named any acceptance criteria**, as a fact the **producer** sets (review
+    /// 3).
+    ///
+    /// Set from the producer's own knowledge of the task, never inferred by parsing [`Self::state`]
+    /// back: a task that names nothing is a fact the producer holds, and a rendered string is a
+    /// derived, re-parsable, silently-failing copy of it. `None` means the producer did not say, and
+    /// the field is then treated as "no fact" rather than as either answer.
+    pub names_criteria: Option<bool>,
 }
 
 impl ChoiceLine {
@@ -5152,7 +7352,17 @@ impl ChoiceLine {
             outcome: None,
             result: None,
             cost: None,
+            // Review 3: the journal records no such fact, so the producer that holds the `Choice`
+            // sets it through `with_names_criteria`. Silence is not the claim "names nothing".
+            names_criteria: None,
         }
+    }
+
+    /// Attach the producer's fact about whether the task named acceptance criteria (review 3).
+    #[must_use]
+    pub fn with_names_criteria(mut self, names: bool) -> Self {
+        self.names_criteria = Some(names);
+        self
     }
 
     /// Attach what happened after this pick.
@@ -5694,6 +7904,7 @@ fn outcome_phrase(outcome: Outcome) -> &'static str {
         Outcome::Completed => "successfully",
         Outcome::OutOfBudget => "out of budget",
         Outcome::StalledOut => "stalled out",
+        Outcome::StoppedUnproven => "with criteria still unproven",
         Outcome::Stuck => "stuck",
     }
 }
@@ -5979,6 +8190,9 @@ fn maze_outcome_phrase(outcome: Outcome) -> &'static str {
         Outcome::OutOfBudget => "did NOT reach the goal (ran out of moves)",
         Outcome::Stuck => "did NOT reach the goal: you ended up stuck with no exit that works",
         Outcome::StalledOut => "did NOT reach the goal (the attempt was stopped short)",
+        // Merge condition: the maze had no such ending, so this phrase is Jack's own rather than a
+        // recorded one it never had — the same treatment `stalled-out` already gets above.
+        Outcome::StoppedUnproven => "did NOT reach the goal (stopped with criteria still unproven)",
     }
 }
 
@@ -6108,6 +8322,10 @@ pub struct PhaseBudget {
     pub kind: RunKind,
     /// What an `Equal` trial does. Default [`TieRule::Candidate`] — see that type.
     pub tie_rule: TieRule,
+    /// Whether the attempt's **cost** breaks a tie inside an ending, and in which endings (review
+    /// point 1a). Default [`CostTieBreak::CompletedOnly`], which is the maze's recorded rule, so no
+    /// existing domain changes behaviour.
+    pub cost: CostTieBreak,
 }
 
 impl PhaseBudget {
@@ -6119,6 +8337,7 @@ impl PhaseBudget {
             adopted_so_far: 0,
             kind: RunKind::Training,
             tie_rule: TieRule::Candidate,
+            cost: CostTieBreak::CompletedOnly,
         }
     }
 }
@@ -6219,7 +8438,7 @@ pub fn consider_adoption(
     // other candidate, so a first set that does WORSE than the lesson-less attempt is refused. Only
     // the recorded reason differs, so a reader can tell "went live with nothing to beat" from "beat
     // the previous set".
-    let verdict = attempt_order(candidate, trial.incumbent, rank);
+    let verdict = attempt_order_under(candidate, trial.incumbent, rank, budget.cost);
     let reason = match (verdict, trial.cold_start) {
         (Ordering::Less, _) => AdoptionReason::StrictlyWorse,
         // The tie is the ONE place the setting is read. `attempt_order` stays a pure comparator: it
@@ -8515,6 +10734,7 @@ mod tests {
             adopted_so_far: 1,
             kind: RunKind::Training,
             tie_rule: TieRule::Candidate,
+            cost: CostTieBreak::CompletedOnly,
         };
         let decision = consider_adoption(trial, &domain.outcome_rank, budget);
         assert!(!decision.adopted, "the cap is spent");
@@ -10881,6 +13101,7 @@ mod tests {
             adopted_so_far: 0,
             kind: RunKind::Evaluation,
             tie_rule: TieRule::Candidate,
+            cost: CostTieBreak::CompletedOnly,
         };
         let trial = TrialRun::paired((Outcome::Completed, 10), (Outcome::Completed, 2));
         let decision = consider_adoption(trial, &domain.outcome_rank, budget);
@@ -10914,6 +13135,7 @@ mod tests {
             adopted_so_far: 2,
             kind: RunKind::Training,
             tie_rule: TieRule::Candidate,
+            cost: CostTieBreak::CompletedOnly,
         };
         assert!(
             consider_adoption(trial, &domain.outcome_rank, under).adopted,
@@ -10924,6 +13146,7 @@ mod tests {
             adopted_so_far: 3,
             kind: RunKind::Training,
             tie_rule: TieRule::Candidate,
+            cost: CostTieBreak::CompletedOnly,
         };
         let decision = consider_adoption(trial, &domain.outcome_rank, spent);
         assert_eq!(decision.reason, AdoptionReason::CapReached);
@@ -11078,6 +13301,7 @@ mod tests {
                 outcome: None,
                 result: None,
                 cost: None,
+                names_criteria: Some(true),
             })
             .collect::<Vec<_>>();
         let input = RewriteInput::new(
@@ -11125,6 +13349,7 @@ mod tests {
             outcome: Some(Outcome::Stuck),
             result: Some("the gate was still red".into()),
             cost: Some("1200 prompt tokens".into()),
+            names_criteria: Some(true),
         };
         let input = RewriteInput::new(
             vec![line],
@@ -11188,6 +13413,7 @@ mod tests {
             outcome: Some(Outcome::Stuck),
             result: Some("nothing else was startable".into()),
             cost: Some("40 prompt tokens".into()),
+            names_criteria: Some(true),
         };
         assert!(line.forced_step(), "the producer set this step forced");
         let input = RewriteInput::new(
@@ -11242,6 +13468,7 @@ mod tests {
             outcome: Some(Outcome::Completed),
             result: Some("the gate went green".into()),
             cost: Some("12 steps".into()),
+            names_criteria: Some(true),
         };
         assert!(
             line.forced_step(),
@@ -11289,6 +13516,7 @@ mod tests {
             outcome: Some(Outcome::Completed),
             result: Some("the gate went green".into()),
             cost: Some("3 steps".into()),
+            names_criteria: Some(true),
         };
         assert_eq!(
             line.picked_label_text(),
@@ -11330,6 +13558,7 @@ mod tests {
             outcome: None,
             result: None,
             cost: None,
+            names_criteria: Some(true),
         };
         let input = RewriteInput::new(
             vec![line],
@@ -11960,6 +14189,9 @@ mod tests {
                         .as_str()
                         .map(std::string::ToString::to_string),
                     cost: step["moves_spent"].as_u64().map(|moves| moves.to_string()),
+                    // Review 3: the vendored step records carry no criteria fact; the producer that
+                    // holds the task's criteria sets it, and silence here is not "names nothing".
+                    names_criteria: None,
                 }
             })
             .collect();
