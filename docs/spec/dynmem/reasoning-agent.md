@@ -178,7 +178,7 @@ alternative genuinely differ, and hard-coding either one silently changes the ot
 | `kinds` | `unexplored / one-way / beacon / goal` | **the members**: `retry / narrow / change-approach / stop`, … (§3.2) | the maze cannot run without special-casing; v1's members collapse into one kind and no lesson can tell them apart (M2) |
 | `prompts` | maze wording, verbatim | Jack wording, same structure | the reproduction stops being faithful to the frozen run |
 | `match_text` | `"an option leads " + <what is sensed>` | the code-known **situation** (§7.5) | lessons can only be unconditional (M3) |
-| `outcome_rank` | completed > out of budget > stuck | completed > stalled-out > stopped-unproven > stuck > out of budget | adoption compares on the wrong axis |
+| `outcome_rank` | completed > out of budget > stuck | completed > stopped-unproven > stalled-out > stuck > out of budget (the `done-or-continue` order) | adoption compares on the wrong axis |
 | `bounds` | **unlimited** choices, no latency budget | capped (§8) | capping the maze makes the reproduction exceed the reference's own choice count (M5) |
 | `completing_kind` | `goal` (the exit tile) | **None** for done-or-continue (S1) | "declare done" becomes exempt from AVOID and blocks the most valuable lesson |
 | `decides` | the short decision call | the short decision call | handing directives to a free-form call is the "paste into the prompt" variant that lost (M8) |
@@ -1028,17 +1028,28 @@ template, so a new domain cannot introduce a hint without failing the test.
 
 A rewritten set is a **candidate generation**, tried on the **same task with the same budget**. Rank comes
 from the **domain's `outcome_rank`** (§2.4) — the maze's is
-**completed (fewer steps better) > out of budget > stuck**; the Jack domains' is **completed >
-stalled-out > stopped-unproven > stuck > out of budget**. Two tiers are Jack's own: `stalled-out`
-(`ChildBound`/`MaxTurns` — a wall, but not a stuck one) and `stopped-unproven` (the refusal limit
-accepting an unproven end of turn — a chosen stop, not a spent allowance). Only then does the pointer
-move (§6.3).
+**completed (fewer steps better) > out of budget > stuck**; **`done-or-continue`'s** is **completed >
+stopped-unproven > stalled-out > stuck > out of budget**. Two tiers are Jack's own, and the order between
+them is the point: `stopped-unproven` (the refusal limit accepting an unproven end of turn — a **chosen
+stop**, not a spent allowance) ranks **above** `stalled-out` (`ChildBound`/`MaxTurns` — a **wall**, but
+not a stuck one), because a chosen stop must rank above any ending the run can reach merely by refusing to
+stop, and `stalled-out` contains the turn cap. (Note that `stalled-out` is only reachable by never stopping
+when `--max-turns` was set: with the default flags there is no turn cap, so such a run burns the
+`--timeout` clock ceiling and ends `out-of-budget`. Both walls are therefore below the chosen stop.) Only
+then does the pointer move (§6.3).
 
-Two failures of the same kind are **equal whatever their step counts** — steps order attempts only inside
-`completed`, where finishing later is worse. A refusal always means the same thing: the pointer does not
-move, the refused set keeps its number and stays stored (never recalled), and the next candidate takes
-the **next** number. A refused candidate therefore does **not** make a scope warm: the next attempt is
-still a cold start.
+The **20 percent noise margin is `done-or-continue`'s**, not a property of "the Jack domains" in general.
+That domain declares `CostTieBreak::SameEnding { margin_percent: 20 }` (`done_or_continue_phase_budget`,
+`reasoning.rs`), so inside the same ending a cheaper attempt is the better one — but only when it is cheaper
+by more than 20% of the dearer attempt's cost. Inside that band the pair is a **tie**, and the domain's tie
+rule decides; the margin exists because a Jack replay is noisy, and without it the cost term would adopt a
+candidate that merely failed a step sooner. The **maze** declares `CostTieBreak::CompletedOnly` instead:
+there, two failures of the same kind are equal whatever their step counts, and steps order attempts only
+inside `completed`, where finishing later is worse. Under either rule a **class** difference is settled by
+the rank before cost is consulted at all, so the margin can never lift one ending above another. A refusal
+always means the same thing: the pointer does not move, the refused set keeps its number and stays stored
+(never recalled), and the next candidate takes the **next** number. A refused candidate therefore does
+**not** make a scope warm: the next attempt is still a cold start.
 
 **A tie repeats a setting, not a constant.** Three rules exist, as values rather than edits to the
 comparator. **Two of them have been RUN** by the research track and one never has:
@@ -1236,8 +1247,12 @@ domain: a faithful maze driver, and a real Jack domain that feeds the loop.
 
 1. **Lessons are general, not specific to the exact case** — a lesson that only helps on the task that
    produced it has been memorised, not learned.
-2. **Lessons are revised until they fit the world** — the rewrite runs after every attempt, so a set is a
-   generation under test rather than a record of one experience.
+2. **Lessons are revised until they fit the world** — the rewrite is skipped after a clean solve within
+   1.5× the known route when a live set exists, and runs after every attempt only when no live set
+   exists; so a set is a generation under test rather than a record of one experience. (`TriggerPolicy`,
+   `reasoning.rs`: the tested policy fires on a failure, on a **wasteful** success — more than 1.5× the
+   route now known — or on **any** attempt while holding no lessons, and skips only a clean success with
+   lessons held.)
 
 Two further tests are the same requirement seen from the mechanism's side: nothing task-specific anywhere
 in the mechanism, and the maze is only a quick check — the real proof is on Jack tasks (§12.5).
@@ -1477,7 +1492,7 @@ not is a value in its `DomainSpec` (§2.4):
 | `kinds` | `unexplored / one-way / beacon / goal` | the alternative set's members (§3.2) |
 | `prompts` | the maze wording **verbatim** | the Jack wording (§9) |
 | `match_text` | `"an option leads " + <what is sensed>` | the situation, target dropped (§7.5) |
-| `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > stalled-out > stopped-unproven > stuck > out of budget |
+| `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > stopped-unproven > stalled-out > stuck > out of budget (`done-or-continue`) |
 | `bounds.choices` | **Unlimited** | every eligible choice |
 | `bounds.latency` | **None** | 2 000 ms per choice |
 | rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |
