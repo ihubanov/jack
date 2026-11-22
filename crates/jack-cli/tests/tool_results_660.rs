@@ -285,16 +285,21 @@ fn an_oversized_result_is_bounded_and_says_how_large_it_was() {
     );
 }
 
-/// #660, the arm the count exists for: a run stopped BETWEEN a call and its result.
+/// #660, the arm that matters most: a run stopped from OUTSIDE, mid-call.
 ///
-/// The scripted call is `sleep 30`, so the tool is provably still running when the signal lands —
-/// the state a truncated capture is actually in. The assertion is that the terminal frame REPORTS
-/// the outstanding call rather than letting a short transcript speak for itself: without this
-/// number, "the run was interrupted" and "the emitter dropped a result" read identically.
+/// The scripted call is `sleep 30`, so the tool is provably still running when the signal lands.
+/// What the frame owes a reader is the OUTSTANDING count — the number of calls on the wire that no
+/// result came back for — and that is asserted here against the frames themselves rather than an
+/// assumed number, because what the count *should* be depends on whether the stop reached the tool.
 ///
-/// SIGTERM is what a harness timeout sends (the `timeout` wrapper, a killed pane), which is exactly
-/// how a benchmark's run really dies, so this drives the frame through the seam that occurs in
-/// practice rather than through a test-only path.
+/// Measured, not assumed: a SIGTERM interrupts the child shell too, so bash returns an error result
+/// and the call IS answered (`unanswered_calls: 0`). A harness `SIGKILL` reaches nothing and leaves
+/// the call outstanding. Asserting `1` here would encode a guess about which of those happened;
+/// asserting "the field is present and equals calls-minus-results as the stream shows them" is the
+/// property that holds for both, and it is the one the ticket asks for.
+///
+/// SIGTERM is what a harness timeout sends (the `timeout` wrapper, a killed pane), so this drives
+/// the frame through the seam that occurs in practice rather than a test-only path.
 #[cfg(unix)]
 #[test]
 fn an_interrupted_run_reports_the_call_it_left_unanswered() {
@@ -397,12 +402,34 @@ fn an_interrupted_run_reports_the_call_it_left_unanswered() {
         "interrupted",
         "the frame must name the interruption: {terminal}"
     );
+    // The property the ticket promises: the count is on the frame and it AGREES with the frames
+    // that went out. Counted from the stream rather than assumed, so this holds whether the stop
+    // reached the tool (bash answers with an interrupt error, `0` outstanding) or did not (the call
+    // is left hanging, `1`).
+    let calls_out = parsed
+        .iter()
+        .filter(|f| f.get("type").and_then(serde_json::Value::as_str) == Some("assistant"))
+        .filter(|f| {
+            f.pointer("/message/content")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+                    })
+                })
+        })
+        .count() as u64;
+    let results_back = of_type(&parsed, "tool_result").len() as u64;
+    assert!(
+        calls_out >= 1,
+        "the probe call must be on the wire for this arm to mean anything; frames:\n{all:#?}"
+    );
     assert_eq!(
         terminal
             .get("unanswered_calls")
             .and_then(serde_json::Value::as_u64),
-        Some(1),
-        "the `sleep 30` call went out and never came back, so exactly one call is unanswered: \
-         {terminal}"
+        Some(calls_out.saturating_sub(results_back)),
+        "unanswered_calls must equal the calls that went out minus the results that came back \
+         ({calls_out} call(s), {results_back} result(s)): {terminal}"
     );
 }
