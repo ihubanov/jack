@@ -1,0 +1,489 @@
+{
+  "about": "Vendored slice of the research track's per-unit adoption record for the reference configuration (track_record.json, section 5, `per_training_maze_reference`). Three held-out units of twelve training mazes each, replayed by `the_adoption_record_replays_every_decision`: every written rewrite is a trial whose adoption this implementation must reach independently from the intended rank order, so a change that moves the direction of a tie or a refusal fails here.",
+  "provenance": {
+    "source": "research track, track_record.json section 5_adoption.per_training_maze_reference",
+    "rewriter": "new rewriter (the rule CandidateOnColdStart describes)",
+    "normalised": "the source's outcome words goal/budget/no_option are rendered as this repository's completed/out-of-budget/stuck; unit identifiers, seeds and the swapped/normal arm labels are dropped, and maze ordinals are kept as event numbers",
+    "rank": [
+      "completed",
+      "out-of-budget",
+      "stuck"
+    ],
+    "rank_note": "fewer steps is better WITHIN completed only; two failures of the same kind are equal whatever their step counts"
+  },
+  "units": [
+    {
+      "name": "unit-alpha",
+      "events": [
+        {
+          "event": 1,
+          "attempt": {
+            "outcome": "stuck",
+            "steps": 61
+          },
+          "live_set_before": 0,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "stuck",
+            "steps": 220
+          },
+          "candidate_set": 1,
+          "compare": "=",
+          "adopted": true,
+          "live_set_after": 1
+        },
+        {
+          "event": 2,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 62
+          },
+          "live_set_before": 1,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 1
+        },
+        {
+          "event": 3,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 66
+          },
+          "live_set_before": 1,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 1
+        },
+        {
+          "event": 4,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 148
+          },
+          "live_set_before": 1,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 112
+          },
+          "candidate_set": 2,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 2
+        },
+        {
+          "event": 5,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 75
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 6,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 82
+          },
+          "live_set_before": 2,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 82
+          },
+          "candidate_set": 3,
+          "compare": "=",
+          "adopted": false,
+          "live_set_after": 2
+        },
+        {
+          "event": 7,
+          "attempt": {
+            "outcome": "out-of-budget",
+            "steps": 153
+          },
+          "live_set_before": 2,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 143
+          },
+          "candidate_set": 4,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 4
+        },
+        {
+          "event": 8,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 64
+          },
+          "live_set_before": 4,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 4
+        },
+        {
+          "event": 9,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 161
+          },
+          "live_set_before": 4,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 263
+          },
+          "candidate_set": 5,
+          "compare": "<",
+          "adopted": false,
+          "live_set_after": 4
+        },
+        {
+          "event": 10,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 155
+          },
+          "live_set_before": 4,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 147
+          },
+          "candidate_set": 6,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 6
+        },
+        {
+          "event": 11,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 121
+          },
+          "live_set_before": 6,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 129
+          },
+          "candidate_set": 7,
+          "compare": "<",
+          "adopted": false,
+          "live_set_after": 6
+        },
+        {
+          "event": 12,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 176
+          },
+          "live_set_before": 6,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 178
+          },
+          "candidate_set": 8,
+          "compare": "<",
+          "adopted": false,
+          "live_set_after": 6
+        }
+      ]
+    },
+    {
+      "name": "unit-beta",
+      "events": [
+        {
+          "event": 1,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 173
+          },
+          "live_set_before": 0,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "out-of-budget",
+            "steps": 303
+          },
+          "candidate_set": 1,
+          "compare": "<",
+          "adopted": false,
+          "live_set_after": 0
+        },
+        {
+          "event": 2,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 20
+          },
+          "live_set_before": 0,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 20
+          },
+          "candidate_set": 2,
+          "compare": "=",
+          "adopted": true,
+          "live_set_after": 2
+        },
+        {
+          "event": 3,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 105
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 4,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 68
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 5,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 75
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 6,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 158
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 7,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 123
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 8,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 60
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 9,
+          "attempt": {
+            "outcome": "stuck",
+            "steps": 81
+          },
+          "live_set_before": 2,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "stuck",
+            "steps": 113
+          },
+          "candidate_set": 3,
+          "compare": "=",
+          "adopted": false,
+          "live_set_after": 2
+        },
+        {
+          "event": 10,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 36
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 11,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 80
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 12,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 49
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        }
+      ]
+    },
+    {
+      "name": "unit-gamma",
+      "events": [
+        {
+          "event": 1,
+          "attempt": {
+            "outcome": "stuck",
+            "steps": 73
+          },
+          "live_set_before": 0,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 139
+          },
+          "candidate_set": 1,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 1
+        },
+        {
+          "event": 2,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 62
+          },
+          "live_set_before": 1,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 1
+        },
+        {
+          "event": 3,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 66
+          },
+          "live_set_before": 1,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 1
+        },
+        {
+          "event": 4,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 176
+          },
+          "live_set_before": 1,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 110
+          },
+          "candidate_set": 2,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 2
+        },
+        {
+          "event": 5,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 73
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 6,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 32
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 7,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 57
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 8,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 52
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 9,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 109
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 10,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 97
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 11,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 69
+          },
+          "live_set_before": 2,
+          "rewrite": "skipped-clean-solve",
+          "live_set_after": 2
+        },
+        {
+          "event": 12,
+          "attempt": {
+            "outcome": "completed",
+            "steps": 136
+          },
+          "live_set_before": 2,
+          "rewrite": "written",
+          "trial": {
+            "outcome": "completed",
+            "steps": 126
+          },
+          "candidate_set": 3,
+          "compare": ">",
+          "adopted": true,
+          "live_set_after": 3
+        }
+      ]
+    }
+  ]
+}
