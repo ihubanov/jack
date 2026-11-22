@@ -104,12 +104,18 @@ Exit codes, and the verdict line to quote:
 
 | exit | verdict line | meaning |
 |---|---|---|
-| 0 | `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40.` | the reproducibility check passes; a slice changed nothing visible |
-| 1 | `CAPTURE DIFF: DIFFERENT — N of 4 step(s) differ: [...]` | rows moved; for a look-and-feel slice this is the deliverable, for the determinism check it is a failure |
+| 0 | `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40.` | the only passing outcome: the operand and the job's capture agree |
+| 1 | `CAPTURE DIFF: DIFFERENT — N of 4 step(s) differ: [...]` | rows moved. **A FAILURE** (#662), for the determinism check and the slice alike |
 | 2 | none (stderr) | incomparable: no manifest, missing step, or a window/script mismatch — never a pass |
 
-The verdict words name the fact, not a judgement: IDENTICAL is what the reproducibility
-precondition requires; DIFFERENT is what a #295 slice is expected to produce.
+The verdict words name the fact, not the judgement a caller draws from it. IDENTICAL is what the
+reproducibility precondition requires. DIFFERENT was, until #662, "what a #295 slice is expected
+to produce" and exit 1 was greenlit; that is no longer true — the CI slice step fails on it.
+
+**When a legitimate render change turns the slice step red, the remedy is to re-record the
+operand by script** from that job's own artifact, exactly as `003-main-g2eecdcb7/` was made —
+never to widen the comparison, edit a grid by hand, or skip the step. The recipe is in the header
+of `conformance/tools/tui_parity_slice_check.sh`.
 
 ## Preconditions (inherited unchanged from the 120×40 gate)
 

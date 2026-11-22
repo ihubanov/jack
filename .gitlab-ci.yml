@@ -2622,6 +2622,7 @@ tui-parity:
         - "crates/jack-core/**/*"
         - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
+        - "conformance/tools/tui_parity_slice_check.sh"
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/tui_parity_tool_result_script.txt"
         - "conformance/tools/tui_parity_tool_fold_script.txt"
@@ -2757,30 +2758,46 @@ tui-parity:
       rc,why=g.check_speaker_colour(a);
       assert rc, "SPEAKER COLOUR: " + why;
       print("SPEAKER COLOUR OK: user band + both accents present, speakers disjoint across", len(a), "painted row(s)")'
-    # The slice before/after. Exit 0 (identical) and 1 (the slice changed the render) are BOTH
-    # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
-    # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
-    # manifest/step or a window mismatch) is a harness defect and is the only red.
+    # The slice before/after, STRICT (#662). Exit 0 (identical) is the only pass; a DIFFERENT
+    # now FAILS this job instead of being reported and greenlit.
     #
-    # rc alone cannot carry that contract. The comparability guards call `sys.exit(str)`, which
-    # is status 1 — the SAME status as DIFFERENT — and they exit before `run_capture_diff` prints
-    # its verdict, so a refusal emits no `CAPTURE DIFF:` line at all. Reading rc alone would call
-    # that refusal "the slice moved" and green it. The printed verdict is the only discriminator,
-    # so require it explicitly (the reproducibility step above already grep-asserts its own).
+    # Why the tolerance went: it was "for a look-and-feel slice, DIFFERENT is the deliverable",
+    # and with a STALE operand (`002-` carried a row the harness stopped painting in `a31ae1e44`)
+    # the arm read DIFFERENT on EVERY run. A step that cannot distinguish "the render moved" from
+    # "my baseline is old" is the green-pipeline-that-never-ran-the-check shape: it spent a build
+    # per TUI MR and could never red anything. `003-` fixed the operand; this fixes the contract.
+    #
+    # Two steps, in this order, because a strict check that has only ever been seen GREEN is not
+    # evidence: the NEGATIVE control perturbs one row of a copy of the after-side and requires the
+    # same code path to report DIFFERENT, so a vacuous comparison reds here instead of passing.
+    #
+    # Comparator and control live in `conformance/tools/tui_parity_slice_check.sh` (one code path
+    # for both, and testable outside CI). Its header states the lane's remedy when a legitimate
+    # render change turns this red: RE-RECORD THE OPERAND BY SCRIPT from this job's artifact, as
+    # `003-` was — never widen the comparison, edit a grid, or skip the step.
+    #
+    # rc alone cannot carry the contract. The gate's comparability guards exit 2 via `refuse()`
+    # and its argument guards exit 1 via `sys.exit(<str>)`, BOTH before `run_capture_diff` prints
+    # anything — so a refusal shares status 1 with a genuine DIFFERENT while emitting no verdict
+    # line. The printed `CAPTURE DIFF:` line is the discriminator; the script checks both.
     - >-
       bash -c 'set +e;
-      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
-      --diff "$(ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1)"
-      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture" >/tmp/slice-diff.txt 2>&1;
+      before="$(ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1)";
+      after="$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture";
+      echo "SLICE CAPTURE DIFF: operand $before vs this job'"'"'s $after";
+      bash conformance/tools/tui_parity_slice_check.sh --negative-control "$before" "$after";
       rc=$?;
-      cat /tmp/slice-diff.txt;
-      echo "SLICE CAPTURE DIFF rc=$rc (0 identical, 1 slice changed the render, 2 incomparable)";
-      if [ "$rc" -eq 2 ]; then exit 2; fi;
-      if ! grep -qE "CAPTURE DIFF: (IDENTICAL|DIFFERENT)" /tmp/slice-diff.txt; then
-        echo "SLICE CAPTURE DIFF: no CAPTURE DIFF verdict line — incomparable capture, harness defect";
+      if [ "$rc" -ne 0 ]; then
+        echo "SLICE NEGATIVE CONTROL: FAILED (rc=$rc) — the strict comparison cannot be trusted";
         exit 2;
       fi;
-      exit 0'
+      bash conformance/tools/tui_parity_slice_check.sh "$before" "$after";
+      rc=$?;
+      echo "SLICE CAPTURE DIFF rc=$rc (0 identical and passing, 1 render moved, 2 incomparable)";
+      if [ "$rc" -ne 0 ]; then
+        echo "SLICE CAPTURE DIFF: FAILED — see the remedy in conformance/tools/tui_parity_slice_check.sh";
+      fi;
+      exit "$rc"'
     # --- #295/U6: the TOOL-RESULT capture. A second script, because neither capture above can
     # witness U6: the 120x40 oracle and the 160x40 greeting chain both render a turn with no tool
     # call. Same binary, same PTY driver, one build. `--mock-tool Read` is what makes the mock
