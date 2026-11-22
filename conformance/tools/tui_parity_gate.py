@@ -141,6 +141,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 DEFAULT_COLS, DEFAULT_ROWS = 120, 40   # the parity oracle's window; `--cols/--rows` override it
 DEFAULT_SETTLE = 0.6      # seconds of QUIET (no new bytes) that counts as settled
