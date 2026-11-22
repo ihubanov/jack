@@ -218,10 +218,11 @@ def build_timeline(debug):
     doc's; the anchor is whichever of turn-start / request-final_user / tool-call / planner line
     came last, so a latency never spans more than one step.
     """
-    if not debug:
-        return [], {}
-    t0 = debug[0]["ts"]
-    rows, turn, anchor = [], 0, None
+    # The stats dict is built BEFORE the no-debug early return, and returned WITH it. Returning a
+    # bare `{}` made every downstream `stats[...]` read a KeyError, so a trial directory holding a
+    # stream file but no debug file crashed instead of reporting what it could — the one case the
+    # benchmark slice is most likely to hit if a run dies before the sink is written. An empty
+    # timeline is a stated absence; a traceback is not.
     stats = {
         "turns": 0,
         "requests": 0,
@@ -234,6 +235,10 @@ def build_timeline(debug):
         "tool_by_id": {},     # call_id -> {duration_ms, outcome}
         "tools_per_turn": {},  # turn -> [(call_id, name, duration_ms, debug_outcome)]
     }
+    if not debug:
+        return [], stats
+    t0 = debug[0]["ts"]
+    rows, turn, anchor = [], 0, None
     pending_retry = None  # (ts, label) of the retry line awaiting its next request
 
     for row in debug:
@@ -397,7 +402,18 @@ def report(stream_path, debug_path):
                     "sum of `model retry attempt` gaps (%d retries)" % stats["retries"]))
 
     after_first_end = None
-    after_src = "n/a: no `stop-gate:` line, so the first end-of-turn is not locatable"
+    # This figure needs TWO artefacts from DIFFERENT files: the first `stop-gate:` line (debug) for
+    # the end-of-turn offset, and the result frame (stream) for the run's total `duration_ms`.
+    # Naming only the stop-gate half reports a cause that is false whenever the debug file HAS those
+    # lines but no stream file was supplied — observed on a real 26 754-line debug file carrying 50
+    # `stop-gate:` lines, which still printed "no `stop-gate:` line". A stated gap must name the
+    # artefact actually absent, or it sends the reader to fix the wrong file.
+    missing = []
+    if stats["first_end_of_turn_offset"] is None:
+        missing.append("no `stop-gate:` line in the debug file")
+    if result_frame is None or result_frame.get("duration_ms") is None:
+        missing.append("no result frame in the stream file")
+    after_src = "n/a: %s" % (" and ".join(missing) or "internal error")
     if result_frame is not None and result_frame.get("duration_ms") is not None \
             and stats["first_end_of_turn_offset"] is not None:
         after_first_end = result_frame["duration_ms"] / 1000.0 - stats["first_end_of_turn_offset"]
