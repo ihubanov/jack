@@ -195,11 +195,28 @@ fn encode_request_with_knobs(
     // #597: reasoning is on by default on the routed endpoint and dominates generation time.
     // `enable_thinking: false` is the measured off-switch on THIS wire (reasoning_effort is not —
     // it raised output tokens). Unset emits nothing, so the default body is unchanged.
-    if thinking == Some("disabled") {
-        body.insert(
-            "chat_template_kwargs".into(),
-            json!({ "enable_thinking": false }),
-        );
+    //
+    // #640: a call that asks for thinking **on** states it in the same field rather than relying on
+    // the server's default. The recorded instrument sends `chat_template_kwargs:
+    // {"enable_thinking": true|false}` explicitly on every call (`prompts.json` `call_parameters.
+    // wire`), and the rewrite ladder's first two rungs run thinking-on — so leaving the field out
+    // there would make "on" indistinguishable from "not asked", which is exactly the pair this
+    // driver's port check has to reproduce. `adaptive` and unknown modes still emit nothing: only
+    // the two modes with a measured shape are stated.
+    match thinking {
+        Some("disabled") => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": false }),
+            );
+        }
+        Some("enabled") => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": true }),
+            );
+        }
+        _ => {}
     }
     // #640: a side call's own temperature, as a JSON NUMBER (`0.3`, never the string `"0.3"`).
     // `None` emits nothing, so a normal turn — and `CallOptions::NONE` — stays byte-for-byte what
@@ -1377,11 +1394,34 @@ mod tests {
         );
         let typo =
             encode_request_with_thinking("http://127.0.0.1:8789", &request, resolved).unwrap();
-        let body: Value = serde_json::from_str(&typo.body).unwrap();
+        let typo_body: Value = serde_json::from_str(&typo.body).unwrap();
         assert_eq!(
-            body["chat_template_kwargs"],
+            typo_body["chat_template_kwargs"],
             json!({ "enable_thinking": false }),
             "a typo must turn reasoning OFF, not leave it on silently"
+        );
+        // #640: thinking ON is stated too, in the same field. The recorded instrument writes
+        // `chat_template_kwargs: {"enable_thinking": true|false}` on every call, and the rewrite
+        // ladder's first two rungs run thinking-on, so "on" must be distinguishable from
+        // "not asked". `adaptive` has no measured shape and keeps emitting nothing.
+        //
+        // Each body gets its OWN binding: re-using `body` here would shadow the typo assertion above
+        // and quietly retire the check that an unrecognised value resolves to OFF.
+        let on = encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("enabled"))
+            .unwrap();
+        let on_body: Value = serde_json::from_str(&on.body).unwrap();
+        assert_eq!(
+            on_body["chat_template_kwargs"],
+            json!({ "enable_thinking": true }),
+            "thinking-on must be stated, not left to the server's default"
+        );
+        let adaptive =
+            encode_request_with_thinking("http://127.0.0.1:8789", &request, Some("adaptive"))
+                .unwrap();
+        let adaptive_body: Value = serde_json::from_str(&adaptive.body).unwrap();
+        assert!(
+            adaptive_body.get("chat_template_kwargs").is_none(),
+            "`adaptive` has no measured shape and must not be invented: {adaptive_body}"
         );
     }
 
