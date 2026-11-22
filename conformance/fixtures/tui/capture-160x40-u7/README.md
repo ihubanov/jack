@@ -104,9 +104,15 @@ Four things are required, and each reds a different defect:
 |---|---|
 | `004-main-g30f6e27a/` | main's own U7 render at CI job **236085** (pipeline **10080**, merged sha **30f6e27a**, the `jack-tools/295-u7-capture` merge), captured 2026-11-15. File-for-file from that job's `artifacts/tui-capture-u7/capture`: all eleven sidecars, the two recordings differing only in the `manifest.json` label (`… u7` vs `… u7 (re-record)`, each naming its own run), which `--diff` reports as `CAPTURE DIFF: IDENTICAL — all 5 step(s) match at 160x40`. |
 
+| `005-main-g85d314a9/` | main's own U7 render at CI job **271253** (pipeline **11029**, merged sha **85d314a9**), captured 2026-11-22. File-for-file from that job's `artifacts/tui-capture-u7/capture`. **Why it supersedes 004:** since `a31ae1e44` pinned `JACK_VERIFY_GATE=0` in this harness, a tool-free turn no longer ends as `StopGatePrevented`, so `submit` now reads clean — the reply `PARITYOK` with the live row gone — instead of the `… ended by the verification gate (it blocked the turn twice)` outcome row 004 carries. Only `submit.txt`, `submit.raw.txt` and `manifest.json` differ; the `paint`, `type-show-me-the-task-list`, `key-ctrl-t` and `ctrl-c` grids are `cmp`-identical to 004, so the panel this chain exists to witness is unchanged. Issue **#662**. |
+
 The `004-` prefix follows `../capture-160x40-u8/003-main-gca393239/` in the shared numbering: this
 build's own recording is the fourth in the sequence, and no greeting or U6 capture exists for
 `30f6e27a`, so reusing `003` would name a capture that is not on the tree.
+
+`005-` continues that sequence rather than reusing `004`: the panel and Ctrl-C grids are byte-identical
+to 004, so it is the same render with the one frame that changed replaced, and keeping 004 beside it
+leaves the divergence visible instead of rewriting history.
 
 ## What the committed grid actually shows
 

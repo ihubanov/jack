@@ -3722,7 +3722,7 @@ tui-parity:
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_task_list_script.txt
-      --mock-tool TodoWrite --cols 160 --rows 40
+      --mock-tool TodoWrite --cols 160 --rows 40 --turn-wait 60
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7"'
     # Same determinism precondition as every chain above: a U7 grid is evidence only once the same
     # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so this
@@ -3733,7 +3733,7 @@ tui-parity:
       --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b"
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_task_list_script.txt --mock-tool TodoWrite
-      --cols 160 --rows 40
+      --cols 160 --rows 40 --turn-wait 60
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7 (re-record)"'
     - >-
       bash -c 'set -o pipefail;
