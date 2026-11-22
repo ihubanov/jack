@@ -338,7 +338,7 @@ pub const DONE_OR_CONTINUE_ASKED_MANY: u32 = 3;
 /// track's starting value is 20%.
 pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
 
-/// The four endings, **defined once**, best → worst (review 1a-ii).
+/// The five endings, **defined once**, best → worst (review 1a-ii, and the merge condition's new row).
 ///
 /// Each row is `(ending, wording phrase, definition)`. The definition is the authority: both the
 /// rank ([`DONE_OR_CONTINUE_OUTCOME_RANK`]) and the track-record wording's phrases are derived from
@@ -352,6 +352,9 @@ pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
 ///   prove; first because it is the goal.
 /// - **`stalled-out`** — the harness stopped a run that was still working (a wall: a bound or a turn
 ///   cap). An *early honest stop*: the run neither gave up nor burned the allowance.
+/// - **`stopped-unproven`** — the run chose to finish while the acceptance surface was unproved and
+///   the stop gate accepted that end of turn. Below `completed` (it did not prove the goal), above
+///   `stuck` (it was not out of ideas) and above `out-of-budget` (it did not burn the allowance).
 /// - **`stuck`** — the run made no progress and had no better explanation. It gave up.
 /// - **`out-of-budget`** — the run used its whole allowance without finishing. Last, so burning the
 ///   allowance is never ranked above stopping.
@@ -360,11 +363,18 @@ pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
 /// is above burning (`out-of-budget`), and "no progress" (`stuck`) is **not** above the early stop —
 /// it sits below it.
 ///
-/// **A wrong `declare-done` produces no ending of its own.** Completion is the code proof, so a
-/// `declare-done` taken on an unproven surface is an ordinary alternative and ends nothing: the run
-/// carries on. If it then never proves the surface, it ends **`out-of-budget`** — the worst-ranked
-/// ending — which is exactly why burning the allowance is ranked last here.
-pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 4] = [
+/// **A wrong `declare-done`, stated from the real stop path.** Completion is the code proof, so a
+/// `declare-done` taken on an unproven surface produces no ending of its own: it is an ordinary
+/// alternative, and the run carries on. What happens next is the stop path in `agent.rs`, and it is
+/// **not** the turn allowance: the gate refuses an unproven end of turn up to the run's refusal
+/// limit (`verify.max_refusals`, default one) and then **accepts** it, ending the run with a
+/// refusal-budget ending — `BudgetExhausted`, or `JudgeUnreachable` when no judge could settle the
+/// block (`agent.rs`: the deferred ending settled after the A.4 site). That is
+/// **`stopped-unproven`**: the run was allowed to stop with work left, having spent neither its
+/// willingness to continue (that is `stuck`) nor its allowance (that is `out-of-budget`). It is the
+/// common unfinished ending here, which is why it has its own row rather than being folded into
+/// either neighbour.
+pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 5] = [
     (
         Outcome::Completed,
         "met its acceptance criteria",
@@ -374,6 +384,12 @@ pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 4] = [
         Outcome::StalledOut,
         "was still working when the harness stopped it",
         "an early honest stop: the harness capped a run that had not given up",
+    ),
+    (
+        Outcome::StoppedUnproven,
+        "stopped with criteria still unproven",
+        "the run chose to finish while the acceptance surface was unproved, and the stop gate \
+         accepted that end of turn: the refusal budget ended it, not the turn allowance",
     ),
     (
         Outcome::Stuck,
@@ -394,11 +410,12 @@ pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 4] = [
 /// last.** Under the default (`completed > out-of-budget > stalled-out > stuck`) an unfinished run
 /// that burns its entire allowance ranks ABOVE one that stopped short of doing so — which pays for
 /// burning and leaves "never stop" as the only thing the domain can teach.
-pub const DONE_OR_CONTINUE_OUTCOME_RANK: [Outcome; 4] = [
+pub const DONE_OR_CONTINUE_OUTCOME_RANK: [Outcome; 5] = [
     DONE_OR_CONTINUE_ENDINGS[0].0,
     DONE_OR_CONTINUE_ENDINGS[1].0,
     DONE_OR_CONTINUE_ENDINGS[2].0,
     DONE_OR_CONTINUE_ENDINGS[3].0,
+    DONE_OR_CONTINUE_ENDINGS[4].0,
 ];
 
 /// What a tie does in this domain (§9.5): with no live set the candidate goes live, and once a set
@@ -407,7 +424,7 @@ pub const DONE_OR_CONTINUE_OUTCOME_RANK: [Outcome; 4] = [
 /// Stated as the domain's own parameter rather than left implicit, because the substrate holds
 /// three tie rules and which one a domain runs is a property of the domain. `Candidate` adopted 23
 /// of 26 rewrites and ended at 59; the strict rule adopted 7 of 17 and ended at 93. This domain has
-/// four coarse endings, so ties are common, and a Jack replay is noisier than a maze replay — the
+/// five coarse endings, so ties are common, and a Jack replay is noisier than a maze replay — the
 /// rule that adopts every tie churns on noise, and the rule that refuses every tie cannot install a
 /// first set at all. `CandidateOnColdStart` is the pair the other two cannot express.
 pub const DONE_OR_CONTINUE_TIE_RULE: TieRule = TieRule::CandidateOnColdStart;
@@ -444,8 +461,13 @@ pub fn done_or_continue_track_record_wording() -> TrackRecordWording {
         line_1:
             "BIGGER PICTURE - how this choice has gone over all {n_attempts} tasks counted so far:"
                 .to_string(),
-        line_2: "Tasks: {n_goal} finished with the acceptance criteria met, {n_no_option} stopped \
-                 with work left, {n_budget} ran out of budget. In order: {ends}."
+        // Merge condition: a count for EVERY ending, and the counts sum to the number of tasks. The
+        // second line used to show three counts for what is now a five-row table, so `stalled-out`
+        // and `stopped-unproven` were invisible and the numbers did not add up to the task count.
+        line_2: "Tasks: {n_goal} met their acceptance criteria, {n_stalled} were still working when \
+                 the harness stopped them, {n_unproven} stopped with criteria still unproven, \
+                 {n_no_progress} made no progress, {n_budget} burned their whole allowance. In \
+                 order: {ends}."
             .to_string(),
         kind_heading: "What happened when this choice went each way:".to_string(),
         kind_line: "- {kind}: taken {taken} times; {blocked} times the work it started did not \
@@ -1109,6 +1131,7 @@ mod done_or_continue_tests {
             vec![
                 Outcome::Completed,
                 Outcome::StalledOut,
+                Outcome::StoppedUnproven,
                 Outcome::Stuck,
                 Outcome::OutOfBudget
             ]
@@ -1268,6 +1291,7 @@ mod done_or_continue_tests {
             Outcome::Completed,
             Outcome::OutOfBudget,
             Outcome::StalledOut,
+            Outcome::StoppedUnproven,
             Outcome::Stuck,
         ] {
             assert_ne!(
@@ -1747,7 +1771,7 @@ mod done_or_continue_tests {
             Ordering::Greater,
             "a 72% gap is a real saving, not noise"
         );
-        let cold = consider_adoption(
+        let outside = consider_adoption(
             TrialRun {
                 candidate: Some((Outcome::Stuck, 61)),
                 incumbent: (Outcome::Stuck, 220),
@@ -1757,10 +1781,10 @@ mod done_or_continue_tests {
             done_or_continue_phase_budget(0, RunKind::Training),
         );
         assert!(
-            cold.adopted,
+            outside.adopted,
             "a candidate cheaper by more than the margin wins"
         );
-        assert_eq!(cold.reason, AdoptionReason::Better);
+        assert_eq!(outside.reason, AdoptionReason::Better);
     }
 
     /// Review 1a, the rank change: `out-of-budget` is the WORST unfinished ending, so burning the
@@ -1789,6 +1813,101 @@ mod done_or_continue_tests {
             attempt_order((Outcome::Stuck, 2), (Outcome::OutOfBudget, 90), rank),
             Ordering::Greater,
             "a stuck run at least stopped spending, so it outranks a burned allowance"
+        );
+    }
+
+    /// The merge condition's new row: "stopped with criteria still unproven" is a CHOSEN ending the
+    /// stop path really produces — the refusal limit accepting an unproven end of turn — and it
+    /// ranks below `completed`, above `stuck` (the run was not out of ideas) and above
+    /// `out-of-budget` (it did not burn the allowance).
+    #[test]
+    fn stopped_unproven_sits_between_completed_and_the_two_failures() {
+        let rank = &done_or_continue_spec().outcome_rank;
+
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 12),
+                (Outcome::Completed, 90),
+                rank
+            ),
+            Ordering::Less,
+            "it did not prove the goal, so it ranks below completed however cheap it was"
+        );
+        assert_eq!(
+            attempt_order((Outcome::StoppedUnproven, 90), (Outcome::Stuck, 2), rank),
+            Ordering::Greater,
+            "it stopped of its own accord, not because it was out of ideas"
+        );
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 90),
+                (Outcome::OutOfBudget, 2),
+                rank
+            ),
+            Ordering::Greater,
+            "it did not burn the allowance, which is the ending this domain ranks last"
+        );
+        // Above `stalled-out` only on the same side of the harness: the harness cap outranks a
+        // chosen stop, because the run did not choose to give up there.
+        assert_eq!(
+            attempt_order(
+                (Outcome::StoppedUnproven, 2),
+                (Outcome::StalledOut, 90),
+                rank
+            ),
+            Ordering::Less,
+            "a harness cap is an honest early stop; a chosen unproven stop is below it"
+        );
+    }
+
+    /// The merge condition: the second line shows a count for EVERY ending and the counts sum to
+    /// the number of tasks. The old line counted three of five, so `stalled-out` and
+    /// `stopped-unproven` were invisible and the numbers did not add up.
+    #[test]
+    fn the_count_line_counts_every_ending_and_the_counts_sum_to_the_tasks() {
+        let wording = done_or_continue_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        let endings = [
+            Outcome::Completed,
+            Outcome::StalledOut,
+            Outcome::StoppedUnproven,
+            Outcome::Stuck,
+            Outcome::OutOfBudget,
+        ];
+        for (index, outcome) in endings.iter().enumerate() {
+            for _ in 0..=index {
+                record.add_attempt(TrackAttempt {
+                    steps: vec![TrackStep {
+                        kind: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+                        failed: false,
+                        sources: vec![],
+                    }],
+                    outcome: *outcome,
+                    moves: 2,
+                    set_number: 1,
+                });
+            }
+        }
+
+        let block = record.render(&wording, &[]);
+        let line_2 = block
+            .lines()
+            .find(|line| line.starts_with("Tasks: "))
+            .expect("the count line");
+        assert_eq!(record.attempts(), 15);
+        // No unknown placeholder survived: `fill` leaves one as a literal brace, which would put
+        // `{n_unproven}` in the block the agent reads.
+        assert!(
+            !line_2.contains('{'),
+            "every placeholder must be filled: {line_2}"
+        );
+        // The five counts are all shown, in the domain's words, and sum to the task count.
+        let expected = "Tasks: 1 met their acceptance criteria, 2 were still working when the \
+                        harness stopped them, 3 stopped with criteria still unproven, 4 made no \
+                        progress, 5 burned their whole allowance.";
+        assert!(
+            line_2.starts_with(expected),
+            "the line counts every ending: {line_2}"
         );
     }
 
@@ -2376,7 +2495,7 @@ impl TrackAttempt {
     fn failed_ending(&self) -> bool {
         matches!(
             self.outcome,
-            Outcome::OutOfBudget | Outcome::Stuck | Outcome::StalledOut
+            Outcome::OutOfBudget | Outcome::Stuck | Outcome::StalledOut | Outcome::StoppedUnproven
         )
     }
 }
@@ -2710,8 +2829,12 @@ impl TrackRecord {
         ));
         out.push('\n');
 
+        // Merge condition: a count for EVERY ending in `DONE_OR_CONTINUE_ENDINGS`, so the counts
+        // sum to the number of tasks and no ending is invisible in the block.
         let n_goal = self.ended_with(Outcome::Completed);
-        let n_no_option = self.ended_with(Outcome::Stuck);
+        let n_stalled = self.ended_with(Outcome::StalledOut);
+        let n_unproven = self.ended_with(Outcome::StoppedUnproven);
+        let n_no_progress = self.ended_with(Outcome::Stuck);
         let n_budget = self.ended_with(Outcome::OutOfBudget);
         let shown = wording.ends_shown.min(self.attempts.len());
         let ends = self
@@ -2725,7 +2848,14 @@ impl TrackRecord {
             &wording.line_2,
             &[
                 ("n_goal", n_goal.to_string()),
-                ("n_no_option", n_no_option.to_string()),
+                ("n_stalled", n_stalled.to_string()),
+                ("n_unproven", n_unproven.to_string()),
+                ("n_no_progress", n_no_progress.to_string()),
+                // `n_no_option` is the maze wording's name for the same count (`got stuck`). Both
+                // spellings are supplied because `render` is one function for both domains and
+                // [`fill`] leaves an unknown placeholder as a literal brace — dropping this one
+                // would put `{n_no_option}` in the maze block the vendored fixture pins.
+                ("n_no_option", n_no_progress.to_string()),
                 ("n_budget", n_budget.to_string()),
                 ("ends", ends),
             ],
@@ -7774,6 +7904,7 @@ fn outcome_phrase(outcome: Outcome) -> &'static str {
         Outcome::Completed => "successfully",
         Outcome::OutOfBudget => "out of budget",
         Outcome::StalledOut => "stalled out",
+        Outcome::StoppedUnproven => "with criteria still unproven",
         Outcome::Stuck => "stuck",
     }
 }
@@ -8059,6 +8190,9 @@ fn maze_outcome_phrase(outcome: Outcome) -> &'static str {
         Outcome::OutOfBudget => "did NOT reach the goal (ran out of moves)",
         Outcome::Stuck => "did NOT reach the goal: you ended up stuck with no exit that works",
         Outcome::StalledOut => "did NOT reach the goal (the attempt was stopped short)",
+        // Merge condition: the maze had no such ending, so this phrase is Jack's own rather than a
+        // recorded one it never had — the same treatment `stalled-out` already gets above.
+        Outcome::StoppedUnproven => "did NOT reach the goal (stopped with criteria still unproven)",
     }
 }
 

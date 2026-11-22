@@ -134,8 +134,9 @@ impl CallFrames {
 ///
 /// The rank is a **domain parameter** because the two domains genuinely disagree: the maze ranks
 /// `completed > out of budget > stuck`, while Jack adds `stalled-out` (`ChildBound`/`MaxTurns` — a
-/// wall, but not a stuck one) between the last two. Hard-coding either one silently adopts
-/// generations on the other's axis.
+/// wall, but not a stuck one) and `stopped-unproven` (the refusal limit accepting an unproven end of
+/// turn) between the last two. Hard-coding either one silently adopts generations on the other's
+/// axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The acceptance criteria were met.
@@ -144,6 +145,17 @@ pub enum Outcome {
     OutOfBudget,
     /// Hit a harness cap — the run stopped short of finishing, it did not wander.
     StalledOut,
+    /// **Stopped with criteria still unproven**: the run ended on its own decision to finish while
+    /// the acceptance surface was not proved, and the stop gate accepted that end of turn.
+    ///
+    /// This is not the turn allowance running out — that is [`Self::OutOfBudget`]. It is the
+    /// refusal-budget ending: the gate refuses an unproven end of turn up to the run's limit
+    /// (`verify.max_refusals`, default one) and then **lets the run end** (`BudgetExhausted`, or
+    /// `JudgeUnreachable` when no judge could settle the block). The allowance was not spent; the
+    /// run was allowed to stop with work left. It has its own variant because a per-trial record
+    /// must count WHICH cause ended the run, and because conflating it with `out-of-budget` would
+    /// record an accepted early stop as a burned budget.
+    StoppedUnproven,
     /// No progress and no better explanation.
     Stuck,
 }
@@ -156,17 +168,19 @@ impl Outcome {
             Self::Completed => "completed",
             Self::OutOfBudget => "out-of-budget",
             Self::StalledOut => "stalled-out",
+            Self::StoppedUnproven => "stopped-unproven",
             Self::Stuck => "stuck",
         }
     }
 
-    /// Parse a wire word; `None` for anything outside the four outcomes.
+    /// Parse a wire word; `None` for anything outside the five outcomes.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "completed" => Some(Self::Completed),
             "out-of-budget" => Some(Self::OutOfBudget),
             "stalled-out" => Some(Self::StalledOut),
+            "stopped-unproven" => Some(Self::StoppedUnproven),
             "stuck" => Some(Self::Stuck),
             _ => None,
         }
@@ -427,8 +441,11 @@ pub struct DomainSpec {
 /// substitutes counts into these and joins the results. Placeholders are the brace-free names
 /// `{n_attempts}`, `{kind}`, `{taken}`, `{blocked}`, `{taken_minus_blocked}`, `{next_failed}`,
 /// `{near_end}`, `{lesson}`, `{used}`, `{obeyed}`, `{attempts}`, `{reached}`, `{n_goal}`,
-/// `{n_no_option}`, `{n_budget}` and `{ends}` — brace-free so a template is ordinary text and an
-/// unknown placeholder is left alone rather than panicking.
+/// `{n_stalled}`, `{n_unproven}`, `{n_no_progress}`, `{n_no_option}`, `{n_budget}` and `{ends}` —
+/// brace-free so a template is ordinary text and an unknown placeholder is left alone rather than
+/// panicking. The renderer supplies one count per ending, so a domain's second line can show every
+/// ending and sum to the number of tasks; `{n_no_option}` is the maze wording's name for the
+/// no-progress count and is supplied beside `{n_no_progress}` for exactly that reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackRecordWording {
     /// The block's opening line (`BIGGER PICTURE — track record over all {n_attempts} attempts…`).
@@ -1805,6 +1822,7 @@ mod tests {
             Outcome::Completed,
             Outcome::OutOfBudget,
             Outcome::StalledOut,
+            Outcome::StoppedUnproven,
             Outcome::Stuck,
         ] {
             assert_eq!(Outcome::parse(outcome.as_str()), Some(outcome));
