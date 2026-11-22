@@ -1028,12 +1028,31 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                                 // atomic load per tick instead of four locks every 10 s for the
                                 // whole life of a park.
                                 if jack_core::exit_stage::enabled() {
-                                    let live: Vec<String> = prep
+                                    // MR review item 4: BOTH kinds that can hold this loop are
+                                    // named — a registry task and a live monitor — each as
+                                    // `kind[id "label"]`, and the label is the model's
+                                    // `description` only. `TaskEntry::label()` must not be used
+                                    // here: for a background shell its brief IS the command line,
+                                    // which is exactly what a pasted `--debug` line must not carry.
+                                    let mut live: Vec<String> = prep
                                         .tasks
                                         .live_background()
                                         .iter()
-                                        .map(|entry| format!("tasks[{}]", entry.label()))
+                                        .map(|entry| {
+                                            jack_core::exit_stage::live_entry(
+                                                entry.hold_kind(),
+                                                &entry.id,
+                                                entry.hold_label(),
+                                            )
+                                        })
                                         .collect();
+                                    live.extend(prep.monitor_watches.live().iter().map(|watch| {
+                                        jack_core::exit_stage::live_entry(
+                                            "monitor",
+                                            &watch.id,
+                                            &watch.description,
+                                        )
+                                    }));
                                     jack_core::exit_stage::log_hold(
                                         park_since.elapsed(),
                                         prep.reports.count(),
@@ -2017,6 +2036,13 @@ struct Prepared {
     /// without this the end-of-run predicate is false the instant the turn settles and `-p` exits,
     /// killing the script and the wake the tool result just promised.
     monitors: crate::monitor_relay::PendingMonitors,
+    /// #661 MR review item 4: the same sink `monitors` counts, kept so the hold heartbeat can name
+    /// the watches behind `monitors=N` — `live()` is the sink's own set, which is what the tool, the
+    /// TUI count and the stop path already read. Held as the trait object rather than the concrete
+    /// [`crate::monitor_relay::MonitorRelay`] because that is the handle already in scope here and
+    /// `live()` is the only method this needs; nothing about the wiring changes, and the count and
+    /// the names therefore cannot disagree.
+    monitor_watches: Arc<dyn jack_tools::MonitorSink>,
     /// #604 stage 2: the cwd observation taken at `SessionStart`, when `JACK_CWD_SNAPSHOT` is on —
     /// the walk config and the baseline it was taken with, together. `None` means the observation
     /// is off for this session, or that the session-start walk could not read the cwd; in either
@@ -2859,6 +2885,7 @@ async fn prepare(
         tasks,
         relay_wake,
         monitors,
+        monitor_watches: monitor_sink.clone(),
         cwd_observation: None,
         cwd_judge,
         // #604 stage 4: the guard armed the instant the dir could exist, moved in here so the

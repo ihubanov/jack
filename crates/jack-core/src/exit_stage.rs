@@ -22,8 +22,11 @@
 //!   figure that is a sum rather than a step (`run-turn-return`). Deliberately a different field
 //!   name from `ms=`: a total and a stage cost must never be compared as if they answered the same
 //!   question, and a reader who sees `total_ms=` knows the number spans every stage inside it.
-//! * `jack-hold: ms=… reports=… tasks=… prompts=… monitors=…` — the hold loop's own break
-//!   condition, every 10 s, so a park says *what* it is parked on.
+//! * `jack-hold: ms=… reports=… tasks=… prompts=… monitors=… live=…` — the hold loop's own break
+//!   condition, every 10 s, so a park says *what* it is parked on. `live=` names the entries behind
+//!   it, each as `kind[id "label"]`, for **both** kinds that can hold the loop: a registry task and
+//!   a live monitor. The label is a bounded, single-line form of the model's `description`, never
+//!   the brief, the script, a path or an address ([`live_entry`]).
 //! * `jack-judge: site=… class=… outcome=… ms=…` — one per judge call, in the stop check and the
 //!   language check.
 //!
@@ -202,13 +205,111 @@ pub fn log_judge(site: &str, class: EndpointClass, outcome: JudgeOutcome, elapse
     write(enabled(), || judge_line(site, class, outcome, elapsed));
 }
 
+/// The most characters of a live entry's label the heartbeat carries, before the ellipsis.
+pub const LIVE_LABEL_CHARS: usize = 60;
+
+/// The longest id the heartbeat echoes.
+pub const LIVE_ID_CHARS: usize = 32;
+
+/// The longest kind token the heartbeat echoes.
+pub const LIVE_KIND_CHARS: usize = 16;
+
+/// The punctuation a held label may keep. Everything else becomes a word break — see
+/// [`held_label`] for why, and for what that deliberately rules out.
+///
+/// `:` is deliberately NOT here: `scheme://` is the one separator that would let the kept text
+/// still read as an address, and a label never needs a colon (`build: the release` reads fine as
+/// `build the release`).
+const LIVE_LABEL_SAFE: &[char] = &['-', '_', '.', '\'', '(', ')', '!', '?', '+', '&'];
+
+/// One entry of the heartbeat's `live=` list: `<kind>[<id> "<label>"]`.
+///
+/// **What each field is, and where it comes from.** `kind` is the registry's own vocabulary for
+/// the work (`bash` for a background shell, the sub-agent's type for a child, `monitor` for a
+/// watch); `id` is the spawn/job id; `label` is the model's short `description` — never the task
+/// brief, never the script, never the command line. Callers derive `label` from a description field
+/// only ([`crate::tasks::TaskEntry::hold_label`]), which is the real guarantee; this function is the
+/// second half of it.
+///
+/// **What this function rules out by construction.** A `--debug` line is a diagnostic an operator
+/// mails or pastes, so it must not become a second, wider channel for the things #661 withheld from
+/// the judge line. [`held_label`] therefore keeps only alphanumerics and a short punctuation set:
+/// no `/`, `\`, `~` (so no path survives as a path), no `:`-`/`-`-`/` sequence (so no URL does),
+/// no `=`, `<`, `>`, `|`, `$`, backtick or quote, and no line break. Everything else becomes a word
+/// break, so a label is one parseable `live=` item and can never break the line into several.
+///
+/// The declared limit: this cannot tell an English word from a bare word that happened to come
+/// from a path once its separators are gone (`/etc/passwd` reads `etc passwd`). It removes the
+/// *shape* the reader would mistake for a path or an address, and the caller never hands it one to
+/// begin with.
+#[must_use]
+pub fn live_entry(kind: &str, id: &str, label: &str) -> String {
+    let kind = token(kind, LIVE_KIND_CHARS).unwrap_or_else(|| "task".to_string());
+    let id = token(id, LIVE_ID_CHARS).unwrap_or_else(|| "-".to_string());
+    let label = held_label(label);
+    if label.is_empty() {
+        format!("{kind}[{id}]")
+    } else {
+        format!("{kind}[{id} \"{label}\"]")
+    }
+}
+
+/// A bounded, single-token spelling of `raw` (a kind or an id), or `None` when nothing survives.
+///
+/// Ids and kinds are machine-made, so this is belt-and-braces rather than the main guard: it keeps
+/// the line parseable (`live=` items are comma-separated, and the brackets and quote delimit the
+/// label) whatever a caller passes. The `max` budget is what keeps a kind a word and an id short.
+fn token(raw: &str, max: usize) -> Option<String> {
+    let kept: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(max)
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept)
+    }
+}
+
+/// The bounded, single-line, path-and-URL-free form of a live entry's label.
+///
+/// Whitespace and everything outside [`LIVE_LABEL_SAFE`] collapse to one space, leading and
+/// trailing spaces are dropped, and the result is cut to [`LIVE_LABEL_CHARS`] characters with an
+/// ellipsis. A label that is empty after that yields no label at all rather than an empty `""`.
+fn held_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut taken = 0usize;
+    let mut pending_space = false;
+    for c in raw.chars() {
+        if c == ' ' || !(c.is_alphanumeric() || LIVE_LABEL_SAFE.contains(&c)) {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if taken == LIVE_LABEL_CHARS {
+            out.push('…');
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            taken += 1;
+            pending_space = false;
+        }
+        out.push(c);
+        taken += 1;
+    }
+    out
+}
+
 /// Render the hold-loop heartbeat, e.g.
-/// `jack-hold: ms=10000 reports=0 tasks=1 prompts=0 monitors=2 live=tasks[build the release]`.
+/// `jack-hold: ms=10000 reports=0 tasks=1 prompts=0 monitors=1 live=bash[shell-1 "build the release"],monitor[monitor-1a2b-0 "watch the pipeline"]`.
 ///
 /// The four numbers are the loop's own break condition, in the loop's own order (`turn.rs`'s test:
 /// `reports.is_empty() && tasks.running() == 0 && prompts.is_empty() &&
-/// monitors.count() == 0`). `live=` names the entries behind the non-zero ones where the registry
-/// can label them, so a 518 s park says *which* background command held it.
+/// monitors.count() == 0`). `live=` names the entries behind the non-zero ones — **both kinds**, a
+/// registry task and a live monitor — so a 518 s park says *which* background command or watch held
+/// it. Each item is built by [`live_entry`], which is what keeps the list bounded and free of
+/// paths, URLs and prompts.
 #[must_use]
 pub fn hold_line(
     elapsed: Duration,
@@ -476,20 +577,24 @@ mod tests {
 
     #[test]
     fn a_heartbeat_names_the_four_break_conditions_and_the_live_entries() {
-        // #661 §2: the line has to say WHICH of the four held the loop, and name the entry where it
-        // can. The order is the loop's own break-test order.
+        // #661 §2 / MR review item 4: the line has to say WHICH of the four held the loop, and name
+        // the entry where it can — by KIND, by id, and by a bounded label, for a registry task and
+        // for a live monitor alike. The order is the loop's own break-test order.
         let line = hold_line(
             Duration::from_millis(10_000),
             0,
             1,
             0,
             2,
-            &[String::from("tasks[build the release]")],
+            &[
+                live_entry("bash", "shell-1", "build the release"),
+                live_entry("monitor", "monitor-1a2b-0", "watch the pipeline"),
+            ],
         );
         assert_eq!(
             line,
             "jack-hold: ms=10000 reports=0 tasks=1 prompts=0 monitors=2 \
-             live=tasks[build the release]"
+             live=bash[shell-1 \"build the release\"],monitor[monitor-1a2b-0 \"watch the pipeline\"]"
         );
         // A quiet tick still reports all four zeros (an honest zero, never an omitted field).
         assert_eq!(
@@ -509,6 +614,72 @@ mod tests {
             ),
             "jack-hold: ms=20000 reports=1 tasks=0 prompts=3 monitors=1 live=reports[1]"
         );
+    }
+
+    #[test]
+    fn a_live_entry_carries_a_kind_an_id_and_a_bounded_label() {
+        // MR review item 4, the shape itself: kind, id, then the label in quotes. The kind is what
+        // tells a task from a monitor, so the reader is not left guessing which of the four
+        // break conditions an entry belongs to.
+        assert_eq!(
+            live_entry("bash", "shell-2", "tail the deploy log"),
+            "bash[shell-2 \"tail the deploy log\"]"
+        );
+        assert_eq!(
+            live_entry("monitor", "monitor-7f3a-1", "watch the pipeline"),
+            "monitor[monitor-7f3a-1 \"watch the pipeline\"]"
+        );
+        // An entry with no usable label is still attributable — by kind and id, with no empty `""`.
+        assert_eq!(live_entry("bash", "shell-2", "   "), "bash[shell-2]");
+        assert_eq!(live_entry("bash", "shell-2", "///"), "bash[shell-2]");
+        // A label is cut to the budget, so one long description cannot fill the line.
+        let long = "a".repeat(LIVE_LABEL_CHARS + 40);
+        let cut = live_entry("bash", "shell-2", &long);
+        assert!(
+            cut.chars().count() <= LIVE_KIND_CHARS + LIVE_ID_CHARS + LIVE_LABEL_CHARS + 8,
+            "the label is bounded: {cut}"
+        );
+        assert!(cut.ends_with("…\"]"), "a cut label says it was cut: {cut}");
+    }
+
+    #[test]
+    fn a_live_entry_can_never_carry_a_path_a_url_or_a_second_line() {
+        // The whole point of the sanitising half: this line is pasted into reports, so it must not
+        // become a wider channel than the judge line for the shapes #661 withheld. A path loses its
+        // separators, a URL loses its scheme punctuation, and a multi-line label stays one line.
+        let path = live_entry(
+            "bash",
+            "shell-2",
+            "cat /etc/passwd and /home/alice/.ssh/id_rsa",
+        );
+        assert!(!path.contains('/'), "no path separator survives: {path}");
+        assert!(!path.contains('\\'), "no Windows path separator: {path}");
+
+        let url = live_entry("bash", "shell-2", "curl https://user:pw@internal.example/x");
+        for forbidden in [':', '/', '@', '='] {
+            assert!(
+                !url.contains(forbidden),
+                "a URL's `{forbidden}` must not survive: {url}"
+            );
+        }
+
+        let multiline = live_entry("monitor", "m-1", "first line\nsecond line\rthird\tfourth");
+        assert!(
+            !multiline.contains('\n') && !multiline.contains('\r') && !multiline.contains('\t'),
+            "a multi-line label stays one line: {multiline:?}"
+        );
+        assert!(multiline.contains("first line second line"), "{multiline}");
+
+        // Metadata is sanitised too, so a caller cannot smuggle a separator into the line through
+        // a kind or an id and split one `live=` item into two.
+        assert_eq!(
+            live_entry("ba,sh", "shell,1", "ok"),
+            "bash[shell1 \"ok\"]",
+            "a comma cannot reach the list separator"
+        );
+        // An id or kind that is ALL punctuation degrades to a readable placeholder, never to an
+        // empty bracket pair.
+        assert_eq!(live_entry("", "", "ok"), "task[- \"ok\"]");
     }
 
     #[test]
