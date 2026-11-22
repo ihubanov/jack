@@ -1154,7 +1154,7 @@ skip rule, and both choice-time calls stand as they were. **The track record is 
 never at choice time.**
 
 Both halves — the wording and the replaced system prompt — plus two real units' step records, the records
-the run itself counted from them, and the blocks the reference renderer produced, are vendored at
+the run itself counted from them, and the blocks the research track's renderer produced, are vendored at
 `conformance/fixtures/core/track-record-block.json`. Both real examples are replayed by a test that must
 reproduce their counts and their blocks **character for character**.
 
