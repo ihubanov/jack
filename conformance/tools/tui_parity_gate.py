@@ -596,6 +596,61 @@ def require_exit_after_confirm(exited, exit_wait):
             f"exit when the confirmed press arrives")
 
 
+def record_timing(timings, label, dt, cap, met, required):
+    """Append ONE timing entry, always the same five fields.
+
+    #662: a single constructor, because the defect this replaces was two call sites still writing
+    the pre-Option-1 four-tuple. `_timing_line` unpacks five, so a four-field append is not a
+    cosmetic drift — it raises ValueError in the middle of a capture and the job dies as a crash
+    rather than a verdict (pipeline 11033 job 271432: `not enough values to unpack (expected 5,
+    got 4)` from `_timing_line`, called from `_drive_once`). Adding fields by hand at each site is
+    what let that happen, so the fields are named once, here.
+    """
+    timings.append((label, float(dt), float(cap), bool(met), bool(required)))
+
+
+def timing_summary(timings, n_steps, total):
+    """Render the per-session timing line from recorded entries.
+
+    A module-level function, not a closure, so `--self-test` can feed it EVERY kind of entry the
+    driver writes — a met required wait, a repeated settle window, a tolerated best-effort miss, a
+    guard row and an exit row — and prove the line renders. A shape drift then fails a test on the
+    way in, instead of crashing a job on the way out.
+
+    Labels are summed because a session hits some of them repeatedly (`settle` runs after every
+    step): `settle=2.51sx4/0.6` reads "four settle windows, 2.51 s total, each capped at 0.6 s".
+    A miss is flagged `!TOLERATED`, and only a BEST-EFFORT entry can miss: a required wait that
+    expires raises `UnmetRequiredWait` before this line is reached, so it can never print as a
+    quiet number.
+    """
+    for entry in timings:
+        if len(entry) != 5:
+            raise ValueError(
+                f"timing entry {entry!r} has {len(entry)} fields, expected 5 "
+                f"(label, seconds, cap, met, required) — use record_timing(), not a raw append")
+    agg, order = {}, []
+    for label, dt, cap, met, required in timings:
+        if label not in agg:
+            agg[label] = [0.0, 0, cap, 0, required]
+            order.append(label)
+        a = agg[label]
+        a[0] += dt
+        a[1] += 1
+        if not met:
+            a[3] += 1
+    parts = []
+    for label in order:
+        took, n, cap, missed, required = agg[label]
+        piece = f"{label}={took:.2f}s"
+        if n > 1:
+            piece += f"x{n}"
+        piece += f"/{cap:.1f}"
+        if missed:
+            piece += "!TOLERATED"
+        parts.append(piece)
+    return f"[tui_parity_gate] timing: total={total:.2f}s steps={n_steps} " + " ".join(parts)
+
+
 def require_met(label, met, cap, required, want=None):
     """#662 Option 1: the ONE place a wait's expiry may stay silent.
 
@@ -1236,47 +1291,18 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     def tw(label, pred, sec, required=False, want=None):
         t0 = time.time()
         met = wait_for(pred, sec)
-        timings.append((label, time.time() - t0, sec, met, required))
+        record_timing(timings, label, time.time() - t0, sec, met, required)
         return require_met(label, met, sec, required, want)
 
     def tq(label, sec, cap=10.0, required=False, want=None):
         t0 = time.time()
         met = quiet(sec, cap)
-        timings.append((label, time.time() - t0, cap, met, required))
+        record_timing(timings, label, time.time() - t0, cap, met, required)
         return require_met(label, met, cap, required, want)
 
     def _timing_line():
-        """One line per session, attributing the wall time to the waits that consumed it.
-
-        Labels are summed because a session hits some of them repeatedly (`settle` runs after every
-        step): `settle=2.51sx4/0.6` reads "four settle windows, 2.51 s total, each capped at 0.6 s".
-        A miss is flagged `!TOLERATED`, and only a BEST-EFFORT wait can miss: a required wait that
-        expires raises `UnmetRequiredWait` before this line is reached, so it can never print as a
-        quiet number. Before #662 Option 1 the flag was `!UNMET` and meant nothing — job 271238's
-        u7 sessions spent 38 s on three expired waits and snapshotted a turn still in flight.
-        """
-        agg, order = {}, []
-        for label, dt, cap, met, required in timings:
-            if label not in agg:
-                agg[label] = [0.0, 0, cap, 0, required]
-                order.append(label)
-            a = agg[label]
-            a[0] += dt
-            a[1] += 1
-            if not met:
-                a[3] += 1
-        parts = []
-        for label in order:
-            total, n, cap, missed, required = agg[label]
-            s = f"{label}={total:.2f}s"
-            if n > 1:
-                s += f"x{n}"
-            s += f"/{cap:.1f}"
-            if missed:
-                s += "!TOLERATED"
-            parts.append(s)
-        return (f"[tui_parity_gate] timing: total={time.time() - t_start:.2f}s "
-                f"steps={len(steps)} " + " ".join(parts))
+        """One line per session; formatting and the shape check live in `timing_summary`."""
+        return timing_summary(timings, len(steps), time.time() - t_start)
 
     def attrs():
         """The PALETTE beside the text: each row, the `(fg, bg)` of every cell that is not default.
@@ -1442,8 +1468,8 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # The reference is best-effort on both: its first press simply quits.
             guard_met = exited or confirm
             guard_required = must_settle and require_guard
-            timings.append(("ctrl_c_guard", time.time() - t0_guard, exit_wait,
-                            guard_met, guard_required))
+            record_timing(timings, "ctrl_c_guard", time.time() - t0_guard, exit_wait,
+                          guard_met, guard_required)
             require_met("ctrl_c_guard", guard_met, exit_wait, guard_required,
                         want="the exit, or the `Press Ctrl-C again to exit` guard row "
                              "(neither painted: the press produced no product answer)")
@@ -1472,7 +1498,10 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                     if time.time() >= end2:
                         break
                     pump(0.1)
-                timings.append(("exit", time.time() - t0_exit, exit_wait, exited))
+                # `required=False` is deliberate and NOT a tolerance: this row is graded by
+                # `require_exit_after_confirm` below, which raises with the product contract in
+                # its message. If it did not raise, `exited` is True and no flag can print.
+                record_timing(timings, "exit", time.time() - t0_exit, exit_wait, exited, False)
                 require_exit_after_confirm(exited, exit_wait)
             continue
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
@@ -3566,6 +3595,51 @@ def self_test():
         ok("#662: an expired BEST-EFFORT wait is tolerated and returns False")
     else:
         bad("#662: a best-effort expiry must report False without raising")
+
+    # #662: EVERY kind of timing entry must RENDER, not just be appended. The crash this pins was
+    # a shape drift, not a logic error: `_timing_line` unpacked five fields while two call sites
+    # still wrote four, so pipeline 11033's tui-parity job died in 45 s with
+    # `ValueError: not enough values to unpack (expected 5, got 4)` from `_timing_line`, called
+    # from `_drive_once`. A unit test on the POLICY (the arms above) could not catch it, because
+    # the broken entries were the ones the driver writes around the policy. So the fixture here is
+    # one entry of every kind a real session produces, and the line is required to render.
+    mixed = []
+    record_timing(mixed, "turn_reply", 0.11, 20.0, True, True)    # met required wait
+    record_timing(mixed, "turn_idle", 0.00, 20.0, True, True)     # met required wait
+    for _ in range(4):
+        record_timing(mixed, "settle", 0.40, 0.6, True, False)    # repeated best-effort window
+    record_timing(mixed, "ctrl_c_guard", 0.11, 8.0, True, True)   # guard row, met
+    record_timing(mixed, "exit", 0.01, 8.0, True, False)          # exit row (graded elsewhere)
+    try:
+        line = timing_summary(mixed, 5, 31.4)
+    except Exception as e:
+        bad(f"#662: a timing line must render from every entry kind, got {type(e).__name__}: {e}")
+    else:
+        # Rendered AND faithful: each label present, the repeated window collapsed with its count,
+        # and the caps carried. An empty line would prove nothing.
+        missing = [lbl for lbl in ("turn_reply", "turn_idle", "settle", "ctrl_c_guard", "exit")
+                   if lbl + "=" not in line]
+        if missing:
+            bad(f"#662: the timing line dropped entries a session writes: {missing} in {line!r}")
+        elif "settle=1.60sx4/0.6" not in line:
+            bad(f"#662: a repeated window must collapse to total xN / cap, got {line!r}")
+        elif not line.startswith("[tui_parity_gate] timing: total=31.40s steps=5 "):
+            bad(f"#662: the timing line must open with total and step count, got {line!r}")
+        else:
+            ok("#662: a timing line renders from every entry kind (reply, settle x4, guard, exit)")
+    # The MUTANT: the exact shape that killed job 271432 must be REFUSED by name, not unpacked
+    # into a mid-capture crash. Without this arm the render above only proves the happy path.
+    try:
+        timing_summary([("turn_reply", 0.11, 20.0, True), ("settle", 0.4, 0.6, True, False)],
+                       5, 1.0)
+        bad("#662: a four-field timing entry must be refused, not rendered")
+    except ValueError as e:
+        if "record_timing" in str(e) and "expected 5" in str(e):
+            ok("#662: a four-field timing entry is refused by name, naming the constructor")
+        else:
+            bad(f"#662: the shape failure must name the constructor and the arity, got {e!r}")
+    except Exception as e:
+        bad(f"#662: a shape failure must be a ValueError, got {type(e).__name__}: {e}")
 
     # The child INHERITS the caller's environment (a hard whitelist made the oracle unlaunchable:
     # no PATH for `bun`, no CLAUDE_LOCAL_NO_AUTO_UPDATE → wrapper tried to rebuild → exit before
