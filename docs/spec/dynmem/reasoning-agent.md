@@ -1160,6 +1160,95 @@ the run itself counted from them, and the blocks the research track's renderer p
 `conformance/fixtures/core/track-record-block.json`. Both real examples are replayed by a test that must
 reproduce their counts and their blocks **character for character**.
 
+### 9.8 Reasoning and review are two halves of one loop (note 34378 — Relates to #640)
+
+The operator's direction (2026-11-21, to the research track, after the first swap test failed) is that
+**reasoning and review are two parts of one thing**. "Review" here means the **memory rewriter** — the
+per-attempt rewrite step that §9.3 and §9.7 describe. It does **not** mean Jack's completion check: the
+stop gate, the criteria deriver and the judge are a separate mechanism, outside this loop, and nothing
+below changes what they decide.
+
+**What he asked, verbatim:**
+
+> - "Well the memories it keeps in it's brain must be indeed general and not specific to the exact
+>   case... are they ?"
+> - "Well I thought these memories get revised every time to make them adopt to the world... also are we
+>   using SAGE's DOs and DONTs functionality already?"
+> - "Maybe there's a need of memory rewriter agent that has the bigger picture(memories context) to be
+>   more precise"
+> - "Yeah but I think we're getting more concentrated on beating this maze game rather than making
+>   general approach for any type of task..."
+
+(On the second sentence's DOs/DON'Ts question: the store's own facility is **not** in use — the mechanism
+keeps its own lesson sets. The comparison is pinned on #640 and has not been run.)
+
+**The review is the half that sees more than one attempt.** The old rewriter saw **one** attempt, the §9.3
+input. The current one sees that same attempt **plus** the code-counted track record of **every** attempt so
+far **in that scope** (§9.7): per kind of option, how often taken and how often the step failed; per lesson,
+how often recalled, how often its directive was obeyed, and how those attempts ended. Its instruction says
+the counts outrank what a name or description suggests.
+
+**The single loop.** Neither half is measurable alone:
+
+| step | what runs |
+|---|---|
+| 1. choose with lessons | the two choice-time calls (§9.2) — reasoning |
+| 2. count by code | the track-record producer (§9.7) — it counts; no model does |
+| 3. rewrite with the counts | the rewrite call, fed the record (§9.3 + §9.7) — review |
+| 4. trial by choosing again | the candidate set on the same task (§9.5) — reasoning again |
+| 5. adopt | code, on `outcome_rank` and the tie rule (§9.5) — never the model |
+
+Why it is one loop rather than two ideas: the old arm had **both** halves and scored **59 of 120**;
+giving the review half the record scored **93** — with strict adoption bundled, the two **not** separated
+(§12.5.1). In the normal world the two rewriters were equal (110 and 109), so this is a swapped-world
+finding and is not claimed to help unswapped.
+
+**What is shared, and must stay shared:**
+
+- **One lesson store** — the lessons the choice-time calls read are the same records the review rewrites.
+  There is no "reasoning memory" and "review memory".
+- **One trace** — reasoning produces the review's only evidence: which lessons were recalled at each
+  choice, what the directive said, whether the decision obeyed it, what the step did. A choice-time call
+  that leaves no such trace cannot be learned from (§10.1 makes every choice a journal event).
+- **One adoption rule** — one comparator and one tie rule for every set, whichever half produced it
+  (§9.5).
+- **One journal** — the choice events and the counted record are one record read two ways, not two logs
+  (§10).
+
+**Never to be separated:**
+
+| the invariant | what breaks without it |
+|---|---|
+| lesson **ids** stable between choice time and the record | a rewritten set whose entries cannot be matched to the choices that used them has no trace, so nothing can be blamed or dropped |
+| the record kept **with the generation it describes** | a candidate's trial tallied against an older set reports the wrong lesson's outcome |
+| the **same option kinds** at choice time and in the record | kinds are the join key between a step and a tally; a mismatch tallies nothing |
+| **code counts, the model only reads** the counts | a model that counts can be persuaded by its own prose (§9.5, §9.7) |
+
+**What is NOT shared: the prompts.** The three calls differ deliberately (§9.4) — the rewrite is the one
+that thinks; the two choice-time calls are short and thinking-off.
+
+**Already on main** — the parts this needs, each merged: the track-record producer and its renderer
+(§9.7); the replaced rewrite prompt with the "counts outrank names" clause (§9.7); the token ladder
+(§9.3); and trial and adoption with the cold-start tie rule (§9.5). What is missing is not mechanism but a
+domain: a faithful maze driver, and a real Jack domain that feeds the loop.
+
+**His two tests of whether the memory is doing its job, in his words:**
+
+1. **Lessons are general, not specific to the exact case** — a lesson that only helps on the task that
+   produced it has been memorised, not learned.
+2. **Lessons are revised until they fit the world** — the rewrite runs after every attempt, so a set is a
+   generation under test rather than a record of one experience.
+
+Two further tests are the same requirement seen from the mechanism's side: nothing task-specific anywhere
+in the mechanism, and the maze is only a quick check — the real proof is on Jack tasks (§12.5).
+
+**OPEN — for the operator.** His phrase was "the bigger picture (memories context)". As built, the reviewer
+sees **one scope**: that choice's lesson set (at most 8) and that scope's record. Nothing wider exists in
+the research agent either. **Should the reviewer see only the lessons and record of the scope it is
+rewriting, or memory more widely — related lessons in other scopes, the history of earlier generations and
+why they were rejected, the session's wider memory?** A wider view is **new design, not a port**: it needs
+its own base rate before it could be armed. This section does not answer it.
+
 ---
 
 ## 10. Counters and trace
