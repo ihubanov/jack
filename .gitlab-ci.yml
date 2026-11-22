@@ -2193,9 +2193,13 @@ prefix-cache-gate:
   extends: .cargo-job
   stage: test
   rules:
-    # The request shape is built in `jack-core` and driven through `jack-cli`, so either side
-    # moving can change the answer. `.gitlab-ci.yml` because this row is what turns the table on.
-    - changes: ["crates/jack-cli/**/*", "crates/jack-core/**/*", "crates/jack-provider/**/*", ".gitlab-ci.yml"]
+    # `crates/**/*`, not a named few. Rule D of ci-shape-parity is the reason: `cargo build -p
+    # jack-cli` compiles jack-cli's whole direct-dependency set, so a `changes:` that names only
+    # some of them leaves the job unscheduled for an edit that changes what it builds — the !1543
+    # shape this gate exists to catch. Naming the trio I expected to matter was exactly that
+    # mistake, caught by CI on this MR rather than by me. `.gitlab-ci.yml` because this row is what
+    # turns the table on, and `Cargo.lock` because a dependency bump changes the binary too.
+    - changes: ["crates/**/*", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
   script:
     - cargo build -p jack-cli --features live-transport
     - |
