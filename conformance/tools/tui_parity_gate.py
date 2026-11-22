@@ -14,6 +14,13 @@ same mechanics at Jack and diffs the two rendered grids.
     tui_parity_gate.py --diff BEFORE_DIR AFTER_DIR                 # two captures, step by step
     tui_parity_gate.py --self-test
 
+`--debug-sink PATH` (#662) is INSTRUMENTATION, not a capture input: it appends
+`--debug-file PATH` to the Jack argv (Jack's own `--debug` sink, `crates/jack-cli/src/main.rs`),
+then prints the `jack-worker-pool:` lines the sink captured, each with the gap to the line before
+it, so a fixed ~30 s wait can be PLACED at the seam that spends it rather than guessed at. It is
+valid only with `--record`, it never reaches the reference side, and it changes no wait, bound, cap
+or assertion — the only thing it can do to a run is print.
+
 `--cols N --rows N` set the PTY window (default 120x40, the parity oracle's window). The #295
 **capture** is `--record DIR --jack BIN --cols 160 --rows 40`: it runs the same script, the same
 PTY mechanics and the same seeded HOME/scratch `JACK_CONFIG_DIR` as the 120x40 oracle, writes
@@ -133,6 +140,7 @@ Exit: 0 all steps equal; 1 a step diverged; 2 usage/precondition error (never a 
 """
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -620,6 +628,90 @@ def record_timing(timings, label, dt, cap, met, required):
     what let that happen, so the fields are named once, here.
     """
     timings.append((label, float(dt), float(cap), bool(met), bool(required)))
+
+
+# --- #662: the u7 debug sink, so the 30 s is PLACED and not hypothesised ----------------
+_DEBUG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) "
+                         r"\[DEBUG\] \[#\d+\] ")
+_WORKER_POOL = "jack-worker-pool:"
+
+
+def _debug_dt(line):
+    """The sink line's OWN timestamp, or None when the line carries no parseable one."""
+    m = _DEBUG_LINE.match(line)
+    if not m:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError:
+        return None
+
+
+def debug_arc(text, needle=_WORKER_POOL, context=2):
+    """The sink lines AROUND each `needle` hit, with every gap between them annotated.
+
+    #662, instrumentation only. The u7 capture spends a fixed ~30 s before its reply lands
+    while all 27 other captures spend 0.10-0.32 s, and four measurements landing within
+    0.14 s of 30.2 s say a BOUND was consumed to its end rather than work being slow. What
+    the harness could not say is WHICH seam spends it. `run_graph_pool`
+    (`crates/jack-core/src/agent.rs`) sits on the seam `turn_reply` measures and already
+    writes `jack-worker-pool: claimed=... done=... ...` through `jack_provider::debug`, so
+    the only thing missing was that sink, captured for that one session.
+
+    `context` neighbour lines are kept on each side because a pool line says what the pool
+    DID, not when it was reached: the line above and below it are what date it. Overlapping
+    windows are merged and every jump between two printed lines carries its own delta, so a
+    10 s hole in this window cannot be read as a 0.05 s one -- which is the error the earlier
+    note on this issue made by quoting a total instead of an attribution.
+
+    TEXT IN, TEXT OUT: no assertion, no bound, no retry. A sink that is missing, empty or
+    unparseable yields an explanation instead of raising, because instrumentation must never
+    change this job's verdict.
+    """
+    lines = text.splitlines()
+    hits = [i for i, ln in enumerate(lines) if needle in ln]
+    if not hits:
+        return [f"[tui_parity_gate] debug-arc: {len(lines)} sink line(s), NO {needle!r} "
+                f"line -- no work was claimed in this session"]
+    keep = sorted({j for i in hits
+                   for j in range(max(0, i - context), min(len(lines), i + context + 1))})
+    out = [f"[tui_parity_gate] debug-arc: {len(lines)} sink line(s), {len(hits)} "
+           f"{needle!r} hit(s), showing {len(keep)} line(s) around them"]
+    prev_idx, prev_dt = None, None
+    for i in keep:
+        if prev_idx is not None and i != prev_idx + 1:
+            out.append(f"[tui_parity_gate] debug-arc: ... {i - prev_idx - 1} sink line(s) "
+                       f"not shown ...")
+        dt = _debug_dt(lines[i])
+        if prev_dt is not None and dt is not None:
+            out.append("[tui_parity_gate] debug-arc: GAP +%.3fs"
+                       % (dt - prev_dt).total_seconds())
+        out.append("[tui_parity_gate] sink " + lines[i])
+        prev_idx, prev_dt = i, (dt if dt is not None else prev_dt)
+    if len(hits) > 1:
+        first, last = _debug_dt(lines[hits[0]]), _debug_dt(lines[hits[-1]])
+        if first is not None and last is not None:
+            out.append("[tui_parity_gate] debug-arc: first->last pool line spans %.3fs"
+                       % (last - first).total_seconds())
+    return out
+
+
+def print_debug_arc(path):
+    """Print the worker-pool arc from the sink at `path`; never raise (#662).
+
+    A sink that was never written is the most likely outcome of an instrumented run that
+    died in startup, and it is a FINDING, not a crash: the process never reached its first
+    log line. Named plainly for that reason, and the harness carries on, because a debug
+    sink is a diagnostic and must never become the thing this job grades.
+    """
+    try:
+        with io.open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"[tui_parity_gate] debug-arc: could not read the sink {path!r}: {e}")
+        return
+    for ln in debug_arc(text):
+        print(ln)
 
 
 def timing_summary(timings, n_steps, total):
@@ -3664,6 +3756,33 @@ def self_test():
             bad(f"#662: the timing line must open with total and step count, got {line!r}")
         else:
             ok("#662: a timing line renders from every entry kind (reply, settle x4, guard, exit)")
+    # #662 (this MR): the u7 sink reader must render the TWO lines it is looked for AND the gap
+    # between them. A reader that printed the lines without their deltas would put a 30 s seam
+    # next to a 0.05 s one and call them the same shape -- the exact misreading this instrument
+    # exists to prevent -- so the gap is what the arm asserts, not the presence of the lines.
+    _sink = (
+        "2026-01-01T00:00:00.100Z [DEBUG] [#1] jack-worker-pool: claimed=1 done=0 "
+        "retried=0 exhausted=0 lost=0 max_width=1\n"
+        "2026-01-01T00:00:00.150Z [DEBUG] [#2] jack-fold: read-ledger sid=x files=0\n"
+        "2026-01-01T00:00:30.200Z [DEBUG] [#3] jack-worker-pool: claimed=1 done=1 "
+        "retried=0 exhausted=0 lost=0 max_width=1\n")
+    _arc = debug_arc(_sink)
+    _gaps = [ln for ln in _arc if "GAP +" in ln]
+    if not _gaps:
+        bad(f"#662: the sink arc must carry the delta between two lines, got {_arc!r}")
+    elif not any("GAP +30.050s" in g for g in _gaps):
+        bad(f"#662: the sink arc must date the 30 s seam, got {_gaps!r}")
+    elif not any("jack-worker-pool:" in ln for ln in _arc):
+        bad(f"#662: the sink arc dropped the line it was asked for, got {_arc!r}")
+    else:
+        ok("#662: the sink arc prints the pool line and the GAP that dates it (+30.050s)")
+    # A sink with no pool line is a FINDING, never a crash: the instrument must not be able to
+    # turn "no work was claimed" into a red job of its own.
+    _none = debug_arc("2026-01-01T00:00:00.100Z [DEBUG] [#1] something else\n")
+    if any("NO 'jack-worker-pool:' line" in ln for ln in _none):
+        ok("#662: a sink with no pool line is reported, not raised")
+    else:
+        bad(f"#662: an absent pool line must be reported by name, got {_none!r}")
     # The MUTANT: the exact shape that killed job 271432 must be REFUSED by name, not unpacked
     # into a mid-capture crash. Without this arm the render above only proves the happy path.
     try:
@@ -5970,6 +6089,7 @@ def main(argv):
     mock_thinking = None
     mock_fault = None
     theme = None
+    debug_sink = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -5998,6 +6118,13 @@ def main(argv):
             i += 1
         elif k == "--label":
             label = v
+        elif k == "--debug-sink":
+            # #662: the u7 measurement, not a capture input. It enables Jack's own `--debug`
+            # sink (a FILE -- `crates/jack-cli/src/main.rs`, installed process-wide via
+            # `jack_provider::debug`) and reads it back after the drive, so the worker-pool
+            # lines carry timestamps and the ~30 s can be PLACED at the seam that spends it.
+            # The reference side never receives it, and no wait, bound or assertion reads it.
+            debug_sink = v
         elif k == "--cols":
             cols = int(v)
         elif k == "--rows":
@@ -6056,7 +6183,8 @@ def main(argv):
         # captures' manifests already carry those axes, and `compare_captures` is what enforces
         # them — which is why the flags have nothing to do here.
         if any(x is not None for x in (ref, jack, baseline, record, outdir, label, theme,
-                                       mock_tool, mock_reply, mock_thinking, mock_fault)):
+                                       mock_tool, mock_reply, mock_thinking, mock_fault,
+                                       debug_sink)):
             sys.exit("tui_parity_gate: --diff compares two recorded captures; it takes neither "
                      "--jack/--ref nor --baseline/--record/--outdir, nor a capture input such as "
                      "--theme or --mock-* (both manifests already name those axes)")
@@ -6067,6 +6195,12 @@ def main(argv):
     if not (jack and script and (ref or baseline or record)):
         usage()
         return 2
+    if debug_sink and not record:
+        # #662: the sink exits so the measurement can be read back, and a session that never
+        # exits would leave a file with nothing to read. A `--baseline`/`--ref` run on the
+        # reference side has no sink at all, so an instrumented run is a `--record` run.
+        sys.exit("tui_parity_gate: --debug-sink is instrumentation for a --record capture; "
+                 "it needs --record")
     if cols <= 0 or rows <= 0:
         sys.exit(f"tui_parity_gate: --cols/--rows must be positive, got {cols}x{rows}")
     if ref and (baseline or record):
@@ -6233,6 +6367,14 @@ def main(argv):
     homes = tempfile.mkdtemp(prefix="tui-parity-homes-")
     ref_env = dict(env, HOME=seeded_home(homes, "ref", cwd))
     jack_env = dict(env, HOME=seeded_home(homes, "jack", cwd))
+    if debug_sink:
+        # #662: capture the sink for THIS session only. `--debug-file` implies Jack's debug
+        # mode, which installs the process-wide sink the pool's line is written through
+        # (`jack_provider::debug::install`, `crates/jack-cli/src/main.rs`); the flag goes on
+        # the Jack argv, never into an env var, so the reference side of a `--record` run is
+        # untouched and its frame cannot move because of this.
+        os.makedirs(os.path.dirname(os.path.abspath(debug_sink)), exist_ok=True)
+        jack = " ".join([jack, "--debug-file", debug_sink])
     if theme:
         # #319 slice 4: the unit under test must PAINT the table the manifest will name, or the
         # capture and its provenance disagree. `JACK_THEME` is `Theme::from_vars`' documented
@@ -6293,6 +6435,11 @@ def main(argv):
             # product question for issue 662, so the harness reports its absence instead of
             # grading it with a wait invented here.
             require_guard=not any(c == "key" for c, _ in steps))
+        if debug_sink and record:
+            # #662: print BEFORE the record/verdict work below, so the arc is in the trace even
+            # when the capture is refused or the comparison reds. This PRINTS; it changes no
+            # wait, no bound, no cap and no assertion.
+            print_debug_arc(debug_sink)
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)

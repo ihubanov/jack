@@ -3741,6 +3741,45 @@ tui-parity:
       --script conformance/tools/tui_parity_task_list_script.txt
       --mock-tool TodoWrite --cols 160 --rows 40 --turn-wait 60
       --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7"'
+    # #662: THE SINK CAPTURE. This is the instrument, not a second measurement: it records the SAME
+    # u7 session into a THIRD directory with Jack's `--debug-file` sink turned on, so the harness
+    # prints the `jack-worker-pool:` lines with the sink's own timestamps and the ~30 s the u7
+    # `turn_reply` spends can be PLACED at the seam that spends it instead of guessed at.
+    #
+    # Why a separate invocation rather than a flag on the two above: those two legs are the
+    # determinism precondition for a COMMITTED fixture, and this record is not one. Keeping it
+    # apart means the graded chain (`capture`, `capture-b`, their `--diff`) has the same argv it
+    # had before, so nothing this instrument prints can move a verdict. `capture-debug/` is its own
+    # directory for the same reason every other chain has one — `--record` overwrites, and the
+    # slice diff picks a chain's newest entry by NAME, so a third recording must never land in a
+    # chain directory. The sink itself goes to `artifacts/` so it is downloadable beside the grids
+    # it explains, and `--turn-wait 60` matches the legs above: an instrument that waited shorter
+    # would print its own expiry where the thing it is measuring lives.
+    #
+    # What it may NOT do: change any wait, bound, cap or assertion. `--debug-sink` only appends
+    # `--debug-file <path>` to the JACK argv and prints the file back after the drive
+    # (`conformance/tools/tui_parity_gate.py`, `debug_arc`).
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-debug"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_task_list_script.txt
+      --mock-tool TodoWrite --cols 160 --rows 40 --turn-wait 60
+      --debug-sink "$CI_PROJECT_DIR/artifacts/tui-capture-u7/u7-debug.log"
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u7 (sink)"'
+    # The sink's own witness, asserted so the instrument cannot go quietly deaf: the file must
+    # exist and must carry at least one `jack-worker-pool:` line, or this step says so by name
+    # instead of leaving an empty artifact that reads like "no wait was spent". It grades the
+    # INSTRUMENT's presence, never the 30 s — placing that time is the note on #662, not a gate.
+    - |
+      /tmp/ptyenv/bin/python -c 'import os,sys
+      p="artifacts/tui-capture-u7/u7-debug.log"
+      assert os.path.exists(p), "no u7-debug.log: the --debug sink was never written, so the pool lines cannot be placed at all"
+      lines=open(p,encoding="utf-8",errors="replace").read().splitlines()
+      pool=[ln for ln in lines if "jack-worker-pool:" in ln]
+      assert pool, "u7-debug.log carries %d line(s) and NO jack-worker-pool: line -- the sink was captured but the graph pool never logged, so this session claimed no work" % len(lines)
+      print("U7 SINK WITNESS OK: %d sink line(s), %d jack-worker-pool line(s) -> %s" % (len(lines), len(pool), p))'
     # Same determinism precondition as every chain above: a U7 grid is evidence only once the same
     # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so this
     # pair can never silently compare against a `Read` capture.
