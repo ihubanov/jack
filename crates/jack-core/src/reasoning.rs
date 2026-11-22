@@ -826,7 +826,7 @@ impl TrackRecord {
             .filter(|(_, tally)| tally.taken >= 1)
             .map(|(kind, tally)| (kind.as_str(), tally))
             .collect();
-        rows.sort_by(|left, right| right.1.taken.cmp(&left.1.taken));
+        rows.sort_by_key(|left| std::cmp::Reverse(left.1.taken));
         rows
     }
 
@@ -12454,7 +12454,7 @@ mod tests {
     /// The track-record block, replayed from the two real examples the research track vendored.
     ///
     /// Each example is a real unit's step records, the record the run itself saved after recounting
-    /// them, and the block the reference renderer produced from that record. The producer here must
+    /// them, and the block the research track's renderer produced from that record. The producer here must
     /// turn the steps into the same counts and then the same text, character for character — no
     /// tolerance, because a block the model reads has to be reproducible from what was counted.
     #[test]

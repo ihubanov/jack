@@ -453,7 +453,7 @@ pub struct TrackRecordWording {
     /// How many of the most recent endings the `In order:` list shows. The counts stay over **all**
     /// attempts; only this list is cut.
     pub ends_shown: usize,
-    /// How many of an attempt's final steps count as "near the end". The reference uses 2, so an
+    /// How many of an attempt's final steps count as "near the end". The tested run uses 2, so an
     /// attempt's last two choices count and a one-step attempt counts its single step.
     pub near_end_tail: usize,
     /// The kind to count for a step whose producer assigned none.
