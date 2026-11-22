@@ -102,8 +102,8 @@ fn serve(first: String) -> String {
     format!("http://{addr}")
 }
 
-/// A per-test scratch config home, removed on drop including on the panic path — a failing or killed
-/// test must not leave a directory behind (#644: nothing of ours accumulates on the root disk).
+/// A per-test scratch config home, removed when the test ends — on the panic path too, so a failing
+/// or killed test leaves no directory behind (#644: nothing of ours accumulates on the root disk).
 struct ScratchHome {
     path: PathBuf,
 }
