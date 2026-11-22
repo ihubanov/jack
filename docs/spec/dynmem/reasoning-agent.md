@@ -1099,7 +1099,7 @@ frozen run; the *explanations* are this page's guesses and are labelled as such.
 | adoption | equal or better, ties adopt | tested |
 | no pointer | no lessons | tested (acceptance part 1 item 8) |
 | output hygiene | strip stray end-of-text token; first line only | tested |
-| rewrite trigger | **task-end FAILURE only** in v1 (F1–F4); the maze keeps 1.5× | Jack's decision (§5.1, §5.3) |
+| rewrite trigger | **task-end FAILURE only** in v1 (F1–F4); the maze keeps 1.5× **and the cold-start trigger** (§12.4) | Jack's decision (§5.1, §5.3) |
 | rewrites per task | **1** (one per failed task; the parse ladder is one rewrite retried) | Jack's decision (§6.3) |
 | adoptions per scope per phase | **3** (`ADOPTIONS_PER_PHASE`) | §6.3; the number is `[belief]` |
 | minimum tasks before ranking | **5** (`MIN_TASKS_FOR_COMPARISON`) | §6.3; `[belief]` |
@@ -1495,7 +1495,7 @@ not is a value in its `DomainSpec` (§2.4):
 | `outcome_rank` | completed (fewer steps) > out of budget > stuck | completed > stopped-unproven > stalled-out > stuck > out of budget (`done-or-continue`) |
 | `bounds.choices` | **Unlimited** | every eligible choice |
 | `bounds.latency` | **None** | 2 000 ms per choice |
-| rewrite trigger | **failed or > 1.5× the known route** — supplied by the **driver**, since only the driver knows the known route | task-end failure only (F1–F4) |
+| rewrite trigger | **three cases, all supplied by the driver**: (1) the attempt **failed**; (2) it took **> 1.5× the known route**; (3) **any attempt taken while no live lesson set exists** — the **cold-start trigger**, which fires whatever the attempt's outcome | task-end failure only (F1–F4) |
 | `completing_kind` | `goal` (the exit tile) | `None` for done-or-continue (S1) |
 | `when_no_directive` | **`DecisionCall`** — the short call with `(none)` as the instructions, which **is** the tested control arm (N1) | **`TodaysPath`** (§8.1) |
 | `adoptions_per_phase` | **`Unlimited`** — the reproduction is not capped | `ADOPTIONS_PER_PHASE = 3` (§6.3) |
@@ -1863,6 +1863,84 @@ order of magnitude as the maze's entire check, on **529 runs rather than 9 units
   thinking-off default, which §12.3's follow-up arms own.
 - **Selection is on a biased population** (§12.5.2): the tasks that branch. A good result on them is
   evidence about those tasks, and only those.
+
+---
+
+### 12.6 How a batch of headless runs shares lessons (note 34418 — Relates to #640)
+
+Every other section describes **one** run. A benchmark is **many** — each a fresh process, most in a
+fresh container — and this section answers one question only: **how do the lessons travel between
+them?** It does not design the choice point (§12.5's STATUS: that waits for measurement), and it is not
+about recall: why a container has no *semantic* recall is note 34418's subject and nothing here changes
+it.
+
+**Status first.** Neither the lesson store nor the embedding metric is on a turn's path today:
+`LessonFileStore` is constructed only inside `crates/jack-core/src/reasoning.rs`'s tests (every
+`LessonFileStore::open` call sits past the `mod tests` boundary at `:8651`), and `lesson_embed` is
+declared (`crates/jack-core/src/lib.rs:146`) but never called. So this section specifies the contract a
+batch **must** run under, not a behaviour already in use. Line numbers are read from `origin/main`
+`87847b6fd`.
+
+**A trial must never start a memory node.** A fresh container has no node, and booting one does not fit
+inside a trial: `START_TIMEOUT` is 30 s with `START_ATTEMPTS = 3` (`crates/jack-cli/src/sage_node.rs:263`,
+`:265`) — **up to 90 s** before a single choice is made — and the embed sidecar adds a
+`STARTUP_TIMEOUT` of 120 s (`crates/jack-sage/src/embed_server.rs:131`). The rule is **attach to a
+pre-started node, or run without one**.
+
+**The lesson store is why lessons do not need that node.** Lessons are Jack's own records on disk:
+`LESSONS_DIR = "lessons"` and `LESSONS_FILE = "lessons.jsonl"` (`crates/jack-core/src/reasoning.rs:5614`,
+`:5617`), **one file per scope** (`:5683`), kept deliberately outside the memory gate's facts domain
+(`:5619`). No read on that path is a network call.
+
+**So a batch shares lessons by mounting one directory.** Four rules, and the lock behaviour that makes
+them work:
+
+| rule | why it is this and not something else |
+|---|---|
+| **mount the same lesson directory into every trial** | the file store is the only channel; there is no server to point at, and none is started (above) |
+| **read-only while scoring** | a scored trial must not be able to change the evidence it is scored on. Reads take **no** lock — only the write paths do (`:5840`, `flock(LOCK_EX)` at `:5857`) — so a read-only mount is sufficient for a scored trial |
+| **writable only in the training phase** | training is where a generation is written and trialled. The lock is **per scope** and **exclusive**, so the store's single-writer rule already holds across processes with no second mechanism |
+| **the generation is pinned for the whole scored phase** | every scored trial must see **the same set**, or the cell measures several different agents. This is §6.3's pointer held still: the scored phase does not adopt |
+
+**What a trial must record about its memory** — four facts, because a cell that cannot state them
+cannot be interpreted:
+
+1. **whether the lesson directory was readable at all** — absent and empty are different claims, and a
+   trial that ran with no lessons is a **cold start** (§9.5), not a memory failure;
+2. **how many lessons were recalled**, per choice — already the acceptance item (§10.3);
+3. **whether they came from the pinned generation**, so a trial can be shown to belong to the same cell
+   as its neighbours;
+4. **the embedding endpoint the ranking used, named in the trial record.** `EmbeddingSimilarity`
+   (`crates/jack-core/src/lesson_embed.rs:627`) resolves its triple from `JACK_EMBED_URL` /
+   `JACK_EMBED_MODEL` / `JACK_EMBED_API_KEY` via `config_from_env` (`:581`), and it does not exist at
+   all unless **both** URL and model resolve (`crates/jack-dynmem/src/embed.rs:54`); the call is
+   `embed_texts` (`:113`) under a **20 s** timeout (`:118`), width `EMBED_DIM` = 1536
+   (`crates/jack-sage/src/embed_tier.rs:30`). **A run that fell back to `TokenOverlap` is a different
+   experiment** — the stand-in pins the selection *rule*, not the metric the frozen run tested
+   (`reasoning.rs:3284`) — so the metric actually used, not merely the endpoint configured, is recorded.
+
+   **Reachability is a precondition, not a given.** It is the one part of this row the record does not
+   establish: note 34418 lists "whether anything answers `:8791`/the embed port there" among what it did
+   **not** verify in the benchmark image. So the batch must **confirm** the endpoint from inside a trial
+   (one probe, and the metric named in the record) rather than assume the container can reach it. A
+   container that cannot is a `TokenOverlap` cell and must be reported as one.
+
+**Training tasks and scored tasks are disjoint.** Already a precondition of the comparison (§12.5.3),
+and the same requirement here: lessons learned on a task the scored set contains make the scored cell
+the training set's own improvement.
+
+**OPEN — concurrent training trials and the lock.** The lock makes writers **serialize per scope**; it
+does not say what a batch should do with several training trials at once. Two trials on **different**
+scopes do not contend. Two on the **same** scope serialize, and the loser's trial runs against a pointer
+that moved — which §6.4 already classes as `rejected-stale`, a wasted trial rather than a false one.
+Whether a batch should therefore be **one writer per scope by construction** (partition the training
+set, or queue it) is **not decided here**: it needs the cost of a wasted trial, which is OPEN 2.
+
+**OPEN — whether replay trials are affordable per training task.** §6.3's precondition is that v1 learns
+only where tasks replay, and every candidate costs a trial (§9.5). A training phase inside a batch
+therefore spends its budget on **trials as well as training runs**, and no figure in this page
+establishes that this fits. That is a measurement, not a design question, and it belongs with the other
+pre-registration gaps (§12.5.6 counts the switch-off survey the same way).
 
 ---
 
