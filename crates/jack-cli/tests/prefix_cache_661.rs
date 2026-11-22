@@ -486,20 +486,19 @@ fn decoded_len(span: &[u8]) -> usize {
 /// it. Note 34528 on #661: the cache works on the RENDERED text (system, then tool definitions,
 /// then messages), not on the JSON bytes, so the alphabetical key order is irrelevant and a byte
 /// measurement alone would mislead. These three are compared as VALUES, per field.
+#[derive(Clone)]
 struct Rendered {
     system: String,
     tools: String,
     messages: Vec<String>,
 }
 
-fn rendered(body: &[u8]) -> Rendered {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Rendered {
-            system: String::new(),
-            tools: String::new(),
-            messages: Vec::new(),
-        };
-    };
+/// Parsing happens ONCE in [`parsed_bodies`], which fails loudly on a body that does not parse.
+///
+/// Taking the parsed value here means this function has no empty-on-failure path. That path was the
+/// vacuous-green hole: a body that stopped parsing rendered as empty, empty compared equal to empty
+/// on every pair, and the gate reported a clean table while measuring nothing.
+fn rendered(value: &serde_json::Value) -> Rendered {
     // The system text is either a top-level `system` field or a leading `role: system` message,
     // depending on the adapter. Both are read so the comparison is adapter-agnostic — but on the
     // message form the leading system message is then EXCLUDED from `messages` below, because it is
@@ -547,13 +546,99 @@ fn first_diff(a: &str, b: &str) -> (usize, String, String) {
     (at, window(ab), window(bb))
 }
 
+/// Parse every recorded body ONCE, failing loudly on any that does not parse.
+///
+/// This is a FLOOR, not a convenience. The measurement used to parse with
+/// `unwrap_or(Value::Null)`, so a body that stopped parsing rendered as an EMPTY system text and an
+/// EMPTY tool list. Empty equals empty on every pair, so the gate printed a clean table while
+/// measuring nothing — it could pass vacuously. Naming the offending request turns that into a RED
+/// case instead, which is the difference between a gate and a decoration.
+fn parsed_bodies(bodies: &[Vec<u8>]) -> Vec<serde_json::Value> {
+    bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| {
+            serde_json::from_slice(body).unwrap_or_else(|err| {
+                panic!(
+                    "request {} of {} did not parse as JSON ({err}). The measurement cannot \
+                     compare rendered system text or tool lists it could not decode, and must not \
+                     report an empty-but-equal table as GREEN. Head: {}",
+                    index + 1,
+                    bodies.len(),
+                    String::from_utf8_lossy(&body[..body.len().min(200)])
+                )
+            })
+        })
+        .collect()
+}
+
+/// The pair sequence a comparison runs over: each request against the one before it.
+fn consecutive_pairs(each: &[Rendered]) -> Vec<(Rendered, Rendered)> {
+    each.windows(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect()
+}
+
+/// What the rendered comparison found, for every consecutive pair.
+///
+/// Lifted out of the measurement test so the RED case exercises the SAME counting rather than a
+/// copy of it. A fixture that re-implements the comparison proves something about the fixture, not
+/// about the code CI runs.
+struct Counts {
+    system_changed: usize,
+    tools_changed: usize,
+    shared_messages: Vec<usize>,
+    earlier_messages: Vec<usize>,
+    total_pairs: usize,
+}
+
+impl Counts {
+    /// Pairs whose surviving leading messages fall below the documented floor, as readable reasons.
+    ///
+    /// The floor is "all but the last [`RELOCATED_TAIL`] message": every other message keeps its
+    /// bytes, so a pair that loses more of them is rewriting history in place rather than
+    /// re-seating the ask.
+    fn message_floor_violations(&self) -> Vec<String> {
+        let mut violations = Vec::new();
+        for step in 0..self.total_pairs {
+            let shared = self.shared_messages[step];
+            let floor = self.earlier_messages[step].saturating_sub(RELOCATED_TAIL);
+            if shared < floor {
+                violations.push(format!(
+                    "pair {}: only {shared} of the {} earlier messages survived unchanged, below \
+                     the floor {floor} (all but the last {RELOCATED_TAIL}, the relocated live ask)",
+                    step + 1,
+                    self.earlier_messages[step]
+                ));
+            }
+        }
+        violations
+    }
+}
+
+fn count_pairs(pairs: &[(Rendered, Rendered)]) -> Counts {
+    Counts {
+        system_changed: pairs.iter().filter(|(a, b)| a.system != b.system).count(),
+        tools_changed: pairs.iter().filter(|(a, b)| a.tools != b.tools).count(),
+        shared_messages: pairs
+            .iter()
+            .map(|(a, b)| {
+                a.messages
+                    .iter()
+                    .zip(b.messages.iter())
+                    .take_while(|(x, y)| x == y)
+                    .count()
+            })
+            .collect(),
+        earlier_messages: pairs.iter().map(|(a, _)| a.messages.len()).collect(),
+        total_pairs: pairs.len(),
+    }
+}
+
 #[test]
 fn consecutive_requests_report_their_reusable_prefix() {
     let bodies = drive_and_record("table");
-    let values: Vec<serde_json::Value> = bodies
-        .iter()
-        .map(|b| serde_json::from_slice(b).unwrap_or(serde_json::Value::Null))
-        .collect();
+    let values: Vec<serde_json::Value> = parsed_bodies(&bodies);
 
     // Self-check on the two restated constants before they are used as an allowance. A drift in
     // either source literal must fail HERE, loudly, rather than quietly widening what counts as a
@@ -588,19 +673,50 @@ fn consecutive_requests_report_their_reusable_prefix() {
     // a cache keys on the rendered prompt (system, then tools, then messages), and that if the
     // system text changes every turn "that alone loses the whole cache every turn: say so first".
     // So the three verdicts are computed, then printed as a headline, then the evidence below.
-    let rendered_pairs: Vec<(Rendered, Rendered)> = bodies
-        .windows(2)
-        .map(|pair| (rendered(&pair[0]), rendered(&pair[1])))
-        .collect();
-    let system_changed = rendered_pairs
-        .iter()
-        .filter(|(a, b)| a.system != b.system)
-        .count();
-    let tools_changed = rendered_pairs
-        .iter()
-        .filter(|(a, b)| a.tools != b.tools)
-        .count();
-    let total_pairs = rendered_pairs.len();
+    let each: Vec<Rendered> = values.iter().map(rendered).collect();
+
+    // FLOORS — proof that this run MEASURED something rather than merely completed. Each of these
+    // is a way the old gate could be green while observing nothing: bodies that did not parse
+    // (now RED in `parsed_bodies`), a rendered block that came out empty, or a run that produced
+    // fewer pairs than the script drove. A floor that says "at least one pair" cannot tell a full
+    // measurement from a truncated one, so the pair count is the SCRIPTED number, not a minimum.
+    assert_eq!(
+        each.len(),
+        TURNS,
+        "the run drove {} request(s), but the script drives exactly {TURNS} rounds; a measurement \
+         over a different number of requests is not the measurement this test reports",
+        each.len()
+    );
+    for (index, request) in each.iter().enumerate() {
+        assert!(
+            !request.system.is_empty(),
+            "request {} rendered an EMPTY system text. An empty system text compares equal to \
+             every other empty one, which is how this table can look clean while measuring \
+             nothing.",
+            index + 1
+        );
+        assert!(
+            !request.tools.is_empty(),
+            "request {} rendered an EMPTY tool list. An empty tool list compares equal to every \
+             other empty one, which is how the tool-list column can look stable while measuring \
+             nothing.",
+            index + 1
+        );
+    }
+
+    let rendered_pairs: Vec<(Rendered, Rendered)> = consecutive_pairs(&each);
+    let counts = count_pairs(&rendered_pairs);
+    assert_eq!(
+        counts.total_pairs,
+        TURNS - 1,
+        "{} consecutive pairs were measured; {TURNS} requests make exactly {} pairs, so this \
+         table is incomplete",
+        counts.total_pairs,
+        TURNS - 1
+    );
+    let system_changed = counts.system_changed;
+    let tools_changed = counts.tools_changed;
+    let total_pairs = counts.total_pairs;
 
     println!("--- rendered prompt, in the order the wire renders it ---\n");
     if total_pairs > 0 && system_changed == total_pairs {
@@ -737,27 +853,106 @@ fn consecutive_requests_report_their_reusable_prefix() {
     // and re-pushed each turn (`reseat_live_ask` in `crates/jack-core/src/agent.rs`), so the final
     // message relocates rather than appending. One message may therefore differ; a second one
     // differing is not documented and would mean the transcript itself is being rewritten.
-    for (step, (a, b)) in rendered_pairs.iter().enumerate() {
-        let shared_msgs = a
-            .messages
-            .iter()
-            .zip(b.messages.iter())
-            .take_while(|(x, y)| x == y)
-            .count();
-        let floor = a.messages.len().saturating_sub(RELOCATED_TAIL);
-        assert!(
-            shared_msgs >= floor,
-            "pair {}: only {shared_msgs} of the {} earlier messages survived unchanged, below the \
-             floor {floor} (all but the last {RELOCATED_TAIL}, the relocated live ask). More than \
-             the documented tail is being rewritten in place, which costs the cache every message \
-             after it.",
-            step + 1,
-            a.messages.len()
-        );
-    }
+    let rewritten = counts.message_floor_violations();
+    assert!(
+        rewritten.is_empty(),
+        "the transcript is being rewritten in place — more than the documented relocated live ask \
+         is lost between consecutive requests, which costs the cache every message after it:\n  {}",
+        rewritten.join("\n  ")
+    );
     assert!(
         violations.is_empty(),
         "the JSON-byte prefix shrank below what the documented per-request rebuilds explain:\n  {}",
         violations.join("\n  ")
+    );
+}
+
+/// The RED case: proof the gate can go red, not just that it currently prints GREEN.
+///
+/// A CI gate that has never been observed failing is not a gate — it is a table with an `assert!`
+/// that nobody has watched fire. This runs the SAME [`count_pairs`] the measurement asserts on, over
+/// synthetic rendered pairs whose answer is known by construction, so each of the three ways the
+/// measurement can be wrong is shown to produce a non-zero count:
+///
+///   * a system text that differs on one pair  -> `system_changed == 1`
+///   * a tool list that differs on one pair    -> `tools_changed == 1`
+///   * two earlier messages rewritten in place -> a message-floor violation
+///
+/// It is a unit test of the comparison, deliberately without a provider: the point is the counting,
+/// and a red case that needed a live run to fail would be useless exactly when the run is broken.
+#[test]
+fn the_comparison_reports_a_regression_it_is_given() {
+    let seen = |messages: &[&str]| Rendered {
+        system: "SYSTEM TEXT".to_string(),
+        tools: "TOOL DEFINITIONS".to_string(),
+        messages: messages.iter().map(|m| (*m).to_string()).collect(),
+    };
+
+    // CONTROL: an unchanged pair must count as clean, or the red cases below would prove nothing
+    // (a comparison that always reports a change passes every red case trivially).
+    let steady = seen(&["ask", "answer", "ask-2"]);
+    let control = count_pairs(&[(steady.clone(), steady.clone())]);
+    assert_eq!(control.total_pairs, 1);
+    assert_eq!(
+        control.system_changed, 0,
+        "an unchanged system text was counted as changed"
+    );
+    assert_eq!(
+        control.tools_changed, 0,
+        "an unchanged tool list was counted as changed"
+    );
+    assert!(
+        control.message_floor_violations().is_empty(),
+        "an unchanged transcript was reported as rewritten in place: {:?}",
+        control.message_floor_violations()
+    );
+
+    // 1. One differing system text -> exactly one changed pair.
+    let mut system_moved = steady.clone();
+    system_moved.system = "SYSTEM TEXT (changed)".to_string();
+    let counts = count_pairs(&[(steady.clone(), system_moved)]);
+    assert_eq!(
+        counts.system_changed, 1,
+        "a change in the rendered system text was not counted; this is the first thing a prefix \
+         cache keys on, so a gate blind to it is blind to the worst case"
+    );
+    assert_eq!(
+        counts.tools_changed, 0,
+        "a system-only change also counted the tool list"
+    );
+
+    // 2. One differing tool list -> exactly one changed pair.
+    let mut tools_moved = steady.clone();
+    tools_moved.tools = "TOOL DEFINITIONS (deferred stub re-decided)".to_string();
+    let counts = count_pairs(&[(steady.clone(), tools_moved)]);
+    assert_eq!(
+        counts.tools_changed, 1,
+        "a change in the rendered tool list was not counted; a deferred stub being re-decided per \
+         request shows up exactly here and must not be silent"
+    );
+    assert_eq!(
+        counts.system_changed, 0,
+        "a tool-only change also counted the system text"
+    );
+
+    // 3. Two earlier messages rewritten in place -> below the documented floor.
+    //
+    // Four messages, so the floor is 4 - 1 = 3 unchanged leading messages. Only the first survives,
+    // because `m1` and `m2` were rewritten rather than appended: that is two messages lost, one more
+    // than the single relocated live ask the code documents.
+    let before = seen(&["m0", "m1", "m2", "m3"]);
+    let after = seen(&["m0", "M1-rewritten", "M2-rewritten", "m3"]);
+    let counts = count_pairs(&[(before, after)]);
+    assert_eq!(
+        counts.shared_messages,
+        vec![1],
+        "the comparison did not see only one leading message survive unchanged"
+    );
+    let rewritten = counts.message_floor_violations();
+    assert_eq!(
+        rewritten.len(),
+        1,
+        "two rewritten earlier messages were NOT reported as a floor violation, so the measurement \
+         would pass while the transcript was being rewritten in place: {rewritten:?}"
     );
 }
