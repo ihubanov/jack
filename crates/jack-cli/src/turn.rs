@@ -2989,6 +2989,77 @@ fn emit_line(line: &str) {
     let _ = out.flush();
 }
 
+/// #660: the text of a tool result, for the result frame.
+///
+/// Mirrors `jack_core::agent::tool_result_text` (private to that module, so this is a copy rather
+/// than a call): a plain string is the result, and a content-block array is the join of its `text`
+/// fields — the same extraction the session journal performs, so the frame and the journal agree on
+/// what the result's text is.
+fn frame_result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+/// #660: the two frame tallies a run keeps — calls put on the wire, results answered.
+///
+/// One handle rather than two `Arc`s so a terminal seam takes ONE extra argument instead of two.
+/// Shared because the terminal frame is written from three places and two of them hold no
+/// reference to the observer that incremented these.
+#[derive(Default)]
+pub(crate) struct FrameTallies {
+    calls: std::sync::atomic::AtomicU32,
+    results: std::sync::atomic::AtomicU32,
+}
+
+impl FrameTallies {
+    /// The process-wide tallies for this run.
+    ///
+    /// Process-wide rather than threaded through every emitter on purpose. `stream-json` is a
+    /// per-process format — one run, one process, one stdout — and the terminal frame is written
+    /// from three places, two of which (the stopped path and the signal threads) hold no reference
+    /// to the observer. A global read keeps this change to a NEW type plus its emit site, with no
+    /// new parameter on `emit_result`, `emit_stopped_result`, `emit_interrupted_result` or
+    /// `StopFrame` — the four signatures a second in-flight change (#659) may also touch.
+    ///
+    /// A held session runs several turns in one process, so its count is cumulative for the
+    /// session; it stays 0 unless a call genuinely never received a result. That is stated in the
+    /// spec page rather than papered over.
+    pub(crate) fn global() -> &'static Self {
+        static TALLIES: std::sync::OnceLock<FrameTallies> = std::sync::OnceLock::new();
+        TALLIES.get_or_init(FrameTallies::default)
+    }
+
+    /// Calls a `tool_use` block went out for and no `tool_result` frame came back for.
+    ///
+    /// Saturating: a defensive result counted twice must read as `0`, never as a wrapped huge
+    /// number that would look like a catastrophically truncated run.
+    pub(crate) fn unanswered(&self) -> u32 {
+        self.calls
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.results.load(Ordering::Relaxed))
+    }
+
+    /// Start a fresh count for the turn about to run.
+    ///
+    /// The count belongs to ONE terminal frame, and a held session writes several in one process.
+    /// Without this, a turn reports the SURPLUS LEFT BY AN EARLIER TURN: a call left unanswered in
+    /// turn 1 would still be counted in turn 2 even if turn 2 answered everything it asked for.
+    /// Process-global storage is what makes the reset necessary; the observer's construction is
+    /// where a turn begins, so it is the one place that can do this without adding a parameter to
+    /// the four emitter signatures #659 also touches.
+    pub(crate) fn reset(&self) {
+        self.calls.store(0, Ordering::Relaxed);
+        self.results.store(0, Ordering::Relaxed);
+    }
+}
+
 /// #605: the `-p` path's per-event `stream-json` emitter.
 ///
 /// Before this, `-p` wired NO observer (its own comment said "`-p` draws no tree"), and every
@@ -3011,6 +3082,9 @@ struct StreamJsonObserver {
 
 impl StreamJsonObserver {
     fn new(seq: Arc<AtomicU64>, session_id: String, model: String) -> Self {
+        // A new observer means a new turn is about to run, so the frame tallies start from zero —
+        // see `FrameTallies::reset`. Doing it here keeps the emitters' signatures untouched.
+        FrameTallies::global().reset();
         Self {
             seq,
             session_id,
@@ -3050,6 +3124,9 @@ impl jack_core::TurnObserver for StreamJsonObserver {
     }
 
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        // #660: count the call BEFORE the frame is written, so a run that ends between the call and
+        // its answer still has the call on record and the terminal frame can report it.
+        FrameTallies::global().calls.fetch_add(1, Ordering::Relaxed);
         let ev = AssistantEvent::tool_use(
             input,
             call_id,
@@ -3063,17 +3140,33 @@ impl jack_core::TurnObserver for StreamJsonObserver {
         }
     }
 
-    /// #605: REQUIRED by the trait (no default), and deliberately a no-op.
-    fn tool_result(
-        &self,
-        _call_id: &str,
-        _content: &Value,
-        _outcome: Option<&Value>,
-        _is_error: bool,
-    ) {
-        // The observed vocabulary has no tool-result frame, and §7 records tool-lifecycle frames as
-        // NOT pinned, so emitting one here would invent a frame kind. The call is already on the
-        // wire as the `tool_use` block above; the run's answer rides the terminal `result` frame.
+    /// #660: the answer to the `tool_use` block [`Self::tool_call`] already emitted.
+    ///
+    /// Before this the callback was a deliberate no-op: the vocabulary had no result frame and §7
+    /// recorded tool-lifecycle frames as NOT pinned. That left a captured run with every call and
+    /// no outcome, so nothing about how it handled a failure was measurable — a hand-check of 20
+    /// failed trials found no tool result at all. This change creates the frame, and this comment
+    /// now records what replaced the absence rather than the absence itself.
+    ///
+    /// The text is REDACTED here, not in [`stream_json`]: the scrubber lives in `jack-core` and
+    /// `jack-tui` does not depend on it, so the frame type accepts already-redacted text. Bounding
+    /// and the true byte count stay on the frame side, where they are a property of the wire shape.
+    fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
+        // #660: the answer arrived, so it is no longer outstanding. Counted BEFORE the frame is
+        // written, so the terminal total can never include a result already on the wire.
+        FrameTallies::global().results.fetch_add(1, Ordering::Relaxed);
+        let text = jack_core::redact_secrets(&frame_result_text(content));
+        let ev = stream_json::ToolResultEvent::new(
+            call_id,
+            &text,
+            outcome,
+            is_error,
+            &self.session_id,
+            self.next_id(),
+        );
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
     }
 
     /// #612 observability (#592 note 33092): one `system`/`planner_inference` frame per inference
@@ -3155,7 +3248,12 @@ impl jack_core::TurnObserver for TeeObserver<'_> {
         self.inner.tool_call(call_id, name, input);
     }
 
+    /// #660: the stream emitter goes FIRST, then the hook adapter — the same order every other
+    /// callback above follows. Before this the tee forwarded only to `inner`, so on the `-p` path
+    /// (which wires the tee, not the bare observer) a result frame could never have been written
+    /// even once the vocabulary had one.
     fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
+        self.stream.tool_result(call_id, content, outcome, is_error);
         self.inner.tool_result(call_id, content, outcome, is_error);
     }
 
@@ -3310,7 +3408,11 @@ fn emit_result(
     .with_stop_gate(stop_gate_facts_of(
         &prep.agent.run_counters(),
         Some(&result.outcome),
-    ));
+    ))
+    // #660: how many tool calls went out unanswered. ALWAYS attached, `0` included, by the same
+    // "surface the zero" rule the counts above follow: a capture that looks short and a run that
+    // genuinely answered every call must be distinguishable without guessing.
+    .with_unanswered_calls(FrameTallies::global().unanswered());
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
@@ -3450,7 +3552,11 @@ fn emit_interrupted_result(
     .with_gate_attempts(gate_attempts())
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
-    .with_malformed_tool_calls(malformed_calls);
+    .with_malformed_tool_calls(malformed_calls)
+    // #660: and the unanswered-call count, which matters MOST here: a run interrupted between a
+    // call and its result is exactly the case the count exists to make readable, and this is the
+    // seam a killed run reaches.
+    .with_unanswered_calls(FrameTallies::global().unanswered());
     if let Some(facts) = stop_gate {
         terminal = terminal.with_stop_gate(facts);
     }
