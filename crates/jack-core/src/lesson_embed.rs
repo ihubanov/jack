@@ -490,6 +490,15 @@ fn read_response(stream: &mut TcpStream, deadline: Instant, url: &str) -> Result
                 ));
             }
             Err(e) => {
+                // PRODUCT ORDER: a buffer that already holds more than the cap is refused as the
+                // cap, whatever the socket does next. A peer that has sent over-cap bytes has
+                // already answered the only question the cap asks, so a reset arriving afterwards
+                // must not relabel it as a transport failure. A reset BELOW the cap is a genuinely
+                // truncated response and stays a read failure — that is the distinction, and it is
+                // why this check is on the buffered length rather than on every error.
+                if raw.len() > MAX_RESPONSE_BYTES {
+                    return Err(over_cap(url, raw.len()));
+                }
                 return Err(format!(
                     "the embedding call to {url} failed while reading: {e}"
                 ))
@@ -1331,16 +1340,73 @@ mod tests {
 
     /// Serve one canned HTTP response over a real loopback socket, with a canned request read
     /// first. Returns once the handler thread has finished writing.
+    ///
+    /// The request is read to its **declared** end, never with a single `read`. That single read
+    /// was the cause of this test's CI failure on MR !1660, and the mechanism is worth keeping
+    /// written down because it looks like a client bug and is not: the client writes its head and
+    /// its body as two separate `write_all`s, so the first segment can carry only the head.
+    /// Whatever is still queued on this socket when it closes makes the close **abortive** — the
+    /// kernel sends an RST instead of a FIN — and an RST DISCARDS the response bytes the client has
+    /// not yet consumed. The client's `read` then fails part-way into the body, BELOW
+    /// `MAX_RESPONSE_BYTES`, so the cap check has not run yet and the transport correctly reports a
+    /// read failure ("Connection reset by peer") instead of the cap — which is the panic CI showed.
+    /// Draining the request and holding the socket open makes the exchange end on the client's own
+    /// cap, deterministically. The cap now wins over a later read error once the buffered bytes
+    /// exceed it (see `read_response`); a reset BELOW the cap is still a truncated response and
+    /// stays a read failure rather than being relabelled as "the peer sent too much".
     fn serve(response: String) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().expect("an address").port();
         std::thread::spawn(move || {
             if let Ok((mut socket, _)) = listener.accept() {
                 let mut buf = [0u8; 8192];
-                let _ = socket.read(&mut buf);
+                // Read the head, then exactly the `Content-Length` the client declared, so the
+                // receive queue is EMPTY when this socket closes and the close is a clean FIN.
+                let mut request: Vec<u8> = Vec::new();
+                let want = loop {
+                    if let Some(sep) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..sep]).to_ascii_lowercase();
+                        let declared = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.trim() != "content-length" {
+                                    return None;
+                                }
+                                value.trim().parse::<usize>().ok()
+                            })
+                            .unwrap_or(0);
+                        break sep.saturating_add(4).saturating_add(declared);
+                    }
+                    match socket.read(&mut buf) {
+                        Ok(0) | Err(_) => break request.len(),
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                };
+                while request.len() < want {
+                    match socket.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket.set_write_timeout(Some(Duration::from_secs(10)));
                 let _ = socket.write_all(response.as_bytes());
-                // The peer may stop reading at the cap; ignore the reset its close produces.
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+                // HOLD the connection open until the CLIENT closes it, so the client's own cap is
+                // what ends the exchange. Closing first is what made this flaky: if anything is
+                // still queued on the socket — the unread tail of an over-cap body — the close is
+                // abortive, the kernel sends an RST, and an RST DISCARDS response bytes the client
+                // has not consumed. The client would then report "Connection reset by peer" from
+                // BELOW the cap, where the cap check has not run yet, which is the failure CI saw.
+                // A read here returns 0 exactly when the client closes its side; the timeout only
+                // bounds a client that never does, so a stuck test cannot hang the suite.
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut drain = [0u8; 4096];
+                loop {
+                    match socket.read(&mut drain) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
             }
         });
         port
