@@ -1243,13 +1243,22 @@ the A/B: a single flag that changed both would make the effect unattributable.
 the **confirmation** step that selects the A/B's task list (§12.2), not as the evidence for this
 choice. It is not available to this page (the logs are not in the tree).
 
-**STATUS — 2026-11-22: the first target named above is MEASURED NON-VIABLE, and its producer is
-paused.** Recorded here because everything below assumed this target would carry the comparison.
+**STATUS — 2026-11-22 (corrected): the base rate of the choice named above is NOT MEASURED, and its
+producer is paused.** Recorded here because everything below assumed this target would carry the
+comparison.
 
-1. **Measured.** The stop gate refused an unproven end of turn in **2 of 240** benchmark trials
-   (0.8%, both in one arm). At that base rate no affordable sample separates four arms, so the
-   done-or-continue comparison is **not runnable**. The definition stays **merged and unarmed**;
-   nothing new is built for it.
+1. **Not measured — and an earlier count of it was wrong.** An earlier version of this block stated
+   that the stop gate refused an unproven end of turn in 2 of 240 trials. That figure read a counter
+   which does **not** record refusals: it counts a different event entirely, and zero is its normal
+   value. The refusal count itself is **recorded nowhere** — it is a local of the turn loop and never
+   reaches the result line — so **how often this choice arises is unknown in every arm**, rather than
+   known to be low. An earlier "the check was never asked" reading does not survive either: the
+   `verified` key is written by only one of several terminal emitters, and a run stopped from outside
+   ends through one that omits it, so an absent key cannot be read as intent. The definition stays
+   **merged and unarmed**, and the producer stays **paused** until the stop gate's own decisions are
+   recorded in the result line — evaluations, refusals handed back, the verdict per evaluation, the
+   ending and why, and an explicit "the gate did not decide" marker rather than an omitted key — and
+   **one measuring pass** has run on that instrumented build.
 2. **Next candidate under evaluation: the choice after a failed command.** Volume is the reason
    (tens per task, against a few for planner splits) and it has a step-level failure signal code can
    compute. It is gated by five counts and four thresholds **fixed in advance** so they cannot be
@@ -1258,10 +1267,10 @@ paused.** Recorded here because everything below assumed this target would carry
    **15 points**; and failed trials spend at least **twice** the share of steps in failure streaks
    that passed trials do. Proceed only if **all four** hold.
 3. **If they miss**, the finding is that this mechanism has **no fitting choice point on this
-   benchmark**, and the completion check is examined instead. That direction is already measured in
-   part: of **9** failed runs, **5 never asked** the check, **2 were wrongly accepted**, and **2** were
-   unverified without a refusal. That count is a **partial run** and must be recomputed before it is
-   quoted as final.
+   benchmark**, and the completion check is examined instead. One observation there does stand: a
+   done the judge **accepted** on a task the benchmark **failed** was seen in **2 of 34** frames of a
+   **partial** run. Nothing else from that table survives — the rest of it turned on the same
+   absent-key and refusal reading corrected in point 1, so the failure split is **not** quoted here.
 
 ### 11.2 Then, the same mechanism, not four integrations
 
@@ -1401,11 +1410,13 @@ and 12**. Expected: no-memory ≈48%, memory before training ≈ equal, memory a
 
 ### 12.5 The Jack-task comparison — the test that matters, pre-registered (Relates to #640)
 
-> **STATUS — 2026-11-22: NOT SCHEDULED.** This comparison is **not runnable** on the present evidence
-> and **no arm of it will run**. The choice point it is built on fires too rarely to measure (2 of 240
-> trials), so the section is kept as the merged, unarmed definition. See the STATUS block in §11.1 for
-> the measurement, the next candidate under evaluation, and what is examined if that candidate misses.
-> Everything below is **unchanged and unamended**.
+> **STATUS — 2026-11-22 (corrected): NOT SCHEDULED.** The base rate of the choice point this section
+> is built on is **NOT MEASURED** — an earlier count read a counter that does not record refusals, so
+> nothing is known about how often the choice arises. **No arm of this section will run** until the
+> stop gate's decisions are recorded in the result line and one measuring pass has run on that
+> instrumented build, so the section is kept as the merged, unarmed definition. See the STATUS block
+> in §11.1 for the correction, the next candidate under evaluation, and what is examined if that
+> candidate misses. Everything below is **unchanged and unamended**.
 
 **The operator's standing condition, stated first because everything below is subordinate to it:** a
 maze-only gain counts as a **FAILURE**. §12.4 above is an **instrument check** — it shows Jack runs the
