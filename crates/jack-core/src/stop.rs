@@ -48,6 +48,22 @@ pub enum TurnOutcome {
     /// **retry's** class — the last thing that went wrong — so the visible error names what the
     /// second reply did; the first discard is in the debug log.
     Degenerate(crate::degenerate::DegenerateClass),
+    /// #658: the model kept emitting tool calls whose **arguments** would not parse. Unlike
+    /// [`Self::Degenerate`], which discards a bad *answer* and re-asks blindly once, this fault is
+    /// repairable: each round the model is told which call, which argument, and what the parser
+    /// said. `rounds` is how many corrections were spent before the budget ran out and `calls` is
+    /// how many malformed calls the whole run produced, so a supervisor or a benchmark can tell
+    /// this dead path from a finished run and count it.
+    ///
+    /// Deliberately a distinct variant from [`Self::Degenerate`]: reusing the degenerate class
+    /// would report "the retry was unusable too", which is a different story — nothing was retried
+    /// blindly here, and the number of corrections is the fact an operator needs.
+    MalformedToolCalls {
+        /// Corrective rounds spent before the run's budget was exhausted.
+        rounds: u32,
+        /// Malformed tool calls counted over the whole run.
+        calls: u32,
+    },
     /// #649 (A.2 rung 4): the done-check could not settle the turn in **code** — the task's own
     /// acceptance surface does not prove the goal from this run's call log — and no judge answered
     /// either. The missing rung is named, so "the judge never voted" is a fact the operator and a
@@ -99,6 +115,12 @@ impl TurnOutcome {
                 "the model's reply was unusable ({}) and its retry was unusable too; the turn \
                  produced no answer",
                 class.plain_english()
+            )),
+            // #658: says the dead path in the operator's terms — the model could not format its
+            // arguments, corrections were spent, and no answer exists. Never reads as a finish.
+            TurnOutcome::MalformedToolCalls { rounds, calls } => Some(format!(
+                "the model issued {calls} tool call(s) whose arguments were malformed; {rounds} \
+                 correction(s) did not fix it and the turn produced no answer"
             )),
             // #649 (A.2 rung 4): says the missing rung, not merely "not verified" — the code chain
             // looked at the task's own acceptance surface and the log does not reach it.

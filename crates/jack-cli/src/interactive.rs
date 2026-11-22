@@ -1378,6 +1378,10 @@ pub async fn run_interactive(
     // and an explicit `=1` from an existing launcher keeps it on.
     let verify_settings = jack_core::VerificationSettings::from_env();
     agent_config.verify = verify_settings.clone();
+    // #658: the same resolution the `-p` turn makes, so an interactive session and a headless run
+    // answer a malformed tool call the same way. `JACK_MALFORMED_TOOL_CALL_ROUNDS` sets the number
+    // of corrective rounds; the loop reads it from `self.config.malformed`.
+    agent_config.malformed = jack_core::malformed::MalformedSettings::from_env();
     // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
     // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
     // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
@@ -3557,7 +3561,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::JudgeUnreachable
         // §4.4 (#543): the reply was discarded as degenerate and its one retry was too, so the turn
         // has no answer at all. The plain-English cause travels in `failure_detail`.
-        | TurnOutcome::Degenerate(_) => StopReason::Error,
+        | TurnOutcome::Degenerate(_)
+        // #658: the model could not format its tool-call arguments and the corrections ran out;
+        // no answer exists, so it is an error. The cause travels in `failure_detail`.
+        | TurnOutcome::MalformedToolCalls { .. } => StopReason::Error,
     }
 }
 
