@@ -210,6 +210,10 @@ fn finish_turn(
     prompt: &str,
     last_assistant_message: &str,
 ) -> Result<(), String> {
+    // #661: a START marker before the step, not only the `ms=` line after it. A run KILLED inside
+    // this step leaves `session-write-start` with no matching `session-write`, which names the step
+    // it died in instead of leaving the reader to infer it from an absence.
+    jack_core::exit_stage::log_start("session-write-start");
     let session_start = Instant::now();
     if let Some(session) = session {
         for message in &messages[initial_len..] {
@@ -224,6 +228,7 @@ fn finish_turn(
     // #661: `session-write`, then `stop-hook` — two stages of the exit path that were previously a
     // single unmeasured step. Both lines are written after their step returns; neither changes it.
     jack_core::exit_stage::log_exit("session-write", session_start);
+    jack_core::exit_stage::log_start("stop-hook-start");
     let stop_hook_start = Instant::now();
     hooks.stop_turn(permission_mode, last_assistant_message);
     jack_core::exit_stage::log_exit("stop-hook", stop_hook_start);
@@ -848,6 +853,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         Some(tee) => tee,
         None => &hook_observer,
     };
+    jack_core::exit_stage::log_start("run-with-return-start");
     let run_with_start = Instant::now();
     let run_result = prep
         .agent
@@ -943,6 +949,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 // #661: `git-scan` — `external_changes` runs two `git` subprocesses with NO
                 // timeout of their own, so this is the second unbounded step on the exit path
                 // (`crate::git::external_changes`). Observed after the fact only.
+                jack_core::exit_stage::log_start("git-scan-start");
                 let git_scan_start = Instant::now();
                 let external = crate::git::external_changes(&prep.cwd);
                 jack_core::exit_stage::log_exit("git-scan", git_scan_start);
@@ -1142,6 +1149,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // terminal `result` (`docs/spec/tui/stream-json.md` §2/§3,
             // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
             // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
+            jack_core::exit_stage::log_start("result-write-start");
             let result_write_start = Instant::now();
             if format == "stream-json" {
                 // #605: the init preamble and the assistant/tool frames were already written as the
@@ -1174,10 +1182,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             note_promised_resume(&last_text, "the turn is ending", true);
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
+            jack_core::exit_stage::log_start("session-end-hook-start");
             let session_end_hook_start = Instant::now();
             prep.hooks.session_end("other");
             jack_core::exit_stage::log_exit("session-end-hook", session_end_hook_start);
             // §13 (#303 S2): the session-end lifecycle observation, fail-soft like every write.
+            jack_core::exit_stage::log_start("session-end-write-start");
             let session_end_write_start = Instant::now();
             if let Some(capture) = &prep.memory {
                 capture.record_session_end("other", None);

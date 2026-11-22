@@ -9,8 +9,14 @@
 //! 2. **45 of 47 killed trials left no stream frames at all** — only five lines of startup
 //!    warnings — so two weeks of speed questions were answered by inference.
 //!
-//! These three line shapes are the *observation* half of the answer:
+//! These line shapes are the *observation* half of the answer — the `jack-exit` family (a start
+//! marker, a stage cost, and one total), plus the hold heartbeat and the judge line:
 //!
+//! * `jack-exit: stage=<name> started=1` — a **start marker**, written on ENTRY to a blocking stage.
+//!   Its only fact is that entry happened, so it carries no duration at all. Together with the
+//!   matching `ms=` line it brackets the step: a run killed *inside* the step leaves the marker with
+//!   no close, which names the step it died in rather than leaving the reader to infer it from an
+//!   absence. Every step named in note 34643 has one.
 //! * `jack-exit: stage=<name> ms=<elapsed>` — one per exit stage named in note 34643.
 //! * `jack-exit: stage=<name> total_ms=<elapsed>` — the **total** a whole driver took, for the one
 //!   figure that is a sum rather than a step (`run-turn-return`). Deliberately a different field
@@ -23,10 +29,11 @@
 //!
 //! # Behaviour no-op
 //!
-//! Nothing here decides anything. A stage line is written *after* the step it names has returned, so
-//! it cannot change when a step runs, how long it waits, or what the run exits with. Every line goes
-//! to [`jack_provider::debug::log`], which is a **no-op unless `--debug`/`--debug-file` installed a
-//! sink** (`jack_provider::debug`'s absent case), so an ordinary run pays no I/O for any of it.
+//! Nothing here decides anything. A start marker is written *before* its step and a stage line
+//! *after* the step it names has returned, so neither can change when a step runs, how long it
+//! waits, or what the run exits with. Every line goes to [`jack_provider::debug::log`], which is a
+//! **no-op unless `--debug`/`--debug-file` installed a sink** (`jack_provider::debug`'s absent
+//! case), so an ordinary run pays no I/O for any of it.
 //!
 //! # Why the elapsed is a real elapsed
 //!
@@ -222,6 +229,7 @@ mod tests {
             "session-end-hook",
             "session-end-write",
             "runtime-shutdown",
+            "node-detach",
             "signal-join",
         ] {
             assert_eq!(
@@ -243,6 +251,38 @@ mod tests {
             !start_line("memory-commit-start").contains("ms="),
             "a start marker must carry no duration at all"
         );
+        // Every TIMED stage on the exit path is bracketed by a start marker, listed here as
+        // (start marker, timed stage). Pinned as a set so a rename cannot silently leave a step that
+        // is timed but not bracketed — the pair is what makes a kill INSIDE the step legible, and a
+        // missing marker degrades that step back to "inferred from an absence".
+        //
+        // The names are not mechanically `stage + "-start"`: the memory commit emits
+        // `memory-commit-start` and closes on `memory-commit-done`, because the step's own name
+        // already says what it is, so the list names both halves explicitly.
+        for (start, timed) in [
+            ("run-with-return-start", "run-with-return"),
+            ("memory-commit-start", "memory-commit-done"),
+            ("session-write-start", "session-write"),
+            ("stop-hook-start", "stop-hook"),
+            ("git-scan-start", "git-scan"),
+            ("result-write-start", "result-write"),
+            ("session-end-hook-start", "session-end-hook"),
+            ("session-end-write-start", "session-end-write"),
+            ("runtime-shutdown-start", "runtime-shutdown"),
+            ("node-detach-start", "node-detach"),
+            ("signal-join-start", "signal-join"),
+        ] {
+            assert_eq!(start_line(start), format!("jack-exit: stage={start} started=1"));
+            assert!(
+                !start_line(start).contains("ms="),
+                "a start marker must carry no duration at all: {start}"
+            );
+            assert_eq!(
+                exit_line(timed, Duration::from_millis(1)),
+                format!("jack-exit: stage={timed} ms=1"),
+                "the stage a marker brackets must be a timed stage: {timed}"
+            );
+        }
         assert_eq!(
             total_line("run-turn-return", Duration::from_millis(7341)),
             "jack-exit: stage=run-turn-return total_ms=7341"

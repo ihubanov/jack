@@ -1178,6 +1178,7 @@ fn main() -> ExitCode {
     // then goes — the click of the terminal returning beats a worker's bookkeeping.
     // #661: `runtime-shutdown` — the bounded grace that follows `run`. Measured between two
     // `Instant`s, never bounded here: the 2000 ms below is unchanged.
+    jack_core::exit_stage::log_start("runtime-shutdown-start");
     let runtime_shutdown_start = std::time::Instant::now();
     runtime.shutdown_timeout(std::time::Duration::from_millis(2000));
     jack_core::exit_stage::log_exit("runtime-shutdown", runtime_shutdown_start);
@@ -1187,7 +1188,14 @@ fn main() -> ExitCode {
     // sentinel's pid+starttime liveness rather than pinning the node forever. Placed here, after
     // `run`, so it fires on EVERY exit path (a `-p` turn, the interactive session, a refused
     // subcommand, a `--dump-*` surface that attached a node to read the board).
+    // #661: `node-detach` — the SAGE detach that takes a lock and touches the filesystem. `detach`
+    // already emits its own `jack-teardown:` line with per-step costs, but that line is written
+    // INSIDE the call and so cannot say whether the call returned. Bracketed here, a kill inside it
+    // leaves `node-detach-start` with no `node-detach`, and a run that never attached says `ms=0`.
+    jack_core::exit_stage::log_start("node-detach-start");
+    let node_detach_start = std::time::Instant::now();
     sage_node::detach_on_exit();
+    jack_core::exit_stage::log_exit("node-detach", node_detach_start);
     // #239: if a terminating signal was recorded, a watcher thread is running the SAME teardown — and
     // its teardown is what unblocks the SAGE call above, so this thread can reach here while the
     // watcher is only PART-WAY through it. Returning now would exit the process out from under the
@@ -1195,6 +1203,7 @@ fn main() -> ExitCode {
     // watcher then re-raises the signal and the process dies of it.
     // #661: `signal-join` — the one unbounded join on the exit path, reached only when a fatal
     // signal was recorded (`FATAL_SIGNAL != 0`). A clean exit returns instantly and says `ms=0`.
+    jack_core::exit_stage::log_start("signal-join-start");
     let signal_join_start = std::time::Instant::now();
     sage_node::await_signal_shutdown();
     jack_core::exit_stage::log_exit("signal-join", signal_join_start);
