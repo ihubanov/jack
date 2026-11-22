@@ -1574,17 +1574,42 @@ readings. Re-runs for `reward_valid = false` are additional and are budgeted at 
 rate (note 33699's original run lost 19 of 89 cells to invalidity — **21%**, a figure that must be
 budgeted for, not assumed away).
 
-**Tokens — derived from the only measured Jack figure.** Jack has **no** token telemetry (note 32189), so
-the comparison is priced in **turns** and converted only as an estimate: a turn is one request, and
-note 32189 measured Terminus's requests at **2.7k–6.5k prompt tokens**, 77–94% cache-served, with Jack
-running **4.1×** the steps of Terminus on the same task. At ~350 s and ~40 turns a run, 240 runs ≈
-9 600 turns. **This is an estimate and is labelled `[belief]`**; it becomes a measurement when H6's
-telemetry defect is fixed.
+**Tokens — a BOUND, derived from the per-request figures note 32189 measured, not a measurement of
+Jack.** Jack's own counters are all zero (note 32189), so the number below is built from the two
+quantities that *are* measured: **~40 turns per run** (30/33/55 observed) and Terminus's
+**2.7k–6.5k prompt tokens per request** with **~412 completion tokens**, 77–94% cache-served. Jack runs
+4.1× Terminus's steps, so its per-request figures are the closer analogue and its turn count is measured
+on its own binary:
+
+| per run | low | high |
+|---|---|---|
+| prompt (40 turns × 2.7k–6.5k) | 108k | 260k |
+| completion (40 × ~412) | ~16k | ~16k |
+| **total per run** | **124k** | **276k** |
+
+| block | runs | tokens (low–high) |
+|---|---|---|
+| switch-off survey | 89 | 11M – 25M |
+| P1 (held-out, flag off) | 40 | 5M – 11M |
+| **P3 (scored, 3 arms × 40 × 2)** | **240** | **30M – 66M** |
+| P2 (training, at ~2 passes) | 80 | 10M – 22M |
+| **whole experiment** | **449** | **56M – 124M** |
+
+At the `r = 4` alternative the scored block doubles to **60M–133M** and the whole experiment to
+**~86M–191M**. **Cache-adjusted, the scored block's effective cost is ~5M–20M token-equivalents**
+(77–94% of the prompt served from cache at roughly a tenth of the input price) — the *billed* figure is
+far below the raw token count, and which one is reported must be stated in the pre-registration.
+
+`[belief]` Both ends of the range are estimates: the low end assumes prompt reuse stays at the measured
+ceiling and Jack's turns sit near 30, the high end assumes no reuse and 40 turns at Terminus's largest
+prompt. The true value is only obtainable by fixing the telemetry defect in H6 — until then this is the
+figure to *budget against*, clearly labelled as a bound rather than a reading.
 
 For scale only — **not** Jack's figure: the maze's memory unit is **3.1–5.9 M tokens, 2.5–4.9 h wall**,
 and its whole 9-unit check is **~30 M tokens, ~5 h wall** with 6 memory units in parallel (note 34204).
 The Jack comparison is **more expensive per unit**, because a maze unit is thousands of tiny choice calls
-while a Jack task is tens of large requests with real tool output.
+while a Jack task is tens of large requests with real tool output — and its whole cost lands in the same
+order of magnitude as the maze's entire check, on **449 runs rather than 9 units**.
 
 #### 12.5.7 What this does not show
 
