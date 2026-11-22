@@ -1097,6 +1097,60 @@ frozen run; the *explanations* are this page's guesses and are labelled as such.
 `[belief]` rows are parameters for the A/B to tune, not measured laws, and the A/B reports the values it
 actually ran with (§12.2).
 
+### 9.7 The track record — a code-counted record fed to the rewrite (Relates to #640)
+
+The research track's overnight run showed this block, together with the `CandidateOnColdStart` tie rule,
+raised held-out solves from 59 to 93 of 120. It is **counted by code, never by a model**, and it is
+domain-parameterised: the mechanism knows no kinds and no domain words. Everything it says about a kind, an
+ending or a lesson comes from the domain's `TrackRecordWording`; the renderer only substitutes counts into
+those templates.
+
+**What is counted.** One record per memory unit. It starts empty with the unit and is **never reset**: a
+rewrite is fed the record, not shown a window of it. It is fed only by **training** attempts — the attempt
+on each training maze, and the trial attempt of a candidate set. **Held-out evaluation attempts are never
+counted.** The no-memory arm and the old-rewriter arm have none.
+
+Input per attempt: its step records in order (one per choice, forced choices included), how it ended
+(`goal` | `budget` | `no_option`), its moves, and the set number in use.
+
+| counted | rule |
+|---|---|
+| per **kind** — the taken option's kind (`unexplored` / `one-way` / `beacon` / `goal` by the label the agent sees; missing or empty counts as `unexplored`) | `taken` +1 per step with that taken kind; `blocked` +1 if the step is failed; `next_failed` +1 if the step is **not** failed and the next step of the same attempt **is**; `near_end` +1 if the attempt ended `budget` or `no_option` and the step is one of its last two (`index >= steps - 2`; a one-step attempt counts that step) |
+| per **lesson**, keyed by **exact lesson text** (not `when`, not the set number) | `used` +1 per standing source entry; `obeyed` +1 per such entry with `obeyed`; `attempts` +1 per attempt in which the lesson was obeyed at least once; `reached` +1 per such attempt that ended `goal` |
+| per **attempt** | appended in order: `end`, `moves`, set number in use, step count |
+
+`failed` means the walk to the option, or the final step through its exit, was **blocked** — any step result
+other than a move or reaching the goal. **Running out of moves on the way is not `failed`.** A forced choice
+has no sources, so it contributes to the kind tallies and to nothing in the lesson tallies.
+
+**Order of feeding.** (1) the training maze's attempt ends → it is added (set number = the live set, `0` if
+none); (2) the rewrite decision is made as before (skipped after a clean solve when a set is held) — the
+attempt was added whether or not a rewrite follows; (3) if a rewrite happens, its message carries the record
+**as it stands now**, so it includes the attempt just made and not the trial that has not been run yet; (4)
+if a candidate set was written, its trial attempt is run and then added (set number = the candidate's); (5)
+the adoption decision.
+
+**The block.** Rendered by `TrackRecord::render`, appended to the rewrite **user** message after the memories
+(§9.3 already reserved that slot). Kinds render by `taken` descending, ties in **first-seen** order, so a
+fixed record does not reshuffle between rewrites. Lessons render in the **live set's** stored order — the
+same order as the message's own "memories you held going in" block — and a lesson the record has never seen
+renders a "no record yet" line rather than a row of zeros, which is the difference between *never applied*
+and *applied and never obeyed*. Only the `In order:` list is cut, to the last `ends_shown` endings; **every
+count is over all attempts.**
+
+**The rewrite system prompt is replaced while a record is supplied.** The swap is keyed on the **input**: a
+rewrite carrying a record sends the section-4 prompt; one carrying none — a first attempt at a unit with
+nothing counted yet — sends the domain's ordinary rewrite prompt, byte for byte. A domain that declares no
+track record (Jack's own) always sends its own prompt, even when a block is supplied. Nothing else about the
+call changes: the ladder, temperature 0.2, the reply parsing, the at-most-8 cut, the field-length cuts, the
+skip rule, and both choice-time calls stand as they were. **The track record is shown only to the rewriter,
+never at choice time.**
+
+Both halves — the wording and the replaced system prompt — plus two real units' step records, the records
+the run itself counted from them, and the blocks the reference renderer produced, are vendored at
+`conformance/fixtures/core/track-record-block.json`. Both real examples are replayed by a test that must
+reproduce their counts and their blocks **character for character**.
+
 ---
 
 ## 10. Counters and trace

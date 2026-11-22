@@ -412,6 +412,77 @@ pub struct DomainSpec {
     /// function pointer. Keeping the choice here is what makes it a domain parameter instead of a
     /// special case keyed off [`Self::id`] — nothing in the tree inspects `id`.
     pub rewrite_layout: RewriteLayout,
+    /// The **track record** block's wording, or `None` when this domain shows no track record.
+    ///
+    /// The *mechanism* of the track record (§9.7) knows no kinds: which kind words appear, how an
+    /// ending is phrased and how a lesson's tally reads are all read off this struct. A domain that
+    /// declares none gets exactly today's rewrite message, byte for byte — which is what keeps the
+    /// old prompt the default (§9.7: the replaced prompt is a parameter, not a rewrite).
+    pub track_record: Option<TrackRecordWording>,
+}
+
+/// The wording of a domain's track-record block (§9.7), as **templates**, not sentences.
+///
+/// Every string here is the domain's own, so the renderer never spells a kind or an ending: it
+/// substitutes counts into these and joins the results. Placeholders are the brace-free names
+/// `{n_attempts}`, `{kind}`, `{taken}`, `{blocked}`, `{taken_minus_blocked}`, `{next_failed}`,
+/// `{near_end}`, `{lesson}`, `{used}`, `{obeyed}`, `{attempts}`, `{reached}`, `{n_goal}`,
+/// `{n_no_option}`, `{n_budget}` and `{ends}` — brace-free so a template is ordinary text and an
+/// unknown placeholder is left alone rather than panicking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackRecordWording {
+    /// The block's opening line (`BIGGER PICTURE — track record over all {n_attempts} attempts…`).
+    pub line_1: String,
+    /// The counts line, including the `In order:` list of the last few endings.
+    pub line_2: String,
+    /// The heading above the per-kind lines.
+    pub kind_heading: String,
+    /// One per-kind line; the block emits this once per kind taken at least once.
+    pub kind_line: String,
+    /// The heading above the per-lesson lines.
+    pub lesson_heading: String,
+    /// One per-lesson line for a lesson the record has seen.
+    pub lesson_line_with_record: String,
+    /// One per-lesson line for a lesson with no record yet (new, or never applied).
+    pub lesson_line_without_record: String,
+    /// The whole lesson section when the domain holds no lessons at all.
+    pub no_memories_line: String,
+    /// How an ending is phrased, per [`Outcome`]. Every outcome the domain can end with needs an
+    /// entry; a missing one renders as the outcome's wire word rather than dropping the attempt.
+    pub end_phrases: BTreeMap<String, String>,
+    /// How many of the most recent endings the `In order:` list shows. The counts stay over **all**
+    /// attempts; only this list is cut.
+    pub ends_shown: usize,
+    /// How many of an attempt's final steps count as "near the end". The reference uses 2, so an
+    /// attempt's last two choices count and a one-step attempt counts its single step.
+    pub near_end_tail: usize,
+    /// The kind to count for a step whose producer assigned none.
+    ///
+    /// Domain data, not a constant: the maze's catch-all is `unexplored` ("anything else"), and a
+    /// domain whose catch-all were spelled differently would otherwise have its unlabelled steps
+    /// counted under the maze's word.
+    pub missing_kind: String,
+    /// The rewrite **system prompt** to send when a track record is supplied (§9.7, section 4).
+    ///
+    /// The replaced wording is a parameter for the same reason the original is
+    /// ([`DomainPrompts::rewrite`]): the scored run wrote it, and a reproduction must send the
+    /// wording that was scored. It is a **separate** field from [`DomainPrompts::rewrite`] so the
+    /// no-track-record path keeps the old prompt byte for byte — supplying a record is what swaps
+    /// the prompt, and nothing else.
+    pub rewrite_system_with_track: String,
+}
+
+impl TrackRecordWording {
+    /// The phrase for an ending, falling back to the outcome's wire word.
+    ///
+    /// A fallback rather than a panic: a domain that ends in an outcome it forgot to phrase must
+    /// still be able to render its record, and the wire word is unambiguous.
+    #[must_use]
+    pub fn end_phrase(&self, outcome: Outcome) -> &str {
+        self.end_phrases
+            .get(outcome.as_str())
+            .map_or_else(|| outcome.as_str(), String::as_str)
+    }
 }
 
 /// Which layout the rewrite user message uses (`prompts.json`).
@@ -1545,6 +1616,8 @@ mod tests {
             lesson_text: LessonText::Default,
             min_tasks_for_comparison: 5,
             rewrite_layout: RewriteLayout::Default,
+            // No track record: Jack's own domains keep the old rewrite prompt and message.
+            track_record: None,
         }
     }
 
