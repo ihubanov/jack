@@ -1243,6 +1243,26 @@ the A/B: a single flag that changed both would make the effect unattributable.
 the **confirmation** step that selects the A/B's task list (§12.2), not as the evidence for this
 choice. It is not available to this page (the logs are not in the tree).
 
+**STATUS — 2026-11-22: the first target named above is MEASURED NON-VIABLE, and its producer is
+paused.** Recorded here because everything below assumed this target would carry the comparison.
+
+1. **Measured.** The stop gate refused an unproven end of turn in **2 of 240** benchmark trials
+   (0.8%, both in one arm). At that base rate no affordable sample separates four arms, so the
+   done-or-continue comparison is **not runnable**. The definition stays **merged and unarmed**;
+   nothing new is built for it.
+2. **Next candidate under evaluation: the choice after a failed command.** Volume is the reason
+   (tens per task, against a few for planner splits) and it has a step-level failure signal code can
+   compute. It is gated by five counts and four thresholds **fixed in advance** so they cannot be
+   read to taste: the median trial has at least **10** failure choices; at least **three** kinds each
+   exceed **10%**; the repeat-failure rate differs between the best and worst kind by at least
+   **15 points**; and failed trials spend at least **twice** the share of steps in failure streaks
+   that passed trials do. Proceed only if **all four** hold.
+3. **If they miss**, the finding is that this mechanism has **no fitting choice point on this
+   benchmark**, and the completion check is examined instead. That direction is already measured in
+   part: of **9** failed runs, **5 never asked** the check, **2 were wrongly accepted**, and **2** were
+   unverified without a refusal. That count is a **partial run** and must be recomputed before it is
+   quoted as final.
+
 ### 11.2 Then, the same mechanism, not four integrations
 
 | later choice point | Jack surface today | why it is the same mechanism |
@@ -1380,6 +1400,12 @@ and 12**. Expected: no-memory ≈48%, memory before training ≈ equal, memory a
 **If Jack's implementation cannot reproduce that, the port is wrong and nothing else is measured.**
 
 ### 12.5 The Jack-task comparison — the test that matters, pre-registered (Relates to #640)
+
+> **STATUS — 2026-11-22: NOT SCHEDULED.** This comparison is **not runnable** on the present evidence
+> and **no arm of it will run**. The choice point it is built on fires too rarely to measure (2 of 240
+> trials), so the section is kept as the merged, unarmed definition. See the STATUS block in §11.1 for
+> the measurement, the next candidate under evaluation, and what is examined if that candidate misses.
+> Everything below is **unchanged and unamended**.
 
 **The operator's standing condition, stated first because everything below is subordinate to it:** a
 maze-only gain counts as a **FAILURE**. §12.4 above is an **instrument check** — it shows Jack runs the
