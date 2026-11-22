@@ -566,6 +566,21 @@ class CtrlCExitFailed(Exception):
     still did not end. That is a checked result, not a tolerance: it fails the job."""
 
 
+class UnmetRequiredWait(Exception):
+    """#662 Option 1: a wait the capture CANNOT proceed without expired.
+
+    Every wait now declares itself at its call site. A wait whose predicate must become true for
+    the snapshot to be of a rendered frame is REQUIRED, and its expiry fails the job naming the
+    wait, its cap and the predicate it wanted. A wait that only improves the odds (a live reference
+    turn may never idle; a side may paint no banner) stays BEST-EFFORT and prints as `!TOLERATED`.
+
+    Before this, every expiry was silent. Job 271238's u7 sessions spent 20.0 s on `turn_reply`,
+    10.2 s on `turn_idle` and 8.0 s on `ctrl_c_guard` — 38 s each — and then snapshotted a turn
+    still in flight as if it were settled. The bound was doing nothing but spending time and
+    hiding a wrong capture; that is the defect this class removes.
+    """
+
+
 def require_exit_after_confirm(exited, exit_wait):
     """Enforce Jack's two-press exit contract once the guard has been witnessed.
 
@@ -579,6 +594,24 @@ def require_exit_after_confirm(exited, exit_wait):
             f"the confirm guard ({_CTRL_C_GUARD.pattern!r}) was on screen and the second Ctrl-C "
             f"was delivered, but the process was still running {exit_wait:g}s later — Jack must "
             f"exit when the confirmed press arrives")
+
+
+def require_met(label, met, cap, required, want=None):
+    """#662 Option 1: the ONE place a wait's expiry may stay silent.
+
+    `required=True` names a wait the capture cannot proceed without; expiring it raises, quoting
+    the label, the cap and (when the caller gives it) what it was waiting for. Everything else is
+    best-effort and returns False so the caller can carry on and the timing line can show it.
+
+    A module-level function, not a closure, so `--self-test` pins both arms without a pty: the
+    policy is only worth having if an expired required wait is proven to fail and an expired
+    best-effort wait is proven to pass.
+    """
+    if met or not required:
+        return met
+    raise UnmetRequiredWait(
+        f"wait {label!r} expired after {cap:g}s" + (f" without {want}" if want else "")
+        + "; the capture is not of a settled frame and must not be recorded or compared")
 
 
 def wait_until(pred, pump_once, sec, clock=None):
@@ -1110,7 +1143,7 @@ def _utf8_stream_decoder():
 
 
 def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-                settled_outcome_label=None, fault=False):
+                fault=False, must_settle=False, require_guard=True):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -1189,33 +1222,43 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
 
     # `tw`/`tq` are the ONLY timing hooks: they call the real `wait_for`/`quiet` with the SAME
     # predicate and the SAME bound and return its result unchanged, then record (how long, against
-    # which cap, whether the predicate was MET or the cap was hit). A caller that swaps `wait_for`
-    # for `tw` therefore cannot change what the gate waits for or what it snapshots — only whether
-    # the wait is reported. That is the whole #662 step-1 contract.
-    def tw(label, pred, sec):
+    # which cap, whether the predicate was MET or the cap was hit).
+    #
+    # #662 Option 1: every call site DECLARES what an expiry MEANS. `required=True` is for a wait
+    # the capture cannot proceed without — its expiry RAISES, naming the wait, the cap and the
+    # predicate, instead of spending the bound and snapshotting whatever happened to be on screen.
+    # The default is best-effort: a wait that only improves the odds (a live reference turn may
+    # never idle; a side may paint no banner) and prints as `!TOLERATED` when it does not match.
+    #
+    # The distinction is per CALL SITE, not per label, because the same label means different
+    # things on the two sides: on Jack a turn that never leaves the live row is a wrong capture,
+    # while a live reference turn may legitimately never idle.
+    def tw(label, pred, sec, required=False, want=None):
         t0 = time.time()
         met = wait_for(pred, sec)
-        timings.append((label, time.time() - t0, sec, met))
-        return met
+        timings.append((label, time.time() - t0, sec, met, required))
+        return require_met(label, met, sec, required, want)
 
-    def tq(label, sec, cap=10.0):
+    def tq(label, sec, cap=10.0, required=False, want=None):
         t0 = time.time()
         met = quiet(sec, cap)
-        timings.append((label, time.time() - t0, sec, met))
-        return met
+        timings.append((label, time.time() - t0, cap, met, required))
+        return require_met(label, met, cap, required, want)
 
     def _timing_line():
         """One line per session, attributing the wall time to the waits that consumed it.
 
         Labels are summed because a session hits some of them repeatedly (`settle` runs after every
         step): `settle=2.51sx4/0.6` reads "four settle windows, 2.51 s total, each capped at 0.6 s".
-        A cap that was HIT rather than met is flagged `!UNMET`, because "the bound expired" and "the
-        predicate arrived" are different facts and only the flag distinguishes them.
+        A miss is flagged `!TOLERATED`, and only a BEST-EFFORT wait can miss: a required wait that
+        expires raises `UnmetRequiredWait` before this line is reached, so it can never print as a
+        quiet number. Before #662 Option 1 the flag was `!UNMET` and meant nothing — job 271238's
+        u7 sessions spent 38 s on three expired waits and snapshotted a turn still in flight.
         """
         agg, order = {}, []
-        for label, dt, cap, met in timings:
+        for label, dt, cap, met, required in timings:
             if label not in agg:
-                agg[label] = [0.0, 0, cap, 0]
+                agg[label] = [0.0, 0, cap, 0, required]
                 order.append(label)
             a = agg[label]
             a[0] += dt
@@ -1224,13 +1267,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 a[3] += 1
         parts = []
         for label in order:
-            total, n, cap, missed = agg[label]
+            total, n, cap, missed, required = agg[label]
             s = f"{label}={total:.2f}s"
             if n > 1:
                 s += f"x{n}"
             s += f"/{cap:.1f}"
             if missed:
-                s += f"!UNMET"
+                s += "!TOLERATED"
             parts.append(s)
         return (f"[tui_parity_gate] timing: total={time.time() - t_start:.2f}s "
                 f"steps={len(steps)} " + " ".join(parts))
@@ -1296,26 +1339,32 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # idle timer happened to catch. The right signal is the FAILURE itself — the `[error]`
             # notice the turn emits when it ends in the provider arm — so the settle stays
             # STATE-based, which is the same correction #421 made for the working row.
-            if fault:
-                tw("turn_reply", lambda g: _FAIL_NOTICE in g, turn_wait)
-            else:
-                tw("turn_reply", lambda g: MOCK_REPLY in g, turn_wait)
+            # #662 Option 1: on the UUT this wait is REQUIRED — "the turn did not render its
+            # reply" must fail the job, not quietly snapshot a mid-stream frame. On the reference
+            # oracle it stays best-effort: a live turn there may never produce the mock's text.
+            reply_pred = (lambda g: _FAIL_NOTICE in g) if fault else (lambda g: MOCK_REPLY in g)
+            tw("turn_reply", reply_pred, turn_wait, required=must_settle,
+               want=("the turn's failure notice" if fault else "the mock reply"))
             # #421: the reply TEXT is not the end of the turn. Until the in-flight row is gone a
             # later Ctrl-C is consumed as an INTERRUPT (no `[note]`), so a quiet window alone is
             # not enough: the frame can be silent, match after normalisation (both states mask to
             # `<HINTS>`), and still be a RUNNING turn. Settle on the TURN STATE before snapshotting
             # and before the next keystroke; the bound is best-effort (a live reference turn may
             # never idle), so a timeout proceeds exactly as before.
-            tw("turn_idle", lambda g: not turn_in_flight(g), turn_wait)
-            # #482: clearing the live row is not the end of the paint. The settled outcome label
-            # travels with the caller's `TurnFinished`, which follows the synchronous §13 write;
-            # the silent gap between them renders as the idle hints, so `quiet()` alone could
-            # photograph it and a re-record of ONE binary then differed at this row. When the
-            # driven side has a known non-normal outcome, wait for THAT label (bounded, state-based
-            # — not a longer sleep). The reference and a normal-end turn pass None and are
-            # unchanged: they settle on the idle composer as before.
-            if settled_outcome_label is not None:
-                tw("turn_outcome", lambda g: settled_outcome(g, settled_outcome_label), turn_wait)
+            tw("turn_idle", lambda g: not turn_in_flight(g), turn_wait, required=must_settle,
+               want="the turn to leave the live row (it was still in flight)")
+            # #662/A: this used to wait for `settled_outcome_label` — the `#482` outcome row that
+            # `_STOP_GATE_PREVENTED` names. That sentence stopped being painted when a31ae1e4
+            # (`fix(conformance): stop the verification gate from drawing a second turn into the
+            # capture`) pinned `JACK_VERIFY_GATE=0` in this harness: since #445 an UNAVAILABLE
+            # judge is not a pass, so the closed judge port made every tool-free turn block twice
+            # and end as `StopGatePrevented`. Pinning the gate off is deliberate and is the right
+            # behaviour for a renderer measurement, so a clean turn now ends CLEAN and paints no
+            # outcome row. The wait therefore could never be met again and only cost its whole cap
+            # per session (measured: `turn_outcome=20.0s!UNMET` in 25 of 29 captures of job
+            # 271238). What a clean turn really shows is the reply present with the live row gone
+            # — and both of those are now REQUIRED waits above, which is strictly stronger than
+            # this wait was: it asserts the settled frame instead of racing a label's arrival.
             tq("settle", settle)
         elif cmd_name == "wait":
             pump(float(arg))
@@ -1367,8 +1416,37 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 if time.time() >= end:
                     break
                 pump(0.1)
+            # #662 Option 1: on the UUT the guard is REQUIRED wherever it is the press's known
+            # product answer — otherwise a press that never produced its row is spent in silence
+            # and the step snapshots whatever happened to be on screen.
+            #
+            # TWO distinct causes were measured for a missing guard, and only the first is a
+            # defect the harness can grade:
+            #
+            #   1. THE TURN WAS STILL IN FLIGHT. The press is consumed as an INTERRUPT, so no
+            #      `[note]` row is painted. Graded by the two REQUIRED waits above (`turn_reply`,
+            #      `turn_idle`): if the turn never settles, they fail first and name the real
+            #      cause, so this arm no longer has to guess from a spent 8 s.
+            #   2. THE PRESS WAS SWALLOWED BY AN OPEN VIEW. On u7 the turn HAD settled
+            #      (`turn_idle` met) and the guard still never painted, with the Ctrl-C frame
+            #      BYTE-IDENTICAL to the preceding `key ctrl-t` frame (job 271253, both legs:
+            #      `ctrl_c_guard=8.0s/8.0!UNMET`, no exit, `cmp` identical). An open task-list
+            #      panel appears to own the frame the way it suppresses `❯` (see
+            #      `check_task_list`), so the keystroke never reaches the exit path.
+            #
+            # (2) is a PRODUCT question — should an open view swallow Ctrl-C, or confirm over it?
+            # — so it is REPORTED by `require_guard=False` on scripts that toggle a view, not
+            # graded by a wait invented here. That is not a tolerance: it is the statement that
+            # this harness has no observed answer for a case it cannot yet judge.
+            #
+            # The reference is best-effort on both: its first press simply quits.
+            guard_met = exited or confirm
+            guard_required = must_settle and require_guard
             timings.append(("ctrl_c_guard", time.time() - t0_guard, exit_wait,
-                            exited or confirm))
+                            guard_met, guard_required))
+            require_met("ctrl_c_guard", guard_met, exit_wait, guard_required,
+                        want="the exit, or the `Press Ctrl-C again to exit` guard row "
+                             "(neither painted: the press produced no product answer)")
             # Snapshot behaviour is UNCHANGED from main: settle only when the unit did not exit
             # (a correct idle Ctrl-C paints its `[note]` row asynchronously), then take the frame.
             if not exited:
@@ -1417,7 +1495,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
 
 
 def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows,
-          settled_outcome_label=None, fault=False):
+          fault=False, must_settle=False, require_guard=True):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
@@ -1425,7 +1503,7 @@ def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, c
     for attempt in range(attempts):
         snaps, exited, raw, painted, attr_snaps = _drive_once(
             cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-            settled_outcome_label=settled_outcome_label, fault=fault)
+            fault=fault, must_settle=must_settle, require_guard=require_guard)
         last = (snaps, exited, raw, painted, attr_snaps)
         if painted or attempt == attempts - 1:
             return last
@@ -3464,6 +3542,30 @@ def self_test():
         bad("#662: a unit that stays up after the confirmed press must FAIL the job")
     except CtrlCExitFailed:
         ok("#662: a unit that stays up after the confirmed press FAILS the job (not tolerated)")
+
+    # #662 Option 1: the policy itself, both arms. A required wait that expires must RAISE (a
+    # named failure, not a spent bound); a best-effort wait that expires must stay silent and let
+    # the capture proceed. Without both arms the policy is a comment, not a rule.
+    try:
+        if require_met("turn_reply", True, 20.0, True) is True:
+            ok("#662: a REQUIRED wait that is met returns True")
+        else:
+            bad("#662: a met required wait must return True")
+    except UnmetRequiredWait as e:
+        bad(f"#662: a met required wait must not raise, got {e}")
+    try:
+        require_met("turn_reply", False, 20.0, True)
+        bad("#662: an expired REQUIRED wait must FAIL the job, not be tolerated")
+    except UnmetRequiredWait as e:
+        # The failure has to be actionable on its own: which wait, which cap, what was wanted.
+        if ("turn_reply" in str(e) and "20" in str(e)):
+            ok("#662: an expired REQUIRED wait raises naming the wait and its cap")
+        else:
+            bad(f"#662: the required-wait failure must name the wait and cap, got {e!r}")
+    if require_met("turn_outcome", False, 20.0, False) is False:
+        ok("#662: an expired BEST-EFFORT wait is tolerated and returns False")
+    else:
+        bad("#662: a best-effort expiry must report False without raising")
 
     # The child INHERITS the caller's environment (a hard whitelist made the oracle unlaunchable:
     # no PATH for `bun`, no CLAUDE_LOCAL_NO_AUTO_UPDATE → wrapper tried to rebuild → exit before
@@ -5677,9 +5779,9 @@ def self_test():
           "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
           "that keeps the call row normalisation erases, --diff ignores the sidecar, the "
           "render pin set carries both the header clock and the elapsed spinner frame, and the "
-          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); the submit "
-          "step also waits for the settled OUTCOME row, not the silent idle-hints gap between "
-          "TurnSettled and TurnFinished (#482); the paint step "
+          "submit step settles on the turn STATE so a Ctrl-C is never a race (#421); every wait "
+          "now declares itself, and an expired REQUIRED wait fails the job naming the wait and its "
+          "cap while a best-effort expiry stays tolerated (#662 Option 1); the paint step "
           "waits for the BANNER, not the composer, so a re-record is never headerless (job 155476); "
           "the committed chain's newest capture loads as a 160x40 operand and the arm's entry point "
           "prints both verdicts on it (#422); a pty read that splits a multi-byte rune is HELD "
@@ -6019,15 +6121,27 @@ def main(argv):
         jack_snaps, jack_exited, jack_raw, jack_painted, jack_attrs = drive(
             jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
             cols, rows,
-            settled_outcome_label=None if mock_fault else _STOP_GATE_PREVENTED,
-            fault=bool(mock_fault))
+            fault=bool(mock_fault),
+            # #662 Option 1: the UUT is the thing being GRADED, so every wait it depends on is
+            # required — a turn that never paints its reply, or never leaves the live row, is a
+            # failure to measure, not a frame to record anyway.
+            must_settle=True,
+            # The Ctrl-C guard is required only where it is the press's KNOWN product answer. A
+            # script that toggles a VIEW (`key ctrl-t`) leaves that view open over the composer,
+            # and there the press paints no guard (measured: both u7 legs of job 271253, 8.0 s
+            # unmet, no exit). Whether a view should swallow the press or confirm over it is a
+            # product question for issue 662, so the harness reports its absence instead of
+            # grading it with a wait invented here.
+            require_guard=not any(c == "key" for c, _ in steps))
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
             return 2
-    except CtrlCExitFailed as e:
-        # #662: a checked result, not a tolerance — the guard was witnessed, the confirmed press
-        # was delivered, and the unit stayed up. Named plainly instead of surfacing as a traceback.
+    except (CtrlCExitFailed, UnmetRequiredWait) as e:
+        # #662: both are CHECKED results, not tolerances — a guarded press that did not end the
+        # unit, and a required wait whose state never arrived. Named plainly and failed here
+        # rather than surfacing as a traceback, because the message IS the finding: which wait,
+        # which cap, what was wanted instead of the frame that happened to be on screen.
         print(f"tui_parity_gate: FAIL — {e}", file=sys.stderr)
         return 1
     finally:

@@ -1,0 +1,40 @@
+jack · nvidia/DeepSeek-V4.1-Flash-NVFP4 · /tmp/tui-parity-fixture · main ✱                                                                                      
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+                                                                                                                                                                
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+operator@jack ❯ show me the task list                                                                                                                           
+                                                                                                                                                                
+» TodoWrite 3 tasks  ✔ ok 0.0s · 3 lines                                                                                                                        
+[jack] 00:00:00Z                                                                                                                                                
+│ PARITYOK                                                                                                                                                      
+                                                                                                                                                                
+⇢ agent:general-purpose "graph subtask todo-2123d9b7e9accffa-0"   ✔ 0s · 0 tools                                                                                
+⇢ agent:general-purpose "graph subtask todo-f71ed693a9295154-0"   ✔ 0s · 0 tools                                                                                
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯                                                                                                                                           default permissions 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ scroll · / cmds · ⇥ complete · ^O expand · shift+⇥ mode · ^C cancel · ^D exit · ^T tasks                                                                     
