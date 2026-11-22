@@ -254,6 +254,11 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         adoptions_per_phase: Adoptions::Limited(JACK_ADOPTIONS_PER_PHASE),
         end_of_phase_revert: true,
         lessons_per_set: JACK_LESSONS_PER_SET,
+        // Which text stands for a lesson on the embedding side is a DOMAIN parameter (§7.2), not a
+        // constant: Jack's own domains keep the prose rendering `Lesson::record_text` produces, and a
+        // domain whose record was embedded verbatim declares `LessonText::RecordJson` instead.
+        // Named in full here so this module's long `use` block needs no edit for it.
+        lesson_text: jack_graph::choice::LessonText::Default,
         min_tasks_for_comparison: JACK_MIN_TASKS_FOR_COMPARISON,
         // Jack's own domains keep the default layout: only the maze's wording was recorded.
         rewrite_layout: RewriteLayout::Default,
@@ -297,6 +302,11 @@ pub const MAZE_COMPLETING_KIND: &str = "goal";
 /// The embedding query's prefix (PROTOCOL.md:92: `"an option leads " + <everything after "leading ">`).
 /// The space is part of the parameter, exactly as it is for [`jack_domain_spec`] (item K).
 pub const MAZE_MATCH_TEXT: &str = "an option leads ";
+
+/// The record family the maze's stored lessons are archived under — the `family` key of the record
+/// the scored run embedded. It is the *domain's* value, so it lives here rather than in the
+/// embedder, which never names a domain.
+pub const MAZE_FAMILY: &str = "oneway-goalregion-v1";
 
 /// A maze lesson set holds at most 8 (`PROMPTS-section5.md`: "At most 8, most important first"),
 /// which agrees with the repo spec's rewrite template (`reasoning-agent.md:1001`).
@@ -430,6 +440,10 @@ pub fn maze_domain_spec() -> DomainSpec {
         // The recorded layout: one `Outcome: …` lead line, then `Your choices in order:`,
         // `Final map:` and `The memories you held going in:` (prompts.json).
         rewrite_layout: RewriteLayout::Maze,
+        // The scored run embedded each stored record verbatim, so the maze declares the record form
+        // rather than Jack's prose rendering. Named in full here, as [`jack_domain_spec`] does, so
+        // this module's long `use` block needs no edit for it.
+        lesson_text: jack_graph::choice::LessonText::RecordJson,
     }
 }
 

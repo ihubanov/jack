@@ -383,6 +383,18 @@ pub struct DomainSpec {
     /// prompt is the domain's own string: a prompt asking for more than the domain's set holds
     /// would produce sets the loader must truncate.
     pub lessons_per_set: usize,
+    /// How a **lesson's** side of the similarity is rendered into the text that gets embedded.
+    ///
+    /// A parameter, not a constant: which text represents a lesson is part of what the scored run
+    /// embedded, so a domain that spelled it differently would be measuring a different set of
+    /// records. Jack's own domains keep [`LessonText::Default`]; the maze declares
+    /// [`LessonText::RecordJson`], whose form is the stored record.
+    ///
+    /// The **implementation** of each form lives in `jack-core` (this crate cannot see `Lesson`,
+    /// which is defined there), so this is a tag that picks a renderer rather than a function
+    /// pointer. Keeping the choice here is what makes it a domain parameter instead of a special
+    /// case keyed off [`Self::id`] — nothing in the tree inspects `id`.
+    pub lesson_text: LessonText,
     /// How many tasks a generation must have been live for before it may be **ranked** against the
     /// incumbent for `best` (§6.3, S3: 5 in the tested configuration). It governs ranking only,
     /// **never** adoption — the two are deliberately separate tests, and merging them would let a
@@ -416,6 +428,26 @@ pub enum RewriteLayout {
     /// per step (options joined by ` | `, an optional `your memories said:` line), then
     /// `Final map:` and `The memories you held going in:`.
     Maze,
+}
+
+/// Which text represents a **lesson** on the embedding side (§7.2).
+///
+/// See [`DomainSpec::lesson_text`]. Two forms because two were recorded; a third is a new variant
+/// plus its renderer, not a flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LessonText {
+    /// Jack's default: the cue, the instruction, then each declared kind as a word
+    /// (`"{cue} {instruction} prefer {kind} avoid {kind}"`). Byte-identical to the rendering this
+    /// seam shipped with, so a domain that says nothing embeds exactly what it always did.
+    #[default]
+    Default,
+    /// The **whole stored record** as compact JSON — eight keys in the recorded order `v`, `kind`,
+    /// `family`, `gen`, `when`, `lesson`, `prefer`, `avoid`, so the text embedded *is* the record the
+    /// store holds rather than a prose flattening of it. Two of the eight are the fields a loaded
+    /// lesson calls cue and instruction (`when`, `lesson`), and four (`v`, `kind`, `family`, `gen`)
+    /// come from the store's envelope rather than from the lesson at all; the loader's own `id` and
+    /// `stored_rank` are deliberately absent from the text.
+    RecordJson,
 }
 
 impl DomainSpec {
@@ -1510,6 +1542,7 @@ mod tests {
             adoptions_per_phase: Adoptions::Limited(3),
             end_of_phase_revert: true,
             lessons_per_set: 8,
+            lesson_text: LessonText::Default,
             min_tasks_for_comparison: 5,
             rewrite_layout: RewriteLayout::Default,
         }
