@@ -3461,11 +3461,9 @@ impl Agent {
                     // be attributed from the log we held. Two markers, not one: a run killed
                     // *inside* this call then leaves `memory-commit-start` with no
                     // `memory-commit-done`, which is the fact the old log could not express.
-                    // `ms=0` on the start marker is honest — it marks entry, carries no duration.
-                    jack_provider::debug::log(&crate::exit_stage::exit_line(
-                        "memory-commit-start",
-                        std::time::Duration::ZERO,
-                    ));
+                    // A start marker carries no duration at all (`started=1`), so it cannot be
+                    // mistaken for a step that measured zero.
+                    crate::exit_stage::log_start("memory-commit-start");
                     let memory_commit_start = std::time::Instant::now();
                     let commit = capture.finish_turn(verified, observer);
                     crate::exit_stage::log_exit("memory-commit-done", memory_commit_start);

@@ -1185,7 +1185,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             jack_core::exit_stage::log_exit("session-end-write", session_end_write_start);
             // #661: the last line this driver can write. Whatever happens after it is `main`'s
             // teardown (runtime shutdown, node detach, signal join) and is measured there.
-            jack_core::exit_stage::log_exit("run-turn-return", started);
+            // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
+            // relay loop, so this figure spans the asked turn and every background relay turn
+            // driven inside this one call — not one turn. `run_turn` is invoked once per process
+            // (`main.rs`), so it is not a per-session accumulator either.
+            jack_core::exit_stage::log_total("run-turn-return", started);
             ExitCode::from(verdict.exit_code())
         }
         Err(err) => {

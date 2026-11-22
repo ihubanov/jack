@@ -91,16 +91,21 @@ pub enum Verdict {
 /// allowed cost guard and the ONLY thing code decides here.
 #[must_use]
 pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
+    // #661: the script counter is a real (cheap) step, so its cost is measured rather than
+    // synthesised. Passing `Duration::ZERO` here contradicted this module's own rule that a
+    // duration is never invented — and it hid whether the free guard was actually free.
+    let skip_start = std::time::Instant::now();
     if same_script(user_text, reply) {
         // #661: the third judge call site, and the one that explains the cheapest 5 s nobody could
         // account for: when the script counter settles the question, NO model call is made. The
-        // line says `skipped` with its (near-zero) elapsed, so "the language check took 5 s" and
+        // line says `skipped` with the counter's REAL elapsed, so "the language check took 5 s" and
         // "the language check judged nothing" are no longer the same observation.
+        let skip_elapsed = skip_start.elapsed();
         crate::exit_stage::log_judge(
             "language",
             transport.endpoint_class(),
             crate::exit_stage::JudgeOutcome::Skipped,
-            std::time::Duration::ZERO,
+            skip_elapsed,
         );
         return Verdict::Skipped;
     }

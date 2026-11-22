@@ -12,6 +12,10 @@
 //! These three line shapes are the *observation* half of the answer:
 //!
 //! * `jack-exit: stage=<name> ms=<elapsed>` — one per exit stage named in note 34643.
+//! * `jack-exit: stage=<name> total_ms=<elapsed>` — the **total** a whole driver took, for the one
+//!   figure that is a sum rather than a step (`run-turn-return`). Deliberately a different field
+//!   name from `ms=`: a total and a stage cost must never be compared as if they answered the same
+//!   question, and a reader who sees `total_ms=` knows the number spans every stage inside it.
 //! * `jack-hold: ms=… reports=… tasks=… prompts=… monitors=…` — the hold loop's own break
 //!   condition, every 10 s, so a park says *what* it is parked on.
 //! * `jack-judge: site=… class=… outcome=… ms=…` — one per judge call, in the stop check and the
@@ -68,10 +72,57 @@ pub fn log_exit(stage: &str, start: Instant) {
     jack_provider::debug::log(&exit_line(stage, start.elapsed()));
 }
 
+/// Render a stage **start** marker, e.g. `jack-exit: stage=memory-commit-start started=1`.
+///
+/// A start marker's only fact is that entry happened, so it carries no duration at all. It takes no
+/// [`Duration`] on purpose: an earlier shape passed `Duration::ZERO` here, which contradicted this
+/// module's own rule that production never synthesises a duration — and a reader could not tell a
+/// real sub-millisecond step from a marker that was never timed. `started=1` says what it is.
+#[must_use]
+pub fn start_line(stage: &str) -> String {
+    format!("jack-exit: stage={stage} started=1")
+}
+
+/// Emit a stage start marker. See [`start_line`].
+///
+/// The pair `start_line` + [`log_exit`] is what makes a kill *inside* a step legible: a run that
+/// dies between them leaves the start line with no matching `ms=` line, which names the step it
+/// was in rather than leaving the reader to infer it.
+pub fn log_start(stage: &str) {
+    jack_provider::debug::log(&start_line(stage));
+}
+
+/// Render the one line that reports a whole driver's **total**, e.g.
+/// `jack-exit: stage=run-turn-return total_ms=7341`.
+///
+/// A distinct field name — `total_ms=`, never `ms=` — because this figure is the sum of every stage
+/// inside the driver, not the cost of a step. Reading it beside a stage's `ms=` would invite exactly
+/// the comparison it is not. It is also **cumulative across a held session**, which runs several
+/// turns in one process, so the word `total` keeps that span from being read as one turn's.
+#[must_use]
+pub fn total_line(stage: &str, elapsed: Duration) -> String {
+    format!("jack-exit: stage={stage} total_ms={}", elapsed.as_millis())
+}
+
+/// Emit the driver's total line, reading the clock here for the same reason [`log_exit`] does.
+pub fn log_total(stage: &str, start: Instant) {
+    jack_provider::debug::log(&total_line(stage, start.elapsed()));
+}
+
 /// Render the one per-judge-call line.
 ///
 /// `site=stop-axis` / `site=stop-confirm` / `site=language` are the three real call sites; the class
 /// is an [`EndpointClass`] so no URL can be threaded in, and the outcome is a [`JudgeOutcome`].
+///
+/// **How `outcome=timed_out` is decided, since the line is read as if it were ground truth:**
+/// [`jack_dynmem::JudgeTransport::judge`] returns an `Option`, so `None` collapses unreachable,
+/// non-2xx, timeout and unparsed shape into one value and there is no status code at this seam to
+/// read. [`JudgeOutcome::classify`] therefore calls a failure `timed_out` when the **measured
+/// elapsed reached the call's own budget**, and `unreachable` when it returned sooner. That is an
+/// inference from a measurement, not a transport verdict, and it cannot separate a non-2xx that
+/// consumed the whole budget from a genuine timeout. The alternative — reporting the timeout we
+/// assume — would be a worse trade: a duration that long is the observable fact, and the budget is
+/// the only boundary the caller controls.
 #[must_use]
 pub fn judge_line(
     site: &str,
@@ -149,18 +200,14 @@ mod tests {
             "jack-exit: stage=git-scan ms=51234"
         );
         assert_eq!(
-            exit_line("run-turn-return", Duration::from_millis(7)),
-            "jack-exit: stage=run-turn-return ms=7"
-        );
-        assert_eq!(
             exit_line("memory-commit-done", Duration::ZERO),
             "jack-exit: stage=memory-commit-done ms=0"
         );
-        // Every stage named in #661 note 34643 must round-trip through the one emitter, so no stage
-        // can acquire a bespoke spelling.
+        // Every step named in #661 note 34643 that is TIMED must round-trip through the one emitter,
+        // so no stage can acquire a bespoke spelling. The three shapes are kept apart on purpose:
+        // `run-turn-return` is a total, `memory-commit-start` is a marker, and neither belongs here.
         for stage in [
             "run-with-return",
-            "memory-commit-start",
             "memory-commit-done",
             "session-write",
             "stop-hook",
@@ -168,7 +215,6 @@ mod tests {
             "result-write",
             "session-end-hook",
             "session-end-write",
-            "run-turn-return",
             "runtime-shutdown",
             "signal-join",
         ] {
@@ -177,6 +223,30 @@ mod tests {
                 format!("jack-exit: stage={stage} ms=1")
             );
         }
+    }
+
+    #[test]
+    fn a_start_marker_carries_no_duration_and_a_total_is_never_spelled_ms() {
+        // The two shapes are deliberately not `ms=`. A start marker has no duration to give, and a
+        // total must not sit beside a stage cost as if the two answered the same question.
+        assert_eq!(
+            start_line("memory-commit-start"),
+            "jack-exit: stage=memory-commit-start started=1"
+        );
+        assert!(
+            !start_line("memory-commit-start").contains("ms="),
+            "a start marker must carry no duration at all"
+        );
+        assert_eq!(
+            total_line("run-turn-return", Duration::from_millis(7341)),
+            "jack-exit: stage=run-turn-return total_ms=7341"
+        );
+        // `total_ms=` contains the substring `ms=`, so assert on the whole token: ` total_ms=` is a
+        // different field, and a reader or a grep keyed on `ms=` must not pick a total up as a step.
+        assert!(
+            !total_line("run-turn-return", Duration::from_millis(7341)).contains(" ms="),
+            "a total is never rendered as a stage cost"
+        );
     }
 
     #[test]

@@ -2825,12 +2825,9 @@ pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) 
                 .to_string(),
         });
     };
-    crate::exit_stage::log_judge(
-        "stop-axis",
-        transport.endpoint_class(),
-        crate::exit_stage::JudgeOutcome::Answered,
-        judge_elapsed,
-    );
+    // Validate BEFORE the line is written, so `answered` is only ever logged for an answer this
+    // call actually uses. Logging first and returning `Unavailable` afterwards made the line say
+    // `outcome=answered` for a call that produced no usable verdict.
     let invalid: Vec<String> = asked
         .keys()
         .filter_map(|check| match verdicts.get(check) {
@@ -2839,6 +2836,19 @@ pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) 
             None => Some(format!("{check} is missing")),
         })
         .collect();
+    // An answer that cannot be read is a SHAPE failure, which `JudgeOutcome` already names under
+    // `Unreachable` ("unparsed shape") — there is no separate variant, and reporting `answered`
+    // would be the false claim this ordering fix removes.
+    crate::exit_stage::log_judge(
+        "stop-axis",
+        transport.endpoint_class(),
+        if invalid.is_empty() {
+            crate::exit_stage::JudgeOutcome::Answered
+        } else {
+            crate::exit_stage::JudgeOutcome::Unreachable
+        },
+        judge_elapsed,
+    );
     if !invalid.is_empty() {
         return Evaluation::Unavailable(Unavailable {
             detail: format!("the judge's answer was unusable ({})", invalid.join("; ")),
