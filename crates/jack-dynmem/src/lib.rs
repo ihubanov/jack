@@ -182,9 +182,8 @@ pub use thread_judge::{
     sufficiency_from_verdict, sufficiency_gate_enabled, sufficiency_gate_enabled_from,
     sufficiency_verdict, switch_check, topic_key, verdict_permits_fold, EndpointClass,
     HttpThreadJudge, JudgeHealth, JudgeOutcome, JudgeTransport, NoTransport, SessionJudge,
-    SufficiencyVerdictKind, JUDGE_BAR,
-    PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS, STARTUP_SMOKE_TIMEOUT_MS,
-    SUFFICIENCY_BAR, SUFFICIENCY_TIMEOUT_MS,
+    SufficiencyVerdictKind, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
+    STARTUP_SMOKE_TIMEOUT_MS, SUFFICIENCY_BAR, SUFFICIENCY_TIMEOUT_MS,
 };
 pub use vector::{
     add_chunk, open_vector_store, search, search_scoped, size, unnamespaced_rows, Chunk, ChunkText,
