@@ -1257,12 +1257,19 @@ domain: a faithful maze driver, and a real Jack domain that feeds the loop.
 Two further tests are the same requirement seen from the mechanism's side: nothing task-specific anywhere
 in the mechanism, and the maze is only a quick check — the real proof is on Jack tasks (§12.5).
 
-**OPEN — for the operator.** His phrase was "the bigger picture (memories context)". As built, the reviewer
-sees **one scope**: that choice's lesson set (at most 8) and that scope's record. Nothing wider exists in
-the research agent either. **Should the reviewer see only the lessons and record of the scope it is
-rewriting, or memory more widely — related lessons in other scopes, the history of earlier generations and
-why they were rejected, the session's wider memory?** A wider view is **new design, not a port**: it needs
-its own base rate before it could be armed. This section does not answer it.
+**DECIDED — the operator, 2026-11-22.** His phrase was "the bigger picture (memories context)". As built,
+the reviewer sees **one scope**: that choice's lesson set (at most 8) and that scope's record. Nothing
+wider exists in the research agent either. His decision, in his own words (issue 640 note 34704):
+
+> keep it narrow for the test, but also build the wider view and add it as a separate test to compare
+
+So the maze run uses the **narrow view** — one scope, the code-counted record of every attempt in that
+unit — **unchanged**; nothing in the driver or the protocol changes. The **wider view** (memory beyond the
+one scope: related lessons in other scopes, the history of earlier generations and why they were
+rejected, the session's wider memory) is a **separate arm with its own frozen rules, compared against the
+narrow one, not folded into it**, and is designed after the research track's wider-view result is in — so
+its design starts from a measured result rather than a guess. It does **not delay the first run**: the
+narrow run goes first (driver cleared, protocol frozen, smoke unit, scored run).
 
 ---
 
