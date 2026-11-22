@@ -523,3 +523,335 @@ fn a_sigtermed_run_still_reports_its_graph_counts() {
         "a SIGTERMed `-p` run must exit 143 (got {status:?})"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// #663: every terminal `result` frame carries `verified`, and "no verdict was reachable" is never
+// readable as `false`. One test per ending, each asserting the POSITIVE and the DISTINCTION.
+// ---------------------------------------------------------------------------------------------
+
+/// The terminal `result` frame from a captured stdout, or a panic naming what was seen instead.
+fn terminal_frame(stdout: &str) -> serde_json::Value {
+    let frames: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    frames
+        .iter()
+        .find(|f| f["type"] == "result")
+        .unwrap_or_else(|| panic!("no terminal `result` frame in: {stdout}"))
+        .clone()
+}
+
+/// Asks the frame for its `verified` value, asserting it is PRESENT — the whole point of #663 is
+/// that an absent key was indistinguishable from a `false` one.
+fn verified_of(frame: &serde_json::Value) -> serde_json::Value {
+    frame
+        .get("verified")
+        .unwrap_or_else(|| {
+            panic!(
+                "the terminal frame carries no `verified` key at all, so a consumer defaulting a \
+                 missing field to false reads it as a verdict: {frame}"
+            )
+        })
+        .clone()
+}
+
+/// #663, emitter 1 (`emit_result`): a run that REACHED a verdict puts a real boolean on the frame.
+///
+/// The distinction under test is that this ending reports a decision, so the value is `true` or
+/// `false` — never `null`. A plain answered turn with the stop gate off is judged by the loop's own
+/// bit (§13.8), so it is `true`.
+#[test]
+fn a_judged_run_reports_a_real_verdict() {
+    let base_url = serve_one_answer("OK");
+    let home = scratch_home("verdict");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "say OK",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "--model",
+            "stub-663",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        // #445: this scripted stub has no judge; the gate's default-on would fail closed here.
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-663")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run jack --print --output-format stream-json");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(out.status.success(), "jack failed: stderr={stderr}");
+
+    let frame = terminal_frame(&stdout);
+    let verified = verified_of(&frame);
+    assert!(
+        verified.is_boolean(),
+        "a concluded run reports a VERDICT (true/false), never the no-verdict `null`: {frame}"
+    );
+    assert_eq!(
+        verified.as_bool(),
+        Some(true),
+        "an answered turn with the gate off is verified: {frame}"
+    );
+}
+
+/// #663, emitters 2 and 3 (`emit_stopped_result` → `emit_interrupted_result`): a run cut short by
+/// an elapsed `--timeout` reached NO verdict, and says so with `null` plus a named ending.
+///
+/// The distinction under test: the value is present, is NOT `false` (which would mean "judged and
+/// refused"), and the reason names the ending in the stop gate's own vocabulary.
+#[test]
+fn a_timed_out_run_reports_no_verdict_not_a_refusal() {
+    let (base_url, arrived) = serve_silent_gateway();
+    let home = scratch_home("timeout");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "do the thing",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "--model",
+            "stub-663",
+            // The hidden bound: an elapsed deadline is the second way a -p run is stopped from
+            // outside, and it lands on the same terminal writer as a signal.
+            "--timeout",
+            "2",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-663")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .expect("run jack with an elapsed --timeout");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(
+        arrived.load(Ordering::SeqCst),
+        "no request reached the silent gateway, so the deadline elapsed before the run left \
+         startup and the mid-run case is unproven: {stdout}"
+    );
+
+    let frame = terminal_frame(&stdout);
+    let verified = verified_of(&frame);
+    assert_eq!(
+        verified,
+        serde_json::Value::Null,
+        "a run stopped before any verdict must report `null`, not `false` (which claims something \
+         judged it): {frame}"
+    );
+    assert_ne!(
+        verified.as_bool(),
+        Some(false),
+        "`null` must not be readable as a refusal: {frame}"
+    );
+    let reason = frame["verified_reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a `null` verdict must say WHY it is null: {frame}"));
+    assert!(
+        reason.contains("interrupted_from_outside"),
+        "the reason must name the ending in the stop gate's vocabulary, got: {reason}"
+    );
+}
+
+/// #663, emitter 3 (`emit_interrupted_result` via the signal path): a SIGTERMed run reports no
+/// verdict, and its reason names the outside stop.
+#[cfg(unix)]
+#[test]
+fn a_sigtermed_run_reports_no_verdict_not_a_refusal() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let (base_url, arrived) = serve_silent_gateway();
+    let home = scratch_home("sigterm-verified");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "do the thing",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "--model",
+            "stub-663",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-663")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn jack --print");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Signal only once a request has actually landed, so the signal is provably mid-run.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline && !arrived.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        arrived.load(Ordering::SeqCst),
+        "no request reached the gateway within 60s, so a signal here would not prove the mid-run \
+         case"
+    );
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "kill(SIGTERM) failed");
+
+    let mut terminal: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains(r#""type":"result""#) {
+                    terminal = Some(line);
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+
+    let terminal = terminal.unwrap_or_else(|| {
+        panic!("a SIGTERMed run wrote no terminal frame, so it reports no `verified` bit at all")
+    });
+    let frame: serde_json::Value = serde_json::from_str(&terminal)
+        .unwrap_or_else(|e| panic!("the terminal frame is torn ({e}): {terminal}"));
+    let verified = verified_of(&frame);
+    assert_eq!(
+        verified,
+        serde_json::Value::Null,
+        "a SIGTERMed run reached no verdict and must say `null`, not `false`: {frame}"
+    );
+    let reason = frame["verified_reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a `null` verdict must say WHY it is null: {frame}"));
+    assert!(
+        reason.contains("interrupted_from_outside"),
+        "the reason must name the outside stop, got: {reason}"
+    );
+}
+
+/// #663, emitter 4 (`emit_hook_refusal`): a `UserPromptSubmit` hook refused the turn before any
+/// model call, so nothing judged it — `null`, with the reason naming `hook_refusal`.
+#[test]
+fn a_hook_refused_run_reports_no_verdict_not_a_refusal() {
+    let base_url = serve_one_answer("SHOULD-NOT-BE-ASKED");
+    let home = scratch_home("hook-refusal");
+
+    // The hook is a script rather than an inline command so the JSON stays readable; exit 0 with a
+    // `decision: block` body is the observed blocking shape (spec §8).
+    let hook = home.join("refuse.sh");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho '{\"decision\":\"block\",\"reason\":\"PROBE-REFUSAL\"}'\n",
+    )
+    .expect("write refusing hook");
+    let mut perms = std::fs::metadata(&hook)
+        .expect("hook metadata")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&hook, perms).expect("chmod the hook");
+    // `JACK_CONFIG_DIR` makes this the config home, so this path is the USER settings layer
+    // (`SettingsLayers::resolve` -> `config_home/settings.json`).
+    std::fs::write(
+        home.join("settings.json"),
+        format!(
+            "{{\"hooks\":{{\"UserPromptSubmit\":[{{\"hooks\":[{{\"type\":\"command\",\"command\":{:?}}}]}}]}}}}",
+            hook.to_string_lossy()
+        ),
+    )
+    .expect("write settings.json with a UserPromptSubmit hook");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--print",
+            "do the thing",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--session-id",
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "--model",
+            "stub-663",
+        ])
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_VERIFY_GATE", "0")
+        .env("JACK_MODEL", "stub-663")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run jack with a refusing UserPromptSubmit hook");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = std::fs::remove_dir_all(&home);
+
+    let frame = terminal_frame(&stdout);
+    assert_eq!(
+        frame["subtype"], "error",
+        "a refused turn is an error, never a verdict: {frame} (stderr={stderr})"
+    );
+    let verified = verified_of(&frame);
+    assert_eq!(
+        verified,
+        serde_json::Value::Null,
+        "no model call ran, so nothing judged this turn and it must report `null`, not `false`: \
+         {frame}"
+    );
+    let reason = frame["verified_reason"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a `null` verdict must say WHY it is null: {frame}"));
+    assert!(
+        reason.contains("hook_refusal"),
+        "the reason must name the ending `hook_refusal`, got: {reason}"
+    );
+}
