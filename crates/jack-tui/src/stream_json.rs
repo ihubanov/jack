@@ -438,6 +438,146 @@ struct ResultUsage {
     speed: String,
 }
 
+/// The bound a result's text is cut to before it rides a stream frame (#660).
+///
+/// Sized like the model-facing spill preview rather than the transcript: a frame is a line a
+/// harness parses on every tool call of every trial, so its cost is paid per call, not per run.
+pub const RESULT_FRAME_HEAD_BYTES: usize = 2 * 1024;
+/// The tail half of the same bound. A failing command's diagnostic is as often at the end of its
+/// output as at the start, so a head-only cut would hide exactly the lines a post-mortem wants.
+pub const RESULT_FRAME_TAIL_BYTES: usize = 2 * 1024;
+
+/// The elision marker written between the head and the tail. It names the count it removed, so a
+/// reader of the FRAME alone can tell how much it is not seeing.
+pub const RESULT_FRAME_ELISION: &str = "\n… [jack: {bytes} bytes elided] …\n";
+
+/// Bound `text` to a head plus a tail, returning the bounded text, whether anything was removed,
+/// and the TRUE byte length of the original (#660).
+///
+/// The original length is returned rather than recomputed by the caller because that is the number
+/// a consumer needs: a 200-byte result and a 2 MB result that was cut must be distinguishable, and
+/// `text.len()` after bounding says only the latter's bound.
+#[must_use]
+pub fn bound_result_text(text: &str) -> (String, bool, usize) {
+    let total = text.len();
+    let bounded = RESULT_FRAME_HEAD_BYTES + RESULT_FRAME_TAIL_BYTES;
+    if total <= bounded {
+        return (text.to_owned(), false, total);
+    }
+    // Cut on char boundaries: a frame is JSON, and a half-UTF-8 sequence would make the line
+    // unparseable — the one failure mode a diagnostic frame must not have.
+    let head_end = floor_char_boundary(text, RESULT_FRAME_HEAD_BYTES);
+    let tail_start = ceil_char_boundary(text, total - RESULT_FRAME_TAIL_BYTES);
+    let elided = total - head_end - (total - tail_start);
+    let marker = RESULT_FRAME_ELISION.replace("{bytes}", &elided.to_string());
+    let mut out = String::with_capacity(head_end + marker.len() + (total - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    (out, true, total)
+}
+
+/// The largest index `<= i` that is a char boundary of `s`.
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The smallest index `>= i` that is a char boundary of `s`.
+fn ceil_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// A tool RESULT frame: the answer to a `tool_use` block the same stream already carried (#660).
+///
+/// Before this, the vocabulary had a block type for text and for an outbound tool CALL and none for
+/// the RESULT, so a headless capture recorded that a command was asked for and never what came
+/// back. A hand-check of 20 failed benchmark trials found no tool result in any of them, which is
+/// why nothing about how a run handled failure — how many commands failed, what followed — could be
+/// measured from a capture.
+///
+/// It is a **new top-level `type`**, which the §7 note in `docs/spec/tui/stream-json.md` recorded as
+/// unpinned before this change and which this change closes. The two pinned `-p` captures gain no
+/// line (neither makes a tool call), so their key sets stay byte-identical.
+///
+/// `output` is already bounded AND already redacted when it reaches here: bounding is
+/// [`bound_result_text`], and redaction happens on the jack-cli side because this crate does not
+/// depend on `jack-core` (where the scrubber lives) — a frame type must not force that edge.
+///
+/// `exit_code` and `timed_out` are `null`/`false` unless the tool supplied them as STRUCTURED
+/// values. Bash's observed outcome object carries neither, and its failure form states the code in
+/// prose; parsing a number back out of prose is the guesswork this frame exists to replace, so a
+/// value the tool did not report is reported as absent rather than reconstructed.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolResultEvent {
+    /// Always `"tool_result"`.
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// The `tool_use` id this result answers — the join key back to the call frame.
+    tool_use_id: String,
+    /// Whether the tool reported failure. This is the flag a failure count is taken from.
+    is_error: bool,
+    /// The process exit status, when the tool reported one as data.
+    exit_code: Option<i32>,
+    /// Whether the tool reported that it hit its own time limit, or `null` when it reported
+    /// nothing structured. `null` rather than `false` on purpose: a tool that timed out but has no
+    /// flag field would otherwise be reported as "did not time out", which is a wrong claim rather
+    /// than an absent one. Bash is in exactly this position today (see the type doc).
+    timed_out: Option<bool>,
+    /// The result text: bounded head+tail, elision marker between, redacted upstream.
+    output: String,
+    /// The TRUE byte length of `output` before bounding, so a cut result is visible as one.
+    output_bytes: usize,
+    /// Whether `output` was cut.
+    output_truncated: bool,
+    session_id: String,
+    uuid: String,
+}
+
+impl ToolResultEvent {
+    /// One result frame, with its text bounded here and its flags taken from the structured outcome.
+    ///
+    /// `outcome` is the tool's own result object when it has one (Bash's
+    /// `{stdout, stderr, interrupted, isImage, noOutputExpected}`). Only the two keys this frame
+    /// promises are read from it; a tool that supplies neither yields `null`/`false`, never a value
+    /// derived from its message text.
+    #[must_use]
+    pub fn new(
+        tool_use_id: impl Into<String>,
+        text: &str,
+        outcome: Option<&serde_json::Value>,
+        is_error: bool,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        let (output, output_truncated, output_bytes) = bound_result_text(text);
+        Self {
+            kind: "tool_result",
+            tool_use_id: tool_use_id.into(),
+            is_error,
+            exit_code: outcome
+                .and_then(|o| o.get("exitCode"))
+                .and_then(serde_json::Value::as_i64)
+                .map(|n| n as i32),
+            timed_out: outcome
+                .and_then(|o| o.get("timedOut"))
+                .and_then(serde_json::Value::as_bool),
+            output,
+            output_bytes,
+            output_truncated,
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+}
+
 /// The terminal `result` event (`subtype: "success"`), emitted once per run.
 ///
 /// Two fields are **deliberately omitted/`null` in M1** because they need pricing data Jack
@@ -528,6 +668,19 @@ pub struct ResultEvent {
     /// what replaces the omission.
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_gate: Option<StopGateFacts>,
+    /// #660: how many tool calls this run left UNANSWERED — a `tool_use` block went out and no
+    /// `tool_result` frame came back for it.
+    ///
+    /// A run that ends between a call and its result is the case a capture most needs to read
+    /// correctly: the call is on the wire, so without this count the missing result is
+    /// indistinguishable from a result the emitter dropped or one the tool never produced. The
+    /// number is what turns "the transcript looks truncated" into a measurement.
+    ///
+    /// Attached by [`Self::with_unanswered_calls`], same rule as `graph_counts`: the CLI always
+    /// attaches it, `0` included, because a reader must be able to SEE that nothing was left
+    /// unanswered rather than infer it from an absent key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unanswered_calls: Option<u32>,
     uuid: String,
 }
 
@@ -723,6 +876,7 @@ impl ResultEvent {
             verified: None,
             verified_reason: None,
             stop_gate: None,
+            unanswered_calls: None,
             uuid: uuid.into(),
         }
     }
@@ -765,6 +919,17 @@ impl ResultEvent {
     pub fn with_verified_bits(mut self, verified: bool, reason: Option<String>) -> Self {
         self.verified = Some(verified);
         self.verified_reason = reason;
+        self
+    }
+
+    /// #660: attach the count of tool calls this run left unanswered.
+    ///
+    /// Always attached by the CLI, `0` included, for the same reason `graph_counts` is: the count
+    /// is what separates "no call was left hanging" from "the capture looks short and nobody can
+    /// tell why" — and a consumer must be able to read the first without inferring it.
+    #[must_use]
+    pub fn with_unanswered_calls(mut self, calls: u32) -> Self {
+        self.unanswered_calls = Some(calls);
         self
     }
 
