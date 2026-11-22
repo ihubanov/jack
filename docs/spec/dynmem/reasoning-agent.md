@@ -1099,8 +1099,11 @@ actually ran with (§12.2).
 
 ### 9.7 The track record — a code-counted record fed to the rewrite (Relates to #640)
 
-The research track's overnight run showed this block, together with the `CandidateOnColdStart` tie rule,
-raised held-out solves from 59 to 93 of 120. It is **counted by code, never by a model**, and it is
+In the research track's **swapped world** — one model, three units per arm (three training orders), held-out
+mazes solved after twelve training mazes out of 120 — this block, together with the `CandidateOnColdStart`
+tie rule, raised held-out solves from **59 to 93 of 120** (no memory: 44). That is the swapped world only.
+In the **normal world** the two rewriters were **equal, 110 and 109** of 120 (no memory: 58), so the block
+is not claimed to help unswapped; the swapped world is where the design is being tested. It is **counted by code, never by a model**, and it is
 domain-parameterised: the mechanism knows no kinds and no domain words. Everything it says about a kind, an
 ending or a lesson comes from the domain's `TrackRecordWording`; the renderer only substitutes counts into
 those templates.
@@ -1139,9 +1142,13 @@ and *applied and never obeyed*. Only the `In order:` list is cut, to the last `e
 count is over all attempts.**
 
 **The rewrite system prompt is replaced while a record is supplied.** The swap is keyed on the **input**: a
-rewrite carrying a record sends the section-4 prompt; one carrying none — a first attempt at a unit with
-nothing counted yet — sends the domain's ordinary rewrite prompt, byte for byte. A domain that declares no
-track record (Jack's own) always sends its own prompt, even when a block is supplied. Nothing else about the
+rewrite carrying a record sends the section-4 prompt; one carrying none sends the domain's ordinary rewrite
+prompt, byte for byte. **For the tested configuration the caller supplies the record on every rewrite, the
+first included** — the attempt is added to the record *before* the rewrite decision, so a unit's first
+rewrite already carries one attempt and gets the new prompt (fixture example A is exactly that rewrite). The
+no-record arm is therefore a *mechanism* guarantee, not a case the scored run exercised: a caller that has
+counted nothing yet gets the old prompt. A domain that declares no track record (Jack's own) always sends its
+own prompt, even when a block is supplied. Nothing else about the
 call changes: the ladder, temperature 0.2, the reply parsing, the at-most-8 cut, the field-length cuts, the
 skip rule, and both choice-time calls stand as they were. **The track record is shown only to the rewriter,
 never at choice time.**

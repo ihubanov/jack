@@ -639,10 +639,13 @@ impl TrackRecord {
         lessons: &'a mut Vec<(String, LessonTally)>,
         lesson: &str,
     ) -> &'a mut LessonTally {
-        let index = match lessons.iter().position(|(seen, _)| seen == lesson) {
+        // The key is normalised here, once, so every lookup downstream — including `render`'s — can
+        // use the same string and cannot disagree about whether a lesson has a record.
+        let key = lesson_key(lesson);
+        let index = match lessons.iter().position(|(seen, _)| seen == key) {
             Some(index) => index,
             None => {
-                lessons.push((lesson.to_string(), LessonTally::default()));
+                lessons.push((key.to_string(), LessonTally::default()));
                 lessons.len() - 1
             }
         };
@@ -829,24 +832,54 @@ impl TrackRecord {
 
     /// The tally for `lesson`, when the record has seen it.
     fn tally_of(&self, lesson: &str) -> Option<&LessonTally> {
+        let key = lesson_key(lesson);
         self.lessons
             .iter()
-            .find(|(seen, _)| seen == lesson)
+            .find(|(seen, _)| seen == key)
             .map(|(_, tally)| tally)
     }
 }
 
 /// Substitute `{name}` placeholders in `template`, leaving unknown ones alone.
 ///
-/// Brace-free by convention (see [`TrackRecordWording`]), so this is a plain string replacement and
-/// never a format string: a template containing `{}` or `{` from the domain cannot panic here, and
-/// a placeholder this pass does not know survives into the message rather than silently vanishing.
+/// Brace-free by convention (see [`TrackRecordWording`]), so this is plain text and never a format
+/// string: a template containing `{}` or `{` from the domain cannot panic here, and a placeholder
+/// this pass does not know survives into the message rather than silently vanishing.
+///
+/// **Single pass**, deliberately: substituting one placeholder at a time would rewrite the *values*
+/// too, so a lesson whose own text contained `{used}` would have it replaced by a count — a record
+/// that quietly alters the lesson it is reporting on. Scanning left to right and emitting each
+/// substitution as it matches means a value's own braces are never re-scanned.
 fn fill(template: &str, values: &[(&str, String)]) -> String {
-    let mut out = template.to_string();
-    for (name, value) in values {
-        out = out.replace(&format!("{{{name}}}"), value);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        for (name, value) in values {
+            if let Some(tail) = after.strip_prefix(name).and_then(|t| t.strip_prefix('}')) {
+                out.push_str(value);
+                rest = tail;
+                continue 'scan;
+            }
+        }
+        // Not a placeholder this pass knows: keep the brace and move past it.
+        out.push('{');
+        rest = after;
     }
+    out.push_str(rest);
     out
+}
+
+/// The one normalisation of a **lesson key**, used for both the tally and the render lookup.
+///
+/// The trace hands over the lesson text as the producer read it and `render` is given the live
+/// set's [`Lesson::instruction`]; those two strings differ only in surrounding whitespace in
+/// practice. Trimming in one place — rather than trimming at render and not at the tally — is what
+/// stops a lesson that plainly has a record rendering the "no record yet" line because of a trailing
+/// newline. It is a `&str`, so no allocation happens on the counting path.
+fn lesson_key(text: &str) -> &str {
+    text.trim()
 }
 
 /// A complete maze-domain [`DomainSpec`], with the frozen run's values.
@@ -5789,12 +5822,14 @@ pub fn rewrite_user_message(input: &RewriteInput) -> String {
 /// The rewrite **system** prompt for this call: the track-record wording when `input` carries a
 /// record, the domain's ordinary rewrite prompt when it does not.
 ///
-/// The swap is keyed on the **input**, not on the domain: a domain with a `track_record` present
-/// still sends the old prompt on every rewrite that carries no record (a first attempt at a unit
-/// with nothing counted yet), which is what keeps the replaced wording a parameter rather than a
-/// silent upgrade of every rewrite. A domain that declares no `track_record` always gets
-/// [`DomainPrompts::rewrite`], byte for byte — Jack's own domains, and the maze before the record
-/// starts.
+/// The swap is keyed on the **input**, not on the domain, which is what keeps the replaced wording a
+/// parameter rather than a silent upgrade of every rewrite. For the **tested configuration the
+/// driver supplies the record on every rewrite, the first included**: the attempt is added to the
+/// record *before* the rewrite decision, so a unit's first rewrite already carries one attempt and
+/// gets the new prompt (fixture example A is exactly that rewrite). The no-record arm therefore
+/// exists as a *mechanism* guarantee, not as a case the scored run exercised: a caller that has
+/// counted nothing yet gets [`DomainPrompts::rewrite`] byte for byte. A domain that declares no
+/// `track_record` always gets that prompt — Jack's own domains.
 #[must_use]
 pub fn rewrite_system_for<'a>(domain: &'a DomainSpec, input: &RewriteInput) -> &'a str {
     match (&input.track_record, &domain.track_record) {
@@ -12686,6 +12721,164 @@ mod tests {
         assert!(
             counts["lessons"]["PREFER goal options instead"].is_null(),
             "a reworded lesson is a different key and starts with no record"
+        );
+    }
+
+    /// An attempt of `steps` choices, all `kind`, ending with `outcome`.
+    fn attempt_of(steps: usize, kind: &str, outcome: Outcome, set_number: u64) -> TrackAttempt {
+        TrackAttempt {
+            steps: (0..steps)
+                .map(|_| TrackStep {
+                    kind: Some(kind.to_string()),
+                    failed: false,
+                    sources: Vec::new(),
+                })
+                .collect(),
+            outcome,
+            moves: u64::try_from(steps).unwrap_or(0),
+            set_number,
+        }
+    }
+
+    /// The counts run over every attempt; only the `In order:` list is cut to the last 30.
+    ///
+    /// The real examples have 1 and 5 attempts, so neither can show the cut. This one has 31: the
+    /// counts must say 31 and the list must show 30, because a cut that also cut the counts would
+    /// understate a record the model is told is over *all* attempts.
+    #[test]
+    fn the_ends_list_is_cut_to_the_last_thirty_but_the_counts_are_not() {
+        let wording = maze_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        // Thirty stuck attempts, then one that reached the goal: the cut must DROP the first
+        // exactly one, so a list showing 31 or 29 fails either way.
+        for _ in 0..30 {
+            record.add_attempt(attempt_of(1, "unexplored", Outcome::Stuck, 0));
+        }
+        record.add_attempt(attempt_of(1, "unexplored", Outcome::Completed, 0));
+
+        assert_eq!(record.attempts(), 31, "the counts see all 31 attempts");
+        let block = record.render(&wording, &[]);
+        assert!(
+            block.starts_with(
+                "BIGGER PICTURE — track record over all 31 attempts so far (counted by code):"
+            ),
+            "the opening line counts all 31: {block}"
+        );
+        assert!(
+            block.contains("Attempts: 1 reached the goal, 30 got stuck, 0 ran out of moves."),
+            "every count is over all 31 attempts: {block}"
+        );
+        let shown = block
+            .split("In order: ")
+            .nth(1)
+            .and_then(|tail| tail.split('.').next())
+            .unwrap_or_default();
+        assert_eq!(
+            shown.split(", ").count(),
+            30,
+            "the In order list shows the last 30 endings only: {shown}"
+        );
+        assert!(
+            !shown.contains("reached the goal") || shown.matches("reached the goal").count() == 1,
+            "the list is the LAST 30, so the final reached-the-goal ending is in it: {shown}"
+        );
+    }
+
+    /// Two kinds whose `taken` is equal render in the order they were **first seen**.
+    ///
+    /// Sorting by count alone would let a stable sort decide ties by insertion order and a
+    /// count-only sort leave it to the map — either way the block could reshuffle between rewrites
+    /// over a fixed record. First-seen is stated and must be what the renderer uses, so a kind that
+    /// appeared first but was overtaken still leads its tie.
+    #[test]
+    fn kinds_with_equal_taken_keep_the_order_they_were_first_seen() {
+        let wording = maze_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        // beacon seen first, then one-way; equal taken counts afterwards.
+        record.add_attempt(TrackAttempt {
+            steps: vec![
+                TrackStep {
+                    kind: Some("beacon".into()),
+                    failed: false,
+                    sources: Vec::new(),
+                },
+                TrackStep {
+                    kind: Some("one-way".into()),
+                    failed: false,
+                    sources: Vec::new(),
+                },
+            ],
+            outcome: Outcome::Completed,
+            moves: 2,
+            set_number: 0,
+        });
+
+        let counts = record.to_value();
+        assert_eq!(counts["kinds"]["beacon"]["taken"].as_u64(), Some(1));
+        assert_eq!(
+            counts["kinds"]["one-way"]["taken"].as_u64(),
+            Some(1),
+            "the two kinds are tied on taken, which is the case this test is about"
+        );
+
+        let block = record.render(&wording, &[]);
+        let beacon_at = block.find("- beacon:").expect("beacon renders");
+        let one_way_at = block.find("- one-way:").expect("one-way renders");
+        assert!(
+            beacon_at < one_way_at,
+            "a tie keeps first-seen order, so beacon (seen first) renders before one-way"
+        );
+    }
+
+    /// One lesson obeyed in attempts under two different set numbers is one row, not two.
+    ///
+    /// The key is the text alone, so a lesson carried from the incumbent set into the candidate set
+    /// keeps accumulating: its counts run across generations rather than restarting when the set
+    /// number changes. Keying by (text, set) would split it and show each half as a lesson with a
+    /// short history.
+    #[test]
+    fn the_same_lesson_text_accumulates_across_set_numbers() {
+        let wording = maze_track_record_wording();
+        let mut record = TrackRecord::new(&wording);
+        let lesson = "PREFER the unexplored option";
+
+        for set_number in [0_u64, 1, 1] {
+            record.add_attempt(TrackAttempt {
+                steps: vec![TrackStep {
+                    kind: Some("unexplored".into()),
+                    failed: false,
+                    sources: vec![TrackSource {
+                        lesson: lesson.to_string(),
+                        obeyed: true,
+                    }],
+                }],
+                outcome: Outcome::Completed,
+                moves: 1,
+                set_number,
+            });
+        }
+
+        let counts = record.to_value();
+        let row = &counts["lessons"][lesson];
+        assert_eq!(
+            row["obeyed"].as_u64(),
+            Some(3),
+            "all three attempts counted, though they ran under set 0 and set 1"
+        );
+        assert_eq!(
+            row["attempts"].as_u64(),
+            Some(3),
+            "obeyed in three attempts across two set numbers"
+        );
+        assert_eq!(
+            counts["lessons"].as_object().map(serde_json::Map::len),
+            Some(1),
+            "one row keyed by text, not one per set number"
+        );
+        assert_eq!(
+            record.render(&wording, &[]),
+            record.render(&wording, &[]),
+            "rendering this record is deterministic"
         );
     }
 }
