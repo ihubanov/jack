@@ -1018,3 +1018,264 @@ async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
     );
     witness("WITNESS #303-M2 arm=control verified=true committed=1 blocked_line=absent");
 }
+
+// ==== #659: the gate's own facts, as the terminal frame reports them ====================
+//
+// The rows above pin the loop's DECISIONS. These pin what the run is able to SAY about them
+// afterwards: how many times the gate evaluated, how many refusals the model was actually handed
+// back, and every verdict in order. Each row is one of the four endings the issue names, because
+// the defect was that they were indistinguishable: a run whose refusal budget ran out, a run whose
+// judge never answered and a run the harness killed all reached the frame as the same shape.
+
+/// The gate's tally as the terminal frame would report it.
+fn tally(agent: &Agent) -> jack_core::StopGateTally {
+    agent.stop_gate_tally()
+}
+
+#[tokio::test]
+async fn a_refused_then_accepted_turn_reports_both_verdicts_and_one_refusal() {
+    // Row 1 of #659: refused once, corrected, accepted. The tally must show TWO evaluations, ONE
+    // refusal handed back, and both verdicts in the order they happened — the record a consumer
+    // uses to tell "the gate corrected it once and passed" from "the gate never fired".
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed the release gate"))
+            .with_script(text_turn(
+                "checked: the gate now accepts the archive (test passed)",
+            )),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![
+            probs(&[
+                (AXIS_A_CHECK, 0.05),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+            ]),
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+            ]),
+        ],
+        Some(0.95),
+    );
+    let executor = agent(provider, judge, gate(true));
+    let result = executor
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the correction turn concludes");
+
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert!(result.verified, "the accepted turn is verified");
+
+    let facts = tally(&executor);
+    assert!(facts.decided(), "the gate reached a decision");
+    assert_eq!(
+        facts.evaluations(),
+        2,
+        "a refusal, then the accepted re-check"
+    );
+    assert_eq!(
+        facts.refusals(),
+        1,
+        "ONE refusal was handed back — the number no frame carried before #659"
+    );
+    let verdicts: Vec<(&str, &str)> = facts
+        .verdicts()
+        .iter()
+        .map(|record| (record.axis, record.verdict))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [("A", "block"), ("A", "confirmed"), ("-", "ok")],
+        "every evaluation, in order: the block, its confirmation, then the pass"
+    );
+    witness("WITNESS #659 ending=end-of-turn-accepted evaluations=2 refusals=1 verdicts=3");
+}
+
+#[tokio::test]
+async fn a_refused_twice_turn_reports_a_spent_budget_and_a_prevented_ending() {
+    // Row 2 of #659: refused twice, and the budget ends the run. This is the ending the frame used
+    // to lose entirely — the `prevented` decision bypassed the shared emitter, so the LAST and most
+    // important verdict of the run was the one the tally could not see.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — fixed it"))
+            .with_script(text_turn("done — definitely fixed it")),
+    );
+    let failing = probs(&[
+        (AXIS_A_CHECK, 0.05),
+        (AXIS_B_CHECK, 0.95),
+        (AXIS_C_CHECK, 0.95),
+    ]);
+    let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
+    let executor = agent(provider, judge, gate(true));
+    let result = executor
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::BudgetExhausted,
+        "the refusal budget is spent, and the ending NAMES that"
+    );
+    assert!(!result.verified, "a prevented turn is never verified");
+
+    let facts = tally(&executor);
+    assert!(facts.decided());
+    assert_eq!(
+        facts.refusals(),
+        1,
+        "exactly one refusal was handed back before the budget ran out"
+    );
+    // The budget blocks on the SECOND evaluation, which is refused and then prevented rather than
+    // handed back: the refusal count and the evaluation count differ by design, and that difference
+    // is the budget being spent.
+    assert_eq!(facts.evaluations(), 2, "refused once, then blocked again");
+    assert_eq!(
+        facts
+            .verdicts()
+            .last()
+            .map(|record| (record.axis, record.verdict)),
+        Some(("A", "prevented")),
+        "the run's LAST decision is reported, not dropped as it was before #659"
+    );
+    witness("WITNESS #659 ending=refusal-budget evaluations=2 refusals=1 prevented=true");
+}
+
+#[tokio::test]
+async fn an_interrupted_run_reports_that_the_gate_never_decided() {
+    // Row 3 of #659: the run is cancelled from outside before the gate ever evaluates. The frame
+    // must SAY the gate did not decide rather than omit the key — the marker that replaces the old
+    // silent omission, and the difference between "the gate passed" and "the gate never ran".
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed the release gate")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.05),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.95),
+        ])],
+        Some(0.95),
+    );
+    let executor = agent(provider, judge, gate(true));
+    // Cancelled BEFORE the run: the loop returns `Aborted` without the gate ever being reached.
+    let cancel = jack_core::CancelToken::new();
+    cancel.cancel();
+    let result = executor
+        .run_with_cancel(vec![user(REQUEST)], None, Some(cancel))
+        .await
+        .expect("a cancelled run returns rather than errors");
+
+    assert_eq!(result.outcome, TurnOutcome::Aborted);
+
+    let facts = tally(&executor);
+    assert!(
+        !facts.decided(),
+        "the gate never decided, and the tally says so instead of leaving the key out"
+    );
+    assert_eq!(facts.evaluations(), 0);
+    assert_eq!(facts.refusals(), 0);
+    assert!(
+        facts.verdicts().is_empty(),
+        "no evaluation happened, so there is no verdict to report"
+    );
+    witness("WITNESS #659 ending=aborted decided=false evaluations=0 refusals=0");
+}
+
+#[tokio::test]
+async fn an_unreachable_judge_reports_unavailable_not_a_pass() {
+    // Row 4 of #659: the judge cannot answer at all. The ending is `JudgeUnreachable`, and the
+    // tally's last verdict is `unavailable` with the `U` axis — never a silent pass, and never the
+    // same shape as an accepted turn.
+    //
+    // The setup is the one #654's own row uses, because reaching this ending at all requires the
+    // specific conditions it names: a tool round so the gate has something to inspect, a request in
+    // PROSE so A.4 has no end-state to keep asking about, and headless dispatch.
+    let claim = || text_turn("done — the parser bug is fixed");
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "c0",
+                "read_file",
+                serde_json::json!({"path": "src/parser.rs"}),
+            ))
+            .with_script(claim())
+            .with_script(claim()),
+    );
+    // Armed gate, NO judge transport: the arm the code chain runs for.
+    let executor = Agent::new(
+        Box::new(provider),
+        AgentConfig {
+            model: "stub-model".into(),
+            verify: VerificationSettings {
+                gate: true,
+                ..VerificationSettings::default()
+            },
+            dispatch: jack_core::DispatchSettings {
+                headless: true,
+                ..jack_core::DispatchSettings::default()
+            },
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![tool_definition("read_file")],
+        Box::new(StubToolRunner::returning("line 1")),
+    );
+    let result = executor
+        .run_with(vec![user("look into the flaky release gate")], None)
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::JudgeUnreachable,
+        "no judge answered and the code chain could not settle the goal"
+    );
+    assert!(!result.verified, "an unjudged turn is never verified");
+
+    let facts = tally(&executor);
+    assert!(facts.decided(), "the gate DID look at the turn");
+    // What this path actually does, which is more than "one unavailable verdict": the unavailable
+    // decision is handed back as a REFUSAL (the model is told the judge is still unavailable), the
+    // correction turn hits the same wall, and the spent budget then PREVENTS continuation. So the
+    // gate evaluates twice and hands back one refusal, but it EMITS three decisions — the second
+    // evaluation both reports `unavailable` and, when the loop finds the budget spent, `prevented`.
+    // The run's ending is still `JudgeUnreachable`, because the refusal was about a missing
+    // authority and not about the work. That combination is exactly what the frame could not
+    // express before #659: the ending and the gate's final decision are two different facts, and
+    // the decision count is not the evaluation count.
+    assert_eq!(
+        facts.evaluations(),
+        2,
+        "the gate looked at the claim, then at the correction turn"
+    );
+    assert_eq!(
+        facts.refusals(),
+        1,
+        "one refusal handed back, naming the judge"
+    );
+    let verdicts: Vec<(&str, &str)> = facts
+        .verdicts()
+        .iter()
+        .map(|record| (record.axis, record.verdict))
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            ("U", "unavailable"),
+            ("U", "unavailable"),
+            ("U", "prevented")
+        ],
+        "each evaluation reports the missing authority, then the spent budget prevents the turn"
+    );
+    assert!(
+        !facts.verdicts().iter().any(|record| record.verdict == "ok"),
+        "no evaluation of an unjudged turn may read as a pass"
+    );
+    witness("WITNESS #659 ending=judge-unreachable decided=true refusals=1 last=prevented");
+}
