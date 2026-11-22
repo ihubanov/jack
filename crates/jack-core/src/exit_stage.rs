@@ -1,0 +1,342 @@
+//! **#661 — exit-stage timings, the hold-loop heartbeat, and one line per judge call.**
+//!
+//! Two facts from the benchmark trials (issue #661, notes 34642/34643/34650) made this module
+//! necessary:
+//!
+//! 1. A trial's stop check accepted the end of turn and the process then stayed up, **silent**, for
+//!    518 s until the time limit killed it. The ordered exit path was reconstructed from code
+//!    (note 34643), but a reconstruction cannot say WHICH step ate the time on the run in hand.
+//! 2. **45 of 47 killed trials left no stream frames at all** — only five lines of startup
+//!    warnings — so two weeks of speed questions were answered by inference.
+//!
+//! These three line shapes are the *observation* half of the answer:
+//!
+//! * `jack-exit: stage=<name> ms=<elapsed>` — one per exit stage named in note 34643.
+//! * `jack-hold: ms=… reports=… tasks=… prompts=… monitors=…` — the hold loop's own break
+//!   condition, every 10 s, so a park says *what* it is parked on.
+//! * `jack-judge: site=… class=… outcome=… ms=…` — one per judge call, in the stop check and the
+//!   language check.
+//!
+//! # Behaviour no-op
+//!
+//! Nothing here decides anything. A stage line is written *after* the step it names has returned, so
+//! it cannot change when a step runs, how long it waits, or what the run exits with. Every line goes
+//! to [`jack_provider::debug::log`], which is a **no-op unless `--debug`/`--debug-file` installed a
+//! sink** (`jack_provider::debug`'s absent case), so an ordinary run pays no I/O for any of it.
+//!
+//! # Why the elapsed is a real elapsed
+//!
+//! The point of the line is to attribute a 518 s tail. A duration that is budgeted, inferred, or
+//! rounded from a counter would answer a different question than the one asked, so each production
+//! call site takes an `Instant` immediately before the step and [`log_exit`] reads the clock itself
+//! at emit time. [`exit_line`] is pure — it takes a [`Duration`] — only so the *format* is testable
+//! without sleeping; production never synthesises the duration.
+//!
+//! # Secrets
+//!
+//! A judge line carries a **coarse endpoint class** (`http` / `library` / `none`) and never the URL,
+//! the model, or a key. This matters more than it looks: the live transport already logs its own
+//! timeout failure with `url={}` on a different sink, and #661's rule is that this module must not
+//! add a second, wider channel for the same secret. [`judge_line`] therefore takes a
+//! [`jack_dynmem::EndpointClass`] — an **enum**, obtained from the transport itself through
+//! [`jack_dynmem::JudgeTransport::endpoint_class`] — so there is no argument through which a URL
+//! could reach it.
+
+use std::time::{Duration, Instant};
+
+pub use jack_dynmem::{EndpointClass, JudgeOutcome};
+
+/// How often the hold loop reports what it is waiting on.
+///
+/// Ten seconds is the supervisor's number (note 34650): fine enough to bracket a 518 s park into
+/// ~50 lines, coarse enough that a normal two-second hold writes nothing at all.
+pub const HOLD_HEARTBEAT: Duration = Duration::from_secs(10);
+
+/// Render the one exit-stage line, e.g. `jack-exit: stage=git-scan ms=51234`.
+///
+/// Pure, so the format the next failure is read through is itself testable.
+#[must_use]
+pub fn exit_line(stage: &str, elapsed: Duration) -> String {
+    format!("jack-exit: stage={stage} ms={}", elapsed.as_millis())
+}
+
+/// Emit one exit-stage line for a step that started at `start`.
+///
+/// The elapsed is read from the clock **here**, not passed in, so no call site can report a duration
+/// it did not measure.
+pub fn log_exit(stage: &str, start: Instant) {
+    jack_provider::debug::log(&exit_line(stage, start.elapsed()));
+}
+
+/// Render the one per-judge-call line.
+///
+/// `site=stop-axis` / `site=stop-confirm` / `site=language` are the three real call sites; the class
+/// is an [`EndpointClass`] so no URL can be threaded in, and the outcome is a [`JudgeOutcome`].
+#[must_use]
+pub fn judge_line(
+    site: &str,
+    class: EndpointClass,
+    outcome: JudgeOutcome,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "jack-judge: site={site} class={} outcome={} ms={}",
+        class.as_str(),
+        outcome.as_str(),
+        elapsed.as_millis()
+    )
+}
+
+/// Emit one judge line. See [`judge_line`] for the shape and [`EndpointClass`] for why the class is
+/// an enum rather than a string.
+pub fn log_judge(site: &str, class: EndpointClass, outcome: JudgeOutcome, elapsed: Duration) {
+    jack_provider::debug::log(&judge_line(site, class, outcome, elapsed));
+}
+
+/// Render the hold-loop heartbeat, e.g.
+/// `jack-hold: ms=10000 reports=0 tasks=1 prompts=0 monitors=2 live=tasks[build the release]`.
+///
+/// The four numbers are the loop's own break condition, in the loop's own order (`turn.rs`'s test:
+/// `reports.is_empty() && tasks.running() == 0 && prompts.is_empty() &&
+/// monitors.count() == 0`). `live=` names the entries behind the non-zero ones where the registry
+/// can label them, so a 518 s park says *which* background command held it.
+#[must_use]
+pub fn hold_line(
+    elapsed: Duration,
+    reports: usize,
+    tasks: usize,
+    prompts: usize,
+    monitors: usize,
+    live: &[String],
+) -> String {
+    let mut line = format!(
+        "jack-hold: ms={} reports={reports} tasks={tasks} prompts={prompts} monitors={monitors}",
+        elapsed.as_millis()
+    );
+    if !live.is_empty() {
+        line.push_str(" live=");
+        line.push_str(&live.join(","));
+    }
+    line
+}
+
+/// Emit the hold-loop heartbeat. See [`hold_line`] for the shape.
+///
+/// A thin wrapper so the heartbeat's one call site names an emitter rather than reaching for
+/// `jack_provider::debug::log` itself — the whole point of this module is that each of the three
+/// line shapes has exactly one writer.
+pub fn log_hold(
+    elapsed: Duration,
+    reports: usize,
+    tasks: usize,
+    prompts: usize,
+    monitors: usize,
+    live: &[String],
+) {
+    jack_provider::debug::log(&hold_line(elapsed, reports, tasks, prompts, monitors, live));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_line_names_its_stage_and_a_real_elapsed() {
+        // #661: the shape the next failure is read through, pinned. Milliseconds, not seconds, so a
+        // sub-second stage is not reported as `0`.
+        assert_eq!(
+            exit_line("git-scan", Duration::from_millis(51234)),
+            "jack-exit: stage=git-scan ms=51234"
+        );
+        assert_eq!(
+            exit_line("run-turn-return", Duration::from_millis(7)),
+            "jack-exit: stage=run-turn-return ms=7"
+        );
+        assert_eq!(
+            exit_line("memory-commit-done", Duration::ZERO),
+            "jack-exit: stage=memory-commit-done ms=0"
+        );
+        // Every stage named in #661 note 34643 must round-trip through the one emitter, so no stage
+        // can acquire a bespoke spelling.
+        for stage in [
+            "run-with-return",
+            "memory-commit-start",
+            "memory-commit-done",
+            "session-write",
+            "stop-hook",
+            "git-scan",
+            "result-write",
+            "session-end-hook",
+            "session-end-write",
+            "run-turn-return",
+            "runtime-shutdown",
+            "signal-join",
+        ] {
+            assert_eq!(
+                exit_line(stage, Duration::from_millis(1)),
+                format!("jack-exit: stage={stage} ms=1")
+            );
+        }
+    }
+
+    #[test]
+    fn a_judge_line_carries_class_outcome_and_ms_and_never_a_url_or_key() {
+        // The acceptance for #661 §3: four fields, and NOTHING that could name the endpoint, the
+        // model or the credential. Built from the enum, so this is a guarantee about the emitter,
+        // not a hope about the caller.
+        let line = judge_line(
+            "stop-axis",
+            EndpointClass::Http,
+            JudgeOutcome::TimedOut,
+            Duration::from_millis(20000),
+        );
+        assert_eq!(
+            line,
+            "jack-judge: site=stop-axis class=http outcome=timed_out ms=20000"
+        );
+        for forbidden in [
+            "http://",
+            "https://",
+            "8791",
+            "9510",
+            "127.0.0.1",
+            "localhost",
+            "sk-",
+            "bearer",
+            "authorization",
+            "token",
+            "url",
+        ] {
+            assert!(
+                !line.to_lowercase().contains(forbidden),
+                "a judge line must not carry {forbidden:?}: {line}"
+            );
+        }
+        // The class token is the coarse word, never the address it stands for.
+        assert!(line.contains("class=http"));
+    }
+
+    #[test]
+    fn every_endpoint_class_renders_a_coarse_token_and_never_an_address() {
+        // Exactly the vocabulary #661 asked for; no variant may render its own Rust name.
+        assert_eq!(EndpointClass::Http.as_str(), "http");
+        assert_eq!(EndpointClass::Library.as_str(), "library");
+        assert_eq!(EndpointClass::None.as_str(), "none");
+        assert_eq!(JudgeOutcome::Answered.as_str(), "answered");
+        assert_eq!(JudgeOutcome::TimedOut.as_str(), "timed_out");
+        assert_eq!(JudgeOutcome::Unreachable.as_str(), "unreachable");
+        assert_eq!(JudgeOutcome::Skipped.as_str(), "skipped");
+        for class in [
+            EndpointClass::Http,
+            EndpointClass::Library,
+            EndpointClass::None,
+        ] {
+            let token = class.as_str();
+            assert!(
+                token.chars().all(|c| c.is_ascii_lowercase()),
+                "the class token must be a coarse lowercase word, not an address: {token}"
+            );
+            assert!(!token.contains(':') && !token.contains('/'), "{token}");
+        }
+    }
+
+    #[test]
+    fn the_four_outcomes_are_classified_from_the_answer_and_the_elapsed() {
+        // A deterministic skip never reaches the transport, so it is its own outcome and is never
+        // produced by `classify` — it is reported where the question is declined.
+        assert_eq!(JudgeOutcome::Skipped.as_str(), "skipped");
+        // An answer is an answer however long it took.
+        assert_eq!(
+            JudgeOutcome::classify(
+                true,
+                Duration::from_millis(5),
+                Duration::from_millis(20_000)
+            ),
+            JudgeOutcome::Answered
+        );
+        assert_eq!(
+            JudgeOutcome::classify(
+                true,
+                Duration::from_millis(19_000),
+                Duration::from_millis(20_000)
+            ),
+            JudgeOutcome::Answered
+        );
+        // No answer that consumed its whole budget is a timeout — the ~12 s stop check and ~5 s
+        // language check the benchmark measured.
+        assert_eq!(
+            JudgeOutcome::classify(
+                false,
+                Duration::from_millis(20_000),
+                Duration::from_millis(20_000)
+            ),
+            JudgeOutcome::TimedOut
+        );
+        assert_eq!(
+            JudgeOutcome::classify(
+                false,
+                Duration::from_millis(20_001),
+                Duration::from_millis(20_000)
+            ),
+            JudgeOutcome::TimedOut
+        );
+        assert_eq!(
+            JudgeOutcome::classify(
+                false,
+                Duration::from_millis(5_000),
+                Duration::from_millis(5_000)
+            ),
+            JudgeOutcome::TimedOut
+        );
+        // A failure that returned faster than its budget could not have timed out.
+        assert_eq!(
+            JudgeOutcome::classify(
+                false,
+                Duration::from_millis(3),
+                Duration::from_millis(20_000)
+            ),
+            JudgeOutcome::Unreachable
+        );
+        assert_eq!(
+            JudgeOutcome::classify(false, Duration::ZERO, Duration::from_millis(20_000)),
+            JudgeOutcome::Unreachable
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_names_the_four_break_conditions_and_the_live_entries() {
+        // #661 §2: the line has to say WHICH of the four held the loop, and name the entry where it
+        // can. The order is the loop's own break-test order.
+        let line = hold_line(
+            Duration::from_millis(10_000),
+            0,
+            1,
+            0,
+            2,
+            &[String::from("tasks[build the release]")],
+        );
+        assert_eq!(
+            line,
+            "jack-hold: ms=10000 reports=0 tasks=1 prompts=0 monitors=2 \
+             live=tasks[build the release]"
+        );
+        // A quiet tick still reports all four zeros (an honest zero, never an omitted field).
+        assert_eq!(
+            hold_line(Duration::from_millis(10_000), 0, 0, 0, 0, &[]),
+            "jack-hold: ms=10000 reports=0 tasks=0 prompts=0 monitors=0"
+        );
+        // A held report and a held prompt are named too — the two conditions that are a count of
+        // entries rather than a registry.
+        assert_eq!(
+            hold_line(
+                Duration::from_millis(20_000),
+                1,
+                0,
+                3,
+                1,
+                &[String::from("reports[1]")],
+            ),
+            "jack-hold: ms=20000 reports=1 tasks=0 prompts=3 monitors=1 live=reports[1]"
+        );
+    }
+}

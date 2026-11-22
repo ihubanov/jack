@@ -92,6 +92,16 @@ pub enum Verdict {
 #[must_use]
 pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
     if same_script(user_text, reply) {
+        // #661: the third judge call site, and the one that explains the cheapest 5 s nobody could
+        // account for: when the script counter settles the question, NO model call is made. The
+        // line says `skipped` with its (near-zero) elapsed, so "the language check took 5 s" and
+        // "the language check judged nothing" are no longer the same observation.
+        crate::exit_stage::log_judge(
+            "language",
+            transport.endpoint_class(),
+            crate::exit_stage::JudgeOutcome::Skipped,
+            std::time::Duration::ZERO,
+        );
         return Verdict::Skipped;
     }
     let context = json!({
@@ -99,8 +109,22 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
         "reply": reply,
     });
     let checks = BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), check())]);
-    let Some(verdicts) = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS)
-    else {
+    // #661: class, outcome and a REAL elapsed, written after the call returns on both arms.
+    // OBSERVATION ONLY — the budget, the effort and the result are untouched.
+    let judge_start = std::time::Instant::now();
+    let answer = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS);
+    let judge_elapsed = judge_start.elapsed();
+    crate::exit_stage::log_judge(
+        "language",
+        transport.endpoint_class(),
+        crate::exit_stage::JudgeOutcome::classify(
+            answer.is_some(),
+            judge_elapsed,
+            std::time::Duration::from_millis(GUARD_TIMEOUT_MS),
+        ),
+        judge_elapsed,
+    );
+    let Some(verdicts) = answer else {
         return Verdict::Unavailable;
     };
     match verdicts.get(FOREIGN_LANGUAGE_CHECK) {

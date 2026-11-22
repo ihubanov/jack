@@ -1176,7 +1176,11 @@ fn main() -> ExitCode {
     // #396: BOUNDED teardown. A worker can still be inside a tool call (the bash drain is bounded
     // separately); joining it here would put the hang back, so the runtime gets a short grace and
     // then goes — the click of the terminal returning beats a worker's bookkeeping.
+    // #661: `runtime-shutdown` — the bounded grace that follows `run`. Measured between two
+    // `Instant`s, never bounded here: the 2000 ms below is unchanged.
+    let runtime_shutdown_start = std::time::Instant::now();
     runtime.shutdown_timeout(std::time::Duration::from_millis(2000));
+    jack_core::exit_stage::log_exit("runtime-shutdown", runtime_shutdown_start);
     // #218: if this process attached to (or started) Jack's SAGE node, the LAST attacher out stops
     // it and removes the sentinel. A no-op when nothing attached (the common dump/parse-only run),
     // and best-effort by design: a SIGKILLed Jack runs no hook at all, so its claim ages out via the
@@ -1189,7 +1193,11 @@ fn main() -> ExitCode {
     // watcher is only PART-WAY through it. Returning now would exit the process out from under the
     // watcher and lose the rest of the teardown (the #239 sentinel leak). Wait for it to finish; the
     // watcher then re-raises the signal and the process dies of it.
+    // #661: `signal-join` — the one unbounded join on the exit path, reached only when a fatal
+    // signal was recorded (`FATAL_SIGNAL != 0`). A clean exit returns instantly and says `ms=0`.
+    let signal_join_start = std::time::Instant::now();
     sage_node::await_signal_shutdown();
+    jack_core::exit_stage::log_exit("signal-join", signal_join_start);
     code
 }
 

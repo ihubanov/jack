@@ -280,6 +280,96 @@ pub trait JudgeTransport: Send + Sync {
         effort: Option<Effort>,
         timeout_ms: u64,
     ) -> Option<BTreeMap<String, f64>>;
+
+    /// #661: the **coarse class** of the endpoint this transport reaches, for the one-line-per-call
+    /// report the stop and the language check emit.
+    ///
+    /// Deliberately an enum, not a `&str`: #661's rule is that a judge line must never carry the URL,
+    /// the model or a key, and an argument is a channel. A fake, a counting wrapper, or a test
+    /// double answers [`EndpointClass::None`] unless it overrides this, so an unclassified transport
+    /// can never accidentally claim `http`.
+    fn endpoint_class(&self) -> EndpointClass {
+        EndpointClass::None
+    }
+}
+
+/// The **coarse class** of a judge endpoint, for the #661 per-call line.
+///
+/// Only the *kind* of transport, never the address it points at. The live HTTP arm logs its own
+/// failures with `url={}` on its own sink; this type exists so that line is not duplicated on a
+/// second, wider channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndpointClass {
+    /// The judge was reached over HTTP.
+    Http,
+    /// The judge ran as an in-process/child library transport.
+    Library,
+    /// The transport declares no class (a fake, a wrapper, or no judge at all).
+    #[default]
+    None,
+}
+
+impl EndpointClass {
+    /// The wire token written into the line. Lowercase and coarse by construction.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Library => "library",
+            Self::None => "none",
+        }
+    }
+}
+
+/// How one judge call ended, in the vocabulary #661 asked for.
+///
+/// The four variants are the operator's words (`answered`, `timed_out`, `unreachable`, `skipped`),
+/// not the transport's `Option`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeOutcome {
+    /// The judge returned a usable answer.
+    Answered,
+    /// No answer arrived within the call's own budget.
+    TimedOut,
+    /// The call failed before the budget elapsed (no transport, non-2xx, unparsed shape).
+    Unreachable,
+    /// Code decided the question without asking: a deterministic guard declined to pay for a model
+    /// call.
+    Skipped,
+}
+
+impl JudgeOutcome {
+    /// The wire token written into the line.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::TimedOut => "timed_out",
+            Self::Unreachable => "unreachable",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    /// Classify a call that *did* ask the transport, from its answer and the time it took.
+    ///
+    /// **The honest limit, stated rather than smoothed over:** [`JudgeTransport::judge`] returns an
+    /// `Option`, and `None` collapses every failure — unreachable, non-2xx, timeout, unparsed shape —
+    /// into one value. There is no status code at this seam to read. So `timed_out` is recognised by
+    /// **elapsed time reaching the call's own budget**, and anything that failed faster is
+    /// `unreachable`. That is a measurement, not a guess, but it cannot separate a non-2xx that took
+    /// the full budget from a genuine timeout.
+    #[must_use]
+    pub fn classify(
+        answered: bool,
+        elapsed: std::time::Duration,
+        budget: std::time::Duration,
+    ) -> Self {
+        match answered {
+            true => Self::Answered,
+            false if elapsed >= budget => Self::TimedOut,
+            false => Self::Unreachable,
+        }
+    }
 }
 
 /// Budget for the **one startup round-trip** (#454). Sized like the deferred gate's judge call:
@@ -504,6 +594,10 @@ impl JudgeTransport for SharedTransport {
     ) -> Option<BTreeMap<String, f64>> {
         self.0.judge(context, checks, effort, timeout_ms)
     }
+
+    fn endpoint_class(&self) -> EndpointClass {
+        self.0.endpoint_class()
+    }
 }
 
 impl ThreadJudge for HttpThreadJudge {
@@ -662,6 +756,10 @@ impl JudgeTransport for LiveTransport {
             ),
         }
         verdict
+    }
+
+    fn endpoint_class(&self) -> EndpointClass {
+        EndpointClass::Http
     }
 }
 

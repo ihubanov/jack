@@ -2803,13 +2803,34 @@ pub enum Evaluation {
 #[must_use]
 pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) -> Evaluation {
     let asked = checks();
-    let Some(verdicts) = transport.judge(context, &asked, Some(Effort::High), AXIS_TIMEOUT_MS)
-    else {
+    // #661: one line per judge call, carrying the coarse endpoint class, the outcome and the real
+    // elapsed. OBSERVATION ONLY — the call, its budget and its result are untouched; the line is
+    // written after the call has returned, on both the answered and the absent path.
+    let judge_start = std::time::Instant::now();
+    let verdict = transport.judge(context, &asked, Some(Effort::High), AXIS_TIMEOUT_MS);
+    let judge_elapsed = judge_start.elapsed();
+    let Some(verdicts) = verdict else {
+        crate::exit_stage::log_judge(
+            "stop-axis",
+            transport.endpoint_class(),
+            crate::exit_stage::JudgeOutcome::classify(
+                false,
+                judge_elapsed,
+                std::time::Duration::from_millis(AXIS_TIMEOUT_MS),
+            ),
+            judge_elapsed,
+        );
         return Evaluation::Unavailable(Unavailable {
             detail: "the judge returned no answer (unreachable, timed out, or unparsed)"
                 .to_string(),
         });
     };
+    crate::exit_stage::log_judge(
+        "stop-axis",
+        transport.endpoint_class(),
+        crate::exit_stage::JudgeOutcome::Answered,
+        judge_elapsed,
+    );
     let invalid: Vec<String> = asked
         .keys()
         .filter_map(|check| match verdicts.get(check) {
@@ -2855,7 +2876,22 @@ pub fn confirm_block(
     let mut checks = BTreeMap::new();
     checks.insert(CONFIRM_CHECK.to_string(), confirm_check());
     let asked = json!({ "reason": verdict.reason, "turn": context });
-    match transport.judge(&asked, &checks, Some(Effort::Max), CONFIRM_TIMEOUT_MS) {
+    // #661: the second real judge call site, observed on the same terms as `evaluate`'s — class,
+    // outcome and real elapsed, written after the call returns, on both arms.
+    let judge_start = std::time::Instant::now();
+    let answer = transport.judge(&asked, &checks, Some(Effort::Max), CONFIRM_TIMEOUT_MS);
+    let judge_elapsed = judge_start.elapsed();
+    crate::exit_stage::log_judge(
+        "stop-confirm",
+        transport.endpoint_class(),
+        crate::exit_stage::JudgeOutcome::classify(
+            answer.is_some(),
+            judge_elapsed,
+            std::time::Duration::from_millis(CONFIRM_TIMEOUT_MS),
+        ),
+        judge_elapsed,
+    );
+    match answer {
         Some(verdicts) => verdicts
             .get(CONFIRM_CHECK)
             .is_none_or(|p| !is_probability(*p) || *p > OVERTURN_AT_OR_BELOW),

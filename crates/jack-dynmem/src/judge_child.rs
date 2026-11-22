@@ -54,7 +54,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::judge::{check_value, parse_yes_no_results, Effort, JudgeConfig, YesNoCheck};
-use crate::thread_judge::JudgeTransport;
+use crate::thread_judge::{EndpointClass, JudgeTransport};
 
 /// The provision manifest's marker for "the release source was unreachable at provision time"; the
 /// reader then uses [`JudgeManifest::fallback_ref`] instead.
@@ -935,6 +935,13 @@ impl JudgeTransport for LibraryTransport {
             self.emit(&line);
         }
         verdict
+    }
+
+    /// #661: the managed child is the LIBRARY class. Naming it here (rather than at the call site)
+    /// is what keeps the per-call line's class honest across the three transports without any of
+    /// them having to describe itself in a string.
+    fn endpoint_class(&self) -> EndpointClass {
+        EndpointClass::Library
     }
 }
 

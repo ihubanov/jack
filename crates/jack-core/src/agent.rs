@@ -1123,6 +1123,17 @@ impl NotificationChannel {
         self.queue.lock_ok().is_empty()
     }
 
+    /// How many reports are pending, without taking them (`.len()` to [`Self::is_empty`]'s
+    /// `.empty()`, so a diagnostic can name the count rather than only the emptiness).
+    ///
+    /// #661: the hold-loop heartbeat reports the loop's own break condition, and `reports=` is one
+    /// of its four terms. Observation only — no caller may use this to decide anything that
+    /// `is_empty` does not already decide.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.queue.lock_ok().len()
+    }
+
     /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
     /// carrying the child's output into the reply. `None` if that spawn left no report, or if the
     /// entry aged out of the bounded log (#564).
@@ -3445,7 +3456,19 @@ impl Agent {
                             ),
                         }
                     }
+                    // #661: the end-of-turn memory commit is the only step in this window that was
+                    // both unbracketed and blocking, which is exactly why the 518 s tail could not
+                    // be attributed from the log we held. Two markers, not one: a run killed
+                    // *inside* this call then leaves `memory-commit-start` with no
+                    // `memory-commit-done`, which is the fact the old log could not express.
+                    // `ms=0` on the start marker is honest — it marks entry, carries no duration.
+                    jack_provider::debug::log(&crate::exit_stage::exit_line(
+                        "memory-commit-start",
+                        std::time::Duration::ZERO,
+                    ));
+                    let memory_commit_start = std::time::Instant::now();
                     let commit = capture.finish_turn(verified, observer);
+                    crate::exit_stage::log_exit("memory-commit-done", memory_commit_start);
                     // #303 M2: the drop is observable even when nothing was staged (an honest
                     // zero, never an omitted field) — the commit predicate itself is unchanged.
                     if !verified {

@@ -210,6 +210,7 @@ fn finish_turn(
     prompt: &str,
     last_assistant_message: &str,
 ) -> Result<(), String> {
+    let session_start = Instant::now();
     if let Some(session) = session {
         for message in &messages[initial_len..] {
             session
@@ -220,7 +221,12 @@ fn finish_turn(
             .record_last_prompt(prompt)
             .map_err(|err| err.to_string())?;
     }
+    // #661: `session-write`, then `stop-hook` — two stages of the exit path that were previously a
+    // single unmeasured step. Both lines are written after their step returns; neither changes it.
+    jack_core::exit_stage::log_exit("session-write", session_start);
+    let stop_hook_start = Instant::now();
     hooks.stop_turn(permission_mode, last_assistant_message);
+    jack_core::exit_stage::log_exit("stop-hook", stop_hook_start);
     Ok(())
 }
 
@@ -842,10 +848,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         Some(tee) => tee,
         None => &hook_observer,
     };
+    let run_with_start = Instant::now();
     let run_result = prep
         .agent
         .run_with_cancel(messages, Some(observer), Some(cancel.clone()))
         .await;
+    // #661: the first exit stage. Written after the call returns, so it observes and never decides.
+    jack_core::exit_stage::log_exit("run-with-return", run_with_start);
 
     // #329: a run that was stopped from outside did NOT produce an answer, so it must not fall
     // through to the ordinary verdict — which judges only the FINAL MESSAGE and would let a
@@ -931,7 +940,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 }
                 // A file changed outside the edit tools is not in the tracked set `end_turn`
                 // scans; flag the working tree's changes too so `/rewind` warns.
+                // #661: `git-scan` — `external_changes` runs two `git` subprocesses with NO
+                // timeout of their own, so this is the second unbounded step on the exit path
+                // (`crate::git::external_changes`). Observed after the fact only.
+                let git_scan_start = Instant::now();
                 let external = crate::git::external_changes(&prep.cwd);
+                jack_core::exit_stage::log_exit("git-scan", git_scan_start);
                 if let Err(err) = h.note_external(turn, external) {
                     eprintln!("error: file-history: {err}");
                 }
@@ -983,9 +997,40 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     // owner stands down permanently for SIGINT, so a Ctrl-C that arrived HERE has
                     // no other listener — without this arm the run would sit out the backstop's 5 s
                     // and then `process::exit` instead of returning a named failure.
-                    tokio::select! {
-                        _ = prep.relay_wake.notified() => {}
-                        _ = cancel.cancelled() => {}
+                    // #661: park, but say WHAT we are parked on every 10 s. Observation only —
+                    // no behaviour change. The two wake arms are exactly the ones this `select!`
+                    // already had, and a heartbeat tick re-enters the same select rather than
+                    // breaking it, so nothing about when the run exits or what it exits with moves.
+                    //
+                    // The `Notified` future is created ONCE and pinned. `notify_one` only stores a
+                    // permit when no waiter is registered, so rebuilding the future on every tick
+                    // would drop the waiter periodically and could swallow the very report this
+                    // loop exists to wait for. One pinned future keeps a single waiter for as long
+                    // as we are parked, so a heartbeat can never lose a wakeup.
+                    let park_since = std::time::Instant::now();
+                    let notified = prep.relay_wake.notified();
+                    tokio::pin!(notified);
+                    loop {
+                        tokio::select! {
+                            _ = &mut notified => break,
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(jack_core::exit_stage::HOLD_HEARTBEAT) => {
+                                let live: Vec<String> = prep
+                                    .tasks
+                                    .live_background()
+                                    .iter()
+                                    .map(|entry| format!("tasks[{}]", entry.label()))
+                                    .collect();
+                                jack_core::exit_stage::log_hold(
+                                    park_since.elapsed(),
+                                    prep.reports.count(),
+                                    prep.tasks.running(),
+                                    prep.prompts.len(),
+                                    prep.monitors.count(),
+                                    &live,
+                                );
+                            }
+                        }
                     }
                     if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
                         // #621: no `RunResult` is in hand on this arm — the loop parked to await a
@@ -1097,6 +1142,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // terminal `result` (`docs/spec/tui/stream-json.md` §2/§3,
             // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
             // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
+            let result_write_start = Instant::now();
             if format == "stream-json" {
                 // #605: the init preamble and the assistant/tool frames were already written as the
                 // loop produced them; only the terminal frame is owed here. A no-tool turn still
@@ -1114,6 +1160,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             } else {
                 emit(&result, format, &prep.session_id, verdict);
             }
+            // #661: `result-write` — the terminal frame is an unbounded blocking write on a pipe the
+            // harness may have stopped draining (note 34643, B5). Measured here, not bounded here.
+            jack_core::exit_stage::log_exit("result-write", result_write_start);
             if let Some(reason) = verdict.failure_reason() {
                 eprintln!("error: {reason}");
             }
@@ -1125,11 +1174,18 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             note_promised_resume(&last_text, "the turn is ending", true);
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
+            let session_end_hook_start = Instant::now();
             prep.hooks.session_end("other");
+            jack_core::exit_stage::log_exit("session-end-hook", session_end_hook_start);
             // §13 (#303 S2): the session-end lifecycle observation, fail-soft like every write.
+            let session_end_write_start = Instant::now();
             if let Some(capture) = &prep.memory {
                 capture.record_session_end("other", None);
             }
+            jack_core::exit_stage::log_exit("session-end-write", session_end_write_start);
+            // #661: the last line this driver can write. Whatever happens after it is `main`'s
+            // teardown (runtime shutdown, node detach, signal join) and is measured there.
+            jack_core::exit_stage::log_exit("run-turn-return", started);
             ExitCode::from(verdict.exit_code())
         }
         Err(err) => {
