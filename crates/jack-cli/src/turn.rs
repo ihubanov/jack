@@ -1611,8 +1611,14 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         //
         // No hook adapter is armed on this surface (the held path never built one), so the
         // observer is passed directly rather than teed.
+        let held_run_start = Instant::now();
         match prep.agent.run_with(messages, Some(&stream_observer)).await {
             Ok(result) => {
+                // #661 item 2: the held driver is the path the BENCHMARK takes
+                // (`--input-format stream-json` → `main.rs:1875` → `run_held`), so the exit stages
+                // that `run_turn` reports must be reported HERE too — otherwise every line this
+                // MR adds describes a driver the timed-out trials never ran.
+                jack_core::exit_stage::log_exit("held-run-with-return", held_run_start);
                 // #306: settle this turn's background work before the next stdin turn. The stream
                 // observer is not reused for a relay turn (a relay is not the turn the caller asked
                 // for, and its frames would arrive after this turn's `result`).
@@ -1622,6 +1628,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // or stalled scan can never prevent the reply from being recorded (a
                 // --continue/--resume would then reload the prompt but lose the reply). The scan
                 // stays best-effort.
+                let held_session_write_start = Instant::now();
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for this turn, not the configured one.
                     session.set_effective_model(result.last_turn.model.as_deref());
@@ -1636,13 +1643,18 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 }
+                jack_core::exit_stage::log_exit("held-session-write", held_session_write_start);
                 if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
                     if let Err(err) = h.end_turn(turn) {
                         eprintln!("error: file-history: {err}");
                     }
                     // A file changed outside the edit tools is not in the tracked set `end_turn`
                     // scans; flag the working tree's changes too so `/rewind` warns.
+                    // #661 item 2: `external_changes` runs two `git` subprocesses with no timeout
+                    // of their own — the one unbounded step on this path, so it gets a stage line.
+                    let held_git_scan_start = Instant::now();
                     let external = crate::git::external_changes(&prep.cwd);
+                    jack_core::exit_stage::log_exit("held-git-scan", held_git_scan_start);
                     if let Err(err) = h.note_external(turn, external) {
                         eprintln!("error: file-history: {err}");
                     }
@@ -1660,6 +1672,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // across the frames already on the wire and this terminal one — the same rule the
                 // `-p` path follows.
                 seq = stream_seq.load(Ordering::Relaxed);
+                // #661 item 2: the terminal frame is an unbounded blocking write on a pipe the
+                // harness may have stopped draining (note 34643, B5) — measured on the path the
+                // benchmark actually takes, which is this one.
+                let held_result_write_start = Instant::now();
                 emit_result(
                     &prep,
                     &result,
@@ -1671,6 +1687,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &mut seq,
                     herdr_stream,
                 );
+                jack_core::exit_stage::log_exit("held-result-write", held_result_write_start);
                 stream_seq.store(seq, Ordering::Relaxed);
                 messages = result.messages;
                 if abandoned {

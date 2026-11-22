@@ -647,10 +647,14 @@ mod tests {
         // The whole point of the sanitising half: this line is pasted into reports, so it must not
         // become a wider channel than the judge line for the shapes #661 withheld. A path loses its
         // separators, a URL loses its scheme punctuation, and a multi-line label stays one line.
+        // The fixture deliberately avoids a real-looking home directory: the publish gate's CLASS
+        // scan treats `/home/<name>/` as an internal-class value and would RED the whole tree for a
+        // test string, which is a cost this row does not need to pay — any multi-segment path
+        // exercises the same sanitising.
         let path = live_entry(
             "bash",
             "shell-2",
-            "cat /etc/passwd and /home/alice/.ssh/id_rsa",
+            "cat /etc/passwd and /srv/app/keys/id_rsa",
         );
         assert!(!path.contains('/'), "no path separator survives: {path}");
         assert!(!path.contains('\\'), "no Windows path separator: {path}");

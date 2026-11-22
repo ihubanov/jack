@@ -19,6 +19,29 @@
 //! (or the adapter's `stdbuf -oL tee`) stand in for Jack's own, so a missing flush here could not be
 //! distinguished from a slow reader. A file cannot mask it.
 //!
+//! # Why the 45 of 47 left nothing — from code, not from inference
+//!
+//! The adapter drives `jack --print --input-format stream-json --output-format stream-json`
+//! (`bench/tbench2-adapter/jack_agent.py:245`). That combination does NOT reach `run_turn`: the
+//! `--input-format stream-json` arm returns first, at `crates/jack-cli/src/main.rs:1875`, into
+//! `turn::run_held` (`turn.rs:1318`). Before #621 that path wired **no** observer and wrote the
+//! entire frame group from a single `emit_turn` call *after the turn loop returned* — the history is
+//! stated at `turn.rs:1405-1410` and `turn.rs:3170-3180`. So a trial killed mid-turn had never
+//! written a frame: the `system`/`init` preamble included. It was not the pipe: `emit_line` flushes
+//! every line (`turn.rs:3043-3049`), and the adapter's `2>&1 | stdbuf -oL tee`
+//! (`jack_agent.py:271`) only forwards what it is given. The frames did not exist to be buffered.
+//!
+//! This is also why the exit-stage lines are emitted on BOTH drivers: the benchmark's path is
+//! `run_held`, so the `held-*` stages were added there rather than only in `run_turn`.
+//!
+//! # So this test is a GUARD, not a fix
+//!
+//! #605 (the `-p` observer, `63f110b5c`) and #621 (the held path streaming, `turn.rs:1405`) are
+//! already ancestors of `main`, so the producing-early behaviour is current. This test does not
+//! claim to introduce it — it pins it against regression, and it pins the **debug log** half that
+//! the #661 stage lines depend on: a debug line is flushed per record
+//! (`jack-provider/src/debug.rs`), so the lines exist on disk after a kill that runs no destructor.
+//!
 //! # What this test does NOT assert
 //!
 //! It does not assert a terminal `result` frame. A SIGKILLed process owes no epilogue, and claiming
@@ -123,6 +146,10 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
     let (base_url, parked) = serve_tool_then_hang();
     let home = scratch_home("sigkill");
     let log = home.join("killed.jsonl");
+    // #661: the debug log is the OTHER half of the tail. It is opened per record and flushed
+    // (`jack-provider/src/debug.rs`, "flush per record"), so a line written before the kill must be
+    // on disk after it — a SIGKILL runs no `Drop` that could flush it later.
+    let debug_log = home.join("debug-661.txt");
 
     // A real FILE, not a pipe — see the module header.
     let out = std::fs::File::create(&log).expect("create stdout file");
@@ -139,6 +166,9 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
             "--verbose",
             "--permission-mode",
             "bypassPermissions",
+            // #661 item 1: turn the debug log on, so the stage/transport lines are under test too.
+            "--debug-file",
+            debug_log.to_str().expect("debug path is utf-8"),
             "--session-id",
             "66666666-6666-4666-8666-666666666666",
             "--model",
@@ -197,6 +227,9 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
 
     let seen = frames(&log);
     let raw: Vec<&str> = seen.iter().map(|(_, r)| r.as_str()).collect();
+    // Read the debug log BEFORE the scratch home is removed: these are the lines that must have
+    // reached the disk before the kill.
+    let debug_text = std::fs::read_to_string(&debug_log).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&home);
 
     assert!(
@@ -247,4 +280,30 @@ fn a_sigkilled_run_still_leaves_its_frames_on_disk() {
         "expected at least the init and a turn frame on disk after a SIGKILL, got {}: {raw:?}",
         seen.len()
     );
+
+    // 4. #661 item 1: the DEBUG LOG, with the debug file on. A SIGKILL ran no destructor, so any
+    //    line below is on disk because the sink wrote and flushed it per record at the moment it
+    //    was emitted. This is the half the old test never checked, and without it the stage lines
+    //    this MR adds are unproven: they would be asserted only where the process exited cleanly.
+    assert!(
+        !debug_text.trim().is_empty(),
+        "the run was given --debug-file {} but the file is empty after a SIGKILL, so no diagnostic \
+         line reached the disk before the kill. Pre-kill stream frames: {raw:?}",
+        debug_log.display()
+    );
+    // The transport's own per-request line (#292). The scripted stub answered one request with a
+    // tool call, so a completed request is a fact the run had already established before the kill.
+    assert!(
+        debug_text.contains("model request status=200"),
+        "the debug log carries no completed-request line, so the log on disk does not describe the \
+         turn the kill interrupted. Debug log: {debug_text:?}"
+    );
+    // A torn debug line would mean the sink was buffering, which is exactly what the per-record
+    // flush exists to prevent. Every non-empty line must be a complete record.
+    for line in debug_text.lines().filter(|l| !l.trim().is_empty()) {
+        assert!(
+            !line.trim_end().ends_with("status="),
+            "a debug line on disk looks truncated mid-record: {line:?}"
+        );
+    }
 }
