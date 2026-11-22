@@ -501,7 +501,7 @@ fn read_response(stream: &mut TcpStream, deadline: Instant, url: &str) -> Result
                 }
                 return Err(format!(
                     "the embedding call to {url} failed while reading: {e}"
-                ))
+                ));
             }
         }
     }
