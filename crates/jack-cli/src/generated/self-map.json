@@ -200,6 +200,10 @@
         },
         {
           "name": "JACK_BASE_URL",
+          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
+        },
+        {
+          "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/print_sigint_329.rs"
         },
         {
@@ -341,6 +345,10 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/planner_split_611.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
         },
         {
           "name": "JACK_CONFIG_DIR",
@@ -1013,6 +1021,10 @@
         {
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-cli/tests/planner_split_611.rs"
+        },
+        {
+          "name": "JACK_VERIFY_GATE",
+          "path": "crates/jack-cli/tests/prefix_cache_661.rs"
         },
         {
           "name": "JACK_VERIFY_GATE",

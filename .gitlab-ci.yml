@@ -2179,6 +2179,36 @@ squire-stub-gate:
         exit 1
       fi
 
+# #661 suspect 1: how much of each request a server-side prefix cache could reuse, turn to turn.
+# Separate from `msrv-floor` on purpose. Two reasons, both about the numbers being USABLE:
+#   1. `msrv-floor` runs `cargo test -p jack-cli` WITHOUT `--nocapture`, so libtest swallows the
+#      table and the measurement never appears in any job log. A measurement nobody can read is
+#      not a measurement, and quoting it from an artifact we cannot see is how a number gets made
+#      up rather than observed.
+#   2. so a red here names the cache question instead of a 30-minute three-pass suite.
+# It drives the SHIPPED binary through `CARGO_BIN_EXE_jack`, so the binary is asserted present: a
+# harness-only green would measure nothing, the same refusal `squire-stub-gate` makes and for the
+# same reason (§6.4.1).
+prefix-cache-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    # `crates/**/*`, not a named few. Rule D of ci-shape-parity is the reason: `cargo build -p
+    # jack-cli` compiles jack-cli's whole direct-dependency set, so a `changes:` that names only
+    # some of them leaves the job unscheduled for an edit that changes what it builds — the !1543
+    # shape this gate exists to catch. Naming the trio I expected to matter was exactly that
+    # mistake, caught by CI on this MR rather than by me. `.gitlab-ci.yml` because this row is what
+    # turns the table on, and `Cargo.lock` because a dependency bump changes the binary too.
+    - changes: ["crates/**/*", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+  script:
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ ! -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        echo "prefix-cache-gate LIMIT: no binary at target/debug/jack — this test drives the shipped binary, so a harness-only PASS would measure nothing. Refusing." >&2
+        exit 1
+      fi
+    - cargo test -p jack-cli --features live-transport --test prefix_cache_661 -- --nocapture
+
 # first-set gate (#127 items 1–3; #136). The RUNTIME half of #127: given only `JACK_BASE_URL`, does
 # the shipped binary actually target it? The static half — no direct vendor env read in non-test
 # src — is enforced by the `anthropic-trace` job (#130). CI runs `--self-test` FIRST (no binary; it
