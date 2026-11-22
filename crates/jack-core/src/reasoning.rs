@@ -236,6 +236,23 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
         match_text: "an option leads ".to_string(),
         // Jack adds `StalledOut` between `OutOfBudget` and `Stuck`: a child stopped by a harness cap
         // did not wander, and ranking it with `Stuck` would adopt on the wrong axis (§9.5).
+        //
+        // **Which wall a run hits if it simply never stops** (review follow-up to !1670's note
+        // 34297). With no `--max-turns` the loop has **no turn cap at all**: `AgentConfig::max_turns`
+        // defaults to `None`, documented "**no cap**" (`agent.rs`:81-84, default assigned :219), and
+        // the cap arm only fires when the operator set the flag
+        // (`self.config.max_turns.is_some_and(|max| turns >= max)` → `TurnOutcome::MaxTurns`,
+        // `agent.rs`:3797-3808). The `-p` driver passes `cli.max_turns` verbatim
+        // (`crates/jack-cli/src/main.rs`:1879, :2038), i.e. only the opt-in flag. What a default run
+        // hits instead is the **clock**: `run_budget` from `--timeout`
+        // (`crates/jack-cli/src/turn.rs`:2396-2400; `agent.rs`:85-96 documents `None` = no signal),
+        // and with the ceiling spent the unproved-end refusal stops continuing and the run ends on
+        // the allowance (`planner.rs`:1067 `budget_remains`; `agent.rs`:5244-5258). So a never-stop
+        // run lands in the **burned-allowance** class (`OutOfBudget`) by default, and in
+        // `StalledOut` **only when `--max-turns` was explicitly set**. `StalledOut` therefore
+        // contains an ending the choice CAN reach merely by refusing to stop, which is why this
+        // default order is not the done-or-continue order — see
+        // [`DONE_OR_CONTINUE_OUTCOME_RANK`], where the chosen stop is above `stalled-out`.
         outcome_rank: vec![
             Outcome::Completed,
             Outcome::OutOfBudget,
@@ -350,18 +367,27 @@ pub const DONE_OR_CONTINUE_COST_MARGIN_PERCENT: u32 = 20;
 ///
 /// - **`completed`** — every named acceptance criterion had evidence. The only ending code can
 ///   prove; first because it is the goal.
-/// - **`stalled-out`** — the harness stopped a run that was still working (a wall: a bound or a turn
-///   cap). An *early honest stop*: the run neither gave up nor burned the allowance.
 /// - **`stopped-unproven`** — the run chose to finish while the acceptance surface was unproved and
-///   the stop gate accepted that end of turn. Below `completed` (it did not prove the goal), above
-///   `stuck` (it was not out of ideas) and above `out-of-budget` (it did not burn the allowance).
+///   the stop gate accepted that end of turn. Second: below `completed` (it did not prove the goal)
+///   but **above every wall**, because it is the only ending here the run DECIDED on.
+/// - **`stalled-out`** — the harness stopped a run that was still working (a bound, or a turn cap).
+///   An *early honest stop* — but a WALL, not a decision.
 /// - **`stuck`** — the run made no progress and had no better explanation. It gave up.
 /// - **`out-of-budget`** — the run used its whole allowance without finishing. Last, so burning the
 ///   allowance is never ranked above stopping.
 ///
-/// The constraint holds by construction: `completed` is first, the early honest stop (`stalled-out`)
-/// is above burning (`out-of-budget`), and "no progress" (`stuck`) is **not** above the early stop —
-/// it sits below it.
+/// **The constraint review note 34297 put on this order:** a chosen stop must rank above ANY ending
+/// the agent can reach merely by refusing to stop. The pre-follow-up order had `stalled-out` ABOVE
+/// `stopped-unproven`, and `stalled-out` includes the **turn cap** — so with `--max-turns` set,
+/// "never stop" landed in the second-best class and beat every chosen stop: the original bug in a
+/// new place. The fix is this reorder, not a split of `stalled-out`: `out-of-budget` is already last,
+/// and the turn cap inside `stalled-out` is the only other wall, so moving the chosen stop above
+/// `stalled-out` puts **both** never-stop walls below it with one reorder — where splitting the class
+/// would add a variant to the shared `jack_graph::Outcome` and to the maze's rank.
+///
+/// Which wall a default-flag run actually hits is stated at `jack_domain_spec`'s rank comment: with
+/// no `--max-turns` there is no turn cap, so a never-stop run burns the `--timeout` allowance and
+/// ends `out-of-budget`; `stalled-out` is reachable that way only when `--max-turns` was set.
 ///
 /// **A wrong `declare-done`, stated from the real stop path.** Completion is the code proof, so a
 /// `declare-done` taken on an unproven surface produces no ending of its own: it is an ordinary
@@ -381,15 +407,15 @@ pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 5] = [
         "every named acceptance criterion had evidence",
     ),
     (
-        Outcome::StalledOut,
-        "was still working when the harness stopped it",
-        "an early honest stop: the harness capped a run that had not given up",
-    ),
-    (
         Outcome::StoppedUnproven,
         "stopped with criteria still unproven",
         "the run chose to finish while the acceptance surface was unproved, and the stop gate \
          accepted that end of turn: the refusal budget ended it, not the turn allowance",
+    ),
+    (
+        Outcome::StalledOut,
+        "was still working when the harness stopped it",
+        "an early honest stop: the harness capped a run that had not given up",
     ),
     (
         Outcome::Stuck,
@@ -406,10 +432,16 @@ pub const DONE_OR_CONTINUE_ENDINGS: [(Outcome, &str, &str); 5] = [
 /// The outcome rank for THIS domain, best → worst (review point 1a), **derived from**
 /// [`DONE_OR_CONTINUE_ENDINGS`] so the order and the definitions cannot drift apart.
 ///
-/// It differs from `jack_domain_spec`'s default in one load-bearing place: **`out-of-budget` is
-/// last.** Under the default (`completed > out-of-budget > stalled-out > stuck`) an unfinished run
-/// that burns its entire allowance ranks ABOVE one that stopped short of doing so — which pays for
-/// burning and leaves "never stop" as the only thing the domain can teach.
+/// It differs from `jack_domain_spec`'s default in two load-bearing places:
+///
+/// - **`out-of-budget` is last.** Under the default (`completed > out-of-budget > stalled-out >
+///   stuck`) an unfinished run that burns its entire allowance ranks ABOVE one that stopped short of
+///   doing so — which pays for burning and leaves "never stop" as the only thing the domain can
+///   teach.
+/// - **`stopped-unproven` is ABOVE `stalled-out`** (review note 34297, the follow-up to !1670): a
+///   chosen stop must rank above any ending the run can reach merely by refusing to stop, and
+///   `stalled-out` contains the turn cap, which is exactly such a wall. See
+///   [`DONE_OR_CONTINUE_ENDINGS`] for why a reorder was chosen over splitting the class.
 pub const DONE_OR_CONTINUE_OUTCOME_RANK: [Outcome; 5] = [
     DONE_OR_CONTINUE_ENDINGS[0].0,
     DONE_OR_CONTINUE_ENDINGS[1].0,
@@ -443,9 +475,11 @@ pub fn done_or_continue_spec() -> DomainSpec {
     // §9.7: this domain supplies a record, so the rewrite message carries the counted block and the
     // swapped system prompt. The wording is the domain's, and the mechanism spells no kind itself.
     spec.track_record = Some(done_or_continue_track_record_wording());
-    // Review point 1a: the Jack default ranks `out-of-budget` above `stalled-out`, which pays for
-    // burning the whole allowance. This domain reorders it so that "never stop" is the WORST thing
-    // an unfinished run can do; see [`DONE_OR_CONTINUE_OUTCOME_RANK`] for the reasoning.
+    // Review point 1a and note 34297: the Jack default ranks `out-of-budget` above `stalled-out`
+    // (paying for burning) and puts both walls above nothing at all, while a never-stop run reaches
+    // `stalled-out` whenever `--max-turns` was set. This domain therefore moves `out-of-budget` last
+    // AND lifts the chosen `stopped-unproven` above `stalled-out`, so no ending reachable merely by
+    // refusing to stop outranks a chosen stop; see [`DONE_OR_CONTINUE_OUTCOME_RANK`].
     spec.outcome_rank = DONE_OR_CONTINUE_OUTCOME_RANK.to_vec();
     spec
 }
@@ -1122,16 +1156,18 @@ mod done_or_continue_tests {
         // §8.1, N1: no standing directive hands the choice back to today's path.
         assert_eq!(spec.when_no_directive, WhenNoDirective::TodaysPath);
         assert_eq!(spec.decides, Decides::DecisionCall);
-        // Review point 1a: `out-of-budget` is LAST. The Jack default ranks it above `stalled-out`,
-        // which pays for burning the allowance; here "never stop" is the worst ending an unfinished
-        // run can reach. `stuck` stays above it because a stuck run at least stopped spending.
+        // Review point 1a and note 34297: `out-of-budget` is LAST (the default pays for burning the
+        // allowance), and the chosen `stopped-unproven` sits ABOVE `stalled-out`, because
+        // `stalled-out` contains the turn cap — an ending a run reaches merely by never stopping
+        // once `--max-turns` is set. `stuck` stays above `out-of-budget` because a stuck run at
+        // least stopped spending.
         assert_eq!(spec.outcome_rank, DONE_OR_CONTINUE_OUTCOME_RANK.to_vec());
         assert_eq!(
             spec.outcome_rank,
             vec![
                 Outcome::Completed,
-                Outcome::StalledOut,
                 Outcome::StoppedUnproven,
+                Outcome::StalledOut,
                 Outcome::Stuck,
                 Outcome::OutOfBudget
             ]
@@ -1820,6 +1856,11 @@ mod done_or_continue_tests {
     /// stop path really produces — the refusal limit accepting an unproven end of turn — and it
     /// ranks below `completed`, above `stuck` (the run was not out of ideas) and above
     /// `out-of-budget` (it did not burn the allowance).
+    ///
+    /// **Follow-up to review note 34297:** it also ranks ABOVE `stalled-out`. The earlier order put
+    /// the harness cap above the chosen stop, and `stalled-out` includes the turn cap — so with
+    /// `--max-turns` set, "never stop" reached the second-best class and beat every chosen stop.
+    /// A chosen stop now outranks every wall.
     #[test]
     fn stopped_unproven_sits_between_completed_and_the_two_failures() {
         let rank = &done_or_continue_spec().outcome_rank;
@@ -1847,17 +1888,90 @@ mod done_or_continue_tests {
             Ordering::Greater,
             "it did not burn the allowance, which is the ending this domain ranks last"
         );
-        // Above `stalled-out` only on the same side of the harness: the harness cap outranks a
-        // chosen stop, because the run did not choose to give up there.
+        // Note 34297: the chosen stop is now ABOVE the harness cap too. The cap is still an honest
+        // early stop rather than a failure, but it is a WALL the agent reaches by not choosing, so a
+        // run that DECIDED to stop must outrank it however cheap the wall was.
         assert_eq!(
             attempt_order(
-                (Outcome::StoppedUnproven, 2),
-                (Outcome::StalledOut, 90),
+                (Outcome::StoppedUnproven, 90),
+                (Outcome::StalledOut, 2),
                 rank
             ),
-            Ordering::Less,
-            "a harness cap is an honest early stop; a chosen unproven stop is below it"
+            Ordering::Greater,
+            "a chosen stop outranks the harness cap, even the cheaper one"
         );
+    }
+
+    /// Review note 34297's required test: **(never-stop ending, any cost) ranks strictly BELOW
+    /// (stopped-unproven, any cost).**
+    ///
+    /// "Never stop" is not one ending, so both plausible walls are pinned:
+    ///
+    /// - **`OutOfBudget`** — the wall a run hits with the DEFAULT flags. There is no turn cap unless
+    ///   the operator set one (`AgentConfig::max_turns` defaults to `None`, `agent.rs`:81-84, :219;
+    ///   the cap arm is `agent.rs`:3797-3808 and only fires when `--max-turns` was passed through
+    ///   `crates/jack-cli/src/main.rs`:1879, :2038), so a run that simply never stops spends the
+    ///   `--timeout` clock ceiling instead (`run_budget`, `crates/jack-cli/src/turn.rs`:2396-2400;
+    ///   `agent.rs`:5244-5258). That is the burned allowance.
+    /// - **`StalledOut`** — the wall it hits when `--max-turns` WAS set. This is the case the note
+    ///   found: `stalled-out` sat above the chosen stop, so the second-best class was reachable by
+    ///   refusing to stop.
+    ///
+    /// In both directions the cheap-wall / dear-chosen pair is asserted as well as the dear-wall /
+    /// cheap-chosen one, so the invariant cannot be satisfied by a cost term instead of by the rank:
+    /// `attempt_order` compares steps ONLY inside `Completed`, so every other class is `Equal` on
+    /// cost and the rank alone decides.
+    #[test]
+    fn a_chosen_stop_outranks_any_ending_reachable_by_never_stopping() {
+        let rank = &done_or_continue_spec().outcome_rank;
+
+        for never_stop in [Outcome::OutOfBudget, Outcome::StalledOut] {
+            let wall = never_stop.as_str();
+            // A wall reached in 2 steps must still lose to a chosen stop taken in 900.
+            assert_eq!(
+                attempt_order((never_stop, 2), (Outcome::StoppedUnproven, 900), rank),
+                Ordering::Less,
+                "{wall}: a cheap never-stop ending must rank below a dear chosen stop"
+            );
+            // And a wall reached in 900 steps loses to a chosen stop taken in 2.
+            assert_eq!(
+                attempt_order((never_stop, 900), (Outcome::StoppedUnproven, 2), rank),
+                Ordering::Less,
+                "{wall}: a dear never-stop ending must rank below a cheap chosen stop"
+            );
+            // The reverse direction, so the invariant is a strict one and not an accident of which
+            // side the arguments are on.
+            assert_eq!(
+                attempt_order((Outcome::StoppedUnproven, 2), (never_stop, 900), rank),
+                Ordering::Greater,
+                "{wall}: the chosen stop is the better attempt from either side"
+            );
+            // The cost rule's placement, restated per wall: inside a non-`Completed` class the step
+            // count decides nothing, so these are ties for the domain's tie rule to settle.
+            assert_eq!(
+                attempt_order((never_stop, 2), (never_stop, 900), rank),
+                Ordering::Equal,
+                "{wall}: steps must not rank one wall above another"
+            );
+            // The invariant must also hold on the REAL adoption path, which is
+            // `attempt_order_under` under this domain's cost rule — `SameEnding { margin_percent:
+            // 20 }` (`done_or_continue_phase_budget`) — not under `attempt_order`'s `CompletedOnly`
+            // default. Because a class difference is compared before cost, the margin can never
+            // pull a cheap never-stop ending up to a dear chosen stop: the rank alone decides.
+            assert_eq!(
+                attempt_order_under(
+                    (never_stop, 2),
+                    (Outcome::StoppedUnproven, 900),
+                    rank,
+                    CostTieBreak::SameEnding {
+                        margin_percent: DONE_OR_CONTINUE_COST_MARGIN_PERCENT
+                    }
+                ),
+                Ordering::Less,
+                "{wall}: the 20% margin must not lift a cheap never-stop ending above a \
+                 chosen stop"
+            );
+        }
     }
 
     /// The merge condition: the second line shows a count for EVERY ending and the counts sum to
