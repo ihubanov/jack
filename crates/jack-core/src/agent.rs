@@ -1792,11 +1792,17 @@ struct StopDecision {
 /// gate that never fires must be distinguishable from one that passed, whichever rung decided it.
 fn emit_stop_verdict(
     observer: Option<&dyn TurnObserver>,
-    axis: &str,
-    decision: &str,
+    // #659: the run's tally. `Some` from every path inside a turn, so the terminal frame can report
+    // what the gate did without re-deriving it from the transcript — which cannot carry these facts.
+    tally: Option<&std::sync::Arc<Mutex<StopGateTally>>>,
+    axis: &'static str,
+    decision: &'static str,
     score: Option<f64>,
     reason: &str,
 ) {
+    if let Some(tally) = tally {
+        tally.lock_ok().record(axis, decision, score, reason);
+    }
     if let Some(observer) = observer {
         observer.stop_gate_verdict(axis, decision, score, reason);
     }
@@ -1847,6 +1853,9 @@ fn rung_two(
 #[allow(clippy::too_many_arguments)]
 fn rung_four(
     observer: Option<&dyn TurnObserver>,
+    // #659: the run's stop-gate tally, threaded so the code chain's verdicts reach the terminal
+    // frame exactly as the judge's do.
+    tally: Option<&std::sync::Arc<Mutex<StopGateTally>>>,
     code: &crate::verify::CodeFallback,
     evidence: &crate::verify::CodeFallback,
     task: &crate::verify::TaskStatement,
@@ -1869,6 +1878,7 @@ fn rung_four(
         if let crate::verify::CodeFallback::Refused(verdict) = rung {
             emit_stop_verdict(
                 observer,
+                tally,
                 verdict.axis,
                 "block",
                 Some(verdict.score),
@@ -1893,6 +1903,7 @@ fn rung_four(
         let reason = crate::verify::code_unjudged_reason();
         emit_stop_verdict(
             observer,
+            tally,
             crate::verify::AXIS_VERIFICATION,
             "unjudged",
             None,
@@ -1912,6 +1923,7 @@ fn rung_four(
     };
     emit_stop_verdict(
         observer,
+        tally,
         crate::verify::AXIS_UNAVAILABLE,
         "unavailable",
         None,
@@ -1995,6 +2007,112 @@ pub fn brief_refusal(first: &str, second: &str) -> String {
     }
 }
 
+/// #659: one stop-gate evaluation, as the gate reached it.
+///
+/// A record of what the gate DID, kept where the decision is made. It carries no wire vocabulary:
+/// the terminal frame is built from it by the caller, because jack-core does not depend on
+/// jack-tui and the frame is that crate's business.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StopGateRecord {
+    /// `A`/`B`/`C` for a content block, `U` when the judge could not answer, `-` when the decision
+    /// names no axis (a skip, a code-chain conclusion).
+    pub axis: &'static str,
+    /// The trace spelling the gate emitted: `ok`, `block`, `confirmed`, `overturned`, `prevented`,
+    /// `unjudged`, `unavailable`, `skipped`.
+    pub verdict: &'static str,
+    /// The judge's probability for the deciding axis, when one was asked.
+    pub score: Option<f64>,
+    /// The enforced instruction, or the pass/skip spelling when nothing fired.
+    pub reason: String,
+}
+
+/// #659: the stop gate's per-run tally — how often it evaluated, how many refusals it handed back,
+/// and what each evaluation concluded.
+///
+/// Why this exists: every one of those facts reached only the debug log. `gate_attempts` counts
+/// #646's gate-*switch* attempts and is no measure of a refusal, the loop's `refusals` counter was
+/// never serialized, and three of the four terminal emitters omitted `verified` altogether — so a
+/// refusal that spent its budget, a judge whose answer was unusable, and a run the harness killed
+/// all still read as one shape (#640).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StopGateTally {
+    evaluations: u32,
+    refusals: u32,
+    verdicts: Vec<StopGateRecord>,
+}
+
+impl StopGateTally {
+    /// Clear the tally for a new run. The counters live on the `Agent`, which outlives a run (the
+    /// interactive driver reuses it), so the run's start is where its window begins.
+    pub fn reset(&mut self) {
+        self.evaluations = 0;
+        self.refusals = 0;
+        self.verdicts.clear();
+    }
+
+    /// Record one DECISION, in the order it happened.
+    ///
+    /// Deliberately does not touch `evaluations`: one evaluation can emit more than one decision —
+    /// a `block` followed by its `confirmed` (or `overturned`) confirmation pass is a single
+    /// evaluation of that turn — so conflating the two would report three evaluations for a
+    /// two-turn run. The caller counts the evaluation itself, at the point it actually looks.
+    pub fn record(
+        &mut self,
+        axis: &'static str,
+        verdict: &'static str,
+        score: Option<f64>,
+        reason: &str,
+    ) {
+        self.verdicts.push(StopGateRecord {
+            axis,
+            verdict,
+            score,
+            reason: reason.to_string(),
+        });
+    }
+
+    /// The gate looked at a turn. Called once per real evaluation, so `evaluations()` counts turns
+    /// the gate examined rather than decisions it emitted.
+    pub fn count_evaluation(&mut self) {
+        self.evaluations = self.evaluations.saturating_add(1);
+    }
+
+    /// One refusal was **handed back** to the model — the number no frame carried before.
+    ///
+    /// Counted at the hand-back rather than derived from the verdicts: the loop hands back both the
+    /// judge's refusals and the execution-evidence ones, under separate budgets, and this is the
+    /// count of what the model was actually told.
+    pub fn count_refusal(&mut self) {
+        self.refusals = self.refusals.saturating_add(1);
+    }
+
+    /// How many times the gate evaluated a turn.
+    #[must_use]
+    pub fn evaluations(&self) -> u32 {
+        self.evaluations
+    }
+
+    /// How many refusals were handed back to the model.
+    #[must_use]
+    pub fn refusals(&self) -> u32 {
+        self.refusals
+    }
+
+    /// The evaluations, in order.
+    #[must_use]
+    pub fn verdicts(&self) -> &[StopGateRecord] {
+        &self.verdicts
+    }
+
+    /// Whether the gate came to any decision at all. `false` is the honest answer for a run killed
+    /// before the gate ran, and for one where the gate is off — and it must be reported as a fact
+    /// rather than as an omitted field, which is the defect #659 removes.
+    #[must_use]
+    pub fn decided(&self) -> bool {
+        self.evaluations > 0
+    }
+}
+
 /// #621: a cloneable handle onto the three per-run counters the terminal `result` frame reports.
 ///
 /// Why a handle exists at all: the stopped-run terminal frame is written from a driver that may be
@@ -2022,6 +2140,10 @@ pub struct RunCounters {
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
     /// #658: how many tool calls this run discarded for malformed arguments.
     malformed_tool_calls: Arc<AtomicU32>,
+    /// #659: the stop gate's own tally for this run — evaluations, refusals handed back, and every
+    /// verdict. Shared through this handle for the same reason the counters above are: the frame
+    /// writer on a signal path cannot borrow the agent.
+    stop_gate: Arc<Mutex<StopGateTally>>,
 }
 
 impl RunCounters {
@@ -2050,6 +2172,13 @@ impl RunCounters {
     #[must_use]
     pub fn malformed_tool_calls(&self) -> u32 {
         self.malformed_tool_calls.load(Ordering::Relaxed)
+    }
+
+    /// #659: the stop gate's tally, read from the loop's own storage so the frame reports the
+    /// numbers actually spent. `decided() == false` is a fact a reader must be able to SEE.
+    #[must_use]
+    pub fn stop_gate(&self) -> StopGateTally {
+        self.stop_gate.lock_ok().clone()
     }
 }
 
@@ -2229,6 +2358,10 @@ pub struct Agent {
     /// inferring it from an outcome it never predicted. Shared through [`RunCounters`] for the same
     /// reason the graph counters are: the frame writer may not be able to borrow the agent.
     malformed_tool_calls: Arc<AtomicU32>,
+    /// #659: the stop gate's tally for the run in progress. Interior-mutable because a turn borrows
+    /// the agent rather than owning it, and shared through [`RunCounters`] so the terminal frame
+    /// reports the same storage the loop wrote — a snapshot would be a different claim.
+    stop_gate: Arc<Mutex<StopGateTally>>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2377,6 +2510,7 @@ impl Agent {
             max_width_used: Arc::new(AtomicU32::new(0)),
             write_set_violations: Arc::new(AtomicU32::new(0)),
             malformed_tool_calls: Arc::new(AtomicU32::new(0)),
+            stop_gate: Arc::new(Mutex::new(StopGateTally::default())),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -2673,7 +2807,18 @@ impl Agent {
             write_set_violations: Arc::clone(&self.write_set_violations),
             language_stats: Arc::clone(&self.language_stats),
             malformed_tool_calls: Arc::clone(&self.malformed_tool_calls),
+            stop_gate: Arc::clone(&self.stop_gate),
         }
+    }
+
+    /// #659: the stop gate's tally for the run in progress, as the terminal frame reports it.
+    ///
+    /// `0` evaluations is a measurement — the gate never ran, or ran never — not an absence. That
+    /// distinction is the whole point: before this, an omitted `verified` key could not be told
+    /// apart from a zero.
+    #[must_use]
+    pub fn stop_gate_tally(&self) -> StopGateTally {
+        self.run_counters().stop_gate()
     }
 
     /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
@@ -3203,6 +3348,10 @@ impl Agent {
         // reads — it is where this turn's appended messages begin.
         let spawned_before = self.tasks.len();
         let history_len = messages.len();
+        // #659: the stop gate's tally is per RUN, and the `Agent` outlives a run on the interactive
+        // path — so the window starts here. Without the reset, a session's second turn would report
+        // the first turn's refusals as its own.
+        self.stop_gate.lock_ok().reset();
         // #473: the guaranteed turn-start line. It is emitted before the shadow gate, the judge,
         // the selector and any memory work, so it is the first sink write attempted for the turn
         // and it runs on the stop-gate path too. A log whose last lines are a turn end followed by
@@ -4912,6 +5061,11 @@ impl Agent {
                 // spend the run's budget on the first refusal. `stop_verify` has already refused to
                 // fire again once the cap is spent, so this arm terminates.
                 if decision.evidence_refusal {
+                    // #659: this is a refusal the model was actually told about, under the
+                    // execution-evidence budget rather than the judge's. Counted at the hand-back,
+                    // where the model is told, so the number is what happened and not a guess
+                    // derived from the verdicts.
+                    self.stop_gate.lock_ok().count_refusal();
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
@@ -4959,20 +5113,27 @@ impl Agent {
                         is_meta: true,
                     });
                     refusals = now;
+                    // #659: a refusal handed back under the judge's budget.
+                    self.stop_gate.lock_ok().count_refusal();
                     force_non_stream = true;
                     continue;
                 }
                 // The budget is spent: the gate refused as often as it was allowed to. This is a
                 // statement about the TASK — it is unfinished — not only about the gate, so the run
                 // ends `BudgetExhausted` rather than the anonymous prevent-continuation.
-                if let Some(observer) = observer {
-                    observer.stop_gate_verdict(
-                        decision.axis,
-                        "prevented",
-                        decision.score,
-                        &decision.reason,
-                    );
-                }
+                //
+                // #659: routed through the shared emitter rather than the observer directly, so this
+                // decision lands in the run's tally like every other one. Calling the observer here
+                // instead was how the last decision of a run came to be the one the frame could not
+                // report.
+                emit_stop_verdict(
+                    observer,
+                    Some(&self.stop_gate),
+                    decision.axis,
+                    "prevented",
+                    decision.score,
+                    &decision.reason,
+                );
                 jack_provider::debug::log(&format!(
                     "stop-gate-refusal: axis={} refusal={} of={budget} budget=spent",
                     decision.axis, refusals
@@ -7804,9 +7965,17 @@ impl Agent {
         if !settings.gate {
             return None;
         }
-        let emit = |axis: &str, decision: &str, score: Option<f64>, reason: &str| {
-            emit_stop_verdict(observer, axis, decision, score, reason);
-        };
+        let emit =
+            |axis: &'static str, decision: &'static str, score: Option<f64>, reason: &str| {
+                emit_stop_verdict(
+                    observer,
+                    Some(&self.stop_gate),
+                    axis,
+                    decision,
+                    score,
+                    reason,
+                );
+            };
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
             return None;
@@ -7815,6 +7984,13 @@ impl Agent {
             emit("-", "skipped", None, "pre-gate: no work tool used");
             return None;
         }
+        // #659: from here the gate genuinely LOOKS at the turn, so this is where one evaluation
+        // starts counting. It deliberately sits after both skip arms: a hand-off turn and a pre-gate
+        // skip are decisions the gate recorded without evaluating anything, and counting them would
+        // make "the gate never fired" report the same number as "the gate evaluated and passed".
+        // `record` does not touch this counter, because the block-then-confirm pair below is one
+        // evaluation emitting two decisions.
+        self.stop_gate.lock_ok().count_evaluation();
         // #600: the ORIGINAL task statement — the first real user turn of the run, not the most
         // recent one. On a long run the latest ask is a sub-goal ("the sudoers file was missing");
         // what must be satisfied is what the run was OPENED with. A run that fixed the real bug but
@@ -8029,6 +8205,7 @@ impl Agent {
             let code_evidence = rung_two(used, previous, evidence);
             return rung_four(
                 observer,
+                Some(&self.stop_gate),
                 &code_rung,
                 &code_evidence,
                 &task,
@@ -8074,6 +8251,7 @@ impl Agent {
                 let code_evidence = rung_two(used, previous, evidence);
                 return rung_four(
                     observer,
+                    Some(&self.stop_gate),
                     &code_rung,
                     &code_evidence,
                     &task,

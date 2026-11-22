@@ -311,6 +311,56 @@ pub struct PlannerEvent {
     uuid: String,
 }
 
+/// #659: one stop-gate decision, written to the stream as it is made.
+///
+/// A `system` frame, the same shape [`PlannerEvent`] uses, so a trial shows WHY a turn was refused
+/// while it is still running — the frame the debug log carried and the wire did not. The choices
+/// are the gate's own internal spelling: the axis letter and the trace word. Nothing here borrows a
+/// competitor's vocabulary, which is the wording rule this ticket was given.
+#[derive(Debug, Clone, Serialize)]
+pub struct StopGateEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Always `"stop_gate_verdict"`.
+    subtype: &'static str,
+    /// `A`/`B`/`C` for a content block, `U` for an unavailable judge, `-` when the decision names
+    /// no axis.
+    axis: String,
+    /// `ok`, `block`, `confirmed`, `overturned`, `prevented`, `unjudged`, `unavailable`, `skipped`.
+    decision: String,
+    /// The judge's probability for the deciding axis, when one was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
+    /// The enforced instruction, or the pass/skip spelling when nothing fired.
+    reason: String,
+    session_id: String,
+    uuid: String,
+}
+
+impl StopGateEvent {
+    /// One decision, as the gate reached it.
+    #[must_use]
+    pub fn verdict(
+        axis: &str,
+        decision: &str,
+        score: Option<f64>,
+        reason: &str,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "system",
+            subtype: "stop_gate_verdict",
+            axis: axis.to_string(),
+            decision: decision.to_string(),
+            score,
+            reason: reason.to_string(),
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+}
+
 impl PlannerEvent {
     /// One planner inference was **spent**, with the trigger that caused it and the frontier counts.
     ///
@@ -466,7 +516,118 @@ pub struct ResultEvent {
     verified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verified_reason: Option<String>,
+    /// #659: the stop gate's own facts — how often it evaluated, how many refusals it handed back,
+    /// what each evaluation concluded, and which ending the run reached.
+    ///
+    /// Attached by [`Self::with_stop_gate`] on **every** terminal emitter, `0` included. Before
+    /// this, the gate's facts reached only the debug log: `gate_attempts` counts #646's
+    /// gate-*switch* attempts and is no measure of a refusal, the refusal counter was never
+    /// serialized, and three of the four emitters omitted `verified` entirely — so "the gate refused
+    /// and spent its budget", "the judge's answer was unusable" and "the harness killed the run" all
+    /// read as one shape. `decided: false` is the explicit "gate did not decide" marker, which is
+    /// what replaces the omission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_gate: Option<StopGateFacts>,
     uuid: String,
+}
+
+/// #659: the stop gate's own summary, carried on the terminal `result` frame.
+///
+/// `Serialize` only, like [`GraphCounts`]: the frame is written, never parsed back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StopGateFacts {
+    /// Whether the gate actually came to a decision. `false` is the honest answer for a run that
+    /// was killed before the gate ran, and it is reported as a fact rather than by omitting the
+    /// key — the whole defect #659 removes is that an absent field could not be told apart from a
+    /// zero.
+    decided: bool,
+    /// How many times the gate evaluated a tool-free turn.
+    evaluations: u32,
+    /// Refusals actually handed back to the model. This is the number no frame carried before.
+    refusals: u32,
+    /// One entry per evaluation, in the order they happened.
+    verdicts: Vec<StopGateVerdict>,
+    /// How the run ended, and why, on the gate's own terms.
+    ending: String,
+    /// The ending's plain-English reason when one exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ending_reason: Option<String>,
+}
+
+impl StopGateFacts {
+    /// Build the summary from the numbers the run tallied.
+    #[must_use]
+    pub fn new(
+        decided: bool,
+        evaluations: u32,
+        refusals: u32,
+        verdicts: Vec<StopGateVerdict>,
+        ending: impl Into<String>,
+        ending_reason: Option<String>,
+    ) -> Self {
+        Self {
+            decided,
+            evaluations,
+            refusals,
+            verdicts,
+            ending: ending.into(),
+            ending_reason,
+        }
+    }
+
+    /// The gate did not decide: the run ended before it reached a verdict. `evaluations` and
+    /// `refusals` are still reported — a gate that evaluated and then had its ending taken away by
+    /// an outside stop is a different fact from one that never ran.
+    #[must_use]
+    pub fn undecided(
+        evaluations: u32,
+        refusals: u32,
+        verdicts: Vec<StopGateVerdict>,
+        ending: impl Into<String>,
+        ending_reason: Option<String>,
+    ) -> Self {
+        Self::new(
+            false,
+            evaluations,
+            refusals,
+            verdicts,
+            ending,
+            ending_reason,
+        )
+    }
+}
+
+/// #659: one stop-gate evaluation's verdict.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StopGateVerdict {
+    /// `A`/`B`/`C` for a content block, `U` when the judge could not answer, `-` for a decision
+    /// that names no axis (a skip, a code-chain conclusion).
+    axis: String,
+    /// One of `passed`, `refused`, `unavailable`, `overturned`, `unjudged`, `prevented`, `skipped`.
+    verdict: String,
+    /// The judge's probability for the deciding axis, when one was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
+    /// The enforced instruction, or the pass/skip spelling when none fired.
+    reason: String,
+}
+
+impl StopGateVerdict {
+    /// One evaluation's verdict.
+    #[must_use]
+    pub fn new(
+        axis: impl Into<String>,
+        verdict: impl Into<String>,
+        score: Option<f64>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            axis: axis.into(),
+            verdict: verdict.into(),
+            score,
+            reason: reason.into(),
+        }
+    }
 }
 
 /// The graph observability summary a terminal `result` frame carries (#612).
@@ -561,6 +722,7 @@ impl ResultEvent {
             malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
+            stop_gate: None,
             uuid: uuid.into(),
         }
     }
@@ -615,6 +777,18 @@ impl ResultEvent {
     #[must_use]
     pub fn with_graph_counts(mut self, counts: GraphCounts) -> Self {
         self.graph_counts = Some(counts);
+        self
+    }
+
+    /// #659: attach the stop gate's own facts.
+    ///
+    /// Always attached by the CLI, on every emitter and `0` included, by the same "surface the
+    /// zero, never omit" rule `graph_counts` follows. The marker matters most on the paths that
+    /// carry no `verified` key at all — a killed run and a refused turn — where an absent field
+    /// used to be indistinguishable from a gate that ran and passed.
+    #[must_use]
+    pub fn with_stop_gate(mut self, facts: StopGateFacts) -> Self {
+        self.stop_gate = Some(facts);
         self
     }
 

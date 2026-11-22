@@ -190,8 +190,9 @@ pub use agent::coalesce_user_prompts;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
     EmptyTurn, NotificationChannel, PromptQueue, QueuedPrompt, ReportFold, RunCounters, RunResult,
-    SpawnHandle, SpawnKind, ToolOutput, ToolRunner, TurnObserver, TurnVerdict, UsageTotals,
-    BRIEF_TOOL_NAME, FOLD_MARKER, JACK_SYSTEM_PROMPT, SHELL_REPORT_MARKER,
+    SpawnHandle, SpawnKind, StopGateRecord, StopGateTally, ToolOutput, ToolRunner, TurnObserver,
+    TurnVerdict, UsageTotals, BRIEF_TOOL_NAME, FOLD_MARKER, JACK_SYSTEM_PROMPT,
+    SHELL_REPORT_MARKER,
 };
 pub use agents::{
     agent_tool_definition, agent_type_line, agent_types_reminder_message,

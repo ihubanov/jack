@@ -303,6 +303,10 @@ impl StopFrame {
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
             self.counters.malformed_tool_calls(),
+            // #659: the handle CAN read the tally, so a killed run still reports whatever the gate
+            // had already done. `None` as the outcome is the honest ending here: the process is
+            // being ended from outside, so no verdict ever returned.
+            Some(stop_gate_facts_of(&self.counters, None)),
             self.started,
             "error",
             &mut seq,
@@ -3104,6 +3108,27 @@ impl jack_core::TurnObserver for StreamJsonObserver {
             emit_line(&line);
         }
     }
+
+    /// #659: one stop-gate decision, on the wire as it is made.
+    ///
+    /// Before this, the CLI observers did not implement the hook at all, so the gate's reasoning
+    /// reached only the debug log: a refused trial could be read from its final message but the
+    /// REFUSAL itself — which axis, which probability, what the model was told — was invisible to
+    /// anything reading the stream. A `system` frame per decision closes that, and it is written as
+    /// the decision happens, so a trial killed at its timeout still shows where the gate stood.
+    fn stop_gate_verdict(&self, axis: &str, decision: &str, score: Option<f64>, reason: &str) {
+        let ev = stream_json::StopGateEvent::verdict(
+            axis,
+            decision,
+            score,
+            reason,
+            &self.session_id,
+            self.next_id(),
+        );
+        if let Ok(line) = serde_json::to_string(&ev) {
+            emit_line(&line);
+        }
+    }
 }
 
 /// #605: layer the `stream-json` emitter over another observer (the lifecycle-hook adapter), so
@@ -3145,6 +3170,14 @@ impl jack_core::TurnObserver for TeeObserver<'_> {
     fn planner_stagnation(&self, repeats: usize, ready: usize, stalled: usize) {
         self.stream.planner_stagnation(repeats, ready, stalled);
         self.inner.planner_stagnation(repeats, ready, stalled);
+    }
+
+    /// #659: the gate's decisions reach BOTH sinks. Forwarding to `stream` writes the frame; the
+    /// hook adapter keeps whatever it does with the same event, so teeing in stream-json cannot
+    /// silently drop a consumer that existed before it.
+    fn stop_gate_verdict(&self, axis: &str, decision: &str, score: Option<f64>, reason: &str) {
+        self.stream.stop_gate_verdict(axis, decision, score, reason);
+        self.inner.stop_gate_verdict(axis, decision, score, reason);
     }
 
     /// The hook adapter's gate CAN refuse a tool call, so it must stay the deciding one — a tee
@@ -3269,7 +3302,15 @@ fn emit_result(
     // #649 (A.2 rung 1): the run's verified bit, and its own reason when the turn concluded
     // unjudged. `stop_reason` cannot carry this: a rung-1 conclusion is `end_turn`, the same word a
     // judged pass ends with, so without this a per-trial record could not tell them apart.
-    .with_verified_bits(result.verified, result.verified_reason.clone());
+    .with_verified_bits(result.verified, result.verified_reason.clone())
+    // #659: the stop gate's own facts. ALWAYS attached, `0` included, by the same "surface the
+    // zero" rule as the counts above — and here it is what finally separates a refusal that spent
+    // its budget from a judge that never answered from a run that was killed, three cases the
+    // record shape used to collapse into one.
+    .with_stop_gate(stop_gate_facts_of(
+        &prep.agent.run_counters(),
+        Some(&result.outcome),
+    ));
     if let Ok(line) = serde_json::to_string(&terminal) {
         emit_line(&line);
         publish(&line, herdr_stream);
@@ -3343,6 +3384,13 @@ fn emit_stopped_result(
         graph_counts(prep),
         Some(language_guard_counter(prep)),
         prep.agent.run_counters().malformed_tool_calls(),
+        // #659: a stopped run reports the gate's facts too. `run_result` is `Some` when the loop
+        // returned, so the ending is the real one; `None` means the process is being ended from
+        // outside, and the block says so explicitly instead of omitting the field.
+        Some(stop_gate_facts_of(
+            &prep.agent.run_counters(),
+            run_result.map(|result| &result.outcome),
+        )),
         started,
         terminal_subtype,
         &mut seq,
@@ -3376,6 +3424,10 @@ fn emit_interrupted_result(
     // rule to `guard`: every caller here DOES hold the agent's counters, so a zero is a
     // measurement ("the fault was never hit") and never an absent reading.
     malformed_calls: u32,
+    // #659: the stop gate's own facts. `Option` ONLY for the signal threads that end the process
+    // without holding the loop's tally — and even then the frame says `decided: false` with the
+    // ending `interrupted_from_outside`, so the absence is stated rather than inferred.
+    stop_gate: Option<stream_json::StopGateFacts>,
     started: Instant,
     terminal_subtype: &str,
     seq: &mut u64,
@@ -3399,6 +3451,9 @@ fn emit_interrupted_result(
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls);
+    if let Some(facts) = stop_gate {
+        terminal = terminal.with_stop_gate(facts);
+    }
     if let Some(guard) = guard {
         terminal = terminal.with_language_guard(guard);
     }
@@ -3461,7 +3516,18 @@ fn emit_hook_refusal(
             // is a measurement (no loop ran), not an absence.
             .with_graph_counts(graph_counts(prep))
             // #646: a refused turn ran no tool, so this is `0` by measurement, not by omission.
-            .with_gate_attempts(gate_attempts());
+            .with_gate_attempts(gate_attempts())
+            // #659: a hook refusal never reached the loop, so the gate made no evaluation — and
+            // `decided: false` says exactly that. This is the fourth emitter the issue names, and
+            // the one that previously carried no `verified` key at all: a consumer could not tell
+            // "the gate never ran" from "the gate passed".
+            .with_stop_gate(stream_json::StopGateFacts::undecided(
+                0,
+                0,
+                Vec::new(),
+                "hook_refusal",
+                Some("a UserPromptSubmit hook refused the turn before any model call".to_string()),
+            ));
             if let Ok(line) = serde_json::to_string(&terminal) {
                 emit_line(&line);
                 publish(&line, herdr_stream);
@@ -3543,6 +3609,125 @@ fn graph_counts_of(counters: &jack_core::RunCounters) -> stream_json::GraphCount
         max_width_used,
         write_set_violations,
     )
+}
+
+/// #659: the gate's internal trace word, translated to the frame's own vocabulary.
+///
+/// The loop records what it did in its trace spelling (`ok`, `block`, `confirmed`, …); the frame
+/// says what the evaluation CONCLUDED (`passed`, `refused`, …). Two vocabularies on purpose: the
+/// trace word has to stay byte-identical because the debug log and the existing tests read it,
+/// while the wire word is the one a consumer counts. Keeping the translation in one place means a
+/// new trace word shows up as `unknown_*` in a frame rather than being silently reported as a pass.
+fn gate_verdict_word(verdict: &str) -> &'static str {
+    match verdict {
+        "ok" => "passed",
+        "block" | "confirmed" => "refused",
+        "prevented" => "prevented",
+        "overturned" => "overturned",
+        "unjudged" => "unjudged",
+        "unavailable" => "unavailable",
+        "skipped" => "skipped",
+        // A trace word this build does not know. Reported verbatim-ish rather than folded into an
+        // existing class: a silently mislabelled verdict is worse than an unrecognised one.
+        _ => "unknown",
+    }
+}
+
+/// #659: the stop gate's own facts, mapped from the loop's tally onto the frame type.
+///
+/// Vendor-neutral in every name and value: the axis letters and the trace words are the gate's own
+/// internal spelling, and the ending is described in plain English rather than borrowed from a
+/// competitor's vocabulary. `ending` says how the run stopped and `ending_reason` says why, so a
+/// reader can count endings without re-deriving them from `stop_reason`, which is `end_turn` for
+/// several very different outcomes.
+fn stop_gate_facts_of(
+    counters: &jack_core::RunCounters,
+    outcome: Option<&jack_core::TurnOutcome>,
+) -> stream_json::StopGateFacts {
+    let tally = counters.stop_gate();
+    let verdicts = tally
+        .verdicts()
+        .iter()
+        .map(|record| {
+            stream_json::StopGateVerdict::new(
+                record.axis,
+                gate_verdict_word(record.verdict),
+                record.score,
+                record.reason.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (ending, ending_reason) = stop_gate_ending(outcome);
+    stream_json::StopGateFacts::new(
+        // A run with no evaluation did NOT decide — `decided: false` is the explicit marker that
+        // replaces the omitted `verified` key on the paths that never had one.
+        tally.decided(),
+        tally.evaluations(),
+        tally.refusals(),
+        verdicts,
+        ending,
+        ending_reason,
+    )
+}
+
+/// #659: the ending vocabulary for the gate block — how the run stopped, in the gate's own terms,
+/// with the supervision prompt's categories kept distinct.
+///
+/// Each arm is a genuinely different event, which is the point: before this, `stop_reason` alone
+/// collapsed a judged pass, a rung-1 conclusion, a refusal budget, an unreachable judge and a
+/// harness kill into three words.
+fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, Option<String>) {
+    use jack_core::TurnOutcome;
+    let Some(outcome) = outcome else {
+        // The signal paths: the process was ended from outside before the loop returned a verdict.
+        // Named separately from `aborted`, which is the loop's OWN cancellation: a killed process
+        // never got the chance to decide, and that is the fact a benchmark needs.
+        return (
+            "interrupted_from_outside",
+            Some("the process was stopped from outside before the run returned".to_string()),
+        );
+    };
+    match outcome {
+        TurnOutcome::EndTurn => ("end_of_turn_accepted", None),
+        TurnOutcome::MaxTurns => (
+            "max_turns",
+            Some("the configured turn allowance ran out".to_string()),
+        ),
+        TurnOutcome::StopCondition(condition) => ("stop_condition", Some(format!("{condition:?}"))),
+        TurnOutcome::Aborted => (
+            "aborted",
+            Some("the run was cancelled or interrupted from outside".to_string()),
+        ),
+        TurnOutcome::StopGatePrevented => (
+            // The refusal budget is what this ending IS: the gate refused as often as it was
+            // allowed to and the turn was prevented from concluding.
+            "refusal_budget",
+            Some("the gate refused again after its refusal budget was spent".to_string()),
+        ),
+        TurnOutcome::BudgetExhausted => (
+            "refusal_budget",
+            Some("the refusal budget was spent with the work still unproven".to_string()),
+        ),
+        TurnOutcome::ChildBound(bound) => (
+            "child_bound",
+            Some(format!("a child hit its progress bound: {bound:?}")),
+        ),
+        TurnOutcome::Degenerate(class) => (
+            "degenerate_reply",
+            Some(format!("the reply was unusable: {class:?}")),
+        ),
+        TurnOutcome::MalformedToolCalls { rounds, calls } => (
+            "malformed_tool_calls",
+            Some(format!(
+                "the model's tool arguments would not parse after {rounds} corrections ({calls} \
+                 malformed calls)"
+            )),
+        ),
+        TurnOutcome::JudgeUnreachable => (
+            "judge_unreachable",
+            Some("no judge answered and the code chain could not settle the goal".to_string()),
+        ),
+    }
 }
 
 /// Publish one emitted `stream-json` line to the advertised herdr stream, when this session
