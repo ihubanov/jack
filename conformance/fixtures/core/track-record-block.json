@@ -1,0 +1,3451 @@
+{
+  "about": "The track record block of the research track's configuration (track_record.json section 2), as data. Two real examples of unit memory-o0-s13 of graph-lrn-track-20261121: real step records, the record the run itself saved after recounting them, and the research track's renderer output on that record. Replayed by `the_track_record_renders_the_two_real_examples`: the producer must turn `attempts` into `counts` and then into `rendered_block`, character for character. `wording` is section 2's own template strings; `system_prompts` is section 4.",
+  "provenance": {
+    "source": "research track, track_record.json sections 1, 2 and 4",
+    "runner": "graph-lrn-track-20261121 (swapped world), unit memory-o0-s13",
+    "recount_check": "the run recounted all 6 memory units from the trace step records and found 0 differences over 72 training mazes, so these two slices are the run own numbers",
+    "note": "unit ids, seeds and the research track's run name appear only in this provenance block and in episode names; nothing here is specific to that maze"
+  },
+  "wording": {
+    "line_1": "BIGGER PICTURE — track record over all {n_attempts} attempts so far (counted by code):",
+    "line_2": "Attempts: {n_goal} reached the goal, {n_no_option} got stuck, {n_budget} ran out of moves. In order: {ends}.",
+    "kind_heading": "What happened whenever you took an option of each kind:",
+    "kind_line": "- {kind}: chosen {taken} times; {blocked} times you were blocked before getting there; of the {taken_minus_blocked} times you got there, the very next action was blocked {next_failed} times; it was one of the last two choices of a failed attempt {near_end} times",
+    "lesson_heading": "How each memory you hold has done:",
+    "lesson_line_with_record": "- {lesson} — gave an instruction {used} times, obeyed {obeyed}; obeyed in {attempts} attempts, of which {reached} reached the goal",
+    "lesson_line_without_record": "- {lesson} — no record yet (new, or never applied)",
+    "no_memories_line": "(you hold no memories yet)",
+    "end_phrases": {
+      "completed": "reached the goal",
+      "out-of-budget": "ran out of moves",
+      "stuck": "got stuck"
+    },
+    "ends_shown": 30,
+    "near_end_tail": 2,
+    "missing_kind": "unexplored"
+  },
+  "system_prompts": {
+    "rewrite_system_track": "You just finished one attempt at a maze, and you have made other attempts before it. Below is the WHOLE attempt just made: every choice you faced, the options you had, what you picked and what happened, then the final map, the outcome, how many moves you wasted, and the memories you held going in. After that comes the BIGGER PICTURE: a track record counted by code over ALL your attempts so far — how each kind of option turned out whenever you took it, how each memory you hold has done, and how every attempt ended. The track record is counted, not guessed. Where it disagrees with a memory, or with what the name or description of an option suggests, the track record is right. Work out which choices cost you the attempt or wasted moves, and which memory (if any) pushed you into them. Then rewrite your COMPLETE set of memories for a DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the ones the track record supports, merge ones that say the same thing, fix or DROP any that the track record contradicts, that caused wasted moves or that contradict each other, and add what the track record shows and no memory says yet. A kind of option taken only once or twice is thin evidence: do not build a memory on it alone. At most 8, most important first. Each memory is an object with: 'when' — the trigger, worded like the option descriptions you are shown; 'lesson' — a direct instruction starting with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or null. No coordinates, no labels. Answer with ONLY a JSON array [{\"when\": \"...\", \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}].",
+    "rewrite_system_old_for_comparison": "You just finished one attempt at a maze. Below is the WHOLE attempt: every choice you faced, the options you had, what you picked and what happened, then the final map, the outcome, how many moves you wasted, and the memories you held going in. Work out which choices cost you the attempt or wasted moves, and which memory (if any) pushed you into them. Then rewrite your COMPLETE set of memories for a DIFFERENT maze of the same kind (same tile behaviour, different layout): keep the ones that still hold, merge ones that say the same thing, fix or DROP any that caused wasted moves or contradict each other, add what is new. At most 8, most important first. Each memory is an object with: 'when' — the trigger, worded like the option descriptions you are shown; 'lesson' — a direct instruction starting with PREFER or AVOID; 'prefer' and 'avoid' — the KIND of option the lesson says to prefer / avoid, each one of \"unexplored\", \"one-way\", \"beacon\", \"goal\" or null. No coordinates, no labels. Answer with ONLY a JSON array [{\"when\": \"...\", \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
+  },
+  "examples": {
+    "A_first_rewrite_no_memories_held": {
+      "attempts": [
+        {
+          "episode": "tr-1-6600",
+          "end": "no_option",
+          "moves": 61,
+          "set_number_in_use": 0,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        }
+      ],
+      "memories_held": [],
+      "counts": {
+        "kinds": {
+          "unexplored": {
+            "taken": 47,
+            "blocked": 1,
+            "next_failed": 0,
+            "near_end": 2
+          },
+          "beacon": {
+            "taken": 3,
+            "blocked": 1,
+            "next_failed": 2,
+            "near_end": 0
+          }
+        },
+        "lessons": {},
+        "attempts": [
+          {
+            "end": "no_option",
+            "moves": 61,
+            "gen": 0,
+            "choices": 50
+          }
+        ]
+      },
+      "rendered_block": "BIGGER PICTURE — track record over all 1 attempts so far (counted by code):\nAttempts: 0 reached the goal, 1 got stuck, 0 ran out of moves. In order: got stuck.\n\nWhat happened whenever you took an option of each kind:\n- unexplored: chosen 47 times; 1 times you were blocked before getting there; of the 46 times you got there, the very next action was blocked 0 times; it was one of the last two choices of a failed attempt 2 times\n- beacon: chosen 3 times; 1 times you were blocked before getting there; of the 2 times you got there, the very next action was blocked 2 times; it was one of the last two choices of a failed attempt 0 times\n\nHow each memory you hold has done:\n(you hold no memories yet)"
+    },
+    "B_fourth_training_maze_one_memory_held": {
+      "attempts": [
+        {
+          "episode": "tr-1-6600",
+          "end": "no_option",
+          "moves": 61,
+          "set_number_in_use": 0,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        },
+        {
+          "episode": "tr-1-6600-trial",
+          "end": "no_option",
+          "moves": 220,
+          "set_number_in_use": 1,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "one-way",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": true,
+              "sources": []
+            },
+            {
+              "kind": "beacon",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        },
+        {
+          "episode": "tr-2-6601",
+          "end": "goal",
+          "moves": 62,
+          "set_number_in_use": 1,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "one-way",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "one-way",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "one-way",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "goal",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        },
+        {
+          "episode": "tr-3-6602",
+          "end": "goal",
+          "moves": 66,
+          "set_number_in_use": 1,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "goal",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        },
+        {
+          "episode": "tr-4-6603",
+          "end": "goal",
+          "moves": 148,
+          "set_number_in_use": 1,
+          "steps": [
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "one-way",
+              "failed": false,
+              "sources": []
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "unexplored",
+              "failed": false,
+              "sources": [
+                {
+                  "lesson": "PREFER the unexplored option; AVOID the beacon option",
+                  "obeyed": true
+                }
+              ]
+            },
+            {
+              "kind": "goal",
+              "failed": false,
+              "sources": []
+            }
+          ]
+        }
+      ],
+      "memories_held": [
+        {
+          "when": "when an option leads onto a beacon tile and another leads into an unexplored cell",
+          "lesson": "PREFER the unexplored option; AVOID the beacon option"
+        }
+      ],
+      "counts": {
+        "kinds": {
+          "unexplored": {
+            "taken": 381,
+            "blocked": 1,
+            "next_failed": 1,
+            "near_end": 2
+          },
+          "beacon": {
+            "taken": 6,
+            "blocked": 2,
+            "next_failed": 2,
+            "near_end": 2
+          },
+          "one-way": {
+            "taken": 5,
+            "blocked": 1,
+            "next_failed": 0,
+            "near_end": 0
+          },
+          "goal": {
+            "taken": 3,
+            "blocked": 0,
+            "next_failed": 0,
+            "near_end": 0
+          }
+        },
+        "lessons": {
+          "PREFER the unexplored option; AVOID the beacon option": {
+            "used": 207,
+            "obeyed": 207,
+            "attempts": 4,
+            "reached": 3
+          }
+        },
+        "attempts": [
+          {
+            "end": "no_option",
+            "moves": 61,
+            "gen": 0,
+            "choices": 50
+          },
+          {
+            "end": "no_option",
+            "moves": 220,
+            "gen": 1,
+            "choices": 120
+          },
+          {
+            "end": "goal",
+            "moves": 62,
+            "gen": 1,
+            "choices": 53
+          },
+          {
+            "end": "goal",
+            "moves": 66,
+            "gen": 1,
+            "choices": 62
+          },
+          {
+            "end": "goal",
+            "moves": 148,
+            "gen": 1,
+            "choices": 110
+          }
+        ]
+      },
+      "rendered_block": "BIGGER PICTURE — track record over all 5 attempts so far (counted by code):\nAttempts: 3 reached the goal, 2 got stuck, 0 ran out of moves. In order: got stuck, got stuck, reached the goal, reached the goal, reached the goal.\n\nWhat happened whenever you took an option of each kind:\n- unexplored: chosen 381 times; 1 times you were blocked before getting there; of the 380 times you got there, the very next action was blocked 1 times; it was one of the last two choices of a failed attempt 2 times\n- beacon: chosen 6 times; 2 times you were blocked before getting there; of the 4 times you got there, the very next action was blocked 2 times; it was one of the last two choices of a failed attempt 2 times\n- one-way: chosen 5 times; 1 times you were blocked before getting there; of the 4 times you got there, the very next action was blocked 0 times; it was one of the last two choices of a failed attempt 0 times\n- goal: chosen 3 times; 0 times you were blocked before getting there; of the 3 times you got there, the very next action was blocked 0 times; it was one of the last two choices of a failed attempt 0 times\n\nHow each memory you hold has done:\n- PREFER the unexplored option; AVOID the beacon option — gave an instruction 207 times, obeyed 207; obeyed in 4 attempts, of which 3 reached the goal"
+    }
+  }
+}
