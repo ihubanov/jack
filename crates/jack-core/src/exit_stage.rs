@@ -97,8 +97,14 @@ pub fn log_start(stage: &str) {
 ///
 /// A distinct field name — `total_ms=`, never `ms=` — because this figure is the sum of every stage
 /// inside the driver, not the cost of a step. Reading it beside a stage's `ms=` would invite exactly
-/// the comparison it is not. It is also **cumulative across a held session**, which runs several
-/// turns in one process, so the word `total` keeps that span from being read as one turn's.
+/// the comparison it is not.
+///
+/// **What it actually spans, measured rather than assumed.** `run_turn`'s `started` is taken before
+/// the relay loop, so the figure covers the asked turn plus every background relay turn driven
+/// inside that one call. It is not a per-session accumulator: `run_turn` is invoked **once per
+/// process** (`crates/jack-cli/src/main.rs`), and `run_held` never calls it, so a held session's
+/// several user turns are not summed here. The word `total` is about the span within one call, and
+/// saying so is the difference between a total and a claim about a session.
 #[must_use]
 pub fn total_line(stage: &str, elapsed: Duration) -> String {
     format!("jack-exit: stage={stage} total_ms={}", elapsed.as_millis())
