@@ -3154,7 +3154,9 @@ impl jack_core::TurnObserver for StreamJsonObserver {
     fn tool_result(&self, call_id: &str, content: &Value, outcome: Option<&Value>, is_error: bool) {
         // #660: the answer arrived, so it is no longer outstanding. Counted BEFORE the frame is
         // written, so the terminal total can never include a result already on the wire.
-        FrameTallies::global().results.fetch_add(1, Ordering::Relaxed);
+        FrameTallies::global()
+            .results
+            .fetch_add(1, Ordering::Relaxed);
         let text = jack_core::redact_secrets(&frame_result_text(content));
         let ev = stream_json::ToolResultEvent::new(
             call_id,

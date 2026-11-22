@@ -117,7 +117,10 @@ impl Drop for ScratchHome {
 fn scratch_home(label: &str) -> ScratchHome {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let home = std::env::temp_dir().join(format!("jack-toolres-660-{}-{label}-{seq}", std::process::id()));
+    let home = std::env::temp_dir().join(format!(
+        "jack-toolres-660-{}-{label}-{seq}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -238,7 +241,9 @@ fn a_failing_and_a_succeeding_call_both_carry_their_result() {
 
     // Every call was answered, so the terminal frame must SAY so rather than omit the key.
     let terminal = of_type(&all, "result");
-    let terminal = terminal.last().expect("the run must end with a terminal frame");
+    let terminal = terminal
+        .last()
+        .expect("the run must end with a terminal frame");
     assert_eq!(
         terminal
             .get("unanswered_calls")
@@ -393,9 +398,9 @@ fn an_interrupted_run_reports_the_call_it_left_unanswered() {
     );
 
     let terminal = of_type(&parsed, "result");
-    let terminal = terminal
-        .last()
-        .unwrap_or_else(|| panic!("a stopped run still writes a terminal frame; frames:\n{all:#?}"));
+    let terminal = terminal.last().unwrap_or_else(|| {
+        panic!("a stopped run still writes a terminal frame; frames:\n{all:#?}")
+    });
 
     assert_eq!(
         str_field(terminal, "stop_reason"),
