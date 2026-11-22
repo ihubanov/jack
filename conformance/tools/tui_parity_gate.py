@@ -550,6 +550,56 @@ def turn_in_flight(grid: str) -> bool:
 # hint bar). Wait for the SETTLED OUTCOME ROW before snapshotting `submit`.
 _STOP_GATE_PREVENTED = "the turn was ended by the verification gate (it blocked the turn twice)"
 
+# #662: ONE Ctrl-C does not quit Jack — it arms a confirm guard and paints this row. That row is
+# what the `ctrl-c` step is FOR (it is in every committed capture), so the step must witness it and
+# then press again to get a real exit. The reference oracle exits on the first press, which is why
+# the script's header says "the reference EXITS on it" — true of the oracle, never of Jack. Waiting
+# out `exit_wait` for an exit the first press cannot produce cost 8.0 s in all 30 sessions of job
+# 270741 and asserted nothing (`ref_exited` is None against a baseline, so the mismatch was never
+# even compared).
+_CTRL_C_GUARD = re.compile(r"Press Ctrl-C again to exit")
+
+
+class CtrlCExitFailed(Exception):
+    """#662: the confirm guard was on screen, the second Ctrl-C was delivered, and the process
+    still did not end. That is a checked result, not a tolerance: it fails the job."""
+
+
+def require_exit_after_confirm(exited, exit_wait):
+    """Enforce Jack's two-press exit contract once the guard has been witnessed.
+
+    Only called when the confirm guard actually painted, so a side whose FIRST press quits (the
+    reference oracle) is never subject to it and keeps its exact behaviour. Before #662 the exit
+    was recorded and then ignored (`ref_exited` is None against a baseline, so `diff_steps` could
+    not compare it), which is how 30 of 30 sessions waited 8 s and asserted nothing.
+    """
+    if not exited:
+        raise CtrlCExitFailed(
+            f"the confirm guard ({_CTRL_C_GUARD.pattern!r}) was on screen and the second Ctrl-C "
+            f"was delivered, but the process was still running {exit_wait:g}s later — Jack must "
+            f"exit when the confirmed press arrives")
+
+
+def wait_until(pred, pump_once, sec, clock=None):
+    """Wait for `pred` up to `sec`, ALWAYS evaluating it once after the final pump.
+
+    #662: the last evaluation must not be skipped by any exit path. A wait that pumps a byte into
+    the screen model and then reports the state it sampled *before* that pump declares UNMET for a
+    predicate that has in fact just become true — the same "sampled a frame no render produced"
+    class as #421/#442, one layer down. Every terminating path (`pred` true, EOF, cap expired)
+    therefore reaches ONE shared evaluation of the post-pump screen.
+
+    Extracted from the closure so the property is testable without a pty (see `self_test`).
+    """
+    clock = clock or time.time
+    end = clock() + sec
+    while clock() < end:
+        if pred():
+            return True
+        if not pump_once():        # EOF: the child is gone, nothing more will arrive
+            break
+    return pred()
+
 
 def settled_outcome(grid: str, expected: str) -> bool:
     """True once the frame carries the turn's settled outcome label (#482).
@@ -1126,13 +1176,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
         return "\n".join(screen.display)
 
     def wait_for(pred, sec):
-        end = time.time() + sec
-        while time.time() < end:
-            if pred(grid()):
-                return True
-            if not pump(0.1):
-                return pred(grid())
-        return pred(grid())
+        """Wait for `pred` up to `sec`, ALWAYS re-evaluating once after the last pump.
+
+        #662: the final evaluation must not be skipped by any exit path. A wait that pumps a
+        byte into the screen model and then reports the state it saw *before* that pump declares
+        UNMET for a predicate that has in fact just become true — the same "sampled a frame no
+        render produced" class of defect as #421/#442, one layer down. The logic lives in
+        `wait_until` so the property is pinned by a self-test without needing a pty.
+        """
+        return wait_until(lambda: pred(grid()), lambda: pump(0.1), sec)
 
     # `tw`/`tq` are the ONLY timing hooks: they call the real `wait_for`/`quiet` with the SAME
     # predicate and the SAME bound and return its result unchanged, then record (how long, against
@@ -1283,10 +1335,21 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             os.write(fd, _fold_bytes(arg))
             tq("settle", settle)
         elif cmd_name == "ctrl-c":
+            label = f"{cmd_name} {arg}".strip()
             os.write(fd, b"\x03")
-            t0_exit = time.time()
+            # #662: ONE Ctrl-C does not quit Jack — it arms a confirm guard and paints the
+            # `[note]` row. That row is what this step exists to WITNESS (it is in every committed
+            # capture), and the old code could only obtain it by letting `exit_wait` expire: it
+            # waited 8 s for an exit the first press cannot produce, then snapshotted. That cost
+            # 8.0 s in 30 of 30 sessions of job 270741 and asserted nothing, because a baseline
+            # carries no exit state (`ref_exited` is None) so the mismatch was never compared.
+            # The window now ends at whichever real outcome lands — the process exited (the
+            # oracle's contract) or the guard painted (Jack's) — and the frame is snapshotted
+            # from that settled state, not from a timeout.
+            t0_guard = time.time()
+            confirm = False
             end = time.time() + exit_wait
-            while time.time() < end:
+            while True:
                 try:
                     w, _ = os.waitpid(pid, os.WNOHANG)
                 except ChildProcessError:
@@ -1295,14 +1358,44 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 if w:
                     exited = True
                     break
+                # Re-evaluated at the TOP of every iteration, so the state is sampled again
+                # after each pump: a guard painted inside the final window still counts.
+                if _CTRL_C_GUARD.search(grid()):
+                    confirm = True
+                    break
+                if time.time() >= end:
+                    break
                 pump(0.1)
-            timings.append(("exit", time.time() - t0_exit, exit_wait, exited))
+            timings.append(("ctrl_c_guard", time.time() - t0_guard, exit_wait,
+                            exited or confirm))
+            # Snapshot behaviour is UNCHANGED from main: settle only when the unit did not exit
+            # (a correct idle Ctrl-C paints its `[note]` row asynchronously), then take the frame.
             if not exited:
-                # #421: sample the SETTLED frame, not whatever was mid-paint when the fixed wait
-                # above expired. A correct idle Ctrl-C paints its `[note]` row asynchronously;
-                # the exit window can end during that paint. (When the unit exits, the loop has
-                # already broken and there is nothing left to settle.)
                 tq("settle", settle)
+            snaps.append((label, grid()))
+            attr_snaps.append((label, attrs()))
+            if confirm:
+                # Jack's documented two-press contract, now CHECKED: press again and require a
+                # real exit. Only enforced when the guard was actually on screen, so a side whose
+                # first press quits (the reference oracle) keeps its exact behaviour and bytes.
+                os.write(fd, b"\x03")
+                t0_exit = time.time()
+                end2 = time.time() + exit_wait
+                while True:
+                    try:
+                        w, _ = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        exited = True
+                        break
+                    if w:
+                        exited = True
+                        break
+                    if time.time() >= end2:
+                        break
+                    pump(0.1)
+                timings.append(("exit", time.time() - t0_exit, exit_wait, exited))
+                require_exit_after_confirm(exited, exit_wait)
+            continue
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
         attr_snaps.append((f"{cmd_name} {arg}".strip(), attrs()))
 
@@ -3321,6 +3414,55 @@ def self_test():
         ok("diff FAILS when Ctrl-C exits on one side only")
     else:
         bad("an exit mismatch must be a divergence")
+
+    # #662: the wait's FINAL evaluation runs AFTER the last pump. A predicate that only becomes
+    # true inside that pump must read MET — a wait that reports the state it sampled *before* the
+    # pump says "the bound expired" for a state that has just arrived, which is how a real deadline
+    # gets blamed on a predicate that was in fact satisfied.
+    frames, clock_t = [], [0.0]
+
+    def _clock():
+        return clock_t[0]
+
+    def _pred_guard():
+        return bool(frames) and bool(_CTRL_C_GUARD.search(frames[-1]))
+
+    def _pump_painting(advance):
+        def _p():
+            clock_t[0] += advance
+            frames.append("[note] Press Ctrl-C again to exit")
+            return True
+        return _p
+
+    if wait_until(_pred_guard, _pump_painting(1.0), 1.0, clock=_clock):
+        ok("#662: the wait's last evaluation runs AFTER the final pump "
+           "(a state painted in that pump is MET, not UNMET)")
+    else:
+        bad("#662: a predicate satisfied by the final pump must be MET")
+
+    # The EOF path takes the same final evaluation, not an earlier sample.
+    frames2, clock2 = [], [0.0]
+    if wait_until(lambda: bool(frames2) and "guard" in frames2[-1],
+                  lambda: (frames2.append("guard"), False)[1], 1.0, clock=lambda: clock2[0]):
+        ok("#662: a child that EOFs after painting the state still reads MET")
+    else:
+        bad("#662: the EOF path must re-evaluate the post-pump screen")
+
+    # #662: the confirm guard is a CHECKED result once witnessed, not a tolerance.
+    if _CTRL_C_GUARD.search("[note] Press Ctrl-C again to exit"):
+        ok("#662: the confirm-guard predicate matches the committed `ctrl-c` note row")
+    else:
+        bad("#662: the confirm-guard predicate must match '[note] Press Ctrl-C again to exit'")
+    try:
+        require_exit_after_confirm(True, 8.0)
+        ok("#662: a confirmed press that ends the process is accepted")
+    except CtrlCExitFailed as e:
+        bad(f"#662: an exit after the confirmed press must be accepted, got {e}")
+    try:
+        require_exit_after_confirm(False, 8.0)
+        bad("#662: a unit that stays up after the confirmed press must FAIL the job")
+    except CtrlCExitFailed:
+        ok("#662: a unit that stays up after the confirmed press FAILS the job (not tolerated)")
 
     # The child INHERITS the caller's environment (a hard whitelist made the oracle unlaunchable:
     # no PATH for `bun`, no CLAUDE_LOCAL_NO_AUTO_UPDATE → wrapper tried to rebuild → exit before
@@ -5882,6 +6024,11 @@ def main(argv):
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
             return 2
+    except CtrlCExitFailed as e:
+        # #662: a checked result, not a tolerance — the guard was witnessed, the confirmed press
+        # was delivered, and the unit stayed up. Named plainly instead of surfacing as a traceback.
+        print(f"tui_parity_gate: FAIL — {e}", file=sys.stderr)
+        return 1
     finally:
         if mock:
             mock.close()
