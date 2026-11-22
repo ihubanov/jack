@@ -10105,8 +10105,8 @@ mod tests {
     /// #640: the vendored slice of the research track's per-unit record replays to the SAME
     /// decisions this implementation reaches on its own.
     ///
-    /// The fixture (`conformance/fixtures/core/adoption-record.json`) holds three held-out units of
-    /// twelve training mazes each. For every written rewrite the test recomputes `attempt_order`
+    /// The fixture (`conformance/fixtures/core/adoption-record.json`) holds three units, twelve
+    /// training mazes each. For every written rewrite the test recomputes `attempt_order`
     /// from the two attempts and then `consider_adoption` under the new rule — the record's own
     /// `compare` and `adopted` columns are the expectation, never the input. A unit's `live_set_after`
     /// is carried to the next event, so a refused cold-start candidate leaves the following attempt

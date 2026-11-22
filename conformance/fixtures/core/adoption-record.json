@@ -1,5 +1,5 @@
 {
-  "about": "Vendored slice of the research track's per-unit adoption record for the reference configuration (track_record.json, section 5, `per_training_maze_reference`). Three held-out units of twelve training mazes each, replayed by `the_adoption_record_replays_every_decision`: every written rewrite is a trial whose adoption this implementation must reach independently from the intended rank order, so a change that moves the direction of a tie or a refusal fails here.",
+  "about": "Vendored slice of the research track's per-unit adoption record for the reference configuration (track_record.json, section 5, `per_training_maze_reference`). Three units, twelve training mazes each, replayed by `the_adoption_record_replays_every_decision`: every written rewrite is a trial whose adoption this implementation must reach independently from the intended rank order, so a change that moves the direction of a tie or a refusal fails here.",
   "provenance": {
     "source": "research track, track_record.json section 5_adoption.per_training_maze_reference",
     "rewriter": "new rewriter (the rule CandidateOnColdStart describes)",
