@@ -63,6 +63,15 @@ pub struct AssistantTurn {
     /// alone cannot tell them apart — this flag is the only place the difference is recorded, and it
     /// is what the degenerate-reply detector's invalid-tool-call class reads.
     pub unparsed_tool_arguments: bool,
+    /// #658: one bounded, already-rendered line per tool call whose arguments did **not** parse —
+    /// the call id, the tool, the argument the failure sits in, serde's own error (which carries the
+    /// line and column) and a short excerpt around the failure point.
+    ///
+    /// The bool above answers *whether* the fault happened; this answers *what was wrong*, which is
+    /// what the corrective round has to tell the model. It is a plain `String` rather than a
+    /// struct so the seam adds no new public type. Each line is truncated here, at the source, so a
+    /// multi-megabyte malformed payload can never reach the corrective note intact.
+    pub unparsed_tool_argument_notes: Vec<String>,
 }
 
 /// In-progress accumulation for one content block.
@@ -174,6 +183,9 @@ impl TurnAssembler {
         // parsed input cannot say so — `parse_arguments` answers `Null` for an unparseable call and
         // for a legitimately argument-free one alike.
         let mut unparsed_tool_arguments = false;
+        // #658: the per-call detail behind the flag above — see
+        // [`AssistantTurn::unparsed_tool_argument_notes`].
+        let mut unparsed_tool_argument_notes: Vec<String> = Vec::new();
         // #417: the visible text this turn would carry, gathered across its text blocks so a
         // reply that is only markers can be recognised as such before it is stored anywhere.
         let mut visible_text = String::new();
@@ -212,10 +224,19 @@ impl TurnAssembler {
                     arguments_json,
                 } => {
                     has_tool_use = true;
-                    if !arguments_json.trim().is_empty()
-                        && serde_json::from_str::<Value>(&arguments_json).is_err()
-                    {
-                        unparsed_tool_arguments = true;
+                    if !arguments_json.trim().is_empty() {
+                        if let Err(err) = serde_json::from_str::<Value>(&arguments_json) {
+                            unparsed_tool_arguments = true;
+                            // #658: record WHAT was wrong, not only that something was. The note
+                            // is rendered and truncated here so the core never carries the
+                            // malformed payload forward.
+                            unparsed_tool_argument_notes.push(describe_argument_failure(
+                                &id,
+                                &name,
+                                &arguments_json,
+                                &err,
+                            ));
+                        }
                     }
                     blocks.push(ContentBlock::ToolUse {
                         id,
@@ -241,6 +262,7 @@ impl TurnAssembler {
             malformed_markup,
             marker_only_reply,
             unparsed_tool_arguments,
+            unparsed_tool_argument_notes,
         }
     }
 
@@ -250,6 +272,54 @@ impl TurnAssembler {
             self.blocks.push(Acc::Text(std::mem::take(&mut self.text)));
         }
     }
+}
+
+/// #658: how much of the failed argument text is quoted back in a failure note.
+///
+/// Small on purpose: the note is fed to the model as a corrective instruction, and the fault is
+/// always structural (a quote, a brace, a trailing comma), so the bytes AROUND the failure point
+/// identify it. The payload itself is never carried forward — a model that emitted a 40 KB
+/// arguments string must not pay to read it back.
+const ARGUMENT_EXCERPT_CHARS: usize = 120;
+
+/// Render the one-line, bounded description of a tool call whose arguments did not parse.
+///
+/// Answers what the model needs to repair the call: WHICH call (id and tool name) and WHAT the
+/// parser said — serde's message already carries `line N column M`, which is the position. A short
+/// excerpt centred on the failure point follows, so the model can see the offending character
+/// rather than guess at it, and from the position plus the excerpt the offending field is locatable.
+///
+/// Deliberately does NOT claim to name the argument field: serde's error does not carry a field
+/// path, and guessing one from the excerpt would sometimes be wrong. The position and the excerpt
+/// are facts; a field name would be a guess.
+///
+/// Truncation is by `char`, never by byte, so a multi-byte payload cannot be sliced mid-character.
+fn describe_argument_failure(
+    call_id: &str,
+    tool: &str,
+    arguments_json: &str,
+    err: &serde_json::Error,
+) -> String {
+    let tool = if tool.is_empty() { "<unnamed>" } else { tool };
+    let column = err.column();
+    // serde reports a 1-based column into the argument text. `chars()` (not bytes) is what that
+    // column counts for the excerpt window, so a payload of non-ASCII text still lands on the
+    // failure point.
+    let chars: Vec<char> = arguments_json.chars().collect();
+    let around = column.saturating_sub(1).min(chars.len());
+    let start = around.saturating_sub(ARGUMENT_EXCERPT_CHARS / 2);
+    let end = (start + ARGUMENT_EXCERPT_CHARS).min(chars.len());
+    let mut excerpt: String = chars[start..end].iter().collect();
+    if end < chars.len() {
+        excerpt.push('…');
+    }
+    if start > 0 {
+        excerpt.insert(0, '…');
+    }
+    format!(
+        "call {call_id} ({tool}): arguments are not one JSON object — {err}; near {:?}",
+        excerpt
+    )
 }
 
 /// Parse a tool call's rejoined argument JSON. Streamed arguments may be absent (empty) — for

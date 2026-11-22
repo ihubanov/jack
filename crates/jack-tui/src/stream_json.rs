@@ -438,6 +438,16 @@ pub struct ResultEvent {
     /// always attaches it, `0` included.
     #[serde(skip_serializing_if = "Option::is_none")]
     gate_attempts: Option<u32>,
+    /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
+    /// issue requires the count in the terminal frame, and it is what separates "the model never
+    /// hit the fault" from "it hit it once and recovered" — a distinction the outcome vocabulary
+    /// cannot express, because only the exhausted case changes the outcome.
+    ///
+    /// Attached by [`Self::with_malformed_tool_calls`], same rule as `graph_counts`: omitted until a
+    /// caller attaches one, so a pinned capture or a non-CLI embedder stays byte-identical, while
+    /// the CLI always attaches it, `0` included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    malformed_tool_calls: Option<u32>,
     /// #649 (A.2 rung 1): the run's **verified bit** (§13.8) and, when it is false for a reason
     /// other than "the gate refused", that reason under its own name.
     ///
@@ -542,10 +552,23 @@ impl ResultEvent {
             language_guard: None,
             graph_counts: None,
             gate_attempts: None,
+            malformed_tool_calls: None,
             verified: None,
             verified_reason: None,
             uuid: uuid.into(),
         }
+    }
+
+    /// #658: attach this run's malformed-tool-call count.
+    ///
+    /// Always attached by the CLI, `0` included, for the same reason `graph_counts` is: a benchmark
+    /// must be able to SEE that the fault never happened rather than infer it from an absent key —
+    /// the count is what separates "recovered from one bad call" from "never hit it", and only the
+    /// exhausted case changes the outcome.
+    #[must_use]
+    pub fn with_malformed_tool_calls(mut self, calls: u32) -> Self {
+        self.malformed_tool_calls = Some(calls);
+        self
     }
 
     /// #515: attach the reply-language guard's counter to the result frame.

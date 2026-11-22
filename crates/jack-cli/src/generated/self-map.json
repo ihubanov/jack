@@ -643,6 +643,10 @@
           "path": "crates/jack-sage/src/embed_server.rs"
         },
         {
+          "name": "JACK_MALFORMED_TOOL_CALL_ROUNDS",
+          "path": "crates/jack-core/src/malformed.rs"
+        },
+        {
           "name": "JACK_MEMORY_CEILING_MIB",
           "path": "crates/jack-core/src/mem_ceiling.rs"
         },

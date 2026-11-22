@@ -593,6 +593,9 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal, so the turn
         // produced no verified end — never an `end-turn`.
         | TurnOutcome::JudgeUnreachable
+        // #658: the model could not format its tool arguments and the corrections ran out, so the
+        // turn produced no answer — never an `end-turn`.
+        | TurnOutcome::MalformedToolCalls { .. }
         // #441: a bound stop was given one write-up turn, so it produced findings; it is not an
         // `end-turn` either — the child was stopped, not finished.
         | TurnOutcome::ChildBound(_)

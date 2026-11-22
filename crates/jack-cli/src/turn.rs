@@ -298,6 +298,7 @@ impl StopFrame {
             },
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
+            self.counters.malformed_tool_calls(),
             self.started,
             "error",
             &mut seq,
@@ -2427,6 +2428,12 @@ async fn prepare(
     // `=1` from an existing launcher keeps it on (explicit env wins over the install default).
     let verify_settings = jack_core::VerificationSettings::from_env();
     agent_config.verify = verify_settings.clone();
+    // #658: how many corrective rounds a run may take when a tool call's arguments do not parse.
+    // Resolved here so the count is the DEPLOYMENT's decision (`JACK_MALFORMED_TOOL_CALL_ROUNDS`),
+    // defaulting to `jack_core::malformed::DEFAULT_CORRECTIVE_ROUNDS`. Read by the loop at
+    // `crates/jack-core/src/agent.rs` through `self.config.malformed.effective_rounds()` — the one
+    // read site, proved by the `malformed_arguments` branch there.
+    agent_config.malformed = jack_core::malformed::MalformedSettings::from_env();
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
     // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
     // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.
@@ -3212,6 +3219,9 @@ fn emit_result(
         // #649 (A.2 rung 4): no judge answered and no code rung proved the goal — an error, never
         // a finish. The plain-English cause, naming `judge_unreachable`, rides `failure_detail`.
         | TurnOutcome::JudgeUnreachable
+        // #658: the model could not format its tool-call arguments and the corrections ran out —
+        // no answer exists, so it is an error, never a finish.
+        | TurnOutcome::MalformedToolCalls { .. }
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too — the turn
         // produced nothing, so it is an error, never a finish.
         | TurnOutcome::Degenerate(_) => StopReason::Error,
@@ -3244,6 +3254,11 @@ fn emit_result(
     // #646: same "surface the zero" rule for the gate-switch attempts. The gate cannot be moved by a
     // command, so this number is the operator's only view of how often a model tries.
     .with_gate_attempts(gate_attempts())
+    // #658: the per-run count of tool calls discarded for malformed arguments. ALWAYS attached,
+    // `0` included, by the same "surface the zero" rule the two counts above follow: only the
+    // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
+    // "recovered from one bad call" from "never hit the fault at all".
+    .with_malformed_tool_calls(prep.agent.run_counters().malformed_tool_calls())
     // #649 (A.2 rung 1): the run's verified bit, and its own reason when the turn concluded
     // unjudged. `stop_reason` cannot carry this: a rung-1 conclusion is `end_turn`, the same word a
     // judged pass ends with, so without this a per-trial record could not tell them apart.
@@ -3315,6 +3330,7 @@ fn emit_stopped_result(
         usage,
         graph_counts(prep),
         Some(language_guard_counter(prep)),
+        prep.agent.run_counters().malformed_tool_calls(),
         started,
         terminal_subtype,
         &mut seq,
@@ -3344,6 +3360,10 @@ fn emit_interrupted_result(
     usage: RunUsage,
     graph: stream_json::GraphCounts,
     guard: Option<serde_json::Value>,
+    // #658: the run's malformed-tool-call count. A plain `u32`, not an `Option`, by the opposite
+    // rule to `guard`: every caller here DOES hold the agent's counters, so a zero is a
+    // measurement ("the fault was never hit") and never an absent reading.
+    malformed_calls: u32,
     started: Instant,
     terminal_subtype: &str,
     seq: &mut u64,
@@ -3363,7 +3383,10 @@ fn emit_interrupted_result(
     .with_graph_counts(graph)
     // #646: the gate-attempt count rides a killed run's frame too — a run stopped mid-trial is
     // exactly where "the model tried to switch the gate off" is worth seeing.
-    .with_gate_attempts(gate_attempts());
+    .with_gate_attempts(gate_attempts())
+    // #658: a killed run reports the count too, so a truncated trial still says whether the
+    // malformed-arguments fault had been hit before the stop.
+    .with_malformed_tool_calls(malformed_calls);
     if let Some(guard) = guard {
         terminal = terminal.with_language_guard(guard);
     }

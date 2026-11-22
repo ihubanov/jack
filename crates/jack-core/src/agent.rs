@@ -189,6 +189,16 @@ pub struct AgentConfig {
     /// itself uses, so a `--system-prompt` caller (whose prompt owns its own language policy) and
     /// every sub-agent (which inherits no anchor) get no directive they did not ask for.
     pub response_language: Option<String>,
+    /// #658: how many corrective rounds a run may take when a tool call's **arguments** did not
+    /// parse — the model is told which call, which argument and what the parser said, and may
+    /// re-issue it — before the turn ends on the named [`TurnOutcome::MalformedToolCalls`].
+    ///
+    /// The fault is mechanical (an unescaped quote, one huge edit), so it is repairable by feedback
+    /// rather than by discarding the reply and re-asking blindly. The budget is a setting for the
+    /// same reason [`crate::verify::VerificationSettings::max_refusals`] is: how many corrections a
+    /// run may cost is a deployment's decision, and the count is the RUN's, not a constant.
+    /// [`crate::malformed::MalformedSettings::default`] keeps the shipped value.
+    pub malformed: crate::malformed::MalformedSettings,
 }
 
 impl AgentConfig {
@@ -222,6 +232,7 @@ impl Default for AgentConfig {
             context_window: None,
             language_anchor: None,
             response_language: None,
+            malformed: crate::malformed::MalformedSettings::default(),
         }
     }
 }
@@ -1548,6 +1559,13 @@ pub enum TurnVerdict {
     /// forbids both a silent end and an empty success, and `NotEndTurn` would have given neither a
     /// message nor a non-zero exit.
     Degenerate(crate::degenerate::DegenerateClass),
+    /// #658: the model kept emitting tool calls whose ARGUMENTS would not parse, and the run's
+    /// corrective rounds ran out. A distinct variant for the same reason [`Self::Degenerate`] is
+    /// one: the `-p` surface must fail it loudly with a cause the operator can act on, and
+    /// `NotEndTurn` would give neither a message nor a non-zero exit. It is also distinct from
+    /// `Degenerate` because the story differs — nothing was blindly retried here, the model was
+    /// told what was wrong and still could not comply.
+    MalformedToolCalls,
 }
 
 impl TurnVerdict {
@@ -1575,7 +1593,9 @@ impl TurnVerdict {
     #[must_use]
     pub fn exit_code(self) -> u8 {
         match self {
-            TurnVerdict::Empty(_) | TurnVerdict::Degenerate(_) => 1,
+            TurnVerdict::Empty(_)
+            | TurnVerdict::Degenerate(_)
+            | TurnVerdict::MalformedToolCalls => 1,
             TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
         }
     }
@@ -1590,6 +1610,11 @@ impl TurnVerdict {
         match self {
             TurnVerdict::Empty(kind) => Some(kind.reason()),
             TurnVerdict::Degenerate(class) => Some(class.plain_english()),
+            // #658: the reason the corrective rounds could not fix — the model's arguments never
+            // became JSON. Printed as `error: …` on the non-interactive surface.
+            TurnVerdict::MalformedToolCalls => {
+                Some("the model's tool-call arguments were malformed and the corrections ran out")
+            }
             TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
         }
     }
@@ -1608,6 +1633,12 @@ impl RunResult {
         // (the last message is the user's own turn, because the reply was never appended).
         if let TurnOutcome::Degenerate(class) = self.outcome {
             return TurnVerdict::Degenerate(class);
+        }
+        // #658: same rule for the malformed-arguments ending, and it MUST come before the
+        // `EndTurn` test below: this outcome is not `EndTurn`, so without this arm it would fall
+        // through to `NotEndTurn`, which exits 0 — the silent pass this issue exists to remove.
+        if matches!(self.outcome, TurnOutcome::MalformedToolCalls { .. }) {
+            return TurnVerdict::MalformedToolCalls;
         }
         if !matches!(self.outcome, TurnOutcome::EndTurn) {
             return TurnVerdict::NotEndTurn;
@@ -1946,6 +1977,8 @@ pub struct RunCounters {
     write_set_violations: Arc<AtomicU32>,
     /// #515: the reply-language guard's counter.
     language_stats: Arc<Mutex<crate::language_guard::GuardStats>>,
+    /// #658: how many tool calls this run discarded for malformed arguments.
+    malformed_tool_calls: Arc<AtomicU32>,
 }
 
 impl RunCounters {
@@ -1966,6 +1999,14 @@ impl RunCounters {
     #[must_use]
     pub fn language_stats(&self) -> crate::language_guard::GuardStats {
         *self.language_stats.lock_ok()
+    }
+
+    /// #658: how many tool calls this run discarded because their arguments did not parse. Read by
+    /// the terminal `result` frame (`malformed_tool_calls`), `0` included — a reader must be able to
+    /// SEE the zero rather than infer it from an absent key.
+    #[must_use]
+    pub fn malformed_tool_calls(&self) -> u32 {
+        self.malformed_tool_calls.load(Ordering::Relaxed)
     }
 }
 
@@ -2140,6 +2181,11 @@ pub struct Agent {
     /// this cell is created by the caller and shared IN with the spawner and OUT with this run's
     /// `graph_counts`. Counting it anywhere else would mean counting a copy.
     write_set_violations: Arc<AtomicU32>,
+    /// #658: how many tool calls this run discarded because their **arguments did not parse**. The
+    /// number the terminal `result` frame reports, so a benchmark can count the fault instead of
+    /// inferring it from an outcome it never predicted. Shared through [`RunCounters`] for the same
+    /// reason the graph counters are: the frame writer may not be able to borrow the agent.
+    malformed_tool_calls: Arc<AtomicU32>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2287,6 +2333,7 @@ impl Agent {
             worker_runs: Arc::new(AtomicU32::new(0)),
             max_width_used: Arc::new(AtomicU32::new(0)),
             write_set_violations: Arc::new(AtomicU32::new(0)),
+            malformed_tool_calls: Arc::new(AtomicU32::new(0)),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -2582,6 +2629,7 @@ impl Agent {
             max_width_used: Arc::clone(&self.max_width_used),
             write_set_violations: Arc::clone(&self.write_set_violations),
             language_stats: Arc::clone(&self.language_stats),
+            malformed_tool_calls: Arc::clone(&self.malformed_tool_calls),
         }
     }
 
@@ -3467,6 +3515,13 @@ impl Agent {
         // asked once more. Bounded per run, so a model that keeps emitting garbage ends the turn
         // instead of looping, and no compaction is involved anywhere on this path.
         let mut degenerate_retried = false;
+        // #658: how many corrective rounds this run has spent on malformed tool-call ARGUMENTS. The
+        // budget is the run's (`AgentConfig::malformed`, default
+        // [`crate::malformed::DEFAULT_CORRECTIVE_ROUNDS`]) and the count is per RUN, not per turn:
+        // the fault is a formatting habit that persists across a conversation, so re-granting it
+        // every turn would let a model loop for the life of a session. A counter rather than a
+        // latch because the issue asks for N rounds, not one.
+        let mut malformed_rounds: u32 = 0;
         // #392: how many times a direct call to each unloaded tool has been answered with the
         // "loaded now, retry" promise this run. One retry is granted. A second call to the SAME
         // tool that still finds it unadvertised is answered with the real state instead of
@@ -4054,11 +4109,91 @@ impl Agent {
             // NOT judged here: #193 (`NoContent`), #384 (`BlankReply`) and #313 (the `max_tokens`
             // cap) each own a shape and each already retry once, so handling them here would
             // double-retry one fault.
+            // #658: a turn whose tool call carried ARGUMENTS that did not parse. This is handled
+            // BEFORE the §4.4 degenerate check below and never reaches it: the fault is mechanical
+            // (an unescaped quote, one huge edit), so the model can repair it if it is told WHICH
+            // call, WHICH argument, and WHAT the parser said. The old path discarded the reply and
+            // re-asked blindly once, which reproduced the same call — the observed failure.
+            //
+            // The reply still does not enter the transcript (the call never ran and its arguments
+            // are unusable), so the correction is a meta instruction, not a stored assistant turn.
+            if turn.unparsed_tool_arguments && !turn.blocks.is_empty() {
+                // #600 check (3): the call was staged and never executed.
+                previous.discarded = true;
+                let notes = &turn.unparsed_tool_argument_notes;
+                let calls = u32::try_from(notes.len().max(1)).unwrap_or(u32::MAX);
+                // #658 item 3: the per-run counter the terminal `result` frame reports.
+                self.malformed_tool_calls
+                    .fetch_add(calls, Ordering::Relaxed);
+                let budget = self.config.malformed.effective_rounds();
+                jack_provider::debug::log(&format!(
+                    "malformed-arguments round={turns} calls={calls} corrective={malformed_rounds} \
+                     budget={budget} action={}",
+                    if malformed_rounds < budget { "retry" } else { "end" },
+                ));
+                if malformed_rounds < budget {
+                    malformed_rounds += 1;
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "a tool call's arguments were malformed and it was not executed — \
+                             telling the model what was wrong (correction {malformed_rounds} of \
+                             {budget})"
+                        ));
+                    }
+                    let instruction = ContentBlock::Text {
+                        text: crate::malformed::corrective_note(notes),
+                    };
+                    // The reply was never pushed, so `messages` still ends on a user turn. Merge
+                    // rather than emit two consecutive user messages.
+                    match messages.last_mut() {
+                        Some(last) if last.role == Role::User => last.content.push(instruction),
+                        _ => messages.push(Message {
+                            role: Role::User,
+                            content: vec![instruction],
+                            // Harness feedback, not the user's words: never a cue or a pin (#228).
+                            is_meta: true,
+                        }),
+                    }
+                    continue;
+                }
+                // The budget is spent and the model is still emitting unparseable arguments. End on
+                // a NAMED outcome — never a normal end of turn — so a supervisor or a benchmark can
+                // tell "the model could not format its arguments" from a finished run, and so the
+                // number of corrections spent rides the result and the journal.
+                if let Some(obs) = observer {
+                    obs.notice(&format!(
+                        "the model's tool calls kept carrying malformed arguments ({calls} this \
+                         round) after {malformed_rounds} correction(s) — the turn produced no \
+                         answer"
+                    ));
+                }
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::MalformedToolCalls {
+                        rounds: malformed_rounds,
+                        calls: self.malformed_tool_calls.load(Ordering::Relaxed),
+                    },
+                    turns,
+                    verified: false,
+                    verified_reason: None,
+                    last_turn,
+                    nudge_error: None,
+                    usage,
+                });
+            }
+
             let degenerate = crate::degenerate::classify(
                 &turn.blocks,
                 turn.stop_reason.as_ref(),
                 None,
-                turn.unparsed_tool_arguments,
+                // #658: the malformed-arguments fault is OWNED by the branch above, which always
+                // continues or returns, so this flag can no longer reach the classifier. Passing
+                // `false` rather than the live flag is the point: it makes it structurally
+                // impossible for `InvalidToolCall` to double-handle one fault (the hazard the
+                // §4.4 comment below names), and it keeps the corrective path the only writer of
+                // this failure. [`crate::degenerate::classify`] still accepts the parameter for
+                // its own callers and tests.
+                false,
             )
             // A zero-block turn is deliberately NOT judged here: #193 (`NoContent`), #384
             // (`BlankReply`) and #313 (the `max_tokens` cap) each own that shape and each already
@@ -18911,6 +19046,154 @@ mod tests {
             })
             .collect();
         assert!(shown.contains("The tool returned kledger."));
+    }
+
+    // ---- #658: malformed tool-call ARGUMENTS are corrected, bounded, counted --------------------
+
+    /// A turn whose tool call carried arguments that do NOT parse — the shape the issue observed:
+    /// nested quotes inside the arguments string (a Rust test containing inline JSON).
+    fn malformed_call_turn() -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "c1".into(),
+                name: Some("read_file".into()),
+                arguments_json: r#"{"file_path": "src/a.rs", "note": "say "hi""}"#.into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// #658 items 1 and 2, the recovery half: a malformed call is REPORTED BACK and the same run
+    /// recovers, runs a real call and answers. The correction is asserted from the recorded
+    /// REQUEST, not from the transcript — the reply itself is never stored.
+    #[tokio::test]
+    async fn a_malformed_tool_call_is_corrected_and_the_run_recovers() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(malformed_call_turn())
+                .with_script(malformed_call_turn())
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c2".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: r#"{"file_path":"src/a.rs"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(text_turn("fixed")),
+        );
+        let agent = agent(provider.clone());
+        let result = agent
+            .run(user_prompt("read the file"))
+            .await
+            .expect("the run terminates");
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::EndTurn,
+            "two corrections were enough: the turn is an answer, not a stop"
+        );
+        // The model was told WHICH call and WHAT was wrong — read off its own request.
+        let second = &provider.requests()[1];
+        let wire = format!("{:?}", second.messages);
+        assert!(
+            wire.contains("[malformed-arguments]"),
+            "the corrective note is fed back to the model: {wire}"
+        );
+        assert!(
+            wire.contains("read_file"),
+            "the note names the call that failed: {wire}"
+        );
+        // Real work happened after the recovery.
+        assert!(
+            result
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. })),
+            "the recovered call executed"
+        );
+        assert_eq!(
+            agent.run_counters().malformed_tool_calls(),
+            2,
+            "the counter measures the two discarded calls"
+        );
+        // The malformed reply was never stored as an assistant turn. Asserted on the CALL ID, not
+        // on the payload text: the bounded corrective note legitimately quotes an excerpt of the
+        // failed arguments back to the model, so only the never-executed `tool_use` itself must be
+        // absent from what the run stores.
+        let stored_bad_call = result.messages.iter().any(|message| {
+            message.role == Role::Assistant
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "c1"))
+        });
+        assert!(
+            !stored_bad_call,
+            "the unparseable call must never be stored as a tool_use"
+        );
+    }
+
+    /// #658 items 2 and 3, the dead-path half: the model never complies, so the run ends on the
+    /// NAMED outcome — non-success on the `-p` surface — and the counter reports the cost.
+    #[tokio::test]
+    async fn a_run_that_never_recovers_ends_on_the_named_malformed_outcome() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(malformed_call_turn())
+                .with_script(malformed_call_turn())
+                .with_script(malformed_call_turn()),
+        );
+        let agent = agent(provider.clone());
+        let result = agent
+            .run(user_prompt("read the file"))
+            .await
+            .expect("the run terminates instead of looping");
+
+        let budget = crate::malformed::DEFAULT_CORRECTIVE_ROUNDS;
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::MalformedToolCalls {
+                rounds: budget,
+                calls: budget + 1
+            },
+            "the ending names the fault and the corrections spent"
+        );
+        // The `-p` contract: never a silent success and never exit 0.
+        let verdict = result.verdict("stub-model");
+        assert_eq!(verdict, TurnVerdict::MalformedToolCalls);
+        assert!(!verdict.is_success());
+        assert_eq!(verdict.subtype(), "error");
+        assert_eq!(
+            verdict.exit_code(),
+            1,
+            "a turn with no answer never exits 0"
+        );
+        // The journal row / footer names it in the operator's terms.
+        let detail = result
+            .outcome
+            .failure_detail(result.turns)
+            .expect("the ending has a cause");
+        assert!(
+            detail.contains("malformed") && detail.contains("no answer"),
+            "the recorded cause says what happened: {detail}"
+        );
+        // Bounded: exactly N corrections, then a stop — never a loop.
+        assert_eq!(
+            provider.requests().len() as u32,
+            budget + 1,
+            "the budget bounds the corrective rounds"
+        );
+        assert_eq!(
+            agent.run_counters().malformed_tool_calls(),
+            budget + 1,
+            "every discarded call is counted"
+        );
     }
 
     /// #398: a **well-formed** call spelled as text markup is recovered and executed — the loop

@@ -439,6 +439,11 @@ fn stop_section() -> Value {
             // artifact is forbidden. The arm exists so the compiler forces this site; the row
             // follows when the map is next regenerated in CI.
             TurnOutcome::Degenerate(_) => "degenerate",
+            // #658: the malformed-arguments dead path. Same treatment as the two arms above and for
+            // the same reason — the `outcomes` array is read back into the committed generated
+            // artifact, which this branch cannot regenerate (no local cargo, #412). The arm exists
+            // so the compiler forces this site; the row follows at the next regeneration.
+            TurnOutcome::MalformedToolCalls { .. } => "malformed_tool_calls",
         }
     }
     fn condition_name(c: &StopCondition) -> &'static str {

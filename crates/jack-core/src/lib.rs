@@ -52,6 +52,10 @@ pub mod cwd_deliverable;
 // §4.4 (#543): the degenerate-reply detector — the six classes the operator ruling names, with
 // the thresholds this crate pins. The loop owns the discard/retry/stop; this module only classifies.
 pub mod degenerate;
+// #658: the bounded corrective rounds after a tool call whose ARGUMENTS did not parse, and the
+// bounded wording each round carries. Separate from `degenerate` because this fault is repaired by
+// telling the model what was wrong, not by discarding the reply and re-asking blindly.
+pub mod malformed;
 // §7 (#305) progressive tool disclosure: the per-turn advertised-set seam. The catalogue
 // mechanics live in `jack-tools`; core only decides what one turn sends.
 pub mod deferred;
