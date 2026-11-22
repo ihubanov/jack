@@ -1910,7 +1910,7 @@ cannot be interpreted:
 2. **how many lessons were recalled**, per choice — already the acceptance item (§10.3);
 3. **whether they came from the pinned generation**, so a trial can be shown to belong to the same cell
    as its neighbours;
-4. **the embedding endpoint the ranking used.** `EmbeddingSimilarity`
+4. **the embedding endpoint the ranking used, named in the trial record.** `EmbeddingSimilarity`
    (`crates/jack-core/src/lesson_embed.rs:627`) resolves its triple from `JACK_EMBED_URL` /
    `JACK_EMBED_MODEL` / `JACK_EMBED_API_KEY` via `config_from_env` (`:581`), and it does not exist at
    all unless **both** URL and model resolve (`crates/jack-dynmem/src/embed.rs:54`); the call is
@@ -1918,6 +1918,12 @@ cannot be interpreted:
    (`crates/jack-sage/src/embed_tier.rs:30`). **A run that fell back to `TokenOverlap` is a different
    experiment** — the stand-in pins the selection *rule*, not the metric the frozen run tested
    (`reasoning.rs:3284`) — so the metric actually used, not merely the endpoint configured, is recorded.
+
+   **Reachability is a precondition, not a given.** It is the one part of this row the record does not
+   establish: note 34418 lists "whether anything answers `:8791`/the embed port there" among what it did
+   **not** verify in the benchmark image. So the batch must **confirm** the endpoint from inside a trial
+   (one probe, and the metric named in the record) rather than assume the container can reach it. A
+   container that cannot is a `TokenOverlap` cell and must be reported as one.
 
 **Training tasks and scored tasks are disjoint.** Already a precondition of the comparison (§12.5.3),
 and the same requirement here: lessons learned on a task the scored set contains make the scored cell
