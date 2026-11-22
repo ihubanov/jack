@@ -151,7 +151,10 @@ fn scripted_round(n: usize) -> String {
     let (command, description) = if n % 2 == 0 {
         (format!("echo tick-{n}"), format!("probe ok {n}"))
     } else {
-        (format!("echo boom-{n} >&2; exit 3"), format!("probe fail {n}"))
+        (
+            format!("echo boom-{n} >&2; exit 3"),
+            format!("probe fail {n}"),
+        )
     };
     let input = serde_json::json!({ "command": command, "description": description }).to_string();
     let input_json = serde_json::to_string(&input).expect("partial_json is JSON-encodable");
@@ -564,7 +567,10 @@ fn consecutive_requests_report_their_reusable_prefix() {
         );
     }
     let directive_marker = "<response-language>";
-    if let Some(span) = bodies.iter().find_map(|b| tail_span_from(b, directive_marker)) {
+    if let Some(span) = bodies
+        .iter()
+        .find_map(|b| tail_span_from(b, directive_marker))
+    {
         assert_eq!(
             decoded_len(span),
             LANGUAGE_DIRECTIVE_BYTES,
@@ -573,7 +579,10 @@ fn consecutive_requests_report_their_reusable_prefix() {
         );
     }
 
-    println!("\n=== #661 prefix-cache measurement: {} requests ===\n", bodies.len());
+    println!(
+        "\n=== #661 prefix-cache measurement: {} requests ===\n",
+        bodies.len()
+    );
 
     // Rendered-order verdict FIRST, before any per-pair detail. Note 34528 on #661 is explicit that
     // a cache keys on the rendered prompt (system, then tools, then messages), and that if the
