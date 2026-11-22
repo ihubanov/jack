@@ -1077,6 +1077,14 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     decoder = _utf8_stream_decoder()
     raw = bytearray()
 
+    # --- #662 instrumentation: ATTRIBUTION ONLY -------------------------------------------
+    # `timings` records how long each wait/settle actually took and whether it was MET (`True`) or
+    # hit its cap (`False`). Nothing below changes a predicate, a bound, or a snapshot: the same
+    # bytes still reach the same grid, so the recorded capture is byte-identical with or without
+    # this. `_timing_line` is the only consumer, and it only PRINTS.
+    timings = []
+    t_start = time.time()
+
     def pump(sec):
         end = time.time() + sec
         while time.time() < end:
@@ -1126,6 +1134,54 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                 return pred(grid())
         return pred(grid())
 
+    # `tw`/`tq` are the ONLY timing hooks: they call the real `wait_for`/`quiet` with the SAME
+    # predicate and the SAME bound and return its result unchanged, then record (how long, against
+    # which cap, whether the predicate was MET or the cap was hit). A caller that swaps `wait_for`
+    # for `tw` therefore cannot change what the gate waits for or what it snapshots — only whether
+    # the wait is reported. That is the whole #662 step-1 contract.
+    def tw(label, pred, sec):
+        t0 = time.time()
+        met = wait_for(pred, sec)
+        timings.append((label, time.time() - t0, sec, met))
+        return met
+
+    def tq(label, sec, cap=10.0):
+        t0 = time.time()
+        met = quiet(sec, cap)
+        timings.append((label, time.time() - t0, sec, met))
+        return met
+
+    def _timing_line():
+        """One line per session, attributing the wall time to the waits that consumed it.
+
+        Labels are summed because a session hits some of them repeatedly (`settle` runs after every
+        step): `settle=2.51sx4/0.6` reads "four settle windows, 2.51 s total, each capped at 0.6 s".
+        A cap that was HIT rather than met is flagged `!UNMET`, because "the bound expired" and "the
+        predicate arrived" are different facts and only the flag distinguishes them.
+        """
+        agg, order = {}, []
+        for label, dt, cap, met in timings:
+            if label not in agg:
+                agg[label] = [0.0, 0, cap, 0]
+                order.append(label)
+            a = agg[label]
+            a[0] += dt
+            a[1] += 1
+            if not met:
+                a[3] += 1
+        parts = []
+        for label in order:
+            total, n, cap, missed = agg[label]
+            s = f"{label}={total:.2f}s"
+            if n > 1:
+                s += f"x{n}"
+            s += f"/{cap:.1f}"
+            if missed:
+                s += f"!UNMET"
+            parts.append(s)
+        return (f"[tui_parity_gate] timing: total={time.time() - t_start:.2f}s "
+                f"steps={len(steps)} " + " ".join(parts))
+
     def attrs():
         """The PALETTE beside the text: each row, the `(fg, bg)` of every cell that is not default.
 
@@ -1158,7 +1214,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
     painted = False
     for cmd_name, arg in steps:
         if cmd_name == "paint":
-            painted = wait_for(_composer_visible, ready)
+            painted = tw("ready", _composer_visible, ready)
             # The paint snapshot must show the startup BANNER, not just the composer. The composer
             # is drawn in the construction frame, but Jack's identity header (`jack · …` ->
             # `<BANNER>`) lands only after the runner's tool/MCP setup fills it, and a `quiet`
@@ -1166,15 +1222,15 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # is why job 155476 recorded one u6 capture WITH the header and its re-record WITHOUT
             # it, reading DIFFERENT where the images were identical. Wait for the banner itself on
             # the same `ready` bound — the right signal, not a longer sleep and not a retry.
-            wait_for(_banner_visible, ready)
-            quiet(settle)
+            tw("banner", _banner_visible, ready)
+            tq("settle", settle)
         elif cmd_name == "type":
             os.write(fd, arg.encode())
             # Wait for the echoed text to appear before snapshotting — otherwise the grid is
             # caught mid-redraw and even reference-vs-reference differs. A side that does NOT echo
             # (the old defect) times out and is snapshotted without it — a divergence, as intended.
-            wait_for(lambda g: arg in g, ECHO_WAIT)
-            quiet(settle)
+            tw("echo", lambda g: arg in g, ECHO_WAIT)
+            tq("settle", settle)
         elif cmd_name == "submit":
             os.write(fd, b"\r")
             # Wait for the deterministic mock reply to land, so the post-turn grid is settled
@@ -1188,16 +1244,16 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # notice the turn emits when it ends in the provider arm — so the settle stays
             # STATE-based, which is the same correction #421 made for the working row.
             if fault:
-                wait_for(lambda g: _FAIL_NOTICE in g, turn_wait)
+                tw("turn_reply", lambda g: _FAIL_NOTICE in g, turn_wait)
             else:
-                wait_for(lambda g: MOCK_REPLY in g, turn_wait)
+                tw("turn_reply", lambda g: MOCK_REPLY in g, turn_wait)
             # #421: the reply TEXT is not the end of the turn. Until the in-flight row is gone a
             # later Ctrl-C is consumed as an INTERRUPT (no `[note]`), so a quiet window alone is
             # not enough: the frame can be silent, match after normalisation (both states mask to
             # `<HINTS>`), and still be a RUNNING turn. Settle on the TURN STATE before snapshotting
             # and before the next keystroke; the bound is best-effort (a live reference turn may
             # never idle), so a timeout proceeds exactly as before.
-            wait_for(lambda g: not turn_in_flight(g), turn_wait)
+            tw("turn_idle", lambda g: not turn_in_flight(g), turn_wait)
             # #482: clearing the live row is not the end of the paint. The settled outcome label
             # travels with the caller's `TurnFinished`, which follows the synchronous §13 write;
             # the silent gap between them renders as the idle hints, so `quiet()` alone could
@@ -1206,8 +1262,8 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # — not a longer sleep). The reference and a normal-end turn pass None and are
             # unchanged: they settle on the idle composer as before.
             if settled_outcome_label is not None:
-                wait_for(lambda g: settled_outcome(g, settled_outcome_label), turn_wait)
-            quiet(settle)
+                tw("turn_outcome", lambda g: settled_outcome(g, settled_outcome_label), turn_wait)
+            tq("settle", settle)
         elif cmd_name == "wait":
             pump(float(arg))
         elif cmd_name == "key":
@@ -1216,7 +1272,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # echo wait exists for). No echo to wait for — a view toggle echoes nothing into the
             # composer — so the settle is the quiet window, and the snapshot is the grid it left.
             os.write(fd, _key_bytes(arg))
-            quiet(settle)
+            tq("settle", settle)
         elif cmd_name == "fold":
             # The U6 fold witness: focus the tool block, then toggle it. Written as ONE write of
             # two bytes because the key reader dispatches them in order — `tab` (FocusNext) lands
@@ -1225,9 +1281,10 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # asynchronously and echoes nothing into the composer, so the quiet window is the
             # only honest settle.
             os.write(fd, _fold_bytes(arg))
-            quiet(settle)
+            tq("settle", settle)
         elif cmd_name == "ctrl-c":
             os.write(fd, b"\x03")
+            t0_exit = time.time()
             end = time.time() + exit_wait
             while time.time() < end:
                 try:
@@ -1239,12 +1296,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                     exited = True
                     break
                 pump(0.1)
+            timings.append(("exit", time.time() - t0_exit, exit_wait, exited))
             if not exited:
                 # #421: sample the SETTLED frame, not whatever was mid-paint when the fixed wait
                 # above expired. A correct idle Ctrl-C paints its `[note]` row asynchronously;
                 # the exit window can end during that paint. (When the unit exits, the loop has
                 # already broken and there is nothing left to settle.)
-                quiet(settle)
+                tq("settle", settle)
         snaps.append((f"{cmd_name} {arg}".strip(), grid()))
         attr_snaps.append((f"{cmd_name} {arg}".strip(), attrs()))
 
@@ -1258,6 +1316,9 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
         os.close(fd)
     except Exception:
         pass
+    # Printed per attempt (a retried session prints one line per attempt, which is itself a datum:
+    # it shows whether the 31.4 s was spent on a run that later fell through to a retry).
+    print(_timing_line())
     return snaps, exited, bytes(raw), painted, attr_snaps
 
 
