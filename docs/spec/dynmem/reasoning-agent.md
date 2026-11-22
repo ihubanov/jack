@@ -1026,11 +1026,35 @@ template, so a new domain cannot introduce a hint without failing the test.
 
 ### 9.5 Trial and adoption (A.8, C, S3)
 
-A rewritten set is a **candidate generation**, tried on the **same task with the same budget**. Adopt on
-**equal or better** (ties adopt). Rank comes from the **domain's `outcome_rank`** (§2.4) — the maze's is
+A rewritten set is a **candidate generation**, tried on the **same task with the same budget**. Rank comes
+from the **domain's `outcome_rank`** (§2.4) — the maze's is
 **completed (fewer steps better) > out of budget > stuck**; the Jack domains' is **completed > out of
 budget > stalled-out > stuck** (the extra tier is `ChildBound`/`MaxTurns`, which is a wall but not a
 stuck one). Only then does the pointer move (§6.3).
+
+Two failures of the same kind are **equal whatever their step counts** — steps order attempts only inside
+`completed`, where finishing later is worse. A refusal always means the same thing: the pointer does not
+move, the refused set keeps its number and stays stored (never recalled), and the next candidate takes
+the **next** number. A refused candidate therefore does **not** make a scope warm: the next attempt is
+still a cold start.
+
+**A tie repeats a setting, not a constant.** Three rules exist, as values rather than edits to the
+comparator. **Two of them have been RUN** by the research track and one never has:
+
+| rule | run? | tie with a live set | tie with no live set |
+|---|---|---|---|
+| `Candidate` (**the default**) | run — the scored run, and the old-rewriter arm | adopts | adopts |
+| `CandidateOnColdStart` | run — the new-rewriter arm, which won together with the track record (the two arms were **not** separated) | **keeps the incumbent** | **adopts** |
+| `Incumbent` | **never run** — reachable, unmeasured | keeps the incumbent | keeps — so a tie can leave a scope with no set at all |
+
+`Candidate` stays the **default**, so the shipped behaviour is adopt-on-equal-or-better: a first set goes
+live on a tie. `CandidateOnColdStart` is the rule neither of the other two can express, because it is
+decided *by whether a live set exists*: with no set there is nothing to keep, so the first set goes live
+on a tie; once a set is live, a tie keeps it and only a **strictly better** candidate goes live. Better
+and worse never consult a rule at all. All three are pinned row by row by
+`the_tie_rule_truth_table_is_pinned_row_by_row`, and the reference configuration's own per-unit decisions
+are vendored at `conformance/fixtures/core/adoption-record.json` and replayed by
+`the_adoption_record_replays_every_decision`.
 
 **The non-replayable case is in scope, not dropped (S3).** A task that cannot be replayed identically is
 **not trialled**, so its candidate is stored as `rejected-untrialled` and the pointer does not move

@@ -915,12 +915,15 @@ pub fn proposals_in_selection_order(
 /// below every outcome in it, so a domain that grows an outcome and forgets to rank it is treated as
 /// worst rather than silently best.
 ///
-/// TODO(adoption half, review pinned test): this function is the comparator only — it says which
-/// attempt is better, not whether the candidate goes live. When the adoption predicate lands it must
-/// be pinned by a test that `Ordering::Equal` means the **candidate** is adopted, not the incumbent:
-/// `Stuck@40` old vs `Stuck@55` new -> `Equal` -> the NEW set goes live (§9.5
-/// `adopted = new_rank >= old_rank`). The prose here already drifted once in exactly that direction,
-/// which is why the rule needs a test rather than a sentence.
+/// This function is the comparator only — it says which attempt is better, not whether the candidate
+/// goes live. The adoption predicate lives in a separate call, and it is pinned by a test that
+/// `Ordering::Equal` means the **candidate** is adopted under the
+/// default rule, not the incumbent: `Stuck@40` old vs `Stuck@55` new -> `Equal` -> the NEW set goes
+/// live (§9.5 `adopted = new_rank >= old_rank`). The prose here already drifted once in exactly that
+/// direction, which is why the rule needs a test rather than a sentence. Which of the live set or the
+/// candidate a tie favours is now [`TieRule`]'s to say, so this comparator stays pure and is left
+/// unmodified by any rule; only a `Completed` pair is ordered by steps, so two failures of the same
+/// kind are `Equal` whatever their step counts.
 #[must_use]
 pub fn attempt_order(a: (Outcome, u32), b: (Outcome, u32), rank: &[Outcome]) -> Ordering {
     let class = |outcome: Outcome| {
@@ -5536,6 +5539,35 @@ pub enum TieRule {
     Candidate,
     /// A tie keeps the **incumbent**: only a strictly better candidate goes live.
     Incumbent,
+    /// A tie adopts the candidate **only on a cold start** — with no live set there is nothing to
+    /// keep, so the first set goes live on a tie; once a set is live, a tie keeps it and only a
+    /// strictly better candidate goes live (#640).
+    ///
+    /// The pair the other two cannot express: [`Self::Candidate`] adopts every tie and
+    /// [`Self::Incumbent`] refuses every tie, but this one is decided *by whether a live set
+    /// exists*. It is a value rather than a new comparator arm so the whole truth table — every
+    /// rule × cold-start × better/tie/worse — is pinnable from a table in a test.
+    CandidateOnColdStart,
+}
+
+impl TieRule {
+    /// What an `Equal` trial does under this rule, given **whether the scope had no live set**.
+    ///
+    /// The one place a tie rule is interpreted, so a test can pin the complete table over
+    /// `(rule, cold_start)` without constructing a trial, a budget or a store. `cold_start` is the
+    /// only input beyond the rule itself: a strictly better or worse candidate never consults a
+    /// rule, because only a tie is a setting.
+    #[must_use]
+    pub fn adopts_on_tie(self, cold_start: bool) -> bool {
+        match self {
+            Self::Candidate => true,
+            Self::Incumbent => false,
+            // With no live set there is no set to keep, so the first set goes live; with one, the
+            // admitted set is kept — the cost of re-adopting on every equal trial is exactly the
+            // churn this rule exists to stop.
+            Self::CandidateOnColdStart => cold_start,
+        }
+    }
 }
 
 /// The domain's budget for adopting generations in one scope, for one training phase (§6.3).
@@ -5677,7 +5709,11 @@ pub fn consider_adoption(
         adopted: match verdict {
             Ordering::Less => false,
             Ordering::Greater => true,
-            Ordering::Equal => budget.tie_rule == TieRule::Candidate,
+            // The tie is the ONE place a rule is consulted, and it is told whether a live set
+            // existed — the input `CandidateOnColdStart` needs and the other two ignore. Passing
+            // `trial.cold_start` here rather than deciding above keeps the rule a pure value: the
+            // whole truth table is `TieRule::adopts_on_tie(cold_start)`.
+            Ordering::Equal => budget.tie_rule.adopts_on_tie(trial.cold_start),
         },
         reason,
     }
@@ -9830,6 +9866,373 @@ mod tests {
         assert!(
             decision.stores_generation(),
             "the candidate is stored and numbered whatever the tie rule says"
+        );
+    }
+
+    /// #640: the complete truth table over `(rule, live set)`, as a table rather than as three
+    /// separate stories. `CandidateOnColdStart` is the rule the other two cannot express, and the
+    /// six rows
+    /// below are the research track's section-5 table: with a live set only a strictly better
+    /// candidate goes live, with no live set a tie ADOPTS, and `better`/`worse` never consult a
+    /// rule at all.
+    #[test]
+    fn the_tie_rule_truth_table_is_pinned_row_by_row() {
+        // (rule, live set) -> what an EQUAL trial does. Every row is named so a failure says which
+        // one moved.
+        for (rule, cold_start, expect) in [
+            (TieRule::Candidate, false, true),
+            (TieRule::Candidate, true, true),
+            (TieRule::Incumbent, false, false),
+            (TieRule::Incumbent, true, false),
+            // The two rows that make this a third rule and not a second: the SAME rule answers
+            // differently depending only on whether a live set exists.
+            (TieRule::CandidateOnColdStart, false, false),
+            (TieRule::CandidateOnColdStart, true, true),
+        ] {
+            assert_eq!(
+                rule.adopts_on_tie(cold_start),
+                expect,
+                "{rule:?} with live_set={} on a tie",
+                !cold_start
+            );
+        }
+
+        // The other two directions are rule-independent: no rule can make a strictly better
+        // candidate refused or a strictly worse one adopted.
+        let domain = test_domain();
+        for rule in [
+            TieRule::Candidate,
+            TieRule::Incumbent,
+            TieRule::CandidateOnColdStart,
+        ] {
+            for cold_start in [true, false] {
+                let budget = PhaseBudget {
+                    tie_rule: rule,
+                    ..PhaseBudget::training()
+                };
+                let trial = if cold_start {
+                    // Better: completed in fewer steps than the incumbent completed.
+                    TrialRun::first((Outcome::Completed, 40), (Outcome::Completed, 30))
+                } else {
+                    TrialRun::paired((Outcome::Completed, 40), (Outcome::Completed, 30))
+                };
+                let better = consider_adoption(trial, &domain.outcome_rank, budget);
+                assert!(
+                    better.adopted,
+                    "{rule:?} cold_start={cold_start}: a strictly better candidate always goes live"
+                );
+
+                let trial = if cold_start {
+                    TrialRun::first((Outcome::Completed, 30), (Outcome::Completed, 40))
+                } else {
+                    TrialRun::paired((Outcome::Completed, 30), (Outcome::Completed, 40))
+                };
+                let worse = consider_adoption(trial, &domain.outcome_rank, budget);
+                assert!(
+                    !worse.adopted,
+                    "{rule:?} cold_start={cold_start}: a strictly worse candidate is always refused"
+                );
+                assert_eq!(worse.reason, AdoptionReason::StrictlyWorse);
+            }
+        }
+    }
+
+    /// #640: the new rule seen through `consider_adoption` on the two directions that differ, with
+    /// the recorded reason checked as well as the decision — a rule that flipped the boolean but
+    /// kept labelling a refusal a `Tie` would still tell the truth about what happened.
+    #[test]
+    fn the_cold_start_tie_rule_adopts_only_when_no_set_is_live() {
+        let domain = test_domain();
+        let budget = PhaseBudget {
+            tie_rule: TieRule::CandidateOnColdStart,
+            ..PhaseBudget::training()
+        };
+
+        // No live set: the first set goes live on a tie (a refused candidate does not make the next
+        // attempt warm — this is `TrialRun::first`, which is what a scope with no pointer gets).
+        let cold = TrialRun::first((Outcome::Stuck, 61), (Outcome::Stuck, 220));
+        let decision = consider_adoption(cold, &domain.outcome_rank, budget);
+        assert_eq!(
+            decision.reason,
+            AdoptionReason::Tie,
+            "equal attempts are a tie whatever the rule decides to do about one"
+        );
+        assert!(
+            decision.adopted,
+            "with no live set there is nothing to keep, so a cold-start tie adopts"
+        );
+
+        // A live set: the same equal attempt now keeps the incumbent.
+        let warm = TrialRun::paired((Outcome::Stuck, 61), (Outcome::Stuck, 220));
+        let decision = consider_adoption(warm, &domain.outcome_rank, budget);
+        assert_eq!(decision.reason, AdoptionReason::Tie);
+        assert!(
+            !decision.adopted,
+            "with a live set a tie keeps it; only a strictly better candidate goes live"
+        );
+
+        // Two failures of the same kind are EQUAL whatever their step counts. Pinned here because
+        // the rule above turns on equality: if steps leaked into the comparison for non-completed
+        // outcomes, the cold-start row would still pass and the live-set row would silently stop
+        // being exercised.
+        for (a, b) in [(40, 55), (61, 220), (3, 4)] {
+            assert_eq!(
+                attempt_order(
+                    (Outcome::Stuck, a),
+                    (Outcome::Stuck, b),
+                    &domain.outcome_rank
+                ),
+                Ordering::Equal,
+                "Stuck@{a} vs Stuck@{b}: two failures of one kind are equal, steps notwithstanding"
+            );
+        }
+    }
+
+    /// #640: a REFUSED candidate changes nothing observable — the pointer does not move, the live
+    /// set stays live, and the candidate's set number is still used up so the next candidate gets
+    /// the next number. Run through the store, because "changed nothing" is a claim about the store
+    /// rather than about a return value.
+    #[test]
+    fn a_refused_candidate_leaves_the_pointer_alone_and_still_spends_its_number() {
+        let store = MemoryLessonStore::new();
+        let scope = store_scope();
+        let domain = test_domain();
+        let budget = PhaseBudget {
+            tie_rule: TieRule::CandidateOnColdStart,
+            ..PhaseBudget::training()
+        };
+
+        // A live set exists, so this tie is refused under the new rule.
+        let live = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l0")],
+                Some("fail-0".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: live.gen,
+                best: live.gen,
+            })
+            .unwrap();
+        let pointer_before = store.pointer(&scope).unwrap();
+
+        let dismissed = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l1")],
+                Some("fail-1".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        assert_eq!(
+            dismissed.gen,
+            live.gen + 1,
+            "a candidate gets a number before its trial, not after it is adopted"
+        );
+
+        let trial = TrialRun::paired((Outcome::Stuck, 61), (Outcome::Stuck, 220));
+        let decision = consider_adoption(trial, &domain.outcome_rank, budget);
+        assert!(
+            !decision.adopted,
+            "the tie keeps the live set under this rule"
+        );
+        let wrote = apply_adoption(
+            &store,
+            &scope,
+            Some(live.gen),
+            dismissed.gen,
+            trial,
+            decision,
+            domain.min_tasks_for_comparison,
+        )
+        .unwrap();
+        assert_eq!(wrote, AdoptionWrite::Rejected);
+
+        assert_eq!(
+            store.pointer(&scope).unwrap(),
+            pointer_before,
+            "a refusal does not move the pointer, so the live set is still live"
+        );
+        assert_eq!(
+            store.status_of(&scope, dismissed.gen).unwrap(),
+            GenerationStatus::Rejected,
+            "the refused set is recorded as refused, and stays in the store"
+        );
+
+        // The number was spent: the next candidate is the NEXT one, not a reuse of the refused
+        // number. A store that reclaimed it would let a refusal rewrite history.
+        let next = store
+            .append_generation(
+                &scope,
+                vec![a_lesson("l2")],
+                Some("fail-2".into()),
+                JACK_LESSONS_PER_SET,
+            )
+            .unwrap();
+        assert_eq!(
+            next.gen,
+            dismissed.gen + 1,
+            "the refused candidate's number is used up, so the next candidate takes the next number"
+        );
+
+        // And a strictly better candidate then goes live against the SAME incumbent generation,
+        // which proves the refusal above left the pointer in a state a later commit accepts.
+        let trial = TrialRun::paired((Outcome::Completed, 40), (Outcome::Completed, 30));
+        let decision = consider_adoption(trial, &domain.outcome_rank, budget);
+        assert!(decision.adopted, "a strictly better candidate goes live");
+        let wrote = apply_adoption(
+            &store,
+            &scope,
+            Some(live.gen),
+            next.gen,
+            trial,
+            decision,
+            domain.min_tasks_for_comparison,
+        )
+        .unwrap();
+        assert_eq!(wrote, AdoptionWrite::Adopted);
+        assert_eq!(
+            store.pointer(&scope).unwrap().expect("a pointer").live,
+            next.gen,
+            "the strictly better candidate is live, and no earlier refusal blocked it"
+        );
+    }
+
+    /// #640: the vendored slice of the research track's per-unit record replays to the SAME
+    /// decisions this implementation reaches on its own.
+    ///
+    /// The fixture (`conformance/fixtures/core/adoption-record.json`) holds three units, twelve
+    /// training mazes each. For every written rewrite the test recomputes `attempt_order`
+    /// from the two attempts and then `consider_adoption` under the new rule — the record's own
+    /// `compare` and `adopted` columns are the expectation, never the input. A unit's `live_set_after`
+    /// is carried to the next event, so a refused cold-start candidate leaves the following attempt
+    /// cold, which is the claim "a refusal does not make it warm" tested rather than asserted.
+    #[test]
+    fn the_adoption_record_replays_every_decision() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../conformance/fixtures/core/adoption-record.json");
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            // Loud, never a silent skip: a missing fixture must FAIL, not pass.
+            Err(error) => panic!(
+                "{} is unreadable ({error}); the vendored adoption record must be in the tree",
+                path.display()
+            ),
+        };
+        let record: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()));
+
+        let rank: Vec<Outcome> = record["provenance"]["rank"]
+            .as_array()
+            .expect("provenance.rank")
+            .iter()
+            .map(|word| {
+                Outcome::parse(word.as_str().expect("rank word")).expect("a known outcome word")
+            })
+            .collect();
+        assert_eq!(
+            rank,
+            maze_domain_spec().outcome_rank,
+            "the record is the maze's three-class rank; the replay must use the domain it came \
+             from or it is measuring another experiment"
+        );
+        let budget = PhaseBudget {
+            tie_rule: TieRule::CandidateOnColdStart,
+            ..PhaseBudget::training()
+        };
+
+        let mut trials = 0;
+        let mut cells = std::collections::BTreeSet::new();
+        for unit in record["units"].as_array().expect("units") {
+            let name = unit["name"].as_str().unwrap_or("<unnamed>");
+            let mut live: u64 = 0;
+            for event in unit["events"].as_array().expect("events") {
+                let attempt = |key: &str| -> (Outcome, u32) {
+                    let value = &event[key];
+                    (
+                        Outcome::parse(value["outcome"].as_str().expect("outcome"))
+                            .expect("a known outcome word"),
+                        u32::try_from(value["steps"].as_u64().expect("steps"))
+                            .expect("steps fit u32"),
+                    )
+                };
+                assert_eq!(
+                    event["live_set_before"].as_u64().expect("live_set_before"),
+                    live,
+                    "{name} event {}: the fixture's live set does not carry over from the previous \
+                     event, so the record's own chain is broken",
+                    event["event"]
+                );
+
+                if event["rewrite"] != "written" {
+                    // A clean solve rewrites nothing: no trial, and the live set is untouched.
+                    live = event["live_set_after"].as_u64().expect("live_set_after");
+                    continue;
+                }
+
+                // Recomputed from the two attempts — the record's `compare` is the assertion below,
+                // not an input.
+                let cold_start = live == 0;
+                let trial = if cold_start {
+                    TrialRun::first(attempt("attempt"), attempt("trial"))
+                } else {
+                    TrialRun::paired(attempt("attempt"), attempt("trial"))
+                };
+                let decision = consider_adoption(trial, &rank, budget);
+                trials += 1;
+
+                let got = match attempt_order(attempt("trial"), attempt("attempt"), &rank) {
+                    Ordering::Greater => ">",
+                    Ordering::Equal => "=",
+                    Ordering::Less => "<",
+                };
+                let want = event["compare"].as_str().expect("compare");
+                assert_eq!(
+                    got, want,
+                    "{name} event {}: the trial was ranked {got}, the record says {want}",
+                    event["event"]
+                );
+                assert_eq!(
+                    decision.adopted,
+                    event["adopted"].as_bool().expect("adopted"),
+                    "{name} event {} (live_set={live}, compare={want}): the record adopted={}, \
+                     this implementation adopted={}",
+                    event["event"],
+                    event["adopted"],
+                    decision.adopted
+                );
+                assert!(
+                    decision.stores_generation(),
+                    "a trialled candidate is always stored, adopted or not"
+                );
+
+                cells.insert((cold_start, want.to_string()));
+                let after = event["live_set_after"].as_u64().expect("live_set_after");
+                assert_eq!(
+                    after,
+                    if decision.adopted {
+                        event["candidate_set"].as_u64().expect("candidate_set")
+                    } else {
+                        live
+                    },
+                    "{name} event {}: the live set after the decision does not follow from it",
+                    event["event"]
+                );
+                live = after;
+            }
+        }
+
+        // The replay is only worth something if the record exercises every row, so this fails if a
+        // later edit trims the fixture down to the easy cases.
+        assert!(trials >= 12, "the fixture should hold a real training run");
+        assert_eq!(
+            cells.len(),
+            6,
+            "all six rows — cold/live x better/tie/worse — must be exercised, got {cells:?}"
         );
     }
 
