@@ -168,13 +168,23 @@ The assistant content is a provider-style **content-block array** (`{"type":"tex
 of what the provider reported for *every* model call the run made, not just the final round. A turn
 is multi-round whenever the model calls a tool (each round is a separate billed request), so a
 last-round figure would under-report by the earlier rounds' entire prompts. A cancelled or capped
-run still reports the calls it did make. `0` means **no call reported a count** — it is never a
-fabricated figure, and cost fields stay `null`/omitted for the same reason.
+run still reports the calls it did make. A count is only ever an **observation**: `null` means **no
+call reported a count**, `0` means the provider said zero, and the two never collapse — cost fields
+stay `null`/omitted for the same reason.
 
-The `openai-compat` provider reaches this total from a **streamed** response's `timings` object
-(`input_tokens = cache_n + prompt_n`, `output_tokens = predicted_n`), because that wire carries no
-`usage` object on a streamed turn at all — see `docs/provenance/provider/598-streamed-usage.md` for
-the captures and the arithmetic.
+**A partial total is not a complete one (#657).** "Did anything report?" cannot distinguish a full
+measurement from a run whose first round reported and tenth did not. The run therefore carries how
+many calls it made and how many of those reported no count, and a run with any silent call is an
+**under-report**: its numbers are still emitted, because `null` would discard the counts that *were*
+seen, and the silent-call count is what says the sum is not the run's cost.
+
+The `openai-compat` provider asks a **streamed** request for its counts
+(`stream_options: {"include_usage": true}`), because on the benchmark gateway such a reply carries
+neither `usage` nor `timings` unless asked (#657). When a server states the counts **twice** — both
+`usage` and a llama.cpp `timings` object — `usage` wins and the call is counted **once**: it is the
+schema's own field and it carries the reasoning breakdown. A server that reports only `timings` is
+still read (`input_tokens = cache_n + prompt_n`, `output_tokens = predicted_n`). See
+`docs/provenance/provider/598-streamed-usage.md` for the captures and the arithmetic.
 
 ---
 

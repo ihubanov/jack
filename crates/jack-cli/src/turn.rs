@@ -293,8 +293,12 @@ impl StopFrame {
             String::new(),
             0,
             RunUsage {
+                // #657: no model call ran, so nothing was MEASURED. Zero calls and zero
+                // unreported calls is the "no measurement" state the frame renders as `null`.
                 input_tokens: 0,
                 output_tokens: 0,
+                calls: 0,
+                unreported_calls: 0,
             },
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
@@ -3239,6 +3243,9 @@ fn emit_result(
             // count", never a guess.
             input_tokens: result.usage.input_tokens,
             output_tokens: result.usage.output_tokens,
+            // #657: and now the frame can say how much of the run the sum covers.
+            calls: result.usage.calls,
+            unreported_calls: result.usage.unreported_calls,
         },
         next_event_id(seq),
     )
@@ -3308,14 +3315,19 @@ fn emit_stopped_result(
             RunUsage {
                 input_tokens: result.usage.input_tokens,
                 output_tokens: result.usage.output_tokens,
+                calls: result.usage.calls,
+                unreported_calls: result.usage.unreported_calls,
             },
             final_text(&result.messages),
         ),
         None => (
             0,
             RunUsage {
+                // #657: no `RunResult` to read, so nothing was measured.
                 input_tokens: 0,
                 output_tokens: 0,
+                calls: 0,
+                unreported_calls: 0,
             },
             String::new(),
         ),
@@ -3433,8 +3445,11 @@ fn emit_hook_refusal(
                 // No model call ran, so there is no elapsed API time to report.
                 0,
                 RunUsage {
+                    // #657: a refused turn ran no model call, so nothing was measured.
                     input_tokens: 0,
                     output_tokens: 0,
+                    calls: 0,
+                    unreported_calls: 0,
                 },
                 next_event_id(&mut seq),
             )
