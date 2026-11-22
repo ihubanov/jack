@@ -147,6 +147,19 @@ DEFAULT_COLS, DEFAULT_ROWS = 120, 40   # the parity oracle's window; `--cols/--r
 DEFAULT_SETTLE = 0.6      # seconds of QUIET (no new bytes) that counts as settled
 DEFAULT_READY = 25.0      # seconds to wait for the composer before snapshotting "paint"
 DEFAULT_EXIT = 8.0        # seconds to wait for the process to exit after Ctrl-C
+# #662: the gap between the two presses of the confirming PAIR, in seconds. Jack's double-press
+# window is `CTRL_C_EXIT_WINDOW` = 800 ms measured from the PREVIOUS press, and the clock started
+# when the harness sent the first Ctrl-C — before the guard could paint. The settle + snapshot +
+# attribute sweep in the `ctrl-c` step already spend ~0.71 s of that 800 ms, so ONE confirming press
+# lands outside the window, counts as a fresh first press and exits nothing (job 271494's u8-words
+# `capture-b`; its sibling exited in 0.02 s with ~80 ms of headroom). A pair closes the gap instead
+# of racing it: press A is a double-press if it lands inside, and RE-ARMS the window if it lands
+# outside; press B, this far after A, is then always a double-press. 0.25 s leaves ample margin
+# below 800 ms while staying far above scheduling jitter. Pinned by self-test arms on both sides.
+CONFIRM_GAP = 0.25
+# Jack's own window, mirrored for those arms. If the product ever changes it, the arms fail and say
+# so — they must not silently track a value this harness has stopped satisfying.
+CTRL_C_EXIT_WINDOW = 0.800
 DEFAULT_TURN = 20.0       # seconds to wait for the submitted turn to complete
 ECHO_WAIT = 5.0           # seconds to wait for typed keystrokes to be echoed into the composer
 # A deterministic mock gateway reply: the transcript text both sides render after `submit`, so the
@@ -1480,24 +1493,48 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             snaps.append((label, grid()))
             attr_snaps.append((label, attrs()))
             if confirm:
-                # Jack's documented two-press contract, now CHECKED: press again and require a
-                # real exit. Only enforced when the guard was actually on screen, so a side whose
-                # first press quits (the reference oracle) keeps its exact behaviour and bytes.
-                os.write(fd, b"\x03")
+                # Jack's documented two-press contract, now CHECKED. Only enforced when the guard
+                # was actually on screen, so a side whose first press quits (the reference oracle)
+                # keeps its exact behaviour and bytes.
+                #
+                # #662: the confirming press is sent as a PAIR `CONFIRM_GAP` apart, and that is
+                # what makes the check independent of luck. Jack's window is measured from the
+                # PREVIOUS press (`interactive.rs:1321-1335`, `CTRL_C_EXIT_WINDOW` = 800 ms), and
+                # the clock started when the FIRST press was delivered — before the guard could
+                # paint. The settle + snapshot + attribute sweep above therefore already spent
+                # ~0.71 s of that 800 ms, so a single confirming press lands OUTSIDE the window,
+                # is classified a fresh first press, RE-ARMS `last_ctrl_c` and exits nothing.
+                # That is the 8 s non-exit that failed job 271494's u8-words `capture-b` while its
+                # sibling `capture` exited in 0.02 s (same inputs, ~80 ms of headroom, one late
+                # byte crossing it). Sending a pair fixes the GAP rather than the timing:
+                #   press A  — inside the window -> double-press, Jack exits; outside -> re-arms;
+                #   press B  — `CONFIRM_GAP` after A, so ALWAYS a double-press, so Jack exits.
+                # If A already exited, B is never written, so a dead pty is never touched.
                 t0_exit = time.time()
-                end2 = time.time() + exit_wait
-                while True:
+                os.write(fd, b"\x03")
+
+                def _await_exit(deadline):
+                    """Pump until the child ends or `deadline`; True if it ended."""
+                    while True:
+                        try:
+                            w, _ = os.waitpid(pid, os.WNOHANG)
+                        except ChildProcessError:
+                            return True
+                        if w:
+                            return True
+                        if time.time() >= deadline:
+                            return False
+                        pump(0.1)
+
+                exited = _await_exit(time.time() + CONFIRM_GAP)
+                if not exited:
                     try:
-                        w, _ = os.waitpid(pid, os.WNOHANG)
-                    except ChildProcessError:
-                        exited = True
-                        break
-                    if w:
-                        exited = True
-                        break
-                    if time.time() >= end2:
-                        break
-                    pump(0.1)
+                        os.write(fd, b"\x03")
+                    except OSError:
+                        # The child ended between the check and the write; `_await_exit` below
+                        # reaps it and reports the exit truthfully.
+                        pass
+                    exited = _await_exit(t0_exit + exit_wait)
                 # `required=False` is deliberate and NOT a tolerance: this row is graded by
                 # `require_exit_after_confirm` below, which raises with the product contract in
                 # its message. If it did not raise, `exited` is True and no flag can print.
@@ -3640,6 +3677,55 @@ def self_test():
             bad(f"#662: the shape failure must name the constructor and the arity, got {e!r}")
     except Exception as e:
         bad(f"#662: a shape failure must be a ValueError, got {type(e).__name__}: {e}")
+
+    # #662: the confirming press must be inside Jack's window BY CONSTRUCTION, not by luck. These
+    # arms model the reader's own rule (`interactive.rs:1321-1335`): a press is a double-press —
+    # and so quits — iff it arrives less than `CTRL_C_EXIT_WINDOW` after the PREVIOUS press, and
+    # EVERY press rewrites that clock. The failure this pins is job 271494's u8-words `capture-b`:
+    # one confirming press, sent after a settle that had already spent ~0.71 s of the 800 ms window,
+    # was therefore a fresh first press and exited nothing while its sibling exited in 0.02 s.
+    def _is_double(prev, now):
+        return now - prev < CTRL_C_EXIT_WINDOW
+
+    # The shipped pair: press A may land inside the window (double) or outside (a fresh arm), and
+    # press B, CONFIRM_GAP after A, must classify as a double-press in BOTH cases.
+    for prev_age, why in ((0.30, "inside the window"),
+                          (0.86, "outside the window (the failure shape)")):
+        b = prev_age + CONFIRM_GAP
+        if _is_double(prev_age, b):
+            ok(f"#662: press B is a double-press when press A landed {why} "
+               f"({CONFIRM_GAP:.2f}s after it, window {CTRL_C_EXIT_WINDOW:.2f}s)")
+        else:
+            bad(f"#662: press B must quit when A landed {why}; "
+                f"gap {CONFIRM_GAP:.2f}s vs window {CTRL_C_EXIT_WINDOW:.2f}s")
+    # The measured margin, stated honestly. An ordinary confirming press sits ~0.71 s after the
+    # first one (guard observed ~0.11 s + a 0.60 s settle floor), which is INSIDE the 800 ms window
+    # with only ~90 ms to spare — that is why the check normally passes, in 133 of 134 runs. It
+    # fails when the settle overruns by more than that margin, which `quiet()` explicitly allows:
+    # it returns only after 0.6 s with NO byte, so one late byte lengthens the settle by itself.
+    ordinary, margin = 0.71, CTRL_C_EXIT_WINDOW - 0.71
+    if _is_double(0.0, ordinary):
+        ok(f"#662: an ordinary confirming press ({ordinary:.2f}s) is INSIDE the window — "
+           f"{margin * 1000:.0f}ms of margin, which is why 133 of 134 sessions exit")
+    else:
+        bad(f"#662: an ordinary confirming press ({ordinary:.2f}s) classifies as a fresh press; "
+            f"the failure would then be universal, not intermittent, so the model is wrong")
+    # The MUTANT: the shape that failed job 271494 — the settle overran the margin — must classify
+    # as a FRESH first press, which is the observed non-exit. If this arm ever reads as a
+    # double-press, the two arms above are describing a window that always passes and prove nothing.
+    if _is_double(0.0, CTRL_C_EXIT_WINDOW + 0.06):
+        bad("#662: a press past the window must classify as a fresh first press, not a "
+            "double-press; the arms no longer model the failure")
+    else:
+        ok("#662: a confirming press that overruns the window is a FRESH first press — "
+           "the exact non-exit that failed job 271494")
+    # And the margin itself: the pair must not sit so close to the window that jitter reopens it.
+    if CONFIRM_GAP * 2 <= CTRL_C_EXIT_WINDOW:
+        ok(f"#662: the confirm gap ({CONFIRM_GAP:.2f}s) leaves "
+           f"{CTRL_C_EXIT_WINDOW - CONFIRM_GAP:.2f}s of margin below the window")
+    else:
+        bad(f"#662: the confirm gap ({CONFIRM_GAP:.2f}s) must stay well below the "
+            f"{CTRL_C_EXIT_WINDOW:.2f}s window or the pair is itself a race")
 
     # The child INHERITS the caller's environment (a hard whitelist made the oracle unlaunchable:
     # no PATH for `bun`, no CLAUDE_LOCAL_NO_AUTO_UPDATE → wrapper tried to rebuild → exit before
