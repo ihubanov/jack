@@ -48,6 +48,7 @@ lexicographic and the "previous" entry is unambiguous:
 | `000-main-gfbbb9593ac/` | chain root: the shipped main binary from CI build job **82249** (pipeline **6111**, main **fbbb9593**), captured 2026-10-23. Later main commits at that point were docs-only, so this is the last code-changing main build. |
 | `001-main-ga9bdf5f3/` | **deliberate re-record (#422)**: main's own render at CI build job **141936** (pipeline **7991**, main **a9bdf5f3**), captured 2026-10-31. The root had gone stale — main gained the `<ART>` launch block and later chrome, so the arm read `DIFFERENT` 4/4 on every run and its verdict carried no information (job 141936's own trace, `:508`). This entry is the artifact of that job, file-for-file, not a hand-edited grid; `000-` stays in the tree as the historical root, and the `tail -1` selector makes this the operand. |
 | `002-main-g3caea861/` | main's own render at CI build job **222162** (pipeline **9823**, main **3caea861**), captured 2026-11-13. The first entry recorded **after** the #295 look-and-feel slices landed (U4 mode-in-words footer, U5 header/rule, U6 tool fold, U8 answer weight), so this is the chain's baseline for the merged work: the `001-` → `002-` diff is what those slices visibly changed. File-for-file from that job's `artifacts/tui-capture-160x40/capture`; the job's own `capture-b` was byte-identical on every step file (only the manifest label differs, by its `(re-record)` suffix), and all four raw sidecars measure 6439 chars — the 160×40 geometry the job asserts. |
+| `003-main-g2eecdcb7/` | **deliberate re-record (#662)**: main's own render at CI job **271740** (pipeline **11039**, merge commit **2eecdcb7**, the `jack-architect/662-policy` merge), captured 2026-11-22. The same cure as `001-` (#422) and U7's `005-`: `002-` predates `a31ae1e44` (2026-11-15 10:15), which pinned `JACK_VERIFY_GATE=0` in the harness, so `002-` still carries the stale outcome row `the turn was ended by the verification gate (it blocked the turn twice)` on both `submit` and `ctrl-c`. Since the pin a tool-free turn ends clean and paints no such row, so the arm read `DIFFERENT` 2 of 4 on **every** run — job 271740's own trace: `CAPTURE DIFF: DIFFERENT — 2 of 4 step(s) differ: ['submit', 'ctrl-c']`, with `row 10 before: 'the turn was ended by the verification gate (it blocked the turn twice)'` / `row 10 after: '<missing>'`. File-for-file from that job's `artifacts/tui-capture-160x40/capture`, not a hand-edited grid; its own `capture-b` was byte-identical on all eight step files (only the manifest label differs, by its `(re-record)` suffix), and all four raw sidecars measure 6439 chars. The nine committed files are the same set as `002-`; the `<step>.attrs.json` sidecars the job also emits are **not** committed, as in every other entry. |
 | `<NNN>-<slice>-<sha>/` | each subsequent slice commits its capture here; `--diff <previous dir> <this dir>` is the slice's before/after summary. |
 
 The `--self-test` anchors on the NEWEST entry: it must load as a 160×40 capture, diff
@@ -103,12 +104,18 @@ Exit codes, and the verdict line to quote:
 
 | exit | verdict line | meaning |
 |---|---|---|
-| 0 | `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40.` | the reproducibility check passes; a slice changed nothing visible |
-| 1 | `CAPTURE DIFF: DIFFERENT — N of 4 step(s) differ: [...]` | rows moved; for a look-and-feel slice this is the deliverable, for the determinism check it is a failure |
+| 0 | `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40.` | the only passing outcome: the operand and the job's capture agree |
+| 1 | `CAPTURE DIFF: DIFFERENT — N of 4 step(s) differ: [...]` | rows moved. **A FAILURE** (#662), for the determinism check and the slice alike |
 | 2 | none (stderr) | incomparable: no manifest, missing step, or a window/script mismatch — never a pass |
 
-The verdict words name the fact, not a judgement: IDENTICAL is what the reproducibility
-precondition requires; DIFFERENT is what a #295 slice is expected to produce.
+The verdict words name the fact, not the judgement a caller draws from it. IDENTICAL is what the
+reproducibility precondition requires. DIFFERENT was, until #662, "what a #295 slice is expected
+to produce" and exit 1 was greenlit; that is no longer true — the CI slice step fails on it.
+
+**When a legitimate render change turns the slice step red, the remedy is to re-record the
+operand by script** from that job's own artifact, exactly as `003-main-g2eecdcb7/` was made —
+never to widen the comparison, edit a grid by hand, or skip the step. The recipe is in the header
+of `conformance/tools/tui_parity_slice_check.sh`.
 
 ## Preconditions (inherited unchanged from the 120×40 gate)
 
