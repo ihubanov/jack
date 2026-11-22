@@ -650,10 +650,32 @@ pub struct ResultEvent {
     /// judged pass — so the two facts ride the frame explicitly and a per-trial record can count
     /// "concluded unjudged" separately from both a pass and a `judge_unreachable` refusal.
     ///
-    /// Attached by [`Self::with_verified_bits`], same rule as `graph_counts`: omitted until a caller
-    /// attaches them, so a pinned capture or a non-CLI embedder stays byte-identical.
+    /// **Three states, and they must never collapse.** The outer `Option` says whether the key is
+    /// on the wire at all; the inner one says what the run's verdict was:
+    ///
+    /// * `Some(Some(true))` renders `"verified": true` — judged, and it passed;
+    /// * `Some(Some(false))` renders `"verified": false` — a verdict WAS reached and it was "not
+    ///   verified", with `verified_reason` carrying why;
+    /// * `Some(None)` renders `"verified": null` — **no verdict was reachable**: the run was cut
+    ///   short before anything judged it (an outside stop, a hook refusal), and `verified_reason`
+    ///   names the ending so the frame says which;
+    /// * `None` omits the key. Only a caller that attaches neither builder (a fixture, a non-CLI
+    ///   embedder) leaves it this way; every CLI terminal emitter now attaches one of the three.
+    ///
+    /// The `null` state exists because an ABSENT key read as `false` in any consumer that defaults
+    /// a missing field to false, so "judged and not verified" and "no verdict was ever reached"
+    /// looked identical and a timed-out trial scored as a failed one. `null` is neither `true` nor
+    /// `false`, so no such consumer can read it as a verdict.
+    ///
+    /// Attached by [`Self::with_verified_bits`] (a real verdict) or [`Self::with_no_verdict`] (the
+    /// run ended before one).
     #[serde(skip_serializing_if = "Option::is_none")]
-    verified: Option<bool>,
+    verified: Option<Option<bool>>,
+    /// Why the run is unverified, when there is a why: a verdict's own reason, or the name of the
+    /// ending that cut the run short (`interrupted_from_outside`, `hook_refusal`).
+    ///
+    /// [`Self::with_no_verdict`] always sets it, so the `null` state is never a bare, unexplained
+    /// absence.
     #[serde(skip_serializing_if = "Option::is_none")]
     verified_reason: Option<String>,
     /// #659: the stop gate's own facts — how often it evaluated, how many refusals it handed back,
@@ -662,10 +684,11 @@ pub struct ResultEvent {
     /// Attached by [`Self::with_stop_gate`] on **every** terminal emitter, `0` included. Before
     /// this, the gate's facts reached only the debug log: `gate_attempts` counts #646's
     /// gate-*switch* attempts and is no measure of a refusal, the refusal counter was never
-    /// serialized, and three of the four emitters omitted `verified` entirely — so "the gate refused
-    /// and spent its budget", "the judge's answer was unusable" and "the harness killed the run" all
-    /// read as one shape. `decided: false` is the explicit "gate did not decide" marker, which is
-    /// what replaces the omission.
+    /// serialized, and three of the four emitters carried no `verified` key at all — so "the gate
+    /// refused and spent its budget", "the judge's answer was unusable" and "the harness killed the
+    /// run" all read as one shape. `decided: false` is the explicit "gate did not decide" marker.
+    /// Since #663 the `verified` bit states the same fact on the terminal frame itself, in this
+    /// block's ending vocabulary, so the two never disagree about which ending occurred.
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_gate: Option<StopGateFacts>,
     /// #660: how many tool calls this run left UNANSWERED — a `tool_use` block went out and no
@@ -915,10 +938,35 @@ impl ResultEvent {
     /// reason. Always attached by the CLI, both `false` and `true`, for the same rule `graph_counts`
     /// follows: a reader must be able to SEE that a concluded turn was not verified rather than
     /// infer it from an absent key.
+    ///
+    /// This builder means what it always meant: a verdict WAS reached, and this is it. The "no
+    /// verdict was reachable" case is [`Self::with_no_verdict`] — deliberately a separate call, so
+    /// the two states cannot be confused at a call site.
     #[must_use]
     pub fn with_verified_bits(mut self, verified: bool, reason: Option<String>) -> Self {
-        self.verified = Some(verified);
+        self.verified = Some(Some(verified));
         self.verified_reason = reason;
+        self
+    }
+
+    /// Attach **no verdict**, naming the ending that cut the run short.
+    ///
+    /// This is the third state: the frame renders `"verified": null` with a `verified_reason`
+    /// saying the run ended before anything judged it. It exists because an absent key read as
+    /// `false` in any consumer that defaults a missing field to false, which made "judged and not
+    /// verified" and "no verdict was ever reached" the same observation. `null` is neither, so the
+    /// two can no longer collapse.
+    ///
+    /// `ending` uses the stop gate's own vocabulary (`interrupted_from_outside`, `hook_refusal`) —
+    /// the same words [`StopGateFacts`] carries — so the frame says WHY in one vocabulary rather
+    /// than inventing a parallel one.
+    #[must_use]
+    pub fn with_no_verdict(mut self, ending: impl Into<String>) -> Self {
+        self.verified = Some(None);
+        let ending = ending.into();
+        self.verified_reason = Some(format!(
+            "{ending}: the run ended before any verdict was reached, so nothing judged it"
+        ));
         self
     }
 

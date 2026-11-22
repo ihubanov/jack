@@ -307,6 +307,9 @@ impl StopFrame {
             // had already done. `None` as the outcome is the honest ending here: the process is
             // being ended from outside, so no verdict ever returned.
             Some(stop_gate_facts_of(&self.counters, None)),
+            // #663: and the verified bit says the same thing the gate block does — no verdict was
+            // reachable, because the process is being ended from outside.
+            "interrupted_from_outside",
             self.started,
             "error",
             &mut seq,
@@ -3495,6 +3498,10 @@ fn emit_stopped_result(
             &prep.agent.run_counters(),
             run_result.map(|result| &result.outcome),
         )),
+        // #663: this writer is reached ONLY because the run was stopped from outside, so it never
+        // reached a verdict. `interrupted_from_outside` is the stop gate's own word for exactly
+        // that, so the verified bit and the gate block name the same ending.
+        "interrupted_from_outside",
         started,
         terminal_subtype,
         &mut seq,
@@ -3532,6 +3539,10 @@ fn emit_interrupted_result(
     // without holding the loop's tally — and even then the frame says `decided: false` with the
     // ending `interrupted_from_outside`, so the absence is stated rather than inferred.
     stop_gate: Option<stream_json::StopGateFacts>,
+    // #663: the ending that cut the run short, in the stop gate's own vocabulary
+    // (`interrupted_from_outside`). Every caller of this writer reaches it because the run was
+    // stopped, so the verified bit is ALWAYS "no verdict was reachable" here — never `false`.
+    ending: &'static str,
     started: Instant,
     terminal_subtype: &str,
     seq: &mut u64,
@@ -3558,7 +3569,12 @@ fn emit_interrupted_result(
     // #660: and the unanswered-call count, which matters MOST here: a run interrupted between a
     // call and its result is exactly the case the count exists to make readable, and this is the
     // seam a killed run reaches.
-    .with_unanswered_calls(FrameTallies::global().unanswered());
+    .with_unanswered_calls(FrameTallies::global().unanswered())
+    // #663: the verified bit for a run that reached NO verdict. This is the emitter that used to
+    // omit the key entirely, so a consumer defaulting a missing field to false read a killed
+    // trial as a judged-and-refused one. `with_no_verdict` renders `verified: null` and names the
+    // ending, which is neither `true` nor `false` — the distinction the third state exists for.
+    .with_no_verdict(ending);
     if let Some(facts) = stop_gate {
         terminal = terminal.with_stop_gate(facts);
     }
@@ -3639,9 +3655,16 @@ fn emit_hook_refusal(
                 0,
                 0,
                 Vec::new(),
-                "hook_refusal",
+                // #663: one name for this ending, used by BOTH the gate block and the verified
+                // bit below, so a consumer reads a single vocabulary rather than two spellings of
+                // the same event.
+                REFUSAL_ENDING,
                 Some("a UserPromptSubmit hook refused the turn before any model call".to_string()),
-            ));
+            ))
+            // #663: the second emitter that used to omit the key. A refused turn made no model
+            // call, so nothing judged it — that is "no verdict was reachable", NOT "judged and not
+            // verified", and `null` is the only value that says so without lying either way.
+            .with_no_verdict(REFUSAL_ENDING);
             if let Ok(line) = serde_json::to_string(&terminal) {
                 emit_line(&line);
                 publish(&line, herdr_stream);
@@ -3783,6 +3806,11 @@ fn stop_gate_facts_of(
         ending_reason,
     )
 }
+
+/// #663: the ending name for a `UserPromptSubmit` hook refusal, written once because THREE facts on
+/// that frame must agree on it: the stop gate's `decided: false` block, the `verified` bit's
+/// absence-of-verdict, and the reason text beside it. Two literal spellings would let one drift.
+const REFUSAL_ENDING: &str = "hook_refusal";
 
 /// #659: the ending vocabulary for the gate block — how the run stopped, in the gate's own terms,
 /// with the supervision prompt's categories kept distinct.
