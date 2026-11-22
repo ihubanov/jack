@@ -1377,6 +1377,227 @@ and 12**. Expected: no-memory ≈48%, memory before training ≈ equal, memory a
 
 **If Jack's implementation cannot reproduce that, the port is wrong and nothing else is measured.**
 
+### 12.5 The Jack-task comparison — the test that matters, pre-registered (Relates to #640)
+
+**The operator's standing condition, stated first because everything below is subordinate to it:** a
+maze-only gain counts as a **FAILURE**. §12.4 above is an **instrument check** — it shows Jack runs the
+same agent the research track ran, and it says nothing about Jack tasks (note 34203 says so itself, in
+terms: *"Passing all three layers shows Jack runs the maze agent as the research agent does. It says
+nothing about Jack tasks."*). This section is the comparison the operator is actually waiting for, and
+it is specified now so it can be **pre-registered and hashed before any arm runs**.
+
+The research result it follows, from note 34158 — solved of 120 held-out mazes, 40 held-out by 3 training
+orders, size 13:
+
+| world | no memory | old rewriter (tie adopts) | new rewriter |
+|---|---|---|---|
+| swapped (labels lie) | 44 | 59 | **93** |
+| normal | 58 | 110 | 109 |
+
+New vs none: **+0.408, CI [+0.250, +0.567]**. New vs old: **+0.283, CI [+0.183, +0.392]**. Normal world,
+no harm: −0.008, CI [−0.083, +0.058]. Tokens per held-out maze: old 50.4k, new 47.3k (swapped) / 42.2k
+(normal) — **no extra cost**.
+
+#### 12.5.1 The three arms, defined as configurations
+
+The arms are **configurations of the shipped binary**, not branches of code. Nothing in arm (b) or (c)
+may exist only in the harness.
+
+| arm | `JACK_REASONING_AGENT` | rewrite input | `TieRule` | what it tests |
+|---|---|---|---|---|
+| **(a) plain Jack** | **off** | — | — | the control; also the byte-identity case of §13.2 |
+| **(b) old rewriter** | on | §9.3's normal rewrite message | `Candidate` (§9.5, the default) | memory with no track record |
+| **(c) new rewriter** | on | §9.7's code-counted track record appended | `CandidateOnColdStart` (§9.5) | memory **+** strict adoption |
+
+**The honest limit, which must be printed wherever these results are reported.** Parts (1) and (2) of arm
+(c) were **bundled in one arm** in the research run, so *which part did the work is unknown* (note 34158
+says this explicitly: *"one arm bundles both parts, so which part did the work is unknown"*). The maze's
+own two arms therefore cannot attribute the gain, and neither can this one. A **fourth arm** — track
+record with `Candidate`, or strict adoption without the record — is the only thing that separates them,
+and it is named here as the follow-up rather than smuggled into v1's claim.
+
+`[belief]` The maze's swapped world is the analogue of a *misleading* environment, and Jack's real
+environment — a repo, a test suite, a compiler — is not swapped. That matters for the expectation and is
+why §12.5.2 does not assume the +0.408 port.
+
+#### 12.5.2 The task set, selected without peeking at outcomes
+
+**Corpus:** Terminal-Bench 2. **Predicate:** the task must record **at least one code-created
+`done-or-continue` alternative set** (§11.1's v1 choice point, the set named in §3.2) **with the flag
+off**. That is §12.1's predicate narrowed to a single, named domain, and the reason it is legitimate is
+the reason §12.1 gives: selection is on **the presence of the choice event**, which is directly
+selectable from the journal, and **never on whether the task passed**.
+
+**Why `done-or-continue` and not "any alternative set".** It is the set §11.1 identifies as v1's target,
+it has three closed members (`declare-done` / `continue` / `investigate-more`, §3.2), and its failure
+consequence is the one the operator names repeatedly: declaring done too early. Widening the predicate to
+any alternative set would mix four domains' lessons in one arm and make the result unattributable.
+
+**Procedure — the survey comes first.**
+
+1. **Switch-off survey.** Run the corpus once with `JACK_REASONING_AGENT` off, recording only the journal.
+   Keep every task that fired a `done-or-continue` set at least once. This is a **cost**, not a free
+   step: it is one additional full pass over the corpus before any arm runs (§12.5.6 counts it).
+2. **Fix the list.** The selected task ids, their order of presentation, and the list's **sha256** are
+   committed **before** any scored run. A task added after this point invalidates the run.
+3. **Freeze alongside it:** the model, the thinking setting (`JACK_THINKING`, pinned identically in every
+   arm, per S7), the harness commit, and the two lists' hashes.
+
+**The selection effect, stated rather than hidden.** Tasks that reach a stall or a done point are
+**disproportionately the long or already-failing ones** — a task that solves cleanly never asks the
+question. So the selected set is **biased toward tasks that are hard for Jack today**, which is exactly
+where a gain would be welcome *and* exactly the population where a harm-free result is least assured.
+Two consequences: (i) the arms' absolute pass rates on this set will be **lower than on the full 89** and
+must never be compared to the §592 full-89 figures; (ii) a null result here does not mean the agent is
+useless on the tasks that never branch.
+
+**Runs per task and model order.** **Two runs per task per arm**, per §12.2. **DeepSeek V4.1 Flash
+first**; **Qwen3.6 after** — the Qwen cell is a **second cell, not a repeat**, and its result may not be
+extrapolated from Flash's. Runs are **not seeded** (note 34204: *"sampling beyond temperature is the
+server default and runs are NOT seeded, so two runs of one unit differ"*), so two runs per task is a
+variance estimate, not a repeat of an identical draw.
+
+#### 12.5.3 Training tasks are disjoint from scored tasks
+
+Lessons must be learned on tasks the scored set never sees, or the measurement is the training set's own
+improvement (§12.2 makes the same point for the maze).
+
+- **The training set:** `TRAINING_TASKS = 40` (`[belief]`, inherited from §12.2 and held identical), drawn
+  from the same corpus, **disjoint by task id** from the scored list. The two lists' disjointness is
+  asserted mechanically and the assertion is part of the pinned pre-registration.
+- **Fixed in advance:** the training set's **size**, its **order** (the order matters — §9.7's record is
+  order-dependent and never reset), and **per-task wall clock**, all hashed before the run.
+- **Replayability is a precondition, not a hope.** §6.3 is explicit: *v1 learns only where tasks replay*,
+  and an untrialled candidate is never adopted. So the training set is chosen to be replayable **by
+  construction** — no live endpoints, no shared mutable repo, a time limit that reproduces. A training
+  task that turns out **not** to replay is **counted and reported** (`rejected-untrialled`, the pointer
+  does not move, §6.3) — never silently dropped, because a silent drop changes the denominator.
+- **Phases:** reuse §12.2's names rather than inventing a parallel vocabulary. **P1** (held-out, flag off,
+  no lessons) must show **zero agent calls — exact, asserted**; a run with non-zero calls in P1 makes P3
+  uninterpretable and stops the experiment. **P2** is training (writes; the held-out set evaluated **at
+  least twice mid-training**, because the reference's score peaked mid-training and did not improve
+  after — §6.3). **P3** is the scored evaluation.
+
+#### 12.5.4 Measures, and a decision rule with a MEASURED noise floor
+
+**Primary:** **pass rate over `reward_valid` runs, paired per task.** An invalid trial is not a pass; it
+is reported separately, and a cell whose invalidity differs between arms is reported on both denominators
+(the discipline note 33699 established for the full-89 ledger).
+
+**Secondary:** **turns**; **the share of runs ending `verified`**; and **rewrites adopted versus refused**
+(the churn measure §6.3's caps exist to bound). Note that "ended verified" and "passed" are **different
+facts** and the difference is where this error is imposed: `declared_done` (Jack ended and the graded check
+failed) is distinct from `ceiling` (the trial's wall clock expired) — those two are the harness's to
+report, not Jack's (timeout-detection §10.3).
+
+**The noise floor — §12.2's gate is inside it, and this is the correction this section exists to make.**
+§12.2 currently sets *"solve rate at least +5 points"*. With **n tasks × r runs**, the per-task difference
+`d = (k_b − k_a)/r` has, at worst case `p_a = p_b = 0.5`,
+
+> `var(d) = [p_a(1−p_a) + p_b(1−p_b)]/r = 0.5/r`, so `sd(mean) = sqrt(0.5/(r·n))`
+
+and the 95% normal-approximation half-width is `1.96·sd(mean)`. The minimum effect detectable at 80%
+power (that is, with the interval's lower bound above zero) is `(1.96 + 0.8416)·sd(mean)`. Both are
+closed-form; no simulation is needed to check the table:
+
+| tasks `n` | runs `r` | 95% half-width | MDE at 80% power | power for a true **+0.15** |
+|---|---|---|---|---|
+| 40 | 2 | **±0.155** | **0.221** | 0.48 |
+| 40 | 4 | ±0.110 | 0.157 | 0.77 |
+| 60 | 2 | ±0.127 | 0.181 | 0.64 |
+| 80 | 2 | ±0.110 | 0.157 | 0.77 |
+| 89 | 2 | ±0.104 | **0.148** | 0.81 |
+
+Reading it honestly: **at 40 tasks × 2 runs a +5 point gain is indistinguishable from noise** — the
+interval is ±15.5 points wide before any effect is even considered. A **+15 point** gate, which is the
+form the research track froze for the maze (note 34162 §7: *"a contrast holds at >= +0.15 with its 95%
+interval above 0"*), has only **48% power** at that size, so it would fail to detect a real win about half
+the time. Only the maze's own **+0.408** effect size is comfortably detectable at 40×2.
+
+**The decision rule, pre-registered, in the frozen form:**
+
+> A contrast **holds** when it is **at least +0.15** and its **95% interval is above zero**, paired per
+> task over the pinned list, **10 000 draws**, seed fixed before the run.
+
+and, because the table above shows 40×2 cannot make that rule callable, **the sample size is stated with
+it**: to give that rule 80% power, the scored set needs **≈89 paired tasks at r=2**, or **40 tasks at
+r=4**, or **60 at r=2 with the gate raised to +0.20**. The pre-registration picks one and **may not move
+it after seeing data**. This is a decision for the operator before the freeze; it is written as a choice
+because the honest answer at 40×2 is *"this design cannot prove a 5-point gain, and can only prove a
+~20-point one"*.
+
+`[belief]` The table's worst case assumes a **common p and no per-task heterogeneity**. Real per-task
+effect sizes vary — a lesson can help one task and hurt another — which **widens** the interval and
+therefore makes the design **less** powerful than the table says, never more. Two runs of the same task
+are also correlated through the task, which the paired analysis absorbs; the `sqrt(0.5/(r·n))` form is
+deliberately the conservative one.
+
+#### 12.5.5 Harm: what stops the rollout, and what only gets reported
+
+| # | finding | disposition |
+|---|---|---|
+| H1 | pass rate in **either** memory arm **below plain Jack beyond the noise floor** of §12.5.4 | **STOP.** The rollout does not proceed, whatever the point estimate |
+| H2 | wall-clock regression beyond **15%** (§12.2's veto — Jack's tasks already end on the time limit) | **STOP** |
+| H3 | **a rise in `ceiling` endings** — the trial's wall clock expiring — attributable to the agent | **STOP.** This is #645's principle applied to this change: a fix must not convert a wrong `declared_done` into a timeout (timeout-detection §10.3). A done-check that starts stalling is a regression wearing a correctness costume |
+| H4 | **adoption churn** — adopted generations swinging, the failure pattern §6.3's `ADOPTIONS_PER_PHASE` cap exists to bound | **STOP** if churn exceeds the cap's intent; otherwise report |
+| H5 | **P1 is non-zero-calls**, or the store is not empty at a unit's start | **STOP, immediately** — the experiment, not the idea, is broken (§12.5.3) |
+| H6 | tokens per task **up** materially (the maze saw no cost; a Jack rise is new information) | **REPORT**, with the caveat below |
+| H7 | turns up, or the `verified` share down, with pass rate flat | **REPORT** — a harness that works harder for the same result is a real finding |
+
+**The H6 caveat is a reporting defect in Jack that must be fixed before this A/B can price itself.**
+Note 32189 measured Jack's token counters as **all zero on every trial** —
+`usage.input_tokens`, `.output_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`,
+`duration_api_ms: 0`, `total_cost_usd: null` — while `num_turns` and `duration_ms` are correct. So today
+Jack reports **no token telemetry at all**. Until that is fixed, this A/B can report **turns and wall
+clock only**, and its token row is **unavailable, not zero**. The maze's "no extra cost" claim (note
+34158) cannot be assumed to transfer precisely because Jack cannot yet measure it.
+
+#### 12.5.6 Cost, derived
+
+Per §12.5.2 and §12.5.3, with `n` scored tasks, `r = 2` runs, 3 arms, `TRAINING_TASKS = 40`:
+
+| block | runs | note |
+|---|---|---|
+| switch-off survey (selects the set) | **1 × corpus** (89) | one full pass, flag off |
+| P1 (held-out, flag off, no lessons) | `n × 1` | exact zero agent calls |
+| P2 (training, writes) | `40 × generations` | ≤ `ADOPTIONS_PER_PHASE` 3 adopted, but every training task runs |
+| P3 (scored) | **`3 × n × r`** | the measurement |
+
+At `n = 40, r = 2`: **240 scored runs**, plus 40 P1, plus 40 survey, plus P2. At the §12.5.4 alternative
+`r = 4`: **480 scored runs**.
+
+**Wall clock** uses the per-task figures note 32189 measured on the current binary — **280, 369 and
+445 s** for three real trials, i.e. **~350 s mean at 30–55 turns**. 240 runs ≈ **23 wall-hours serial**;
+concurrency divides that, and §12.2's rule applies: **not concurrently with another run on the same
+gateway model**, which the maze protocol also requires (note 34204) because contention disturbs both
+readings. Re-runs for `reward_valid = false` are additional and are budgeted at the observed invalidity
+rate (note 33699's original run lost 19 of 89 cells to invalidity — **21%**, a figure that must be
+budgeted for, not assumed away).
+
+**Tokens — derived from the only measured Jack figure.** Jack has **no** token telemetry (note 32189), so
+the comparison is priced in **turns** and converted only as an estimate: a turn is one request, and
+note 32189 measured Terminus's requests at **2.7k–6.5k prompt tokens**, 77–94% cache-served, with Jack
+running **4.1×** the steps of Terminus on the same task. At ~350 s and ~40 turns a run, 240 runs ≈
+9 600 turns. **This is an estimate and is labelled `[belief]`**; it becomes a measurement when H6's
+telemetry defect is fixed.
+
+For scale only — **not** Jack's figure: the maze's memory unit is **3.1–5.9 M tokens, 2.5–4.9 h wall**,
+and its whole 9-unit check is **~30 M tokens, ~5 h wall** with 6 memory units in parallel (note 34204).
+The Jack comparison is **more expensive per unit**, because a maze unit is thousands of tiny choice calls
+while a Jack task is tens of large requests with real tool output.
+
+#### 12.5.7 What this does not show
+
+- **It does not show the maze result ports.** The swapped world is an adversary the operator's repo is
+  not; a null result here would not falsify the maze finding, and a positive one would not confirm
+  +0.408.
+- **It does not attribute the gain** to the track record versus strict adoption (§12.5.1) — that needs
+  the fourth arm.
+- **It says nothing about PARTS** (`JACK_REASONING_AGENT_PARTS` stays off, §11.1), and nothing about the
+  thinking-off default, which §12.3's follow-up arms own.
+- **Selection is on a biased population** (§12.5.2): the tasks that branch. A good result on them is
+  evidence about those tasks, and only those.
+
 ---
 
 ## 13. Flag off by default, and how byte-identity is proven
