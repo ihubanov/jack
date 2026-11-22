@@ -462,6 +462,20 @@ lint-gates:
     # wired only to its own paths is one narrowed `changes:` rule away from going silent.
     - echo "=== sage-node-scope-gate (#603) ==="
     - bash ops/sage-node-scope-gate.sh --self-test
+    #
+    # #661 — the trial-timeline reader. A speed finding that is not measured from a real trial is a
+    # hypothesis, so this tool turns ONE captured trial (a `stream-json` file plus its `--debug`
+    # log) into a per-turn timeline and a per-trial summary, every number naming the line or frame
+    # field it read. It is stdlib-only and reads files: no network, no subprocess, no cargo.
+    #
+    # The self-test runs here for the standing reason: a tool nothing executes is one that can
+    # rot silently. It reads two hand-written fixture trials from
+    # `bench/trial-timeline/fixtures/` — real FILES, not JSON in Python strings, so the fixtures are
+    # the same artefacts a real capture has — and compares every figure against a hand-computed
+    # `expected.json`. It needs no benchmark and no model, which is what makes it gradable in CI.
+    - echo "=== trial-timeline (#661) ==="
+    - python3 --version
+    - python3 bench/trial-timeline/trial_timeline.py --self-test
 
 # #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
 # DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
