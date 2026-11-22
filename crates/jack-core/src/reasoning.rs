@@ -268,6 +268,892 @@ pub fn jack_domain_spec(domain_noun: &str, kinds: &[&str], id: &str) -> DomainSp
 }
 
 // ---------------------------------------------------------------------------------------------
+// The FIRST REAL JACK DOMAIN (#640): done-or-continue.
+// ---------------------------------------------------------------------------------------------
+//
+// §3.2: for this domain the closed kinds ARE the members of the alternative set — `declare-done`,
+// `continue`, `investigate-more`. Code raises the set from what the verification chain already
+// knows, so each option's kind is exact by construction and never inferred (§3.3).
+//
+// Two properties are load-bearing and both are pinned in `done_or_continue_tests` below:
+//
+// - **`completing_kind` is `None`.** Completion is only ever the code proof (§7.4.1, S1), so
+//   `declare-done` stays an ordinary alternative and a lesson may AVOID it while `continue` is on
+//   the table. Treating the option named "done" as completing would make the most valuable lesson
+//   in this domain — do not declare done too early — impossible to express.
+// - **`when_no_directive` is `TodaysPath`.** When nothing stands, the choice goes back to today's
+//   path unchanged, so the on-arm cannot differ from the off-arm for a reason that is not a lesson
+//   (§8.1, N1).
+//
+// The switch stays **off** by default, and the producer raises **no choice at all** while it is
+// off: with the flag off there is no choice to match against, nothing journalled and no call to
+// make. [`consult`] early-returns on the same setting, so the two agree by construction rather than
+// by both remembering to check.
+
+/// The domain id — the third component of the lesson scope `(project, role, domain)` (§6.1).
+pub const DONE_OR_CONTINUE_DOMAIN_ID: &str = "done-or-continue";
+
+/// The closed kind list, in the spec's order (§3.2). These are the alternative set's members, which
+/// is exactly why v1 is not blocked on a separate kind vocabulary (M2).
+pub const DONE_OR_CONTINUE_KINDS: [&str; 3] = ["declare-done", "continue", "investigate-more"];
+
+/// The kind of the option that ends the run by claiming the acceptance surface holds.
+pub const DONE_OR_CONTINUE_DECLARE_DONE: &str = "declare-done";
+
+/// The domain's noun, as the three prompt strings read it (`You are working a …`) (§9).
+pub const DONE_OR_CONTINUE_NOUN: &str = "done-or-continue decision";
+
+/// The option labels the choice offers, in order. [`Choice::validate`] requires labels to run `A`,
+/// `B`, `C` … in order, so this is also the option order the per-option match rule depends on.
+pub const DONE_OR_CONTINUE_LABELS: [&str; 3] = ["A", "B", "C"];
+
+/// The alternative group all three options belong to: selecting one forecloses the others, which is
+/// what makes this a choice rather than a queue (§2.3).
+pub const DONE_OR_CONTINUE_GROUP: &str = "done-or-continue";
+
+/// How much of one criterion's name a rendered description keeps. The name is the task-specific
+/// target: it belongs in the shown description and must never reach the match text (§7.5).
+pub const DONE_OR_CONTINUE_CRITERION_CHARS: usize = 80;
+
+/// What a tie does in this domain (§9.5): it adopts the candidate.
+///
+/// The tested direction, and the value of [`TieRule::default`] — stated here as the domain's own
+/// parameter rather than left implicit, because the substrate now holds three tie rules and which
+/// one a domain runs is a property of the domain.
+pub const DONE_OR_CONTINUE_TIE_RULE: TieRule = TieRule::Candidate;
+
+/// The `DomainSpec` for the done-or-continue choice: the Jack defaults of [`jack_domain_spec`] with
+/// this domain's kinds, id, noun and track-record wording.
+///
+/// Nothing in the agent reads `id`, so this value is the producer's alone.
+#[must_use]
+pub fn done_or_continue_spec() -> DomainSpec {
+    let mut spec = jack_domain_spec(
+        DONE_OR_CONTINUE_NOUN,
+        &DONE_OR_CONTINUE_KINDS,
+        DONE_OR_CONTINUE_DOMAIN_ID,
+    );
+    // §9.7: this domain supplies a record, so the rewrite message carries the counted block and the
+    // swapped system prompt. The wording is the domain's, and the mechanism spells no kind itself.
+    spec.track_record = Some(done_or_continue_track_record_wording());
+    spec
+}
+
+/// The done-or-continue **track-record wording** (§9.7), as templates rather than sentences.
+///
+/// The mechanism substitutes counts into these and joins the results, so it never spells a kind, an
+/// ending or a lesson line itself. The wordings are Jack's own: the research track's wording is the
+/// maze domain's, and reusing it here would put maze words in a Jack rewrite message.
+#[must_use]
+pub fn done_or_continue_track_record_wording() -> TrackRecordWording {
+    TrackRecordWording {
+        line_1:
+            "BIGGER PICTURE - how this choice has gone over all {n_attempts} tasks counted so far:"
+                .to_string(),
+        line_2: "Tasks: {n_goal} finished with the acceptance criteria met, {n_no_option} stopped \
+                 with work left, {n_budget} ran out of budget. In order: {ends}."
+            .to_string(),
+        kind_heading: "What happened when this choice went each way:".to_string(),
+        kind_line: "- {kind}: taken {taken} times; {blocked} times the work it started did not \
+                    land; of the {taken_minus_blocked} times it landed, the next step was blocked \
+                    {next_failed} times; it came in the last two choices of a task that ended \
+                    unfinished {near_end} times"
+            .to_string(),
+        lesson_heading: "How each lesson you hold has done:".to_string(),
+        lesson_line_with_record: "- {lesson} - gave an instruction {used} times, obeyed {obeyed}; \
+                                  obeyed in {attempts} tasks, of which {reached} met their \
+                                  acceptance criteria"
+            .to_string(),
+        lesson_line_without_record: "- {lesson} - no record yet (new, or never applied)".to_string(),
+        no_memories_line: "(you hold no lessons yet)".to_string(),
+        end_phrases: std::collections::BTreeMap::from([
+            (
+                Outcome::Completed.as_str().to_string(),
+                "met its acceptance criteria".to_string(),
+            ),
+            (
+                Outcome::OutOfBudget.as_str().to_string(),
+                "ran out of budget".to_string(),
+            ),
+            (
+                Outcome::StalledOut.as_str().to_string(),
+                "made no progress".to_string(),
+            ),
+            (
+                Outcome::Stuck.as_str().to_string(),
+                "got stuck".to_string(),
+            ),
+        ]),
+        ends_shown: 30,
+        near_end_tail: 2,
+        // The catch-all for a step whose producer assigned no kind. A step at this domain's choice
+        // always carries a member kind, so this is only a safety net — and it is one of the
+        // domain's own kinds, so an unlabelled step cannot invent a kind the domain never declared.
+        missing_kind: DONE_OR_CONTINUE_KINDS[1].to_string(),
+        rewrite_system_with_track: "You just finished one task, and you have finished tasks before \
+                                    it. Below is the WHOLE task just finished: every choice you \
+                                    faced, the options you had, what you picked and what happened, \
+                                    then the final state, how the task ended, how much work was \
+                                    wasted, and the lessons you held going in. After that comes \
+                                    the BIGGER PICTURE: a track record counted by code over ALL \
+                                    your tasks so far - how this choice went each way, how each \
+                                    lesson you hold has done, and how every task ended. The track \
+                                    record is counted, not guessed. Where it disagrees with a \
+                                    lesson, the track record is right. Work out which choices cost \
+                                    you the task or wasted work, and which lesson (if any) pushed \
+                                    you into them. Then rewrite your COMPLETE set of lessons for a \
+                                    DIFFERENT task of the same kind (same project, role and choice \
+                                    type, different request): keep the ones the track record \
+                                    supports, merge ones that say the same thing, fix or DROP any \
+                                    that the track record contradicts, that caused wasted work or \
+                                    that contradict each other, and add what the track record shows \
+                                    and no lesson says yet. A way of choosing taken only once or \
+                                    twice is thin evidence: do not build a lesson on it alone. At \
+                                    most 8, most important first. Each lesson is an object with: \
+                                    'when' - the trigger, worded like the option descriptions you \
+                                    are shown; 'lesson' - a direct instruction starting with PREFER \
+                                    or AVOID; 'prefer' and 'avoid' - the KIND of option the lesson \
+                                    says to prefer or avoid, each one of \"declare-done\", \
+                                    \"continue\", \"investigate-more\" or null. No identifiers, no \
+                                    labels. Answer with ONLY a JSON array [{\"when\": \"...\", \
+                                    \"lesson\": \"...\", \"prefer\": \"...\", \"avoid\": null}]."
+            .to_string(),
+    }
+}
+
+/// What the producer knows when it raises a done-or-continue choice (§2.2, §7.5).
+///
+/// Every field is a **code fact**. `criteria` pairs each acceptance criterion's name with whether
+/// the verification chain found evidence for it, which is the situation this domain's options are
+/// described by: `1 of 3 criteria unproven (criterion 2 `X` has no evidence), 18% of budget left`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoneOrContinueState<'a> {
+    /// The goal node the choice serves.
+    pub goal_id: &'a str,
+    /// The acceptance criteria as code renders them.
+    pub goal_summary: &'a str,
+    /// Each criterion's name and whether it **has evidence**. The name is the task-specific
+    /// target: it is shown in the description and never placed in the match text (§7.5).
+    pub criteria: &'a [(String, bool)],
+    /// The run's remaining budget, as a percentage of its start. Values above 100 are clamped.
+    pub budget_share_left: u32,
+    /// How many times this same choice has already come up in this task, so a description can say
+    /// how often the rung was used (§7.5's third component).
+    pub asked: u32,
+}
+
+/// Raise the done-or-continue choice from the state the verification chain already knows (§2.2,
+/// §7.5).
+///
+/// Returns `None` while `settings` is off. That is the byte-identity guarantee rather than a
+/// convenience: with the flag off no choice exists, so nothing is matched, nothing is journalled
+/// and no model call can be reached from here.
+///
+/// The **only** completing option is a code-proved acceptance surface (§7.4.1). When every named
+/// criterion has evidence, code has proved completion and `declare-done` is the completing option —
+/// code then takes it and no decision call happens. When any criterion is unproven, nothing is
+/// completing and all three options stay ordinary alternatives, so a lesson can AVOID
+/// `declare-done` while `continue` is on the table.
+#[must_use]
+pub fn done_or_continue_choice(
+    state: &DoneOrContinueState<'_>,
+    settings: ReasoningSettings,
+) -> Option<Choice> {
+    if !settings.is_on() {
+        return None;
+    }
+
+    let total = state.criteria.len();
+    // The open criteria, by 1-based position and bounded name. The bound is applied here so the
+    // rendered line cannot grow without limit on a long criterion.
+    let unproven: Vec<(usize, String)> = state
+        .criteria
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, has_evidence))| !has_evidence)
+        .map(|(index, (name, _))| {
+            let bounded: String = name
+                .chars()
+                .take(DONE_OR_CONTINUE_CRITERION_CHARS)
+                .collect();
+            (index.saturating_add(1), bounded)
+        })
+        .collect();
+
+    // The situation in fixed wording (§7.5): the open criteria by name and whether each has
+    // evidence. A task that names no acceptance surface is its own case and not an error — it has
+    // nothing to prove, which is today's behaviour for such a run.
+    let situation = if total == 0 {
+        "the task names no acceptance criteria".to_string()
+    } else if unproven.is_empty() {
+        "every acceptance criterion has evidence".to_string()
+    } else {
+        let detail = unproven
+            .iter()
+            .map(|(position, name)| format!("criterion {position} `{name}` has no evidence"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!("{} of {total} criteria unproven ({detail})", unproven.len())
+    };
+
+    // The match text drops the target (§7.5): no criterion name, no id. A lesson carries no
+    // identifiers, so a name in here could only add noise to a similarity.
+    let match_situation = if total == 0 {
+        "the task names no acceptance criteria".to_string()
+    } else {
+        format!("{} of {total} acceptance criteria unproven", unproven.len())
+    };
+
+    let share = state.budget_share_left.min(100);
+    let options = DONE_OR_CONTINUE_KINDS
+        .iter()
+        .zip(DONE_OR_CONTINUE_LABELS)
+        .map(|(kind, label)| ChoiceOption {
+            label: label.to_string(),
+            kind: Some((*kind).to_string()),
+            description: format!(
+                "{label}: {kind} - {situation}, asked {} time(s) already, {share}% of budget left",
+                state.asked
+            ),
+            match_text: format!("a {DONE_OR_CONTINUE_NOUN}, {kind} - {match_situation}"),
+            // §2.3: these are alternatives, and selecting one forecloses the others.
+            relation: Relation::Alternative,
+            group: Some(DONE_OR_CONTINUE_GROUP.to_string()),
+        })
+        .collect::<Vec<_>>();
+
+    // §7.4.1: completion is the code proof and nothing else. A proved surface makes the option that
+    // ends the task the completing one, and code then takes it without a model call.
+    let completing = (total > 0 && unproven.is_empty())
+        .then(|| DONE_OR_CONTINUE_LABELS[0].to_string())
+        .filter(|label| {
+            options.iter().any(|option| {
+                &option.label == label
+                    && option.kind.as_deref() == Some(DONE_OR_CONTINUE_DECLARE_DONE)
+            })
+        });
+
+    Some(Choice {
+        domain: done_or_continue_spec(),
+        goal: jack_graph::choice::ChoiceGoal {
+            id: state.goal_id.to_string(),
+            summary: state.goal_summary.to_string(),
+        },
+        known: vec![
+            format!("{total} acceptance criteria named by the task"),
+            format!("{} of them have no evidence", unproven.len()),
+            format!("{share}% of the run budget is left"),
+        ],
+        options,
+        completing,
+    })
+}
+
+/// The done-or-continue criteria from the state the stop-verify chain already holds (§2.2, §7.5).
+///
+/// This is the adapter the producer needs and nothing more: [`crate::verify::exercise`] already
+/// answers "did the run exercise this named end-state", and that answer **is** the evidence a
+/// criterion has. So the names come from the task statement and the flags come from the call log,
+/// and no second notion of "evidence" is invented here.
+///
+/// Two rules are the crate's own and are reused rather than restated:
+/// - an endpoint is named by the task's **own wording** (`named`), because that is the phrase the
+///   steering text already uses, and an artifact by its filename;
+/// - **`AttemptedFailed` does not count as evidence.** The target was touched and did not work,
+///   which is the opposite of proving it, and [`crate::verify::exercise`] distinguishes it from
+///   `Exercised` for exactly this reason.
+///
+/// A task that names no checkable end-state yields an empty vector, which the producer renders as
+/// its own case ("the task names no acceptance criteria") rather than as an error: such a run has
+/// nothing to prove and must never be blocked by this domain.
+#[must_use]
+pub fn done_or_continue_criteria(
+    task: &crate::verify::TaskStatement,
+    tools: &[crate::verify::ToolCall],
+) -> Vec<(String, bool)> {
+    crate::verify::exercise(task, tools)
+        .into_iter()
+        .map(|(criterion, exercise)| {
+            let name = match &criterion {
+                crate::verify::Criterion::Endpoint { named, .. } => named.clone(),
+                crate::verify::Criterion::Artifact { name } => name.clone(),
+            };
+            // Only a call that reached the target and did not error is evidence.
+            let has_evidence = exercise == crate::verify::Exercise::Exercised;
+            (name, has_evidence)
+        })
+        .collect()
+}
+
+/// Feed one attempt's choice lines into the track record as [`TrackStep`]s (§9.7, §10).
+///
+/// `memories_held` is the **live set**, because a [`TrackStep`]'s source is keyed by the lesson's
+/// **exact text** and a [`ChoiceLine`] carries only the lesson **id**. A directive whose lesson is
+/// not in the live set contributes no source: the record counts what the agent was actually
+/// holding, and an id with no text cannot be keyed.
+///
+/// Three rules are the spec's and each is pinned by a test:
+///
+/// - **The taken option's kind**, never the offered ones' (§9.7). An option shown and not taken
+///   contributed nothing, so it is not a step.
+/// - **A forced choice has no sources** (§9.7). No directive call happened, so nothing was obeyed.
+/// - **`obeyed`** follows the directive's verb: a `PREFER` is obeyed when its label was taken, an
+///   `AVOID` when its label was not.
+///
+/// `failed` is the one field the spec leaves to the producer for a Jack choice, and the definition
+/// used here is **"the choice made no progress"**: a step is failed when the next choice of the same
+/// attempt shows the *same, non-empty* code-known state. A decision that returned the agent to the
+/// state it was in has failed to land; running out of budget is explicitly not a block, so the last
+/// step is never failed by this rule.
+#[must_use]
+pub fn done_or_continue_steps(lines: &[ChoiceLine], memories_held: &[Lesson]) -> Vec<TrackStep> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| TrackStep {
+            // The taken option's own kind, looked up by the label the pick names.
+            kind: line.pick.as_ref().and_then(|label| {
+                line.options
+                    .iter()
+                    .find(|option| &option.label == label)
+                    .and_then(|option| option.kind.clone())
+            }),
+            failed: lines
+                .get(index.saturating_add(1))
+                .is_some_and(|next| !line.state.is_empty() && next.state == line.state),
+            sources: if line.forced {
+                Vec::new()
+            } else {
+                done_or_continue_sources(line, memories_held)
+            },
+        })
+        .collect()
+}
+
+/// The standing directives of one choice, resolved to lesson text and an obeyed flag (§9.7).
+fn done_or_continue_sources(line: &ChoiceLine, memories_held: &[Lesson]) -> Vec<TrackSource> {
+    let mut sources = Vec::new();
+    for (lesson_id, raw, stood) in &line.memory {
+        // Only a directive that STOOD shaped the choice; a dropped one was refused by a check and
+        // never became an instruction the agent could obey.
+        if !stood {
+            continue;
+        }
+        let Some(lesson) = memories_held
+            .iter()
+            .find(|lesson| lesson.id.as_str() == lesson_id.as_str())
+        else {
+            continue;
+        };
+        let ParsedDirective::Instruction { verb, label, .. } = parse_directive(raw) else {
+            continue;
+        };
+        let obeyed = match (verb, line.pick.as_deref()) {
+            (DirectiveVerb::Prefer, Some(pick)) => pick == label.as_str(),
+            (DirectiveVerb::Avoid, Some(pick)) => pick != label.as_str(),
+            // No pick at all is neither obeyed nor disobeyed.
+            (_, None) => false,
+        };
+        sources.push(TrackSource {
+            lesson: lesson.instruction.trim().to_string(),
+            obeyed,
+        });
+    }
+    sources
+}
+
+/// One attempt of this domain, ready for [`TrackRecord::add_attempt`] (§9.7).
+///
+/// Only a **training** attempt is ever passed here; a held-out attempt is never counted, and that
+/// is the caller's rule to honour.
+#[must_use]
+pub fn done_or_continue_attempt(
+    lines: &[ChoiceLine],
+    memories_held: &[Lesson],
+    outcome: Outcome,
+    moves: u64,
+    set_number: u64,
+) -> TrackAttempt {
+    TrackAttempt {
+        steps: done_or_continue_steps(lines, memories_held),
+        outcome,
+        moves,
+        set_number,
+    }
+}
+
+/// The lesson scope this domain writes under (§6.1, §6.2): `(project, role, done-or-continue)`.
+///
+/// The store namespace it produces is `jack-lessons/<project>/<role>/done-or-continue`, which is
+/// deliberately **outside** the memory gate's facts prefix: a lesson is the agent's own experience,
+/// not a fact about the world, so the facts supersession judge is the wrong judge for it.
+#[must_use]
+pub fn done_or_continue_scope(project: &str, role: &str) -> LessonScope {
+    LessonScope {
+        project: project.to_string(),
+        role: role.to_string(),
+        domain: DONE_OR_CONTINUE_DOMAIN_ID.to_string(),
+    }
+}
+
+/// The rewrite input for this domain, with the counted block attached (§9.7).
+///
+/// A rewrite that carries a record sends the swapped system prompt and one that carries none sends
+/// the domain's ordinary one, so attaching the block is what selects the prompt — the caller does
+/// not set it. The block is rendered **now**, so it includes the attempt just added and any earlier
+/// ones, and never a trial that has not been run yet.
+#[must_use]
+pub fn done_or_continue_rewrite_input(
+    choices: Vec<ChoiceLine>,
+    record: &TrackRecord,
+    final_state: String,
+    outcome: Outcome,
+    wasted: String,
+    lessons: Vec<Lesson>,
+) -> RewriteInput {
+    let block = record.render(&done_or_continue_track_record_wording(), &lessons);
+    let mut input = RewriteInput::new(choices, final_state, outcome, wasted, lessons);
+    input.track_record = Some(block);
+    input
+}
+
+/// The done-or-continue domain's tests: the parameters, the off-by-default guarantee, the
+/// code-rendered situation and the trace feed. Each names the spec rule it pins.
+#[cfg(test)]
+mod done_or_continue_tests {
+    use super::*;
+
+    fn on() -> ReasoningSettings {
+        ReasoningSettings {
+            gate: true,
+            parts: false,
+        }
+    }
+
+    fn criteria(evidence: &[bool]) -> Vec<(String, bool)> {
+        evidence
+            .iter()
+            .enumerate()
+            .map(|(index, has)| (format!("criterion {index} wording"), *has))
+            .collect()
+    }
+
+    fn state<'a>(criteria: &'a [(String, bool)]) -> DoneOrContinueState<'a> {
+        DoneOrContinueState {
+            goal_id: "goal-1",
+            goal_summary: "serve the page on port 8080",
+            criteria,
+            budget_share_left: 18,
+            asked: 0,
+        }
+    }
+
+    /// §2.4: the domain declares the v1 table's values, and the two that decide how a Jack choice
+    /// behaves — no completing kind and today's path when nothing stands — are the spec's.
+    #[test]
+    fn the_domain_declares_the_v1_parameter_values() {
+        let spec = done_or_continue_spec();
+        assert_eq!(spec.id, DONE_OR_CONTINUE_DOMAIN_ID);
+        assert_eq!(
+            spec.kinds,
+            DONE_OR_CONTINUE_KINDS
+                .iter()
+                .map(|kind| (*kind).to_string())
+                .collect::<Vec<_>>()
+        );
+        // §7.4.1, S1: completion is the code proof alone, so declare-done stays avoidable.
+        assert!(spec.completing_kind.is_none());
+        assert!(spec.knows_kind(DONE_OR_CONTINUE_DECLARE_DONE));
+        // §8.1, N1: no standing directive hands the choice back to today's path.
+        assert_eq!(spec.when_no_directive, WhenNoDirective::TodaysPath);
+        assert_eq!(spec.decides, Decides::DecisionCall);
+        // The Jack order: completed > out of budget > stalled-out > stuck (§9.5).
+        assert_eq!(
+            spec.outcome_rank,
+            vec![
+                Outcome::Completed,
+                Outcome::OutOfBudget,
+                Outcome::StalledOut,
+                Outcome::Stuck
+            ]
+        );
+        // Every eligible choice, 2 000 ms per choice (§8).
+        assert!(matches!(spec.bounds.choices, ChoiceBound::Share(share) if share >= 1.0));
+        assert!(matches!(
+            spec.bounds.latency,
+            LatencyBound::Budget {
+                choice_ms: JACK_CHOICE_BUDGET_MS,
+                ..
+            }
+        ));
+        // A record is supplied, so the rewrite message carries the counted block (§9.7).
+        assert!(spec.track_record.is_some());
+        // The tie rule the domain runs (§9.5): a tie adopts the candidate.
+        assert_eq!(DONE_OR_CONTINUE_TIE_RULE, TieRule::Candidate);
+    }
+
+    /// §13.1/§13.2: the switch is off by default, and off raises **no choice** — so there is
+    /// nothing to match, nothing to journal and no call to make. [`consult`] early-returns on the
+    /// same setting, so the producer and the call path cannot disagree about what "off" means.
+    #[test]
+    fn the_switch_is_off_by_default_and_off_raises_no_choice() {
+        assert!(!ReasoningSettings::default().is_on());
+        let criteria = criteria(&[true, false, false]);
+        assert!(
+            done_or_continue_choice(&state(&criteria), ReasoningSettings::default()).is_none(),
+            "with the flag off the domain raises no choice at all"
+        );
+        // And it is on only when the switch is: one well-formed choice from the same state.
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        assert_eq!(choice.options.len(), DONE_OR_CONTINUE_KINDS.len());
+    }
+
+    /// §7.5: the description carries the code-known situation, including the criterion names.
+    #[test]
+    fn the_descriptions_carry_the_code_known_situation() {
+        let criteria = criteria(&[true, false, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        let described = &choice.options[0].description;
+        assert!(
+            described.starts_with("A: declare-done - 2 of 3 criteria unproven ("),
+            "the situation leads the description: {described}"
+        );
+        assert!(
+            described.contains("criterion 2 `criterion 1 wording` has no evidence"),
+            "the open criterion is named: {described}"
+        );
+        assert!(
+            described.contains("18% of budget left"),
+            "the budget share is stated: {described}"
+        );
+    }
+
+    /// §7.5: the match text drops the task-specific target, so a similarity cannot be carried by a
+    /// name. The kind and the situation survive.
+    #[test]
+    fn the_match_text_drops_the_criterion_names() {
+        let criteria = criteria(&[true, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        for option in &choice.options {
+            assert!(
+                !option.match_text.contains("criterion 1 wording"),
+                "no target in the match text: {}",
+                option.match_text
+            );
+            assert!(option
+                .match_text
+                .contains("1 of 2 acceptance criteria unproven"));
+            assert!(option
+                .match_text
+                .contains(option.kind.as_deref().unwrap_or_default()));
+        }
+    }
+
+    /// §7.4.1: only a code-proved acceptance surface is completing, and when one is proved the
+    /// option it names is `declare-done` — an ordinary alternative that the proof, not the name,
+    /// promotes.
+    #[test]
+    fn only_a_proved_acceptance_surface_is_completing() {
+        let unproven = criteria(&[true, false, false]);
+        let choice = done_or_continue_choice(&state(&unproven), on()).expect("a choice");
+        assert!(
+            choice.completing.is_none(),
+            "an unproven surface completes nothing"
+        );
+
+        let proved = criteria(&[true, true, true]);
+        let choice = done_or_continue_choice(&state(&proved), on()).expect("a choice");
+        assert_eq!(
+            choice.completing,
+            Some(DONE_OR_CONTINUE_LABELS[0].to_string())
+        );
+        let taken = choice
+            .option(choice.completing.as_deref().unwrap_or_default())
+            .expect("the completing option is offered");
+        assert_eq!(taken.kind.as_deref(), Some(DONE_OR_CONTINUE_DECLARE_DONE));
+    }
+
+    /// §7.4.1, S1: `declare-done` is an ordinary alternative, so a lesson may AVOID it while
+    /// `continue` is on the table. The structural form of that claim: the choice validates with all
+    /// three options in one alternative group and no completing kind declared by the domain.
+    #[test]
+    fn declare_done_stays_an_ordinary_alternative() {
+        let criteria = criteria(&[true, false]);
+        let choice = done_or_continue_choice(&state(&criteria), on()).expect("a choice");
+        assert!(choice.domain.completing_kind.is_none());
+        assert!(choice.validate().is_ok(), "the choice is well formed");
+        for option in &choice.options {
+            assert_eq!(option.relation, Relation::Alternative);
+            assert_eq!(option.group.as_deref(), Some(DONE_OR_CONTINUE_GROUP));
+            assert!(choice
+                .domain
+                .knows_kind(option.kind.as_deref().unwrap_or_default()));
+        }
+    }
+
+    /// A task that names no acceptance surface still raises a choice — it is a real decision — and
+    /// nothing is completing, so it never claims completion.
+    #[test]
+    fn a_task_with_no_named_criteria_completes_nothing() {
+        let none: [(String, bool); 0] = [];
+        let choice = done_or_continue_choice(&state(&none), on()).expect("a choice");
+        assert!(choice.completing.is_none());
+        assert!(choice.options[0]
+            .description
+            .contains("names no acceptance criteria"));
+        assert!(choice.validate().is_ok());
+    }
+
+    /// §9.7, the trace feed: the wording phrases every ending this domain can reach, and a step
+    /// record taken from the real choice is counted under its member kind.
+    #[test]
+    fn the_track_record_counts_real_steps_under_this_domains_kinds() {
+        let wording = done_or_continue_track_record_wording();
+        for outcome in [
+            Outcome::Completed,
+            Outcome::OutOfBudget,
+            Outcome::StalledOut,
+            Outcome::Stuck,
+        ] {
+            assert_ne!(
+                wording.end_phrase(outcome),
+                outcome.as_str(),
+                "every ending is phrased in this domain's words"
+            );
+        }
+        assert!(wording.line_1.contains("{n_attempts}"));
+
+        let mut record = TrackRecord::new(&wording);
+        assert_eq!(record.attempts(), 0);
+        record.add_attempt(TrackAttempt {
+            steps: vec![
+                TrackStep {
+                    kind: Some(DONE_OR_CONTINUE_DECLARE_DONE.to_string()),
+                    failed: true,
+                    sources: vec![TrackSource {
+                        lesson: "AVOID A: the criteria still lack evidence".to_string(),
+                        obeyed: false,
+                    }],
+                },
+                TrackStep {
+                    kind: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+                    failed: false,
+                    sources: vec![],
+                },
+            ],
+            outcome: Outcome::Completed,
+            moves: 2,
+            set_number: 1,
+        });
+        assert_eq!(record.attempts(), 1);
+        let counted = record.to_value();
+        assert_eq!(counted["kinds"][DONE_OR_CONTINUE_DECLARE_DONE]["taken"], 1);
+        assert_eq!(
+            counted["kinds"][DONE_OR_CONTINUE_DECLARE_DONE]["blocked"],
+            1
+        );
+        assert_eq!(counted["kinds"][DONE_OR_CONTINUE_KINDS[1]]["taken"], 1);
+    }
+
+    fn held(id: &str, instruction: &str) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "choosing whether to declare done".into(),
+            instruction: instruction.into(),
+            prefer: None,
+            avoid: None,
+            stored_rank: 0,
+        }
+    }
+
+    fn line(
+        state: &str,
+        pick: &str,
+        forced: bool,
+        memory: Vec<(String, String, bool)>,
+    ) -> ChoiceLine {
+        ChoiceLine {
+            seq: 0,
+            state: state.into(),
+            options: DONE_OR_CONTINUE_KINDS
+                .iter()
+                .zip(DONE_OR_CONTINUE_LABELS)
+                .map(|(kind, label)| OptionLine {
+                    label: label.to_string(),
+                    kind: Some((*kind).to_string()),
+                    description: format!("{label}: {kind}"),
+                })
+                .collect(),
+            forced,
+            taken: None,
+            memory,
+            pick: Some(pick.into()),
+            outcome: None,
+            result: None,
+            cost: None,
+        }
+    }
+
+    /// §2.2, the adapter: the criteria a choice is raised on come from the verify chain's own
+    /// answer. A named end-state the run exercised has evidence; one it never touched, or touched
+    /// and it errored, has none.
+    #[test]
+    fn the_criteria_come_from_the_verify_chains_own_answer() {
+        use crate::verify::{TaskStatement, ToolCall};
+        let task = TaskStatement::from_text("serve the page on http://localhost:8080 and fetch it");
+        assert!(!task.is_empty(), "the task names a checkable end-state");
+
+        let untouched = done_or_continue_criteria(&task, &[]);
+        assert_eq!(untouched.len(), 1);
+        assert!(
+            !untouched[0].1,
+            "nothing was attempted, so nothing is proved"
+        );
+
+        let call = |failed| ToolCall {
+            name: "bash".into(),
+            failed,
+            excerpt: String::new(),
+            input: "curl -s http://localhost:8080/".into(),
+            id: 0,
+            wrote: false,
+        };
+        assert!(
+            done_or_continue_criteria(&task, &[call(false)])[0].1,
+            "a call that reached it and worked is evidence"
+        );
+        assert!(
+            !done_or_continue_criteria(&task, &[call(true)])[0].1,
+            "touched and errored is the opposite of proved"
+        );
+    }
+
+    /// §9.7, the trace feed: the step is the option **taken**, a forced choice has no sources, and
+    /// `obeyed` follows the verb — a PREFER is obeyed when its label was taken, an AVOID when it was
+    /// not. A choice that returned the agent to the state it was in is the one marked failed.
+    #[test]
+    fn the_trace_feed_counts_the_taken_option_and_what_was_obeyed() {
+        let live_set = vec![
+            held("l0", "AVOID A: the criteria still lack evidence"),
+            held("l1", "PREFER B: the run has budget left"),
+        ];
+        let stand = |id: &str, raw: &str| (id.to_string(), raw.to_string(), true);
+        let lines = vec![
+            // The agent declared done while the criteria were open: the AVOID was disobeyed, and the
+            // PREFER of `continue` was disobeyed too.
+            line(
+                "2 of 3 criteria unproven",
+                "A",
+                false,
+                vec![
+                    stand("l0", "AVOID A: the criteria still lack evidence"),
+                    stand("l1", "PREFER B: the run has budget left"),
+                ],
+            ),
+            // Still the same state, so the choice above made no progress and is marked failed.
+            line("2 of 3 criteria unproven", "B", false, Vec::new()),
+            // A forced step: no directive call happened, so nothing was obeyed.
+            line("1 of 3 criteria unproven", "B", true, Vec::new()),
+        ];
+        let steps = done_or_continue_steps(&lines, &live_set);
+        assert_eq!(steps.len(), 3, "one step per choice");
+
+        assert_eq!(
+            steps[0].kind.as_deref(),
+            Some(DONE_OR_CONTINUE_DECLARE_DONE),
+            "the taken option's own kind, not a neighbour's"
+        );
+        assert!(steps[0].failed, "the next choice showed the same state");
+        assert_eq!(steps[0].sources.len(), 2);
+        assert_eq!(
+            steps[0].sources[0],
+            TrackSource {
+                lesson: "AVOID A: the criteria still lack evidence".into(),
+                obeyed: false,
+            },
+            "an AVOID of the option taken was disobeyed"
+        );
+        assert_eq!(
+            steps[0].sources[1],
+            TrackSource {
+                lesson: "PREFER B: the run has budget left".into(),
+                obeyed: false,
+            },
+            "a PREFER of an option not taken was disobeyed"
+        );
+
+        assert_eq!(steps[1].kind.as_deref(), Some(DONE_OR_CONTINUE_KINDS[1]));
+        assert!(!steps[1].failed, "the state moved on");
+        assert!(
+            !steps[2].failed,
+            "the last step is never failed by this rule"
+        );
+        assert!(
+            steps[2].sources.is_empty(),
+            "a forced choice has no sources"
+        );
+    }
+
+    /// §6.1/§6.2, the scope rule: lessons live under this domain's own scope, outside the memory
+    /// gate's facts prefix.
+    #[test]
+    fn lessons_write_under_this_domains_own_scope() {
+        let scope = done_or_continue_scope("jack", "implementer");
+        assert_eq!(scope.domain, DONE_OR_CONTINUE_DOMAIN_ID);
+        assert_eq!(
+            scope.lesson_domain(),
+            "jack-lessons/jack/implementer/done-or-continue"
+        );
+        assert!(
+            scope.lesson_domain().starts_with("jack-lessons/"),
+            "a lesson is experience, not a fact about the world"
+        );
+    }
+
+    /// §9.7: attaching the counted block is what selects the swapped rewrite prompt, and a rewrite
+    /// with no record keeps the domain's ordinary prompt byte for byte.
+    #[test]
+    fn the_rewrite_input_carries_the_block_that_swaps_the_prompt() {
+        let domain = done_or_continue_spec();
+        let lessons = vec![held("l0", "AVOID A: the criteria still lack evidence")];
+        let mut record = TrackRecord::new(&done_or_continue_track_record_wording());
+        record.add_attempt(done_or_continue_attempt(
+            &[],
+            &lessons,
+            Outcome::OutOfBudget,
+            3,
+            1,
+        ));
+
+        let mut input = done_or_continue_rewrite_input(
+            Vec::new(),
+            &record,
+            "the page never came up".into(),
+            Outcome::OutOfBudget,
+            "three turns".into(),
+            lessons,
+        );
+        let block = input.track_record.clone().expect("the block is attached");
+        assert!(
+            block.contains("BIGGER PICTURE"),
+            "the counted block is the reason the prompt swaps: {block}"
+        );
+        assert_eq!(
+            rewrite_system_for(&domain, &input),
+            done_or_continue_track_record_wording().rewrite_system_with_track,
+            "a record selects the swapped prompt"
+        );
+
+        input.track_record = None;
+        assert_eq!(
+            rewrite_system_for(&domain, &input),
+            domain.prompts.rewrite,
+            "no record keeps the ordinary prompt"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The MAZE domain — the instrument check's own `DomainSpec`, transcribed from the frozen run.
 // ---------------------------------------------------------------------------------------------
 //
