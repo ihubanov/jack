@@ -154,6 +154,8 @@ mod tests {
             usage: RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
             },
         });
 

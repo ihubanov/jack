@@ -168,13 +168,23 @@ fn encode_request_with_knobs(
     }
     body.insert(TOKEN_CEILING_FIELD.into(), json!(request.max_tokens));
     body.insert("stream".into(), json!(request.stream));
-    // #598: NO `stream_options` here. An earlier revision of this change sent
-    // `stream_options: {"include_usage": true}` on the guess that a streamed response needs to be
-    // asked for its counts. That is not what this wire does: all four streamed captures report
-    // their counts unprompted in `timings`, and no capture carries `stream_options`, so sending it
-    // would be inventing a request field against the observation this adapter exists to reproduce
-    // — and a server that rejects unknown fields would fail the turn outright. The counts are
-    // read from `timings` below.
+    // #657: ask a STREAMED reply to report its usage, because on the benchmark gateway it does not
+    // otherwise. #598 removed this field on the evidence of four llama.cpp captures, where the
+    // counts ride a `timings` object unprompted. Measured 2026-11-22 against the actual trial
+    // endpoint (vLLM 0.32.0, `system_fingerprint: vllm-0.32.0-tp2-*`, the server every
+    // Terminal-Bench trial uses): a streamed reply carries NO `usage` and NO `timings` at all, and
+    // only `stream_options: {"include_usage": true}` makes it emit a final chunk with an EMPTY
+    // `choices` array and `usage: {prompt_tokens, completion_tokens, ...}`. That is why every
+    // benchmark trial recorded zero tokens: the decoder was correct and the request never asked.
+    //
+    // The field is sent only when streaming. A non-streaming reply already carries `usage`, so the
+    // single-body path stays byte-identical, and both server families are served: vLLM reports on
+    // request, and llama.cpp's `timings` arm below still reads servers that add it unprompted.
+    // `stream_options` is part of the OpenAI Chat Completions schema, so it is not an invented
+    // field even though #598's captures did not happen to include it.
+    if request.stream {
+        body.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
     // #206/#208: logprobs are first-class — the judge's single-token call sets both.
     if request.logprobs {
         body.insert("logprobs".into(), json!(true));
@@ -734,16 +744,34 @@ impl<R: BufRead> OpenAiDecoder<R> {
             }
         }
 
-        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+        // #657: a count must be OBSERVED, never defaulted. `unwrap_or(0)` on a missing key made
+        // "the provider did not say" indistinguishable from "the provider said zero", which is
+        // exactly how a run that spent 200k tokens came to report none. Both keys present is the
+        // condition for a `Usage` event; an incomplete object yields `None` and FALLS THROUGH to
+        // the `timings` arm below, so a server that spells its counts the other way is still read.
+        //
+        // When a server states BOTH (`usage-requested-both.response.http`: llama.cpp, sent the
+        // option, answers with `usage` and `timings`), `usage` wins. It is the schema's own field,
+        // it is the same figure on both captures, and it carries the reasoning breakdown that
+        // `timings` cannot express. The arms are exclusive, so a dual-reporting server is counted
+        // once, never twice — the direction that would inflate a trial's cost.
+        let reported = || {
+            let usage = value.get("usage").filter(|u| !u.is_null())?;
+            let prompt = usage["prompt_tokens"].as_u64()?;
+            let completion = usage["completion_tokens"].as_u64()?;
+            // #599: OpenAI's shape DOES break completion tokens down, so a reasoning model's
+            // spend is countable rather than inferred. Absent on non-reasoning wires, where
+            // there is genuinely nothing to report.
+            let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            Some((prompt, completion, reasoning))
+        };
+        if let Some((prompt, completion, reasoning)) = reported() {
             self.pending.push_back(Ok(Event::Usage {
-                input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
-                output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
-                // #599: OpenAI's shape DOES break completion tokens down, so a reasoning model's
-                // spend is countable rather than inferred. Absent on non-reasoning wires, where
-                // there is genuinely nothing to report.
-                reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
-                    .as_u64()
-                    .unwrap_or(0) as u32,
+                input_tokens: u32::try_from(prompt).unwrap_or(u32::MAX),
+                output_tokens: u32::try_from(completion).unwrap_or(u32::MAX),
+                reasoning_tokens: u32::try_from(reasoning).unwrap_or(u32::MAX),
             }));
         } else if let Some(timings) = value.get(TIMINGS_FIELD).filter(|t| !t.is_null()) {
             // #598: a STREAMED response on this wire carries no `usage` object at all — its counts
@@ -1008,6 +1036,25 @@ mod tests {
         asm.finish()
     }
 
+    /// #657: every `Usage` frame a fixture decodes to, in order.
+    ///
+    /// [`assemble`] collapses a whole stream into ONE optional total, so it cannot show whether a
+    /// server that states its counts twice was counted once or twice. This keeps them separate.
+    fn usage_events(fixture: &str) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for frame in OpenAiDecoder::new(Cursor::new(body_of(fixture).into_bytes())) {
+            if let Ok(Event::Usage {
+                input_tokens,
+                output_tokens,
+                ..
+            }) = frame
+            {
+                out.push((input_tokens, output_tokens));
+            }
+        }
+        out
+    }
+
     #[test]
     fn plain_stream_replays_to_a_text_block() {
         let Some(plain_stream) = read_fixture("provider/openai/plain-stream.response.http") else {
@@ -1115,6 +1162,41 @@ mod tests {
             Some((36, 2)),
             "a streamed turn must report its `timings` counts; zero is the #598 defect"
         );
+    }
+
+    #[test]
+    fn a_requested_stream_counts_from_the_usage_chunk() {
+        let Some(fixture) = read_fixture("provider/openai/usage-requested.response.http") else {
+            return;
+        };
+        // The capture's final chunk carries an EMPTY `choices` array and the counts: 37 prompt,
+        // 15 completion. That frame is still a measurement and must be read, not skipped.
+        assert_eq!(usage_events(&fixture), vec![(37, 15)]);
+    }
+
+    #[test]
+    fn an_unrequested_stream_reports_nothing_rather_than_zero() {
+        let Some(fixture) = read_fixture("provider/openai/usage-unrequested.response.http") else {
+            return;
+        };
+        // Same server, same streamed request WITHOUT the usage option: no `usage`, no `timings`.
+        // So there is NO measurement — not a measurement of zero. The empty vector is the
+        // difference, and it is why the caller must count this call as unreported.
+        assert!(usage_events(&fixture).is_empty());
+        assert_eq!(assemble(&fixture).usage, None);
+    }
+
+    #[test]
+    fn a_stream_stating_both_usage_and_timings_is_counted_once() {
+        let Some(fixture) = read_fixture("provider/openai/usage-requested-both.response.http")
+        else {
+            return;
+        };
+        // A llama.cpp server that ACCEPTS the option says the counts TWICE on the final chunk:
+        // `usage` (17/16) and `timings` (prompt_n+1, predicted_n 16), agreeing here. Exactly one
+        // frame must come out — `usage` wins, and the `timings` arm is an `else if`, so a server
+        // reporting both cannot be billed twice for one call.
+        assert_eq!(usage_events(&fixture), vec![(17, 16)]);
     }
 
     #[test]
@@ -1589,6 +1671,39 @@ mod tests {
             body.get(TOKEN_CEILING_FIELD).is_some(),
             "the capture no longer uses `{TOKEN_CEILING_FIELD}`; update the adapter"
         );
+    }
+
+    #[test]
+    fn a_streamed_request_asks_for_usage() {
+        // #657: without this option the benchmark gateway reports nothing on a streamed reply,
+        // which is how every trial recorded zero tokens. The paired captures in
+        // `usage-requested.request.json` show the exact body this produces.
+        let streamed = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+            output_format: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &streamed).unwrap().body)
+                .unwrap();
+        assert_eq!(body["stream_options"]["include_usage"], true);
+
+        // A non-streaming body already carries `usage`, so it must stay byte-identical.
+        let whole = Request {
+            stream: false,
+            ..streamed
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &whole).unwrap().body)
+                .unwrap();
+        assert!(body.get("stream_options").is_none());
     }
 
     #[test]

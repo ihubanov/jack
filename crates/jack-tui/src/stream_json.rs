@@ -374,10 +374,12 @@ struct CacheCreation {
 
 #[derive(Debug, Clone, Serialize)]
 struct ResultUsage {
-    input_tokens: u64,
-    cache_creation_input_tokens: u64,
-    cache_read_input_tokens: u64,
-    output_tokens: u64,
+    /// #657: `null` when the run reported no usage — the **unreported sentinel**. A number is a
+    /// measurement, `null` is the absence of one, and the two must never collapse into `0`.
+    input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
     server_tool_use: ServerToolUse,
     service_tier: String,
     cache_creation: CacheCreation,
@@ -529,10 +531,14 @@ impl ResultEvent {
             session_id: session_id.into(),
             total_cost_usd: None,
             usage: ResultUsage {
-                input_tokens: usage.input_tokens,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                output_tokens: usage.output_tokens,
+                // #657: a run where NO call measured anything reports `null` for every count. The
+                // keys stay present so a consumer's key set is unchanged, and the value says which
+                // of the two things happened. A PARTIAL total is emitted as numbers on purpose:
+                // it is a real under-report, and `null` would discard the counts that were seen.
+                input_tokens: usage.measured().then_some(usage.input_tokens),
+                cache_creation_input_tokens: usage.measured().then_some(0),
+                cache_read_input_tokens: usage.measured().then_some(0),
+                output_tokens: usage.measured().then_some(usage.output_tokens),
                 server_tool_use: ServerToolUse {
                     web_search_requests: 0,
                     web_fetch_requests: 0,
@@ -740,6 +746,8 @@ mod tests {
             crate::RunUsage {
                 input_tokens: 10,
                 output_tokens: 2,
+                calls: 1,
+                unreported_calls: 0,
             },
             "u",
         );
@@ -757,6 +765,32 @@ mod tests {
         // M1 gaps: no pricing surface → null cost, omitted modelUsage (not fabricated 0).
         assert_eq!(v["total_cost_usd"], serde_json::Value::Null);
         assert!(v.get("modelUsage").is_none(), "modelUsage omitted in M1");
+    }
+
+    /// #657: a run that measured NOTHING says so with `null`, not `0`. Zero is a count; null is
+    /// the absence of one, and the two must stay distinguishable in the frame a benchmark reads.
+    #[test]
+    fn an_unmeasured_run_reports_null_not_zero() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            42,
+            crate::RunUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                calls: 1,
+                unreported_calls: 1,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        // The KEYS stay present, so a consumer's key set is unchanged; only the value says which
+        // of the two things happened.
+        assert!(v["usage"].get("input_tokens").is_some());
+        assert_eq!(v["usage"]["input_tokens"], serde_json::Value::Null);
+        assert_eq!(v["usage"]["output_tokens"], serde_json::Value::Null);
     }
 
     /// #612: one planner inference is one frame, carrying the trigger and both frontier counts —
@@ -818,6 +852,8 @@ mod tests {
             crate::RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
             },
             "u",
         )
@@ -840,6 +876,8 @@ mod tests {
             crate::RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
             },
             "u",
         )
@@ -863,6 +901,8 @@ mod tests {
             crate::RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
             },
             "u",
         );

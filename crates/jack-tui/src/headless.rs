@@ -441,6 +441,8 @@ mod tests {
             usage: crate::RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
+                calls: 1,
+                unreported_calls: 0,
             },
         })
         .await;
@@ -615,6 +617,8 @@ mod tests {
             usage: crate::RunUsage {
                 input_tokens: 10,
                 output_tokens: 2,
+                calls: 1,
+                unreported_calls: 0,
             },
         })
         .await;

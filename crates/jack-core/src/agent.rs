@@ -1374,11 +1374,21 @@ pub struct UsageTotals {
     pub input_tokens: u64,
     /// Completion tokens summed across the run's model calls.
     pub output_tokens: u64,
+    /// #657: how many model calls this run made. Every one of them is billed.
+    pub calls: u32,
+    /// #657: how many of those calls reported **no** count.
+    ///
+    /// Non-zero means the two sums above are an UNDER-report, not the run's cost, and the
+    /// difference must stay visible rather than being folded into the totals. A boolean was not
+    /// enough: "did anything report?" cannot distinguish a complete measurement from a run where
+    /// the first round reported and the tenth did not.
+    pub unreported_calls: u32,
 }
 
 impl UsageTotals {
     /// Add one model call's reported usage, saturating so a pathological provider cannot wrap.
     pub fn add(&mut self, usage: jack_provider::Usage) {
+        self.calls = self.calls.saturating_add(1);
         self.input_tokens = self
             .input_tokens
             .saturating_add(u64::from(usage.input_tokens));
@@ -1387,12 +1397,45 @@ impl UsageTotals {
             .saturating_add(u64::from(usage.output_tokens));
     }
 
+    /// Record a model call that returned no count at all.
+    ///
+    /// The call still happened and is still billed, so it is counted; the totals are left alone
+    /// because there is no number to add, and inventing zero would launder the absence into a
+    /// measurement.
+    pub fn note_unreported(&mut self) {
+        self.calls = self.calls.saturating_add(1);
+        self.unreported_calls = self.unreported_calls.saturating_add(1);
+    }
+
+    /// Whether this total is a **complete** measurement: at least one call ran and every call
+    /// reported. This — not "anything reported" — is what makes a count trustworthy as the run's
+    /// cost.
+    #[must_use]
+    pub fn reported(&self) -> bool {
+        self.calls > 0 && self.unreported_calls == 0
+    }
+
+    /// Whether the numbers are **worth emitting at all**: at least one call reported a count.
+    ///
+    /// A partial total is a real under-report, so it is emitted as numbers; `unreported_calls`
+    /// is what says it is incomplete. With no call reporting, there is no number and the frame
+    /// emits `null` rather than `0`.
+    #[must_use]
+    pub fn measured(&self) -> bool {
+        self.calls > self.unreported_calls
+    }
+
     /// Sum two already-accumulated totals (a multi-pass child run: #598).
+    ///
+    /// #657: the counts ADD, so a pass that measured nothing cannot disappear from a parent's
+    /// view of how complete its total is.
     #[must_use]
     pub fn plus(self, other: Self) -> Self {
         Self {
             input_tokens: self.input_tokens.saturating_add(other.input_tokens),
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            calls: self.calls.saturating_add(other.calls),
+            unreported_calls: self.unreported_calls.saturating_add(other.unreported_calls),
         }
     }
 }
@@ -3859,8 +3902,13 @@ impl Agent {
             // #598: this model call is COMPLETE, so whatever the provider reported for it is owed
             // to the run total — accumulated before the cancel check below, because a call that
             // returned has been billed whether or not the turn continues.
-            if let Some(reported) = turn.usage {
-                usage.add(reported);
+            //
+            // #657: a call that reported NOTHING is still counted as a call, and as an
+            // unreported one. Skipping it silently was how a run of ten calls could report one
+            // round's tokens as if it were the total.
+            match turn.usage {
+                Some(reported) => usage.add(reported),
+                None => usage.note_unreported(),
             }
             // #480 / #435: a cancel that arrived while the request was in flight is honoured
             // BEFORE the response is acted on. The live transport's send/read can block the loop
@@ -3905,9 +3953,12 @@ impl Agent {
                 };
                 // #598: the recovery is a SECOND real request, so its usage adds to the run
                 // total alongside the abandoned streamed call's — a benchmark is billed for both.
+                // #657: and if it reported nothing, it still counts as a call that measured
+                // nothing, for the same reason as the primary arm above.
                 let recovered = recovered?;
-                if let Some(reported) = recovered.usage {
-                    usage.add(reported);
+                match recovered.usage {
+                    Some(reported) => usage.add(reported),
+                    None => usage.note_unreported(),
                 }
                 turn = recovered;
                 // Same post-call check as the primary arm: a cancel during the recovery request is
@@ -13645,6 +13696,8 @@ mod tests {
             UsageTotals {
                 input_tokens: 300,
                 output_tokens: 14,
+                calls: 2,
+                unreported_calls: 0,
             },
             "the run total is the sum over BOTH rounds (100+200 in, 10+4 out) — a last-wins \
              accumulator would report 200/4, and the pre-#598 literal would report 0/0"
@@ -13655,6 +13708,9 @@ mod tests {
     /// #598: a run whose provider reports NO usage reports zero, not a guess. The honest answer
     /// to "how many tokens" when nothing was seen is the absence of a count; the loop must not
     /// derive one from the transcript's size or from a partial round.
+    ///
+    /// #657: and it still says the call HAPPENED. The zero totals must not read as "this run made
+    /// no requests"; `unreported_calls` is what distinguishes an unmeasured run from an idle one.
     #[tokio::test]
     async fn a_run_with_no_reported_usage_reports_zero() {
         let provider =
@@ -13663,8 +13719,93 @@ mod tests {
         let result = agent.run(vec![]).await.expect("stub turn runs");
         assert_eq!(
             result.usage,
-            UsageTotals::default(),
+            UsageTotals {
+                input_tokens: 0,
+                output_tokens: 0,
+                calls: 1,
+                unreported_calls: 1,
+            },
             "no provider-reported count must not become an invented one"
+        );
+        assert!(
+            !result.usage.reported(),
+            "a run where the call did not report is not a complete measurement"
+        );
+        assert!(
+            !result.usage.measured(),
+            "with no call reporting there is no number to emit at all"
+        );
+    }
+
+    /// #657: the case a boolean `reported` could not express — the FIRST call measures, a LATER
+    /// one does not. The total must not turn `reported` true, and it must expose the gap rather
+    /// than quietly presenting a partial sum as the run's cost.
+    #[tokio::test]
+    async fn a_run_that_stops_reporting_mid_way_is_partial_not_reported() {
+        // Round 1 reports and asks for a tool, so the turn MUST continue into a second call;
+        // round 2 answers with no counts at all. A single script with two stops would be one call.
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call-1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::Usage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    reasoning_tokens: 0,
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "read the file".into(),
+                    }],
+                    is_meta: false,
+                }],
+                None,
+            )
+            .await
+            .expect("the two-round turn runs");
+        assert_eq!(
+            result.turns, 2,
+            "the fixture must really be two provider calls, or the gap is untested"
+        );
+        assert_eq!(
+            result.usage,
+            UsageTotals {
+                input_tokens: 100,
+                output_tokens: 10,
+                calls: 2,
+                unreported_calls: 1,
+            },
+            "the measured round still counts, and the silent one is named"
+        );
+        assert!(
+            !result.usage.reported(),
+            "one call did not report, so the total is NOT a complete measurement"
+        );
+        assert!(
+            result.usage.measured(),
+            "a partial total is still a real number — it under-reports, it does not vanish"
         );
     }
 

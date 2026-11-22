@@ -151,6 +151,31 @@ pub struct RunUsage {
     pub input_tokens: u64,
     /// Completion tokens.
     pub output_tokens: u64,
+    /// #657: how many model calls this run made. Every one is billed.
+    #[serde(default)]
+    pub calls: u32,
+    /// #657: how many of those calls reported **no** count.
+    ///
+    /// Non-zero means the sums above under-report the run's cost, and that must stay visible
+    /// instead of being folded in. A boolean cannot say it: "did anything report?" cannot
+    /// distinguish a complete measurement from a run whose first round reported and tenth did not.
+    #[serde(default)]
+    pub unreported_calls: u32,
+}
+
+impl RunUsage {
+    /// Whether this is a **complete** measurement: a call ran and every call reported.
+    #[must_use]
+    pub fn reported(&self) -> bool {
+        self.calls > 0 && self.unreported_calls == 0
+    }
+
+    /// Whether there is any number worth emitting. A partial total IS a number (a real
+    /// under-report); with no call reporting there is none, and the frame emits `null`.
+    #[must_use]
+    pub fn measured(&self) -> bool {
+        self.calls > self.unreported_calls
+    }
 }
 
 /// One live detached child, as the background-task view draws it (#295 gap 2b).
