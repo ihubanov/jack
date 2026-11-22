@@ -1,0 +1,13 @@
+{"type":"system","subtype":"init","session_id":"s-a","cwd":"/w"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Bash","input":{"command":"cargo build"}}]},"session_id":"s-a"}
+{"type":"tool_result","tool_use_id":"c1","is_error":false,"exit_code":0,"timed_out":null,"output":"Finished dev profile","output_bytes":20,"output_truncated":false,"session_id":"s-a","uuid":"u3"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Bash","input":{"command":"cargo test"}}]},"session_id":"s-a"}
+{"type":"tool_result","tool_use_id":"c2","is_error":true,"exit_code":101,"timed_out":null,"output":"2 tests failed","output_bytes":14,"output_truncated":false,"session_id":"s-a","uuid":"u5"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"tests failed; reading the source"}]},"session_id":"s-a"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c3","name":"Read","input":{"file_path":"src/lib.rs"}}]},"session_id":"s-a"}
+{"type":"tool_result","tool_use_id":"c3","is_error":false,"exit_code":null,"timed_out":false,"output":"fn main() {}","output_bytes":12,"output_truncated":false,"session_id":"s-a","uuid":"u8"}
+{"type":"system","subtype":"stop_gate_verdict","axis":"A","decision":"ok","score":0.92,"reason":"pass","session_id":"s-a","uuid":"u9"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"c4","name":"Bash","input":{"command":"cargo test -- --nocapture"}}]},"session_id":"s-a"}
+{"type":"tool_result","tool_use_id":"c4","is_error":true,"exit_code":101,"timed_out":null,"output":"still failing","output_bytes":13,"output_truncated":false,"session_id":"s-a","uuid":"u11"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"cannot fix this"}]},"session_id":"s-a"}
+{"type":"result","subtype":"success","result":"cannot fix this","stop_reason":"end_turn","num_turns":2,"duration_ms":9400,"session_id":"s-a","usage":{"input_tokens":100,"output_tokens":40},"stop_gate":{"decided":true,"evaluations":2,"refusals":0,"verdicts":[],"ending":"end_of_turn"}}

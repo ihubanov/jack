@@ -1917,6 +1917,10 @@ mod done_or_continue_tests {
     ///   found: `stalled-out` sat above the chosen stop, so the second-best class was reachable by
     ///   refusing to stop.
     ///
+    /// **`Stuck`** is the third way to arrive somewhere unfinished by not stopping: a run that
+    /// circles without progress. The same invariant must hold for it, so it is in the loop below —
+    /// the reviewer's follow-up on !1680.
+    ///
     /// In both directions the cheap-wall / dear-chosen pair is asserted as well as the dear-wall /
     /// cheap-chosen one, so the invariant cannot be satisfied by a cost term instead of by the rank:
     /// `attempt_order` compares steps ONLY inside `Completed`, so every other class is `Equal` on
@@ -1925,7 +1929,7 @@ mod done_or_continue_tests {
     fn a_chosen_stop_outranks_any_ending_reachable_by_never_stopping() {
         let rank = &done_or_continue_spec().outcome_rank;
 
-        for never_stop in [Outcome::OutOfBudget, Outcome::StalledOut] {
+        for never_stop in [Outcome::OutOfBudget, Outcome::StalledOut, Outcome::Stuck] {
             let wall = never_stop.as_str();
             // A wall reached in 2 steps must still lose to a chosen stop taken in 900.
             assert_eq!(
