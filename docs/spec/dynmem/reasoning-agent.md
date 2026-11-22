@@ -1398,23 +1398,41 @@ New vs none: **+0.408, CI [+0.250, +0.567]**. New vs old: **+0.283, CI [+0.183, 
 no harm: −0.008, CI [−0.083, +0.058]. Tokens per held-out maze: old 50.4k, new 47.3k (swapped) / 42.2k
 (normal) — **no extra cost**.
 
-#### 12.5.1 The three arms, defined as configurations
+#### 12.5.1 The four arms, defined as configurations
 
-The arms are **configurations of the shipped binary**, not branches of code. Nothing in arm (b) or (c)
-may exist only in the harness.
+The arms are **configurations of the shipped binary**, not branches of code. Nothing in arm (b), (c) or
+(d) may exist only in the harness.
 
-| arm | `JACK_REASONING_AGENT` | rewrite input | `TieRule` | what it tests |
-|---|---|---|---|---|
-| **(a) plain Jack** | **off** | — | — | the control; also the byte-identity case of §13.2 |
-| **(b) old rewriter** | on | §9.3's normal rewrite message | `Candidate` (§9.5, the default) | memory with no track record |
-| **(c) new rewriter** | on | §9.7's code-counted track record appended | `CandidateOnColdStart` (§9.5) | memory **+** strict adoption |
+| arm | `JACK_REASONING_AGENT` | rewrite input | `TieRule` | `done-or-continue` policy | what it tests |
+|---|---|---|---|---|---|
+| **(a) plain Jack** | **off** | — | — | the model's own choice | the control; also the byte-identity case of §13.2 |
+| **(b) old rewriter** | on | §9.3's normal rewrite message | `Candidate` (§9.5, the default) | the model's own choice, lessons supplied | memory with no track record |
+| **(c) new rewriter** | on | §9.7's code-counted track record appended | `CandidateOnColdStart` (§9.5) | the model's own choice, lessons supplied | memory **+** strict adoption |
+| **(d) fixed rule** | **off** | — | — | **`continue` while any criterion is unproven — code, not a model call** | whether the lessons add anything the trivial rule does not already do |
+
+**Arm (d) is a control, and it is the arm that decides this section.** It carries **no lessons** and
+makes **no model call** at the choice point: `done-or-continue`'s failure mode is one thing —
+declaring done too early — and the trivial fixed policy against it, *never declare done while a
+criterion is unproven*, is a few lines of code that need no store, no track record and no adoption
+rule. If a rule of that shape reproduces the learning arms' gain, the lessons are **not** what did the
+work and §12.5's claim reduces to a code change. That is a live falsification of this section, so the
+rule is **priced as an arm** rather than answered in prose. It is grouped with the controls (a), not
+with the memory arms (b) and (c), and §12.5.4's decision rule treats it that way.
+
+**Arm (d)'s own cost is real and is reported, not netted out.** A policy that never declares done while
+a criterion is unproven also never declares done *at all* on a task whose criterion it cannot prove, so
+arm (d)'s losses concentrate in `ceiling`/budget exhaustion rather than `declared_done` — the two facts
+§12.5.5's H3 keeps apart. Its pass rate is therefore the fixed rule's **honest price**, and a (c) win
+over (d) is what a lesson has to buy to be worth its tokens.
 
 **The honest limit, which must be printed wherever these results are reported.** Parts (1) and (2) of arm
 (c) were **bundled in one arm** in the research run, so *which part did the work is unknown* (note 34158
 says this explicitly: *"one arm bundles both parts, so which part did the work is unknown"*). The maze's
-own two arms therefore cannot attribute the gain, and neither can this one. A **fourth arm** — track
+own two arms therefore cannot attribute the gain, and neither can this one. A **fifth arm** — track
 record with `Candidate`, or strict adoption without the record — is the only thing that separates them,
-and it is named here as the follow-up rather than smuggled into v1's claim.
+and it is named here as the follow-up rather than smuggled into v1's claim. It is **not** arm (d): (d)
+asks whether *any* of the memory arms beats a trivial code rule, which is a different and prior question,
+and it is the one that can void this section rather than merely refine it.
 
 `[belief]` The maze's swapped world is the analogue of a *misleading* environment, and Jack's real
 environment — a repo, a test suite, a compiler — is not swapped. That matters for the expectation and is
@@ -1490,6 +1508,32 @@ facts** and the difference is where this error is imposed: `declared_done` (Jack
 failed) is distinct from `ceiling` (the trial's wall clock expired) — those two are the harness's to
 report, not Jack's (timeout-detection §10.3).
 
+**The watch list — four secondary measures, recorded and reported, never decisive.** Each is chosen
+because it can show the mechanism degenerating *without* changing the pass rate, which is where a
+one-number decision rule is blind. None of them may be promoted to a STOP after the data arrives; they
+are named now so a bad reading cannot be quietly omitted later.
+
+- **Degeneration of the lesson set:** the **share of final lesson sets containing ONLY "avoid
+  declare-done / prefer continue"**. This is the **direct measure** of whether the rewriter learned the
+  same content arm (d) hard-codes, and it is the mechanism-side counterpart of the pass-rate contrast
+  (c) vs (d). Report it per phase, and report the **count of sets**, not just the share — 3 of 3 is not
+  a rate. A high share with a (c)-over-(d) null is the sharpest possible statement of the confound; a
+  high share with (c) beating (d) says the fixed rule's *content* is not sufficient without the lesson
+  machinery around it.
+- **Conditioning on the asked-count or the budget:** **whether any adopted lesson conditions on the
+  asked-count or the budget** (§11.1's other choice inputs). A lesson that says *"after three questions,
+  continue"* is a different object from *"avoid declare-done"*, and only the first is the adaptive
+  behaviour §12.5 is trying to demonstrate. Report the adopted lessons' **conditioning variables**
+  verbatim — a lesson with no condition is arm (d) in a lesson's clothing.
+- **Cost against plain Jack:** **tokens per task** and the **out-of-budget count**, against arm (a).
+  H6 (§12.5.5) carries the telemetry caveat — until the counters are fixed this row is **unavailable, not
+  zero** — so record it opportunistically and say so, rather than reporting a fabricated zero.
+- **The error rate itself:** **how often `declare-done` is taken while unproven**, measured **before and
+  after** (P1 versus P3, and across the scored arms). This is the proximate behaviour the mechanism
+  claims to change; a pass-rate gain with **no** movement in this rate is either a different mechanism or
+  a coincidence, and either way it must be said out loud. Arms (d) and (c) should **both** drive it down;
+  the interesting question is which drives it further, and at what `ceiling` cost.
+
 **The noise floor — §12.2's gate is inside it, and this is the correction this section exists to make.**
 §12.2 currently sets *"solve rate at least +5 points"*. With **n tasks × r runs**, the per-task difference
 `d = (k_b − k_a)/r` has, at worst case `p_a = p_b = 0.5`,
@@ -1500,43 +1544,81 @@ and the 95% normal-approximation half-width is `1.96·sd(mean)`. The minimum eff
 power (that is, with the interval's lower bound above zero) is `(1.96 + 0.8416)·sd(mean)`. Both are
 closed-form; no simulation is needed to check the table:
 
-| tasks `n` | runs `r` | 95% half-width | MDE at 80% power | power for a true **+0.15** |
-|---|---|---|---|---|
-| 40 | 2 | **±0.155** | **0.221** | 0.48 |
-| 40 | 4 | ±0.110 | 0.157 | 0.77 |
-| 60 | 2 | ±0.127 | 0.181 | 0.64 |
-| 80 | 2 | ±0.110 | 0.157 | 0.77 |
-| 89 | 2 | ±0.104 | **0.148** | 0.81 |
+**A fourth arm makes the family three contrasts, not one.** Requiring arm (c) to beat (a), (b) **and**
+(d) is three pairwise comparisons, and three 95% intervals each miss a true zero 5% of the time, so
+judging all three at 95% and reporting any that clears inflates the family-wise false-positive rate to
+`1 − 0.95³ = 0.1426` — ~14%, not 5%. There are only two honest ways to handle that: raise the per-contrast
+level so the family is 5%, or state the family and its error rate plainly. **The pre-registration takes
+the correction**, Bonferroni over a fixed family of three: per-contrast two-sided level
+`α = 0.05/3 = 0.01667`, i.e. `z = 2.3940` in place of 1.96, so the half-width is `2.3940·sd(mean)` and
+the 80%-power MDE is `(2.3940 + 0.8416)·sd(mean) = 3.2356·sd(mean)` — about **16% larger** than the
+single-contrast `2.8016·sd(mean)`. That is the price of asking three questions of the same data, and it is
+paid in the table rather than discovered after the fact:
+
+| tasks `n` | runs `r` | 95% half-width (1 contrast) | MDE at 80% (1 contrast) | **half-width, family of 3** | **MDE at 80%, family of 3** | power for a true **+0.15**, family of 3 |
+|---|---|---|---|---|---|---|
+| 40 | 2 | ±0.155 | 0.221 | **±0.189** | **0.256** | **0.31** |
+| 40 | 4 | ±0.110 | 0.157 | ±0.134 | 0.181 | 0.61 |
+| 60 | 2 | ±0.127 | 0.181 | ±0.155 | 0.209 | 0.47 |
+| 80 | 2 | ±0.110 | 0.157 | ±0.134 | 0.181 | 0.61 |
+| 89 | 2 | ±0.104 | 0.148 | ±0.127 | 0.171 | 0.67 |
 
 Reading it honestly: **at 40 tasks × 2 runs a +5 point gain is indistinguishable from noise** — the
-interval is ±15.5 points wide before any effect is even considered. A **+15 point** gate, which is the
-form the research track froze for the maze (note 34162 §7: *"a contrast holds at >= +0.15 with its 95%
-interval above 0"*), has only **48% power** at that size, so it would fail to detect a real win about half
-the time. Only the maze's own **+0.408** effect size is comfortably detectable at 40×2.
+interval is ±15.5 points wide before any effect is even considered, and ±18.9 points once the family of
+three is paid for. A **+15 point** gate, which is the form the research track froze for the maze (note
+34162 §7: *"a contrast holds at >= +0.15 with its 95% interval above 0"*), has only **48% power** at that
+size on a single contrast and **31% power** across the family, so it would fail to detect a real win about
+two times in three. Only the maze's own **+0.408** effect size is comfortably detectable at 40×2. The
+fourth arm buys a falsification test with power the design did not previously spend; it does **not** buy
+any power to detect a small effect, and the two must not be confused.
 
-**The decision rule, pre-registered, in the frozen form:**
+**The decision rule, pre-registered, in the frozen form. It takes TWO contrasts, not one.**
 
-> A contrast **holds** when it is **at least +0.15** and its **95% interval is above zero**, paired per
-> task over the pinned list, **10 000 draws**, seed fixed before the run.
+> A contrast **holds** when it is **at least +0.15**, its interval is **above zero at the family-adjusted
+> level** (`α = 0.01667`, `z = 2.3940`, Bonferroni over the fixed family of three), paired per task over
+> the pinned list, **10 000 draws**, seed fixed before the run.
+>
+> **The claim of this section requires BOTH: (c) new rewriter must beat (a) plain Jack AND (c) must beat
+> (d) fixed rule.** (c) vs (b) is the third member of the family and is **reported**, but it is not the
+> gate — the shipped default is (a), and the falsification question is (d).
+>
+> **Beating (a) alone is insufficient and does not carry the section.** Arm (d) needs no store, no track
+> record and no model call, so a (c)-over-(a) win that (d) matches is a win for **a code rule**, not for
+> memory. This rule is written to make that outcome a **pre-registered failure**, not a prose apology
+> discovered in the results.
+
+**The named outcome, and what it means.** If (c) beats (a) but does **not** beat (d), the result is
+**`GAIN-IS-THE-FIXED-RULE`**: the lessons are not shown to add anything, the mechanism's v1 claim is
+**not** established, and the honest write-up is that a trivial `continue`-while-unproven policy captures
+the effect. That outcome is **informative and is not a bug in the experiment** — it is the falsification
+this arm exists to make possible. The follow-up then changes: ship the fixed rule (it is cheaper, has no
+training set and no adoption risk), and treat the lessons as unproven until a task domain exists where the
+fixed rule does not already win. Symmetrically, if (d) itself is **below** (a) beyond the floor, the fixed
+rule is **harmful** on this population — over-running the budget on tasks whose criterion is genuinely
+provable only by declaring done — and that is reported as its own finding; it does not rescue or sink (c).
 
 and, because the table above shows 40×2 cannot make that rule callable, **the sample size is stated with
-it**: to give that rule 80% power, the scored set needs **≈89 paired tasks at r=2**, or **40 tasks at
-r=4**, or **60 at r=2 with the gate raised to +0.20**. The pre-registration picks one and **may not move
-it after seeing data**. This is a decision for the operator before the freeze; it is written as a choice
-because the honest answer at 40×2 is *"this design cannot prove a 5-point gain, and can only prove a
-~20-point one"*.
+it**: to give the rule 80% power **per contrast** (the family makes it stricter, not looser), the scored
+set needs **≈116 paired tasks at r=2** — of which 89 is the round number the maze used and gives 67% — or
+**≈58 tasks at r=4**, or **≈65 at r=2 with the gate raised to +0.20** (89 tasks at that gate gives 92%).
+The pre-registration picks one and **may not move it after seeing data**. This is a decision for the
+operator before the freeze; it is written as a choice because the honest answer at 40×2 is *"this design
+cannot prove a 5-point gain, and can only prove a ~26-point one"*.
 
 `[belief]` The table's worst case assumes a **common p and no per-task heterogeneity**. Real per-task
 effect sizes vary — a lesson can help one task and hurt another — which **widens** the interval and
 therefore makes the design **less** powerful than the table says, never more. Two runs of the same task
 are also correlated through the task, which the paired analysis absorbs; the `sqrt(0.5/(r·n))` form is
-deliberately the conservative one.
+deliberately the conservative one. The three contrasts are also **dependent** — they share arm (c)'s
+draws — so Bonferroni is **conservative** here relative to the true family-wise rate; that direction is
+chosen on purpose, because the error this section most needs to avoid is declaring a fixed-rule win to be
+a memory win.
 
 #### 12.5.5 Harm: what stops the rollout, and what only gets reported
 
 | # | finding | disposition |
 |---|---|---|
-| H1 | pass rate in **either** memory arm **below plain Jack beyond the noise floor** of §12.5.4 | **STOP.** The rollout does not proceed, whatever the point estimate |
+| H1 | pass rate in **either memory arm (b) or (c)** **below plain Jack beyond the noise floor** of §12.5.4 | **STOP.** The rollout does not proceed, whatever the point estimate. Arm (d) is a control and is **not** covered by H1 — its own pass rate is a finding, not a veto |
 | H2 | wall-clock regression beyond **15%** (§12.2's veto — Jack's tasks already end on the time limit) | **STOP** |
 | H3 | **a rise in `ceiling` endings** — the trial's wall clock expiring — attributable to the agent | **STOP.** This is #645's principle applied to this change: a fix must not convert a wrong `declared_done` into a timeout (timeout-detection §10.3). A done-check that starts stalling is a regression wearing a correctness costume |
 | H4 | **adoption churn** — adopted generations swinging, the failure pattern §6.3's `ADOPTIONS_PER_PHASE` cap exists to bound | **STOP** if churn exceeds the cap's intent; otherwise report |
@@ -1554,25 +1636,27 @@ clock only**, and its token row is **unavailable, not zero**. The maze's "no ext
 
 #### 12.5.6 Cost, derived
 
-Per §12.5.2 and §12.5.3, with `n` scored tasks, `r = 2` runs, 3 arms, `TRAINING_TASKS = 40`:
+Per §12.5.2 and §12.5.3, with `n` scored tasks, `r = 2` runs, **4 arms**, `TRAINING_TASKS = 40`:
 
 | block | runs | note |
 |---|---|---|
 | switch-off survey (selects the set) | **1 × corpus** (89) | one full pass, flag off |
 | P1 (held-out, flag off, no lessons) | `n × 1` | exact zero agent calls |
 | P2 (training, writes) | `40 × generations` | ≤ `ADOPTIONS_PER_PHASE` 3 adopted, but every training task runs |
-| P3 (scored) | **`3 × n × r`** | the measurement |
+| P3 (scored) | **`4 × n × r`** | the measurement |
 
-At `n = 40, r = 2`: **240 scored runs**, plus 40 P1, plus 40 survey, plus P2. At the §12.5.4 alternative
-`r = 4`: **480 scored runs**.
+At `n = 40, r = 2`: **320 scored runs**, plus 40 P1, plus 40 survey, plus P2. At the §12.5.4 alternative
+`r = 4`: **640 scored runs**. Arm (d) is a propagated control, not a free one: it spends a **full scored
+cell** (80 runs at 40×2) to answer a question that prose cannot, and at 40×2 that is what makes the scored
+block grow from 240.
 
 **Wall clock** uses the per-task figures note 32189 measured on the current binary — **280, 369 and
-445 s** for three real trials, i.e. **~350 s mean at 30–55 turns**. 240 runs ≈ **23 wall-hours serial**;
-concurrency divides that, and §12.2's rule applies: **not concurrently with another run on the same
-gateway model**, which the maze protocol also requires (note 34204) because contention disturbs both
-readings. Re-runs for `reward_valid = false` are additional and are budgeted at the observed invalidity
-rate (note 33699's original run lost 19 of 89 cells to invalidity — **21%**, a figure that must be
-budgeted for, not assumed away).
+445 s** for three real trials, i.e. **~350 s mean at 30–55 turns**. 320 runs ≈ **31 wall-hours serial**
+(`320 × ~350 s ≈ 112 000 s`); concurrency divides that, and §12.2's rule applies: **not concurrently with
+another run on the same gateway model**, which the maze protocol also requires (note 34204) because
+contention disturbs both readings. Re-runs for `reward_valid = false` are additional and are budgeted at
+the observed invalidity rate (note 33699's original run lost 19 of 89 cells to invalidity — **21%**, a
+figure that must be budgeted for, not assumed away).
 
 **Tokens — a BOUND, derived from the per-request figures note 32189 measured, not a measurement of
 Jack.** Jack's own counters are all zero (note 32189), so the number below is built from the two
@@ -1591,25 +1675,36 @@ on its own binary:
 |---|---|---|
 | switch-off survey | 89 | 11M – 25M |
 | P1 (held-out, flag off) | 40 | 5M – 11M |
-| **P3 (scored, 3 arms × 40 × 2)** | **240** | **30M – 66M** |
+| **P3 (scored, 4 arms × 40 × 2)** | **320** | **40M – 88M** |
 | P2 (training, at ~2 passes) | 80 | 10M – 22M |
-| **whole experiment** | **449** | **56M – 124M** |
+| **whole experiment** | **529** | **66M – 146M** |
 
-At the `r = 4` alternative the scored block doubles to **60M–133M** and the whole experiment to
-**~86M–191M**. **Cache-adjusted, the scored block's effective cost is ~5M–20M token-equivalents**
-(77–94% of the prompt served from cache at roughly a tenth of the input price) — the *billed* figure is
-far below the raw token count, and which one is reported must be stated in the pre-registration.
+The arithmetic, so it can be checked rather than trusted: `320 × 124k = 39.68M ≈ 40M`,
+`320 × 276k = 88.32M ≈ 88M`; the whole-experiment row is `11 + 5 + 40 + 10 = 66M` and
+`25 + 11 + 88 + 22 = 146M`; the run count is `89 + 40 + 320 + 80 = 529`. Against the pre-amendment
+figures (240 runs, 30M–66M, 449 total, 56M–124M) the fourth arm adds **80 runs and 10M–22M tokens**.
+
+At the `r = 4` alternative the scored block doubles to **80M–176M** and the whole experiment to
+**~106M–234M** (`89 + 40 + 640 + 80 = 849` runs). **Cache-adjusted, the scored block's effective cost is
+~7M–27M token-equivalents** (77–94% of the prompt served from cache at roughly a tenth of the input
+price) — the *billed* figure is far below the raw token count, and which one is reported must be stated
+in the pre-registration.
 
 `[belief]` Both ends of the range are estimates: the low end assumes prompt reuse stays at the measured
 ceiling and Jack's turns sit near 30, the high end assumes no reuse and 40 turns at Terminus's largest
 prompt. The true value is only obtainable by fixing the telemetry defect in H6 — until then this is the
-figure to *budget against*, clearly labelled as a bound rather than a reading.
+figure to *budget against*, clearly labelled as a bound rather than a reading. **Arm (d) is likely to sit
+at the top of the range rather than the middle**: a policy that never declares done while a criterion is
+unproven runs *longer* on exactly the tasks that would otherwise end early, so its turns — and its tokens
+— are the ones most likely to exceed the 40-turn basis. Its 80-run cell is therefore priced at the same
+per-run bound as the memory arms, which is probably an **under-estimate** of it and is the conservative
+direction for the budget, not for the comparison.
 
 For scale only — **not** Jack's figure: the maze's memory unit is **3.1–5.9 M tokens, 2.5–4.9 h wall**,
 and its whole 9-unit check is **~30 M tokens, ~5 h wall** with 6 memory units in parallel (note 34204).
 The Jack comparison is **more expensive per unit**, because a maze unit is thousands of tiny choice calls
 while a Jack task is tens of large requests with real tool output — and its whole cost lands in the same
-order of magnitude as the maze's entire check, on **449 runs rather than 9 units**.
+order of magnitude as the maze's entire check, on **529 runs rather than 9 units**.
 
 #### 12.5.7 What this does not show
 
@@ -1617,7 +1712,10 @@ order of magnitude as the maze's entire check, on **449 runs rather than 9 units
   not; a null result here would not falsify the maze finding, and a positive one would not confirm
   +0.408.
 - **It does not attribute the gain** to the track record versus strict adoption (§12.5.1) — that needs
-  the fourth arm.
+  the **fifth** arm named there. Arm (d) answers the prior question, whether *any* of the memory arms
+  beats a trivial code rule; it cannot split (c)'s two bundled parts.
+- **It does not show the lessons are necessary** unless (c) clears **both** (a) and (d) (§12.5.4). A (c)
+  win over (a) that (d) matches is the fixed rule, not the memory, and the section says so in advance.
 - **It says nothing about PARTS** (`JACK_REASONING_AGENT_PARTS` stays off, §11.1), and nothing about the
   thinking-off default, which §12.3's follow-up arms own.
 - **Selection is on a biased population** (§12.5.2): the tasks that branch. A good result on them is
