@@ -1070,10 +1070,10 @@ impl ResultEvent {
     /// #680: attach the run's measured model-call time.
     ///
     /// `from_run` still defaults this to `0` so every existing caller and pinned test keeps its
-    /// shape, and a caller that measured nothing is not silently given a number. The reference CLI
-    /// emits a REAL figure here (`duration_api_ms: 1394` against `duration_ms: 29359` in the
-    /// captured `stream-json.jsonl`), so a constant `0` made Jack's frame understate the one
-    /// quantity a harness needs to separate model time from harness time.
+    /// shape, and a caller that measured nothing is not silently given a number. A captured
+    /// session on this same wire reports a REAL figure here (`duration_api_ms: 1394` against
+    /// `duration_ms: 29359` in `stream-json.jsonl`), so a constant `0` made Jack's frame
+    /// understate the one quantity a harness needs to separate model time from harness time.
     #[must_use]
     pub fn with_duration_api_ms(mut self, ms: u64) -> Self {
         self.duration_api_ms = ms;
@@ -1231,7 +1231,7 @@ mod tests {
     /// #680: the terminal frame carries the run's measured model time when a caller attaches it.
     ///
     /// Before this `duration_api_ms` was a hardcoded `0` with no way to set it, so a harness read a
-    /// MEASURED zero out of every run. The captured reference frame reports a real figure
+    /// MEASURED zero out of every run. A captured frame on the same wire reports a real figure
     /// (`duration_api_ms: 1394` beside `duration_ms: 29359`), so the constant was the gap.
     #[test]
     fn the_result_frame_reports_the_measured_api_time() {
