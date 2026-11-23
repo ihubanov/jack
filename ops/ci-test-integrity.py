@@ -48,7 +48,22 @@ TEST_ATTR_ANY = re.compile(r"#\[(?:tokio::)?test\b")
 CFG_ANY = re.compile(r"#\[cfg[!(]")
 FN_DECL = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)")
 COMPILING = re.compile(r"\sCompiling\s+([A-Za-z0-9_-]+)\s+v\d")
-RESULT = re.compile(r"\stest\s+(.+?)\s+\.\.\.\s+(?:ok|ignored|FAILED)")
+# A result line: `test <name> ... ok`. Both gaps are HORIZONTAL whitespace only, and that is the
+# whole point — `\s` includes `\n`, so the previous `\stest\s+(.+?)` could start its match at the
+# word "test" that ENDS the `running N tests` announcement and then swallow the NEXT line up to its
+# ` ... ok`, capturing `2026-…Z 01O test <real_name>` instead of `<real_name>`. A captured name
+# that is a timestamp never equals the bare fn name, so the test looked unrun.
+#
+# Leftmost match wins, so this hit the FIRST result line of EVERY test binary — not integration
+# tests only, and not this one test: pipeline 11093 (job 274016) lost 22 distinct names that way
+# (`install_rewrites_a_stale_embed_record`, `a_fold_keeps_…`, …) and demanded a red for
+# `the_sixth_sanity_text_is_reproduced_by_jacks_own_renderers`, whose line the trace plainly
+# carries. `(?:^|[^\S\n])` is "start of line, or a non-newline space", which keeps the column-0
+# form cargo actually prints (`test foo ... ok`, no timestamp prefix) matchable while refusing to
+# let the match run across a line break.
+RESULT = re.compile(
+    r"(?:^|[^\S\n])test[ \t]+([^\n]+?)[ \t]+\.\.\.[ \t]+(?:ok|ignored|FAILED)", re.MULTILINE
+)
 ALL_ZERO = re.compile(r"^0+$")
 
 
@@ -535,6 +550,41 @@ def self_test(quiet: bool = False) -> int:
                 print("   ", p)
             return 1
         print("self-test ok: accepts a compiled run that executed the new test")
+
+        # Fixture L: the new test is the FIRST result line of its binary, so it directly follows
+        # the `running 1 test` announcement — the shape that false-redded pipeline 11093 (job
+        # 274016). `\s` in the old `\stest\s+(.+?)` matched the NEWLINE, so the match began at the
+        # "test" ending that announcement and captured `test <name>` (with the announcement's tail)
+        # instead of `<name>`; a name that is not the bare fn never matches, so a test the trace
+        # plainly shows passing was demanded as NOT RUN. Pinned in the RAW cargo form the gate
+        # really reads (`test foo ... ok` at column 0), not the timestamped GitLab rendering, so
+        # the fixture cannot pass for the wrong reason.
+        first_line = (
+            "    Running unittests src/lib.rs (target/debug/deps/jack_core-abc123def456)\n"
+            "running 1 test\n"
+            f"test {new_test} ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        )
+        (tmp / "l.log").write_text(
+            "2026-11-15T12:25:15Z 01E    Compiling jack-core v0.2.0 (/builds/x/crates/jack-core)\n"
+            + first_line
+        )
+        if new_test not in ran_tests(first_line):
+            print(
+                "SELFTEST FAILED: the result-line matcher did not read a test that directly "
+                "follows the `running N test` announcement (the #578 false red of job 274016)"
+            )
+            return 1
+        problems = check(base, "l.log", "crates")
+        if problems:
+            print("SELFTEST FAILED: false-redded a first-result-line test that did run:")
+            for p in problems:
+                print("   ", p)
+            return 1
+        print(
+            "self-test ok: reads a first-result-line test that follows the announcement "
+            "(no false NOT RUN)"
+        )
 
         # Fixture C: no diff base -> refused rather than silently green.
         if not check("", "b.log", "crates"):
