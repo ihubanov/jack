@@ -3847,6 +3847,10 @@ fn emit_hook_refusal(
             .with_stop_gate(stream_json::StopGateFacts::undecided(
                 0,
                 0,
+                // #661 (B, item 4): a hook refusal never reached the loop, so the process total is
+                // zero too. Reported as a value, not omitted, by the same "surface the zero" rule.
+                0,
+                0,
                 Vec::new(),
                 // #663: one name for this ending, used by BOTH the gate block and the verified
                 // bit below, so a consumer reads a single vocabulary rather than two spellings of
@@ -4023,6 +4027,9 @@ fn stop_gate_facts_of(
             tally.decided(),
             tally.evaluations(),
             tally.refusals(),
+            // #661 (B, item 4): the whole process's totals beside this prompt's window.
+            tally.run_evaluations(),
+            tally.run_refusals(),
             verdicts,
             ending,
             ending_reason,
@@ -4031,6 +4038,8 @@ fn stop_gate_facts_of(
         stream_json::StopGateFacts::undecided(
             tally.evaluations(),
             tally.refusals(),
+            tally.run_evaluations(),
+            tally.run_refusals(),
             verdicts,
             ending,
             ending_reason,
@@ -6783,5 +6792,79 @@ mod stop_gate_facts_tests {
         assert_eq!(facts["decided"], false, "{facts}");
         assert_eq!(facts["evaluations"], 0, "{facts}");
         assert_eq!(facts["ending"], "interrupted_from_outside", "{facts}");
+    }
+
+    // ---- #661 (B, item 4): the run-level total beside the per-turn block ----
+
+    /// A tally that has lived through TWO prompts in one process: the opening ask (two evaluations,
+    /// one refusal handed back) and then a relay turn after a background hold (one evaluation, no
+    /// refusal). `reset` fires at the second prompt's start, exactly as `run_with_impl` does it.
+    fn a_trial_of_two_prompts() -> jack_core::StopGateTally {
+        let mut tally = jack_core::StopGateTally::default();
+        // Prompt 1: the opening ask.
+        tally.count_evaluation();
+        tally.record("A", "block", Some(0.2), "the command had not run yet");
+        tally.count_refusal();
+        tally.count_evaluation();
+        tally.record("A", "ok", Some(0.95), "the work is proven");
+        // Prompt 2: the relay turn. This is the blast radius of the old defect — the reset that
+        // starts prompt 2 wiped the numbers prompt 1 earned.
+        tally.reset();
+        tally.count_evaluation();
+        tally.record("A", "ok", Some(0.96), "the relayed answer is proven");
+        tally
+    }
+
+    #[test]
+    fn the_frame_carries_the_whole_trials_counts_not_only_the_last_prompts() {
+        let tally = a_trial_of_two_prompts();
+        let facts = render(&stop_gate_facts_of(&tally, None));
+
+        // The per-prompt window is the relay turn's: one evaluation, no refusals. This is what the
+        // frame reported ALONE before item 4, and it is why a trial refused twice read as one that
+        // was never refused.
+        assert_eq!(facts["evaluations"], 1, "per-prompt window: {facts}");
+        assert_eq!(facts["refusals"], 0, "per-prompt window: {facts}");
+
+        // Beside it, the whole trial: three evaluations and the one refusal prompt 1 really took.
+        assert_eq!(
+            facts["run_evaluations"], 3,
+            "the run-level total keeps what prompt 1 did: {facts}"
+        );
+        assert_eq!(
+            facts["run_refusals"], 1,
+            "and the refusal prompt 1 handed back is not erased by prompt 2's reset: {facts}"
+        );
+    }
+
+    #[test]
+    fn the_run_total_is_never_less_than_the_prompt_window() {
+        // The invariant a reader relies on: the process total contains the current window. A test
+        // rather than a comment because a future reset that clears one and not the other would
+        // break exactly this.
+        let tally = a_trial_of_two_prompts();
+        let facts = render(&stop_gate_facts_of(&tally, None));
+        let window = facts["evaluations"].as_u64().unwrap();
+        let total = facts["run_evaluations"].as_u64().unwrap();
+        assert!(
+            total >= window,
+            "the run total {total} must contain the {window}-evaluation window: {facts}"
+        );
+    }
+
+    #[test]
+    fn a_single_prompt_trial_reports_the_same_number_twice() {
+        // The common case, stated so the two keys cannot silently diverge on it: with no reset in
+        // between, the window IS the whole run. A single-prompt frame therefore reads the same
+        // number in both keys, which is what makes the pair safe to add to every frame.
+        let mut tally = jack_core::StopGateTally::default();
+        tally.count_evaluation();
+        tally.count_refusal();
+        let facts = render(&stop_gate_facts_of(
+            &tally,
+            Some(&jack_core::TurnOutcome::EndTurn),
+        ));
+        assert_eq!(facts["evaluations"], facts["run_evaluations"], "{facts}");
+        assert_eq!(facts["refusals"], facts["run_refusals"], "{facts}");
     }
 }

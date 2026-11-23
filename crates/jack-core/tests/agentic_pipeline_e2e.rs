@@ -365,6 +365,8 @@ async fn one_scripted_task_dispatches_commits_and_gates() {
                 pregate_tools: Vec::new(),
                 done_check: false,
                 max_refusals: DEFAULT_MAX_REFUSALS,
+                // #661 (B): off, so this row measures the shipped path.
+                stop_gate_relay: false,
             },
             ..Default::default()
         },
@@ -551,6 +553,8 @@ async fn a_false_done_against_red_ci_blocks_and_commits_nothing() {
                 pregate_tools: Vec::new(),
                 done_check: false,
                 max_refusals: DEFAULT_MAX_REFUSALS,
+                // #661 (B): off, so this row measures the shipped path.
+                stop_gate_relay: false,
             },
             ..Default::default()
         },
