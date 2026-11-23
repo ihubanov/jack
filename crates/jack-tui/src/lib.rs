@@ -161,6 +161,18 @@ pub struct RunUsage {
     /// distinguish a complete measurement from a run whose first round reported and tenth did not.
     #[serde(default)]
     pub unreported_calls: u32,
+    /// #661: prompt tokens the provider served from its **prefix cache**, summed across the run.
+    ///
+    /// `None` until some model call reports a cache breakdown, then a running sum — the same
+    /// discipline as the counts above, never a defaulted `0`. This is a **breakdown of**
+    /// `input_tokens`, not an addition to it: the OpenAI `usage` shape counts cached tokens inside
+    /// `prompt_tokens`, so adding would double a warm prefix's prompt cost.
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    /// #661: prompt tokens written **to** the provider's prefix cache, on the same terms as
+    /// [`Self::cache_read_input_tokens`].
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 impl RunUsage {

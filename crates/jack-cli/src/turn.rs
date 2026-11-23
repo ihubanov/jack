@@ -323,6 +323,10 @@ impl StopFrame {
                 output_tokens: 0,
                 calls: 0,
                 unreported_calls: 0,
+                // #661: no model call ran on this path, so there is no cache breakdown to
+                // report — `None`, never a fabricated `0`.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
@@ -3574,6 +3578,11 @@ fn emit_result(
             // #657: and now the frame can say how much of the run the sum covers.
             calls: result.usage.calls,
             unreported_calls: result.usage.unreported_calls,
+            // #661: the provider's own cache breakdown, straight from the run total. These ride
+            // the frame as a breakdown of `input_tokens` — never added to it — and stay `None`
+            // when no call reported one, which `from_run` renders as `null`.
+            cache_read_input_tokens: result.usage.cache_read_input_tokens,
+            cache_creation_input_tokens: result.usage.cache_creation_input_tokens,
         },
         next_event_id(seq),
     )
@@ -3657,6 +3666,9 @@ fn emit_stopped_result(
                 output_tokens: result.usage.output_tokens,
                 calls: result.usage.calls,
                 unreported_calls: result.usage.unreported_calls,
+                // #661: the real cache breakdown, or `None` if no call reported one.
+                cache_read_input_tokens: result.usage.cache_read_input_tokens,
+                cache_creation_input_tokens: result.usage.cache_creation_input_tokens,
             },
             final_text(&result.messages),
         ),
@@ -3668,6 +3680,10 @@ fn emit_stopped_result(
                 output_tokens: 0,
                 calls: 0,
                 unreported_calls: 0,
+                // #661: no model call ran on this path, so there is no cache breakdown to
+                // report — `None`, never a fabricated `0`.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             String::new(),
         ),
@@ -3821,6 +3837,10 @@ fn emit_hook_refusal(
                     output_tokens: 0,
                     calls: 0,
                     unreported_calls: 0,
+                    // #661: the turn was refused before any model call, so there is no cache
+                    // breakdown to report — `None`, never a fabricated `0`.
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 next_event_id(&mut seq),
             )

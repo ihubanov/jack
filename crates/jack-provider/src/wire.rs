@@ -585,6 +585,12 @@ impl<R: BufRead> SseDecoder<R> {
                         // not "none happened" — the streamed `thinking_chars` on the turn is the
                         // evidence of reasoning on this wire, and it is what the cap retry reads.
                         reasoning_tokens: 0,
+                        // #661: this wire spells its cache counts `cache_creation`/`cache_read`
+                        // with a DIFFERENT shape (`cache_creation_input_tokens` under
+                        // `message_start`, not `prompt_tokens_details`). This arm does not map
+                        // them, so it must say "not reported" (`None`), never a fabricated `0`.
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }));
                 }
                 if let Some(reason) = parsed["delta"]["stop_reason"].as_str() {

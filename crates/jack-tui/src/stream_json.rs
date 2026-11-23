@@ -873,8 +873,19 @@ impl ResultEvent {
                 // of the two things happened. A PARTIAL total is emitted as numbers on purpose:
                 // it is a real under-report, and `null` would discard the counts that were seen.
                 input_tokens: usage.measured().then_some(usage.input_tokens),
-                cache_creation_input_tokens: usage.measured().then_some(0),
-                cache_read_input_tokens: usage.measured().then_some(0),
+                // #661: the provider's own cache breakdown, not a literal zero. A run that
+                // measured nothing keeps the `null` sentinel (the `measured()` gate); a run that
+                // did measure emits what it was told, and `0` only where a provider said zero.
+                // These were previously hard-coded `Some(0)`, so a warm-cache reply and a
+                // genuinely uncached one serialized identically.
+                cache_creation_input_tokens: usage
+                    .measured()
+                    .then_some(usage.cache_creation_input_tokens)
+                    .flatten(),
+                cache_read_input_tokens: usage
+                    .measured()
+                    .then_some(usage.cache_read_input_tokens)
+                    .flatten(),
                 output_tokens: usage.measured().then_some(usage.output_tokens),
                 server_tool_use: ServerToolUse {
                     web_search_requests: 0,
@@ -1135,6 +1146,9 @@ mod tests {
                 output_tokens: 2,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "u",
         );
@@ -1169,6 +1183,9 @@ mod tests {
                 output_tokens: 0,
                 calls: 1,
                 unreported_calls: 1,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "u",
         );
@@ -1178,6 +1195,71 @@ mod tests {
         assert!(v["usage"].get("input_tokens").is_some());
         assert_eq!(v["usage"]["input_tokens"], serde_json::Value::Null);
         assert_eq!(v["usage"]["output_tokens"], serde_json::Value::Null);
+    }
+
+    /// #661: the `result` frame carries the provider's real cache breakdown, and `null` when the
+    /// provider never stated one. Before this the fields were hard-coded `Some(0)`, so a warm-cache
+    /// reply and a genuinely uncached one serialized identically.
+    #[test]
+    fn a_measured_run_emits_its_cache_breakdown_and_null_when_unreported() {
+        // Warm prefix: the measured figures (issue #661 note 34620, captured SHAPE).
+        let warm = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            42,
+            crate::RunUsage {
+                input_tokens: 31_436,
+                output_tokens: 12,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: Some(31_360),
+                cache_creation_input_tokens: Some(0),
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&warm).unwrap();
+        assert_eq!(v["usage"]["cache_read_input_tokens"], 31_360);
+        // A REPORTED zero is a number, not `null`.
+        assert_eq!(v["usage"]["cache_creation_input_tokens"], 0);
+        // The breakdown did NOT inflate the prompt count.
+        assert_eq!(
+            v["usage"]["input_tokens"], 31_436,
+            "cache_read is a breakdown of input_tokens and must never be added to it"
+        );
+
+        // A measured run whose provider never mentioned the cache reports `null`, not `0`.
+        let silent = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            42,
+            crate::RunUsage {
+                input_tokens: 100,
+                output_tokens: 2,
+                calls: 1,
+                unreported_calls: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&silent).unwrap();
+        assert!(
+            v["usage"].get("cache_read_input_tokens").is_some(),
+            "the key stays present"
+        );
+        assert_eq!(
+            v["usage"]["cache_read_input_tokens"],
+            serde_json::Value::Null,
+            "unreported is null, never 0"
+        );
+        assert_eq!(
+            v["usage"]["cache_creation_input_tokens"],
+            serde_json::Value::Null
+        );
     }
 
     /// #612: one planner inference is one frame, carrying the trigger and both frontier counts —
@@ -1241,6 +1323,9 @@ mod tests {
                 output_tokens: 1,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "u",
         )
@@ -1265,6 +1350,9 @@ mod tests {
                 output_tokens: 1,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "u",
         )
@@ -1290,6 +1378,9 @@ mod tests {
                 output_tokens: 1,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "u",
         );
