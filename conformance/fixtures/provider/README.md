@@ -16,6 +16,7 @@ directions byte-for-byte — no reference source was read.
 | `synthetic-sse-text-mentions-5xx.sse` | **Synthetic regression fixture, not a capture** (#297): a valid text turn whose answer *mentions* `HTTP 500` and `504 Gateway Time-out`. Pins the negative control — nothing in turn content may be retried. |
 | `synthetic-openai-markup-in-text.sse` | **Synthetic regression fixture, not a capture** (#398): OpenAI-shaped SSE where a tool call is spelled as **markup in the text channel**, split across two `delta.content` chunks. Pins the recovery — the span becomes a `tool_use` block and no markup survives in text. |
 | `synthetic-openai-markup-leak.sse` | **Synthetic regression fixture, not a capture** (#398): the reported leak — a text reply ending in a bare `</parameter>` / `<parameter>` / `</invoke>` tail. Pins the malformed branch — stripped, flagged, dropped with a visible note, retried once. |
+| `openai-prompt-cache-shape.response.http` | **Synthetic regression fixture, not a capture** (#661): the OpenAI `usage` shape with a warm prefix — `prompt_tokens_details:{"cached_tokens":…,"created_cache_tokens":0}` inside a `prompt_tokens` that already includes them. The nesting and keys are proven by the captures above (`openai/plain-nonstream` carries `cached_tokens`, `openai/usage-requested` carries both keys at zero); the figures are a live measurement recorded on issue #661, not a byte capture, so this file pins the MAPPING and the no-double-count arithmetic and claims no replay. |
 
 ## Instrument
 

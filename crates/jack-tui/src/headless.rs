@@ -443,6 +443,9 @@ mod tests {
                 output_tokens: 1,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
         })
         .await;
@@ -619,6 +622,9 @@ mod tests {
                 output_tokens: 2,
                 calls: 1,
                 unreported_calls: 0,
+                // #661: this stub's wire states no cache breakdown.
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
         })
         .await;

@@ -1394,6 +1394,20 @@ pub struct UsageTotals {
     /// enough: "did anything report?" cannot distinguish a complete measurement from a run where
     /// the first round reported and the tenth did not.
     pub unreported_calls: u32,
+    /// #661: prompt tokens served from the provider's **prefix cache**, summed across the run.
+    ///
+    /// `None` until some model call actually reports a cache breakdown, then a running sum — the
+    /// same discipline as the counts above. A run whose providers never mention the breakdown has
+    /// no cache figure, and `None` says exactly that; defaulting to `0` would launder "nobody
+    /// said" into "everybody said zero".
+    ///
+    /// A **breakdown of** `input_tokens`, never an addition to it: the OpenAI `usage` shape counts
+    /// cached tokens inside `prompt_tokens`, so adding would double a warm prefix's prompt cost.
+    pub cache_read_input_tokens: Option<u64>,
+    /// #661: prompt tokens **written to** the provider's prefix cache, summed across the run.
+    /// `None` until a call reports one; a breakdown of `input_tokens` on the same terms as
+    /// [`Self::cache_read_input_tokens`].
+    pub cache_creation_input_tokens: Option<u64>,
 }
 
 impl UsageTotals {
@@ -1406,6 +1420,17 @@ impl UsageTotals {
         self.output_tokens = self
             .output_tokens
             .saturating_add(u64::from(usage.output_tokens));
+        // #661: the cache counts are a BREAKDOWN of `input_tokens`, so they are accumulated
+        // alongside it and never into it. Each stays `None` until a call reports it, because a
+        // provider silent about its cache has not told us it served zero.
+        self.cache_read_input_tokens = fold_opt(
+            self.cache_read_input_tokens,
+            usage.cache_read_input_tokens.map(u64::from),
+        );
+        self.cache_creation_input_tokens = fold_opt(
+            self.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens.map(u64::from),
+        );
     }
 
     /// Record a model call that returned no count at all.
@@ -1447,7 +1472,46 @@ impl UsageTotals {
             output_tokens: self.output_tokens.saturating_add(other.output_tokens),
             calls: self.calls.saturating_add(other.calls),
             unreported_calls: self.unreported_calls.saturating_add(other.unreported_calls),
+            // #661: as with the counts, a pass that measured no cache figure cannot vanish from
+            // the parent's view — `None` + `Some` is `Some`, and `None` + `None` stays `None`.
+            cache_read_input_tokens: sum_opt(
+                self.cache_read_input_tokens,
+                other.cache_read_input_tokens,
+            ),
+            cache_creation_input_tokens: sum_opt(
+                self.cache_creation_input_tokens,
+                other.cache_creation_input_tokens,
+            ),
         }
+    }
+}
+
+/// #661: fold one call's optional breakdown count into a run-level `Option` sum.
+///
+/// `None` is contagious in exactly one direction: a call that did not report a count leaves the
+/// running total untouched (so a run whose first call reports and second does not still carries
+/// the first figure), while a total with nothing yet is seeded by the first report. It is never
+/// turned into `0` — an absent report is not a zero.
+#[must_use]
+fn fold_opt(total: Option<u64>, reported: Option<u64>) -> Option<u64> {
+    match (total, reported) {
+        (Some(sum), Some(n)) => Some(sum.saturating_add(n)),
+        (None, Some(n)) => Some(n),
+        (total, None) => total,
+    }
+}
+
+/// #661: sum two already-accumulated optional breakdown counts.
+///
+/// The mirror of [`fold_opt`] for two run totals (a multi-pass child run, #598): a `None` on one
+/// side is "that pass measured nothing here", so the other side survives rather than being lost.
+#[must_use]
+fn sum_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
 }
 
@@ -11178,6 +11242,8 @@ mod tests {
                 input_tokens: 1_200,
                 output_tokens: 4_096,
                 reasoning_tokens: 3_900,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             Event::ThinkingDelta {
                 text: "weighing ".repeat(50),
@@ -13814,6 +13880,8 @@ mod tests {
                 input_tokens: 26850,
                 output_tokens: 3,
                 reasoning_tokens: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             Event::MessageStop {
                 stop_reason: StopReason::EndTurn,
@@ -13856,6 +13924,8 @@ mod tests {
                     input_tokens: 100,
                     output_tokens: 10,
                     reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::ToolUse,
@@ -13869,6 +13939,8 @@ mod tests {
                     input_tokens: 200,
                     output_tokens: 4,
                     reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::EndTurn,
@@ -13903,11 +13975,60 @@ mod tests {
                 output_tokens: 14,
                 calls: 2,
                 unreported_calls: 0,
+                // #661: none of these stub rounds mentions a cache breakdown, so the run total
+                // stays `None` — "not reported", not "reported zero".
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "the run total is the sum over BOTH rounds (100+200 in, 10+4 out) — a last-wins \
              accumulator would report 200/4, and the pre-#598 literal would report 0/0"
         );
         witness("WITNESS #598 run_usage=in:300,out:14 rounds=2");
+    }
+
+    /// #661: the run-level cache totals SUM across calls, stay `None` until a call reports one,
+    /// and never leak into `input_tokens` (they are a breakdown of it).
+    #[test]
+    fn cache_totals_sum_as_breakdowns_and_stay_none_until_reported() {
+        let call = |input: u32, cached: Option<u32>, created: Option<u32>| jack_provider::Usage {
+            input_tokens: input,
+            output_tokens: 1,
+            reasoning_tokens: 0,
+            cache_read_input_tokens: cached,
+            cache_creation_input_tokens: created,
+        };
+
+        // Nothing reported: the totals stay `None` — not `Some(0)`.
+        let mut totals = UsageTotals::default();
+        totals.add(call(100, None, None));
+        assert_eq!(
+            (
+                totals.cache_read_input_tokens,
+                totals.cache_creation_input_tokens
+            ),
+            (None, None)
+        );
+
+        // A later call that DOES report seeds the sum; a silent call after it leaves it alone.
+        totals.add(call(200, Some(150), Some(0)));
+        assert_eq!(totals.cache_read_input_tokens, Some(150));
+        assert_eq!(
+            totals.cache_creation_input_tokens,
+            Some(0),
+            "a reported zero is a value, and it survives the fold"
+        );
+        totals.add(call(300, None, None));
+        assert_eq!(totals.cache_read_input_tokens, Some(150));
+        // The breakdown never inflates the prompt total: 100 + 200 + 300, not plus 150.
+        assert_eq!(totals.input_tokens, 600);
+
+        // A multi-pass child (#598): `None` on one side must not erase the other's figure.
+        let mut other = UsageTotals::default();
+        other.add(call(10, Some(7), None));
+        let both = totals.plus(other);
+        assert_eq!(both.cache_read_input_tokens, Some(157));
+        assert_eq!(both.cache_creation_input_tokens, Some(0));
+        assert_eq!(both.input_tokens, 610);
     }
 
     /// #598: a run whose provider reports NO usage reports zero, not a guess. The honest answer
@@ -13929,6 +14050,8 @@ mod tests {
                 output_tokens: 0,
                 calls: 1,
                 unreported_calls: 1,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "no provider-reported count must not become an invented one"
         );
@@ -13960,6 +14083,8 @@ mod tests {
                     input_tokens: 100,
                     output_tokens: 10,
                     reasoning_tokens: 0,
+                    cache_read_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 Event::MessageStop {
                     stop_reason: StopReason::ToolUse,
@@ -14001,6 +14126,8 @@ mod tests {
                 output_tokens: 10,
                 calls: 2,
                 unreported_calls: 1,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             "the measured round still counts, and the silent one is named"
         );
@@ -16493,6 +16620,8 @@ mod tests {
                         input_tokens: 42,
                         output_tokens: 0,
                         reasoning_tokens: 0,
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     Err(idle_stall_error()),
                 ])

@@ -172,6 +172,17 @@ run still reports the calls it did make. A count is only ever an **observation**
 call reported a count**, `0` means the provider said zero, and the two never collapse — cost fields
 stay `null`/omitted for the same reason.
 
+**The cache counts are a breakdown, never an addition (#661).** `cache_read_input_tokens` and
+`cache_creation_input_tokens` report how much of `input_tokens` the provider served from its prefix
+cache and how much it wrote back to it. In the OpenAI `usage` shape the cached tokens are counted
+INSIDE `prompt_tokens`, so adding the breakdown again would roughly double a warm-prefix turn's
+prompt cost; `input_tokens` therefore stays the reported prompt total, with the cache figures beside
+it. Only the `timings` arm of that wire reconstructs the total by adding (`input = cache_n +
+prompt_n`), because there `prompt_n` genuinely EXCLUDES the cache — that addition is the mapping,
+not a second count. On the same terms as every other count here, `null` means **the provider did not
+say** and `0` means **it said zero**: a server silent about its cache has not told us it served none.
+See `docs/provenance/provider/661-prompt-cache.md`.
+
 **A partial total is not a complete one (#657).** "Did anything report?" cannot distinguish a full
 measurement from a run whose first round reported and tenth did not. The run therefore carries how
 many calls it made and how many of those reported no count, and a run with any silent call is an

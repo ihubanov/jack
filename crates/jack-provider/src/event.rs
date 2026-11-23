@@ -275,6 +275,23 @@ pub enum Event {
         /// can be silently absent because thinking consumed the whole cap. `0` when the provider
         /// does not break its completion tokens down.
         reasoning_tokens: u32,
+        /// #661: how many of `input_tokens` the provider served from a **prefix cache**, when its
+        /// wire reports the breakdown.
+        ///
+        /// This is a **breakdown of** `input_tokens`, never an addition to it: the OpenAI `usage`
+        /// shape counts cached tokens INSIDE `prompt_tokens` — the committed capture
+        /// `plain-nonstream.response.http` states the identity in one body (`prompt_n` 1 +
+        /// `cache_n` 35 = `prompt_tokens` 36). Adding it again would roughly double a warm-prefix
+        /// turn's prompt cost.
+        ///
+        /// `None` means the provider **did not say**; `Some(0)` means it said zero. The two must
+        /// never collapse into each other — the same rule as the counts above (#657).
+        cache_read_input_tokens: Option<u32>,
+        /// #661: how many of `input_tokens` the provider **wrote to** its prefix cache, mirroring
+        /// `prompt_tokens_details.created_cache_tokens`. A breakdown of `input_tokens` on exactly
+        /// the same terms as the cached count above: `None` is "not reported", `Some(0)` is a
+        /// reported zero.
+        cache_creation_input_tokens: Option<u32>,
     },
     /// Per-token log probabilities, when requested and reported (#206/#208). Carries the entries
     /// the provider returned for the turn; an adapter whose wire cannot express logprobs never

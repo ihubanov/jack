@@ -24,6 +24,17 @@ pub struct Usage {
     /// produce no text at all because thinking consumed the cap. `0` when the provider is silent
     /// about it — an absent breakdown is not evidence that no reasoning happened.
     pub reasoning_tokens: u32,
+    /// #661: how many of `input_tokens` came from the provider's **prefix cache**, when its wire
+    /// reports the breakdown (`usage.prompt_tokens_details.cached_tokens` in the OpenAI shape).
+    ///
+    /// A breakdown of `input_tokens`, NOT an extra: that shape counts cached tokens inside
+    /// `prompt_tokens`, so this must never be added to it. `None` is "the provider did not say";
+    /// `Some(0)` is a reported zero.
+    pub cache_read_input_tokens: Option<u32>,
+    /// #661: how many of `input_tokens` were **written to** the prefix cache, mirroring
+    /// `created_cache_tokens`. Same terms as [`Self::cache_read_input_tokens`]: a breakdown of
+    /// `input_tokens`, and `None` (not reported) is distinct from `Some(0)` (reported zero).
+    pub cache_creation_input_tokens: Option<u32>,
 }
 
 /// A turn's [`Event`] frames, folded into the assistant output they describe.
@@ -154,11 +165,15 @@ impl TurnAssembler {
                 input_tokens,
                 output_tokens,
                 reasoning_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
             } => {
                 self.usage = Some(Usage {
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
                     reasoning_tokens: *reasoning_tokens,
+                    cache_read_input_tokens: *cache_read_input_tokens,
+                    cache_creation_input_tokens: *cache_creation_input_tokens,
                 });
             }
             Event::Logprobs { entries } => {
@@ -468,6 +483,8 @@ mod tests {
                 input_tokens: 12,
                 output_tokens: 7,
                 reasoning_tokens: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             },
             stop(StopReason::EndTurn),
         ]);
@@ -477,6 +494,8 @@ mod tests {
                 input_tokens: 12,
                 output_tokens: 7,
                 reasoning_tokens: 0,
+                cache_read_input_tokens: None,
+                cache_creation_input_tokens: None,
             })
         );
         assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));

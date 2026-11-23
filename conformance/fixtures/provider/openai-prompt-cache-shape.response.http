@@ -1,0 +1,23 @@
+# #661 CAPTURED **SHAPE**, NOT A BYTE-CAPTURED REPLY.
+#
+# The nesting and key names below are proven by committed captures:
+#   - `openai/plain-nonstream.response.http` -> `usage.prompt_tokens_details.cached_tokens`
+#   - `openai/usage-requested.response.http` -> `prompt_tokens_details:{"cached_tokens":0,"created_cache_tokens":0}`
+#                                               (the streamed/vLLM shape, BOTH keys present, at zero)
+#
+# The FIGURES are not in this tree. `31360` and `31436` come from a live measurement recorded on
+# issue #661 note 34620 against the benchmark gateway: a 31,436-token prompt on a warm prefix
+# reported `cached_tokens` 31,360. Grepping origin/main for those numbers returns nothing, which is
+# exactly why this file says SHAPE and not capture. It pins the MAPPING and the no-double-count
+# arithmetic, and it does not claim a byte-for-byte replay.
+#
+# The `created_cache_tokens` zero follows the committed `usage-requested` shape (key PRESENT at
+# zero, which is `Some(0)`, not "absent") and note 34620's cold-row accounting, which reports the
+# created count only on the cold request; a key present at zero is the conservative reading.
+#
+# This file lives under `provider/` with the other SYNTHETIC shapes: `openai/` holds real-server
+# captures only (see its README).
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+
+{"choices":[{"finish_reason":"stop","index":0,"message":{"role":"assistant","content":"Done."}}],"created":1795318150,"model":"benchmark-gateway","object":"chat.completion","usage":{"completion_tokens":12,"prompt_tokens":31436,"total_tokens":31448,"prompt_tokens_details":{"cached_tokens":31360,"created_cache_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"id":"chatcmpl-jack661cache"}

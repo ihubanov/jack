@@ -782,13 +782,31 @@ impl<R: BufRead> OpenAiDecoder<R> {
             let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
                 .as_u64()
                 .unwrap_or(0);
-            Some((prompt, completion, reasoning))
+            // #661: the OpenAI shape ALSO breaks the prompt down by cache. `as_u64()` on a missing
+            // key is `None` and stays `None`: "the provider did not say" must never collapse into
+            // "the provider said zero". `Some(0)` is a real report (`usage-requested.response.http`
+            // captures exactly that: `{"cached_tokens":0,"created_cache_tokens":0}`).
+            //
+            // These are a BREAKDOWN of `prompt_tokens`, not an addition to it. The non-streaming
+            // capture proves the identity in one body — `prompt_n` 1 + `cache_n` 35 =
+            // `prompt_tokens` 36 — so summing them into the input count would double a warm
+            // prefix's prompt cost. The `timings` arm below adds its cache count for the opposite
+            // reason: there `prompt_n` EXCLUDES the cache, so adding reconstructs the same total.
+            // The two arms are exclusive (`usage` wins), which is what keeps a server that states
+            // both from being counted twice. Do not unify their arithmetic.
+            let details = &usage["prompt_tokens_details"];
+            let cached = details["cached_tokens"].as_u64();
+            let created = details["created_cache_tokens"].as_u64();
+            Some((prompt, completion, reasoning, cached, created))
         };
-        if let Some((prompt, completion, reasoning)) = reported() {
+        if let Some((prompt, completion, reasoning, cached, created)) = reported() {
             self.pending.push_back(Ok(Event::Usage {
                 input_tokens: u32::try_from(prompt).unwrap_or(u32::MAX),
                 output_tokens: u32::try_from(completion).unwrap_or(u32::MAX),
                 reasoning_tokens: u32::try_from(reasoning).unwrap_or(u32::MAX),
+                // #661: carried through as the wire stated them — `None` when absent.
+                cache_read_input_tokens: cached.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                cache_creation_input_tokens: created.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             }));
         } else if let Some(timings) = value.get(TIMINGS_FIELD).filter(|t| !t.is_null()) {
             // #598: a STREAMED response on this wire carries no `usage` object at all — its counts
@@ -815,6 +833,16 @@ impl<R: BufRead> OpenAiDecoder<R> {
                 // of the cap went to hidden reasoning. Reporting `0` here means "not stated", not
                 // "none happened", exactly as the Messages-API arm above records it.
                 reasoning_tokens: 0,
+                // #661: the SAME cache count, surfaced as the breakdown it also is. The addition
+                // above is deliberately kept: on this wire `prompt_n` EXCLUDES the cache, so
+                // adding reconstructs the total the `usage` shape reports (1 + 35 = 36). The
+                // figure below is the breakdown OF that total, so it is reported, never re-added.
+                // `cache_n` absent means this wire said nothing about the cache.
+                cache_read_input_tokens: timings["cache_n"]
+                    .as_u64()
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                // #661: `timings` has no created-cache key, so this arm cannot state it.
+                cache_creation_input_tokens: None,
             }));
         }
     }
@@ -1233,6 +1261,101 @@ mod tests {
             Some((48, 6)),
             "cached + uncached prompt tokens, 24 + 24, and predicted_n 6"
         );
+    }
+
+    #[test]
+    fn a_warm_prefix_reports_its_cache_breakdown_without_inflating_the_input() {
+        // #661: the benchmark gateway reports prefix reuse in the OpenAI shape, and Jack read
+        // NEITHER `prompt_tokens_details.cached_tokens` NOR `created_cache_tokens`, so every warm
+        // reply recorded zero cache_read/zero cache_creation — indistinguishable from a genuinely
+        // uncached one.
+        //
+        // CAPTURED SHAPE, NOT A CAPTURE: the nesting/keys are proven by
+        // `openai/plain-nonstream.response.http` and `openai/usage-requested.response.http`; the
+        // 31,436 / 31,360 figures are a LIVE measurement on issue #661 note 34620, not in the tree.
+        let Some(fixture) = read_fixture("provider/openai-prompt-cache-shape.response.http") else {
+            return;
+        };
+        let turn = assemble(&fixture);
+        let usage = turn.usage.expect("the reply reports usage");
+
+        // The breakdown is SURFACED, not discarded.
+        assert_eq!(
+            usage.cache_read_input_tokens,
+            Some(31_360),
+            "a warm prefix must report what the provider said it served from cache"
+        );
+        // A present key at zero is `Some(0)` — a REPORTED zero, which must stay distinguishable
+        // from a key the provider never sent (`None`, asserted in the absent-case test below).
+        assert_eq!(
+            usage.cache_creation_input_tokens,
+            Some(0),
+            "created_cache_tokens is present and zero, so it is a reported zero"
+        );
+
+        // THE ANTI-DOUBLE-COUNT GUARD. In this shape the cached tokens are ALREADY INSIDE
+        // `prompt_tokens`: `plain-nonstream.response.http` states the identity in one body
+        // (`prompt_n` 1 + `cache_n` 35 = `prompt_tokens` 36; here 31,436 is the stated total and
+        // 31,360 is the cached part of it). Adding the breakdown again would report 62,796 and
+        // roughly double a warm trial's prompt cost.
+        assert_eq!(
+            usage.input_tokens, 31_436,
+            "input_tokens must be the reported prompt_tokens, NOT prompt_tokens + cached_tokens"
+        );
+        assert_ne!(
+            usage.input_tokens,
+            31_436 + 31_360,
+            "the cache count is a breakdown of input_tokens and must never be added to it"
+        );
+    }
+
+    #[test]
+    fn an_absent_prompt_tokens_details_is_unreported_not_zero() {
+        // #661: "the provider did not say" must never collapse into "the provider said zero".
+        // This body carries a complete `usage` object with NO `prompt_tokens_details` at all, so
+        // both cache counts are `None` — the same rule the `usage`/`timings` arms already follow.
+        let body = serde_json::json!({
+            "choices": [{ "index": 0, "finish_reason": "stop",
+                          "message": { "role": "assistant", "content": "hi" } }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 2 }
+        })
+        .to_string();
+        let mut asm = TurnAssembler::new();
+        for frame in OpenAiDecoder::new(Cursor::new(body.into_bytes())) {
+            asm.push(&frame.expect("inline body decodes"));
+        }
+        let usage = asm.finish().usage.expect("the reply reports usage");
+        assert_eq!(
+            usage.cache_read_input_tokens, None,
+            "no prompt_tokens_details means the provider did not say, not that it said zero"
+        );
+        assert_eq!(usage.cache_creation_input_tokens, None);
+        assert_eq!(usage.input_tokens, 100, "the prompt count is unaffected");
+    }
+
+    #[test]
+    fn a_cached_streamed_prefix_surfaces_cache_n_as_a_breakdown() {
+        // #661: the `timings` arm reconstructs the total by ADDING `cache_n` to `prompt_n` (there
+        // `prompt_n` genuinely EXCLUDES the cache: 24 + 24 = 48). That addition is correct and is
+        // preserved. The same `cache_n` is ALSO the breakdown of that total, so it is reported
+        // alongside rather than folded in a second time.
+        let Some(token_ceiling) = read_fixture("provider/openai/token-ceiling.response.http")
+        else {
+            return;
+        };
+        let usage = assemble(&token_ceiling).usage.expect("reports usage");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (48, 6),
+            "the arithmetic is unchanged: cache_n 24 + prompt_n 24, predicted_n 6"
+        );
+        assert_eq!(
+            usage.cache_read_input_tokens,
+            Some(24),
+            "cache_n is the cached share of that 48-token prompt"
+        );
+        // `timings` has no created-cache key, so that arm cannot state it.
+        assert_eq!(usage.cache_creation_input_tokens, None);
     }
 
     #[test]
