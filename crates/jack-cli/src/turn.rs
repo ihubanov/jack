@@ -302,32 +302,26 @@ impl StopFrame {
     /// Called only on a path that is about to `process::exit`, so the flush inside [`emit_line`] is
     /// what makes the frame survive the exit — the process never reaches its ordinary epilogue.
     ///
-    /// Every count is honest and minimal: `num_turns` is 0 and `usage` is zero because neither the
-    /// backstop nor the peer arm holds a `RunResult` (the turn never returned). That is a
-    /// measurement of the frames written so far, not a guess about the turn — and the frame says
-    /// `subtype: "error"` / `stop_reason: "interrupted"` so a consumer can never read a truncated
-    /// trial as a completed one.
+    /// Every count is what the run had actually SPENT when the signal arrived: #669, the turn and
+    /// usage figures come from the shared mirror the loop advances as it goes, because the loop's
+    /// own locals die with the future this thread never awaits. A kill before the first completed
+    /// call still reports `calls == 0` — the frame renders that as `null`, so "nothing measured"
+    /// stays distinct from a measured zero. The frame says `subtype: "error"` /
+    /// `stop_reason: "interrupted"` so a consumer can never read a truncated trial as a completed
+    /// one.
     fn emit(&self) {
         if self.format != "stream-json" {
             return;
         }
         let mut seq = self.seq.load(Ordering::Relaxed);
+        // #669: the turns and tokens this run had spent, read from the loop's own mirrored
+        // storage rather than reported as a flat zero.
+        let (num_turns, spent) = self.counters.turns_and_usage();
         emit_interrupted_result(
             &self.session_id,
             String::new(),
-            0,
-            RunUsage {
-                // #657: no model call ran, so nothing was MEASURED. Zero calls and zero
-                // unreported calls is the "no measurement" state the frame renders as `null`.
-                input_tokens: 0,
-                output_tokens: 0,
-                calls: 0,
-                unreported_calls: 0,
-                // #661: no model call ran on this path, so there is no cache breakdown to
-                // report — `None`, never a fabricated `0`.
-                cache_read_input_tokens: None,
-                cache_creation_input_tokens: None,
-            },
+            num_turns,
+            run_usage_of(spent),
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
             self.counters.malformed_tool_calls(),
@@ -3659,34 +3653,21 @@ fn emit_stopped_result(
     // and this terminal one — the same rule the ordinary `emit_result` call follows.
     let mut seq = stream_seq.load(Ordering::Relaxed);
     let (num_turns, usage, text) = match run_result {
+        // #669: one mapping for the run-level total, shared with the signal paths below — the
+        // cache breakdown must not be carried on one arm and dropped on another.
         Some(result) => (
             result.turns,
-            RunUsage {
-                input_tokens: result.usage.input_tokens,
-                output_tokens: result.usage.output_tokens,
-                calls: result.usage.calls,
-                unreported_calls: result.usage.unreported_calls,
-                // #661: the real cache breakdown, or `None` if no call reported one.
-                cache_read_input_tokens: result.usage.cache_read_input_tokens,
-                cache_creation_input_tokens: result.usage.cache_creation_input_tokens,
-            },
+            run_usage_of(result.usage),
             final_text(&result.messages),
         ),
-        None => (
-            0,
-            RunUsage {
-                // #657: no `RunResult` to read, so nothing was measured.
-                input_tokens: 0,
-                output_tokens: 0,
-                calls: 0,
-                unreported_calls: 0,
-                // #661: no model call ran on this path, so there is no cache breakdown to
-                // report — `None`, never a fabricated `0`.
-                cache_read_input_tokens: None,
-                cache_creation_input_tokens: None,
-            },
-            String::new(),
-        ),
+        // #669: no `RunResult` to read — the loop was parked, or the transport failed — so the
+        // figures come from the shared mirror the loop advances as it goes. A kill before the
+        // first completed call still reports `calls == 0`, which the frame renders as `null`, so
+        // "nothing measured" stays distinct from a measured zero.
+        None => {
+            let (turns, spent) = prep.agent.run_counters().turns_and_usage();
+            (turns, run_usage_of(spent), String::new())
+        }
     };
     // The shape itself lives in [`emit_interrupted_result`]: the signal threads that owe this same
     // frame have no `Prepared` to borrow, so the ONE writer takes values. Resolving the facts here
@@ -3958,6 +3939,24 @@ fn graph_counts_of(counters: &jack_core::RunCounters) -> stream_json::GraphCount
         max_width_used,
         write_set_violations,
     )
+}
+
+/// #669: the frame's usage shape from a run-level total.
+///
+/// One conversion, used by every writer that reports what a run SPENT rather than what a returned
+/// `RunResult` holds — so the cache breakdown can never be carried on one path and dropped on
+/// another.
+fn run_usage_of(totals: jack_core::UsageTotals) -> RunUsage {
+    RunUsage {
+        input_tokens: totals.input_tokens,
+        output_tokens: totals.output_tokens,
+        // #657: `calls == 0` is "no call reported a count", which the frame renders as `null`.
+        calls: totals.calls,
+        unreported_calls: totals.unreported_calls,
+        // #661: a breakdown of `input_tokens`, never added to it, and `None` when unreported.
+        cache_read_input_tokens: totals.cache_read_input_tokens,
+        cache_creation_input_tokens: totals.cache_creation_input_tokens,
+    }
 }
 
 /// #659: the gate's internal trace word, translated to the frame's own vocabulary.
