@@ -142,15 +142,15 @@ mod tests {
     /// spill and debug-sink writers both do).
     #[test]
     fn with_home_set_a_tilde_path_expands_from_it() {
-        let home = Path::new("/home/someone");
+        let home = Path::new("/home/u");
         assert_eq!(
             expand_tilde_in(Path::new("~/.local/state/jack-fleet/LANE.md"), Some(home)),
-            PathBuf::from("/home/someone/.local/state/jack-fleet/LANE.md"),
+            PathBuf::from("/home/u/.local/state/jack-fleet/LANE.md"),
             "a `~/…` path must resolve under the user's own home"
         );
         assert_eq!(
             expand_tilde_in(Path::new("~"), Some(home)),
-            PathBuf::from("/home/someone"),
+            PathBuf::from("/home/u"),
             "a bare `~` is the home directory"
         );
     }
