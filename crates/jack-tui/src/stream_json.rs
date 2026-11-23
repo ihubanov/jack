@@ -1067,6 +1067,19 @@ impl ResultEvent {
     ///
     /// `from_run` builds the observed success record; a caller that KNOWS the turn was not an
     /// answer (jack-core's `TurnVerdict`, #193) must not report `"success"` for an empty turn.
+    /// #680: attach the run's measured model-call time.
+    ///
+    /// `from_run` still defaults this to `0` so every existing caller and pinned test keeps its
+    /// shape, and a caller that measured nothing is not silently given a number. The reference CLI
+    /// emits a REAL figure here (`duration_api_ms: 1394` against `duration_ms: 29359` in the
+    /// captured `stream-json.jsonl`), so a constant `0` made Jack's frame understate the one
+    /// quantity a harness needs to separate model time from harness time.
+    #[must_use]
+    pub fn with_duration_api_ms(mut self, ms: u64) -> Self {
+        self.duration_api_ms = ms;
+        self
+    }
+
     #[must_use]
     pub fn with_subtype(mut self, subtype: impl Into<String>) -> Self {
         let subtype = subtype.into();
@@ -1213,6 +1226,42 @@ mod tests {
         // M1 gaps: no pricing surface → null cost, omitted modelUsage (not fabricated 0).
         assert_eq!(v["total_cost_usd"], serde_json::Value::Null);
         assert!(v.get("modelUsage").is_none(), "modelUsage omitted in M1");
+    }
+
+    /// #680: the terminal frame carries the run's measured model time when a caller attaches it.
+    ///
+    /// Before this `duration_api_ms` was a hardcoded `0` with no way to set it, so a harness read a
+    /// MEASURED zero out of every run. The captured reference frame reports a real figure
+    /// (`duration_api_ms: 1394` beside `duration_ms: 29359`), so the constant was the gap.
+    #[test]
+    fn the_result_frame_reports_the_measured_api_time() {
+        let stub_usage = crate::RunUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            calls: 1,
+            unreported_calls: 0,
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+        };
+        let measured = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            29_359,
+            stub_usage.clone(),
+            "u",
+        )
+        .with_duration_api_ms(1_394);
+        let v = serde_json::to_value(&measured).unwrap();
+        assert_eq!(v["duration_api_ms"], 1_394);
+        // The two clocks stay separate: total wall time above, model time here.
+        assert_eq!(v["duration_ms"], 29_359);
+
+        // A caller that measured nothing attaches nothing, and the key keeps the honest zero
+        // rather than a fabricated figure.
+        let silent = ResultEvent::from_run("sid", "hi", StopReason::EndTurn, 0, 7, stub_usage, "u");
+        assert_eq!(serde_json::to_value(&silent).unwrap()["duration_api_ms"], 0);
     }
 
     /// #657: a run that measured NOTHING says so with `null`, not `0`. Zero is a count; null is

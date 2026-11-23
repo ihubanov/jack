@@ -181,6 +181,7 @@ impl HeadlessUi {
                 stop_reason,
                 num_turns,
                 duration_ms,
+                duration_api_ms,
                 usage,
             } => {
                 let ev = ResultEvent::from_run(
@@ -191,7 +192,8 @@ impl HeadlessUi {
                     *duration_ms,
                     usage.clone(),
                     self.next_id(),
-                );
+                )
+                .with_duration_api_ms(*duration_api_ms);
                 if let Ok(line) = serde_json::to_string(&ev) {
                     self.write_line(&line);
                 }
@@ -438,6 +440,8 @@ mod tests {
             stop_reason: StopReason::EndTurn,
             num_turns: 1,
             duration_ms: 1,
+            // #680: no model call, so no wire time was measured.
+            duration_api_ms: 0,
             usage: crate::RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
@@ -617,6 +621,8 @@ mod tests {
             stop_reason: StopReason::EndTurn,
             num_turns: 1,
             duration_ms: 42,
+            // #680: this stub measured nothing.
+            duration_api_ms: 0,
             usage: crate::RunUsage {
                 input_tokens: 10,
                 output_tokens: 2,

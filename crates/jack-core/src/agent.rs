@@ -2272,6 +2272,10 @@ pub struct RunCounters {
     /// for the same reason the counters above are: the terminal frames for a run stopped from
     /// outside read it from here, and a signal thread cannot borrow the agent.
     done_or_continue: Arc<Mutex<crate::reasoning::DoneOrContinueCounts>>,
+    /// #680: model-call milliseconds this run has spent on the wire. A signal thread owes the
+    /// terminal frame too, and it cannot borrow the agent, so the figure is read from here rather
+    /// than from the loop's stack.
+    api_ms_spent: Arc<AtomicU64>,
 }
 
 impl RunCounters {
@@ -2320,6 +2324,16 @@ impl RunCounters {
     #[must_use]
     pub fn malformed_tool_calls(&self) -> u32 {
         self.malformed_tool_calls.load(Ordering::Relaxed)
+    }
+
+    /// #680: model-call milliseconds this run has spent on the wire.
+    ///
+    /// `0` is BOTH "no call ran yet" and the pre-#680 constant, which is why this alone does not
+    /// make a frame trustworthy: the frame pairs it with `num_turns`, so a run that made calls and
+    /// reports `0` here is visibly a measurement that failed rather than a fast run.
+    #[must_use]
+    pub fn api_ms(&self) -> u64 {
+        self.api_ms_spent.load(Ordering::Relaxed)
     }
 
     /// #659: the stop gate's tally, read from the loop's own storage so the frame reports the
@@ -2521,6 +2535,12 @@ pub struct Agent {
     /// this pair is a copy written at the same points, not a second source of truth.
     turns_spent: Arc<AtomicU32>,
     usage_spent: Arc<Mutex<UsageTotals>>,
+    /// #680: model-call wall time this run has spent **on the wire**, summed across every call
+    /// that reached a provider — what the terminal frame reports as `duration_api_ms`.
+    ///
+    /// Not part of [`UsageTotals`]: that struct measures TOKENS, and its `calls`/
+    /// `unreported_calls` invariants describe token reporting, which elapsed time does not share.
+    api_ms_spent: Arc<AtomicU64>,
     /// #515: the reply-language guard's judge (Hunch). `None` disables the guard — a sub-agent and
     /// any build without a judge keep the pre-#515 behaviour byte for byte, which is what the anchor
     /// alone already gives them. Armed by [`Self::with_language_guard`].
@@ -2703,6 +2723,7 @@ impl Agent {
             stop_gate: Arc::new(Mutex::new(StopGateTally::default())),
             turns_spent: Arc::new(AtomicU32::new(0)),
             usage_spent: Arc::new(Mutex::new(UsageTotals::default())),
+            api_ms_spent: Arc::new(AtomicU64::new(0)),
             language_judge: None,
             language_stats: Arc::new(Mutex::new(crate::language_guard::GuardStats::default())),
             read_budget_nudged: AtomicBool::new(false),
@@ -3027,6 +3048,7 @@ impl Agent {
             turns_spent: Arc::clone(&self.turns_spent),
             usage_spent: Arc::clone(&self.usage_spent),
             done_or_continue: Arc::clone(&self.done_or_continue),
+            api_ms_spent: Arc::clone(&self.api_ms_spent),
         }
     }
 
@@ -3584,6 +3606,10 @@ impl Agent {
         // here, and a signal thread reading the previous turn's figures would report a run that
         // never happened.
         self.mirror_progress(0, UsageTotals::default());
+        // #680: the same per-RUN window for the model-time total. The `Agent` outlives a run on
+        // the interactive path, so without this a second turn would report the first one's wire
+        // time as its own.
+        self.api_ms_spent.store(0, Ordering::Relaxed);
         // #675: one `run` is one operator ask. The ledger's `turn` counts these, so a ten-round
         // tool loop logs one turn and ten rounds — the distinction `round` alone cannot express.
         self.user_turns.fetch_add(1, Ordering::Relaxed);
@@ -6098,6 +6124,12 @@ impl Agent {
         // ambient scope below hands the token to the transport, which polls it while it waits and
         // returns [`jack_provider::CANCELLED_BEFORE_HEADERS`] instead of parking. The caller ends
         // the turn `Aborted`; the abandoned request stays bounded by its own first-byte deadline.
+        // #680: the ONE clock for this model call. `stream_attempt` returns only after the
+        // response's first body byte (#480 — the live transport parks until then), so the elapsed
+        // time at that point IS time-to-first-byte, and the elapsed time after `drive` is the
+        // call's total. Both are measured here rather than in the transport so an adapter cannot
+        // start or stop the clock differently from its peers.
+        let api_started = Instant::now();
         let stream = jack_provider::cancel::with_cancel(cancel.map(CancelToken::signal), || {
             self.provider.stream_attempt(request, attempt)
         })
@@ -6105,7 +6137,13 @@ impl Agent {
             error,
             tool_started: false,
         })?;
+        let ttfb_ms = api_started.elapsed().as_millis() as u64;
         let outcome = drive(stream, observer).await;
+        let api_ms = api_started.elapsed().as_millis() as u64;
+        // #680: model-call time is summed over the RUN, and per ATTEMPT here — a retried call
+        // spent that wall time on the wire too, so counting only the successful attempt would
+        // under-report exactly the runs that are slow because they retry.
+        self.api_ms_spent.fetch_add(api_ms, Ordering::Relaxed);
         // #675: one line per model **call**, written after the reply so the provider's own counts
         // ride the same line as the sent half. The record is fail-open by construction — an
         // unwritable config home or a disabled switch must never fail a turn that already got its
@@ -6115,6 +6153,14 @@ impl Agent {
         // A failure *constructing* the stream returns above and writes nothing, because no request
         // was made.
         let usage = outcome.as_ref().ok().and_then(|turn| turn.usage.as_ref());
+        // #680: the per-request WIRE timing, in the log the operator actually reads. It sits
+        // beside the token ledger line so one model call's cost and its two clocks are readable
+        // together. Shapes only — a time, a count and the model id, never a prompt or a reply.
+        jack_provider::debug::log(&format!(
+            "model-call ttfb_ms={ttfb_ms} total_ms={api_ms} output_tokens={} attempt={attempt} "
+            "model={model} agent={}",
+            self.config.agent_id.as_deref().unwrap_or("main"),
+        ));
         self.write_ledger(&ledger_snapshot, model, usage);
         outcome
     }
@@ -26841,5 +26887,150 @@ mod tests {
                 "request {i} carried a deliver steer with no budget declared"
             );
         }
+    }
+
+    /// #680: a provider that answers only after a deliberate delay, so a measured api time cannot
+    /// be confused with a genuinely fast call. `stream` is synchronous by contract (the live
+    /// transport parks until the first byte, #480), so the delay is spent here on purpose.
+    struct SlowProvider {
+        delay: std::time::Duration,
+    }
+
+    impl Provider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow-stub"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            std::thread::sleep(self.delay);
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(Event::TextDelta {
+                    text: "hi".into(),
+                }),
+                Ok(Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    /// #680: a tool that burns wall time WITHOUT touching the wire, so the two clocks can be told
+    /// apart. If tool time leaked into `api_ms` this is what would reveal it.
+    struct SlowRunner(std::time::Duration);
+
+    #[async_trait]
+    impl ToolRunner for SlowRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            std::thread::sleep(self.0);
+            ToolOutput {
+                content: "slept".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    fn a_user_ask(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    /// #680: `duration_api_ms` must report REAL model time.
+    ///
+    /// It was a hardcoded `0` — unconditionally, for every run — so a harness reading the frame
+    /// could not tell a fast run from an unmeasured one. The provider here refuses to answer for
+    /// 120 ms, so a zero would mean the clock never ran rather than that the call was quick.
+    #[tokio::test]
+    async fn a_real_model_call_reports_non_zero_api_time() {
+        let agent = Agent::new(
+            Box::new(SlowProvider {
+                delay: std::time::Duration::from_millis(120),
+            }),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run(vec![a_user_ask("say hi")])
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let api_ms = agent.run_counters().api_ms();
+        assert!(
+            api_ms >= 100,
+            "a call that spent at least 120 ms on the wire must report it, got {api_ms}"
+        );
+    }
+
+    /// #680: the modelled time is MODEL time — tool work must not be counted into it.
+    ///
+    /// This is the assertion that gives the number meaning: a harness subtracts `duration_api_ms`
+    /// from `duration_ms` to size Jack's own overhead, so a tool's wall time leaking into the API
+    /// clock would hide exactly the overhead the measurement exists to expose.
+    #[tokio::test]
+    async fn api_time_excludes_the_time_spent_in_tools() {
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("slow_tool".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(4),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "slow_tool".into(),
+                description: "Burn wall time without calling a model".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(SlowRunner(std::time::Duration::from_millis(200))),
+        );
+
+        let started = Instant::now();
+        let run = agent
+            .run(vec![a_user_ask("use the tool")])
+            .await
+            .expect("the turn completes");
+        let total_ms = started.elapsed().as_millis() as u64;
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+
+        let api_ms = agent.run_counters().api_ms();
+        assert!(
+            total_ms >= 200,
+            "the tool really did burn 200 ms, so the run cannot be faster: {total_ms}"
+        );
+        assert!(
+            api_ms < 150,
+            "200 ms of TOOL time must not be reported as model time: api_ms={api_ms} of {total_ms}"
+        );
     }
 }

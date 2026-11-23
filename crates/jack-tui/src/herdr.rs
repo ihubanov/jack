@@ -76,16 +76,20 @@ impl HerdrPublisher {
                 stop_reason,
                 num_turns,
                 duration_ms,
+                duration_api_ms,
                 usage,
-            } => serde_json::to_value(ResultEvent::from_run(
-                session_id.clone(),
-                result.clone(),
-                stop_reason.clone(),
-                *num_turns,
-                *duration_ms,
-                usage.clone(),
-                self.next_id(),
-            ))
+            } => serde_json::to_value(
+                ResultEvent::from_run(
+                    session_id.clone(),
+                    result.clone(),
+                    stop_reason.clone(),
+                    *num_turns,
+                    *duration_ms,
+                    usage.clone(),
+                    self.next_id(),
+                )
+                .with_duration_api_ms(*duration_api_ms),
+            )
             .ok()?,
             // No pinned frame shape for these at the seam (turn boundaries, tool lifecycle, ...).
             _ => return None,
@@ -151,6 +155,8 @@ mod tests {
             stop_reason: StopReason::EndTurn,
             num_turns: 1,
             duration_ms: 5,
+            // #680: this stub measured nothing, so the frame reports the honest zero.
+            duration_api_ms: 0,
             usage: RunUsage {
                 input_tokens: 1,
                 output_tokens: 1,
