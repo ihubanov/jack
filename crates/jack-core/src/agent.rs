@@ -9200,12 +9200,20 @@ const SHELL_PREFIX_ARGUMENTS: &[(&str, &[&str], usize)] = &[
     // `nice -n 10 cmd` / `--adjustment=10` (the `=` form needs no skip) / legacy `nice -10 cmd`.
     ("nice", &["-n", "--adjustment"], 0),
     // `ionice -c 3 -n 7 cmd`; the attached `-c3` / `-n7` forms need no skip.
-    ("ionice", &["-c", "-n", "-p", "--class", "--classdata", "--pid"], 0),
+    (
+        "ionice",
+        &["-c", "-n", "-p", "--class", "--classdata", "--pid"],
+        0,
+    ),
     // `timeout [-s SIG] [-k DURATION] DURATION cmd` — the positional DURATION is mandatory, so
     // without the count `timeout 5s sleep 5` would read `5s` as the command.
     ("timeout", &["-s", "-k", "--signal", "--kill-after"], 1),
     // `stdbuf -oL cmd` (attached) and `stdbuf -o L cmd` (detached).
-    ("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"], 0),
+    (
+        "stdbuf",
+        &["-i", "-o", "-e", "--input", "--output", "--error"],
+        0,
+    ),
 ];
 
 /// Skip a wrapper's own options — and the values they consume — so the wrapped command is left at
