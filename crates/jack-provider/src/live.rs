@@ -168,7 +168,12 @@ fn log_no_response(attempt: Option<u32>) {
 /// A [`Transport`] that speaks HTTP to the Messages endpoint via `reqwest`.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
-    client: reqwest::Client,
+    /// #672: behind a lock so a send/connect failure can **replace** it. A `reqwest::Client`
+    /// clone shares one connection pool, and the pool is what hands out the dead socket after a
+    /// router reboot; the only public way to drop a pooled connection is to drop the client that
+    /// owns it. Every request clones the current client out under this lock and releases it
+    /// immediately, so no request holds it across an await.
+    client: Arc<std::sync::Mutex<reqwest::Client>>,
     timeouts: RequestTimeouts,
     /// #325: **one** runtime for the life of the transport. Hyper drives a pooled connection
     /// from a task on the runtime that dispatched it, so a runtime that dies with a single
@@ -196,13 +201,7 @@ impl ReqwestTransport {
     ///
     /// [`ProviderError::Transport`] if the client cannot be constructed.
     pub fn with_timeouts(timeouts: RequestTimeouts) -> Result<Self, ProviderError> {
-        // A short idle lifetime for pooled connections: the gateway closes idle keep-alive
-        // sockets on its own schedule, and a request written onto one it already closed fails
-        // at send. Dropping idle sockets early makes that race rare; the retry covers the rest.
-        let client = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| ProviderError::Transport(format!("reqwest client: {e}")))?;
+        let client = build_client()?;
         // Multi-thread: the lead and every sub-agent share this transport and can have requests
         // in flight at the same time, and `block_on` on a multi-threaded runtime is legal from
         // any number of plain threads. Two workers are enough to drive the connections without
@@ -214,11 +213,89 @@ impl ReqwestTransport {
             .build()
             .map_err(|e| ProviderError::Transport(format!("runtime: {e}")))?;
         Ok(Self {
-            client,
+            client: Arc::new(std::sync::Mutex::new(client)),
             timeouts,
             runtime: Some(Arc::new(runtime)),
         })
     }
+}
+
+/// The one definition of the HTTP client every request is cloned from (#672).
+///
+/// Three settings, each answering a way a healthy gateway connection dies between turns:
+///
+/// * `pool_idle_timeout` — the gateway closes idle keep-alive sockets on its own schedule, and a
+///   request written onto one it already closed fails at send. Dropping idle sockets early makes
+///   that race rare.
+/// * `tcp_keepalive` — a NAT/router that forgets the flow (the operator's reboot) leaves the
+///   socket ESTABLISHED locally while no longer being routable. A keepalive probe notices and
+///   closes it instead of letting a request be written into a black hole.
+/// * `connect_timeout` — a connect that would otherwise sit for the full first-byte deadline.
+///
+/// None of these is sufficient alone; with "evict on failure" ([`evict_client`]) they are what
+/// turns a dead pool entry into one retried request instead of a dead turn.
+fn build_client() -> Result<reqwest::Client, ProviderError> {
+    reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| ProviderError::Transport(format!("reqwest client: {e}")))
+}
+
+/// The client currently installed in the slot (#672). The lock is released before the returned
+/// clone is used, so a send never holds it across an await.
+fn current_client(slot: &Arc<std::sync::Mutex<reqwest::Client>>) -> reqwest::Client {
+    // A poisoned lock must not take the transport down: the client behind it is still a valid
+    // handle (poisoning only means some other thread panicked while holding it).
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// **Evict the connection pool** (#672): replace the client, dropping every pooled socket it owns.
+///
+/// `reqwest` exposes no way to evict a single entry, and a `Client` clone shares its pool — so
+/// the only handle that can release a dead socket is the one that owns it. Replacing the slot is
+/// therefore the eviction: the next [`current_client`] hands out a client with an empty pool, and
+/// the next request must open a fresh connection.
+///
+/// The replacement is built from the same [`build_client`] settings; a construction failure is
+/// swallowed because the old client is still usable and a failed send is already being reported.
+fn evict_client(slot: &Arc<std::sync::Mutex<reqwest::Client>>) {
+    let Ok(fresh) = build_client() else {
+        return;
+    };
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stale = std::mem::replace(&mut *guard, fresh);
+    // Dropped outside the lock: `Client`'s drop may run its own cleanup.
+    drop(guard);
+    drop(stale);
+}
+
+/// #672: whether a transport failure says the **pooled connection itself** is bad, as opposed to
+/// a deterministic rejection (DNS, TLS, a refused port) that would fail identically on a fresh
+/// socket. Only the former is worth an eviction: rebuilding the pool for a refused port would
+/// spend a client construction per attempt and change nothing.
+fn is_pooled_connection_failure(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "connection reset",
+        "reset by peer",
+        "broken pipe",
+        "connection closed",
+        "connection aborted",
+        "unexpected eof",
+        "incomplete message",
+        "stream closed",
+        "error decoding response body",
+        "os error 110",
+        "operation timed out",
+    ]
+    .iter()
+    .any(|signature| lower.contains(signature))
 }
 
 impl Transport for ReqwestTransport {
@@ -243,7 +320,10 @@ impl ReqwestTransport {
         request: &WireRequest,
         attempt: Option<u32>,
     ) -> Result<Box<dyn BufRead + Send>, ProviderError> {
-        let client = self.client.clone();
+        // #672: clone the CURRENT client out of the slot and release the lock immediately — no
+        // request may hold it across an await, or a concurrent eviction would block on this send.
+        let client = current_client(&self.client);
+        let slot = Arc::clone(&self.client);
         let request = request.clone();
         let first_byte = self.timeouts.first_byte;
         let stall = self.timeouts.stall;
@@ -276,11 +356,22 @@ impl ReqwestTransport {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         log_no_response(attempt);
-                        let _ = ready_tx.send(Err(ProviderError::Transport(error_chain(&e))));
+                        let text = error_chain(&e);
+                        // #672: a failed send is the symptom of a dead pooled socket (the router
+                        // reboot leaves one ESTABLISHED but unroutable). Drop the pool so the
+                        // retry opens a fresh connection instead of reusing the same corpse.
+                        if is_pooled_connection_failure(&text) {
+                            evict_client(&slot);
+                        }
+                        let _ = ready_tx.send(Err(ProviderError::Transport(text)));
                         return;
                     }
                     Err(_elapsed) => {
                         log_no_response(attempt);
+                        // #672: a first-byte deadline on a request that was written onto a
+                        // pooled socket is the same dead-connection symptom as a send failure
+                        // (nothing came back at all). Evict so the retry dials fresh.
+                        evict_client(&slot);
                         let _ = ready_tx.send(Err(ProviderError::Timeout(model_never_responded(
                             first_byte,
                         ))));
@@ -300,6 +391,15 @@ impl ReqwestTransport {
 
                 if !resp.status().is_success() {
                     let status = resp.status();
+                    // #672: read `Retry-After` BEFORE the body is consumed; the response is
+                    // consumed here, and the header is the gateway's own cooldown instruction.
+                    // Only the delta-seconds form is read — an HTTP-date is rare on this endpoint
+                    // and the ladder's own floor already covers it.
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.trim().parse::<u64>().ok());
                     let body = match tokio::time::timeout(first_byte, resp.text()).await {
                         Ok(body) => body.unwrap_or_default(),
                         Err(_elapsed) => {
@@ -309,8 +409,16 @@ impl ReqwestTransport {
                             return;
                         }
                     };
+                    // A connection-level status means the socket is suspect; a 429/5xx says the
+                    // gateway answered, so the pool is left alone.
+                    if matches!(status.as_u16(), 502..=504) {
+                        evict_client(&slot);
+                    }
+                    let hint = retry_after.map_or_else(String::new, |secs| {
+                        format!(" {}{secs}", crate::RETRY_AFTER_MARKER)
+                    });
                     let _ = ready_tx.send(Err(ProviderError::Transport(format!(
-                        "HTTP {status}: {body}"
+                        "HTTP {status}: {body}{hint}"
                     ))));
                     return;
                 }
@@ -757,38 +865,38 @@ mod tests {
         assert_eq!(turn.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
     }
 
+    /// Drain exactly one HTTP request — headers and the `Content-Length` body — so the next read
+    /// starts on the next request line instead of inside this request's JSON.
+    fn drain_request(sock: &mut std::net::TcpStream) -> io::Result<()> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
+                let head = String::from_utf8_lossy(&buf[..end + 4]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let have = buf.len() - (end + 4);
+                let mut rest = vec![0u8; len.saturating_sub(have)];
+                sock.read_exact(&mut rest)?;
+                return Ok(());
+            }
+            let n = sock.read(&mut chunk)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
     /// A keep-alive server that answers successive requests on ONE socket and COUNTS accepts.
     ///
     /// Each accepted socket is held open by the thread serving it: a closed socket forces the
     /// client to open a new connection, which would turn a pooling failure into a second accept
     /// and make the assertion below look like a pass for the wrong reason.
     fn serve_keep_alive(body: String, accepts: Arc<AtomicUsize>) -> String {
-        // Drain exactly one HTTP request — headers and the `Content-Length` body — so the next
-        // read starts on the next request line instead of inside this request's JSON.
-        fn drain_request(sock: &mut std::net::TcpStream) -> io::Result<()> {
-            let mut buf: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
-                    let head = String::from_utf8_lossy(&buf[..end + 4]).to_ascii_lowercase();
-                    let len = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:"))
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    let have = buf.len() - (end + 4);
-                    let mut rest = vec![0u8; len.saturating_sub(have)];
-                    sock.read_exact(&mut rest)?;
-                    return Ok(());
-                }
-                let n = sock.read(&mut chunk)?;
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request"));
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-        }
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || loop {
@@ -1139,6 +1247,305 @@ mod tests {
         assert!(
             idle < model,
             "a mid-stream stall must be abandoned sooner than a call that never started"
+        );
+    }
+
+    // ---- #672: the dead pool entry, and the gateway's own Retry-After ----------------------
+    //
+    // The operator's incident: a router reboot left sockets ESTABLISHED but unroutable, so every
+    // new request was written into a black hole and the turn ended. Three things must hold, and
+    // each is asserted on its own mechanism rather than on the turn merely finishing:
+    //   1. a pooled connection that dies is CLASSIFIED as such (so it is worth evicting);
+    //   2. evicting really empties the pool — the next request dials a NEW connection;
+    //   3. a `Retry-After` the gateway stated reaches `jack-core` through the error text.
+
+    /// #672: the classifier that decides whether a failed send means "the pooled socket is dead"
+    /// (evict, then let the ladder redial) or "this endpoint is wrong" (deterministic, do not).
+    ///
+    /// The two directions matter: a false negative reuses a corpse every retry, and a false
+    /// positive rebuilds the pool for a refused port on every attempt and changes nothing. The
+    /// operator's own outage text is the first case, and `connection refused` — the `#290` control
+    /// — is the second.
+    #[test]
+    fn the_pooled_connection_classifier_separates_a_dead_socket_from_a_bad_endpoint() {
+        for dead in [
+            "error sending request for url (http://gw:9510/v1/messages): client error \
+             (SendRequest): connection closed before message completed",
+            "operation timed out",
+            "connection reset by peer",
+            "broken pipe",
+            "unexpected eof",
+            "os error 110",
+            "error decoding response body: stream closed",
+        ] {
+            assert!(
+                is_pooled_connection_failure(dead),
+                "a dead pooled socket must be evicted: {dead}"
+            );
+        }
+        for deterministic in [
+            "error sending request for url (http://127.0.0.1:53991/v1/messages): connection \
+             refused",
+            "HTTP 429: slow down",
+            "dns error: failed to lookup address information",
+            "invalid peer certificate: UnknownIssuer",
+        ] {
+            assert!(
+                !is_pooled_connection_failure(deterministic),
+                "a deterministic failure must NOT churn the pool: {deterministic}"
+            );
+        }
+        // #672: an UNREACHABLE host is deliberately NOT an eviction case, and the asymmetry with
+        // `jack-core`'s classifier is intentional rather than drift. `os error 113` means the
+        // CONNECT failed, so no socket was ever pooled and there is nothing to evict; the ladder
+        // still retries it, because that is the signature its own classifier carries. Evicting
+        // here would rebuild the client on every attempt and change nothing.
+        assert!(
+            !is_pooled_connection_failure("Host is unreachable (os error 113)"),
+            "a failed CONNECT has no pooled socket to evict; the ladder retries it on its own \
+             signature, not on this one"
+        );
+    }
+
+    /// #672 GATE, positive: **evicting empties the pool**.
+    ///
+    /// Its negative control is the pre-existing `two_back_to_back_requests_share_one_live_connection`
+    /// (#325), which pins that two requests DO share one connection when nothing evicts. Without
+    /// that twin this test would pass for a client that never pooled, so the pair is the proof:
+    /// same server, same counter, one eviction between the requests and one without.
+    #[test]
+    fn evicting_the_client_makes_the_next_request_dial_a_new_connection() {
+        let Some(text_turn) = read_fixture("provider/sse-text-turn.sse") else {
+            return;
+        };
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let base_url = serve_keep_alive(text_turn, Arc::clone(&accepts));
+        let transport = ReqwestTransport::new().unwrap();
+        let wire = AnthropicWire::with_transport(base_url, Box::new(transport.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Request 1 opens the one connection this client will pool.
+        let first = rt.block_on(async {
+            let mut stream = wire.stream(probe_request()).unwrap();
+            let mut asm = TurnAssembler::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                asm.push(&frame.unwrap());
+            }
+            asm.finish()
+        });
+        assert_eq!(first.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the first request must have opened exactly one connection"
+        );
+
+        // The eviction under test — the same call a failed send makes.
+        evict_client(&transport.client);
+
+        // Request 2. With the pool emptied it cannot reuse request 1's socket, so the server sees
+        // a second accept; a pass here with `accepts == 1` would mean the client was never
+        // replaced and the dead socket was still pooled.
+        let second = rt.block_on(async {
+            let mut stream = wire.stream(probe_request()).unwrap();
+            let mut asm = TurnAssembler::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                asm.push(&frame.unwrap());
+            }
+            asm.finish()
+        });
+        assert_eq!(
+            second.blocks,
+            vec![ContentBlock::Text { text: "ok".into() }]
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "after eviction the next request must dial a FRESH connection (#672); a reuse \
+             means the pool was not emptied"
+        );
+    }
+
+    /// A server whose FIRST accepted connection is dropped after the request is read — no status,
+    /// no body, just the socket closing — and which answers normally on every later connection.
+    /// This is the pooled-socket death the router reboot produces, in its cheapest form.
+    fn serve_drop_first_then_answer(body: String, accepts: Arc<AtomicUsize>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || loop {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let n = accepts.fetch_add(1, Ordering::SeqCst);
+            let body = body.clone();
+            std::thread::spawn(move || {
+                if drain_request(&mut sock).is_err() {
+                    return;
+                }
+                if n == 0 {
+                    // The corpse: read the request, then close without a single response byte.
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            });
+        });
+        format!("http://{addr}")
+    }
+
+    /// #672 GATE: a dropped pooled connection is reported as a **retryable cut**, and the retry
+    /// succeeds on a fresh connection.
+    ///
+    /// The transport itself does not retry — `jack-core`'s ladder does — so what this pins is the
+    /// two halves the ladder depends on: the first send's error carries a pooled-connection
+    /// signature (the constructor evicts on it, and `is_connection_failure` chooses the long
+    /// budget from it), and a second send works, because the pool was emptied rather than the
+    /// corpse reused.
+    #[test]
+    fn a_dropped_first_connection_is_a_retryable_cut_and_the_redial_succeeds() {
+        let Some(text_turn) = read_fixture("provider/sse-text-turn.sse") else {
+            return;
+        };
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let base_url = serve_drop_first_then_answer(text_turn, Arc::clone(&accepts));
+        let wire =
+            AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));
+
+        let first = wire.stream(probe_request());
+        let err = match first {
+            Ok(_) => panic!("a connection dropped before any byte must not hand back a stream"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            matches!(err, ProviderError::Transport(_)),
+            "a dropped socket is a Transport failure, got {err:?}"
+        );
+        assert!(
+            is_pooled_connection_failure(&text),
+            "the driver must be able to classify this as a dead pooled socket so the ladder \
+             retries it: {text}"
+        );
+
+        // The redial: with the pool evicted this opens the second connection and gets the turn.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let turn = rt.block_on(async {
+            let mut stream = wire.stream(probe_request()).expect("the redial must start");
+            let mut asm = TurnAssembler::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                asm.push(&frame.unwrap());
+            }
+            asm.finish()
+        });
+        assert_eq!(turn.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "the retry must arrive on a NEW connection, not on the dropped one"
+        );
+    }
+
+    /// Serve one status with the given extra headers, then close. Used for the Retry-After case.
+    fn serve_status(
+        status_line: &'static str,
+        headers: &'static str,
+        body: &'static str,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = sock.read(&mut request);
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    /// #672 GATE: the gateway's `Retry-After` reaches `jack-core` through the error text.
+    ///
+    /// The transport is the only layer that sees the header, and `jack-core` is the only layer
+    /// that schedules the wait, so the value must cross in a stable form. It crosses as the shared
+    /// [`crate::RETRY_AFTER_MARKER`] plus delta-seconds, and the parse below is the consumer's
+    /// contract — a body-only change (the header dropped) makes this test fail, which is the point.
+    #[test]
+    fn a_retry_after_header_is_carried_into_the_error_text() {
+        let base_url = serve_status(
+            "429 Too Many Requests",
+            "Retry-After: 7\r\nContent-Type: text/plain\r\n",
+            "slow down",
+        );
+        let wire = AnthropicWire::with_transport(
+            base_url,
+            Box::new(ReqwestTransport::with_timeouts(RequestTimeouts::from_secs(5)).unwrap()),
+        );
+        let err = match wire.stream(probe_request()) {
+            Ok(_) => panic!("a 429 must be a setup error, not a stream"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("HTTP 429"),
+            "the status must stay named: {text}"
+        );
+        let marker = crate::RETRY_AFTER_MARKER;
+        let at = text
+            .find(marker)
+            .unwrap_or_else(|| panic!("the Retry-After must cross in the error text: {text}"));
+        let secs: String = text[at + marker.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        assert_eq!(
+            secs, "7",
+            "the gateway's own cooldown must survive verbatim: {text}"
+        );
+    }
+
+    /// The control for the test above: a 429 with **no** `Retry-After` must not invent one — the
+    /// ladder then falls back to its exponential floor. Without this, a transport that always
+    /// wrote `0` would satisfy the header test while losing the distinction.
+    #[test]
+    fn a_status_without_a_retry_after_header_carries_no_hint() {
+        let base_url = serve_status(
+            "429 Too Many Requests",
+            "Content-Type: text/plain\r\n",
+            "slow down",
+        );
+        let wire = AnthropicWire::with_transport(
+            base_url,
+            Box::new(ReqwestTransport::with_timeouts(RequestTimeouts::from_secs(5)).unwrap()),
+        );
+        let err = match wire.stream(probe_request()) {
+            Ok(_) => panic!("a 429 must be a setup error, not a stream"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("HTTP 429"),
+            "the status must stay named: {text}"
+        );
+        assert!(
+            !text.contains(crate::RETRY_AFTER_MARKER),
+            "no header means no hint — the ladder must use its own floor: {text}"
         );
     }
 }

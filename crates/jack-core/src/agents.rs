@@ -2809,9 +2809,9 @@ impl TurnObserver for ChildToolObserver {
             .as_ref()
             .is_some_and(|inner| inner.tool_rounds_are_journaled())
     }
-    fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
+    fn model_retry(&self, detail: &str, attempt: u32, max: u32, wait_ms: u64) {
         if let Some(inner) = self.inner.as_ref() {
-            inner.model_retry(detail, attempt, max);
+            inner.model_retry(detail, attempt, max, wait_ms);
         }
     }
     fn usage(&self, input_tokens: u32, output_tokens: u32) {
