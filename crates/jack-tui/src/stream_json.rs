@@ -748,6 +748,11 @@ impl StopGateFacts {
     /// the whole process's totals (#661 B item 4). Both are passed rather than one derived from the
     /// other: on a single-prompt run they are equal, and on a multi-prompt trial only the caller
     /// knows the difference.
+    // The lint is allowed rather than the signature reshaped: every argument is a distinct fact the
+    // caller holds and nothing here can derive one from another, so bundling them into a parameter
+    // struct would only move the same eight fields behind a name. Same call as `ResultEvent::from_run`
+    // below.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         decided: bool,
