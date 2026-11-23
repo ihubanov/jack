@@ -801,9 +801,17 @@ pub fn done_or_continue_choice(
 ///   claim code could not prove: a wrong-done cost, and the thing the A/B has to price.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DoneOrContinueCounts {
+    /// How many times the A.4 refusal was reached at all, whichever arm was armed. With the agent
+    /// off this is the whole measuring pass: it says whether the choice arises often enough to test.
     pub raised: u32,
+    /// Refusals that spent a model call. Zero on every off arm and on the on-with-no-lessons arm,
+    /// which is the point: this is the denominator the per-choice cost is read against.
     pub consulted: u32,
+    /// Decisions that carried on rather than stopped — from either arm, or from the refusal
+    /// itself when no arm answered. The control the memory arms are compared against.
     pub continued: u32,
+    /// Decisions that claimed done while the acceptance surface was still unproven. Priced apart
+    /// because it is the one outcome that ends a run on a claim code could not prove.
     pub conceded: u32,
 }
 
@@ -6926,6 +6934,8 @@ pub fn consult(
             verdict,
             record,
             unanswered: Vec::new(),
+            // No decision call was reached on this path, so no call-level error to name.
+            decision_call_error: None,
         });
     }
 
@@ -6953,6 +6963,8 @@ pub fn consult(
             verdict,
             record,
             unanswered: Vec::new(),
+            // No decision call was reached on this path, so no call-level error to name.
+            decision_call_error: None,
         });
     }
 
@@ -6974,6 +6986,8 @@ pub fn consult(
                     verdict,
                     record,
                     unanswered: Vec::new(),
+                    // The ranking failed before any model call: no call-level error to name.
+                    decision_call_error: None,
                 });
             }
         }
@@ -7096,6 +7110,10 @@ pub fn consult(
         }
     };
 
+    // #640 item 3b: declared at the function's own level because THREE exits carry it — the
+    // overrun abstention's, the final return, and (by assignment below) the decision call's own.
+    // `None` on every path that made no decision call, which is the honest "no call, no error".
+    let mut decision_call_error: Option<String> = None;
     let mut verdict = adjudicate(&choice.options, &proposals, choice.completing.as_deref());
 
     // --- 5. the decision call (§9.2): the short thinking-off call makes the pick.
@@ -7139,7 +7157,6 @@ pub fn consult(
                 .unwrap_or("");
             // #640 item 3b: the call-level error, carried to the `Consultation` so a caller can
             // retry the unit with its reason rather than only learn that something went wrong.
-            let mut decision_call_error: Option<String> = None;
             if let Ok(answer) = &answer {
                 prompt_tokens += answer.prompt_tokens;
                 output_tokens += answer.output_tokens;
@@ -15558,7 +15575,10 @@ mod tests {
     ) -> ReasoningWindow {
         let concrete: Arc<SideProvider> = Arc::clone(provider);
         let seam: Arc<dyn Provider> = concrete;
-        let storage: Arc<dyn LessonStorage> = Arc::clone(store);
+        // Two steps, the same reason the provider needs them: unsizing applies to an OWNED Arc
+        // being assigned to the trait object, not to `Arc::clone`'s own argument.
+        let concrete_store: Arc<CountingStore> = Arc::clone(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
         ReasoningWindow::new(
             seam,
             "window-model",
