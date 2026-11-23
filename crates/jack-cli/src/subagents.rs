@@ -487,11 +487,11 @@ impl ChildAgentFactory for ChildFactory {
     /// **No catalogue means no check.** An empty list is the honest "nothing is known here" (an
     /// endpoint that advertises nothing, a launch that could not reach it, an embedder or test that
     /// supplies none), and refusing every spawn on that basis would be worse than the silence this
-    /// issue removes. That is also why the caller resolves the catalogue lazily and passes it in:
-    /// a session whose agents declare no pin never pays for the request.
+    /// issue removes. The caller resolves the catalogue once per session
+    /// ([`spawn_model_catalogue`]) and passes it in.
     fn model_refusal(&self, spec: &SubagentSpec) -> Option<String> {
         let model = jack_core::spawn_model(spec, &self.plugin_agents)?;
-        if self.models.is_empty() || self.models.iter().any(|served| served == model) {
+        if self.models.is_empty() || self.models.iter().any(|served| *served == model) {
             return None;
         }
         Some(format!(
@@ -690,8 +690,10 @@ impl ChildAgentFactory for ChildFactory {
         // child ran on the lead's model unless the *call* asked otherwise, which is the lead
         // model's per-call choice and therefore not a deterministic pin. `spawn_model` is the same
         // function `model_refusal` validates through, so the value checked is the value that runs.
+        // #674: the value is now OWNED — `inherit`, and an alias with no `ANTHROPIC_DEFAULT_*_MODEL`
+        // set, both resolve to "follow the lead" and are not written here at all.
         if let Some(model) = jack_core::spawn_model(spec, &self.plugin_agents) {
-            config.model = model.to_string();
+            config.model = model;
         }
         // #220 thread key: the child shares the lead's session id but is NOT the main thread — its
         // own agent id namespaces every fold-cache entry it writes, so it can neither see nor
@@ -1179,19 +1181,23 @@ fn arm_child_selector(
     crate::deferred::arm_child(set, defs, judge)
 }
 
-/// #622: the endpoint's model ids, resolved for a session that could actually use them.
+/// The endpoint's model ids, resolved so [`ChildAgentFactory::model_refusal`] can check a spawn.
 ///
-/// A session whose agent definitions declare no `model:` pin never pays for this. The list exists
-/// to check a **declared pin** against the service that serves this session's turns, so asking for
-/// it when nothing is pinned would be a request with no reader — and a call's own `model`
-/// parameter keeps today's pass-through either way. Any failure (no base URL, unreachable
+/// #674 widened when this is armed. #622 fetched the list only when some **plugin agent** declared
+/// a frontmatter `model:` pin, because a declared pin was the only standing way to name a model.
+/// But the `Agent` call's own `model` parameter names one per call, so a session with no pinned
+/// agent could still spawn with an unknown id — and the catalogue was empty exactly then, which
+/// `model_refusal` reads as "nothing is known" and therefore refuses nothing. The unknown id
+/// reached the gateway and came back as `HTTP 404 unknown model: <id>`, which is the failure mode
+/// #674 exists to remove. The gate is therefore dropped: the list is fetched once per session
+/// launch, which is a single `GET /v1/models` against the endpoint already serving this session's
+/// turns.
+///
+/// Fail-open by construction, and that has not changed. Any failure (no base URL, unreachable
 /// endpoint, non-2xx, empty body) yields an empty list, which
 /// [`ChildAgentFactory::model_refusal`] reads as "nothing is known" and therefore refuses nothing:
 /// an unreachable catalogue must not turn every spawn into a refusal.
-pub async fn spawn_model_catalogue(plugin_agents: &[jack_core::PluginAgent]) -> Vec<String> {
-    if !plugin_agents.iter().any(|agent| agent.model.is_some()) {
-        return Vec::new();
-    }
+pub async fn spawn_model_catalogue() -> Vec<String> {
     match jack_provider::base_url_from_env() {
         Ok(base) => jack_provider::list_models(&base).await.unwrap_or_default(),
         Err(_) => Vec::new(),
@@ -1532,6 +1538,67 @@ mod tests {
             factory.model_refusal(&spec),
             None,
             "an unknown catalogue must never refuse a spawn"
+        );
+    }
+
+    /// #674 criterion 3: an unknown model supplied by the CALL — with no plugin agent pinning
+    /// anything — is refused at spawn, naming the value and what is served.
+    ///
+    /// Before #674 this case was silent: `spawn_model_catalogue` returned an empty list unless some
+    /// *plugin agent* declared a `model:` pin, and an empty list means "nothing is known" so nothing
+    /// was checked. A call's own `model` therefore reached the gateway unchecked and came back as
+    /// `HTTP 404 unknown model: <id>`. The refusal here is the issue's "fails at spawn with a clear
+    /// message naming it rather than as a provider 404".
+    #[test]
+    fn a_call_supplied_unknown_model_is_refused_at_spawn() {
+        let factory = factory_with(
+            Vec::new(),
+            vec!["served-one".to_string(), "served-two".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "subagent_type": "Explore",
+            "model": "not-a-served-model"
+        }))
+        .unwrap();
+        let refusal = factory
+            .model_refusal(&spec)
+            .expect("an unserved call model must be refused at spawn, not sent to the provider");
+        assert!(
+            refusal.contains("not-a-served-model"),
+            "the refusal must name the offending model: {refusal}"
+        );
+        assert!(
+            refusal.contains("served-one"),
+            "the refusal must say what IS served: {refusal}"
+        );
+    }
+
+    /// #674 criterion 3, the other half: `inherit` must never reach that check at all.
+    ///
+    /// `spawn_model` resolves the sentinel to "follow the lead" before `model_refusal` sees it, so a
+    /// catalogue that does not list the lead's model still cannot refuse an inheriting spawn. That is
+    /// the exact combination that produced the original 404 — a catalogue present, `inherit` named.
+    #[test]
+    fn inherit_is_never_refused_even_with_a_catalogue_present() {
+        let factory = factory_with(
+            Vec::new(),
+            vec!["served-one".to_string()],
+            facts(),
+        );
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "look",
+            "prompt": "look",
+            "subagent_type": "Explore",
+            "model": "inherit"
+        }))
+        .unwrap();
+        assert_eq!(
+            factory.model_refusal(&spec),
+            None,
+            "`inherit` follows the lead and must never be refused as an unserved model"
         );
     }
 

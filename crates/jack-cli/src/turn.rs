@@ -2952,10 +2952,10 @@ async fn prepare(
     // #388d: the `--plugin-dir` agents this session advertises; a spawn by `<plugin>:<agent>`
     // resolves to that agent's own body and tools. Empty without the flag.
     let plugin_agents = crate::plugin_cmd::plugin_agent_definitions(plugin_dirs);
-    // #622: the endpoint's model list, for checking a declared frontmatter `model:` pin. This costs
-    // a request only when some agent actually pins a model; empty means "nothing known", which
-    // refuses nothing.
-    let models = crate::subagents::spawn_model_catalogue(&plugin_agents).await;
+    // #622 / #674: the endpoint's model list, for checking the model a spawn would actually run on
+    // (the call's own `model`, else a declared frontmatter pin). Fetched once here rather than per
+    // spawn; empty means "nothing known", which refuses nothing.
+    let models = crate::subagents::spawn_model_catalogue().await;
     // #609 (3): ONE cell for this run's write-set violations, shared by the lead and every graph
     // subtask's guard, so a refusal inside a child is counted where the terminal frame reads it.
     let write_set_violations = Arc::new(std::sync::atomic::AtomicU32::new(0));
