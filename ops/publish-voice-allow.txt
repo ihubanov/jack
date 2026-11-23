@@ -63,6 +63,10 @@ crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transpor
 crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_server_that_never_answers_times_out_in_jacks_own_voice)
 crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_stream_that_starts_then_stalls_is_a_distinct_failure)
 crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (an_idle_stream_aborts_at_the_injected_stall_deadline)
+crates/jack-provider/src/live.rs	            AnthropicWire::with_transport(base_url, Box::new(ReqwestTransport::new().unwrap()));	Test: constructs the `AnthropicWire` adapter (a_dropped_first_connection_is_a_retryable_cut_and_the_redial_succeeds, #672)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(base_url, Box::new(transport.clone()));	Test: constructs the `AnthropicWire` adapter (evicting_the_client_makes_the_next_request_dial_a_new_connection, #672)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_retry_after_header_is_carried_into_the_error_text, #672)
+crates/jack-provider/src/live.rs	        let wire = AnthropicWire::with_transport(	Test: constructs the `AnthropicWire` adapter (a_status_without_a_retry_after_header_carries_no_hint, #672)
 # #398 added `pub mod markup;` to lib.rs; #325 re-landed live.rs. Both are text-stable here now.
 crates/jack-provider/src/lib.rs	    base_url_from_env, encode_request, AnthropicWire, ReplayTransport, SseDecoder, SseStream,	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
 crates/jack-provider/src/lib.rs	pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
