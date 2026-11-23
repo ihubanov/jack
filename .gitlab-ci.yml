@@ -3848,7 +3848,7 @@ tui-parity:
       --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture"
       "$CI_PROJECT_DIR/artifacts/tui-capture-u7/capture-b" | tee /tmp/capture-repro-u7.txt;
       grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u7.txt;
-      grep -q "all 5 step(s) match at 160x40" /tmp/capture-repro-u7.txt'
+      grep -q "all 6 step(s) match at 160x40" /tmp/capture-repro-u7.txt'
     # The capture witness, asserted on the RAW RECORDED GRID of the `key ctrl-t` STEP — not on the
     # normalised file and not on the diff. Both exclusions are load-bearing for this row:
     # `normalise()` drops blank rows and collapses a reply block, so the panel's box border and
@@ -3870,7 +3870,7 @@ tui-parity:
       d="artifacts/tui-capture-u7/capture"
       m=json.load(open(d+"/manifest.json"))
       assert m["window"]==[160,40], m["window"]
-      assert len(m["script"])==5, m["script"]
+      assert len(m["script"])==6, m["script"]
       assert m.get("mock_tool")=="TodoWrite", m.get("mock_tool")
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label")
       spec=importlib.util.spec_from_file_location("gate","conformance/tools/tui_parity_gate.py")
