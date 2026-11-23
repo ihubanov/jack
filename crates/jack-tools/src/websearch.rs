@@ -1361,9 +1361,7 @@ fn browser_profile_dir(config_dir: Option<String>, home: Option<PathBuf>) -> Opt
         (false, Some(home)) => home,
         (false, None) => return None,
     };
-    Some(
-        jack_config::resolve_config_home(config_dir.as_deref(), &home).join(BROWSER_PROFILE_DIR),
-    )
+    Some(jack_config::resolve_config_home(config_dir.as_deref(), &home).join(BROWSER_PROFILE_DIR))
 }
 
 /// [`browser_profile_dir`] read from the process environment, through `jack_config` so the keys
