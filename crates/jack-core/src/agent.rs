@@ -2555,21 +2555,6 @@ pub struct Agent {
     /// [`Self::request_messages`]: a fold that silently dropped ten thousand messages is the same
     /// class of defect as a failure that did not explain itself (#295 U3).
     folded_older: AtomicUsize,
-    /// #675: the **conversation** turn — the operator's ask, incremented once per run entry. The
-    /// loop's own `turns` counts provider round-trips, so a ten-round tool loop and a ten-ask
-    /// conversation both read `10` there; the ledger needs both numbers to tell them apart
-    /// (`docs/spec/core/token-ledger.md` §5).
-    user_turns: AtomicU64,
-    /// #675: what the LAST request's memory block carried, split by recall tier, and which path
-    /// recall took. Set by [`Self::shape_request`] — which is where the items still exist — and
-    /// read by [`Self::stream_turn`] immediately after `request_messages` returns, so the ledger
-    /// prices the tiers from the items that produced them instead of re-parsing rendered text.
-    ///
-    /// Same shape and the same accepted caveat as `folded_older`: the fold and this record are
-    /// written for whichever thread shaped last. `None` means no memory block was built (below the
-    /// fold budget, no recall armed, or the block was narrowed away by the preflight), and the
-    /// ledger then reports zeros rather than a stale figure.
-    last_shape: Mutex<Option<crate::token_ledger::ShapeFacts>>,
     /// #574: the write seam's **watermark** — how many entries of the resident transcript have
     /// already been offered to the dynmem sink. `record_transcript` used to walk the *whole*
     /// history on *every* model call, and for each not-yet-stored turn it called
@@ -2688,8 +2673,6 @@ impl Agent {
             verification_report_asked: AtomicBool::new(false),
             first_run: AtomicBool::new(true),
             folded_older: AtomicUsize::new(0),
-            user_turns: AtomicU64::new(0),
-            last_shape: Mutex::new(None),
             recorded_upto: AtomicUsize::new(0),
             brief: Mutex::new(None),
         }
@@ -3535,9 +3518,6 @@ impl Agent {
         // here, and a signal thread reading the previous turn's figures would report a run that
         // never happened.
         self.mirror_progress(0, UsageTotals::default());
-        // #675: one `run` is one operator ask. The ledger's `turn` counts these, so a ten-round
-        // tool loop logs one turn and ten rounds — the distinction `round` alone cannot express.
-        self.user_turns.fetch_add(1, Ordering::Relaxed);
         // #473: the guaranteed turn-start line. It is emitted before the shadow gate, the judge,
         // the selector and any memory work, so it is the first sink write attempted for the turn
         // and it runs on the stop-gate path too. A log whose last lines are a turn end followed by
@@ -5894,16 +5874,6 @@ impl Agent {
                  marked visible to the model (#547)",
             );
         }
-        // #675: snapshot the sent half **before** the request is constructed. Building it moves
-        // `system_for_request` and `request_messages` into `Request`, so this is the last point
-        // they can be measured — which makes "the ledger priced a different request" a compile
-        // error rather than a silent drift.
-        let ledger_snapshot = self.sent_snapshot(
-            system_for_request.as_deref(),
-            advertised,
-            &request_messages,
-            messages,
-        );
         let request = Request {
             model: model.to_string(),
             // §11.5 (#303 S1): the armed auto-dispatch directive rides on the system prompt, so
@@ -5960,97 +5930,7 @@ impl Agent {
             error,
             tool_started: false,
         })?;
-        let outcome = drive(stream, observer).await;
-        // #675: one line per model **call**, written after the reply so the provider's own counts
-        // ride the same line as the sent half. The record is fail-open by construction — an
-        // unwritable config home or a disabled switch must never fail a turn that already got its
-        // answer — so its result is deliberately discarded. A call that reached the wire and then
-        // errored still writes a line (with `null` usage): "this request went out and reported no
-        // cost" is a measurement, and dropping it would hide exactly the calls that never answered.
-        // A failure *constructing* the stream returns above and writes nothing, because no request
-        // was made.
-        let usage = outcome.as_ref().ok().and_then(|turn| turn.usage.as_ref());
-        self.write_ledger(&ledger_snapshot, model, usage);
-        outcome
-    }
-
-    /// #675: price the request that is about to be sent.
-    ///
-    /// Called **before** `Request` is built, because constructing it moves the system prompt and
-    /// the shaped messages into the request: measuring afterwards would not compile, which is the
-    /// property that keeps this honest. All six named buckets and the total come from the same
-    /// rulers the preflight uses ([`crate::preflight::measure_fixed_overhead`]), so a change to the
-    /// estimator moves both together.
-    fn sent_snapshot(
-        &self,
-        system: Option<&str>,
-        tools: &[ToolDefinition],
-        request_messages: &[Message],
-        history: &[Message],
-    ) -> crate::token_ledger::SentSnapshot {
-        let overhead = crate::preflight::measure_fixed_overhead(system, tools, request_messages);
-        // `lock_ok` yields a guard; copy the `Option` out so no lock is held while measuring.
-        let shape = (*self.last_shape.lock_ok()).unwrap_or_default();
-        crate::token_ledger::SentSnapshot {
-            split: crate::token_ledger::SentSplit {
-                recall: shape.recall,
-                decisions: shape.decisions,
-                // The verbatim conversation only: memory attachments are `is_meta`, so they are
-                // priced in `recall`/`decisions` above and never counted twice here.
-                tail: crate::token_ledger::tail_tokens(request_messages),
-                system: overhead.system,
-                skills: overhead.skills,
-                tools: overhead.tools,
-            },
-            // What the request cost **as sent**. `measure_fixed_overhead` already prices the
-            // memory blocks as `memories`, and `messages_tokens` would count those same blocks
-            // again — so the conversation half is `tail_tokens`, which excludes them by `is_meta`.
-            sent_total: overhead.total() + crate::token_ledger::tail_tokens(request_messages),
-            full_history_tokens: crate::token_ledger::messages_tokens(history),
-            recall_path: shape.path,
-            folded: shape.folded,
-            fold_dropped_messages: self.folded_older.load(Ordering::Relaxed) as u64,
-        }
-    }
-
-    /// #675: append one line for the call just made. See [`crate::token_ledger`].
-    fn write_ledger(
-        &self,
-        snapshot: &crate::token_ledger::SentSnapshot,
-        model: &str,
-        usage: Option<&jack_provider::Usage>,
-    ) {
-        let Some(thread) = self.thread_key() else {
-            return;
-        };
-        let session = thread.session_id();
-        let agent = thread.agent_id();
-        crate::token_ledger::record(
-            session,
-            &crate::token_ledger::LedgerRecord {
-                session_id: session,
-                // The operator's name for the lane is not known at this seam; `null` is the
-                // recorded value, never an inference (spec §2).
-                lane: None,
-                turn: self.user_turns.load(Ordering::Relaxed),
-                // `turns_spent` is published pre-increment, so it is this run's already-completed
-                // round-trips: the call being recorded is the next one. A streaming recovery
-                // re-ask shares its round with the call it recovered, exactly as the spec says.
-                round: u64::from(self.turns_spent.load(Ordering::Relaxed)) + 1,
-                usage,
-                split: snapshot.split,
-                sent_total: snapshot.sent_total,
-                full_history_tokens: snapshot.full_history_tokens,
-                recall_path: snapshot.recall_path,
-                folded: snapshot.folded,
-                fold_dropped_messages: snapshot.fold_dropped_messages,
-                model,
-                context_window: self.config.context_window,
-                agent,
-                // A child shares its lead's session id; that sharing IS the parent relation.
-                parent_session: agent.map(|_| session),
-            },
-        );
+        drive(stream, observer).await
     }
 
     /// #480 / #435: race one logical model call against this child's cancellation token, so a
@@ -7302,26 +7182,6 @@ impl Agent {
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
     ) -> (Vec<Message>, bool) {
-        // #675: clear FIRST. `shape_request_inner` sets these only on the path that builds a
-        // memory block, so without this a request that recalled nothing would inherit the
-        // previous request's figures — silently attributing tokens to a block it never carried.
-        *self.last_shape.lock_ok() = None;
-        let (out, folded) = self.shape_request_inner(messages, thread, cue);
-        // #675: the inner body prices the memory block while its items still exist; the fold flag
-        // is only known once it has decided, so it is stamped here.
-        if let Some(facts) = self.last_shape.lock_ok().as_mut() {
-            facts.folded = folded;
-        }
-        (out, folded)
-    }
-
-    /// The fold half proper — see [`Self::shape_request`], which wraps it to record #675's facts.
-    fn shape_request_inner(
-        &self,
-        messages: &[Message],
-        thread: &jack_dynmem::ThreadKey,
-        cue: &str,
-    ) -> (Vec<Message>, bool) {
         let Some(recall) = self.recall.as_ref() else {
             self.set_prefix_ids(thread, Vec::new());
             return (messages.to_vec(), false);
@@ -7384,8 +7244,7 @@ impl Agent {
                     .collect(),
                 None => Vec::new(),
             };
-            let (recalled, recall_path) =
-                jack_dynmem::recall_for_request_anchored_traced(cue, &anchors, deps, opts);
+            let recalled = jack_dynmem::recall_for_request_anchored(cue, &anchors, deps, opts);
             // #201 (P2, note 16164): this recall just answered `cue`, so record it as the mid-turn
             // key. On the first request of a turn there are no tool results yet, `mid_turn_cue`
             // falls back to the very same cue, and `last_cue` is `None` after the turn-boundary
@@ -7480,16 +7339,6 @@ impl Agent {
                 // #201: every item the attachment carries, not just the pins — standing, the done
                 // ledger and recall hits all must be excluded from the per-request block.
                 let rendered_ids: Vec<String> = merged.iter().map(|item| item.id.clone()).collect();
-                // #675: price the block by source while the items still exist (the rendering below
-                // turns them into opaque text). `folded` is stamped by the wrapper once known.
-                let (recall_tokens, decisions_tokens) =
-                    crate::token_ledger::split_recalled(&merged);
-                *self.last_shape.lock_ok() = Some(crate::token_ledger::ShapeFacts {
-                    recall: recall_tokens,
-                    decisions: decisions_tokens,
-                    path: recall_path.as_str(),
-                    folded: false,
-                });
                 let attachment = attachment_message(&merged, cue);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
                 // the passed one, so replace it here with the freshly recalled attachment.

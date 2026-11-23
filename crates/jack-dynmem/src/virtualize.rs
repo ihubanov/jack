@@ -423,40 +423,6 @@ impl RecallDeps for WithDecisions {
     }
 }
 
-/// Which recall path a request actually took (#675) — whether the memory block was produced by the
-/// dense+sparse hybrid or by the sparse fallback alone.
-///
-/// Recorded because "recall ran" and "recall ran with a working embedding endpoint" are different
-/// claims, and only the second is evidence about the endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecallPath {
-    /// At least one transcript query embedded, so the dense ranking contributed.
-    Hybrid,
-    /// Recall ran and every query fell back to the sparse signal.
-    KeywordOnly,
-    /// Recall was attempted but raised.
-    ///
-    /// **Reserved:** [`RecallDeps`] is fail-open by construction (no method returns a `Result`), so
-    /// nothing produces this today. It stays in the vocabulary so a future error channel does not
-    /// have to renumber the values.
-    Failed,
-    /// Recall was not attempted — an empty cue.
-    None,
-}
-
-impl RecallPath {
-    /// The stable wire name recorded in the ledger.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Hybrid => "hybrid",
-            Self::KeywordOnly => "keyword_only",
-            Self::Failed => "failed",
-            Self::None => "none",
-        }
-    }
-}
-
 /// Recall the memory to inject for this request: tier B (decisions) + tier A (transcript), merged.
 ///
 /// **Fail-open:** an empty/blank cue, or an empty result from either tier, yields a list that may be
@@ -487,26 +453,9 @@ pub fn recall_for_request_anchored(
     deps: &dyn RecallDeps,
     opts: RecallOptions,
 ) -> Vec<RecalledItem> {
-    recall_for_request_anchored_traced(cues, anchors, deps, opts).0
-}
-
-/// The same recall as [`recall_for_request_anchored`], also reporting **which path it took**
-/// (#675).
-///
-/// The ledger records `hybrid` versus `keyword_only` per request, because "recall ran" and "recall
-/// ran with a working embedding endpoint" are different claims and only the second is evidence
-/// about the endpoint. Reporting it from here, rather than inferring it later, is what makes the
-/// distinction a measurement: this is the only place that sees whether `embed_one` answered.
-#[must_use]
-pub fn recall_for_request_anchored_traced(
-    cues: &str,
-    anchors: &[String],
-    deps: &dyn RecallDeps,
-    opts: RecallOptions,
-) -> (Vec<RecalledItem>, RecallPath) {
     let q = cues.trim();
     if q.is_empty() {
-        return (Vec::new(), RecallPath::None);
+        return Vec::new();
     }
     // Decisions stay on the live cue — expansion is a transcript-tier concern only (#222).
     let decisions = deps.recall_decisions(q, opts.decisions_k);
@@ -526,12 +475,8 @@ pub fn recall_for_request_anchored_traced(
     // so the live cue's own ranking leads and anchors can only append.
     let mut seen: HashSet<String> = HashSet::new();
     let mut transcript: Vec<RecalledItem> = Vec::new();
-    // The dense half contributed if ANY query embedded. One embedded query is enough to call the
-    // path hybrid, because the ranking it produced is present in the merged result.
-    let mut embedded = false;
     for query in queries {
         let qv = deps.embed_one(query);
-        embedded |= qv.is_some();
         for it in deps.search_transcript(qv.as_deref(), query, opts.transcript_k) {
             if !seen.insert(it.id.clone()) {
                 continue;
@@ -539,15 +484,7 @@ pub fn recall_for_request_anchored_traced(
             transcript.push(it);
         }
     }
-    let path = if embedded {
-        RecallPath::Hybrid
-    } else {
-        RecallPath::KeywordOnly
-    };
-    (
-        annotate_and_rank(combine_recall(&decisions, &transcript, opts.cap)),
-        path,
-    )
+    annotate_and_rank(combine_recall(&decisions, &transcript, opts.cap))
 }
 
 /// Chunk a message's text for the transcript store: `id` keyed, and only when the text clears
