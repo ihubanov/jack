@@ -124,10 +124,12 @@ impl Tool for Grep {
                 }
             },
         };
+        // #673: `~` is the running user's home, expanded before the scope gate — otherwise a
+        // `~/…` root was compared against the workspace as a literal `~` component.
         let root = input
             .get("path")
             .and_then(Value::as_str)
-            .map(std::path::PathBuf::from)
+            .map(|p| crate::home::expand_tilde(std::path::Path::new(p)))
             .unwrap_or_else(|| ctx.cwd.clone());
         // The SCOPE gate (spec cli-surface §3, `--add-dir`): a search outside the workspace root
         // and every `--add-dir` root is refused in the tool, so a permission bypass cannot widen

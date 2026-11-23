@@ -82,7 +82,8 @@ impl Tool for Write {
         let Some(content) = input.get("content").and_then(Value::as_str) else {
             return Outcome::error("Write: missing required `content`");
         };
-        let path = PathBuf::from(file_path);
+        // #673: `~` is the running user's home for every file tool, this one included.
+        let path = crate::home::expand_tilde(&PathBuf::from(file_path));
         let existed = path.exists();
 
         // §1: an existing file must have been Read; a new file needs no prior read.
