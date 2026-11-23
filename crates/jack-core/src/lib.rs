@@ -162,6 +162,10 @@ mod progress_ledger;
 // and compared against the model window BEFORE the request is sent, so an overhead that alone
 // cannot fit fails loudly instead of being sent.
 pub mod preflight;
+// #675: the per-request token ledger — one append-only JSON line per model request, saying what
+// that request carried by source and how big the full history was beside it. This is the
+// measurement the dynamic-memory claim was missing; nothing reads the file back.
+pub mod token_ledger;
 // Parity gap #2 (#572 / #576): auto-background — a foreground sub-agent that outlives a threshold
 // moves to the background while its lead keeps its turn, and the report arrives on the existing
 // background-child channel. `promotion::Thresholds` pins §11.3's numbers with the operator
