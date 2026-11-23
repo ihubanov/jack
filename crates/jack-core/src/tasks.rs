@@ -651,6 +651,36 @@ impl TaskEntry {
             .unwrap_or(brief)
     }
 
+    /// The KIND of work this entry is, as the hold heartbeat names it (#661, MR review item 4).
+    ///
+    /// The registry already carries the vocabulary: a `run_in_background` shell registers
+    /// `agent_type: Some("bash")`, an `Explore` child registers its own type, and only an entry
+    /// built without one falls back. The fallback is a word rather than an omission so every live
+    /// item reads `<kind>[<id> …]` and a reader never has to guess what a bare id is.
+    #[must_use]
+    pub fn hold_kind(&self) -> &str {
+        self.agent_type
+            .as_deref()
+            .filter(|kind| !kind.trim().is_empty())
+            .unwrap_or("task")
+    }
+
+    /// The label the hold heartbeat may print: the model-supplied `description`, **never the brief**.
+    ///
+    /// This is deliberately NOT [`Self::label`]. The brief is the task prompt or, for a shell, the
+    /// command line; the status row on the operator's own terminal may show it, but a `--debug`
+    /// line is a document that gets pasted into reports, so it must not become a second, wider
+    /// channel for a prompt or a command line (#661 withheld exactly that from the judge line).
+    /// An entry with no description yields an empty string, which renders as fewer fields rather
+    /// than as a `""`.
+    #[must_use]
+    pub fn hold_label(&self) -> &str {
+        self.description
+            .as_deref()
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or("")
+    }
+
     /// Seconds since the spawn, when the entry carries a start time.
     #[must_use]
     pub fn elapsed_secs(&self, now: Instant) -> Option<u64> {

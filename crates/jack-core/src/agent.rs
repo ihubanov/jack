@@ -1123,6 +1123,17 @@ impl NotificationChannel {
         self.queue.lock_ok().is_empty()
     }
 
+    /// How many reports are pending, without taking them (`.len()` to [`Self::is_empty`]'s
+    /// `.empty()`, so a diagnostic can name the count rather than only the emptiness).
+    ///
+    /// #661: the hold-loop heartbeat reports the loop's own break condition, and `reports=` is one
+    /// of its four terms. Observation only — no caller may use this to decide anything that
+    /// `is_empty` does not already decide.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.queue.lock_ok().len()
+    }
+
     /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
     /// carrying the child's output into the reply. `None` if that spawn left no report, or if the
     /// entry aged out of the bounded log (#564).
@@ -3445,7 +3456,17 @@ impl Agent {
                             ),
                         }
                     }
+                    // #661: the end-of-turn memory commit is the only step in this window that was
+                    // both unbracketed and blocking, which is exactly why the 518 s tail could not
+                    // be attributed from the log we held. Two markers, not one: a run killed
+                    // *inside* this call then leaves `memory-commit-start` with no
+                    // `memory-commit-done`, which is the fact the old log could not express.
+                    // A start marker carries no duration at all (`started=1`), so it cannot be
+                    // mistaken for a step that measured zero.
+                    crate::exit_stage::log_start("memory-commit-start");
+                    let memory_commit_start = std::time::Instant::now();
                     let commit = capture.finish_turn(verified, observer);
+                    crate::exit_stage::log_exit("memory-commit-done", memory_commit_start);
                     // #303 M2: the drop is observable even when nothing was staged (an honest
                     // zero, never an omitted field) — the commit predicate itself is unchanged.
                     if !verified {
@@ -3865,6 +3886,12 @@ impl Agent {
             }
 
             let quirks = self.provider.quirks();
+            // #661 item 2 (note 34806): name THIS round before the request is issued, so a run
+            // killed while the request is in flight says which round it died in. The provider's
+            // `model request status=…` line only exists once a request completes, so on its own it
+            // cannot describe a kill that lands in the window this line covers. Observation only:
+            // no operand is read for behaviour, and the line is gated on the debug log.
+            crate::exit_stage::log_round(turns.saturating_add(1), messages.len(), advertised.len());
             // The stream plan keys on the definitions actually sent: a turn whose deferred set is
             // empty is a no-tool turn even when the catalogue is large. S3's forced non-streaming
             // continuation (a verify re-try) overrides the plan.

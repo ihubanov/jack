@@ -91,7 +91,22 @@ pub enum Verdict {
 /// allowed cost guard and the ONLY thing code decides here.
 #[must_use]
 pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str) -> Verdict {
+    // #661: the script counter is a real (cheap) step, so its cost is measured rather than
+    // synthesised. Passing `Duration::ZERO` here contradicted this module's own rule that a
+    // duration is never invented — and it hid whether the free guard was actually free.
+    let skip_start = std::time::Instant::now();
     if same_script(user_text, reply) {
+        // #661: the third judge call site, and the one that explains the cheapest 5 s nobody could
+        // account for: when the script counter settles the question, NO model call is made. The
+        // line says `skipped` with the counter's REAL elapsed, so "the language check took 5 s" and
+        // "the language check judged nothing" are no longer the same observation.
+        let skip_elapsed = skip_start.elapsed();
+        crate::exit_stage::log_judge(
+            "language",
+            transport.endpoint_class(),
+            crate::exit_stage::JudgeOutcome::Skipped,
+            skip_elapsed,
+        );
         return Verdict::Skipped;
     }
     let context = json!({
@@ -99,8 +114,36 @@ pub fn check_reply(transport: &dyn JudgeTransport, user_text: &str, reply: &str)
         "reply": reply,
     });
     let checks = BTreeMap::from([(FOREIGN_LANGUAGE_CHECK.to_string(), check())]);
-    let Some(verdicts) = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS)
-    else {
+    // #661: class, outcome and a REAL elapsed, written after the call returns on both arms.
+    // OBSERVATION ONLY — the budget, the effort and the result are untouched.
+    let judge_start = std::time::Instant::now();
+    let answer = transport.judge(&context, &checks, Some(Effort::Low), GUARD_TIMEOUT_MS);
+    let judge_elapsed = judge_start.elapsed();
+    // MR review item 4 (note 34806): classify AFTER validating the shape, as `evaluate` does.
+    // `answer.is_some()` reported `answered` for a reply whose value this call then threw away,
+    // and reported a present-but-out-of-range probability as `unreachable` when the judge had in
+    // fact answered. The third word, `unusable`, names that case exactly.
+    let outcome = match &answer {
+        None => crate::exit_stage::JudgeOutcome::classify(
+            false,
+            judge_elapsed,
+            std::time::Duration::from_millis(GUARD_TIMEOUT_MS),
+        ),
+        Some(verdicts) => match verdicts.get(FOREIGN_LANGUAGE_CHECK) {
+            // Absent, non-finite, or outside the range: an unusable answer, not a missing judge.
+            Some(p) if p.is_finite() && (0.0..=1.0).contains(p) => {
+                crate::exit_stage::JudgeOutcome::Answered
+            }
+            _ => crate::exit_stage::JudgeOutcome::Unusable,
+        },
+    };
+    crate::exit_stage::log_judge(
+        "language",
+        transport.endpoint_class(),
+        outcome,
+        judge_elapsed,
+    );
+    let Some(verdicts) = answer else {
         return Verdict::Unavailable;
     };
     match verdicts.get(FOREIGN_LANGUAGE_CHECK) {

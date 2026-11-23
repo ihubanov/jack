@@ -97,6 +97,10 @@ pub mod language_guard;
 // restate the language at the tail of the request where nothing outranks it. Pure code: no model
 // call, no network, and no env read — the configured language arrives as a parameter.
 pub mod language_pin;
+// #661: the exit-path observation. One line per exit stage, one per hold-loop heartbeat, one per
+// judge call — all through the debug sink, all after the step they name has returned, so this module
+// can never change when a step runs, how long it waits, or what the run exits with.
+pub mod exit_stage;
 // §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
 // enforcement gate. Harness-side only — the model writes every brief.
 pub mod dispatch;

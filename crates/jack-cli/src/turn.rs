@@ -210,17 +210,41 @@ fn finish_turn(
     prompt: &str,
     last_assistant_message: &str,
 ) -> Result<(), String> {
+    // #661: a START marker before the step, not only the `ms=` line after it. A run KILLED inside
+    // this step leaves `session-write-start` with no matching `session-write`, which names the step
+    // it died in instead of leaving the reader to infer it from an absence.
+    jack_core::exit_stage::log_start("session-write-start");
+    let session_start = Instant::now();
+    // #661 item 5 (note 34806): every error return from this step closes the marker with its own
+    // token before it leaves. A start marker with NO close is the shape a KILL leaves, so without
+    // this a session write that failed in a handled way and a process that died inside the step
+    // would read identically in the log.
+    let mut write_error: Option<String> = None;
     if let Some(session) = session {
         for message in &messages[initial_len..] {
-            session
-                .record_message(message)
-                .map_err(|err| err.to_string())?;
+            if let Err(err) = session.record_message(message) {
+                write_error = Some(err.to_string());
+                break;
+            }
         }
-        session
-            .record_last_prompt(prompt)
-            .map_err(|err| err.to_string())?;
+        if write_error.is_none() {
+            write_error = session
+                .record_last_prompt(prompt)
+                .err()
+                .map(|err| err.to_string());
+        }
     }
+    if let Some(err) = write_error {
+        jack_core::exit_stage::log_failed("session-write", session_start);
+        return Err(err);
+    }
+    // #661: `session-write`, then `stop-hook` — two stages of the exit path that were previously a
+    // single unmeasured step. Both lines are written after their step returns; neither changes it.
+    jack_core::exit_stage::log_exit("session-write", session_start);
+    jack_core::exit_stage::log_start("stop-hook-start");
+    let stop_hook_start = Instant::now();
     hooks.stop_turn(permission_mode, last_assistant_message);
+    jack_core::exit_stage::log_exit("stop-hook", stop_hook_start);
     Ok(())
 }
 
@@ -842,10 +866,14 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         Some(tee) => tee,
         None => &hook_observer,
     };
+    jack_core::exit_stage::log_start("run-with-return-start");
+    let run_with_start = Instant::now();
     let run_result = prep
         .agent
         .run_with_cancel(messages, Some(observer), Some(cancel.clone()))
         .await;
+    // #661: the first exit stage. Written after the call returns, so it observes and never decides.
+    jack_core::exit_stage::log_exit("run-with-return", run_with_start);
 
     // #329: a run that was stopped from outside did NOT produce an answer, so it must not fall
     // through to the ordinary verdict — which judges only the FINAL MESSAGE and would let a
@@ -931,7 +959,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 }
                 // A file changed outside the edit tools is not in the tracked set `end_turn`
                 // scans; flag the working tree's changes too so `/rewind` warns.
+                // #661: `git-scan` — `external_changes` runs two `git` subprocesses with NO
+                // timeout of their own, so this is the second unbounded step on the exit path
+                // (`crate::git::external_changes`). Observed after the fact only.
+                jack_core::exit_stage::log_start("git-scan-start");
+                let git_scan_start = Instant::now();
                 let external = crate::git::external_changes(&prep.cwd);
+                jack_core::exit_stage::log_exit("git-scan", git_scan_start);
                 if let Err(err) = h.note_external(turn, external) {
                     eprintln!("error: file-history: {err}");
                 }
@@ -983,9 +1017,66 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     // owner stands down permanently for SIGINT, so a Ctrl-C that arrived HERE has
                     // no other listener — without this arm the run would sit out the backstop's 5 s
                     // and then `process::exit` instead of returning a named failure.
-                    tokio::select! {
-                        _ = prep.relay_wake.notified() => {}
-                        _ = cancel.cancelled() => {}
+                    // #661: park, but say WHAT we are parked on every 10 s. Observation only —
+                    // no behaviour change. The two wake arms are exactly the ones this `select!`
+                    // already had, and a heartbeat tick re-enters the same select rather than
+                    // breaking it, so nothing about when the run exits or what it exits with moves.
+                    //
+                    // The `Notified` future is created ONCE and pinned. `notify_one` only stores a
+                    // permit when no waiter is registered, so rebuilding the future on every tick
+                    // would drop the waiter periodically and could swallow the very report this
+                    // loop exists to wait for. One pinned future keeps a single waiter for as long
+                    // as we are parked, so a heartbeat can never lose a wakeup.
+                    let park_since = std::time::Instant::now();
+                    let notified = prep.relay_wake.notified();
+                    tokio::pin!(notified);
+                    loop {
+                        tokio::select! {
+                            _ = &mut notified => break,
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(jack_core::exit_stage::HOLD_HEARTBEAT) => {
+                                // #661: the heartbeat's operands are four registry reads (and the
+                                // live list clones every entry), which is more work than the line
+                                // they feed. Ask the log first, so a run WITHOUT `--debug` pays one
+                                // atomic load per tick instead of four locks every 10 s for the
+                                // whole life of a park.
+                                if jack_core::exit_stage::enabled() {
+                                    // MR review item 4: BOTH kinds that can hold this loop are
+                                    // named — a registry task and a live monitor — each as
+                                    // `kind[id "label"]`, and the label is the model's
+                                    // `description` only. `TaskEntry::label()` must not be used
+                                    // here: for a background shell its brief IS the command line,
+                                    // which is exactly what a pasted `--debug` line must not carry.
+                                    let mut live: Vec<String> = prep
+                                        .tasks
+                                        .live_background()
+                                        .iter()
+                                        .map(|entry| {
+                                            jack_core::exit_stage::live_entry(
+                                                entry.hold_kind(),
+                                                &entry.id,
+                                                entry.hold_label(),
+                                            )
+                                        })
+                                        .collect();
+                                    live.extend(prep.monitor_watches.live().iter().map(|watch| {
+                                        jack_core::exit_stage::live_entry(
+                                            "monitor",
+                                            &watch.id,
+                                            &watch.description,
+                                        )
+                                    }));
+                                    jack_core::exit_stage::log_hold(
+                                        park_since.elapsed(),
+                                        prep.reports.count(),
+                                        prep.tasks.running(),
+                                        prep.prompts.len(),
+                                        prep.monitors.count(),
+                                        &live,
+                                    );
+                                }
+                            }
+                        }
                     }
                     if let Some(code) = stop_exit(stopped.get().copied(), timeout) {
                         // #621: no `RunResult` is in hand on this arm — the loop parked to await a
@@ -1097,6 +1188,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // terminal `result` (`docs/spec/tui/stream-json.md` §2/§3,
             // `conformance/fixtures/tui/stream-json.jsonl`) — through the held session's own
             // `emit_turn`, so the vocabulary has ONE emitter. `json` and `text` are unchanged.
+            jack_core::exit_stage::log_start("result-write-start");
+            let result_write_start = Instant::now();
             if format == "stream-json" {
                 // #605: the init preamble and the assistant/tool frames were already written as the
                 // loop produced them; only the terminal frame is owed here. A no-tool turn still
@@ -1114,6 +1207,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             } else {
                 emit(&result, format, &prep.session_id, verdict);
             }
+            // #661: `result-write` — the terminal frame is an unbounded blocking write on a pipe the
+            // harness may have stopped draining (note 34643, B5). Measured here, not bounded here.
+            jack_core::exit_stage::log_exit("result-write", result_write_start);
             if let Some(reason) = verdict.failure_reason() {
                 eprintln!("error: {reason}");
             }
@@ -1125,11 +1221,24 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             note_promised_resume(&last_text, "the turn is ending", true);
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
+            jack_core::exit_stage::log_start("session-end-hook-start");
+            let session_end_hook_start = Instant::now();
             prep.hooks.session_end("other");
+            jack_core::exit_stage::log_exit("session-end-hook", session_end_hook_start);
             // §13 (#303 S2): the session-end lifecycle observation, fail-soft like every write.
+            jack_core::exit_stage::log_start("session-end-write-start");
+            let session_end_write_start = Instant::now();
             if let Some(capture) = &prep.memory {
                 capture.record_session_end("other", None);
             }
+            jack_core::exit_stage::log_exit("session-end-write", session_end_write_start);
+            // #661: the last line this driver can write. Whatever happens after it is `main`'s
+            // teardown (runtime shutdown, node detach, signal join) and is measured there.
+            // Emitted as a TOTAL (`total_ms=`), not a stage cost: `started` is taken before the
+            // relay loop, so this figure spans the asked turn and every background relay turn
+            // driven inside this one call — not one turn. `run_turn` is invoked once per process
+            // (`main.rs`), so it is not a per-session accumulator either.
+            jack_core::exit_stage::log_total("run-turn-return", started);
             ExitCode::from(verdict.exit_code())
         }
         Err(err) => {
@@ -1430,7 +1539,25 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // it was not.
     let mut relay_abandoned = false;
 
-    for line in stdin.lock().lines() {
+    // #661 item 2 (note 34806): the held session's HOLD is its blocking read of the next user
+    // frame — the same "the process is parked and nothing is running" state the `-p` path names
+    // with `jack-hold`. Without a marker pair a session killed while parked is indistinguishable
+    // from one that was killed mid-turn.
+    //
+    // The marker must bracket the READ ITSELF, which is why this is a `loop` over an explicit
+    // `next()` rather than a `for`: in `for line in lines`, `next()` — the blocking call — runs
+    // BEFORE the body, so a marker at the top of the body would open only after the read returned
+    // and could never observe a park. Here the open is written, the read blocks, and the close is
+    // written the instant it returns; an open `held-stdin-hold-start` with no close is then exactly
+    // the signature of a process killed while parked.
+    let mut lines = stdin.lock().lines();
+    loop {
+        jack_core::exit_stage::log_start("held-stdin-hold-start");
+        let stdin_hold_start = Instant::now();
+        let next = lines.next();
+        jack_core::exit_stage::log_exit("held-stdin-hold", stdin_hold_start);
+        // EOF is the held session's normal end: stdin closed, so the loop is done.
+        let Some(line) = next else { break };
         let line = match line {
             Ok(line) => line,
             Err(err) => {
@@ -1515,38 +1642,81 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         //
         // No hook adapter is armed on this surface (the held path never built one), so the
         // observer is passed directly rather than teed.
+        // #661 item 2 (note 34806): a START marker before the held model run, matching the `-p`
+        // path's `run-with-return-start`. A kill that lands while this request is in flight then
+        // leaves a start line with no close, which names the step — the held path previously
+        // emitted only after-the-fact lines, so a mid-turn kill left nothing new at all.
+        jack_core::exit_stage::log_start("held-run-with-return-start");
+        let held_run_start = Instant::now();
         match prep.agent.run_with(messages, Some(&stream_observer)).await {
             Ok(result) => {
+                // #661 item 2: the held driver is the path the BENCHMARK takes
+                // (`--input-format stream-json` → `main.rs:1875` → `run_held`), so the exit stages
+                // that `run_turn` reports must be reported HERE too — otherwise every line this
+                // MR adds describes a driver the timed-out trials never ran.
+                jack_core::exit_stage::log_exit("held-run-with-return", held_run_start);
                 // #306: settle this turn's background work before the next stdin turn. The stream
                 // observer is not reused for a relay turn (a relay is not the turn the caller asked
                 // for, and its frames would arrive after this turn's `result`).
+                //
+                // #661 item 2: this settle step is a SECOND model run when a report is pending, and
+                // it had no instrumentation at all — a run that died inside a relay turn looked
+                // exactly like one that died in the answer turn. Bracketed on the same terms as the
+                // answer run above.
+                jack_core::exit_stage::log_start("held-settle-start");
+                let held_settle_start = Instant::now();
                 let (result, abandoned) = relay_background(&prep, result, None).await;
+                jack_core::exit_stage::log_exit("held-settle", held_settle_start);
                 // #232: persist the turn BEFORE the file-history scan. The external scan runs a
                 // synchronous `git` subprocess; keeping it off the session-write path means a slow
                 // or stalled scan can never prevent the reply from being recorded (a
                 // --continue/--resume would then reload the prompt but lose the reply). The scan
                 // stays best-effort.
+                // #661 item 5 (note 34806): open the marker this block's error return closes. The
+                // `failed=1` close below is only readable as "died INSIDE this step" if entry was
+                // recorded; without this line the held path's failure line closed a bracket that
+                // was never opened, and a kill inside the step still left no trace at all.
+                jack_core::exit_stage::log_start("held-session-write-start");
+                let held_session_write_start = Instant::now();
                 if let Some(session) = prep.session.as_mut() {
                     // #520: the provider's model for this turn, not the configured one.
                     session.set_effective_model(result.last_turn.model.as_deref());
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
+                            // #661 item 5 (note 34806): close the marker as FAILED, not absent.
+                            jack_core::exit_stage::log_failed(
+                                "held-session-write",
+                                held_session_write_start,
+                            );
                             eprintln!("error: session: {err}");
                             return ExitCode::from(1);
                         }
                     }
                     if let Err(err) = session.record_last_prompt(&text) {
+                        jack_core::exit_stage::log_failed(
+                            "held-session-write",
+                            held_session_write_start,
+                        );
                         eprintln!("error: session: {err}");
                         return ExitCode::from(1);
                     }
                 }
+                jack_core::exit_stage::log_exit("held-session-write", held_session_write_start);
                 if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
                     if let Err(err) = h.end_turn(turn) {
                         eprintln!("error: file-history: {err}");
                     }
                     // A file changed outside the edit tools is not in the tracked set `end_turn`
                     // scans; flag the working tree's changes too so `/rewind` warns.
+                    // #661 item 2: `external_changes` runs two `git` subprocesses with no timeout
+                    // of their own — the one unbounded step on this path, so it gets a stage line.
+                    // The marker is opened for the same reason `git-scan-start` is on the `-p`
+                    // path: without it a kill inside the scan leaves no close line, which read
+                    // exactly like a step that never started.
+                    jack_core::exit_stage::log_start("held-git-scan-start");
+                    let held_git_scan_start = Instant::now();
                     let external = crate::git::external_changes(&prep.cwd);
+                    jack_core::exit_stage::log_exit("held-git-scan", held_git_scan_start);
                     if let Err(err) = h.note_external(turn, external) {
                         eprintln!("error: file-history: {err}");
                     }
@@ -1564,6 +1734,13 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 // across the frames already on the wire and this terminal one — the same rule the
                 // `-p` path follows.
                 seq = stream_seq.load(Ordering::Relaxed);
+                // #661 item 2: the terminal frame is an unbounded blocking write on a pipe the
+                // harness may have stopped draining (note 34643, B5) — measured on the path the
+                // benchmark actually takes, which is this one. The start marker matches
+                // `result-write-start` on the `-p` path, so a kill parked in this write names
+                // itself instead of leaving only an absence.
+                jack_core::exit_stage::log_start("held-result-write-start");
+                let held_result_write_start = Instant::now();
                 emit_result(
                     &prep,
                     &result,
@@ -1575,6 +1752,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &mut seq,
                     herdr_stream,
                 );
+                jack_core::exit_stage::log_exit("held-result-write", held_result_write_start);
                 stream_seq.store(seq, Ordering::Relaxed);
                 messages = result.messages;
                 if abandoned {
@@ -1583,6 +1761,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                 }
             }
             Err(err) => {
+                // #661 item 2 (note 34806): close the start marker as FAILED. A provider error
+                // that ended the session and a process killed inside the request otherwise left
+                // the same trace — an open `held-run-with-return-start` and nothing after it —
+                // so the one word `failed=1` is what separates "the request returned an error"
+                // from "the process died waiting for one".
+                jack_core::exit_stage::log_failed("held-run-with-return", held_run_start);
                 eprintln!("error: provider: {err}");
                 return ExitCode::from(1);
             }
@@ -1940,6 +2124,13 @@ struct Prepared {
     /// without this the end-of-run predicate is false the instant the turn settles and `-p` exits,
     /// killing the script and the wake the tool result just promised.
     monitors: crate::monitor_relay::PendingMonitors,
+    /// #661 MR review item 4: the same sink `monitors` counts, kept so the hold heartbeat can name
+    /// the watches behind `monitors=N` — `live()` is the sink's own set, which is what the tool, the
+    /// TUI count and the stop path already read. Held as the trait object rather than the concrete
+    /// [`crate::monitor_relay::MonitorRelay`] because that is the handle already in scope here and
+    /// `live()` is the only method this needs; nothing about the wiring changes, and the count and
+    /// the names therefore cannot disagree.
+    monitor_watches: Arc<dyn jack_tools::MonitorSink>,
     /// #604 stage 2: the cwd observation taken at `SessionStart`, when `JACK_CWD_SNAPSHOT` is on —
     /// the walk config and the baseline it was taken with, together. `None` means the observation
     /// is off for this session, or that the session-start walk could not read the cwd; in either
@@ -2782,6 +2973,7 @@ async fn prepare(
         tasks,
         relay_wake,
         monitors,
+        monitor_watches: monitor_sink.clone(),
         cwd_observation: None,
         cwd_judge,
         // #604 stage 4: the guard armed the instant the dir could exist, moved in here so the
