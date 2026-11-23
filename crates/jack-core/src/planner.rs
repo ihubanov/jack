@@ -1071,6 +1071,28 @@ impl PlanGate {
         now.saturating_duration_since(started) < budget
     }
 
+    /// #640 item 3: how much of the declared ceiling is **left**, as a percentage.
+    ///
+    /// `100` when no budget was declared — nothing has been spent from a ceiling that does not
+    /// exist, which is the honest answer and the one the shipped default produces. This is the
+    /// same pair [`Self::budget_remains`] reads, so the refusal, the deliver steer and the
+    /// choice's own description can never disagree about how much runway is left.
+    #[must_use]
+    pub fn budget_share_left(&self, now: Instant) -> u32 {
+        let (Some(budget), Some(started)) = (self.budget, self.started) else {
+            return 100;
+        };
+        let total = budget.as_millis() as u64;
+        if total == 0 {
+            return 0;
+        }
+        let elapsed = now.saturating_duration_since(started).as_millis() as u64;
+        let left = total.saturating_sub(elapsed);
+        u32::try_from(left.saturating_mul(100) / total)
+            .unwrap_or(100)
+            .min(100)
+    }
+
     /// Record whether the **previous** model call was answered (#606 §4.2 counter-example 4).
     ///
     /// The loop sets `false` after a call whose failure was a transport fault. A dead provider is

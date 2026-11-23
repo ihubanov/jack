@@ -2268,6 +2268,10 @@ pub struct RunCounters {
     /// #669: the run's token total, mirrored from the loop's `usage` local for the same reason as
     /// [`Self::turns_spent`].
     usage_spent: Arc<Mutex<UsageTotals>>,
+    /// #640 item 1: what this run counted at the done-or-continue seam. Shared through this handle
+    /// for the same reason the counters above are: the terminal frames for a run stopped from
+    /// outside read it from here, and a signal thread cannot borrow the agent.
+    done_or_continue: Arc<Mutex<crate::reasoning::DoneOrContinueCounts>>,
 }
 
 impl RunCounters {
@@ -2295,6 +2299,13 @@ impl RunCounters {
             self.max_width_used.load(Ordering::Relaxed),
             self.write_set_violations.load(Ordering::Relaxed),
         )
+    }
+
+    /// #640: the done-or-continue counter, as the terminal frame's `done_or_continue` carries it —
+    /// zeros included, because "the seam was never reached" is a measurement and not an absence.
+    #[must_use]
+    pub fn done_or_continue(&self) -> crate::reasoning::DoneOrContinueCounts {
+        *self.done_or_continue.lock_ok()
     }
 
     /// #515: the guard counter, as the terminal frame's `language_guard` carries it.
@@ -2597,6 +2608,21 @@ pub struct Agent {
     /// a second run that never called `Brief` would hand its lead the FIRST run's result, and a
     /// stale typed result reads as authoritative prose never did.
     brief: Mutex<Option<Value>>,
+    /// #640 item 3: the reasoning agent's producer, armed by [`Self::with_reasoning`]. `None` on
+    /// every path that does not opt in, which is what keeps the loop byte-identical without it —
+    /// and, with it armed but `JACK_REASONING_AGENT` off, `ReasoningWindow::consult` still spends
+    /// nothing and reads no store.
+    reasoning: Option<crate::reasoning::ReasoningWindow>,
+    /// #640 item 1: what this run counted at the done-or-continue seam. Written by the A.4 refusal
+    /// site and read by the terminal frame, so the base rate is a measured number rather than an
+    /// estimate — and it is counted with the agent OFF, because the A/B's first question is
+    /// whether this choice arises often enough to test at all.
+    done_or_continue: Arc<Mutex<crate::reasoning::DoneOrContinueCounts>>,
+    /// #640 item 3: the evidence flags at the previous ask of the done-or-continue choice, so the
+    /// state can say whether the code-known situation MOVED since then (review point 2). `None`
+    /// before the first ask — a first ask says nothing about change rather than asserting "no
+    /// change", which is a different and false claim.
+    last_done_or_continue: Arc<Mutex<Option<Vec<bool>>>>,
 }
 
 /// #303 S4 / #201: the read side's per-turn state.
@@ -2692,6 +2718,11 @@ impl Agent {
             last_shape: Mutex::new(None),
             recorded_upto: AtomicUsize::new(0),
             brief: Mutex::new(None),
+            reasoning: None,
+            done_or_continue: Arc::new(Mutex::new(
+                crate::reasoning::DoneOrContinueCounts::default(),
+            )),
+            last_done_or_continue: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2767,6 +2798,23 @@ impl Agent {
     ) -> Self {
         self.verify_judge = judge;
         self
+    }
+
+    /// Arm #640 item 3 — the reasoning agent's producer at the A.4 refusal site.
+    ///
+    /// Armed is not the same as ON: the window carries the resolved [`ReasoningSettings`], and with
+    /// `JACK_REASONING_AGENT` off it makes no model call and reads no lesson store. Passing `None`
+    /// (the default) leaves the loop exactly as it was.
+    #[must_use]
+    pub fn with_reasoning(mut self, window: Option<crate::reasoning::ReasoningWindow>) -> Self {
+        self.reasoning = window;
+        self
+    }
+
+    /// #640 item 1: what this run counted at the done-or-continue seam, `0`/`0` included.
+    #[must_use]
+    pub fn done_or_continue(&self) -> crate::reasoning::DoneOrContinueCounts {
+        *self.done_or_continue.lock_ok()
     }
 
     /// Arm the #600 **general done-check**'s deriver — the bounded provider side-call that turns the
@@ -2978,6 +3026,7 @@ impl Agent {
             stop_gate: Arc::clone(&self.stop_gate),
             turns_spent: Arc::clone(&self.turns_spent),
             usage_spent: Arc::clone(&self.usage_spent),
+            done_or_continue: Arc::clone(&self.done_or_continue),
         }
     }
 
@@ -5434,10 +5483,106 @@ impl Agent {
                 let budget_remains = self.plan_gate.lock_ok().budget_remains(Instant::now());
                 if let Some(reason) = unproved.filter(|_| budget_remains) {
                     unproved_end_turns += 1;
-                    jack_provider::debug::log(&format!(
-                        "unproved-end-turn round={turns} continues={unproved_end_turns} \
-                         action=refuse"
-                    ));
+                    // #640 item 1: the event is counted HERE, in the real loop, before anything
+                    // consults — so the base rate is measured with the agent off as well as on,
+                    // which is the A/B's first question ("does this choice arise often enough to
+                    // test at all"). Nothing below can change the refusal: the turn continues
+                    // whatever the tally says.
+                    let criteria = crate::reasoning::done_or_continue_criteria(&task, &used);
+                    let any_unproven = criteria.iter().any(|(_, has_evidence)| !has_evidence);
+                    // Review point 2: the state says whether the code-known situation MOVED, so a
+                    // lesson can be conditional on it. Read and replaced under one lock, so two
+                    // asks cannot both see the same "previous".
+                    let changed_since_last_ask = {
+                        let mut last = self.last_done_or_continue.lock_ok();
+                        let now_evidence: Vec<bool> =
+                            criteria.iter().map(|(_, has)| *has).collect();
+                        let changed = last.as_ref().map(|previous| *previous != now_evidence);
+                        *last = Some(now_evidence);
+                        changed
+                    };
+                    let share_left = self.plan_gate.lock_ok().budget_share_left(Instant::now());
+                    // How many times this choice has ALREADY come up, read before this ask is
+                    // folded in below: `raised` counts prior refusals, so the first ask reports 0.
+                    let asked = self.done_or_continue.lock_ok().raised;
+                    let summary = format!(
+                        "{}/{total} acceptance criteria unproven",
+                        criteria.iter().filter(|(_, has)| !has).count(),
+                        total = criteria.len()
+                    );
+                    let state = crate::reasoning::DoneOrContinueState {
+                        goal_id: crate::reasoning::DONE_OR_CONTINUE_GOAL_ID,
+                        goal_summary: summary.as_str(),
+                        criteria: &criteria,
+                        budget_share_left: share_left,
+                        asked,
+                        changed_since_last_ask,
+                    };
+                    // #640 item 3: the producer, behind the agent's own switch. With the switch
+                    // off this block makes no call and reads no store; with it on but no live
+                    // lessons it reads the store and STILL makes no call (§13.2). A window that
+                    // is not armed at all leaves the fixed rule (item 2) as the only arm.
+                    let (pick, consulted) = match &self.reasoning {
+                        Some(window) if window.settings().is_on() => {
+                            let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+                            match window.consult(seq, &state) {
+                                Some(consultation) => {
+                                    // A call was made only when the record counts one: an
+                                    // on-with-no-lessons arm returns `None` above, and a forced
+                                    // step spends nothing even when it reaches this line.
+                                    let spent = consultation.record.calls.total() > 0;
+                                    (consultation.verdict.pick.clone(), spent)
+                                }
+                                None => (None, false),
+                            }
+                        }
+                        Some(window) => (
+                            crate::reasoning::fixed_rule_verdict(&criteria, window.settings())
+                                .and_then(|verdict| verdict.pick),
+                            false,
+                        ),
+                        None => (None, false),
+                    };
+                    // No arm answered, and the refusal still CARRIED ON: that is a `continue`
+                    // outcome by construction, not an absence. Recording it as one keeps the
+                    // measuring pass meaningful — `continued` without an arm is the control the
+                    // arms are compared against, and a zero there would read as "nothing
+                    // happened" when the opposite is true.
+                    let effective = pick.clone().unwrap_or_else(|| {
+                        crate::reasoning::DONE_OR_CONTINUE_LABELS[1].to_string()
+                    });
+                    {
+                        let mut counts = self.done_or_continue.lock_ok();
+                        let mut fold = crate::reasoning::count_outcome(
+                            Some(effective.as_str()),
+                            consulted,
+                            any_unproven,
+                        );
+                        fold.raised = 1;
+                        *counts += fold;
+                    }
+                    // The debug line carries the tally itself, so the measuring pass can read the
+                    // base rate straight out of a switch-off run's log: that run writes no result
+                    // frame it trusts, and `raised`/`continued` are the numbers it needs.
+                    {
+                        let counted = self.done_or_continue.lock_ok();
+                        jack_provider::debug::log(&format!(
+                            "unproved-end-turn round={turns} continues={unproved_end_turns} \
+                             action=refuse raised={} consulted={} continued={} conceded={} \
+                             arm={}",
+                            counted.raised,
+                            counted.consulted,
+                            counted.continued,
+                            counted.conceded,
+                            if consulted {
+                                "agent"
+                            } else if self.reasoning.is_some() {
+                                "fixed-rule"
+                            } else {
+                                "none"
+                            },
+                        ));
+                    }
                     if let Some(obs) = observer {
                         obs.notice(&format!(
                             "the turn ended with nothing proving the task's goal while budget \

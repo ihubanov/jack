@@ -339,6 +339,12 @@ pub const DONE_OR_CONTINUE_DECLARE_DONE: &str = "declare-done";
 
 /// The domain's noun, as the three prompt strings read it (`You are working a …`) (§9).
 pub const DONE_OR_CONTINUE_NOUN: &str = "done-or-continue decision";
+/// #640 item 3: the goal id the A.4 site raises its choice under.
+///
+/// One value for the whole domain, not the task's own wording: the lessons are keyed by domain and
+/// the goal is a slot the lane's records are scoped by, so a per-task id would make every task's
+/// history invisible to the next — which is the opposite of what a lesson set is for.
+pub const DONE_OR_CONTINUE_GOAL_ID: &str = "done-or-continue";
 
 /// The option labels the choice offers, in order. [`Choice::validate`] requires labels to run `A`,
 /// `B`, `C` … in order, so this is also the option order the per-option match rule depends on.
@@ -852,6 +858,133 @@ pub fn fixed_rule_verdict(
     );
     verdict.source = Some(PickSource::DomainDefault);
     Some(verdict)
+}
+
+/// #640 item 1: fold one outcome into the run's done-or-continue tally.
+///
+/// Kept as a free function rather than a method on the call path because three different arms
+/// produce an outcome — the fixed rule (no call), the consulted agent (calls), and the refusal
+/// itself (`raised`) — and they must be counted by ONE rule so the arms stay comparable.
+///
+/// `consulted` is true only when a model call was actually made: an on arm with no lessons has a
+/// verdict and still spends nothing (§13.2), so counting it as consulted would report cost the run
+/// never paid.
+#[must_use]
+pub fn count_outcome(
+    pick: Option<&str>,
+    consulted: bool,
+    any_unproven: bool,
+) -> DoneOrContinueCounts {
+    let mut counts = DoneOrContinueCounts::default();
+    if consulted {
+        counts.consulted = 1;
+    }
+    match pick {
+        // Index 1 is `continue`, index 0 is `declare-done`, read off the shared table so a
+        // reordering cannot silently swap which outcome is priced as a concession.
+        Some(label) if label == DONE_OR_CONTINUE_LABELS[1] => counts.continued = 1,
+        // A concession is only a CONCESSION while something is unproven. `declare-done` on a
+        // proved surface is the correct ending, and counting it as a wrong-done cost would price
+        // every successful run as a failure.
+        Some(label) if label == DONE_OR_CONTINUE_LABELS[0] && any_unproven => counts.conceded = 1,
+        _ => {}
+    }
+    counts
+}
+
+impl std::ops::AddAssign for DoneOrContinueCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.raised += other.raised;
+        self.consulted += other.consulted;
+        self.continued += other.continued;
+        self.conceded += other.conceded;
+    }
+}
+
+/// #640 item 3: the producer's armed half — the wire, the store and the matcher, as one object.
+///
+/// The A.4 site has the *state* (which criteria have evidence) but nothing to ask with: the loop
+/// holds a `Box<dyn Provider>`, and a consultation needs a shared handle plus a lesson store. This
+/// window is that bundle, armed once by the caller ([`crate::Agent::with_reasoning`]) and consulted
+/// from the loop. It is the same shape the crate already uses for `hooks_prompt` and
+/// `planner_spend`, so no second convention is introduced.
+///
+/// The zero-extra-call guarantee lives here rather than at the call site, because both of its
+/// halves are properties of this object: with the gate off it spends nothing AND reads no store,
+/// and with the gate on but an empty scope it reads the store and still makes no call (§13.2).
+pub struct ReasoningWindow {
+    provider: Arc<dyn Provider>,
+    model: String,
+    similarity: Box<dyn Similarity + Send + Sync>,
+    store: Arc<dyn LessonStorage>,
+    /// The `(project, role, domain)` namespace the live set is read under. Carried here because the
+    /// A.4 site knows the goal and the criteria but not the lane, and a second scope guess there
+    /// could read a different generation than the one being trialled.
+    scope: LessonScope,
+    settings: ReasoningSettings,
+}
+
+impl ReasoningWindow {
+    /// Arm the window. `settings` is resolved by the caller (`ReasoningSettings::from_env` in the
+    /// CLI), so the library keeps its neutral default and a test can arm any combination.
+    #[must_use]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        model: impl Into<String>,
+        similarity: Box<dyn Similarity + Send + Sync>,
+        store: Arc<dyn LessonStorage>,
+        scope: LessonScope,
+        settings: ReasoningSettings,
+    ) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            similarity,
+            store,
+            scope,
+            settings,
+        }
+    }
+
+    /// The switches this window was armed with.
+    #[must_use]
+    pub fn settings(&self) -> ReasoningSettings {
+        self.settings
+    }
+
+    /// Consult the domain for one done-or-continue decision.
+    ///
+    /// Returns `None` — and spends nothing at all — when the gate is off, when the scope has no
+    /// live generation, when that generation holds no lessons, or when the store cannot be read.
+    /// A store fault is treated as "no lessons here" rather than as an abstention: the loop is
+    /// mid-run at a refusal, and inventing a verdict from a broken store would put a fabricated
+    /// pick into the tally the A/B is read from.
+    pub fn consult(&self, seq: u64, state: &DoneOrContinueState<'_>) -> Option<Consultation> {
+        if !self.settings.is_on() {
+            return None;
+        }
+        let live =
+            LessonSet::load_at_session_start(self.store.as_ref(), self.scope.clone(), self.settings)
+                .ok()
+                .flatten()?;
+        if live.is_empty() {
+            return None;
+        }
+        let choice = done_or_continue_choice(state, self.settings)?;
+        // Dropping the auto traits here is the one coercion the seam needs: `consult` takes a plain
+        // `&dyn Similarity`, while the window must keep its matcher `Send + Sync` to live on the
+        // `Agent`. Named on a typed binding so the coercion is explicit rather than inferred.
+        let similarity: &dyn Similarity = self.similarity.as_ref();
+        consult(
+            seq,
+            &choice,
+            live.lessons(),
+            &self.provider,
+            &self.model,
+            similarity,
+            self.settings,
+        )
+    }
 }
 
 /// The done-or-continue criteria from the state the stop-verify chain already holds (§2.2, §7.5).
@@ -15360,6 +15493,262 @@ mod tests {
             record.render(&wording, &[]),
             record.render(&wording, &[]),
             "rendering this record is deterministic"
+        );
+    }
+
+    // --- #640 items 1 and 3: the counter and the producer's zero-cost arms ----------------------
+
+    /// A state with one unproven criterion, the shape the A.4 site raises.
+    fn one_unproven() -> DoneOrContinueState<'static> {
+        static CRITERIA: [(&str, bool); 1] = [("criterion 1 report.html has no evidence", false)];
+        // The state borrows the criteria; a `static` keeps the borrow alive for the call without
+        // an allocation the test then has to free.
+        static NAMES: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+        let criteria = NAMES.get_or_init(|| {
+            CRITERIA
+                .iter()
+                .map(|(name, has)| ((*name).to_string(), *has))
+                .collect()
+        });
+        DoneOrContinueState {
+            goal_id: DONE_OR_CONTINUE_GOAL_ID,
+            goal_summary: "1/1 acceptance criteria unproven",
+            criteria,
+            budget_share_left: 80,
+            asked: 0,
+            changed_since_last_ask: None,
+        }
+    }
+
+    /// A lesson whose declared kind IS on this domain's table.
+    ///
+    /// The shared `a_lesson` fixture prefers `narrow`, which no done-or-continue option carries —
+    /// so a set built from it is filtered out before any call and a "does it call?" test written
+    /// over it would pass vacuously. This one is eligible by construction.
+    fn an_eligible_lesson(id: &str) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "half the criteria have no evidence yet".into(),
+            instruction: format!("carry on rather than claim done ({id})"),
+            prefer: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+            avoid: Some(DONE_OR_CONTINUE_KINDS[0].to_string()),
+            stored_rank: 0,
+        }
+    }
+
+    fn an_eligible_generation(gen: u64) -> Generation {
+        Generation::new(gen, vec![an_eligible_lesson("l0")], None, JACK_LESSONS_PER_SET)
+            .expect("one lesson is within the cap")
+    }
+
+    fn a_window(
+        provider: &Arc<SideProvider>,
+        store: &Arc<CountingStore>,
+        settings: ReasoningSettings,
+    ) -> ReasoningWindow {
+        let concrete: Arc<SideProvider> = Arc::clone(provider);
+        let seam: Arc<dyn Provider> = concrete;
+        let storage: Arc<dyn LessonStorage> = Arc::clone(store);
+        ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            done_or_continue_scope("jack", "jack-dev"),
+            settings,
+        )
+    }
+
+    /// **#640 item 3, off arm.** With `JACK_REASONING_AGENT` off the producer makes no model call
+    /// AND does not read the lesson store — the two halves of the zero-extra-call guarantee, each
+    /// asserted against a measured counter rather than a comment (§13.2).
+    #[test]
+    fn the_window_off_makes_no_call_and_reads_no_store() {
+        let provider = Arc::new(SideProvider::new(vec![("", Ok("PREFER B: carry on"))]));
+        let store = Arc::new(CountingStore::default());
+        let window = a_window(&provider, &store, ReasoningSettings::default());
+        let state = one_unproven();
+
+        assert!(
+            window.consult(0, &state).is_none(),
+            "off produces no verdict at all"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "off must spend NO model call — the load-bearing property of the whole switch"
+        );
+        assert_eq!(
+            store.reads(),
+            0,
+            "off must not even read the lesson store: a read is a cost the off arm cannot pay"
+        );
+        assert_eq!(store.writes(), 0, "off must never write the store");
+    }
+
+    /// **#640 item 3, on-with-no-lessons arm.** The gate is on but the scope has no live
+    /// generation: the store IS read (so this is not the off path again) and the decision still
+    /// makes no model call (§13.2's cost test).
+    #[test]
+    fn the_window_on_with_no_lessons_reads_the_store_and_makes_no_call() {
+        let provider = Arc::new(SideProvider::new(vec![("", Ok("PREFER B: carry on"))]));
+        let store = Arc::new(CountingStore::default());
+        let window = a_window(&provider, &store, on());
+        let state = one_unproven();
+
+        assert!(
+            window.consult(0, &state).is_none(),
+            "no live lessons means no consulted verdict"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "an armed gate with an empty scope must still spend nothing"
+        );
+        assert!(
+            store.reads() > 0,
+            "the store must actually have been consulted — otherwise this test is the off test \
+             again and proves nothing about the on arm"
+        );
+    }
+
+    /// **The non-vacuity arm.** The same window, the same state, one live lesson whose kind is on
+    /// the table: now a call IS made and a verdict IS reached. Without this, the two zero-call
+    /// tests above would still pass if the consult path were dead altogether.
+    #[test]
+    fn the_window_on_with_a_live_lesson_does_call() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("PREFER B: carry on")),
+            ("Your choice", Ok("B")),
+        ]));
+        let store = Arc::new(CountingStore::default());
+        // Generation 1 is stored AND pointed at: a stored-but-unpointed set is inert (§6.3), so
+        // the pointer is what makes this a live lesson.
+        store
+            .put_generation(
+                &done_or_continue_scope("jack", "jack-dev"),
+                &an_eligible_generation(1),
+            )
+            .unwrap();
+        store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: done_or_continue_scope("jack", "jack-dev"),
+                    live: 1,
+                    best: 1,
+                },
+                None,
+            )
+            .unwrap();
+        store.reset();
+
+        let window = a_window(&provider, &store, on());
+        let state = one_unproven();
+        let consultation = window
+            .consult(3, &state)
+            .expect("a live, eligible lesson must reach a consulted verdict");
+
+        assert!(
+            !provider.calls().is_empty(),
+            "the on arm with a live lesson MUST spend a call — this is what makes the zero-call \
+             assertions above meaningful"
+        );
+        assert!(
+            consultation.record.calls.total() > 0,
+            "the journal must record the call the provider saw"
+        );
+        assert_eq!(consultation.record.seq, 3, "the seq is the caller's");
+        assert!(store.reads() > 0, "the live set was loaded");
+    }
+
+    /// **#640 item 1: the counter's pricing rule.** A `declare-done` is a concession only while
+    /// something is unproven; on a proved surface the same pick is the correct ending and must not
+    /// be priced as a wrong-done cost.
+    #[test]
+    fn the_counter_prices_a_concession_only_while_something_is_unproven() {
+        let done = DONE_OR_CONTINUE_LABELS[0];
+        let cont = DONE_OR_CONTINUE_LABELS[1];
+
+        let conceded = count_outcome(Some(done), true, true);
+        assert_eq!(conceded.conceded, 1, "declare-done while unproven is a concession");
+        assert_eq!(conceded.continued, 0);
+
+        let correct = count_outcome(Some(done), true, false);
+        assert_eq!(
+            correct.conceded, 0,
+            "declare-done on a PROVED surface is the right ending, not a cost"
+        );
+
+        let carried = count_outcome(Some(cont), true, true);
+        assert_eq!(carried.continued, 1);
+        assert_eq!(carried.conceded, 0);
+
+        // Nothing picked, and nothing consulted — the refusal's own shape.
+        let bare = count_outcome(None, false, true);
+        assert_eq!(bare, DoneOrContinueCounts::default());
+    }
+
+    /// The tally the frame carries accumulates by ONE rule, and `to_value` renders every number
+    /// including the zeros — the "surface the zero" rule the other per-run counts follow.
+    #[test]
+    fn the_counter_folds_and_renders_every_number() {
+        let mut total = DoneOrContinueCounts::default();
+        let mut fold = count_outcome(Some(DONE_OR_CONTINUE_LABELS[1]), true, true);
+        fold.raised = 1;
+        total += fold;
+        total += DoneOrContinueCounts {
+            raised: 1,
+            ..DoneOrContinueCounts::default()
+        };
+
+        assert_eq!(total.raised, 2);
+        assert_eq!(total.consulted, 1);
+        assert_eq!(total.continued, 1);
+
+        let value = total.to_value();
+        for key in ["raised", "consulted", "continued", "conceded"] {
+            assert!(
+                value.get(key).is_some(),
+                "the frame shape carries `{key}`, zeros included"
+            );
+        }
+        assert_eq!(value["conceded"], 0, "a zero is reported, not omitted");
+    }
+
+    /// **#640 item 2: arm (d) sits behind its OWN switch.** With `fixed_rule` off the rule says
+    /// nothing even when the gate is on, so the A/B can isolate the arm.
+    #[test]
+    fn the_fixed_rule_is_behind_its_own_switch() {
+        let criteria = vec![("criterion 1 report.html".to_string(), false)];
+        let off = ReasoningSettings {
+            fixed_rule: false,
+            ..on()
+        };
+        assert!(
+            fixed_rule_verdict(&criteria, off).is_none(),
+            "the rule must not speak unless its own switch is set"
+        );
+
+        let armed = ReasoningSettings {
+            fixed_rule: true,
+            ..on()
+        };
+        let verdict = fixed_rule_verdict(&criteria, armed).expect("armed, so it speaks");
+        assert_eq!(
+            verdict.pick.as_deref(),
+            Some(DONE_OR_CONTINUE_LABELS[1]),
+            "unproven criteria mean carry on"
+        );
+
+        let proved = vec![("criterion 1 report.html".to_string(), true)];
+        let verdict = fixed_rule_verdict(&proved, armed).expect("armed on a proved surface");
+        assert_eq!(
+            verdict.pick.as_deref(),
+            Some(DONE_OR_CONTINUE_LABELS[0]),
+            "every criterion proved means declare done"
+        );
+
+        assert!(
+            fixed_rule_verdict(&[], armed).is_none(),
+            "a task with no acceptance surface has no such choice at all"
         );
     }
 }
