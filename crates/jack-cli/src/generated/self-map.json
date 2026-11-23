@@ -1099,6 +1099,10 @@
           "path": "crates/jack-core/src/verify.rs"
         },
         {
+          "name": "JACK_VERIFY_STOP_GATE_RELAY",
+          "path": "crates/jack-core/src/verify.rs"
+        },
+        {
           "name": "JACK_WEBSEARCH_HUNCH_PICK",
           "path": "crates/jack-dynmem/src/search_pick.rs"
         }
