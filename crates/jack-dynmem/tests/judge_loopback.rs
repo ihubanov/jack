@@ -84,6 +84,7 @@ fn http_cfg(port: u16) -> JudgeConfig {
         api_key: None,
         mode: JudgeMode::Http,
         mode_explicit: true,
+        configured: true,
     }
 }
 

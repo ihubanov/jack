@@ -169,6 +169,12 @@ pub struct JudgeConfig {
     /// asking the user to export a knob. An explicit value always wins, including an explicit
     /// `http`.
     pub mode_explicit: bool,
+    /// #679: whether a judge was **configured** for this run — i.e. some judge selector was named
+    /// by the environment. `false` means [`JudgeConfig::url`] is only [`DEFAULT_JUDGE_URL`], the
+    /// per-machine loopback default, and **no authority was ever named**: the gate still wants an
+    /// answer, but a missing one is #649's case (a refusal, never a pass). The stop gate keys on
+    /// this rather than on "a transport object exists", because one always does.
+    pub configured: bool,
 }
 
 /// Resolve the judge config through a caller-supplied key getter — the pure, testable core of
@@ -185,12 +191,21 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
     let mode_env = get(JUDGE_MODE_KEYS);
     let mode_explicit = mode_env.is_some();
     let mode = mode_env.map(|m| parse_judge_mode(&m)).unwrap_or_default();
+    // #679: any judge selector named by the environment is an authority the operator configured.
+    // With none named, the URL above is merely `DEFAULT_JUDGE_URL` — a deployment default, not a
+    // selection — so nothing was configured and the gate must keep #649's "no judge is armed"
+    // refusal instead of concluding the turn as if a configured judge had failed.
+    let configured = get(JUDGE_URL_KEYS).is_some_and(|u| !u.trim().is_empty())
+        || model.is_some()
+        || api_key.is_some()
+        || mode_explicit;
     JudgeConfig {
         url,
         model,
         api_key,
         mode,
         mode_explicit,
+        configured,
     }
 }
 
@@ -298,8 +313,48 @@ pub async fn judge_yes_no(
     effort: Option<Effort>,
     timeout_ms: u64,
 ) -> Option<BTreeMap<String, f64>> {
+    match judge_yes_no_outcome(context, checks, cfg, effort, timeout_ms).await {
+        JudgeCall::Answered(map) => Some(map),
+        // Both non-answers are `None` for the caller that only wants a verdict. The difference is
+        // carried by `judge_yes_no_outcome` to the transport, which is what #679 needs.
+        JudgeCall::Unusable | JudgeCall::Unreachable => None,
+    }
+}
+
+/// #679: **why** a judge call produced no verdict — the distinction the `Option` return type erased.
+///
+/// The reporter's failure (issue #679, note 35226) is `JudgeCall::Unusable`: the request succeeded,
+/// the service answered 200, and the payload carried no readable verdict because the model's whole
+/// token budget went to a reasoning pass (`finish_reason=length`, `content=null`). Reporting that as
+/// *unreachable* tells the operator to debug a network path that is fine, and — the actual bug —
+/// makes the turn's ending an error instead of holding only the memory write.
+#[cfg(feature = "live-transport")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeCall {
+    /// The judge answered with at least one usable probability.
+    Answered(BTreeMap<String, f64>),
+    /// The judge was **reached** and answered, but nothing in the reply was usable.
+    Unusable,
+    /// The judge could not be reached at all: no transport, connection failure, non-2xx, timeout.
+    Unreachable,
+}
+
+/// #679: [`judge_yes_no`] with the failure **classified** instead of collapsed to `None`.
+///
+/// The classification rule is the wire's own: a `2xx` response means the service was reached and did
+/// its job, so a body with no readable verdict is [`JudgeCall::Unusable`]; anything that prevented a
+/// reply — no client, a build error, a non-2xx, a transport error, an unreadable JSON body — is
+/// [`JudgeCall::Unreachable`].
+#[cfg(feature = "live-transport")]
+pub async fn judge_yes_no_outcome(
+    context: &Value,
+    checks: &BTreeMap<String, YesNoCheck>,
+    cfg: &JudgeConfig,
+    effort: Option<Effort>,
+    timeout_ms: u64,
+) -> JudgeCall {
     if checks.is_empty() {
-        return Some(BTreeMap::new());
+        return JudgeCall::Answered(BTreeMap::new());
     }
     let url = format!("{}/v1/judge", cfg.url);
     let body = judge_request_body(context, checks, cfg.model.as_deref(), effort);
@@ -311,21 +366,34 @@ pub async fn judge_yes_no(
         let record = crate::judge_capture::request_record(None, fields);
         crate::judge_capture::append(capture.as_deref(), &record);
     }
-    let mut req = reqwest::Client::builder()
+    // #679: a client that cannot even be BUILT never reached the service, so this is
+    // `Unreachable` — not a `?`, which this function's `JudgeCall` return type does not admit, and
+    // not `Unusable`, which would claim the service answered.
+    let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()
-        .ok()?
-        .post(&url)
-        .header("content-type", "application/json");
+    else {
+        return JudgeCall::Unreachable;
+    };
+    let mut req = client.post(&url).header("content-type", "application/json");
     if let Some(key) = &cfg.api_key {
         req = req.bearer_auth(key);
     }
-    let resp = req.json(&body).send().await.ok()?;
+    let Some(resp) = req.json(&body).send().await.ok() else {
+        return JudgeCall::Unreachable;
+    };
     if !resp.status().is_success() {
-        return None;
+        return JudgeCall::Unreachable;
     }
-    let body: Value = resp.json().await.ok()?;
-    parse_yes_no_results(&body)
+    // Reached: the service answered 2xx. From here a missing verdict is the SERVICE's reply being
+    // unusable (the #679 reasoning-budget case), not a transport failure.
+    let Some(body) = resp.json::<Value>().await.ok() else {
+        return JudgeCall::Unusable;
+    };
+    match parse_yes_no_results(&body) {
+        Some(map) => JudgeCall::Answered(map),
+        None => JudgeCall::Unusable,
+    }
 }
 
 /// Without the `live-transport` feature there is no HTTP client, so the judge is simply **absent** —
@@ -344,6 +412,34 @@ pub async fn judge_yes_no(
         return Some(BTreeMap::new());
     }
     None
+}
+
+/// #679: the no-transport build's classification. A build with no HTTP client has no judge at all,
+/// which is [`JudgeCall::Unreachable`] — never `Unusable`, because nothing was reached.
+#[cfg(not(feature = "live-transport"))]
+pub async fn judge_yes_no_outcome(
+    _context: &Value,
+    checks: &BTreeMap<String, YesNoCheck>,
+    _cfg: &JudgeConfig,
+    _effort: Option<Effort>,
+    _timeout_ms: u64,
+) -> JudgeCall {
+    if checks.is_empty() {
+        return JudgeCall::Answered(BTreeMap::new());
+    }
+    JudgeCall::Unreachable
+}
+
+/// #679: the classification type exists in both builds so the transport compiles either way.
+#[cfg(not(feature = "live-transport"))]
+#[derive(Debug, Clone, PartialEq)]
+pub enum JudgeCall {
+    /// The judge answered with at least one usable probability.
+    Answered(BTreeMap<String, f64>),
+    /// The judge was **reached** and answered, but nothing in the reply was usable.
+    Unusable,
+    /// The judge could not be reached at all.
+    Unreachable,
 }
 
 #[cfg(test)]
@@ -537,6 +633,7 @@ mod tests {
             api_key: None,
             mode: JudgeMode::Http,
             mode_explicit: true,
+            configured: true,
         };
         let empty = BTreeMap::new();
         assert_eq!(
@@ -554,6 +651,7 @@ mod tests {
             api_key: None,
             mode: JudgeMode::Http,
             mode_explicit: true,
+            configured: true,
         };
         assert_eq!(
             judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await,

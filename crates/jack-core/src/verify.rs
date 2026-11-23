@@ -3046,6 +3046,73 @@ pub fn code_evidence(
     }
 }
 
+/// #679: the marker for a judge that was **reached** but produced nothing usable.
+///
+/// Distinct from [`JUDGE_UNREACHABLE`] on purpose. The reporter's measurement (issue #679, note
+/// 35226) is a judge model that answers `finish_reason=length` with `content=null`: the call got
+/// through, the server did its job, and the whole token budget went to a reasoning pass that never
+/// emitted a verdict token. Reporting that as "unreachable" tells the operator to check a network
+/// path that is fine, and — worse — it names a missing authority where the truth is an unreadable
+/// answer, so the two failures could never be counted apart.
+pub const JUDGE_REPLY_UNUSABLE: &str = "judge_reply_unusable";
+
+/// #679: the detail [`evaluate`] produces when the judge answered but nothing in the answer could
+/// be used. Matched by prefix rather than compared whole, because the parenthetical lists the
+/// specific unusable checks.
+const UNUSABLE_REPLY_PREFIX: &str = "the judge's answer was unusable";
+
+/// #679: is this `Unavailable` detail a **reachable-but-unusable** reply, rather than no answer at
+/// all?
+///
+/// One predicate so the classification is decided in one place: [`evaluate`] writes the detail and
+/// the stop gate reads it, and a second spelling of the test in the gate could drift from this one.
+#[must_use]
+pub fn is_unusable_reply(detail: &str) -> bool {
+    detail.starts_with(UNUSABLE_REPLY_PREFIX)
+}
+
+/// #679: the reason text for a judge that was reached but gave nothing usable.
+///
+/// It must NOT read as "unreachable" and must NOT end the turn: the reply being unreadable is a
+/// fact about the memory write, so the turn returns its answer and only the write is held. The
+/// operator's action is different too — check the judge's token budget and its thinking switch, not
+/// its network path.
+#[must_use]
+pub fn judge_reply_unusable_reason(detail: &str) -> String {
+    format!(
+        "({axis}) {marker}: {detail}. The judge was REACHED — the call succeeded — but the reply \
+         carried no usable verdict, so nothing could be judged. The likely cause is a reasoning \
+         model spending its whole token budget before emitting a content token (a \
+         finish_reason=length reply with null content), not an unreachable service. The turn \
+         completes with its answer; the memory write is held.",
+        axis = AXIS_UNAVAILABLE,
+        marker = JUDGE_REPLY_UNUSABLE,
+    )
+}
+
+/// #679: the reason text for an **armed** judge that could not be reached at all.
+///
+/// Sibling of [`judge_reply_unusable_reason`], and different from the #649 refusal below in the one
+/// way that matters: this text describes a HELD MEMORY WRITE, not a refused turn. The judge was
+/// configured (an authority existed), the model answered, and only the verdict — and therefore the
+/// gated write — is missing. The turn itself completes.
+///
+/// Kept separate from [`judge_reply_unusable_reason`] because the operator's next action differs:
+/// "unreachable" means check the endpoint, the URL and whether the service is up (the reported case
+/// was a 404 from a gateway that serves `/v1/chat/completions` but not `/v1/judge`); "unusable"
+/// means the service answered and its budget or thinking switch needs attention.
+#[must_use]
+pub fn judge_unreachable_held_reason(detail: &str) -> String {
+    format!(
+        "({axis}) {marker} (held): {detail}. A judge IS configured for this run but it could not be \
+         reached, so nothing could be judged. The turn completes with its answer; only the memory \
+         write that depended on a verdict is held. Check that the judge endpoint serves the \
+         /v1/judge route and that it is up.",
+        axis = AXIS_UNAVAILABLE,
+        marker = JUDGE_UNREACHABLE,
+    )
+}
+
 /// #649 (A.2 rung 4): the refusal text when the code chain could not settle the turn and the
 /// judge did not answer either.
 ///
@@ -3132,10 +3199,17 @@ pub fn evaluate(transport: &dyn JudgeTransport, context: &Value, allow_c: bool) 
             ),
             judge_elapsed,
         );
-        return Evaluation::Unavailable(Unavailable {
-            detail: "the judge returned no answer (unreachable, timed out, or unparsed)"
-                .to_string(),
-        });
+        // #679: `None` alone cannot say WHY there was no verdict. The transport knows whether the
+        // service was reached, so ask it — a reached-but-empty reply (a reasoning judge spending its
+        // whole budget before any content token: `finish_reason=length`, `content=null`) is named
+        // "reply unusable", and only a genuine no-answer stays "unreachable". Both are non-answers;
+        // they are different facts, and only the second one is about the network.
+        let detail = if transport.reply_was_unusable() {
+            UNUSABLE_REPLY_PREFIX.to_string()
+        } else {
+            "the judge returned no answer (unreachable, timed out, or unparsed)".to_string()
+        };
+        return Evaluation::Unavailable(Unavailable { detail });
     };
     // Validate BEFORE the line is written, so `answered` is only ever logged for an answer this
     // call actually uses. Logging first and returning `Unavailable` afterwards made the line say

@@ -1948,6 +1948,11 @@ fn rung_four(
     // caller cannot tell them apart from the return value alone. Setting this here is what lets the
     // loop conclude the turn while recording it unverified.
     code_unjudged: &mut Option<String>,
+    // #679: was a judge ARMED for this run? This is the whole distinction the issue turns on.
+    // `false` = no authority existed (#649's case: a refusal, never a pass). `true` = an authority
+    // existed and did not produce a verdict, which is a fact about the memory WRITE, not about the
+    // turn — the model already answered, so the answer stands and only the write is held.
+    judge_armed: bool,
     detail: &str,
 ) -> Option<StopDecision> {
     // Rungs 1 and 2 are asked in the spec's order, and a refusal from either is the answer: the
@@ -1989,6 +1994,59 @@ fn rung_four(
             None,
             &reason,
         );
+        *code_unjudged = Some(reason);
+        return None;
+    }
+    // #679 — THE ACCEPTANCE CRITERION. A judge that was **reached but gave nothing usable** is
+    // NOT a missing authority: the call got through, the server answered, and the answer carried no
+    // verdict (a reasoning model spending its whole budget before emitting a content token:
+    // `finish_reason=length` with `content=null`). Treating that as "no judge could settle this"
+    // is what turned EVERY turn in the KAI-online container into `stop_reason=error`.
+    //
+    // The turn's answer already exists — the model produced it and it is in `messages`. So the turn
+    // CONCLUDES here and is recorded unverified, reusing the rung-1 mechanism (`*code_unjudged`
+    // names the ending on `verified_reason`) rather than inventing a third one. What is held is the
+    // memory write that depended on a verdict, not the answer. One notice tells the user, because a
+    // silently unverified turn is the failure this must not become.
+    if judge_armed {
+        // #679 — THE ACCEPTANCE CRITERION. A judge was ARMED and produced no verdict: either it
+        // could not be reached (connect failure, non-2xx such as the reported 404, timeout) or it was
+        // reached and gave nothing usable (a reasoning model spending its whole budget before any
+        // content token: `finish_reason=length`, `content=null`).
+        //
+        // Neither is a missing authority. The turn's answer already exists — the model produced it
+        // and it is in `messages` — so the turn CONCLUDES here and is recorded unverified, reusing
+        // the rung-1 mechanism (`*code_unjudged` names the ending on `verified_reason`) rather than
+        // inventing a third one. What is held is the memory write that depended on a verdict, not
+        // the answer. One notice tells the user, because a silently unverified turn is the failure
+        // this must not become.
+        //
+        // Deliberately distinct from the `judge_armed == false` arm below, which keeps #649 intact:
+        // with NO judge configured there is no authority at all, and calling that a pass would be a
+        // self-certification. Here an authority exists; it merely failed to vote.
+        let unusable = crate::verify::is_unusable_reply(detail);
+        let reason = if unusable {
+            crate::verify::judge_reply_unusable_reason(detail)
+        } else {
+            crate::verify::judge_unreachable_held_reason(detail)
+        };
+        emit_stop_verdict(
+            observer,
+            tally,
+            crate::verify::AXIS_UNAVAILABLE,
+            if unusable { "unusable" } else { "unreachable" },
+            None,
+            &reason,
+        );
+        if let Some(observer) = observer {
+            observer.notice(if unusable {
+                "the memory judge was reached but returned no usable verdict, so this turn's \
+                 memory write was held; the turn's answer is unaffected"
+            } else {
+                "the memory judge could not be reached, so this turn's memory write was held; \
+                 the turn's answer is unaffected"
+            });
+        }
         *code_unjudged = Some(reason);
         return None;
     }
@@ -2461,6 +2519,15 @@ pub struct Agent {
     /// §10.2 (#303 S3): the turn-end verification gate's judge. `None` fails open (no judgement,
     /// the turn concludes); the gate itself is `config.verify.gate`.
     verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #679: was the armed judge a **configured** authority, or merely the loopback default the gate
+    /// builds because it wants a verdict? A silent `false` judge is not a *broken configured judge*
+    /// — with nothing named there is no authority at all, which is #649's "no judge is armed"
+    /// refusal and never #679's "conclude the turn, hold the write" degrade.
+    ///
+    /// Kept separate from [`Self::verify_judge`] on purpose: the transport is armed either way (a
+    /// judge on the documented per-machine `DEFAULT_JUDGE_URL` must still be CONSULTED), so
+    /// "an object exists" cannot answer the question.
+    verify_judge_configured: bool,
     /// #600: the general done-check's **deriver** — the bounded, provider-shaped side-call that
     /// turns the original request into acceptance criteria with cited evidence. `None` fails open
     /// (no criteria known, the regex hint is the only input), and the whole check is additionally
@@ -2704,6 +2771,7 @@ impl Agent {
             selector: None,
             turn_seq: AtomicU64::new(0),
             verify_judge: None,
+            verify_judge_configured: false,
             criteria_deriver: None,
             planner_split: None,
             graph_journal: None,
@@ -2817,6 +2885,9 @@ impl Agent {
         mut self,
         judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     ) -> Self {
+        // #679: naming a transport IS configuring a judge, so an explicitly installed one is an
+        // authority — its silence degrades the ending rather than proving no judge existed.
+        self.verify_judge_configured = judge.is_some();
         self.verify_judge = judge;
         self
     }
@@ -3080,9 +3151,22 @@ impl Agent {
     #[must_use]
     pub fn with_verify_gate(mut self, settings: crate::verify::VerificationSettings) -> Self {
         if settings.gate {
+            let cfg = jack_dynmem::judge_config();
+            let provision = jack_dynmem::JudgeProvision::from_env();
+            // #679: the transport is armed either way — a judge on the documented per-machine
+            // `DEFAULT_JUDGE_URL` must still be consulted even with no `JACK_JUDGE_*` exported.
+            // What is NOT implied by arming is that an authority was *configured*: with no selector
+            // named the URL is only that default, so a silent judge there is #649's "no judge is
+            // armed" refusal, not #679's "a configured judge failed" conclude-and-hold. Reading
+            // arming as configuration is what turned the `gate_attempts_646` control arm and the
+            // resident-budget read into passes that main refuses.
+            //
+            // An installed library child (#272) IS a configured authority even with no knob
+            // exported.
+            self.verify_judge_configured = cfg.configured || provision.is_available();
             let transport = jack_dynmem::live_judge_transport_with_model(
-                jack_dynmem::judge_config(),
-                jack_dynmem::JudgeProvision::from_env(),
+                cfg,
+                provision,
                 Some(self.config.model.as_str()),
             );
             self.verify_judge = Some(Arc::from(transport));
@@ -3097,9 +3181,15 @@ impl Agent {
         mut self,
         settings: crate::verify::VerificationSettings,
         judge: Arc<dyn jack_dynmem::JudgeTransport>,
+        judge_configured: bool,
     ) -> Self {
+        // #679: same rule as [`Self::with_verify_gate`] — always arm (the session's transport may
+        // be a real per-machine judge) but record whether a judge was CONFIGURED. Nothing named
+        // means the transport is only pointed at the loopback default, so its silence stays
+        // #649's "no judge is armed" refusal rather than #679's conclude-and-hold.
         if settings.gate {
             self.verify_judge = Some(judge);
+            self.verify_judge_configured = judge_configured;
         }
         self.config.verify = settings;
         self
@@ -3324,7 +3414,8 @@ impl Agent {
             self.with_thread_tier_and_sufficiency(&judges, config_home, session_id, &sink_path);
         let mut agent = agent;
         agent = agent.with_auto_dispatch_shared(dispatch_settings, judges.transport());
-        agent = agent.with_verify_gate_shared(verify_settings, judges.transport());
+        agent =
+            agent.with_verify_gate_shared(verify_settings, judges.transport(), judges.configured());
         agent = agent.with_report_back(Some(judges.transport()));
         agent.dynmem_debug = sink_path;
         agent
@@ -8815,6 +8906,7 @@ impl Agent {
                 used,
                 settings.done_check,
                 code_unjudged,
+                false,
                 "no judge is armed for this run",
             );
         };
@@ -8871,6 +8963,10 @@ impl Agent {
                     used,
                     settings.done_check,
                     code_unjudged,
+                    // #679: a judge was armed and did not produce a verdict — but that only
+                    // degrades the ending when an authority was actually CONFIGURED. With nothing
+                    // named this is #649's missing-authority refusal, exactly as before #679.
+                    self.verify_judge_configured,
                     &unavailable.detail,
                 );
             }

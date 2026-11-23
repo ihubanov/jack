@@ -133,8 +133,8 @@ pub use hunch_probe::{
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
     is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
-    parse_yes_no_results, Effort, JudgeConfig, JudgeMode, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
-    DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
+    judge_yes_no_outcome, parse_yes_no_results, Effort, JudgeCall, JudgeConfig, JudgeMode,
+    YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS, DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
@@ -144,12 +144,12 @@ pub use judge_provider::{
     active_plan, chat_url_for, choose_mode, choose_provider, classify_provision, env_fragments,
     extra_body_for, max_top_logprobs_for, off_after_sample_failure, plan_for,
     provider_auto_enabled, provider_auto_enabled_from, provider_choice, provider_choice_from_env,
-    provider_choice_with, register_probe_cache, register_probe_index, ActivePlan, AdmissionGate,
-    AdmissionSlot, ChatUrlShape, HunchMode, JudgeDecision, Measured, OffReason, ProbeIndex,
-    ProviderChoice, ProviderProbe, Provision, TokenLimitField, Unprobed, DEFAULT_AZURE_API_VERSION,
-    DEFAULT_HOSTED_MAX_CONCURRENCY, DEFAULT_SELF_HOSTED_MAX_CONCURRENCY, HUNCH_CHAT_URL_ENV,
-    HUNCH_CONSTRAINED_ENV, HUNCH_EXTRA_BODY_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV,
-    PROVIDER_TOP_LOGPROBS_CAP,
+    provider_choice_with, register_probe_cache, register_probe_index, thinking_off_body,
+    ActivePlan, AdmissionGate, AdmissionSlot, ChatUrlShape, HunchMode, JudgeDecision, Measured,
+    OffReason, ProbeIndex, ProviderChoice, ProviderProbe, Provision, TokenLimitField, Unprobed,
+    DEFAULT_AZURE_API_VERSION, DEFAULT_HOSTED_MAX_CONCURRENCY, DEFAULT_SELF_HOSTED_MAX_CONCURRENCY,
+    HUNCH_CHAT_URL_ENV, HUNCH_CONSTRAINED_ENV, HUNCH_EXTRA_BODY_ENV, HUNCH_MAX_TOP_LOGPROPS_ENV,
+    JUDGE_REASONING_BUDGET_TOKENS, PROVIDER_TOP_LOGPROBS_CAP,
 };
 pub use open::{append_open, remove_open, restore_open, OpenLog, OpenRecord, OPEN_FILE_NAME};
 pub use recall::{

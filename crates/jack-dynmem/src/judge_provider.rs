@@ -491,6 +491,48 @@ pub fn extra_body_for(provision: Provision) -> Value {
     }
 }
 
+/// #679: the token budget a judge call needs **when it cannot be asked to stop thinking first**, so
+/// a reasoning model cannot spend the whole ceiling before emitting any content token.
+///
+/// The measurement behind it (issue #679, note 35226): against a reasoning judge model, a probe with
+/// `max_tokens=20` came back `finish_reason=length` with `content=null` — the entire budget went to
+/// reasoning and no verdict token was ever produced — while `max_tokens=400` returned `Yes.`. The
+/// same shape cost the maze rewriter a 5000-token budget with empty content (#640 notes 35103/35111).
+///
+/// So a "small" judge ceiling is not a cheap verdict on a thinking model, it is **no verdict**: it
+/// converts a reachable judge into a reported failure. This floor is the smallest budget observed to
+/// leave room for a content token after the reasoning pass. Prefer [`thinking_off_body`] where the
+/// provider supports it; this is the fallback for the ones that do not.
+pub const JUDGE_REASONING_BUDGET_TOKENS: u32 = 512;
+
+/// #679: the request-body fragment that turns **thinking off** for a chat-completions call, so the
+/// judge's budget goes to its verdict instead of to a reasoning pass that emits no content.
+///
+/// `chat_template_kwargs: {"enable_thinking": false}` is the *measured* off-switch on this wire —
+/// `reasoning_effort` was measured NOT to be it (it raised output tokens, 548 vs 372 median; see
+/// `jack_provider`'s `encode_request_with_thinking` and the #597/#640 notes).
+///
+/// The field is what a **chat-templated, OpenAI-compatible** endpoint understands. A provision whose
+/// wire is not that shape (the Messages API, `:generateContent`) has no template kwargs to set, so
+/// this returns an empty object for it and the caller must fall back to
+/// [`JUDGE_REASONING_BUDGET_TOKENS`] rather than sending a field the endpoint would reject.
+#[must_use]
+pub fn thinking_off_body(provision: Provision) -> Value {
+    match provision {
+        // The OpenAI-compatible chat shapes, including a self-hosted box (vLLM/llama.cpp/SGLang),
+        // which is exactly where the coin-flip reasoning model in #679 lives.
+        Provision::OpenRouter
+        | Provision::OpenAi
+        | Provision::OpenAiReasoning
+        | Provision::Azure
+        | Provision::Together
+        | Provision::Fireworks
+        | Provision::SelfHosted => json!({ "chat_template_kwargs": { "enable_thinking": false } }),
+        // Shapes with no chat template to switch: the budget fallback is the only lever.
+        Provision::Gemini | Provision::MessagesApi => Value::Object(Map::new()),
+    }
+}
+
 /// The provider's own ceiling on `top_logprobs`, applied to what the probe measured.
 ///
 /// Together and Fireworks cap at about 5 (#562); a value above the cap is rejected or silently
@@ -865,6 +907,37 @@ pub fn provider_auto_enabled() -> bool {
     provider_auto_enabled_from(jack_config::env_first_set)
 }
 
+/// #679: the plan's `env`, with the thinking-off fragment added when the provision has a chat
+/// template to switch off.
+///
+/// A fragment already present for [`HUNCH_EXTRA_BODY_ENV`] wins: merging JSON would silently
+/// rewrite a field the decision table deliberately set (OpenRouter's `reasoning.enabled=false`), and
+/// two values for one env key is a latent bug. Hunch forwards whatever is here into its model
+/// request, so an appended object reaches the judge's own call.
+fn env_with_thinking_off(
+    provision: Provision,
+    decision: &JudgeDecision,
+) -> Vec<(&'static str, String)> {
+    let mut env = env_fragments(decision);
+    // A fragment the table already set wins: merging would rewrite a field it chose deliberately
+    // (OpenRouter's `reasoning.enabled=false`), and two values for one env key is a latent bug.
+    if env.iter().any(|(key, _)| *key == HUNCH_EXTRA_BODY_ENV) {
+        return env;
+    }
+    // An empty object is a provision with no chat template to switch; the budget is its only lever.
+    let Some(body) = thinking_off_body(provision)
+        .as_object()
+        .filter(|body| !body.is_empty())
+        .cloned()
+    else {
+        return env;
+    };
+    if let Ok(text) = serde_json::to_string(&body) {
+        env.push((HUNCH_EXTRA_BODY_ENV, text));
+    }
+    env
+}
+
 /// The plan for a classified provision and a measured probe — the whole feature, pure.
 ///
 /// `None` when the probe has measured nothing ([`Unprobed`]): selecting `sample` from ignorance
@@ -877,7 +950,11 @@ pub fn plan_for(provision: Provision, probe: &dyn ProviderProbe) -> Option<Activ
     decision.mode()?;
     Some(ActivePlan {
         provision,
-        env: env_fragments(&decision),
+        // #679: the judge's own model request must not spend its budget thinking. The off-switch is
+        // appended here (rather than folded into `extra_body_for`) so the decision table's exact
+        // values stay byte-stable for the rows that assert them; `plan.env` is what the child is
+        // actually spawned with, so this is the seam that reaches the model.
+        env: env_with_thinking_off(provision, &decision),
         max_concurrency: provision.default_max_concurrency(),
         mode_name: probe.mode_name().map(str::to_string),
         decision,
@@ -1626,6 +1703,51 @@ mod tests {
     }
 
     // ---------------------------------------------------------------- fragments
+
+    /// #679 lever 1: the measured off-switch is `chat_template_kwargs.enable_thinking=false`, on
+    /// every chat-completions-shaped provision — including the self-hosted box where the reporter's
+    /// reasoning judge lives.
+    #[test]
+    fn thinking_off_is_sent_on_every_chat_shape() {
+        for provision in [
+            Provision::SelfHosted,
+            Provision::OpenAi,
+            Provision::OpenAiReasoning,
+            Provision::Azure,
+            Provision::Together,
+            Provision::Fireworks,
+            Provision::OpenRouter,
+        ] {
+            assert_eq!(
+                thinking_off_body(provision),
+                json!({ "chat_template_kwargs": { "enable_thinking": false } }),
+                "{} must carry the off-switch",
+                provision.as_str()
+            );
+        }
+        // A wire with no chat template gets nothing invented: the budget fallback is its only lever.
+        for provision in [Provision::Gemini, Provision::MessagesApi] {
+            assert_eq!(
+                thinking_off_body(provision),
+                json!({}),
+                "{} has no chat template to switch",
+                provision.as_str()
+            );
+        }
+    }
+
+    /// #679 lever 2: the budget floor is large enough to survive a reasoning pass. The measurement:
+    /// `max_tokens=20` on the reporter's judge returned `finish_reason=length` with `content=null`,
+    /// while `max_tokens=400` returned a verdict. A sliver of tokens is not a cheap verdict on a
+    /// thinking model — it is no verdict at all.
+    /// The floor must clear the measured failure point. Written as a COMPILE-TIME assertion
+    /// (`const` block) rather than a `#[test]` body: clippy's `assertions_on_constants` rejects a
+    /// runtime `assert!` whose operands are both constants, and rightly so — the check belongs
+    /// where it can never be skipped, at build time.
+    const _: () = assert!(
+        JUDGE_REASONING_BUDGET_TOKENS >= 400,
+        "the floor must exceed the 20-token budget that produced an empty reply"
+    );
 
     #[test]
     fn openai_reasoning_carries_max_completion_tokens_and_no_extra_body() {

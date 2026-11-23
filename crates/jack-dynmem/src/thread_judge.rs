@@ -291,6 +291,20 @@ pub trait JudgeTransport: Send + Sync {
     fn endpoint_class(&self) -> EndpointClass {
         EndpointClass::None
     }
+
+    /// #679: did the **last** call REACH the service and still produce nothing usable?
+    ///
+    /// The distinction [`crate::judge::JudgeCall`] adds, surfaced to the caller that only receives
+    /// `Option`: `None` alone cannot say whether the judge was unreachable or answered with a reply
+    /// that carried no verdict (a reasoning model spending its whole budget before emitting a
+    /// content token — `finish_reason=length`, `content=null`).
+    ///
+    /// A default of `false` keeps every fake, wrapper and test double honest: a transport that does
+    /// not track this is treated as **unreachable**, which is the pre-#679 behaviour and the safe
+    /// direction (never silently claiming an answer that was not produced).
+    fn reply_was_unusable(&self) -> bool {
+        false
+    }
 }
 
 /// The **coarse class** of a judge endpoint, for the #661 per-call line.
@@ -663,6 +677,10 @@ impl ThreadJudge for HttpThreadJudge {
 struct LiveTransport {
     cfg: JudgeConfig,
     rt: Option<Arc<tokio::runtime::Runtime>>,
+    /// #679: set by the last call when the service answered but the reply carried no usable verdict.
+    /// Read through [`JudgeTransport::reply_was_unusable`] so the stop gate can name the failure
+    /// "reply unusable" instead of "unreachable".
+    last_unusable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Extra time the caller allows above `timeout_ms` before it stops waiting (#566).
@@ -676,6 +694,10 @@ const CALLER_GRACE_MS: u64 = 250;
 
 #[cfg(feature = "live-transport")]
 impl JudgeTransport for LiveTransport {
+    fn reply_was_unusable(&self) -> bool {
+        self.last_unusable.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn judge(
         &self,
         context: &Value,
@@ -701,16 +723,33 @@ impl JudgeTransport for LiveTransport {
         let cfg = self.cfg.clone();
         let context = context.clone();
         let checks_owned = checks.clone();
+        let last_unusable = Arc::clone(&self.last_unusable);
         let spawned = std::thread::Builder::new()
             .name("jack-judge-call".to_string())
             .spawn(move || {
-                let verdict = transport_rt.block_on(crate::judge::judge_yes_no(
+                // #679: drive the CLASSIFIED call, so "reached but unusable" survives to the caller
+                // that only sees `Option`. `judge_yes_no` remains the same trip through the wire.
+                let outcome = transport_rt.block_on(crate::judge::judge_yes_no_outcome(
                     &context,
                     &checks_owned,
                     &cfg,
                     effort,
                     timeout_ms,
                 ));
+                match &outcome {
+                    crate::judge::JudgeCall::Unusable => {
+                        last_unusable.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {
+                        last_unusable.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let verdict = match outcome {
+                    crate::judge::JudgeCall::Answered(map) => Some(map),
+                    crate::judge::JudgeCall::Unusable | crate::judge::JudgeCall::Unreachable => {
+                        None
+                    }
+                };
                 // The receiver is gone when the caller gave up; the verdict is simply dropped.
                 let _ = tx.send(verdict);
             });
@@ -840,6 +879,17 @@ pub struct SessionJudge {
     /// The startup smoke's verdict (#454). The library arm probes once at resolution; the HTTP arm
     /// is [`JudgeHealth::NotProbed`].
     health: JudgeHealth,
+    /// #679: whether a judge was actually **configured** for this session — a selector named by the
+    /// environment (see [`JudgeConfig::configured`]) or an installed library child beside the
+    /// binary (#272). `false` means the session resolves a transport only because the gate wants
+    /// one: no authority was ever named, so a missing verdict is #649's "no judge is armed"
+    /// refusal and never #679's "a configured judge failed" degrade.
+    ///
+    /// This is the distinction the two CI jobs exposed: with the gate ON by default and no
+    /// `JACK_JUDGE_*` named, the gate still built a transport (pointed at the loopback default) and
+    /// the stop gate read that transport's silence as a *broken configured judge*, concluding
+    /// turns that used to be refused.
+    configured: bool,
     // #454: the per-session judge counters are NOT held here. They ride the `CountingTransport`
     // that both fields above already keep alive, so `JudgeStats::drop` still emits its one
     // session-end line from the last transport clone. A field here would be a second owner that
@@ -889,6 +939,7 @@ impl SessionJudge {
                 thread: Some(thread),
                 mode: Some(mode),
                 health,
+                configured: true,
             };
         }
         // The HTTP arm (or no live transport at all): one private runtime behind one transport,
@@ -900,7 +951,13 @@ impl SessionJudge {
             .build()
             .ok()
             .map(Arc::new);
-        let shared: Arc<dyn JudgeTransport> = Arc::new(LiveTransport { cfg, rt });
+        // #679: read the flag before `cfg` is moved into the transport below.
+        let configured = cfg.configured;
+        let shared: Arc<dyn JudgeTransport> = Arc::new(LiveTransport {
+            cfg,
+            rt,
+            last_unusable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
         // #454: the HTTP arm is counted too, so a dead service reads as calls>0/verdicts=0.
         let stats = Arc::new(JudgeStats::new(debug_sink));
         let transport: Arc<dyn JudgeTransport> = Arc::new(CountingTransport {
@@ -914,6 +971,7 @@ impl SessionJudge {
             thread: Some(thread),
             mode: Some(mode),
             health: JudgeHealth::NotProbed,
+            configured,
         }
     }
 
@@ -922,6 +980,17 @@ impl SessionJudge {
     #[must_use]
     pub fn transport(&self) -> Arc<dyn JudgeTransport> {
         Arc::clone(&self.transport)
+    }
+
+    /// #679: was a judge **configured** for this session (a named selector or an installed child)?
+    ///
+    /// The verification gate arms its transport from this: a session with no configured judge must
+    /// keep #649's "no judge is armed" refusal, not conclude the turn as though a configured judge
+    /// had failed. Callers that install a judge explicitly (`Agent::with_verify_judge`) are
+    /// unaffected — naming a transport IS configuring one.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        self.configured
     }
 
     /// The session's judge as the active-thread tier's [`ThreadJudge`](crate::thread::ThreadJudge).
@@ -977,6 +1046,12 @@ impl SessionJudge {
     #[must_use]
     pub fn transport(&self) -> Arc<dyn JudgeTransport> {
         Arc::new(NoTransport)
+    }
+
+    /// #679: a build without a live transport has no judge to configure.
+    #[must_use]
+    pub fn configured(&self) -> bool {
+        false
     }
 
     /// Absent: the tier is a quiet no-op.
@@ -1651,6 +1726,7 @@ mod tests {
             api_key: None,
             mode: crate::judge::JudgeMode::Library,
             mode_explicit: true,
+            configured: true,
         };
         let j = live_thread_judge_with(cfg, crate::judge_child::JudgeProvision::default());
         let mut st = ThreadState::new(true);
@@ -1686,6 +1762,9 @@ mod tests {
             api_key: None,
             mode,
             mode_explicit,
+            // #679: this row only asserts the mode dispatch, but the flag must be honest: an
+            // exported mode is the one selector it names.
+            configured: mode_explicit,
         };
         assert_eq!(
             effective_mode(&cfg(crate::judge::JudgeMode::Http, false), &installed),
