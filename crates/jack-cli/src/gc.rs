@@ -111,6 +111,11 @@ struct Plan {
 /// Longer than any plausible gap between creating the leaf and binding the registry entry — that
 /// gap is a handful of statements — and short enough that a killed session's tree is gone on the
 /// operator's next run rather than the next day.
+// #671: its only non-test user is `sweep_stale_scratch`, which the two session drivers call from
+// `live-transport` (`turn`) and `tui` (`interactive`, which implies `live-transport`). A build
+// with neither feature therefore compiles this and the two fns below without a caller. The allow
+// is scoped to exactly that build, so dead code is still caught wherever a driver can run.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The two places this sweep reads: the repository, and the temp root the scratch trees live under.
@@ -551,6 +556,10 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
 /// Silent when liveness cannot be established, and silent when it removes nothing: a session start
 /// is not a place to print housekeeping. A line is printed only when it actually reclaimed
 /// something, so an operator can tell where the space came back.
+// #671: called only by the two session drivers — `turn` (`live-transport`) and `interactive`
+// (`tui`, which implies `live-transport`). Spared when neither is enabled, so the default build
+// compiles this module without a caller; the allow is scoped to that build only.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 pub(crate) fn sweep_stale_scratch() {
     let summary = sweep_stale_scratch_with(
         real_temp_root(std::env::temp_dir()),
@@ -575,6 +584,9 @@ pub(crate) fn sweep_stale_scratch() {
 ///
 /// Liveness is supplied rather than discovered: a test cannot make a peer registry entry for a dead
 /// pid without racing the real one, and the guards are exactly what needs asserting.
+// #671: reached through `sweep_stale_scratch` (and the tests below), so it inherits that caller's
+// gating — spared in a build where neither session driver exists.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
 fn sweep_stale_scratch_with(
     temp_root: PathBuf,
     _config_home: &Path,
