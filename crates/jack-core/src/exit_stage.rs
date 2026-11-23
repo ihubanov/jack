@@ -797,7 +797,10 @@ mod tests {
             "the budget holds even at the space-then-letter boundary: {} chars: {label}",
             label.chars().count()
         );
-        assert!(label.ends_with('…'), "an over-budget label is cut, and says so");
+        assert!(
+            label.ends_with('…'),
+            "an over-budget label is cut, and says so"
+        );
         // The same input through the public entry point respects the same bound.
         let entry = live_entry("bash", "shell-2", &long);
         let body = entry
@@ -820,17 +823,26 @@ mod tests {
         let line = hold_line(Duration::from_millis(10_000), 0, many.len(), 0, 0, &many);
         // The counts stay true totals, so `more[3]` beside `tasks=11` still adds up.
         assert!(line.contains("tasks=11"), "{line}");
-        assert!(line.contains(&format!("shell-{}", LIVE_ENTRIES_MAX - 1)), "{line}");
+        assert!(
+            line.contains(&format!("shell-{}", LIVE_ENTRIES_MAX - 1)),
+            "{line}"
+        );
         // The first entry past the bound is NOT named; the remainder is one short summary.
         assert!(
             !line.contains(&format!("shell-{LIVE_ENTRIES_MAX}\"")),
             "the list stops at the bound: {line}"
         );
-        assert!(line.ends_with("more[3]"), "the remainder is summarised: {line}");
+        assert!(
+            line.ends_with("more[3]"),
+            "the remainder is summarised: {line}"
+        );
         // Exactly at the bound there is nothing to summarise — no trailing `more[0]`.
         let exact = &many[..LIVE_ENTRIES_MAX];
         let line = hold_line(Duration::from_millis(10_000), 0, exact.len(), 0, 0, exact);
-        assert!(!line.contains("more["), "no empty summary at the bound: {line}");
+        assert!(
+            !line.contains("more["),
+            "no empty summary at the bound: {line}"
+        );
     }
 
     #[test]
