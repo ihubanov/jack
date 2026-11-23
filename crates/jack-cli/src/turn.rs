@@ -328,7 +328,7 @@ impl StopFrame {
             // #659: the handle CAN read the tally, so a killed run still reports whatever the gate
             // had already done. `None` as the outcome is the honest ending here: the process is
             // being ended from outside, so no verdict ever returned.
-            Some(stop_gate_facts_of(&self.counters, None)),
+            Some(stop_gate_facts_of(&self.counters.stop_gate(), None)),
             // #663: and the verified bit says the same thing the gate block does — no verdict was
             // reachable, because the process is being ended from outside.
             "interrupted_from_outside",
@@ -3606,7 +3606,7 @@ fn emit_result(
     // its budget from a judge that never answered from a run that was killed, three cases the
     // record shape used to collapse into one.
     .with_stop_gate(stop_gate_facts_of(
-        &prep.agent.run_counters(),
+        &prep.agent.run_counters().stop_gate(),
         Some(&result.outcome),
     ))
     // #660: how many tool calls went out unanswered. ALWAYS attached, `0` included, by the same
@@ -3684,7 +3684,7 @@ fn emit_stopped_result(
         // returned, so the ending is the real one; `None` means the process is being ended from
         // outside, and the block says so explicitly instead of omitting the field.
         Some(stop_gate_facts_of(
-            &prep.agent.run_counters(),
+            &prep.agent.run_counters().stop_gate(),
             run_result.map(|result| &result.outcome),
         )),
         // #663: this writer is reached ONLY because the run was stopped from outside, so it never
@@ -3989,10 +3989,9 @@ fn gate_verdict_word(verdict: &str) -> &'static str {
 /// reader can count endings without re-deriving them from `stop_reason`, which is `end_turn` for
 /// several very different outcomes.
 fn stop_gate_facts_of(
-    counters: &jack_core::RunCounters,
+    tally: &jack_core::StopGateTally,
     outcome: Option<&jack_core::TurnOutcome>,
 ) -> stream_json::StopGateFacts {
-    let tally = counters.stop_gate();
     let verdicts = tally
         .verdicts()
         .iter()
@@ -4006,16 +4005,37 @@ fn stop_gate_facts_of(
         })
         .collect::<Vec<_>>();
     let (ending, ending_reason) = stop_gate_ending(outcome);
-    stream_json::StopGateFacts::new(
-        // A run with no evaluation did NOT decide — `decided: false` is the explicit marker that
-        // replaces the omitted `verified` key on the paths that never had one.
-        tally.decided(),
-        tally.evaluations(),
-        tally.refusals(),
-        verdicts,
-        ending,
-        ending_reason,
-    )
+    // #670: `decided` is the ENDING's answer, never the tally's.
+    //
+    // `StopGateTally::decided()` is `evaluations > 0` (`jack-core/src/agent.rs`), which is the
+    // run's HISTORY. A trial that passed the gate on three turns and was then killed reported
+    // `decided: true` beside a `verdicts` entry reading `passed` — while `ending` said
+    // `interrupted_from_outside`, i.e. the process never reached a verdict for the turn in
+    // flight. A consumer keying on `decided` read a truncated trial as a concluded one.
+    //
+    // `outcome == None` is exactly the from-outside case (`stop_gate_ending` returns
+    // `interrupted_from_outside` for it), so the block is built `undecided`: the counts and the
+    // verdicts still ride along — "the gate had already passed three turns when the kill landed"
+    // is what the block is FOR — but `decided` can no longer disagree with `ending`.
+    if outcome.is_some() {
+        stream_json::StopGateFacts::new(
+            // A returned outcome means the loop itself decided; the tally's own answer stands.
+            tally.decided(),
+            tally.evaluations(),
+            tally.refusals(),
+            verdicts,
+            ending,
+            ending_reason,
+        )
+    } else {
+        stream_json::StopGateFacts::undecided(
+            tally.evaluations(),
+            tally.refusals(),
+            verdicts,
+            ending,
+            ending_reason,
+        )
+    }
 }
 
 /// #663: the ending name for a `UserPromptSubmit` hook refusal, written once because THREE facts on
@@ -6669,5 +6689,99 @@ mod slash_commands_tests {
             wire_set, advertised,
             "the stream-json wire and /help disagree: {help}"
         );
+    }
+}
+
+#[cfg(test)]
+mod stop_gate_facts_tests {
+    //! #670: the `decided` bit answers for the ENDING, never for the gate's history.
+    //!
+    //! The defect (origin/main): `decided` was filled from `StopGateTally::decided()`, i.e.
+    //! `evaluations > 0`. A trial that passed the gate on three turns and was then killed emitted
+    //! `decided: true` with a `verdicts` entry reading `passed` beside
+    //! `ending: interrupted_from_outside`, so a benchmark scoring on `decided` read a truncated
+    //! trial as a concluded one.
+    use super::*;
+
+    /// A tally that looks exactly like a healthy run that passed the gate: three evaluations, no
+    /// refusals, and a passed verdict with the judge's score.
+    fn a_gate_that_had_been_passing() -> jack_core::StopGateTally {
+        let mut tally = jack_core::StopGateTally::default();
+        for _ in 0..3 {
+            tally.count_evaluation();
+            tally.record("A", "ok", Some(0.95), "the work is proven");
+        }
+        tally
+    }
+
+    fn render(facts: &stream_json::StopGateFacts) -> serde_json::Value {
+        serde_json::to_value(facts).expect("the gate facts serialize onto the frame")
+    }
+
+    #[test]
+    fn a_killed_run_does_not_report_a_decided_gate() {
+        let tally = a_gate_that_had_been_passing();
+        // `None` is the from-outside case: no `TurnOutcome` ever returned.
+        let facts = render(&stop_gate_facts_of(&tally, None));
+
+        assert_eq!(
+            facts["decided"], false,
+            "a run killed from outside reached no verdict, so the block must not read as decided \
+             however much the gate had already done: {facts}"
+        );
+        assert_eq!(
+            facts["ending"], "interrupted_from_outside",
+            "the ending names the kill: {facts}"
+        );
+        // The history stays visible — that is what the block is FOR. Only `decided` changes.
+        assert_eq!(
+            facts["evaluations"], 3,
+            "the three turns the gate examined are still reported: {facts}"
+        );
+        assert_eq!(
+            facts["verdicts"][0]["verdict"], "passed",
+            "the passed verdicts remain as history: {facts}"
+        );
+        assert_eq!(
+            facts["refusals"], 0,
+            "and the refusal count is untouched: {facts}"
+        );
+    }
+
+    #[test]
+    fn a_run_that_returned_still_reports_its_decided_gate() {
+        // The same tally, but the loop itself returned: the guard must not flatten a real
+        // decision to `false` in the name of the fix.
+        let tally = a_gate_that_had_been_passing();
+        let facts = render(&stop_gate_facts_of(
+            &tally,
+            Some(&jack_core::TurnOutcome::EndTurn),
+        ));
+
+        assert_eq!(
+            facts["decided"], true,
+            "a run that returned with three evaluations DID decide: {facts}"
+        );
+        assert_eq!(
+            facts["ending"], "end_of_turn_accepted",
+            "the ending is the loop's own: {facts}"
+        );
+        assert_eq!(
+            facts["evaluations"], 3,
+            "the counts ride along unchanged: {facts}"
+        );
+    }
+
+    #[test]
+    fn a_killed_run_that_never_reached_the_gate_still_says_undecided() {
+        // The plain case #659 already covered, kept so the fix cannot regress it: an empty tally
+        // and a kill is `decided: false` with a zero count, not an omitted block.
+        let facts = render(&stop_gate_facts_of(
+            &jack_core::StopGateTally::default(),
+            None,
+        ));
+        assert_eq!(facts["decided"], false, "{facts}");
+        assert_eq!(facts["evaluations"], 0, "{facts}");
+        assert_eq!(facts["ending"], "interrupted_from_outside", "{facts}");
     }
 }
