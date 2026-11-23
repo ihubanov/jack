@@ -562,7 +562,11 @@ pub(crate) fn sweep_stale_scratch() {
         eprintln!(
             "jack: reclaimed {} scratch {} left by sessions that are no longer running",
             summary.removed,
-            if summary.removed == 1 { "directory" } else { "directories" }
+            if summary.removed == 1 {
+                "directory"
+            } else {
+                "directories"
+            }
         );
     }
 }
@@ -1183,7 +1187,10 @@ mod tests {
         );
 
         assert!(!dead.exists(), "a killed session's leaf must be reclaimed");
-        assert!(live.is_dir(), "a live session's leaf must survive the sweep");
+        assert!(
+            live.is_dir(),
+            "a live session's leaf must survive the sweep"
+        );
         assert!(
             live.join("in-use.txt").is_file(),
             "the live session's own TMPDIR contents must be untouched"
@@ -1204,7 +1211,10 @@ mod tests {
     fn a_leaf_younger_than_the_grace_window_is_spared() {
         let temp_root = std::env::temp_dir().join(format!("jack-671-young-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
-        let leaf = temp_root.join("jack-4242").join("-work-proj").join(DEAD_SESSION);
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join(DEAD_SESSION);
         std::fs::create_dir_all(&leaf).expect("young leaf");
 
         // A session that is NOT in the live set — indistinguishable from a live one yet to bind.
@@ -1235,7 +1245,10 @@ mod tests {
     fn a_start_sweep_deletes_nothing_when_liveness_is_unknown() {
         let temp_root = std::env::temp_dir().join(format!("jack-671-unk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_root);
-        let leaf = temp_root.join("jack-4242").join("-work-proj").join(DEAD_SESSION);
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join(DEAD_SESSION);
         std::fs::create_dir_all(&leaf).expect("leaf");
 
         let summary = sweep_stale_scratch_with(
