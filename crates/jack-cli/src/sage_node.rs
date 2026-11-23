@@ -5534,7 +5534,7 @@ fn finish_remote_rerank(home: &Path, addr: &str, target: &RerankTarget) {
         disable_rerank(home, addr, "the configured remote reranker is unreachable");
         return;
     }
-    match reconcile_jack_rerank(home, addr, target) {
+    match reconcile_jack_rerank_owner(home, addr, target, RerankOwner::Operator) {
         JackRerankVerdict::Confirmed => {
             record_remote_rerank(home, target, true);
             let line = format!(
@@ -5694,15 +5694,50 @@ fn jack_rerank_confirmed(addr: &str, target: &RerankTarget) -> bool {
 /// report, never "we posted it", and a refused/failed save stops Jack's server (`Fallback`) so no
 /// dead endpoint is left behind.
 fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> JackRerankVerdict {
+    reconcile_jack_rerank_owner(home, addr, target, RerankOwner::Jack)
+}
+
+/// Who owns the endpoint being reconciled, which decides what a refusal means.
+///
+/// The difference is not cosmetic: for Jack's own engine a failed save really does fall back to
+/// SAGE's managed sidecar, while for the operator's REMOTE (#676) there is nothing to fall back
+/// TO — the outcome is reranking off. Reporting "returning to the managed sidecar" in that case
+/// would describe a state the node never enters.
+#[derive(Clone, Copy)]
+enum RerankOwner {
+    Jack,
+    Operator,
+}
+
+impl RerankOwner {
+    /// The honest tail of a failure line.
+    fn fallback_wording(self) -> &'static str {
+        match self {
+            RerankOwner::Jack => "returning to the managed sidecar",
+            RerankOwner::Operator => "leaving reranking OFF (no local engine, #676)",
+        }
+    }
+}
+
+fn reconcile_jack_rerank_owner(
+    home: &Path,
+    addr: &str,
+    target: &RerankTarget,
+    owner: RerankOwner,
+) -> JackRerankVerdict {
+    let whose = match owner {
+        RerankOwner::Jack => "Jack's reranker",
+        RerankOwner::Operator => "the operator's remote reranker",
+    };
     if jack_rerank_confirmed(addr, target) {
         rerank_line(format!(
-            "Jack: the node reports Jack's reranker enabled (model {}) at {} — verified",
+            "Jack: the node reports {whose} enabled (model {}) at {} — verified",
             target.model, target.url
         ));
         return JackRerankVerdict::Confirmed;
     }
     rerank_line(format!(
-        "Jack: the node's effective reranker settings do not name Jack's endpoint at {} — a stored \
+        "Jack: the node's effective reranker settings do not name {whose} endpoint at {} — a stored \
          preference overrides SAGE_RERANK_*; writing the node-operator save",
         target.url
     ));
@@ -5736,12 +5771,13 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
                 home,
                 &format!(
                     "the node-operator save was refused (HTTP {status}{}) — stopping Jack's \
-                     server and returning to the managed sidecar",
+                     server and {}",
                     if body.trim().is_empty() {
                         String::new()
                     } else {
                         format!(": {}", body.trim())
-                    }
+                    },
+                    owner.fallback_wording()
                 ),
             );
             return JackRerankVerdict::Fallback;
@@ -5751,7 +5787,8 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
                 home,
                 &format!(
                     "the node-operator save could not be sent ({reason}) — stopping Jack's server \
-                     and returning to the managed sidecar"
+                     and {}",
+                    owner.fallback_wording()
                 ),
             );
             return JackRerankVerdict::Fallback;
@@ -5798,16 +5835,22 @@ fn reconcile_jack_rerank(home: &Path, addr: &str, target: &RerankTarget) -> Jack
         NodeRerankRead::Reported(node) if !node.enabled => {
             report_jack_reconcile(
                 home,
-                "the node reports the reranker OFF after the manual save — stopping Jack's server \
-                 and returning to the managed sidecar",
+                &format!(
+                    "the node reports the reranker OFF after the manual save — stopping Jack's \
+                     server and {}",
+                    owner.fallback_wording()
+                ),
             );
             JackRerankVerdict::Fallback
         }
         NodeRerankRead::Reported(_) if setup.as_ref().is_some_and(|s| s.managed) => {
             report_jack_reconcile(
                 home,
-                "the node still reports a MANAGED reranker after the manual save — stopping \
-                 Jack's server and returning to the managed sidecar",
+                &format!(
+                    "the node still reports a MANAGED reranker after the manual save — stopping \
+                     Jack's server and {}",
+                    owner.fallback_wording()
+                ),
             );
             JackRerankVerdict::Fallback
         }
