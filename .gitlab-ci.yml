@@ -2706,6 +2706,57 @@ tui-parity:
       "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-b" | tee /tmp/capture-repro.txt;
       grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro.txt;
       grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro.txt'
+    # #662 item (2): a THIRD consecutive run, diffed against the FIRST. The pair above proves the
+    # capture is reproducible ONCE; a settle that is too short fails INTERMITTENTLY, so a two-run
+    # pair can pass by luck and a two-run pair that reds is indistinguishable from a one-off load
+    # spike. Three runs, all IDENTICAL, is the proof that the reduced window is below the real
+    # byte-gap distribution rather than merely at its edge — and because this compares run C to run
+    # A (the two furthest apart in time, with run B in between), a capture that drifts with uptime
+    # also reds here. If THIS line reds while the A-vs-B line passed, that is the signal that the
+    # window is marginal, not that the product changed.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-c"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} (third run)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-c" | tee /tmp/capture-repro-3.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-3.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-3.txt'
+    # The negative control, and it is CHEAP on purpose: the proof that matters is that an
+    # UNSETTLED frame is refused rather than snapshotted, and a full capture at the old floor
+    # would cost more runner-minutes than this whole MR saves (two extra ~30 s captures against
+    # the ~1.4 s per capture the split wins back). So: the SAME binary, the split ON, serving the
+    # turn reply 4 s late while the turn bound is cut to 2 s — the reply provably cannot arrive
+    # before the wait expires, so the required `turn_reply` wait CANNOT be met. Both numbers are
+    # wall-clock and 2x apart, so this is a DETERMINISTIC knob, not a sleep tuned to a race: it
+    # cannot pass by luck the way a shortened `--turn-wait` alone (or a delay under the default
+    # 20 s `DEFAULT_TURN`) could. The run must exit NON-ZERO and write no manifest.
+    - >-
+      bash -c 'set +e;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-unsettled"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40
+      --turn-wait 2.0 --mock-delay 4.0
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} (unsettled control)" \
+        > /tmp/settle-negctl.log 2>&1;
+      rc=$?;
+      echo "UNSETTLED CONTROL rc=$rc"; tail -5 /tmp/settle-negctl.log;
+      if [ "$rc" -eq 0 ]; then
+        echo "SETTLE SPLIT NEGATIVE CONTROL: FAILED — an unmeetable wait was tolerated and a capture was recorded"; exit 1;
+      fi;
+      if [ -f "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-unsettled/manifest.json" ]; then
+        echo "SETTLE SPLIT NEGATIVE CONTROL: FAILED — an unsettled capture was WRITTEN to disk"; exit 1;
+      fi;
+      grep -q "must not be recorded" /tmp/settle-negctl.log || {
+        echo "SETTLE SPLIT NEGATIVE CONTROL: FAILED — exited non-zero for the wrong reason"; exit 1; };
+      echo "SETTLE SPLIT NEGATIVE CONTROL: an unmeetable wait fails loudly and records nothing"'
     # The capture is only meaningful if it recorded what it claims: the window it was asked for,
     # every step of the script, and a label naming THIS pipeline. A wrong window would otherwise
     # compare silently — `--diff` refuses mismatched windows, but only if the window was recorded.
