@@ -344,6 +344,9 @@ impl StopFrame {
             graph_counts_of(&self.counters),
             Some(language_guard_counter_of(&self.counters)),
             self.counters.malformed_tool_calls(),
+            // #640 item 1: the signal thread holds the counter handle, so a run killed mid-trial
+            // still reports what the seam had counted.
+            self.counters.done_or_continue().to_value(),
             // #659: the handle CAN read the tally, so a killed run still reports whatever the gate
             // had already done. `None` as the outcome is the honest ending here: the process is
             // being ended from outside, so no verdict ever returned.
@@ -3808,6 +3811,10 @@ fn emit_result(
     // EXHAUSTED case changes the outcome, so without this number a benchmark cannot tell
     // "recovered from one bad call" from "never hit the fault at all".
     .with_malformed_tool_calls(prep.agent.run_counters().malformed_tool_calls())
+    // #640 item 1: the done-or-continue counters, ALWAYS attached, zeros included. With the agent
+    // off this is the measuring pass's whole output — `raised: 0` says the seam was never reached,
+    // which is a measurement and the one thing an absent key cannot report.
+    .with_done_or_continue(prep.agent.done_or_continue().to_value())
     // #649 (A.2 rung 1): the run's verified bit, and its own reason when the turn concluded
     // unjudged. `stop_reason` cannot carry this: a rung-1 conclusion is `end_turn`, the same word a
     // judged pass ends with, so without this a per-trial record could not tell them apart.
@@ -3891,6 +3898,8 @@ fn emit_stopped_result(
         graph_counts(prep),
         Some(language_guard_counter(prep)),
         prep.agent.run_counters().malformed_tool_calls(),
+        // #640 item 1: and the seam's counters, from the same handle.
+        prep.agent.done_or_continue().to_value(),
         // #659: a stopped run reports the gate's facts too. `run_result` is `Some` when the loop
         // returned, so the ending is the real one; `None` means the process is being ended from
         // outside, and the block says so explicitly instead of omitting the field.
@@ -3935,6 +3944,9 @@ fn emit_interrupted_result(
     // rule to `guard`: every caller here DOES hold the agent's counters, so a zero is a
     // measurement ("the fault was never hit") and never an absent reading.
     malformed_calls: u32,
+    // #640 item 1: the done-or-continue counters. A value like `malformed_calls` and for the same
+    // reason — every caller holds the agent's counter handle, so a zero here is a measurement.
+    done_or_continue: serde_json::Value,
     // #659: the stop gate's own facts. `Option` ONLY for the signal threads that end the process
     // without holding the loop's tally — and even then the frame says `decided: false` with the
     // ending `interrupted_from_outside`, so the absence is stated rather than inferred.
@@ -3966,6 +3978,9 @@ fn emit_interrupted_result(
     // #658: a killed run reports the count too, so a truncated trial still says whether the
     // malformed-arguments fault had been hit before the stop.
     .with_malformed_tool_calls(malformed_calls)
+    // #640 item 1: a killed run reports the counters too — a truncated trial still says whether
+    // the seam was reached before the stop.
+    .with_done_or_continue(done_or_continue)
     // #660: and the unanswered-call count, which matters MOST here: a run interrupted between a
     // call and its result is exactly the case the count exists to make readable, and this is the
     // seam a killed run reaches.

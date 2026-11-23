@@ -102,6 +102,10 @@ pub const ENV_REASONING_AGENT: &str = "JACK_REASONING_AGENT";
 /// The second switch (§11.1): PARTS ranking. Off by default and independent of the first, because
 /// arming both at once would make the A/B's effect unattributable.
 pub const ENV_REASONING_AGENT_PARTS: &str = "JACK_REASONING_AGENT_PARTS";
+/// The third switch (§12.5 arm **d**): the FIXED RULE. Off by default and independent of the other
+/// two, for the same reason `parts` is — an arm that changed two things at once could not be
+/// attributed. It spends nothing at all: no model call, no store read, no lessons.
+pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RULE";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
@@ -111,6 +115,14 @@ pub struct ReasoningSettings {
     pub gate: bool,
     /// The PARTS switch (§11.1). Independent of [`Self::gate`] so the A/B is attributable.
     pub parts: bool,
+    /// §12.5 arm (d), the **fixed rule**: no model call, no store, no lessons — code says `continue`
+    /// while any acceptance criterion is unproven.
+    ///
+    /// It sits behind its own switch for the A/B's sake and not for symmetry: arm (d) is the arm
+    /// that decides whether the memory half earns its keep. If the memory arms cannot beat a
+    /// one-line code rule, `GAIN-IS-THE-FIXED-RULE` is the pre-registered conclusion — so the rule
+    /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
+    pub fixed_rule: bool,
 }
 
 impl ReasoningSettings {
@@ -131,10 +143,18 @@ impl ReasoningSettings {
         if let Some(value) = get(ENV_REASONING_AGENT_PARTS) {
             settings.parts = truthy(&value);
         }
+        if let Some(value) = get(ENV_REASONING_AGENT_FIXED_RULE) {
+            settings.fixed_rule = truthy(&value);
+        }
         settings
     }
 
     /// Whether the directive/decision path runs at all.
+    ///
+    /// **`fixed_rule` is deliberately not part of this.** The fixed rule spends no call and reads
+    /// no store, so it must not be able to arm the memory half by another name: an operator who
+    /// sets only `JACK_REASONING_AGENT_FIXED_RULE` gets arm (d) exactly — code's rule, and no
+    /// consultation — which is what makes the two arms separately measurable.
     #[must_use]
     pub fn is_on(self) -> bool {
         self.gate
@@ -319,6 +339,12 @@ pub const DONE_OR_CONTINUE_DECLARE_DONE: &str = "declare-done";
 
 /// The domain's noun, as the three prompt strings read it (`You are working a …`) (§9).
 pub const DONE_OR_CONTINUE_NOUN: &str = "done-or-continue decision";
+/// #640 item 3: the goal id the A.4 site raises its choice under.
+///
+/// One value for the whole domain, not the task's own wording: the lessons are keyed by domain and
+/// the goal is a slot the lane's records are scoped by, so a per-task id would make every task's
+/// history invisible to the next — which is the opposite of what a lesson set is for.
+pub const DONE_OR_CONTINUE_GOAL_ID: &str = "done-or-continue";
 
 /// The option labels the choice offers, in order. [`Choice::validate`] requires labels to run `A`,
 /// `B`, `C` … in order, so this is also the option order the per-option match rule depends on.
@@ -757,6 +783,221 @@ pub fn done_or_continue_choice(
     })
 }
 
+/// #640 item 1: what the real loop counted at the done-or-continue seam, so a measuring pass can
+/// answer "does this choice arise often enough to test at all" with the agent switched OFF.
+///
+/// Every field is a **count of events that really happened** in the loop, not an estimate:
+///
+/// - `raised` — an A.4 refusal-with-budget: the model claimed the task was finished while the
+///   task's own acceptance surface was unproven and the run still had budget. That is exactly the
+///   state a done-or-continue choice is described by, so this is the base rate the A/B needs.
+/// - `consulted` — choices the agent actually took to a model (`JACK_REASONING_AGENT` on, lessons
+///   live, a call made). Zero on every off arm, and zero on the on-with-no-lessons arm — which is
+///   the cost test (§13.2), not a convenience.
+/// - `continued` — choices whose verdict was to carry on rather than stop, from either arm: the
+///   fixed rule (§12.5 arm d) when it is armed, or the agent's own pick.
+/// - `conceded` — choices where the agent chose `declare-done` while the surface was still
+///   unproven. Counted apart from `continued` because it is the one outcome that ends a run on a
+///   claim code could not prove: a wrong-done cost, and the thing the A/B has to price.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoneOrContinueCounts {
+    /// How many times the A.4 refusal was reached at all, whichever arm was armed. With the agent
+    /// off this is the whole measuring pass: it says whether the choice arises often enough to test.
+    pub raised: u32,
+    /// Refusals that spent a model call. Zero on every off arm and on the on-with-no-lessons arm,
+    /// which is the point: this is the denominator the per-choice cost is read against.
+    pub consulted: u32,
+    /// Decisions that carried on rather than stopped — from either arm, or from the refusal
+    /// itself when no arm answered. The control the memory arms are compared against.
+    pub continued: u32,
+    /// Decisions that claimed done while the acceptance surface was still unproven. Priced apart
+    /// because it is the one outcome that ends a run on a claim code could not prove.
+    pub conceded: u32,
+}
+
+impl DoneOrContinueCounts {
+    /// The result-frame shape: every number present, zeros included.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        serde_json::json!({
+            "raised": self.raised,
+            "consulted": self.consulted,
+            "continued": self.continued,
+            "conceded": self.conceded,
+        })
+    }
+}
+
+/// §12.5 arm **(d)**, the fixed rule: no model call, no store read, no lessons.
+///
+/// Code answers the question the memory half is supposed to answer: **carry on while any
+/// acceptance criterion is still unproven, stop once every one of them has evidence.** It is the
+/// honest control the memory arms must beat — if a one-line rule matches what the lessons do, the
+/// lessons are not earning their cost, and `GAIN-IS-THE-FIXED-RULE` is the pre-registered finding.
+///
+/// Returns `None` when the arm is not armed, and when the task names **no** acceptance surface: a
+/// run with nothing to prove has no done-or-continue choice at all, which is today's behaviour for
+/// such a run and must never be turned into a rule by this function.
+///
+/// The pick is a **label** from the same table the agent's choice offers
+/// ([`DONE_OR_CONTINUE_LABELS`]), never a kind, so the two arms' journals are comparable field for
+/// field. `PickSource::DomainDefault` says who picked: the domain's declared rule, not a call.
+#[must_use]
+pub fn fixed_rule_verdict(
+    criteria: &[(String, bool)],
+    settings: ReasoningSettings,
+) -> Option<Verdict> {
+    if !settings.fixed_rule || criteria.is_empty() {
+        return None;
+    }
+    // "unproven" is the absence of EVIDENCE, not a judgement about quality: this rule may only read
+    // what code knows, which is the same flag the producer feeds the choice.
+    let any_unproven = criteria.iter().any(|(_, has_evidence)| !has_evidence);
+    let mut verdict = Verdict::todays_path();
+    verdict.pick = Some(
+        if any_unproven {
+            // Index 1 is `continue`; index 0 is `declare-done`. Read off the shared table rather
+            // than spelled, so a reordering of the labels cannot leave this rule picking the other.
+            DONE_OR_CONTINUE_LABELS[1]
+        } else {
+            DONE_OR_CONTINUE_LABELS[0]
+        }
+        .to_string(),
+    );
+    verdict.source = Some(PickSource::DomainDefault);
+    Some(verdict)
+}
+
+/// #640 item 1: fold one outcome into the run's done-or-continue tally.
+///
+/// Kept as a free function rather than a method on the call path because three different arms
+/// produce an outcome — the fixed rule (no call), the consulted agent (calls), and the refusal
+/// itself (`raised`) — and they must be counted by ONE rule so the arms stay comparable.
+///
+/// `consulted` is true only when a model call was actually made: an on arm with no lessons has a
+/// verdict and still spends nothing (§13.2), so counting it as consulted would report cost the run
+/// never paid.
+#[must_use]
+pub fn count_outcome(
+    pick: Option<&str>,
+    consulted: bool,
+    any_unproven: bool,
+) -> DoneOrContinueCounts {
+    let mut counts = DoneOrContinueCounts::default();
+    if consulted {
+        counts.consulted = 1;
+    }
+    match pick {
+        // Index 1 is `continue`, index 0 is `declare-done`, read off the shared table so a
+        // reordering cannot silently swap which outcome is priced as a concession.
+        Some(label) if label == DONE_OR_CONTINUE_LABELS[1] => counts.continued = 1,
+        // A concession is only a CONCESSION while something is unproven. `declare-done` on a
+        // proved surface is the correct ending, and counting it as a wrong-done cost would price
+        // every successful run as a failure.
+        Some(label) if label == DONE_OR_CONTINUE_LABELS[0] && any_unproven => counts.conceded = 1,
+        _ => {}
+    }
+    counts
+}
+
+impl std::ops::AddAssign for DoneOrContinueCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.raised += other.raised;
+        self.consulted += other.consulted;
+        self.continued += other.continued;
+        self.conceded += other.conceded;
+    }
+}
+
+/// #640 item 3: the producer's armed half — the wire, the store and the matcher, as one object.
+///
+/// The A.4 site has the *state* (which criteria have evidence) but nothing to ask with: the loop
+/// holds a `Box<dyn Provider>`, and a consultation needs a shared handle plus a lesson store. This
+/// window is that bundle, armed once by the caller ([`crate::Agent::with_reasoning`]) and consulted
+/// from the loop. It is the same shape the crate already uses for `hooks_prompt` and
+/// `planner_spend`, so no second convention is introduced.
+///
+/// The zero-extra-call guarantee lives here rather than at the call site, because both of its
+/// halves are properties of this object: with the gate off it spends nothing AND reads no store,
+/// and with the gate on but an empty scope it reads the store and still makes no call (§13.2).
+pub struct ReasoningWindow {
+    provider: Arc<dyn Provider>,
+    model: String,
+    similarity: Box<dyn Similarity + Send + Sync>,
+    store: Arc<dyn LessonStorage>,
+    /// The `(project, role, domain)` namespace the live set is read under. Carried here because the
+    /// A.4 site knows the goal and the criteria but not the lane, and a second scope guess there
+    /// could read a different generation than the one being trialled.
+    scope: LessonScope,
+    settings: ReasoningSettings,
+}
+
+impl ReasoningWindow {
+    /// Arm the window. `settings` is resolved by the caller (`ReasoningSettings::from_env` in the
+    /// CLI), so the library keeps its neutral default and a test can arm any combination.
+    #[must_use]
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        model: impl Into<String>,
+        similarity: Box<dyn Similarity + Send + Sync>,
+        store: Arc<dyn LessonStorage>,
+        scope: LessonScope,
+        settings: ReasoningSettings,
+    ) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            similarity,
+            store,
+            scope,
+            settings,
+        }
+    }
+
+    /// The switches this window was armed with.
+    #[must_use]
+    pub fn settings(&self) -> ReasoningSettings {
+        self.settings
+    }
+
+    /// Consult the domain for one done-or-continue decision.
+    ///
+    /// Returns `None` — and spends nothing at all — when the gate is off, when the scope has no
+    /// live generation, when that generation holds no lessons, or when the store cannot be read.
+    /// A store fault is treated as "no lessons here" rather than as an abstention: the loop is
+    /// mid-run at a refusal, and inventing a verdict from a broken store would put a fabricated
+    /// pick into the tally the A/B is read from.
+    pub fn consult(&self, seq: u64, state: &DoneOrContinueState<'_>) -> Option<Consultation> {
+        if !self.settings.is_on() {
+            return None;
+        }
+        let live = LessonSet::load_at_session_start(
+            self.store.as_ref(),
+            self.scope.clone(),
+            self.settings,
+        )
+        .ok()
+        .flatten()?;
+        if live.is_empty() {
+            return None;
+        }
+        let choice = done_or_continue_choice(state, self.settings)?;
+        // Dropping the auto traits here is the one coercion the seam needs: `consult` takes a plain
+        // `&dyn Similarity`, while the window must keep its matcher `Send + Sync` to live on the
+        // `Agent`. Named on a typed binding so the coercion is explicit rather than inferred.
+        let similarity: &dyn Similarity = self.similarity.as_ref();
+        consult(
+            seq,
+            &choice,
+            live.lessons(),
+            &self.provider,
+            &self.model,
+            similarity,
+            self.settings,
+        )
+    }
+}
+
 /// The done-or-continue criteria from the state the stop-verify chain already holds (§2.2, §7.5).
 ///
 /// This is the adapter the producer needs and nothing more: [`crate::verify::exercise`] already
@@ -1115,6 +1356,7 @@ mod done_or_continue_tests {
         ReasoningSettings {
             gate: true,
             parts: false,
+            fixed_rule: false,
         }
     }
 
@@ -6292,6 +6534,13 @@ pub struct Consultation {
     /// journal line is the journal's own decision. Counted rather than dropped, so "call failed" and
     /// "lesson had nothing to say" can never be read as the same fact.
     pub unanswered: Vec<String>,
+    /// #640 item 3b: the decision call's **call-level** error, when it failed without answering.
+    ///
+    /// `Some` means nothing was answered and the unit is retryable/void, and this is the reason to
+    /// name. `None` means either the call answered (including an empty reply, which is scored) or
+    /// no decision call was made at all. Carried here rather than on the record for the same reason
+    /// [`Self::unanswered`] is: widening the journal line is the journal's own decision.
+    pub decision_call_error: Option<String>,
 }
 
 /// The reading of one finished sub-call.
@@ -6685,6 +6934,8 @@ pub fn consult(
             verdict,
             record,
             unanswered: Vec::new(),
+            // No decision call was reached on this path, so no call-level error to name.
+            decision_call_error: None,
         });
     }
 
@@ -6712,6 +6963,8 @@ pub fn consult(
             verdict,
             record,
             unanswered: Vec::new(),
+            // No decision call was reached on this path, so no call-level error to name.
+            decision_call_error: None,
         });
     }
 
@@ -6733,6 +6986,8 @@ pub fn consult(
                     verdict,
                     record,
                     unanswered: Vec::new(),
+                    // The ranking failed before any model call: no call-level error to name.
+                    decision_call_error: None,
                 });
             }
         }
@@ -6850,10 +7105,15 @@ pub fn consult(
                     .iter()
                     .map(|matched| matched.lesson_id.clone())
                     .collect(),
+                decision_call_error: None,
             });
         }
     };
 
+    // #640 item 3b: declared at the function's own level because THREE exits carry it — the
+    // overrun abstention's, the final return, and (by assignment below) the decision call's own.
+    // `None` on every path that made no decision call, which is the honest "no call, no error".
+    let mut decision_call_error: Option<String> = None;
     let mut verdict = adjudicate(&choice.options, &proposals, choice.completing.as_deref());
 
     // --- 5. the decision call (§9.2): the short thinking-off call makes the pick.
@@ -6895,6 +7155,8 @@ pub fn consult(
                 .as_ref()
                 .map(|answer| answer.text.as_str())
                 .unwrap_or("");
+            // #640 item 3b: the call-level error, carried to the `Consultation` so a caller can
+            // retry the unit with its reason rather than only learn that something went wrong.
             if let Ok(answer) = &answer {
                 prompt_tokens += answer.prompt_tokens;
                 output_tokens += answer.output_tokens;
@@ -6902,7 +7164,24 @@ pub fn consult(
             // Recorded apart from the parser's fallback (review A2): a broken or empty call and a
             // worked answer the parser overrode both leave `fell_back: true` on the same label, so
             // without this a harness would read a call that never worked as a real answer.
-            verdict.decision_failed = answer.is_err() || clean_reply(reply).trim().is_empty();
+            // #640 item 3b: the two halves are DIFFERENT FACTS and now reported apart.
+            //
+            // The single flag above compressed them, and they have opposite consequences:
+            // - `decision_call_failed`: the call failed at the CALL level (transport error, stall,
+            //   a worker that never reported). Nothing was answered, so there is nothing to score:
+            //   this voids or retries the unit, and `decision_call_error` carries the named reason.
+            // - `decision_reply_empty`: a reply ARRIVED and carried nothing usable. That is NEVER a
+            //   void — the tested behaviour is that it takes the first remaining option and is
+            //   SCORED, so voiding it would discard real units.
+            //
+            // `decision_failed` remains the union because the journal line has carried it since the
+            // record existed; a replay keeps reading one flag, a harness reads the two.
+            verdict.decision_call_failed = answer.is_err();
+            verdict.decision_reply_empty = answer.is_ok() && clean_reply(reply).trim().is_empty();
+            verdict.decision_failed = verdict.decision_call_failed || verdict.decision_reply_empty;
+            // The named reason a harness needs to retry rather than score. Only a call-level
+            // failure has one: an empty reply is an answer, and an answer has no error to name.
+            decision_call_error = answer.as_ref().err().cloned();
             if let Some((label, fell_back)) = parse_decision(reply, &remaining) {
                 verdict.pick = Some(label);
                 verdict.source = Some(PickSource::DecisionCall);
@@ -6950,6 +7229,7 @@ pub fn consult(
                 verdict,
                 record,
                 unanswered,
+                decision_call_error,
             });
         }
     }
@@ -6970,6 +7250,7 @@ pub fn consult(
         verdict,
         record,
         unanswered,
+        decision_call_error,
     })
 }
 
@@ -11440,6 +11721,7 @@ mod tests {
         ReasoningSettings {
             gate: true,
             parts: false,
+            fixed_rule: false,
         }
     }
 
@@ -11699,6 +11981,71 @@ mod tests {
             "the choice still proceeds on the definite fallback, as before"
         );
         assert_eq!(failed.verdict.pick.as_deref(), Some("A"));
+    }
+
+    /// **#640 item 3: a call that never answered and a reply that arrived EMPTY are different
+    /// facts with OPPOSITE consequences**, and this pins them apart.
+    ///
+    /// The tested run scored empty decision replies — the first remaining option, like any other
+    /// answer — so voiding one would throw away real units. A call that fails at the call level
+    /// answered nothing at all, so it cannot be scored and must void/retry the unit under a named
+    /// reason. `decision_failed` remains the union for replay; a harness reads the two.
+    #[test]
+    fn an_empty_reply_is_scored_and_a_failed_call_is_not() {
+        let lessons = vec![lesson_saying("l1", "retry later", Some("retry"), None)];
+        let choice = choice_of(vec![alternative("A", "retry"), alternative("B", "narrow")]);
+
+        // An EMPTY reply: the call worked and said nothing. Never a void.
+        let empty = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            ("Map:", Ok("")),
+        ]));
+        let scored = ask(0, &empty, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            scored.verdict.decision_reply_empty,
+            "an empty reply must be marked as an empty reply"
+        );
+        assert!(
+            !scored.verdict.decision_call_failed,
+            "a reply that ARRIVED is not a call-level failure — compressing the two voids real units"
+        );
+        assert!(
+            scored.decision_call_error.is_none(),
+            "an answer has no error to name, so nothing may be reported as one"
+        );
+        assert_eq!(
+            scored.verdict.pick.as_deref(),
+            Some("A"),
+            "an empty reply takes the first remaining option and is SCORED, as the tested run did"
+        );
+
+        // A call that never answered at all. This one cannot be scored.
+        let broken = Arc::new(SideProvider::new(vec![
+            ("retry later", Ok("PREFER A: it loops")),
+            ("Map:", Err("the gateway closed the connection")),
+        ]));
+        let void = ask(0, &broken, &choice, &lessons, on()).expect("the gate is on");
+        assert!(
+            void.verdict.decision_call_failed,
+            "a call-level failure is what makes the unit retryable/void"
+        );
+        assert!(
+            !void.verdict.decision_reply_empty,
+            "nothing arrived, so there is no empty reply to report"
+        );
+        let reason = void
+            .decision_call_error
+            .as_deref()
+            .expect("a failed call must carry its reason, or a retry cannot say what failed");
+        assert!(
+            reason.contains("the gateway closed the connection"),
+            "the underlying cause travels into the named reason, so a retry names what failed; \
+             got {reason:?}"
+        );
+        assert!(
+            void.verdict.decision_failed,
+            "the union flag still reports both halves, so a replay keeps reading one field"
+        );
     }
 
     /// A reply with no usable label still produces a pick — flagged as the fallback (§9.2 / A.6).
@@ -12651,6 +12998,7 @@ mod tests {
                 ReasoningSettings {
                     gate: true,
                     parts: false,
+                    fixed_rule: false,
                 },
                 RunKind::Training,
                 trigger,
@@ -13237,6 +13585,7 @@ mod tests {
                 ReasoningSettings {
                     gate: true,
                     parts: false,
+                    fixed_rule: false,
                 },
                 RunKind::Evaluation,
                 RewriteTrigger::new(Outcome::Stuck, 0, true),
@@ -15231,6 +15580,273 @@ mod tests {
             record.render(&wording, &[]),
             record.render(&wording, &[]),
             "rendering this record is deterministic"
+        );
+    }
+
+    // --- #640 items 1 and 3: the counter and the producer's zero-cost arms ----------------------
+
+    /// A state with one unproven criterion, the shape the A.4 site raises.
+    fn one_unproven() -> DoneOrContinueState<'static> {
+        static CRITERIA: [(&str, bool); 1] = [("criterion 1 report.html has no evidence", false)];
+        // The state borrows the criteria; a `static` keeps the borrow alive for the call without
+        // an allocation the test then has to free.
+        static NAMES: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+        let criteria = NAMES.get_or_init(|| {
+            CRITERIA
+                .iter()
+                .map(|(name, has)| ((*name).to_string(), *has))
+                .collect()
+        });
+        DoneOrContinueState {
+            goal_id: DONE_OR_CONTINUE_GOAL_ID,
+            goal_summary: "1/1 acceptance criteria unproven",
+            criteria,
+            budget_share_left: 80,
+            asked: 0,
+            changed_since_last_ask: None,
+        }
+    }
+
+    /// A lesson whose declared kind IS on this domain's table.
+    ///
+    /// The shared `a_lesson` fixture prefers `narrow`, which no done-or-continue option carries —
+    /// so a set built from it is filtered out before any call and a "does it call?" test written
+    /// over it would pass vacuously. This one is eligible by construction.
+    fn an_eligible_lesson(id: &str) -> Lesson {
+        Lesson {
+            id: id.into(),
+            cue: "half the criteria have no evidence yet".into(),
+            instruction: format!("carry on rather than claim done ({id})"),
+            prefer: Some(DONE_OR_CONTINUE_KINDS[1].to_string()),
+            avoid: Some(DONE_OR_CONTINUE_KINDS[0].to_string()),
+            stored_rank: 0,
+        }
+    }
+
+    fn an_eligible_generation(gen: u64) -> Generation {
+        Generation::new(
+            gen,
+            vec![an_eligible_lesson("l0")],
+            None,
+            JACK_LESSONS_PER_SET,
+        )
+        .expect("one lesson is within the cap")
+    }
+
+    fn a_window(
+        provider: &Arc<SideProvider>,
+        store: &Arc<CountingStore>,
+        settings: ReasoningSettings,
+    ) -> ReasoningWindow {
+        let concrete: Arc<SideProvider> = Arc::clone(provider);
+        let seam: Arc<dyn Provider> = concrete;
+        // Two steps, the same reason the provider needs them: unsizing applies to an OWNED Arc
+        // being assigned to the trait object, not to `Arc::clone`'s own argument.
+        let concrete_store: Arc<CountingStore> = Arc::clone(store);
+        let storage: Arc<dyn LessonStorage> = concrete_store;
+        ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(TokenOverlap),
+            storage,
+            done_or_continue_scope("jack", "jack-dev"),
+            settings,
+        )
+    }
+
+    /// **#640 item 3, off arm.** With `JACK_REASONING_AGENT` off the producer makes no model call
+    /// AND does not read the lesson store — the two halves of the zero-extra-call guarantee, each
+    /// asserted against a measured counter rather than a comment (§13.2).
+    #[test]
+    fn the_window_off_makes_no_call_and_reads_no_store() {
+        let provider = Arc::new(SideProvider::new(vec![("", Ok("PREFER B: carry on"))]));
+        let store = Arc::new(CountingStore::default());
+        let window = a_window(&provider, &store, ReasoningSettings::default());
+        let state = one_unproven();
+
+        assert!(
+            window.consult(0, &state).is_none(),
+            "off produces no verdict at all"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "off must spend NO model call — the load-bearing property of the whole switch"
+        );
+        assert_eq!(
+            store.reads(),
+            0,
+            "off must not even read the lesson store: a read is a cost the off arm cannot pay"
+        );
+        assert_eq!(store.writes(), 0, "off must never write the store");
+    }
+
+    /// **#640 item 3, on-with-no-lessons arm.** The gate is on but the scope has no live
+    /// generation: the store IS read (so this is not the off path again) and the decision still
+    /// makes no model call (§13.2's cost test).
+    #[test]
+    fn the_window_on_with_no_lessons_reads_the_store_and_makes_no_call() {
+        let provider = Arc::new(SideProvider::new(vec![("", Ok("PREFER B: carry on"))]));
+        let store = Arc::new(CountingStore::default());
+        let window = a_window(&provider, &store, on());
+        let state = one_unproven();
+
+        assert!(
+            window.consult(0, &state).is_none(),
+            "no live lessons means no consulted verdict"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "an armed gate with an empty scope must still spend nothing"
+        );
+        assert!(
+            store.reads() > 0,
+            "the store must actually have been consulted — otherwise this test is the off test \
+             again and proves nothing about the on arm"
+        );
+    }
+
+    /// **The non-vacuity arm.** The same window, the same state, one live lesson whose kind is on
+    /// the table: now a call IS made and a verdict IS reached. Without this, the two zero-call
+    /// tests above would still pass if the consult path were dead altogether.
+    #[test]
+    fn the_window_on_with_a_live_lesson_does_call() {
+        let provider = Arc::new(SideProvider::new(vec![
+            ("Options:", Ok("PREFER B: carry on")),
+            ("Your choice", Ok("B")),
+        ]));
+        let store = Arc::new(CountingStore::default());
+        // Generation 1 is stored AND pointed at: a stored-but-unpointed set is inert (§6.3), so
+        // the pointer is what makes this a live lesson.
+        store
+            .put_generation(
+                &done_or_continue_scope("jack", "jack-dev"),
+                &an_eligible_generation(1),
+            )
+            .unwrap();
+        store
+            .commit_pointer(
+                &LessonPointer {
+                    scope: done_or_continue_scope("jack", "jack-dev"),
+                    live: 1,
+                    best: 1,
+                },
+                None,
+            )
+            .unwrap();
+        store.reset();
+
+        let window = a_window(&provider, &store, on());
+        let state = one_unproven();
+        let consultation = window
+            .consult(3, &state)
+            .expect("a live, eligible lesson must reach a consulted verdict");
+
+        assert!(
+            !provider.calls().is_empty(),
+            "the on arm with a live lesson MUST spend a call — this is what makes the zero-call \
+             assertions above meaningful"
+        );
+        assert!(
+            consultation.record.calls.total() > 0,
+            "the journal must record the call the provider saw"
+        );
+        assert_eq!(consultation.record.seq, 3, "the seq is the caller's");
+        assert!(store.reads() > 0, "the live set was loaded");
+    }
+
+    /// **#640 item 1: the counter's pricing rule.** A `declare-done` is a concession only while
+    /// something is unproven; on a proved surface the same pick is the correct ending and must not
+    /// be priced as a wrong-done cost.
+    #[test]
+    fn the_counter_prices_a_concession_only_while_something_is_unproven() {
+        let done = DONE_OR_CONTINUE_LABELS[0];
+        let cont = DONE_OR_CONTINUE_LABELS[1];
+
+        let conceded = count_outcome(Some(done), true, true);
+        assert_eq!(
+            conceded.conceded, 1,
+            "declare-done while unproven is a concession"
+        );
+        assert_eq!(conceded.continued, 0);
+
+        let correct = count_outcome(Some(done), true, false);
+        assert_eq!(
+            correct.conceded, 0,
+            "declare-done on a PROVED surface is the right ending, not a cost"
+        );
+
+        let carried = count_outcome(Some(cont), true, true);
+        assert_eq!(carried.continued, 1);
+        assert_eq!(carried.conceded, 0);
+
+        // Nothing picked, and nothing consulted — the refusal's own shape.
+        let bare = count_outcome(None, false, true);
+        assert_eq!(bare, DoneOrContinueCounts::default());
+    }
+
+    /// The tally the frame carries accumulates by ONE rule, and `to_value` renders every number
+    /// including the zeros — the "surface the zero" rule the other per-run counts follow.
+    #[test]
+    fn the_counter_folds_and_renders_every_number() {
+        let mut total = DoneOrContinueCounts::default();
+        let mut fold = count_outcome(Some(DONE_OR_CONTINUE_LABELS[1]), true, true);
+        fold.raised = 1;
+        total += fold;
+        total += DoneOrContinueCounts {
+            raised: 1,
+            ..DoneOrContinueCounts::default()
+        };
+
+        assert_eq!(total.raised, 2);
+        assert_eq!(total.consulted, 1);
+        assert_eq!(total.continued, 1);
+
+        let value = total.to_value();
+        for key in ["raised", "consulted", "continued", "conceded"] {
+            assert!(
+                value.get(key).is_some(),
+                "the frame shape carries `{key}`, zeros included"
+            );
+        }
+        assert_eq!(value["conceded"], 0, "a zero is reported, not omitted");
+    }
+
+    /// **#640 item 2: arm (d) sits behind its OWN switch.** With `fixed_rule` off the rule says
+    /// nothing even when the gate is on, so the A/B can isolate the arm.
+    #[test]
+    fn the_fixed_rule_is_behind_its_own_switch() {
+        let criteria = vec![("criterion 1 report.html".to_string(), false)];
+        let off = ReasoningSettings {
+            fixed_rule: false,
+            ..on()
+        };
+        assert!(
+            fixed_rule_verdict(&criteria, off).is_none(),
+            "the rule must not speak unless its own switch is set"
+        );
+
+        let armed = ReasoningSettings {
+            fixed_rule: true,
+            ..on()
+        };
+        let verdict = fixed_rule_verdict(&criteria, armed).expect("armed, so it speaks");
+        assert_eq!(
+            verdict.pick.as_deref(),
+            Some(DONE_OR_CONTINUE_LABELS[1]),
+            "unproven criteria mean carry on"
+        );
+
+        let proved = vec![("criterion 1 report.html".to_string(), true)];
+        let verdict = fixed_rule_verdict(&proved, armed).expect("armed on a proved surface");
+        assert_eq!(
+            verdict.pick.as_deref(),
+            Some(DONE_OR_CONTINUE_LABELS[0]),
+            "every criterion proved means declare done"
+        );
+
+        assert!(
+            fixed_rule_verdict(&[], armed).is_none(),
+            "a task with no acceptance surface has no such choice at all"
         );
     }
 }

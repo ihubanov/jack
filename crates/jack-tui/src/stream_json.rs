@@ -704,6 +704,12 @@ pub struct ResultEvent {
     /// unanswered rather than infer it from an absent key.
     #[serde(skip_serializing_if = "Option::is_none")]
     unanswered_calls: Option<u32>,
+    /// #640: what the run counted at the done-or-continue seam — refusals, consultations, carries
+    /// on and concessions. Attached by [`Self::with_done_or_continue`], same rule as the counts
+    /// above: the CLI always attaches it, zeros included, because the A/B's first question is
+    /// whether this choice arises at all, and an absent key cannot answer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done_or_continue: Option<serde_json::Value>,
     uuid: String,
 }
 
@@ -940,6 +946,7 @@ impl ResultEvent {
             verified_reason: None,
             stop_gate: None,
             unanswered_calls: None,
+            done_or_continue: None,
             uuid: uuid.into(),
         }
     }
@@ -1018,6 +1025,17 @@ impl ResultEvent {
     #[must_use]
     pub fn with_unanswered_calls(mut self, calls: u32) -> Self {
         self.unanswered_calls = Some(calls);
+        self
+    }
+
+    /// #640: attach the done-or-continue counters.
+    ///
+    /// Always attached by the CLI, `0`/`0` included, by the "surface the zero" rule the other
+    /// per-run counts follow: `raised: 0` is a measurement that the seam was never reached, which
+    /// is exactly the number the measuring pass needs and cannot get from an absent key.
+    #[must_use]
+    pub fn with_done_or_continue(mut self, counts: serde_json::Value) -> Self {
+        self.done_or_continue = Some(counts);
         self
     }
 
