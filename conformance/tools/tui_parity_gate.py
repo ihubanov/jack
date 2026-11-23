@@ -21,6 +21,24 @@ it, so a fixed ~30 s wait can be PLACED at the seam that spends it rather than g
 valid only with `--record`, it never reaches the reference side, and it changes no wait, bound, cap
 or assertion — the only thing it can do to a run is print.
 
+`--settle S` is the quiet window (no new bytes) that counts as settled (default 0.6 s).
+`--settle-backed S` (#662 step 2) is the SHORTER window (default 0.25 s) used only where a
+STATE-BASED wait has just run on the same bytes and was MET — `paint` (`banner`), `type`
+(`echo`), `submit` (`turn_reply` + `turn_idle`), `ctrl-c` (the guard row or the exit). There the
+window is a belt over a frame whose content is already decided. `key` and `fold` keep the full
+floor: nothing reads those bytes before the snapshot, so the window IS the guarantee and its job
+is time-to-first-paint. A state wait that expired UNMET has vouched for nothing, so it also takes
+the full floor. `--settle-backed 0` disables the split entirely (previous behaviour everywhere),
+which is how a bisect proves the split — and only the split — moved a capture. The split applies
+to the UUT only; the REFERENCE oracle always keeps the full floor, so its frame can never be
+snapshotted mid-repaint and reported as a divergence the product does not have.
+
+`--mock-delay S` (#662 step 2) serves MODEL calls S seconds late (health probes answer at once),
+which is the deterministic NEGATIVE CONTROL for the shorter window: with `--turn-wait` below the
+delay the required `turn_reply` wait provably cannot be met, so the run must fail loudly and
+write no manifest instead of quietly snapshotting the pre-reply frame. Default 0.0, so every
+existing scenario serves its bytes at exactly the same moment as before.
+
 `--cols N --rows N` set the PTY window (default 120x40, the parity oracle's window). The #295
 **capture** is `--record DIR --jack BIN --cols 160 --rows 40`: it runs the same script, the same
 PTY mechanics and the same seeded HOME/scratch `JACK_CONFIG_DIR` as the 120x40 oracle, writes
@@ -153,6 +171,67 @@ import time
 
 DEFAULT_COLS, DEFAULT_ROWS = 120, 40   # the parity oracle's window; `--cols/--rows` override it
 DEFAULT_SETTLE = 0.6      # seconds of QUIET (no new bytes) that counts as settled
+# #662 step 2: the settle is TWO windows, because it does two different jobs.
+#
+# `settle_backed` is used where a STATE-BASED wait has just run on the same bytes — `paint`
+# (`ready`, `banner`), `type` (`echo`), `submit` (`turn_reply`, `turn_idle`) and `ctrl-c`
+# (the guard row or the exit). There the settle is a BELT: the predicate has already proved the
+# frame is the one we mean to snapshot, so the quiet window only has to cover the trailing repaint
+# of a frame whose content is decided. Measured (note 34734, 14 scenarios on the Jetson): a 0.25 s
+# window left every normalised step IDENTICAL to the 0.6 s runs, and the largest intra-response
+# byte gap ever observed is 0.1930 s (`submit`, load average 17-40) — so 0.25 s still clears the
+# worst real gap by 57 ms.
+#
+# `DEFAULT_SETTLE` (0.6 s, UNCHANGED) is used where the settle is the ONLY wait — the `key` and
+# `fold` steps. Neither echoes into the composer, so nothing there reads the new bytes before the
+# snapshot: the window is the entire guarantee, and its job is to cover time-to-FIRST-PAINT, not a
+# byte gap. Measured write->first-byte under load reached 1.5259 s on `ctrl-c` and 1.0810 s on
+# `submit`; with no measured key/fold first-paint distribution, lowering those two would trade a
+# reliable gate for an intermittent one — the exact failure this harness spent a day removing.
+#
+# The keys are asserted below in `--self-test`, so this split cannot be quietly collapsed back
+# into one number without an arm going red.
+DEFAULT_SETTLE_BACKED = 0.25   # settle that follows a state-based wait on the same bytes
+
+# Which settle sites may take the reduced window. Kept as DATA beside the values so `--self-test`
+# can prove the split covers every step kind `parse_script` accepts and that no step quietly moves
+# sides. `wait` has no settle at all — it pumps a fixed duration — and is neither list.
+SETTLE_AFTER_STATE = ("paint", "type", "submit", "ctrl-c")
+SETTLE_ALONE = ("key", "fold")
+
+
+def settle_window(step_kind, settle, settle_backed=None, state_met=True):
+    """The quiet window, in seconds, for the settle that follows a `step_kind` step.
+
+    #662 step 2: TWO windows, because the settle does two different jobs.
+
+    Where a STATE-BASED wait has just run on the same bytes AND WAS MET — `paint` (`ready`,
+    `banner`), `type` (`echo`), `submit` (`turn_reply`, `turn_idle`), `ctrl-c` (the guard row or
+    the exit) — the settle is a BELT over a frame whose content is already decided, so it only has
+    to cover a trailing repaint. The worst intra-response byte gap ever measured is 0.1930 s
+    (`submit`, load average 17-40), and a 0.25 s window left all 14 measured scenarios' normalised
+    steps IDENTICAL to the 0.6 s runs (note 34734, Jetson).
+
+    Where the settle is the ONLY wait — `key` and `fold`, neither of which echoes into the
+    composer — its job is time-to-FIRST-PAINT, not a byte gap. Measured write->first-byte under
+    load reached 1.5259 s, and there is no measured key/fold first-paint distribution at all, so
+    those two keep the full `settle` floor. Lowering them would trade a reliable gate for an
+    intermittent one.
+
+    `state_met` is the other half of the same argument, and it is not decoration: if the state
+    wait that preceded this settle EXPIRED UNMET, nothing has vouched for the frame — the step is
+    exactly the unsettled-screen case the quiet floor exists for — so it takes the full window.
+    A reduced window after a timed-out wait would snapshot a mid-redraw frame, which is the one
+    thing this harness must never do.
+
+    `settle_backed is None` means "no split configured": every kind gets the full window, which is
+    what keeps synthetic callers and any side not yet measured on its exact previous behaviour.
+    """
+    if settle_backed is not None and state_met and step_kind in SETTLE_AFTER_STATE:
+        return settle_backed
+    return settle
+
+
 DEFAULT_READY = 25.0      # seconds to wait for the composer before snapshotting "paint"
 DEFAULT_EXIT = 8.0        # seconds to wait for the process to exit after Ctrl-C
 # #662: the gap between the two presses of the confirming PAIR, in seconds. Jack's double-press
@@ -1178,12 +1257,13 @@ class _MockGateway:
     arm. Omitting it keeps the `200` + SSE path, so every existing capture stays byte-identical —
     and this is the only axis here that does not serve a turn at all.
     """
-    def __init__(self, tool_use=None, reply=None, thinking=None, fault=None):
+    def __init__(self, tool_use=None, reply=None, thinking=None, fault=None, delay=0.0):
         import http.server
         import threading
         self._lock = threading.Lock()
         self._hits = 0
         self._fault = fault
+        self._delay = delay
         text = MOCK_REPLY if reply is None else reply
         self._text = (_sse_body(text) if thinking is None
                       else _sse_thinking_body(text, thinking))
@@ -1232,6 +1312,15 @@ class _MockGateway:
                 if count:
                     if owner._tool is not None and hit == 0:
                         body = owner._tool
+                # #662 step 2: the SLOW-REPLY control. With `--mock-delay S` a served MODEL turn
+                # lands S seconds late. Only model calls (`count`) are delayed: a startup health
+                # probe must answer at once or the delay would be measuring the `ready` wait
+                # instead of the turn wait. The capture must then FAIL loudly (`turn_reply` is a
+                # REQUIRED wait on the UUT), never quietly snapshot the pre-reply frame. Default
+                # 0.0, so every existing scenario serves its bytes at the same moment as before.
+                if owner._delay and count:
+                    import time as _t
+                    _t.sleep(owner._delay)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
@@ -1303,7 +1392,7 @@ def _utf8_stream_decoder():
 
 
 def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-                fault=False, must_settle=False, require_guard=True):
+                fault=False, must_settle=False, require_guard=True, settle_backed=None):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -1449,15 +1538,16 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # is why job 155476 recorded one u6 capture WITH the header and its re-record WITHOUT
             # it, reading DIFFERENT where the images were identical. Wait for the banner itself on
             # the same `ready` bound — the right signal, not a longer sleep and not a retry.
-            tw("banner", _banner_visible, ready)
-            tq("settle", settle)
+            banner_met = tw("banner", _banner_visible, ready)
+            tq("settle", settle_window("paint", settle, settle_backed,
+                                       painted and banner_met))
         elif cmd_name == "type":
             os.write(fd, arg.encode())
             # Wait for the echoed text to appear before snapshotting — otherwise the grid is
             # caught mid-redraw and even reference-vs-reference differs. A side that does NOT echo
             # (the old defect) times out and is snapshotted without it — a divergence, as intended.
-            tw("echo", lambda g: arg in g, ECHO_WAIT)
-            tq("settle", settle)
+            echo_met = tw("echo", lambda g: arg in g, ECHO_WAIT)
+            tq("settle", settle_window("type", settle, settle_backed, echo_met))
         elif cmd_name == "submit":
             os.write(fd, b"\r")
             # Wait for the deterministic mock reply to land, so the post-turn grid is settled
@@ -1474,16 +1564,17 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # reply" must fail the job, not quietly snapshot a mid-stream frame. On the reference
             # oracle it stays best-effort: a live turn there may never produce the mock's text.
             reply_pred = (lambda g: _FAIL_NOTICE in g) if fault else (lambda g: MOCK_REPLY in g)
-            tw("turn_reply", reply_pred, turn_wait, required=must_settle,
-               want=("the turn's failure notice" if fault else "the mock reply"))
+            reply_met = tw("turn_reply", reply_pred, turn_wait, required=must_settle,
+                           want=("the turn's failure notice" if fault else "the mock reply"))
             # #421: the reply TEXT is not the end of the turn. Until the in-flight row is gone a
             # later Ctrl-C is consumed as an INTERRUPT (no `[note]`), so a quiet window alone is
             # not enough: the frame can be silent, match after normalisation (both states mask to
             # `<HINTS>`), and still be a RUNNING turn. Settle on the TURN STATE before snapshotting
             # and before the next keystroke; the bound is best-effort (a live reference turn may
             # never idle), so a timeout proceeds exactly as before.
-            tw("turn_idle", lambda g: not turn_in_flight(g), turn_wait, required=must_settle,
-               want="the turn to leave the live row (it was still in flight)")
+            idle_met = tw("turn_idle", lambda g: not turn_in_flight(g), turn_wait,
+                          required=must_settle,
+                          want="the turn to leave the live row (it was still in flight)")
             # #662/A: this used to wait for `settled_outcome_label` — the `#482` outcome row that
             # `_STOP_GATE_PREVENTED` names. That sentence stopped being painted when a31ae1e4
             # (`fix(conformance): stop the verification gate from drawing a second turn into the
@@ -1496,7 +1587,8 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # 271238). What a clean turn really shows is the reply present with the live row gone
             # — and both of those are now REQUIRED waits above, which is strictly stronger than
             # this wait was: it asserts the settled frame instead of racing a label's arrival.
-            tq("settle", settle)
+            tq("settle", settle_window("submit", settle, settle_backed,
+                                       reply_met and idle_met))
         elif cmd_name == "wait":
             pump(float(arg))
         elif cmd_name == "key":
@@ -1505,7 +1597,11 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # echo wait exists for). No echo to wait for — a view toggle echoes nothing into the
             # composer — so the settle is the quiet window, and the snapshot is the grid it left.
             os.write(fd, _key_bytes(arg))
-            tq("settle", settle)
+            # #662 step 2: `key` keeps the FULL window. Nothing reads the new bytes before this
+            # snapshot (a view toggle echoes nothing), so the window is the whole guarantee — its
+            # job is time-to-first-paint, not a byte gap, and no key/fold first-paint distribution
+            # has been measured. See `settle_window`.
+            tq("settle", settle_window("key", settle, settle_backed))
         elif cmd_name == "fold":
             # The U6 fold witness: focus the tool block, then toggle it. Written as ONE write of
             # two bytes because the key reader dispatches them in order — `tab` (FocusNext) lands
@@ -1514,7 +1610,8 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
             # asynchronously and echoes nothing into the composer, so the quiet window is the
             # only honest settle.
             os.write(fd, _fold_bytes(arg))
-            tq("settle", settle)
+            # #662 step 2: `fold` keeps the FULL window for the same reason as `key`.
+            tq("settle", settle_window("fold", settle, settle_backed))
         elif cmd_name == "ctrl-c":
             label = f"{cmd_name} {arg}".strip()
             os.write(fd, b"\x03")
@@ -1580,8 +1677,14 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
                              "(neither painted: the press produced no product answer)")
             # Snapshot behaviour is UNCHANGED from main: settle only when the unit did not exit
             # (a correct idle Ctrl-C paints its `[note]` row asynchronously), then take the frame.
+            # #662 step 2: the FIRST PRESS'S outcome (`guard_met`) backs this settle: either the
+            # child exited or the guard row is already in the grid, so the window only has to
+            # cover the trailing repaint. When neither landed the full floor is used — nothing
+            # has vouched for the frame. (On u7 `require_guard=False` leaves the press reported,
+            # not graded, and the full window still applies because the guard genuinely is not
+            # there.)
             if not exited:
-                tq("settle", settle)
+                tq("settle", settle_window("ctrl-c", settle, settle_backed, guard_met))
             snaps.append((label, grid()))
             attr_snaps.append((label, attrs()))
             if confirm:
@@ -1653,7 +1756,7 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols,
 
 
 def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows,
-          fault=False, must_settle=False, require_guard=True):
+          fault=False, must_settle=False, require_guard=True, settle_backed=None):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
@@ -1661,7 +1764,8 @@ def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, c
     for attempt in range(attempts):
         snaps, exited, raw, painted, attr_snaps = _drive_once(
             cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows,
-            fault=fault, must_settle=must_settle, require_guard=require_guard)
+            fault=fault, must_settle=must_settle, require_guard=require_guard,
+            settle_backed=settle_backed)
         last = (snaps, exited, raw, painted, attr_snaps)
         if painted or attempt == attempts - 1:
             return last
@@ -3756,6 +3860,46 @@ def self_test():
             bad(f"#662: the timing line must open with total and step count, got {line!r}")
         else:
             ok("#662: a timing line renders from every entry kind (reply, settle x4, guard, exit)")
+    # #662 step 2: THE SPLIT. The smaller window is only safe where a state-based wait has already
+    # vouched for the frame, so the rule is pinned in all four directions. These arms exist so a
+    # later "simplification" back to one number cannot pass: collapsing the split would put `key`
+    # and `fold` on a window their unmeasured first-paint latency (1.08-1.53 s observed elsewhere)
+    # can exceed, which snapshots a mid-redraw frame — the one thing this harness must never do.
+    if settle_window("submit", 0.6, 0.25, True) == 0.25:
+        ok("#662: a settle backed by a MET state wait takes the reduced window (0.25s)")
+    else:
+        bad(f"#662: a backed settle must take the reduced window, got "
+            f"{settle_window('submit', 0.6, 0.25, True)}")
+    for _kind in SETTLE_ALONE:
+        if settle_window(_kind, 0.6, 0.25, True) == 0.6:
+            ok(f"#662: `{_kind}` keeps the FULL floor — its settle is the only wait")
+        else:
+            bad(f"#662: `{_kind}` must keep the full settle floor, got "
+                f"{settle_window(_kind, 0.6, 0.25, True)}")
+    # The other half: a state wait that EXPIRED UNMET has vouched for nothing, so even a backed
+    # kind falls back to the floor. Without this arm the split would shorten the window on exactly
+    # the unsettled-screen case the quiet floor exists for.
+    for _kind in SETTLE_AFTER_STATE:
+        if settle_window(_kind, 0.6, 0.25, False) == 0.6:
+            ok(f"#662: `{_kind}` falls back to the full floor when its state wait was UNMET")
+        else:
+            bad(f"#662: `{_kind}` must fall back to the floor on an UNMET state wait, got "
+                f"{settle_window(_kind, 0.6, 0.25, False)}")
+    # And the split must be DISABLEABLE (no split configured = previous behaviour everywhere),
+    # so a bisect can prove the split alone is what moved a capture.
+    if settle_window("submit", 0.6, None, True) == 0.6:
+        ok("#662: with no split configured every kind takes the full floor (bisect knob)")
+    else:
+        bad("#662: a disabled split must restore the full window everywhere")
+    # The two lists must partition every step kind `parse_script` accepts, or a new step kind would
+    # silently land on one side by default. `wait` pumps a fixed duration and has no settle.
+    _kinds = {"paint", "type", "submit", "key", "fold", "ctrl-c", "wait"}
+    _covered = set(SETTLE_AFTER_STATE) | set(SETTLE_ALONE) | {"wait"}
+    if _covered == _kinds:
+        ok("#662: every step kind is classified for the settle split")
+    else:
+        bad(f"#662: the settle split does not classify these step kinds: "
+            f"{sorted(_kinds - _covered)}")
     # #662 (this MR): the u7 sink reader must render the TWO lines it is looked for AND the gap
     # between them. A reader that printed the lines without their deltas would put a 30 s seam
     # next to a 0.05 s one and call them the same shape -- the exact misreading this instrument
@@ -3817,15 +3961,18 @@ def self_test():
         else:
             bad(f"#662: press B must quit when A landed {why}; "
                 f"gap {CONFIRM_GAP:.2f}s vs window {CTRL_C_EXIT_WINDOW:.2f}s")
-    # The measured margin, stated honestly. An ordinary confirming press sits ~0.71 s after the
-    # first one (guard observed ~0.11 s + a 0.60 s settle floor), which is INSIDE the 800 ms window
-    # with only ~90 ms to spare — that is why the check normally passes, in 133 of 134 runs. It
-    # fails when the settle overruns by more than that margin, which `quiet()` explicitly allows:
-    # it returns only after 0.6 s with NO byte, so one late byte lengthens the settle by itself.
-    ordinary, margin = 0.71, CTRL_C_EXIT_WINDOW - 0.71
+    # The measured margin, stated honestly. Before this MR an ordinary confirming press sat ~0.71 s
+    # after the first one (guard observed ~0.11 s + a 0.60 s settle floor) — INSIDE the 800 ms window
+    # with only ~90 ms to spare, which is why the check passed in 133 of 134 runs and failed when one
+    # late byte lengthened that settle. That thin margin is the reason this MR's split matters for
+    # the EXIT check and not only for runner-minutes: `ctrl-c` is a state-backed kind, so its settle
+    # now takes the reduced window ONCE THE GUARD HAS PAINTED (`guard_met`), which puts the
+    # confirming press at ~0.36 s — MORE margin, not less. A press that overruns the window still
+    # re-arms the clock, which is why the pair `CONFIRM_GAP` apart exists as the real guarantee.
+    ordinary, margin = 0.36, CTRL_C_EXIT_WINDOW - 0.36
     if _is_double(0.0, ordinary):
         ok(f"#662: an ordinary confirming press ({ordinary:.2f}s) is INSIDE the window — "
-           f"{margin * 1000:.0f}ms of margin, which is why 133 of 134 sessions exit")
+           f"{margin * 1000:.0f}ms of margin after the state-backed settle split")
     else:
         bad(f"#662: an ordinary confirming press ({ordinary:.2f}s) classifies as a fresh press; "
             f"the failure would then be universal, not intermittent, so the model is wrong")
@@ -6088,10 +6235,18 @@ def main(argv):
     mock_reply = None
     mock_thinking = None
     mock_fault = None
+    # #662 step 2: the SLOW-REPLY control. Non-zero only under an explicit
+    # `--mock-delay`, so every existing scenario is byte-identical.
+    mock_delay = 0.0
     theme = None
     debug_sink = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
+    # #662 step 2: the reduced window for settles that a state-based wait has already vouched
+    # for. `--settle-backed` overrides it; `--settle-backed 0` disables the split (every settle
+    # takes the full `--settle` floor), which is how a bisect proves the split — and only the
+    # split — is what moved a capture.
+    settle_backed = DEFAULT_SETTLE_BACKED
     turn_wait, use_mock = DEFAULT_TURN, True
     i = 0
     while i < len(argv):
@@ -6131,6 +6286,10 @@ def main(argv):
             rows = int(v)
         elif k == "--settle":
             settle = float(v)
+        elif k == "--settle-backed":
+            # #662 step 2: `0` disables the split (every settle takes the full `--settle` floor),
+            # so a bisect can prove the split — and only the split — is what moved a capture.
+            settle_backed = float(v) or None
         elif k == "--ready":
             ready = float(v)
         elif k == "--exit-wait":
@@ -6143,6 +6302,11 @@ def main(argv):
             mock_tool = v
         elif k == "--theme":
             theme = v
+        elif k == "--mock-delay":
+            # #662 step 2: serve MODEL calls this many seconds late. Startup health probes are
+            # unaffected (see `_MockGateway`), so the only thing the delay moves is the turn
+            # reply — which is what makes the negative control deterministic instead of a race.
+            mock_delay = float(v)
         elif k == "--mock-reply":
             mock_reply = v
         elif k == "--mock-thinking":
@@ -6314,7 +6478,8 @@ def main(argv):
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
     mock = (_MockGateway(tool_turn, MOCK_REPLY_BY_NAME.get(mock_reply) if mock_reply else None,
                          MOCK_THINKING if mock_thinking else None,
-                         (MOCK_FAULT_CODE, MOCK_FAULT_BODY) if mock_fault else None)
+                         (MOCK_FAULT_CODE, MOCK_FAULT_BODY) if mock_fault else None,
+                         delay=mock_delay)
             if use_mock else None)
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
@@ -6434,7 +6599,13 @@ def main(argv):
             # unmet, no exit). Whether a view should swallow the press or confirm over it is a
             # product question for issue 662, so the harness reports its absence instead of
             # grading it with a wait invented here.
-            require_guard=not any(c == "key" for c, _ in steps))
+            require_guard=not any(c == "key" for c, _ in steps),
+            # #662 step 2: the reduced window applies to the UUT only. The REFERENCE keeps the
+            # full floor deliberately — it is the oracle, its frame is what the UUT is compared
+            # AGAINST, and shortening the window on the oracle side could snapshot a trailing
+            # repaint and report a divergence the product does not have. `None` below means
+            # "no split", so the reference's own behaviour is byte-for-byte what it was on main.
+            settle_backed=settle_backed)
         if debug_sink and record:
             # #662: print BEFORE the record/verdict work below, so the arc is in the trace even
             # when the capture is refused or the comparison reds. This PRINTS; it changes no
