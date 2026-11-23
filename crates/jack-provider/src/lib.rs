@@ -361,6 +361,12 @@ pub const STATUS_LESS_GATEWAY_PAGE: &str = "status-less gateway error page:";
 /// is safe only while nothing has been rendered yet.
 pub const IDLE_STREAM_MARKER: &str = "stopped responding mid-stream";
 
+/// #672: the marker the live transport appends to a non-2xx [`ProviderError::Transport`] when the
+/// gateway stated a `Retry-After` (delta-seconds form). `jack-core`'s ladder reads it so the
+/// gateway's own cooldown is honoured instead of the exponential floor being guessed past it.
+/// Same producer/consumer discipline as [`STATUS_LESS_GATEWAY_PAGE`] and [`IDLE_STREAM_MARKER`].
+pub const RETRY_AFTER_MARKER: &str = "retry-after-seconds=";
+
 /// #480: the message the live transport returns when its caller's turn was cancelled **before the
 /// response headers arrived**. The transport stops waiting at the cancel point instead of parking
 /// until the upstream answers; the cancelled turn ends `Aborted` and the abandoned request stays

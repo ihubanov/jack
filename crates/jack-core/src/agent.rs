@@ -356,9 +356,14 @@ pub trait TurnObserver: Send + Sync {
         false
     }
     /// A transient model-call failure is about to be retried (#290): `detail` names the status
-    /// (or `transport reset`), `attempt` is the attempt about to start, `max` the total allowed.
+    /// (or `transport reset`), `attempt` is the attempt about to start, `max` the total allowed,
+    /// and `wait_ms` is how long this retry will wait before it is tried.
+    ///
+    /// #672: `wait_ms` is part of the contract because the operator must be able to tell a 0.5 s
+    /// blip from a 60 s connection-level cooldown — the patience is minutes now, and a line that
+    /// only says "retrying" leaves the reader unable to tell a fast loop from a long wait.
     /// Defaulted to a no-op.
-    fn model_retry(&self, _detail: &str, _attempt: u32, _max: u32) {}
+    fn model_retry(&self, _detail: &str, _attempt: u32, _max: u32, _wait_ms: u64) {}
     /// Provider-reported token accounting for the **current model call** (T-09, #295-U2): prompt
     /// (`input`) and completion (`output`) tokens as the provider counted them. A turn with tool
     /// rounds makes several model calls, so this fires more than once; the numbers describe the
@@ -2393,6 +2398,11 @@ pub struct Agent {
     /// shipped value is [`TRANSIENT_RETRY_BUDGET_MS`]; a test may lower it to prove the loop stops
     /// AT the budget without sleeping through the real two-minute ladder.
     retry_budget_ms: u64,
+    /// #672: the budget a **connection-level** outage is ridden out inside — minutes rather than
+    /// the ~2 minutes a gateway *status* justifies. Separate from [`Self::retry_budget_ms`] because
+    /// the two failures are not alike: a status says the service answered and is limiting us, a
+    /// connection failure says the path is gone.
+    connection_retry_budget_ms: u64,
     /// §11.5 auto-dispatch (#303 S1): this turn's armed directive and gate counters. Interior
     /// mutable because the turn path borrows the agent, and because a hand-off must stand the
     /// directive down mid-turn.
@@ -2622,6 +2632,7 @@ impl Agent {
             sufficiency_gate: jack_dynmem::sufficiency_gate_enabled(),
             retry_sleep: retry_sleep_default,
             retry_budget_ms: TRANSIENT_RETRY_BUDGET_MS,
+            connection_retry_budget_ms: CONNECTION_RETRY_BUDGET_MS,
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
@@ -5956,7 +5967,7 @@ impl Agent {
     ///
     /// 502/503/504 responses, status-less gateway error pages on the parse path, and
     /// connection-level resets are transient: the same request usually succeeds on a retry. Waits
-    /// are exponential, `30 s`-capped ([`transient_backoff_ms`]) plus jitter, and the whole ladder
+    /// are exponential, `30 s`-capped ([`backoff_ms_with_cap`]) plus jitter, and the whole ladder
     /// is bounded by the stated [`TRANSIENT_RETRY_BUDGET_MS`] (123 s): no wait that would push the
     /// accumulated sleep past that budget is taken, and at most [`TRANSIENT_ATTEMPTS`] attempts
     /// are made. A still-failing transient error becomes [`ProviderError::RetriesExhausted`], whose sentence
@@ -6028,23 +6039,33 @@ impl Agent {
                                 "model call failed: {IDLE_LABEL} after {attempt} attempts",
                             )));
                         }
-                        if !idle_noticed {
-                            idle_noticed = true;
-                            if let Some(obs) = observer {
-                                obs.model_retry(IDLE_LABEL, attempt + 1, TRANSIENT_ATTEMPTS);
-                            }
-                            jack_provider::debug::log(&format!(
-                                "model retry attempt {}/{} cause {IDLE_LABEL}",
-                                attempt + 1,
-                                TRANSIENT_ATTEMPTS
-                            ));
-                        }
                         // `attempt` is the count of failures so far, so the first wait is the base.
-                        let Some(wait) = self.retry_wait(spent_ms, attempt) else {
+                        // #672: an idle-stream abort is a connection-level symptom (the socket
+                        // went silent), so it rides the connection budget and ceiling, no floor.
+                        let next = self.retry_wait(
+                            spent_ms,
+                            attempt,
+                            0,
+                            self.connection_retry_budget_ms,
+                            CONNECTION_BACKOFF_CAP_MS,
+                        );
+                        let Some(wait) = next else {
                             return Err(ProviderError::RetriesExhausted(format!(
                                 "model call failed: {IDLE_LABEL} after {attempt} attempts",
                             )));
                         };
+                        // #672: emitted AFTER the wait is known, so the line can state it.
+                        if !idle_noticed {
+                            idle_noticed = true;
+                            if let Some(obs) = observer {
+                                obs.model_retry(IDLE_LABEL, attempt + 1, TRANSIENT_ATTEMPTS, wait);
+                            }
+                            jack_provider::debug::log(&format!(
+                                "model retry attempt {}/{} cause {IDLE_LABEL} wait={wait}ms",
+                                attempt + 1,
+                                TRANSIENT_ATTEMPTS
+                            ));
+                        }
                         // #433: the same interruptible wait as the transient arm — an idle-stream
                         // retry is an error-path backoff too, and blocking here would leave the
                         // caller's cancel unobserved for the whole sleep.
@@ -6055,29 +6076,52 @@ impl Agent {
                     if !is_transient_error(&err) {
                         return Err(err);
                     }
+                    // #672: the COUNT stays [`TRANSIENT_ATTEMPTS`] for every kind — the terminal
+                    // sentence names it and that contract must not drift. What a connection-level
+                    // outage gets extra is longer WAITS (a higher per-wait ceiling) and a longer
+                    // budget, not more attempts.
                     if attempt >= TRANSIENT_ATTEMPTS {
-                        return Err(ProviderError::RetriesExhausted(format!(
-                            "model call failed: {} after {attempt} attempts",
-                            transient_label(&err),
+                        return Err(ProviderError::RetriesExhausted(terminal_failure(
+                            &err,
+                            attempt,
+                            &transient_label(&err),
                         )));
                     }
                     let detail = transient_label(&err);
+                    // #672: the gateway's own cooldown, when it stated one, else no floor.
+                    let floor_ms = retry_after_ms(&err).unwrap_or(0);
+                    let connection = is_connection_failure(&err);
+                    let budget_ms = if connection {
+                        self.connection_retry_budget_ms
+                    } else {
+                        self.retry_budget_ms
+                    };
+                    let backoff_cap_ms = if connection {
+                        CONNECTION_BACKOFF_CAP_MS
+                    } else {
+                        TRANSIENT_BACKOFF_CAP_MS
+                    };
+                    // `attempt` is the count of failures so far, so the first wait is the base.
+                    let next =
+                        self.retry_wait(spent_ms, attempt, floor_ms, budget_ms, backoff_cap_ms);
+                    let Some(wait) = next else {
+                        return Err(ProviderError::RetriesExhausted(terminal_failure(
+                            &err, attempt, &detail,
+                        )));
+                    };
+                    // #672: the visible retry line now states WHAT it is waiting, which matters at
+                    // connection-level patience — the operator must be able to tell a 0.5 s blip
+                    // from a 60 s cooldown (#290).
                     if let Some(obs) = observer {
-                        obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS);
+                        obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS, wait);
                     }
                     // #292: the retry ladder, in the debug log the operator actually reads —
-                    // `n/N` plus the cause that triggered it.
+                    // `n/N`, the cause, and the wait.
                     jack_provider::debug::log(&format!(
-                        "model retry attempt {}/{} cause {detail}",
+                        "model retry attempt {}/{} cause {detail} wait={wait}ms",
                         attempt + 1,
                         TRANSIENT_ATTEMPTS
                     ));
-                    // `attempt` is the count of failures so far, so the first wait is the base.
-                    let Some(wait) = self.retry_wait(spent_ms, attempt) else {
-                        return Err(ProviderError::RetriesExhausted(format!(
-                            "model call failed: {detail} after {attempt} attempts",
-                        )));
-                    };
                     // #433: the backoff YIELDS (monitor thread + AtomicWaker), so the
                     // `model_call_or_cancel` race a caller holds can end the turn while it waits —
                     // instead of the cancel being observed only after the sleep.
@@ -6421,9 +6465,21 @@ impl Agent {
     /// `spent_ms` is the accumulated between-attempt sleep for this logical call (the logical
     /// clock), so this is a pure comparison and a unit test drives the whole ladder with a fake
     /// sleeper.
-    fn retry_wait(&self, spent_ms: u64, failures: u32) -> Option<u64> {
-        let wait = transient_backoff_ms(failures).saturating_add(jitter_ms());
-        (spent_ms.saturating_add(wait) <= self.retry_budget_ms).then_some(wait)
+    fn retry_wait(
+        &self,
+        spent_ms: u64,
+        failures: u32,
+        floor_ms: u64,
+        budget_ms: u64,
+        backoff_cap_ms: u64,
+    ) -> Option<u64> {
+        // #672: a gateway-stated `Retry-After` (the floor) wins over the exponential floor — it is
+        // the gateway's own cooldown, not a guess — but the wait is still jittered and still
+        // bounded by the budget below, so a hostile header cannot park the turn forever.
+        let wait = backoff_ms_with_cap(failures, backoff_cap_ms)
+            .max(floor_ms)
+            .saturating_add(jitter_ms());
+        (spent_ms.saturating_add(wait) <= budget_ms).then_some(wait)
     }
 
     /// The thread this agent's fold is keyed to (#220), or `None` when no session id is configured
@@ -9194,11 +9250,102 @@ const TRANSIENT_BACKOFF_CAP_MS: u64 = 30_000;
 /// happens to buy inside it.
 const TRANSIENT_RETRY_BUDGET_MS: u64 = 123_000;
 
-/// The wait after `failures` consecutive transient failures (1-based), before jitter:
-/// `min(500 ms * 2^(failures - 1), 30 s)`.
-fn transient_backoff_ms(failures: u32) -> u64 {
+/// #672: the budget a **connection-level** outage is ridden out inside — the router reboot, the
+/// dead pooled socket, the gateway unreachable for a while. Several minutes rather than the
+/// ~2 minutes a gateway *status* justifies: a status says the service answered and is limiting
+/// us, while a connection failure says the path is gone and a human may be rebooting a router.
+/// This is the field's default; a caller (and a test) may state a tighter one.
+const CONNECTION_RETRY_BUDGET_MS: u64 = 300_000;
+
+/// #672: the per-wait ceiling for a **connection-level** outage. The attempt COUNT stays
+/// [`TRANSIENT_ATTEMPTS`] — the terminal sentence names it and that contract must not drift — so
+/// the extra patience comes from longer waits, not more of them: 0.5, 1, 2, 4, 8, 16, 32, 64, 120 s
+/// sums to ~247 s inside the same ten attempts, all of it admitted by the 300 s connection budget.
+/// That is what makes a router reboot survivable: the old 30 s ceiling ran dry at ~121 s, which is
+/// the reported defect ("a router reboot outlasts that").
+const CONNECTION_BACKOFF_CAP_MS: u64 = 120_000;
+
+/// #672: the exponential floor for one failure index, capped at the caller's ceiling. One
+/// implementation for both classes, because the two ladders must not drift: only the ceiling
+/// differs between a gateway status ([`TRANSIENT_BACKOFF_CAP_MS`]) and a dead path
+/// ([`CONNECTION_BACKOFF_CAP_MS`]).
+fn backoff_ms_with_cap(failures: u32, cap_ms: u64) -> u64 {
     let doublings = failures.saturating_sub(1).min(20);
-    (TRANSIENT_BACKOFF_BASE_MS << doublings).min(TRANSIENT_BACKOFF_CAP_MS)
+    (TRANSIENT_BACKOFF_BASE_MS << doublings).min(cap_ms)
+}
+
+/// #672: the connection-level signatures, in ONE place because two classifiers read them and
+/// they must not drift: [`is_transient_error`] ("worth retrying at all") and
+/// [`is_connection_failure`] ("worth the longer connection budget"). The operator's outage read
+/// `Operation timed out` / `Host is unreachable (os error 113)`; before this list carried those,
+/// that failure matched nothing and the turn ended on the first try — the silent-end defect.
+///
+/// `connection refused` is deliberately ABSENT: a refused port is deterministic, and `#290`'s
+/// dead-port control depends on it failing fast and keeping its endpoint in the text.
+const CONNECTION_SIGNATURES: [&str; 13] = [
+    "connection reset",
+    "reset by peer",
+    "broken pipe",
+    "connection closed",
+    "closed before message",
+    "connection aborted",
+    "unexpected eof",
+    "incomplete message",
+    "stream closed",
+    "error decoding response body",
+    "operation timed out",
+    "timed out",
+    "os error 110",
+];
+
+/// #672: a host that became unreachable — the router/NAT case (`os error 113`). Separate from
+/// [`CONNECTION_SIGNATURES`] only for readability at the call sites.
+const UNREACHABLE_SIGNATURES: [&str; 2] = ["host is unreachable", "os error 113"];
+
+/// #672: does any connection-level signature appear in `msg`?
+fn has_connection_signature(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    CONNECTION_SIGNATURES
+        .iter()
+        .chain(UNREACHABLE_SIGNATURES.iter())
+        .any(|signature| lower.contains(signature))
+}
+
+/// #672: does this failure say the **path** is gone (a socket or a deadline), as opposed to a
+/// status the gateway answered with? Only this kind earns the longer budget: a 504 the gateway
+/// keeps returning is a service limit, not a reboot.
+fn is_connection_failure(err: &ProviderError) -> bool {
+    match err {
+        // #206 deliberately NOT here: the never-started deadline is a loud terminal failure, and
+        // retrying it would multiply a 600 s wait by the attempt cap. A dead path surfaces as a
+        // `Transport` connect timeout instead (the client has its own connect deadline), so the
+        // operator's reboot still rides several minutes of retries.
+        ProviderError::Transport(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.trim_start().starts_with("http ") {
+                return false;
+            }
+            has_connection_signature(msg)
+        }
+        _ => false,
+    }
+}
+
+/// #672: the gateway's own `Retry-After`, in milliseconds, when the transport recorded one.
+/// Reading it means the ladder honours the stated cooldown instead of guessing past it with the
+/// exponential floor.
+fn retry_after_ms(err: &ProviderError) -> Option<u64> {
+    let msg = match err {
+        ProviderError::Transport(msg) | ProviderError::Protocol(msg) => msg,
+        _ => return None,
+    };
+    let marker = jack_provider::RETRY_AFTER_MARKER;
+    let start = msg.find(marker)? + marker.len();
+    let digits: String = msg[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().ok().map(|s| s.saturating_mul(1000))
 }
 
 /// #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal
@@ -9611,9 +9758,13 @@ fn is_transient_error(err: &ProviderError) -> bool {
         ProviderError::Transport(msg) => {
             let msg = msg.trim_start();
             if let Some(rest) = msg.strip_prefix("HTTP ") {
+                // #672: 429 joins the gateway's own limiting statuses. Everything else HTTP is a
+                // deterministic answer — decided on the STATUS alone, never by scanning the body,
+                // so a message that merely mentions "timed out" cannot widen the arm.
                 return rest.starts_with("502")
                     || rest.starts_with("503")
-                    || rest.starts_with("504");
+                    || rest.starts_with("504")
+                    || rest.starts_with("429");
             }
             // #297: a status-less gateway page. Only the canonical status lines match — the
             // same rule the parse arm below applies — so a body with no recognizable page text
@@ -9626,21 +9777,9 @@ fn is_transient_error(err: &ProviderError) -> bool {
             // deterministic: retrying it delays the same answer, and — critically — replacing
             // the original text would bury the endpoint the caller must report. `first-set-gate`
             // relies on a dead-port probe naming `:PORT/v1/messages`; that red is the control
-            // for this arm.
-            let cut = [
-                "connection reset",
-                "reset by peer",
-                "broken pipe",
-                "connection closed",
-                "closed before message",
-                "error decoding response body",
-                "unexpected eof",
-                "stream closed",
-                "incomplete message",
-                "connection aborted",
-            ];
-            let lower = msg.to_ascii_lowercase();
-            cut.iter().any(|signature| lower.contains(signature))
+            // for this arm. The signature list lives in [`CONNECTION_SIGNATURES`] so this arm and
+            // [`is_connection_failure`] cannot drift apart (#672).
+            has_connection_signature(msg)
         }
         // #297: the streaming/parse path — a 200 already sent, then the gateway's HTML error
         // page. The decoder names the page explicitly and preserves the body, and only the
@@ -9671,6 +9810,28 @@ fn transient_label(err: &ProviderError) -> String {
         ProviderError::Transport(_) => "transport reset".to_string(),
         other => other.to_string(),
     }
+}
+
+/// #672: the terminal sentence once the ladder is exhausted.
+///
+/// A gateway **status** keeps the historical shape byte for byte —
+/// `model call failed: HTTP 504 after 10 attempts` — because `#292`/`#297` and the TUI gate pin it.
+///
+/// A **connection** failure instead carries the underlying transport text, which is what names the
+/// endpoint (`error sending request for url (http://…:9510/v1/messages)`). Replacing it with the
+/// bare label `transport reset` is precisely the unactionable ending #672 reports: the operator got
+/// "connection error: Operation timed out" and nothing else to act on.
+fn terminal_failure(err: &ProviderError, attempt: u32, label: &str) -> String {
+    if is_connection_failure(err) {
+        let detail = match err {
+            ProviderError::Transport(msg) => msg.trim(),
+            _ => label,
+        };
+        return format!(
+            "model call failed: {label} after {attempt} attempts — last failure: {detail}"
+        );
+    }
+    format!("model call failed: {label} after {attempt} attempts")
 }
 
 /// Whether a provider error is an **overload** signature that warrants the `--fallback-model`
@@ -11545,7 +11706,7 @@ mod tests {
         ) {
         }
 
-        fn model_retry(&self, detail: &str, _attempt: u32, _max: u32) {
+        fn model_retry(&self, detail: &str, _attempt: u32, _max: u32, _wait_ms: u64) {
             let tag = if detail.starts_with("HTTP ") {
                 detail.trim_start_matches("HTTP ").to_string()
             } else {
@@ -14461,7 +14622,7 @@ mod tests {
     }
 
     /// #297: an agent whose transient backoff does NOT sleep. The ladder is asserted as a
-    /// schedule ([`transient_backoff_ms`]), never by waiting the real two minutes in CI.
+    /// schedule ([`backoff_ms_with_cap`]), never by waiting the real two minutes in CI.
     fn retrying_agent(provider: Box<dyn Provider>, config: AgentConfig) -> Agent {
         let mut agent = Agent::new(provider, config);
         agent.retry_sleep = |_| {};
@@ -16307,7 +16468,9 @@ mod tests {
         // #297: the acceptance is a WINDOW, not an attempt count. Nine waits at the ladder's
         // floor must total at least 120 s, and no single wait may exceed the 30 s cap. Asserted
         // arithmetically so the suite does not spend two minutes proving it.
-        let waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS).map(transient_backoff_ms).collect();
+        let waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS)
+            .map(|failures| backoff_ms_with_cap(failures, TRANSIENT_BACKOFF_CAP_MS))
+            .collect();
         assert!(
             waits.len() >= 9,
             "the issue's floor is ten attempts, got {} waits: {waits:?}",
@@ -16330,6 +16493,205 @@ mod tests {
             "WITNESS #297 A: attempts={TRANSIENT_ATTEMPTS} total_wait_ms={total} \
              min_required_ms=120000 waits={waits:?}"
         ));
+    }
+
+    // ---- #672: the connection-vs-status split, and the gateway's own Retry-After ---------------
+    //
+    // The ladder now has two budgets: a gateway STATUS keeps the shipped ~123 s, while a dead PATH
+    // (the operator's router reboot) rides minutes. Which one applies is decided by classification,
+    // so the classifier is the load-bearing part and is pinned directly rather than through a turn.
+
+    /// #672: a dead path earns the longer budget and a gateway status does not.
+    ///
+    /// The operator's own outage text is the first case: before the signature list carried
+    /// `operation timed out` / `os error 113`, it matched nothing and the turn ended on the first
+    /// try. A 504 is the second: the service ANSWERED, so it is a limit, not a reboot.
+    #[test]
+    fn a_dead_path_is_a_connection_failure_and_a_gateway_status_is_not() {
+        for path_gone in [
+            "operation timed out",
+            "Host is unreachable (os error 113)",
+            "connection reset by peer: gateway dropped the stream",
+            "broken pipe",
+            "connection closed before message completed",
+            "unexpected eof",
+        ] {
+            let err = ProviderError::Transport(path_gone.to_string());
+            assert!(
+                is_connection_failure(&err),
+                "a dead path must ride the connection budget: {path_gone}"
+            );
+            assert!(
+                is_transient_error(&err),
+                "…and it must be retryable at all: {path_gone}"
+            );
+        }
+        for answered in [
+            "HTTP 502 Bad Gateway: upstream",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "HTTP 429 Too Many Requests: slow down",
+        ] {
+            let err = ProviderError::Transport(answered.to_string());
+            assert!(
+                !is_connection_failure(&err),
+                "a status the gateway answered must NOT get the connection budget: {answered}"
+            );
+            assert!(
+                is_transient_error(&err),
+                "…but 429/5xx is still retryable: {answered}"
+            );
+        }
+        // A refused port stays deterministic: it is neither retried nor given the long budget.
+        let refused = ProviderError::Transport(
+            "error sending request for url (http://127.0.0.1:53991/v1/messages): connection \
+             refused"
+                .to_string(),
+        );
+        assert!(!is_connection_failure(&refused));
+        assert!(!is_transient_error(&refused));
+    }
+
+    /// #672: the attempt COUNT is unchanged by the split — only the waits are.
+    ///
+    /// The terminal sentence names `TRANSIENT_ATTEMPTS` and that contract must not drift, so the
+    /// extra patience for a connection-level outage comes from a higher per-wait ceiling and a
+    /// longer budget, never from more attempts. A 120 s ceiling over nine waits is ~247 s of cover
+    /// inside the same ten attempts.
+    #[test]
+    fn the_connection_ceiling_covers_more_time_within_the_same_attempt_count() {
+        let status_total: u64 = (1..TRANSIENT_ATTEMPTS)
+            .map(|f| backoff_ms_with_cap(f, TRANSIENT_BACKOFF_CAP_MS))
+            .sum();
+        let connection_total: u64 = (1..TRANSIENT_ATTEMPTS)
+            .map(|f| backoff_ms_with_cap(f, CONNECTION_BACKOFF_CAP_MS))
+            .sum();
+        // The COUNT is the shared contract: both ladders take the same number of waits, so the
+        // terminal sentence's "after N attempts" cannot drift between the two classes.
+        let status_waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS)
+            .map(|f| backoff_ms_with_cap(f, TRANSIENT_BACKOFF_CAP_MS))
+            .collect();
+        let connection_waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS)
+            .map(|f| backoff_ms_with_cap(f, CONNECTION_BACKOFF_CAP_MS))
+            .collect();
+        assert_eq!(
+            status_waits.len(),
+            connection_waits.len(),
+            "both ladders must take the same number of waits: {status_waits:?} vs {connection_waits:?}"
+        );
+        assert!(
+            connection_waits
+                .iter()
+                .zip(status_waits.iter())
+                .all(|(conn, status)| conn >= status),
+            "the connection ladder must never wait LESS than the status one: \
+             {connection_waits:?} vs {status_waits:?}"
+        );
+        assert!(
+            connection_total > status_total,
+            "the connection ladder must be the more patient one: {connection_total} vs {status_total}"
+        );
+        assert!(
+            connection_total >= 180_000,
+            "the connection ladder must cover about three minutes, got {connection_total} ms"
+        );
+        assert!(
+            connection_total <= CONNECTION_RETRY_BUDGET_MS,
+            "and must fit inside its own budget: {connection_total} > {CONNECTION_RETRY_BUDGET_MS}"
+        );
+        assert!(
+            status_total <= TRANSIENT_RETRY_BUDGET_MS,
+            "the shipped status ladder must still fit the shipped budget"
+        );
+        witness(&format!(
+            "WITNESS #672: attempts={TRANSIENT_ATTEMPTS} status_total={status_total}ms \
+             connection_total={connection_total}ms connection_budget={CONNECTION_RETRY_BUDGET_MS}ms"
+        ));
+    }
+
+    /// #672: `Retry-After` parses out of the transport's marker, in milliseconds.
+    ///
+    /// This is the consumer half of the marker the live transport writes. A missing marker, a
+    /// non-numeric tail, or a different error variant must all yield `None` — the ladder then uses
+    /// its own exponential floor — so a body that merely mentions the word cannot invent a wait.
+    #[test]
+    fn a_gateway_retry_after_parses_to_milliseconds() {
+        let marker = jack_provider::RETRY_AFTER_MARKER;
+        let with_hint = ProviderError::Transport(format!("HTTP 429: slow down {marker}7"));
+        assert_eq!(
+            retry_after_ms(&with_hint),
+            Some(7_000),
+            "7 delta-seconds must become 7000 ms"
+        );
+        // The marker alone, with no digits after it, is not a stated cooldown.
+        let bare = ProviderError::Transport(format!("HTTP 429: slow down {marker}"));
+        assert_eq!(retry_after_ms(&bare), None);
+        // A status with no hint, and an unrelated error, both mean "no floor".
+        assert_eq!(
+            retry_after_ms(&ProviderError::Transport("HTTP 504: upstream".to_string())),
+            None
+        );
+        assert_eq!(
+            retry_after_ms(&ProviderError::Timeout("slow".to_string())),
+            None
+        );
+        // A protocol error (the status-less page path) is read the same way, because the transport
+        // can surface the hint on either variant.
+        let protocol = ProviderError::Protocol(format!("bad page {marker}3"));
+        assert_eq!(retry_after_ms(&protocol), Some(3_000));
+    }
+
+    /// #672: a stated `Retry-After` WINS over the exponential floor, and is still budget-bounded.
+    ///
+    /// The gateway's own cooldown is not a guess, so `max(floor, backoff)` is the wait. A hostile
+    /// header must not park the turn forever, which is what the budget comparison below proves: a
+    /// 10 s floor is refused outright once the remaining budget cannot hold it.
+    #[test]
+    fn a_retry_after_floor_beats_the_exponential_floor_and_stays_budget_bounded() {
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig::default(),
+        );
+        // Failure 1 would be 500 ms exponential; the gateway said 10 s, so 10 s (plus jitter) wins.
+        let wait = agent
+            .retry_wait(
+                0,
+                1,
+                10_000,
+                CONNECTION_RETRY_BUDGET_MS,
+                CONNECTION_BACKOFF_CAP_MS,
+            )
+            .expect("a 10 s wait fits a 300 s budget");
+        assert!(
+            (10_000..10_100).contains(&wait),
+            "the stated floor must be the wait (plus jitter < 100 ms), got {wait}"
+        );
+        // Without a floor the same failure index is the exponential value.
+        let plain = agent
+            .retry_wait(
+                0,
+                1,
+                0,
+                CONNECTION_RETRY_BUDGET_MS,
+                CONNECTION_BACKOFF_CAP_MS,
+            )
+            .expect("the base wait fits");
+        assert!(
+            plain < 1_000,
+            "with no stated cooldown the exponential floor applies, got {plain}"
+        );
+        // A floor the budget cannot hold is refused rather than slept past.
+        assert_eq!(
+            agent.retry_wait(
+                0,
+                1,
+                500_000,
+                CONNECTION_RETRY_BUDGET_MS,
+                CONNECTION_BACKOFF_CAP_MS
+            ),
+            None,
+            "a wait past the budget must be refused, not taken"
+        );
     }
 
     #[tokio::test]
@@ -16541,15 +16903,25 @@ mod tests {
         let stuck = DroppingGateway::new(u64::MAX);
         let mut tight = Agent::new(Box::new(stuck.clone()), AgentConfig::default());
         tight.retry_sleep = outage_clock_sleep;
+        // #672: a dropped stream is a CONNECTION-level failure, so the connection budget is the one
+        // that binds. Both are lowered here so the test states the intent unambiguously.
         tight.retry_budget_ms = 2_000;
+        tight.connection_retry_budget_ms = 2_000;
 
         let err = tight
             .run(vec![])
             .await
             .expect_err("the outage outlasts the budget");
-        assert_eq!(
-            err.to_string(),
-            "model call failed: transport reset after 3 attempts"
+        // #672: a connection failure now keeps its underlying transport text in the terminal
+        // sentence (it names the endpoint and the last failure), so assert the stable head.
+        let text = err.to_string();
+        assert!(
+            text.starts_with("model call failed: transport reset after 3 attempts"),
+            "the terminal sentence must name the label and the attempt count: {text}"
+        );
+        assert!(
+            text.contains("— last failure: "),
+            "a connection failure must carry the last failure, not just the label: {text}"
         );
         assert_eq!(stuck.requests(), 3, "the loop stops at the budget");
         assert!(
@@ -16557,10 +16929,45 @@ mod tests {
             "no wait past the budget is taken: {} ms",
             outage_slept_ms()
         );
+        // Phase 3 — #672 (b): an outage LONGER than the retired 123 s window, which then recovers.
+        // With the old 30 s ceiling the nine waits summed to 121.5 s, so the 10th attempt landed at
+        // 121.5 s — still inside a 200 s outage, and the turn died. The connection ceiling raises
+        // the same nine waits to 247.5 s, so the 10th attempt lands healthy. The attempt COUNT is
+        // unchanged at ten: the extra patience is in the waits, never in more retries.
+        reset_outage_clock();
+        let long = DroppingGateway::new(200_000);
+        let mut patient = Agent::new(Box::new(long.clone()), AgentConfig::default());
+        patient.retry_sleep = outage_clock_sleep;
+
+        let result = patient
+            .run(vec![])
+            .await
+            .expect("a 200 s outage must be ridden out inside the connection budget");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            long.requests(),
+            10,
+            "the tenth attempt is the one that lands after the outage"
+        );
+        let long_slept = outage_slept_ms();
+        assert!(
+            long_slept > TRANSIENT_RETRY_BUDGET_MS,
+            "the run must outlast the retired {TRANSIENT_RETRY_BUDGET_MS} ms window to prove the \
+             fix: it waited {long_slept} ms"
+        );
+        assert!(
+            long_slept <= CONNECTION_RETRY_BUDGET_MS,
+            "and it must stay inside the connection budget: {long_slept} ms"
+        );
+
         witness(&format!(
             "WITNESS #297 retry(a): blip attempts={attempts} slept={slept}ms; \
-             budget-abandon err=\"{err}\" slept={}ms",
-            outage_slept_ms()
+             budget-abandon err=\"{err}\" slept={}ms; \
+             #672(b) long-outage attempts={} slept={long_slept}ms (old window {}ms)",
+            outage_slept_ms(),
+            long.requests(),
+            TRANSIENT_RETRY_BUDGET_MS
         ));
     }
 
@@ -16713,9 +17120,16 @@ mod tests {
 
         let err = agent.run(vec![]).await.unwrap_err();
 
-        assert_eq!(
-            err.to_string(),
-            "model call failed: transport reset after 10 attempts"
+        // #672: the label and the count stay; the underlying cause is appended for a connection
+        // failure so the operator can act on it ("connection reset by peer" here).
+        let text = err.to_string();
+        assert!(
+            text.starts_with("model call failed: transport reset after 10 attempts"),
+            "the terminal sentence must keep its pinned shape: {text}"
+        );
+        assert!(
+            text.contains("connection reset by peer"),
+            "the last failure must be carried, not just the label: {text}"
         );
         assert_eq!(stub.requests().len(), 10);
         witness(&format!(
@@ -16776,8 +17190,10 @@ mod tests {
             _is_error: bool,
         ) {
         }
-        fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
-            self.0.lock_ok().push(format!("{detail} {attempt}/{max}"));
+        fn model_retry(&self, detail: &str, attempt: u32, max: u32, wait_ms: u64) {
+            self.0
+                .lock_ok()
+                .push(format!("{detail} {attempt}/{max} wait={wait_ms}"));
         }
     }
 
@@ -16907,9 +17323,13 @@ mod tests {
         );
         let notices = observer.0.lock_ok();
         assert_eq!(notices.len(), 1, "exactly one visible retry line, no spew");
-        assert_eq!(
-            notices[0], "stream went silent 2/10",
-            "the line must name the stall and the attempt"
+        // #672: the line carries the wait too (`stream went silent 2/10 wait=500`), because
+        // connection-level patience is minutes and a bare "retrying" cannot distinguish a blip
+        // from a long cooldown. The stall and the attempt are still named.
+        assert!(
+            notices[0].starts_with("stream went silent 2/10 wait="),
+            "the line must name the stall, the attempt and the wait: {}",
+            notices[0]
         );
         assert!(
             assistant_text(&result.messages).contains("half a reply, now complete"),

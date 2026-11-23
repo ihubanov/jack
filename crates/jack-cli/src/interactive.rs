@@ -3963,12 +3963,18 @@ impl jack_core::TurnObserver for LiveObserver {
         journal.written.store(messages.len(), Ordering::SeqCst);
     }
 
-    fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
+    fn model_retry(&self, detail: &str, attempt: u32, max: u32, wait_ms: u64) {
         // #290: explain the retry in the transcript pane. A mid-stream reset may already have
         // rendered part of the failed attempt; the notice tells the user why text may repeat.
+        //
+        // #672: the line states the wait too. Connection-level patience is minutes, so a bare
+        // "retrying" is indistinguishable between a 0.5 s blip and a 60 s cooldown.
         self.send(UiEvent::Notice {
             level: jack_tui::NoticeLevel::Warn,
-            message: format!("model call failed ({detail}); retrying — attempt {attempt} of {max}"),
+            message: format!(
+                "model call failed ({detail}); retrying in {}s — attempt {attempt} of {max}",
+                wait_ms as f64 / 1000.0
+            ),
         });
     }
 
