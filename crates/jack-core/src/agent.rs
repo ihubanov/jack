@@ -15343,6 +15343,93 @@ mod tests {
         );
     }
 
+    /// **#640 item 1: the seam is COUNTED in the real loop, with no switch on.**
+    ///
+    /// The measuring pass runs with `JACK_REASONING_AGENT` off, so the counters are the only thing
+    /// it produces, and a counter that is wired but never incremented would report a clean
+    /// `raised: 0` — indistinguishable from "the choice never arose", which is the one reading the
+    /// base rate must not get wrong. So this test drives the same refusal the gate above drives and
+    /// asserts the loop's own tally, not a hand-folded one: `raised` and `continued` must equal the
+    /// refusals the run actually made, `consulted` must be 0 because nothing is armed, and
+    /// `conceded` must be 0 because a `continue` is not a wrong-done.
+    ///
+    /// Every refusal here carries on to the bound without an arm answering, which is exactly the
+    /// off-arm shape: `continued` is the control the memory arms are read against, so a zero there
+    /// would make every arm look like a gain.
+    #[tokio::test]
+    async fn the_done_or_continue_seam_is_counted_in_the_real_loop_with_no_arm() {
+        let claim = || {
+            vec![
+                Event::TextDelta {
+                    text: "The task is complete: report.html has been written.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        };
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(claim())
+                .with_script(claim())
+                .with_script(claim()),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+
+        // No `with_reasoning`: the window is unarmed, which is the off arm.
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Write the summary to report.html.".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.turns, 3,
+            "the run must reach the bound, so the seam is crossed more than once"
+        );
+        let counts = agent.done_or_continue();
+        assert_eq!(
+            counts.raised, crate::narration::MAX_CONTINUATIONS,
+            "every refusal the loop made is counted, so `raised` matches the refusals on the wire"
+        );
+        assert_eq!(
+            counts.continued, counts.raised,
+            "with no arm answering, each refusal carries on: `continued` is the control arm"
+        );
+        assert_eq!(
+            counts.consulted, 0,
+            "the off arm spends no model call, which is the whole point of this pass"
+        );
+        assert_eq!(
+            counts.conceded, 0,
+            "a `continue` is never a concession: nothing here claimed a done over unproven ground"
+        );
+        assert!(
+            counts.raised > 0,
+            "a zero here would read as \"the seam never arose\" and is the failure this test exists \
+             to catch"
+        );
+    }
+
     /// #654 (#645): with **no judge armed** the fix set must not end a run sooner than it did
     /// before it. `stop_verify` is asked first, and a spent refusal budget used to RETURN its
     /// ending inline — above A.4 — so a run whose goal was merely unproved ended on its second
