@@ -128,9 +128,9 @@ pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
 /// The env name for the **`sonnet` model alias** (#674): `JACK_DEFAULT_SONNET_MODEL`.
 ///
 /// An aliased `model:` on a sub-agent resolves through these, one name per alias, exactly as every
-/// other knob is Jack's own. The reference CLI's vendor-namespaced equivalents are **not** read: a
-/// shared name lets an unrelated tool's profile decide what Jack runs (#153 class 2), which is the
-/// same defect #207 measured for the brain's URL.
+/// other knob is Jack's own. Vendor-namespaced equivalents are **not** read: a shared name lets an
+/// unrelated tool's profile decide what Jack runs (#153 class 2), which is the same defect #207
+/// measured for the brain's URL.
 pub const SONNET_MODEL_KEYS: &[&str] = &["JACK_DEFAULT_SONNET_MODEL"];
 /// The env name for the **`opus` model alias** (#674): `JACK_DEFAULT_OPUS_MODEL`. See
 /// [`SONNET_MODEL_KEYS`] for why the name is Jack's own.
