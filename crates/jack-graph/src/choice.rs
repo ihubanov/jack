@@ -991,6 +991,20 @@ pub struct Verdict {
     /// replied with no label at all (review A2). Kept apart from [`Self::fell_back`], which is also
     /// set when the model answered and only the parser fell back.
     pub decision_failed: bool,
+    /// #640 item 3b: the decision call **failed at the CALL level** — a transport error, a stall, a
+    /// worker that never reported. Nothing was answered, so nothing can be scored: this is the fact
+    /// that makes a unit retryable/void, with a reason the caller names.
+    ///
+    /// Deliberately separate from [`Self::decision_reply_empty`]. Compressing the two into
+    /// [`Self::decision_failed`] made "the gateway dropped the call" and "the model answered with
+    /// nothing" the same bit, and they have opposite consequences: the first must discard the unit,
+    /// the second must be scored.
+    pub decision_call_failed: bool,
+    /// #640 item 3b: a reply **arrived** and carried no usable content. This is **never** a void —
+    /// the tested behaviour is that an empty decision reply takes the first remaining option and is
+    /// scored like any other answer (spec §9.2 / A.6), so a harness that voided it would throw away
+    /// real units.
+    pub decision_reply_empty: bool,
     /// Whether the agent stood down. `true` means the choice is handed to today's path unchanged:
     /// nothing removed, nothing emitted (§8.3).
     pub abstained: bool,
@@ -1015,6 +1029,8 @@ impl Verdict {
             source: None,
             fell_back: false,
             decision_failed: false,
+            decision_call_failed: false,
+            decision_reply_empty: false,
             abstained: false,
             abstain_reason: None,
         }
@@ -1886,6 +1902,8 @@ mod tests {
             source: Some(PickSource::Code(CodePick::OnlyOption)),
             fell_back: false,
             decision_failed: false,
+            decision_call_failed: false,
+            decision_reply_empty: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),
@@ -1974,6 +1992,8 @@ mod tests {
             source: Some(PickSource::DecisionCall),
             fell_back: true,
             decision_failed: false,
+            decision_call_failed: false,
+            decision_reply_empty: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls {
@@ -2009,6 +2029,8 @@ mod tests {
             source: Option::None,
             fell_back: false,
             decision_failed: false,
+            decision_call_failed: false,
+            decision_reply_empty: false,
             abstained: true,
             abstain_reason: Some("overran the choice budget".to_string()),
             calls: Calls::default(),
@@ -2040,6 +2062,8 @@ mod tests {
             source: Option::None,
             fell_back: false,
             decision_failed: false,
+            decision_call_failed: false,
+            decision_reply_empty: false,
             abstained: false,
             abstain_reason: Option::None,
             calls: Calls::default(),

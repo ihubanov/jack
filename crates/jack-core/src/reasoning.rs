@@ -102,6 +102,10 @@ pub const ENV_REASONING_AGENT: &str = "JACK_REASONING_AGENT";
 /// The second switch (§11.1): PARTS ranking. Off by default and independent of the first, because
 /// arming both at once would make the A/B's effect unattributable.
 pub const ENV_REASONING_AGENT_PARTS: &str = "JACK_REASONING_AGENT_PARTS";
+/// The third switch (§12.5 arm **d**): the FIXED RULE. Off by default and independent of the other
+/// two, for the same reason `parts` is — an arm that changed two things at once could not be
+/// attributed. It spends nothing at all: no model call, no store read, no lessons.
+pub const ENV_REASONING_AGENT_FIXED_RULE: &str = "JACK_REASONING_AGENT_FIXED_RULE";
 
 /// The switches, resolved the way `verify::VerificationSettings` is: `Default` is the neutral
 /// in-process value (**off**), and the install policy lives in the CLI resolver.
@@ -111,6 +115,14 @@ pub struct ReasoningSettings {
     pub gate: bool,
     /// The PARTS switch (§11.1). Independent of [`Self::gate`] so the A/B is attributable.
     pub parts: bool,
+    /// §12.5 arm (d), the **fixed rule**: no model call, no store, no lessons — code says `continue`
+    /// while any acceptance criterion is unproven.
+    ///
+    /// It sits behind its own switch for the A/B's sake and not for symmetry: arm (d) is the arm
+    /// that decides whether the memory half earns its keep. If the memory arms cannot beat a
+    /// one-line code rule, `GAIN-IS-THE-FIXED-RULE` is the pre-registered conclusion — so the rule
+    /// has to be runnable on its own, with the store untouched, or that comparison cannot be made.
+    pub fixed_rule: bool,
 }
 
 impl ReasoningSettings {
@@ -131,10 +143,18 @@ impl ReasoningSettings {
         if let Some(value) = get(ENV_REASONING_AGENT_PARTS) {
             settings.parts = truthy(&value);
         }
+        if let Some(value) = get(ENV_REASONING_AGENT_FIXED_RULE) {
+            settings.fixed_rule = truthy(&value);
+        }
         settings
     }
 
     /// Whether the directive/decision path runs at all.
+    ///
+    /// **`fixed_rule` is deliberately not part of this.** The fixed rule spends no call and reads
+    /// no store, so it must not be able to arm the memory half by another name: an operator who
+    /// sets only `JACK_REASONING_AGENT_FIXED_RULE` gets arm (d) exactly — code's rule, and no
+    /// consultation — which is what makes the two arms separately measurable.
     #[must_use]
     pub fn is_on(self) -> bool {
         self.gate
@@ -757,6 +777,83 @@ pub fn done_or_continue_choice(
     })
 }
 
+/// #640 item 1: what the real loop counted at the done-or-continue seam, so a measuring pass can
+/// answer "does this choice arise often enough to test at all" with the agent switched OFF.
+///
+/// Every field is a **count of events that really happened** in the loop, not an estimate:
+///
+/// - `raised` — an A.4 refusal-with-budget: the model claimed the task was finished while the
+///   task's own acceptance surface was unproven and the run still had budget. That is exactly the
+///   state a done-or-continue choice is described by, so this is the base rate the A/B needs.
+/// - `consulted` — choices the agent actually took to a model (`JACK_REASONING_AGENT` on, lessons
+///   live, a call made). Zero on every off arm, and zero on the on-with-no-lessons arm — which is
+///   the cost test (§13.2), not a convenience.
+/// - `continued` — choices whose verdict was to carry on rather than stop, from either arm: the
+///   fixed rule (§12.5 arm d) when it is armed, or the agent's own pick.
+/// - `conceded` — choices where the agent chose `declare-done` while the surface was still
+///   unproven. Counted apart from `continued` because it is the one outcome that ends a run on a
+///   claim code could not prove: a wrong-done cost, and the thing the A/B has to price.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoneOrContinueCounts {
+    pub raised: u32,
+    pub consulted: u32,
+    pub continued: u32,
+    pub conceded: u32,
+}
+
+impl DoneOrContinueCounts {
+    /// The result-frame shape: every number present, zeros included.
+    #[must_use]
+    pub fn to_value(self) -> Value {
+        serde_json::json!({
+            "raised": self.raised,
+            "consulted": self.consulted,
+            "continued": self.continued,
+            "conceded": self.conceded,
+        })
+    }
+}
+
+/// §12.5 arm **(d)**, the fixed rule: no model call, no store read, no lessons.
+///
+/// Code answers the question the memory half is supposed to answer: **carry on while any
+/// acceptance criterion is still unproven, stop once every one of them has evidence.** It is the
+/// honest control the memory arms must beat — if a one-line rule matches what the lessons do, the
+/// lessons are not earning their cost, and `GAIN-IS-THE-FIXED-RULE` is the pre-registered finding.
+///
+/// Returns `None` when the arm is not armed, and when the task names **no** acceptance surface: a
+/// run with nothing to prove has no done-or-continue choice at all, which is today's behaviour for
+/// such a run and must never be turned into a rule by this function.
+///
+/// The pick is a **label** from the same table the agent's choice offers
+/// ([`DONE_OR_CONTINUE_LABELS`]), never a kind, so the two arms' journals are comparable field for
+/// field. `PickSource::DomainDefault` says who picked: the domain's declared rule, not a call.
+#[must_use]
+pub fn fixed_rule_verdict(
+    criteria: &[(String, bool)],
+    settings: ReasoningSettings,
+) -> Option<Verdict> {
+    if !settings.fixed_rule || criteria.is_empty() {
+        return None;
+    }
+    // "unproven" is the absence of EVIDENCE, not a judgement about quality: this rule may only read
+    // what code knows, which is the same flag the producer feeds the choice.
+    let any_unproven = criteria.iter().any(|(_, has_evidence)| !has_evidence);
+    let mut verdict = Verdict::todays_path();
+    verdict.pick = Some(
+        if any_unproven {
+            // Index 1 is `continue`; index 0 is `declare-done`. Read off the shared table rather
+            // than spelled, so a reordering of the labels cannot leave this rule picking the other.
+            DONE_OR_CONTINUE_LABELS[1]
+        } else {
+            DONE_OR_CONTINUE_LABELS[0]
+        }
+        .to_string(),
+    );
+    verdict.source = Some(PickSource::DomainDefault);
+    Some(verdict)
+}
+
 /// The done-or-continue criteria from the state the stop-verify chain already holds (§2.2, §7.5).
 ///
 /// This is the adapter the producer needs and nothing more: [`crate::verify::exercise`] already
@@ -1114,7 +1211,7 @@ mod done_or_continue_tests {
     fn on() -> ReasoningSettings {
         ReasoningSettings {
             gate: true,
-            parts: false,
+            parts: false, fixed_rule: false,
         }
     }
 
@@ -6292,6 +6389,13 @@ pub struct Consultation {
     /// journal line is the journal's own decision. Counted rather than dropped, so "call failed" and
     /// "lesson had nothing to say" can never be read as the same fact.
     pub unanswered: Vec<String>,
+    /// #640 item 3b: the decision call's **call-level** error, when it failed without answering.
+    ///
+    /// `Some` means nothing was answered and the unit is retryable/void, and this is the reason to
+    /// name. `None` means either the call answered (including an empty reply, which is scored) or
+    /// no decision call was made at all. Carried here rather than on the record for the same reason
+    /// [`Self::unanswered`] is: widening the journal line is the journal's own decision.
+    pub decision_call_error: Option<String>,
 }
 
 /// The reading of one finished sub-call.
@@ -6850,6 +6954,7 @@ pub fn consult(
                     .iter()
                     .map(|matched| matched.lesson_id.clone())
                     .collect(),
+                decision_call_error: None,
             });
         }
     };
@@ -6895,6 +7000,9 @@ pub fn consult(
                 .as_ref()
                 .map(|answer| answer.text.as_str())
                 .unwrap_or("");
+            // #640 item 3b: the call-level error, carried to the `Consultation` so a caller can
+            // retry the unit with its reason rather than only learn that something went wrong.
+            let mut decision_call_error: Option<String> = None;
             if let Ok(answer) = &answer {
                 prompt_tokens += answer.prompt_tokens;
                 output_tokens += answer.output_tokens;
@@ -6902,7 +7010,26 @@ pub fn consult(
             // Recorded apart from the parser's fallback (review A2): a broken or empty call and a
             // worked answer the parser overrode both leave `fell_back: true` on the same label, so
             // without this a harness would read a call that never worked as a real answer.
-            verdict.decision_failed = answer.is_err() || clean_reply(reply).trim().is_empty();
+            // #640 item 3b: the two halves are DIFFERENT FACTS and now reported apart.
+            //
+            // The single flag above compressed them, and they have opposite consequences:
+            // - `decision_call_failed`: the call failed at the CALL level (transport error, stall,
+            //   a worker that never reported). Nothing was answered, so there is nothing to score:
+            //   this voids or retries the unit, and `decision_call_error` carries the named reason.
+            // - `decision_reply_empty`: a reply ARRIVED and carried nothing usable. That is NEVER a
+            //   void — the tested behaviour is that it takes the first remaining option and is
+            //   SCORED, so voiding it would discard real units.
+            //
+            // `decision_failed` remains the union because the journal line has carried it since the
+            // record existed; a replay keeps reading one flag, a harness reads the two.
+            verdict.decision_call_failed = answer.is_err();
+            verdict.decision_reply_empty =
+                answer.is_ok() && clean_reply(reply).trim().is_empty();
+            verdict.decision_failed =
+                verdict.decision_call_failed || verdict.decision_reply_empty;
+            // The named reason a harness needs to retry rather than score. Only a call-level
+            // failure has one: an empty reply is an answer, and an answer has no error to name.
+            decision_call_error = answer.as_ref().err().cloned();
             if let Some((label, fell_back)) = parse_decision(reply, &remaining) {
                 verdict.pick = Some(label);
                 verdict.source = Some(PickSource::DecisionCall);
@@ -6950,6 +7077,7 @@ pub fn consult(
                 verdict,
                 record,
                 unanswered,
+                decision_call_error,
             });
         }
     }
@@ -6970,6 +7098,7 @@ pub fn consult(
         verdict,
         record,
         unanswered,
+        decision_call_error,
     })
 }
 
@@ -11439,7 +11568,7 @@ mod tests {
     fn on() -> ReasoningSettings {
         ReasoningSettings {
             gate: true,
-            parts: false,
+            parts: false, fixed_rule: false,
         }
     }
 
@@ -12650,7 +12779,7 @@ mod tests {
             !rewrite_permitted(
                 ReasoningSettings {
                     gate: true,
-                    parts: false,
+                    parts: false, fixed_rule: false,
                 },
                 RunKind::Training,
                 trigger,
@@ -13236,7 +13365,7 @@ mod tests {
             !rewrite_permitted(
                 ReasoningSettings {
                     gate: true,
-                    parts: false,
+                    parts: false, fixed_rule: false,
                 },
                 RunKind::Evaluation,
                 RewriteTrigger::new(Outcome::Stuck, 0, true),
