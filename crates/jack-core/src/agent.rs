@@ -9174,7 +9174,67 @@ fn call_changed_state(name: &str, input: &Value) -> bool {
 }
 
 /// Leading words that only *wrap* a command and say nothing about whether it writes.
-const SHELL_PREFIXES: &[&str] = &["sudo", "env", "time", "nohup", "command", "builtin"];
+///
+/// #661's launchers (`setsid`, `nice`, `ionice`, `timeout`, `stdbuf`) belong here for the same
+/// reason `sudo` and `nohup` do: the wrapper is not the actor, the command it launches is. Leaving
+/// them out sent `setsid nohup sleep 312` to the unknown-command default — a WRITE — while the
+/// functionally identical `sleep 311` was a read. Two sleepers, opposite sides of the `acted`
+/// guard, decided by nothing but how they were launched.
+const SHELL_PREFIXES: &[&str] = &[
+    "sudo", "env", "time", "nohup", "command", "builtin", "setsid", "nice", "ionice", "timeout",
+    "stdbuf",
+];
+
+/// The arguments a launch-only wrapper puts between itself and the command it launches, as
+/// `(wrapper, value-consuming flags, positional-argument count)`.
+///
+/// Stripping the wrapper word alone is not enough. `nice -n 10 sleep 5`, `ionice -c 3 sleep 5`,
+/// `timeout 5s sleep 5` and `stdbuf -o L sleep 5` all carry an option or a required positional
+/// first, and a bare strip would leave the OPTION as the command word — unknown, and therefore a
+/// write. That is the same defect as the missing wrapper, wearing a different spelling, so the
+/// options are skipped here too. A wrapper absent from this table is stripped bare, which is
+/// correct only for the ones whose options never take a value.
+const SHELL_PREFIX_ARGUMENTS: &[(&str, &[&str], usize)] = &[
+    // `setsid [-f] [-w] cmd`: its flags never take a value.
+    ("setsid", &[], 0),
+    // `nice -n 10 cmd` / `--adjustment=10` (the `=` form needs no skip) / legacy `nice -10 cmd`.
+    ("nice", &["-n", "--adjustment"], 0),
+    // `ionice -c 3 -n 7 cmd`; the attached `-c3` / `-n7` forms need no skip.
+    ("ionice", &["-c", "-n", "-p", "--class", "--classdata", "--pid"], 0),
+    // `timeout [-s SIG] [-k DURATION] DURATION cmd` — the positional DURATION is mandatory, so
+    // without the count `timeout 5s sleep 5` would read `5s` as the command.
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"], 1),
+    // `stdbuf -oL cmd` (attached) and `stdbuf -o L cmd` (detached).
+    ("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"], 0),
+];
+
+/// Skip a wrapper's own options — and the values they consume — so the wrapped command is left at
+/// the front of `words`.
+fn skip_prefix_arguments<'a, I: Iterator<Item = &'a str>>(
+    wrapper: &str,
+    words: &mut std::iter::Peekable<I>,
+) {
+    let Some((_, value_flags, positionals)) = SHELL_PREFIX_ARGUMENTS
+        .iter()
+        .find(|(name, _, _)| *name == wrapper)
+    else {
+        return;
+    };
+    while let Some(word) = words.peek().copied() {
+        if !word.starts_with('-') {
+            break;
+        }
+        let takes_value = value_flags.contains(&word);
+        words.next();
+        if takes_value {
+            // The value may legitimately be any word, including one that starts with `-`.
+            words.next();
+        }
+    }
+    for _ in 0..*positionals {
+        words.next();
+    }
+}
 
 /// Commands whose whole job is to **read**. A segment that starts with one of these, carries no
 /// write marker, and is not given a write sub-command is recorded as a read.
@@ -9295,7 +9355,12 @@ fn segment_changes_state(segment: &str) -> bool {
     // Drop leading wrappers and `VAR=value` assignments to find the real command word.
     let mut words = words.into_iter().peekable();
     while let Some(word) = words.peek() {
-        if SHELL_PREFIXES.contains(word) || (word.contains('=') && !word.starts_with('-')) {
+        if SHELL_PREFIXES.contains(word) {
+            let wrapper = *word;
+            words.next();
+            // A launch-only wrapper's own options sit between it and the command it launches.
+            skip_prefix_arguments(wrapper, &mut words);
+        } else if word.contains('=') && !word.starts_with('-') {
             words.next();
         } else {
             break;
@@ -24852,6 +24917,136 @@ mod tests {
             assert!(
                 shell_changes_state(command),
                 "a state-changing command was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    // --- #661: launch-only wrappers classify by the command they launch -------------------------
+    //
+    // `setsid`, `nice`, `ionice`, `timeout` and `stdbuf` sat outside `SHELL_PREFIXES`, so a
+    // wrapped command fell through every arm to the unknown-command default and was recorded as a
+    // WRITE. Measured on six Terminal-Bench runs: `sleep 311` with `run_in_background:true` was a
+    // read, while `setsid nohup sleep 312` was a write — two functionally identical sleepers on
+    // opposite sides of the `acted` guard, decided by nothing but how they were launched.
+    //
+    // One test per wrapper: the wrapped command must decide the answer in BOTH directions. The
+    // write arm is not decoration — a fix that strips the wrapper and then forgets what it wrapped
+    // would make everything a read, which is the expensive direction (a stale citation passing).
+
+    #[test]
+    fn setsid_wrapped_command_decides_the_classification() {
+        // The #661 reproduction, with the `&` and the `2>&1` left off: those are a SEPARATE
+        // documented defect (`descriptor_dups_are_mistaken_for_writes_today_defect`), still open,
+        // and this MR does not claim to fix it.
+        for command in [
+            "setsid sleep 300",
+            "setsid nohup sleep 312",
+            "setsid -f sleep 300",
+            "setsid -w nohup sleep 300",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a wrapped read was classified as a write: {command:?}"
+            );
+        }
+        for command in ["setsid rm -rf target", "setsid nohup cp a b"] {
+            assert!(
+                shell_changes_state(command),
+                "a wrapped write was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nice_wrapped_command_decides_the_classification() {
+        // `nice` is the argument-consuming case: a bare wrapper strip leaves `-n` or `10` as the
+        // command word, which is unknown and therefore a write.
+        for command in [
+            "nice sleep 300",
+            "nice -n 10 sleep 300",
+            "nice --adjustment=10 sleep 300",
+            "nice -10 sleep 300",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a wrapped read was classified as a write: {command:?}"
+            );
+        }
+        for command in ["nice rm -rf target", "nice -n 10 rm -rf target"] {
+            assert!(
+                shell_changes_state(command),
+                "a wrapped write was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ionice_wrapped_command_decides_the_classification() {
+        // Both spellings: `-c 3` consumes its value, `-c3` is attached and consumes nothing.
+        for command in [
+            "ionice sleep 300",
+            "ionice -c 3 sleep 300",
+            "ionice -c3 -n7 sleep 300",
+            "ionice --class 2 --classdata 7 sleep 300",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a wrapped read was classified as a write: {command:?}"
+            );
+        }
+        for command in ["ionice rm -rf target", "ionice -c 3 rm -rf target"] {
+            assert!(
+                shell_changes_state(command),
+                "a wrapped write was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_wrapped_command_decides_the_classification() {
+        // `timeout` is the positional case: the DURATION is mandatory and takes no flag, so
+        // without the count `timeout 5s sleep 300` reads `5s` as the command word.
+        for command in [
+            "timeout 5s sleep 300",
+            "timeout -s KILL 5s sleep 300",
+            "timeout -k 1s 5s sleep 300",
+            "timeout --signal TERM 5s sleep 300",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a wrapped read was classified as a write: {command:?}"
+            );
+        }
+        for command in [
+            "timeout 5s rm -rf target",
+            "timeout 5s cargo fmt",
+            "timeout 5s git commit -m wip",
+        ] {
+            assert!(
+                shell_changes_state(command),
+                "a wrapped write was classified as a read: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdbuf_wrapped_command_decides_the_classification() {
+        // `stdbuf -oL` takes the value attached, `stdbuf -o L` detached — both are common.
+        for command in [
+            "stdbuf -oL sleep 300",
+            "stdbuf -o L sleep 300",
+            "stdbuf -e L -o L sleep 300",
+            "stdbuf --output L sleep 300",
+        ] {
+            assert!(
+                !shell_changes_state(command),
+                "a wrapped read was classified as a write: {command:?}"
+            );
+        }
+        for command in ["stdbuf -oL rm -rf target", "stdbuf -o L cp a b"] {
+            assert!(
+                shell_changes_state(command),
+                "a wrapped write was classified as a read: {command:?}"
             );
         }
     }
