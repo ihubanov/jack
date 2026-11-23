@@ -73,7 +73,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -148,6 +148,80 @@ pub trait Pace: Sync {
 
     /// Wait approximately `ms` milliseconds.
     fn wait(&self, ms: u64);
+
+    /// Wait out one cadence, and report whether the subtask finished before the cadence did.
+    ///
+    /// This is separate from [`Self::wait`] for the one reason #666 measured: a worker that has
+    /// finished its subtask must not keep the row open for the rest of a cadence. A bare `wait`
+    /// meant the heartbeat loop slept a whole [`DEFAULT_HEARTBEAT_MS`] after the executor had
+    /// already returned, so every graph subtask cost up to 15 s of dead time and a turn running
+    /// several subtasks paid it once each.
+    ///
+    /// The default is the honest one for a clock that cannot be interrupted: look at `finished`
+    /// first, then pay the wait in full. A virtual clock inherits exactly that, so its cadence
+    /// arithmetic and its wait count still describe one beat per call and the lease tests keep
+    /// their meaning without being rewritten around the new seam. [`RealTime`] overrides it with a
+    /// wait that returns the moment the executor finishes.
+    fn wait_for(&self, ms: u64, finished: &Finished) -> bool {
+        if finished.is_done() {
+            return true;
+        }
+        self.wait(ms);
+        finished.is_done()
+    }
+}
+
+/// The one piece of state the executor and the heartbeat share: whether the subtask has finished.
+///
+/// A condvar rather than a flag the heartbeat polls (#666). The heartbeat asks exactly one question
+/// of this value — may I stop sleeping early — and a condvar answers it the instant the executor
+/// marks the work done, instead of on the next tick of a poll interval. It also keeps the module's
+/// contract intact: the mutex is taken to read or set one `bool` and is never held across the work.
+pub struct Finished {
+    done: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl Finished {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            woke: Condvar::new(),
+        }
+    }
+
+    /// Mark the subtask finished and wake any heartbeat waiting on it. Idempotent.
+    ///
+    /// Called from a drop guard, so it runs on the panic path too; marking twice would only wake
+    /// the same waiter for a second look at a value that has not changed.
+    fn mark(&self) {
+        *self.done.lock().expect("finished lock") = true;
+        self.woke.notify_all();
+    }
+
+    /// Whether the subtask has finished.
+    ///
+    /// Public because [`Pace::wait_for`] is: a clock implemented outside this crate receives a
+    /// `&Finished` and must be able to ask it something, or the trait could not be implemented at
+    /// all outside `jack-graph`.
+    pub fn is_done(&self) -> bool {
+        *self.done.lock().expect("finished lock")
+    }
+
+    /// Sleep up to `timeout`, returning `true` early if the subtask finishes meanwhile.
+    ///
+    /// `wait_timeout_while` is the whole point: it cannot miss the wake-up, because the predicate
+    /// is re-checked against the locked value both before sleeping and after waking. A bare
+    /// `notify` racing ahead of the wait would leave this thread asleep for the full cadence, which
+    /// is the #666 defect in miniature.
+    pub fn wait_until(&self, timeout: Duration) -> bool {
+        let guard = self.done.lock().expect("finished lock");
+        // Bound in its own statement so the chain below is one link long: rustfmt has no decision
+        // to make about it, and the line stays well inside the width on its own.
+        let waited = self.woke.wait_timeout_while(guard, timeout, |done| !*done);
+        let (guard, _) = waited.expect("finished lock");
+        *guard
+    }
 }
 
 /// The real clock, for a real session.
@@ -163,6 +237,14 @@ impl Pace for RealTime {
 
     fn wait(&self, ms: u64) {
         thread::sleep(Duration::from_millis(ms));
+    }
+
+    /// Sleep the cadence, waking the moment the subtask finishes.
+    ///
+    /// This is the #666 fix in one line: the worker that returns in milliseconds no longer makes
+    /// the pool wait out the remaining fourteen seconds of a cadence it has no use for.
+    fn wait_for(&self, ms: u64, finished: &Finished) -> bool {
+        finished.wait_until(Duration::from_millis(ms))
     }
 }
 
@@ -663,37 +745,49 @@ fn work<F>(
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
-    // Not a mutex: the executor writes it once and the heartbeat only reads it, so a release store
-    // with an acquire load is the whole contract.
-    let done = AtomicBool::new(false);
+    // The executor sets it once, on the way out, and the heartbeat only reads it — so the lock is
+    // never held across the work, and the condvar carries the one wake a cadence can be spared.
+    let finished = Finished::new();
     let result: Mutex<Option<Result<Spent, Failure>>> = Mutex::new(None);
     // Set when a heartbeat is refused, which means the sweep already gave the row away.
     let lost = AtomicBool::new(false);
 
     thread::scope(|scope| -> Result<(), PoolError> {
         scope.spawn(|| {
-            // `done` must be set even when the work PANICS. Without this, a panicking executor
-            // leaves the heartbeat loop below waiting for a thread that has already died: `done`
-            // is never stored, `pace.wait` keeps returning, and the pool hangs instead of
-            // unwinding. The guard runs on the panic path too, so the loop always terminates;
-            // `thread::scope` then re-raises the panic once the loop has broken.
-            struct MarkDoneOnDrop<'a>(&'a AtomicBool);
+            // The signal must be set even when the work PANICS. Without this, a panicking
+            // executor leaves the heartbeat loop below waiting for a thread that has already died:
+            // the signal is never marked, every cadence finds the work unfinished, and the pool
+            // hangs instead of unwinding. The guard runs on the panic path too, so the loop always
+            // terminates; `thread::scope` then re-raises the panic once the loop has broken.
+            struct MarkDoneOnDrop<'a>(&'a Finished);
             impl Drop for MarkDoneOnDrop<'_> {
                 fn drop(&mut self) {
-                    self.0.store(true, Ordering::Release);
+                    self.0.mark();
                 }
             }
-            let _done = MarkDoneOnDrop(&done);
+            let _finished = MarkDoneOnDrop(&finished);
             let outcome = execute(id);
             *result.lock().expect("result lock") = Some(outcome);
         });
 
         // Wait one cadence before the first heartbeat: the claim was just written, so the lease is
-        // brand new, and renewing immediately would only spend store writes. If the work finishes
-        // before the first cadence it never beats at all.
+        // brand new, and renewing immediately would only spend store writes.
+        //
+        // #666: the wait is abandoned as soon as the subtask finishes, and the pre-check below
+        // catches a subtask that finished before the loop was even reached. Before this, a worker
+        // that returned in milliseconds still slept a full cadence before noticing, and each such
+        // subtask added up to 15 s of dead time to the turn that dispatched it.
         loop {
-            pace.wait(heartbeat_ms);
-            if done.load(Ordering::Acquire) {
+            // Pre-check: a settled executor has nothing to renew, so do not start a cadence at
+            // all. This is what makes a subtask that returns in milliseconds cost nothing — it
+            // would otherwise pay a whole cadence just to discover it was already done.
+            if finished.is_done() {
+                break;
+            }
+            // The wait itself also returns early, so a subtask that finishes mid-cadence stops
+            // costing the rest of it. Either way a settled executor must not beat: that write
+            // would renew a row about to be retired.
+            if pace.wait_for(heartbeat_ms, &finished) {
                 break;
             }
             match claims.heartbeat(id, &lease.token, pace.now_ms(), lease_ms) {
@@ -1321,6 +1415,291 @@ mod tests {
 
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(panicked) => assert!(panicked, "the executor's panic must propagate out of run"),
+            Err(_) => panic!("the pool hung waiting on a dead executor instead of unwinding"),
+        }
+    }
+
+    /// The pre-check half of #666: a subtask that has already finished pays NO cadence.
+    ///
+    /// This is the deterministic measure of the defect. Before the pre-check the loop slept first
+    /// and looked afterwards, so a subtask that returned in milliseconds still paid a whole
+    /// cadence — the dead time #666 measured, paid once per graph subtask and so once per subtask
+    /// in a turn that dispatched several.
+    #[test]
+    fn a_settled_subtask_pays_no_cadence_at_all() {
+        let clock = VirtualClock::new(1_000);
+        let finished = Finished::new();
+        finished.mark();
+        assert!(finished.is_done(), "a marked subtask reads as done");
+
+        assert!(
+            clock.wait_for(DEFAULT_HEARTBEAT_MS, &finished),
+            "a settled subtask is done before the wait even begins"
+        );
+        assert_eq!(clock.waits(), 0, "a settled subtask must not pay a cadence");
+        assert_eq!(
+            clock.now_ms(),
+            1_000,
+            "and must not advance the clock that renewal is judged on"
+        );
+    }
+
+    /// The other side of the same contract: an unfinished subtask pays exactly one cadence per
+    /// call.
+    ///
+    /// The count is what keeps every existing lease test honest. A virtual clock inherits the
+    /// uninterruptible default, so one loop pass is still one beat and the expiry arithmetic those
+    /// tests assert on is unchanged by the new seam.
+    #[test]
+    fn an_unfinished_subtask_pays_one_cadence_per_call() {
+        let clock = VirtualClock::new(1_000);
+        let finished = Finished::new();
+
+        assert!(
+            !clock.wait_for(DEFAULT_HEARTBEAT_MS, &finished),
+            "an unfinished subtask did not finish inside the cadence"
+        );
+        assert_eq!(clock.waits(), 1, "one call is exactly one cadence");
+        assert_eq!(clock.now_ms(), 1_000 + DEFAULT_HEARTBEAT_MS);
+    }
+
+    /// A settled subtask answers its waiter at once, and one that settles while the waiter is
+    /// already inside the wait wakes it early rather than at the end of the cadence.
+    ///
+    /// The zero timeout pins the predicate's short-circuit deterministically. The long timeout is
+    /// deliberately far larger than the bound asserted on it, so a condvar that never notified
+    /// shows up as a RED test after a bounded wait instead of a hung suite.
+    #[test]
+    fn a_marked_subtask_never_waits_out_the_cadence() {
+        let settled = Finished::new();
+        settled.mark();
+        assert!(
+            settled.wait_until(Duration::ZERO),
+            "an already-marked subtask answers before sleeping"
+        );
+
+        let waiters = Finished::new();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| waiters.wait_until(Duration::from_secs(30)));
+            // Let the waiter enter the wait so this exercises the wake path. If it has not entered
+            // yet the predicate still answers true, so the verdict is the same either way and the
+            // test is not a race.
+            thread::sleep(Duration::from_millis(50));
+            waiters.mark();
+            let woke = handle.join().expect("the waiter must not panic");
+            assert!(woke, "a marked subtask reports done to its waiter");
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the waiter must be woken early, not left to the full cadence: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #666's headline case through the real entry point: a run of rows that finish at once must
+    /// not cost a cadence each.
+    ///
+    /// A real clock rather than a virtual one, because the defect lives in WALL time: the old loop
+    /// slept a whole cadence before it looked at `done`, and a virtual clock would only record that
+    /// sleep as a number to be asserted against — it would not prove the run actually returns. The
+    /// cadence is seconds rather than the 15 s default so a regression fails the bound instead of
+    /// stalling the suite, and each executor takes a moment before it returns so the heartbeat
+    /// thread is genuinely inside its wait when the work settles.
+    ///
+    /// Two rows, deliberately: the cost was paid once per claimed subtask, so a one-row test would
+    /// catch it only at the margin while a two-row run exposes the per-row repetition. Without the
+    /// pre-check and the wakeable wait this takes one cadence per row (about 6 s here); with them
+    /// it takes the two moments the executors spend, well under a second.
+    #[test]
+    fn rows_that_finish_at_once_do_not_pay_a_cadence_each() {
+        const CADENCE_MS: u64 = 3_000;
+        let dir = scratch("fast-rows");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["quick", "quicker"]);
+
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            // A lease comfortably longer than the cadence, so no heartbeat is ever refused: the
+            // run must finish because the work is done, never because a lease lapsed.
+            .with_lease(CADENCE_MS * 2, CADENCE_MS);
+
+        let started = Instant::now();
+        let report = pool
+            .run(&["quick".to_string(), "quicker".to_string()], |_id| {
+                // Long enough that the heartbeat thread reaches its wait before the mark, which is
+                // the case worth testing; short enough that two of them are still far below one
+                // cadence, so a run that sleeps first cannot hide inside the bound.
+                thread::sleep(Duration::from_millis(100));
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+        let elapsed = started.elapsed();
+
+        assert_eq!(report.claimed, 2, "both rows ran");
+        assert_eq!(report.done, 2, "both rows finished");
+        assert_eq!(report.lost, 0, "no lease lapsed, so nothing was discarded");
+        assert!(
+            elapsed < Duration::from_millis(CADENCE_MS),
+            "a run of finished rows must return in well under one cadence, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "two 100 ms executors must not cost a second of pacing, took {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #666's other side, and the anti-papering check: a subtask that really outlives its lease
+    /// still beats every cadence, and the store's expiry really moves.
+    ///
+    /// A "fix" that ended the heartbeat early, or that quietly lengthened the lease so no renewal
+    /// was needed, would satisfy the fast case above while destroying the liveness signal this
+    /// loop exists for. So this pins both halves at once: the executor runs past the ORIGINAL
+    /// expiry, the store clock has really advanced beyond it, and the run still reports the row
+    /// `Done` — a heartbeat that stopped would have left it `Lost`.
+    #[test]
+    fn a_long_subtask_keeps_beating_past_its_original_expiry() {
+        const START_MS: u64 = 1_000;
+        const LEASE_MS: u64 = 4_000;
+        const HEARTBEAT_MS: u64 = 1_000;
+        // More cadences than the lease spans, so the run cannot finish before the first expiry
+        // would have arrived without a renewal.
+        const BEATS: u64 = 6;
+
+        let dir = scratch("beats");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["slow"]);
+
+        let clock = Arc::new(VirtualClock::new(START_MS));
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_lease(LEASE_MS, HEARTBEAT_MS)
+            .with_pace(clock.as_ref());
+
+        let watch = Arc::clone(&clock);
+        let store = claims.clone();
+        let report = pool
+            .run(&["slow".to_string()], move |_id| {
+                // Bounded on wall clock as well as on the cadence count: the count only moves while
+                // the heartbeat loop is running, so a heartbeat that stopped would otherwise spin
+                // here for ever instead of failing. A broken lease must be a red test, not a hang.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watch.waits() < BEATS && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                // Read the store while the row is still held: this is what the renewal actually
+                // did, not what the loop intended to do.
+                assert!(
+                    store.holder("slow").expect("read the claim").is_some(),
+                    "the row must still be held at the end of the work"
+                );
+                assert!(
+                    watch.now_ms() > START_MS + LEASE_MS,
+                    "the work must outlive the original expiry to prove anything: reached {}",
+                    watch.now_ms()
+                );
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 1);
+        assert_eq!(
+            report.done, 1,
+            "the row finished, so its lease was renewed while it ran"
+        );
+        assert_eq!(
+            report.lost, 0,
+            "a lease heartbeated past its original expiry is never swept"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A worker that DIES mid-work leaves its claim behind, and that claim still expires.
+    ///
+    /// The third contract the issue names, and the one a wakeable wait could most easily break: if
+    /// the wait ended for a reason other than the work finishing, a dead worker's row might be
+    /// released early — or never — and either way the other workers would disagree with the store
+    /// about who may run it. So the executor here panics, and the pool unwinds without releasing
+    /// anything; the row is still held afterwards, the sweep leaves it alone before its expiry, and
+    /// reclaims it exactly at that instant, where a resumed run can take it.
+    ///
+    /// Run on its own thread and reported over a channel, so a pool that hung on the dead executor
+    /// is a RED test after a bounded wait rather than a stuck suite (the same reason the panic test
+    /// above is shaped this way).
+    #[test]
+    fn a_claim_held_by_a_dead_worker_still_expires() {
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let dir = std::env::temp_dir().join(format!(
+                "jack-workers-dead-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let claims = Claims::new(dir.join("claims"));
+            let journal = Journal::new(dir.join("graph.jsonl"));
+            seed(&journal, &["dead"]);
+
+            let clock = VirtualClock::new(1_000);
+            let pool = Pool::new(&claims, &journal)
+                .with_workers(1)
+                .with_lease(DEFAULT_LEASE_MS, DEFAULT_HEARTBEAT_MS)
+                .with_pace(&clock);
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Only the unwind is asked about; a hang is caught by the timeout below.
+                let _ = pool.run(&["dead".to_string()], |_id| panic!("the worker died"));
+            }))
+            .is_err();
+
+            // The pool unwound without releasing, so the row is still held. Its expiry is read
+            // from the store rather than predicted, because the heartbeat may have renewed it
+            // between the claim and the panic.
+            let stranded = claims
+                .holder("dead")
+                .expect("read the claim")
+                .expect("a dead worker must leave its claim behind, not vanish it");
+            let expires_at = stranded.expires_at_ms;
+            let reclaimed_before = claims
+                .sweep(expires_at - 1)
+                .expect("a sweep before the expiry");
+            let reclaimed_at = claims.sweep(expires_at).expect("a sweep at the expiry");
+            let reclaimable = claims.claim("dead", expires_at, DEFAULT_LEASE_MS).is_ok();
+
+            tx.send((
+                panicked,
+                reclaimed_before,
+                reclaimed_at,
+                reclaimable,
+                expires_at,
+            ))
+            .expect("report the outcome");
+            std::fs::remove_dir_all(&dir).ok();
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok((panicked, before, at, reclaimable, expires_at)) => {
+                assert!(panicked, "the executor's panic must propagate out of run");
+                assert!(
+                    before.is_empty(),
+                    "a dead worker's claim must survive a sweep before its expiry: got {before:?}"
+                );
+                assert_eq!(
+                    at,
+                    vec!["dead".to_string()],
+                    "the claim must be reclaimed at its expiry {expires_at}"
+                );
+                assert!(
+                    reclaimable,
+                    "a reclaimed row must be claimable by a resumed run"
+                );
+            }
             Err(_) => panic!("the pool hung waiting on a dead executor instead of unwinding"),
         }
     }
