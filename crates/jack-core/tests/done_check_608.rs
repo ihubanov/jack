@@ -216,6 +216,8 @@ fn done_check_settings() -> VerificationSettings {
         done_check: true,
         // #647: the shipped refusal budget, so these rows keep their one-correction shape.
         max_refusals: DEFAULT_MAX_REFUSALS,
+        // #661 (B): off, so these rows measure #608's acceptance surface, not the relay fix.
+        stop_gate_relay: false,
     }
 }
 

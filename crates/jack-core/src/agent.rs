@@ -2114,11 +2114,24 @@ pub struct StopGateTally {
     evaluations: u32,
     refusals: u32,
     verdicts: Vec<StopGateRecord>,
+    /// **#661 (B, item 4): whole-session totals.** `evaluations`/`refusals` above are the window of
+    /// ONE prompt, because [`Self::reset`] clears them at each run's start. A background-hold trial
+    /// is several prompts in one process (the opening ask, then the relay turn), so a frame carrying
+    /// only the last prompt's numbers reported a run that had been refused twice as a run that was
+    /// refused never. These two are the same counters with the window removed: `reset` does not
+    /// touch them, so they answer "what did the gate do in this process" beside the per-prompt block
+    /// rather than instead of it.
+    run_evaluations: u32,
+    run_refusals: u32,
 }
 
 impl StopGateTally {
     /// Clear the tally for a new run. The counters live on the `Agent`, which outlives a run (the
     /// interactive driver reuses it), so the run's start is where its window begins.
+    ///
+    /// Deliberately does NOT clear `run_evaluations`/`run_refusals` (#661 B): those are the
+    /// whole-session totals, and clearing them here is exactly the defect item 4 removes — the last
+    /// prompt would erase what the earlier ones did.
     pub fn reset(&mut self) {
         self.evaluations = 0;
         self.refusals = 0;
@@ -2148,8 +2161,12 @@ impl StopGateTally {
 
     /// The gate looked at a turn. Called once per real evaluation, so `evaluations()` counts turns
     /// the gate examined rather than decisions it emitted.
+    ///
+    /// Advances BOTH counters (#661 B item 4): the per-prompt window and the whole-session total, at
+    /// the one point an evaluation actually happens, so the two can never disagree about it.
     pub fn count_evaluation(&mut self) {
         self.evaluations = self.evaluations.saturating_add(1);
+        self.run_evaluations = self.run_evaluations.saturating_add(1);
     }
 
     /// One refusal was **handed back** to the model — the number no frame carried before.
@@ -2157,8 +2174,11 @@ impl StopGateTally {
     /// Counted at the hand-back rather than derived from the verdicts: the loop hands back both the
     /// judge's refusals and the execution-evidence ones, under separate budgets, and this is the
     /// count of what the model was actually told.
+    ///
+    /// Advances the whole-session total too, for the reason [`Self::count_evaluation`] gives.
     pub fn count_refusal(&mut self) {
         self.refusals = self.refusals.saturating_add(1);
+        self.run_refusals = self.run_refusals.saturating_add(1);
     }
 
     /// How many times the gate evaluated a turn.
@@ -2171,6 +2191,20 @@ impl StopGateTally {
     #[must_use]
     pub fn refusals(&self) -> u32 {
         self.refusals
+    }
+
+    /// **#661 (B, item 4):** every evaluation this PROCESS made, across all prompts. The per-prompt
+    /// `evaluations()` above is what [`Self::reset`] windows; this one is never cleared, so a
+    /// multi-prompt trial (a background hold, then its relay turn) can be read as a whole.
+    #[must_use]
+    pub fn run_evaluations(&self) -> u32 {
+        self.run_evaluations
+    }
+
+    /// **#661 (B, item 4):** every refusal this process handed back, across all prompts.
+    #[must_use]
+    pub fn run_refusals(&self) -> u32 {
+        self.run_refusals
     }
 
     /// The evaluations, in order.
@@ -5210,6 +5244,20 @@ impl Agent {
                     // where the model is told, so the number is what happened and not a guess
                     // derived from the verdicts.
                     self.stop_gate.lock_ok().count_refusal();
+                    // #661 (B): the code refusal writes its own line, like the judge arm's below.
+                    // Before this, a refusal the code found left no `stop-gate-refusal` trace at
+                    // all: this arm counted it and handed it back, so the debug log could show a
+                    // refusal with no line naming the axis or the reason. `budget=capped` names the
+                    // separate counter this arm draws on
+                    // (`EXECUTION_EVIDENCE_MAX_REJECTIONS`), so a reader can tell a code refusal
+                    // from a judge one from the trace alone.
+                    jack_provider::debug::log(&format!(
+                        "stop-gate-refusal: axis={} rejection={} of={} budget=capped reason={}",
+                        decision.axis,
+                        evidence.rejections(),
+                        crate::verify::EXECUTION_EVIDENCE_MAX_REJECTIONS,
+                        decision.reason
+                    ));
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
@@ -8267,7 +8315,19 @@ impl Agent {
             // SURFACE can be compared too — the run proved a real, fresh, admissible thing, but on
             // a host or principal the task never named, or it rewrote history and never showed the
             // result still resolves. Still one verdict per criterion, still this one place.
-            let unverified = crate::verify::prove_goal_in(criteria, &task, used);
+            //
+            // #661 (B): with `stop_gate_relay` armed, the turn's own reply is handed in too, so a
+            // criterion about the reply's WORDING ("the final answer is the single word done") is
+            // checked against that text instead of being refused for citing no call. No tool call
+            // can ever show such a criterion, so the pre-switch path refused it every turn by
+            // construction. The switch OFF keeps the exact call below (`prove_goal_in`), which is
+            // the shipped verdict byte for byte.
+            let unverified = if settings.stop_gate_relay {
+                let reply = self.last_assistant_text(messages);
+                crate::verify::prove_goal_in_against_reply(criteria, &task, used, &reply)
+            } else {
+                crate::verify::prove_goal_in(criteria, &task, used)
+            };
             if !unverified.is_empty() {
                 // Not a probability: the criterion is the request's own, and the call it cites is
                 // absent, failed or older than the last write, or the evidence it rests on cannot
@@ -8369,7 +8429,17 @@ impl Agent {
             .find(|text| !text.trim().is_empty())
             .unwrap_or_default();
         let final_message = self.last_assistant_text(messages);
-        let context = crate::verify::context(&request, &final_message, used);
+        // #661 (B): a relay turn's "request" is the harness's relay instruction, not the task. Judged
+        // against that alone, the model is asked whether it did the relay rather than whether it did
+        // the job — which is how a run that ran its one command and answered done was refused.
+        // With the switch armed the judge is given the run's OPENING task statement too, so the two
+        // are visible side by side and the axes are answered about the task. The switch OFF keeps
+        // the exact call below, whose context is byte-identical to the shipped one.
+        let context = if settings.stop_gate_relay {
+            crate::verify::context_with_task(&request, &task.text, &final_message, used)
+        } else {
+            crate::verify::context(&request, &final_message, used)
+        };
 
         // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
         let proposed = std::thread::scope(|scope| {
@@ -18016,6 +18086,8 @@ mod tests {
                     pregate_tools: Vec::new(),
                     done_check: false,
                     max_refusals: crate::verify::DEFAULT_MAX_REFUSALS,
+                    // #661 (B): the relay switch stays off, so this row measures the shipped path.
+                    stop_gate_relay: false,
                 },
                 ..Default::default()
             },

@@ -159,6 +159,24 @@ pub struct VerificationSettings {
     /// Never zero in effect: a value of zero is treated as one, so every run is at least offered
     /// its single correction turn.
     pub max_refusals: u32,
+    /// **#661 (B): the stop-gate relay fix.** `JACK_VERIFY_STOP_GATE_RELAY`, **OFF by default**.
+    ///
+    /// One switch for two changes that only make sense together, because both are the same defect:
+    /// the gate judges the wrong text. With it on:
+    ///
+    /// 1. a criterion whose subject is **the reply's own form** — `The final answer is the single
+    ///    word done`, the concrete one from the runs — is checked against the reply text instead of
+    ///    being demanded as tool evidence, which no reply-shaped criterion can ever supply. See
+    ///    [`is_reply_form`] for exactly what is matched; and
+    /// 2. the judge's `request` is the run's **task statement** (its first non-meta user request)
+    ///    plus the current request, rather than the most recent user turn alone — so a background
+    ///    hold that releases into a relay instruction no longer re-judges a finished task against
+    ///    the relay text.
+    ///
+    /// **Off (the default) is byte-identical to the pre-#661 behaviour**: the same criteria, the
+    /// same judge payload, the same verdict. That is a test, not a claim — see
+    /// `stop_gate_relay_off_is_byte_identical`.
+    pub stop_gate_relay: bool,
 }
 
 impl Default for VerificationSettings {
@@ -172,6 +190,7 @@ impl Default for VerificationSettings {
             pregate_tools: Vec::new(),
             done_check: false,
             max_refusals: DEFAULT_MAX_REFUSALS,
+            stop_gate_relay: false,
         }
     }
 }
@@ -200,6 +219,11 @@ impl VerificationSettings {
     /// The done-check is the one switch whose **unset** value is OFF (#600): it changes what "done"
     /// means, so it stays opt-in until it wins its A/B. An explicit truthy value enables it for the
     /// benchmark cell; a falsy one leaves it off.
+    ///
+    /// **`JACK_VERIFY_STOP_GATE_RELAY` (#661 B)** follows the done-check's rule rather than the
+    /// gate's: unset is OFF, and only an explicit truthy spelling turns it on. It is a stacked
+    /// change awaiting its A/B, so the A/B is what can make it a default — an install policy that
+    /// switched it on would run the comparison against itself.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_get(|key| std::env::var(key).ok())
@@ -226,6 +250,11 @@ impl VerificationSettings {
         }
         if let Some(done) = get("JACK_VERIFY_DONE_CHECK") {
             settings.done_check = truthy(&done);
+        }
+        // #661 (B): the relay fix. Unset is OFF — only an explicit truthy spelling arms it, so the
+        // A/B can flip one variable and be sure the other path was the shipped one.
+        if let Some(relay) = get("JACK_VERIFY_STOP_GATE_RELAY") {
+            settings.stop_gate_relay = truthy(&relay);
         }
         // #647: the refusal budget. Unset keeps the shipped default (one correction turn); an
         // unparsable value is ignored rather than reset to something surprising, and zero is
@@ -1170,6 +1199,23 @@ pub enum Unverified {
         /// The specific surface difference.
         detail: String,
     },
+    /// **#661 (B)**: the criterion is about the **reply's own form** (`The final answer is the
+    /// single word done`) and the reply does not meet it. Emitted only with
+    /// [`VerificationSettings::stop_gate_relay`] on.
+    ///
+    /// Such a criterion can never be met by tool evidence — it is a claim about text the model
+    /// writes, not about anything a tool produced — so without this arm it was refused *every turn
+    /// by construction* with `no tool call was cited to show it`, no matter what the model did.
+    /// This variant is the honest refusal in its place: the reply really is the wrong shape, and
+    /// the model fixes it by writing differently rather than by making another call.
+    ///
+    /// It carries no `id` because it cites none: the "evidence" is the reply text itself.
+    ReplyForm {
+        /// The criterion's own wording.
+        text: String,
+        /// What the reply would have to look like, in the criterion's own terms.
+        detail: String,
+    },
 }
 
 impl Unverified {
@@ -1182,7 +1228,8 @@ impl Unverified {
             | Self::Failed { text, .. }
             | Self::Stale { text, .. }
             | Self::NotEvidence { text, .. }
-            | Self::AcceptanceGap { text, .. } => text,
+            | Self::AcceptanceGap { text, .. }
+            | Self::ReplyForm { text, .. } => text,
         }
     }
 
@@ -1190,7 +1237,8 @@ impl Unverified {
     #[must_use]
     pub fn id(&self) -> Option<usize> {
         match self {
-            Self::NoEvidence { .. } => None,
+            // A reply-form criterion cites no call: its evidence is the reply text, which has no id.
+            Self::NoEvidence { .. } | Self::ReplyForm { .. } => None,
             Self::Missing { id, .. }
             | Self::Failed { id, .. }
             | Self::Stale { id, .. }
@@ -1212,7 +1260,9 @@ impl Unverified {
             Self::Stale { id, .. } => {
                 format!("the cited call #{id} ran before the run's last change")
             }
-            Self::NotEvidence { detail, .. } | Self::AcceptanceGap { detail, .. } => detail.clone(),
+            Self::NotEvidence { detail, .. }
+            | Self::AcceptanceGap { detail, .. }
+            | Self::ReplyForm { detail, .. } => detail.clone(),
         }
     }
 }
@@ -1669,6 +1719,28 @@ pub fn unproved_goal(task: &TaskStatement, calls: &[ToolCall]) -> Option<String>
 /// after the first read as [`Unverified::Missing`].
 #[must_use]
 pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
+    check_citations_inner(criteria, calls, None)
+}
+
+/// **#661 (B)** [`check_citations`] with the **reply text** in hand, so a criterion whose subject
+/// is the reply's own form is judged against that text instead of being demanded as tool evidence.
+///
+/// Only reachable with [`VerificationSettings::stop_gate_relay`] on; the off path calls
+/// [`check_citations`] and gets today's verdict byte for byte.
+#[must_use]
+pub fn check_citations_against_reply(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    check_citations_inner(criteria, calls, Some(reply))
+}
+
+fn check_citations_inner(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: Option<&str>,
+) -> Vec<Unverified> {
     // The boundary, computed once: the id of the run's last state-changing call. `rposition` finds
     // it in the slice, and the call's own stamped id is the boundary — so a caller that hands in a
     // suffix window still gets the right answer.
@@ -1678,6 +1750,20 @@ pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec
         .map(|pos| calls[pos].id);
     let mut unverified = Vec::new();
     for criterion in criteria {
+        // #661 (B): a criterion whose subject is the reply's own FORM is judged against the reply
+        // text, never demanded as tool evidence. Only reachable when the caller passed the reply
+        // in, which only the `stop_gate_relay` path does.
+        if let Some(reply) = reply {
+            if is_reply_form(&criterion.text) {
+                if let Some(detail) = reply_form_gap(&criterion.text, reply) {
+                    unverified.push(Unverified::ReplyForm {
+                        text: criterion.text.clone(),
+                        detail,
+                    });
+                }
+                continue;
+            }
+        }
         let Some(id) = criterion.evidence else {
             unverified.push(Unverified::NoEvidence {
                 text: criterion.text.clone(),
@@ -1709,6 +1795,152 @@ pub fn check_citations(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec
 /// The number of unverified criteria the steer renders before it summarizes the rest.
 pub const UNVERIFIED_SHOWN: usize = 4;
 
+// --- #661 (B): a criterion about the REPLY's own form ----------------------------------------
+//
+// The runs' concrete case: the deriver emitted `The final answer is the single word done` as an
+// acceptance criterion. That is a claim about text the MODEL writes; no tool call can ever show it.
+// `check_citations` refused it every turn by construction with "no tool call was cited to show it",
+// which is not a fact about the task — it is the gate asking evidence for something evidence cannot
+// supply. The fix is not to drop the criterion (it is a real acceptance condition) but to check it
+// against the one artifact that can show it: the reply.
+
+/// The words that make a criterion's SUBJECT the reply itself rather than the workspace.
+///
+/// Matched case-insensitively as whole-ish phrases inside the criterion's own text. Kept narrow on
+/// purpose: this decides whether evidence is asked for at all.
+const REPLY_SUBJECTS: &[&str] = &[
+    "final answer",
+    "final message",
+    "final response",
+    "final reply",
+    "the answer",
+    "the reply",
+    "the response",
+    "reply text",
+    "response text",
+    "output text",
+];
+
+/// The words that make a criterion constrain the reply's **form** (its wording, length or exact
+/// characters) rather than its content.
+const REPLY_FORMS: &[&str] = &[
+    "single word",
+    "one word",
+    "exactly the word",
+    "the word ",
+    "verbatim",
+    "wording",
+    "phrasing",
+    "spelled",
+    "character",
+    "sentence",
+    "phrase",
+    "text is",
+    "reads",
+    "must say",
+    "must read",
+];
+
+/// **Is this criterion about the reply's own form?** (#661 B)
+///
+/// Two independent signals must both be present, which is what keeps the heuristic from swallowing
+/// ordinary criteria:
+///
+/// 1. a [`REPLY_SUBJECTS`] phrase — the criterion's subject is the reply, not the workspace; and
+/// 2. a [`REPLY_FORMS`] phrase — it constrains the reply's wording or length, not its content.
+///
+/// **What it can wrongly admit:** a criterion that mentions both ("the reply text must say the
+/// service is up") is treated as reply-form and then judged by [`reply_form_gap`], which — when it
+/// cannot extract a demanded literal — reports **no gap**. So a misclassification here costs a
+/// missed catch, never a false refusal. That is the direction the gate must err in: the defect
+/// being fixed is over-blocking, and a heuristic that could invent a refusal would repeat it.
+///
+/// **What it can wrongly refuse:** nothing, for the same reason. The worst case is a criterion that
+/// is really about the workspace being judged against the reply instead of the log — and since the
+/// fallback is "no gap", it passes rather than fails.
+#[must_use]
+pub fn is_reply_form(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    REPLY_SUBJECTS.iter().any(|needle| lower.contains(needle))
+        && REPLY_FORMS.iter().any(|needle| lower.contains(needle))
+}
+
+/// **#661 (B): does `reply` meet a reply-form criterion — and if not, what is missing?**
+///
+/// `Some(detail)` is a real, checkable shortfall: the criterion names a literal the reply does not
+/// have. `None` means either the reply satisfies it or **the criterion names no literal this can
+/// compare**, in which case no gap is reported.
+///
+/// That fallback is deliberate and is the same rule the surrounding gate follows: never block on
+/// doubt. A reply-form criterion whose demanded text cannot be extracted is not evidence of a
+/// failure — inventing one here would re-create, in a new arm, the over-blocking this issue is
+/// about.
+#[must_use]
+pub fn reply_form_gap(text: &str, reply: &str) -> Option<String> {
+    let wanted = demanded_literal(text)?;
+    let reply_flat = reply.trim();
+    // "the single word X" / "exactly X" are LENGTH constraints: the whole reply must BE that
+    // token. A wording constraint ("the reply must say X") is a containment one.
+    let exact = {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("single word") || lower.contains("one word") || lower.contains("exactly")
+    };
+    let normalised = |value: &str| {
+        value
+            .trim()
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '.' || c == '`')
+            .to_ascii_lowercase()
+    };
+    let satisfied = if exact {
+        normalised(reply_flat) == normalised(&wanted)
+    } else {
+        reply_flat
+            .to_ascii_lowercase()
+            .contains(&wanted.to_ascii_lowercase())
+    };
+    if satisfied {
+        return None;
+    }
+    Some(if exact {
+        format!("the reply must be exactly `{wanted}`, and it is not")
+    } else {
+        format!("the reply must contain `{wanted}`, and it does not")
+    })
+}
+
+/// The literal a reply-form criterion demands: a quoted span when it has one, else the token after
+/// `the word` / `single word` / `one word`, else `None`.
+///
+/// Quoted-first because a quoted span is the least ambiguous thing in the text; the fallback covers
+/// the runs' own wording shape (`the single word done`), where the demanded token is bare.
+fn demanded_literal(text: &str) -> Option<String> {
+    for (open, close) in [('"', '"'), ('`', '`'), ('\'', '\'')] {
+        if let Some(start) = text.find(open) {
+            let rest = &text[start + open.len_utf8()..];
+            if let Some(end) = rest.find(close) {
+                let literal = rest[..end].trim();
+                if !literal.is_empty() {
+                    return Some(literal.to_string());
+                }
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for marker in ["single word ", "one word ", "the word "] {
+        if let Some(position) = lower.find(marker) {
+            let after = &text[position + marker.len()..];
+            let token: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
 // --- #609 §4: `prove_goal` — the evidence gate, COMPOSED onto the #600 done-check --------------
 //
 // This is deliberately not a second done-check. §1 of the RFC names exactly this rot ("two
@@ -1738,8 +1970,31 @@ pub const UNVERIFIED_SHOWN: usize = 4;
 /// outright, because two ids for one claim means the claim cannot be checked by code at all.
 #[must_use]
 pub fn prove_goal(criteria: &[DerivedCriterion], calls: &[ToolCall]) -> Vec<Unverified> {
-    // (1) #600's rules, verbatim — one implementation, called not copied.
-    let mut unverified = check_citations(criteria, calls);
+    prove_goal_inner(criteria, calls, None)
+}
+
+/// **#661 (B)**: [`prove_goal`] with the reply text, so a reply-form criterion is settled by the
+/// reply rather than refused for citing no call. Only the `stop_gate_relay` path passes a reply.
+#[must_use]
+pub fn prove_goal_against_reply(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_inner(criteria, calls, Some(reply))
+}
+
+fn prove_goal_inner(
+    criteria: &[DerivedCriterion],
+    calls: &[ToolCall],
+    reply: Option<&str>,
+) -> Vec<Unverified> {
+    // (1) #600's rules, verbatim — one implementation, called not copied. #661 (B) hands the reply
+    // in, which diverts only the criteria whose subject is the reply's own form.
+    let mut unverified = match reply {
+        Some(reply) => check_citations_against_reply(criteria, calls, reply),
+        None => check_citations(criteria, calls),
+    };
     // (2) §4's evidence bar, only for the criteria #600 did not already refuse. Re-refusing them
     // would report two reasons for one defect and make the steer longer than it needs to be.
     //
@@ -1816,7 +2071,32 @@ pub fn prove_goal_in(
     task: &TaskStatement,
     calls: &[ToolCall],
 ) -> Vec<Unverified> {
-    let mut unverified = prove_goal(criteria, calls);
+    prove_goal_in_inner(criteria, task, calls, None)
+}
+
+/// **#661 (B)**: [`prove_goal_in`] with the reply text, so a reply-form criterion is settled by the
+/// reply's own wording instead of being refused for citing no call. Only the `stop_gate_relay` path
+/// passes a reply; the off path calls [`prove_goal_in`] and gets today's verdict byte for byte.
+#[must_use]
+pub fn prove_goal_in_against_reply(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+    reply: &str,
+) -> Vec<Unverified> {
+    prove_goal_in_inner(criteria, task, calls, Some(reply))
+}
+
+fn prove_goal_in_inner(
+    criteria: &[DerivedCriterion],
+    task: &TaskStatement,
+    calls: &[ToolCall],
+    reply: Option<&str>,
+) -> Vec<Unverified> {
+    let mut unverified = match reply {
+        Some(reply) => prove_goal_against_reply(criteria, calls, reply),
+        None => prove_goal(criteria, calls),
+    };
     for criterion in criteria {
         // Already refused on its citation: one reason per defect, as in `prove_goal`.
         let refused = unverified
@@ -2624,6 +2904,38 @@ pub fn context(request: &str, final_message: &str, tools: &[ToolCall]) -> Value 
         "final_message": final_message.chars().take(FINAL_CHARS).collect::<String>(),
         "tools": tools,
     })
+}
+
+/// **#661 (B)**: [`context`] with the run's **opening task statement** alongside the current
+/// request, so a relay turn is not judged against the relay instruction alone.
+///
+/// A run held in the background is resumed by a harness relay turn, and the latest user text is then
+/// the relay instruction ("continue the work"). Asked only about that, the judge can only answer
+/// whether the model obeyed the relay — not whether it finished the job the run was opened with. So
+/// the axes came back "not met" for a turn that ran the one command it needed and answered done.
+///
+/// The task key is present only when it is non-empty AND differs from the request: an opening turn
+/// whose request IS the task gains nothing from a duplicate, and a run with no readable opening turn
+/// has nothing to add. Absence therefore means "no second statement to weigh", never "the task was
+/// empty" — that would be a claim the caller never made.
+#[must_use]
+pub fn context_with_task(
+    request: &str,
+    task: &str,
+    final_message: &str,
+    tools: &[ToolCall],
+) -> Value {
+    let mut value = context(request, final_message, tools);
+    let task = task.trim();
+    if !task.is_empty() && task != request.trim() {
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "task".to_string(),
+                Value::String(task.chars().take(TASK_CHARS).collect::<String>()),
+            );
+        }
+    }
+    value
 }
 
 /// The marker every "cannot verify" message starts with (#445), so an operator or a test can find
@@ -4529,5 +4841,322 @@ mod tests {
         let clean = vec![acted("Bash"), acted("Bash")];
         assert_eq!(budget.check(&clean, PreviousTurn::default()), None);
         assert_eq!(budget.rejections(), 0);
+    }
+    // --- #661 (B): the stop-gate relay, OFF by default ---------------------------------------
+
+    /// The criterion from the runs, verbatim: the deriver emitted it as an acceptance condition,
+    /// and no tool call can ever show it, because it is a claim about the reply's own text.
+    const REPLY_SHAPED: &str = "The final answer is the single word done";
+
+    #[test]
+    fn a_reply_form_criterion_is_judged_against_the_reply_not_the_log() {
+        // The defect. Today's path refuses this criterion EVERY turn for citing no call, no
+        // matter what the model did — and no call can ever be cited for it.
+        let criterion = citing(REPLY_SHAPED, None);
+        let before = check_citations(std::slice::from_ref(&criterion), &sshd_run());
+        assert_eq!(
+            before,
+            vec![Unverified::NoEvidence {
+                text: REPLY_SHAPED.to_string(),
+            }],
+            "the pre-#661 verdict, unchanged: it is asked for evidence it cannot have"
+        );
+        // With the reply in hand it is a real check with a real answer, in both directions.
+        let one = std::slice::from_ref(&criterion);
+        assert_eq!(
+            check_citations_against_reply(one, &sshd_run(), "done"),
+            Vec::new(),
+            "a reply that IS the demanded word settles the criterion"
+        );
+        // Surrounding whitespace and quoting are stripped, so neither is part of the answer.
+        assert_eq!(
+            check_citations_against_reply(one, &sshd_run(), " done\n"),
+            Vec::new(),
+            "the comparison trims the reply"
+        );
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_shape_is_refused_by_naming_the_shape() {
+        let one = [citing(REPLY_SHAPED, None)];
+        let unverified = prove_goal_against_reply(
+            &one,
+            &sshd_run(),
+            "done — I fixed the sshd config and the page is served.",
+        );
+        assert_eq!(unverified.len(), 1, "one defect, one reason");
+        assert!(
+            matches!(unverified[0], Unverified::ReplyForm { .. }),
+            "the honest refusal, not 'no tool call was cited': {unverified:?}"
+        );
+        assert_eq!(unverified[0].id(), None, "a reply cites no call");
+        assert!(
+            unverified[0].explain().contains("must be exactly `done`"),
+            "the refusal says what the shape has to be"
+        );
+        // It reaches the model as the same bounded steer as any other criterion, so the
+        // correction is a matter of writing differently — no further call can satisfy this one.
+        let steer = unverified_reason(&unverified);
+        assert!(steer.contains(REPLY_SHAPED), "the steer quotes it: {steer}");
+    }
+
+    #[test]
+    fn only_a_reply_form_criterion_diverts_and_the_match_stays_narrow() {
+        // Both signals must be present: the criterion's SUBJECT is the reply AND it constrains
+        // the reply's FORM. Either alone is an ordinary criterion and keeps the log route.
+        assert!(is_reply_form(REPLY_SHAPED));
+        assert!(
+            !is_reply_form("the final answer names the endpoint the server serves"),
+            "a reply subject with no form constraint is judged by the log"
+        );
+        assert!(
+            !is_reply_form("hello.html is served on :8080"),
+            "an ordinary criterion is never diverted"
+        );
+        assert!(
+            !is_reply_form("the commit message must say the single word fixed"),
+            "a demand about a FILE's wording stays on the log route"
+        );
+        // A misclassification costs a missed catch, never a false refusal: this criterion trips
+        // the heuristic but names no literal the reply can be compared against, so no gap is
+        // reported. That is the direction the gate must err in, since over-blocking is the
+        // defect being fixed.
+        let vague = "the reply text must be wording that matches the house style";
+        assert!(is_reply_form(vague));
+        assert_eq!(
+            check_citations_against_reply(&[citing(vague, None)], &sshd_run(), "anything"),
+            Vec::new(),
+            "a heuristic match with no extractable literal cannot invent a refusal"
+        );
+    }
+
+    #[test]
+    fn a_wording_criterion_is_containment_and_a_missing_literal_never_refuses() {
+        // A quoted literal with no length constraint is a CONTAINMENT demand: the reply has to
+        // say it somewhere, not be it exactly.
+        let wording = "the reply must say \"deployed\"";
+        assert!(is_reply_form(wording));
+        assert_eq!(
+            reply_form_gap(wording, "Deployed to staging; all checks are green"),
+            None,
+            "containment is case-insensitive and needs no exact equality"
+        );
+        assert_eq!(
+            reply_form_gap(wording, "all checks green"),
+            Some("the reply must contain `deployed`, and it does not".to_string())
+        );
+        // Doubt never blocks: a criterion whose demanded text cannot be extracted reports no gap.
+        assert_eq!(
+            reply_form_gap("the final answer must be phrased well", "anything"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_reply_path_leaves_every_other_criterion_on_the_log_route() {
+        // The reply diverts reply-form criteria and nothing else. This log is shaped so the three
+        // criteria differ in exactly the way the citation rules care about: id 0 is before the
+        // last write, id 1 IS the last write, and the third cites nothing.
+        let calls = vec![
+            ToolCall::new("Bash", false, "sshd ok").with_effect(0, false),
+            ToolCall::new("Write", false, "wrote the page").with_effect(1, true),
+        ];
+        let criteria = [
+            citing("sshd config is valid", Some(0)),
+            citing("hello.html exists", Some(1)),
+            citing("the CSV has three columns", None),
+        ];
+        assert_eq!(
+            check_citations_against_reply(&criteria, &calls, "done"),
+            vec![
+                Unverified::Stale {
+                    text: "sshd config is valid".to_string(),
+                    id: 0,
+                },
+                Unverified::NoEvidence {
+                    text: "the CSV has three columns".to_string(),
+                },
+            ],
+            "stale and uncited criteria keep exactly the verdict they had before the reply"
+        );
+    }
+
+    #[test]
+    fn a_reply_form_criterion_with_a_cited_id_is_still_settled_by_the_reply() {
+        // A deriver may cite something for a criterion about the reply. The reply is still the
+        // only thing that can show it, and citing a call must not buy a second reason for one
+        // defect.
+        let one = [citing(REPLY_SHAPED, Some(0))];
+        assert_eq!(
+            check_citations_against_reply(&one, &sshd_run(), "done"),
+            Vec::new(),
+            "the reply settles it, so the cited id is never consulted"
+        );
+        assert_eq!(
+            check_citations_against_reply(&one, &sshd_run(), "SSH is configured.").len(),
+            1,
+            "one reason, not the reply-form reason AND a citation reason"
+        );
+    }
+
+    #[test]
+    fn stop_gate_relay_off_is_byte_identical() {
+        // (1) The switch's OFF value. Every starting point an install, a launcher or a test can
+        // reach leaves it OFF, and only an explicit truthy spelling arms it — so an A/B can flip
+        // one variable and be certain the other arm was the shipped behaviour.
+        assert!(!VerificationSettings::default().stop_gate_relay);
+        assert!(!VerificationSettings::install_default().stop_gate_relay);
+        assert!(!VerificationSettings::from_get(|_| None).stop_gate_relay);
+        for off in ["0", "false", "no", "off", "disabled", "", "  OFF  "] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_STOP_GATE_RELAY" => Some(off.to_string()),
+                _ => None,
+            });
+            assert!(
+                !settings.stop_gate_relay,
+                "{off:?} must leave the relay off"
+            );
+        }
+        for on in ["1", "true", "yes", "on"] {
+            let settings = VerificationSettings::from_get(|key| match key {
+                "JACK_VERIFY_STOP_GATE_RELAY" => Some(on.to_string()),
+                _ => None,
+            });
+            assert!(settings.stop_gate_relay, "{on:?} must arm the relay fix");
+        }
+
+        // (2) Arming it disturbs nothing else: the gate stays ON and every other switch keeps
+        // its shipped value, which is what makes the A/B one variable and not several.
+        let armed = VerificationSettings::from_get(|key| match key {
+            "JACK_VERIFY_STOP_GATE_RELAY" => Some("1".to_string()),
+            _ => None,
+        });
+        let shipped = VerificationSettings::install_default();
+        assert_eq!(
+            VerificationSettings {
+                stop_gate_relay: false,
+                ..armed
+            },
+            shipped,
+            "with the relay switch off, the resolved settings ARE the shipped ones"
+        );
+
+        // (3) The verdict. The off branch is `prove_goal` — the pre-#661 entry point — and this
+        // is the assertion that it stays byte-identical: the same criteria and log, and even a
+        // reply that WOULD satisfy the reply-form criterion, produce exactly the pre-#661
+        // reasons.
+        let criteria = [
+            citing(REPLY_SHAPED, None),
+            citing("sshd config is valid", Some(0)),
+        ];
+        let calls = sshd_run();
+        let pre_661 = vec![Unverified::NoEvidence {
+            text: REPLY_SHAPED.to_string(),
+        }];
+        let off = VerificationSettings::default();
+        let on = VerificationSettings {
+            stop_gate_relay: true,
+            ..VerificationSettings::default()
+        };
+        let verdict = |settings: &VerificationSettings, reply: &str| {
+            if settings.stop_gate_relay {
+                prove_goal_against_reply(&criteria, &calls, reply)
+            } else {
+                prove_goal(&criteria, &calls)
+            }
+        };
+        assert_eq!(
+            verdict(&off, "done"),
+            pre_661,
+            "with the switch off the reply is never consulted at all"
+        );
+        assert_eq!(
+            verdict(&off, "done"),
+            verdict(&off, ""),
+            "off is identical whether or not the reply would satisfy the criterion"
+        );
+        assert_eq!(
+            unverified_reason(&verdict(&off, "done")),
+            unverified_reason(&pre_661),
+            "and the steer it renders is byte-identical too"
+        );
+        // The switch is the only difference between the arms: armed, the same reply settles the
+        // criterion no call could, and a reply of the wrong shape is still refused.
+        assert_eq!(
+            verdict(&on, "done"),
+            Vec::new(),
+            "armed, the reply settles it"
+        );
+        assert_eq!(
+            verdict(&on, "All done — a short summary of the work.").len(),
+            1,
+            "armed, a reply of the wrong shape is still refused"
+        );
+    }
+
+    #[test]
+    fn the_in_form_entry_point_also_consults_the_reply() {
+        // The loop calls `prove_goal_in` (task + acceptance surface), not `prove_goal`. Wiring the
+        // reply only into the latter would have left the relay defect in place on the path that
+        // actually runs, so the two are asserted to agree about the reply.
+        let one = [citing(REPLY_SHAPED, None)];
+        let task = TaskStatement::from_text("start the web server");
+        assert_eq!(
+            prove_goal_in_against_reply(&one, &task, &sshd_run(), "done"),
+            Vec::new(),
+            "armed, the reply settles the criterion through the in-form entry point"
+        );
+        assert_eq!(
+            prove_goal_in(&one, &task, &sshd_run()),
+            vec![Unverified::NoEvidence {
+                text: REPLY_SHAPED.to_string(),
+            }],
+            "off, it keeps the shipped verdict: asked for evidence it cannot have"
+        );
+    }
+
+    #[test]
+    fn the_task_rides_the_judge_context_only_when_it_differs() {
+        // The relay case: the current request is the harness instruction, and the task the run was
+        // OPENED with is the one the judge has to answer about.
+        let ctx = context_with_task(
+            "continue the work",
+            "serve hello.html on port 8080",
+            "done",
+            &sshd_run(),
+        );
+        assert_eq!(
+            ctx["task"], "serve hello.html on port 8080",
+            "the judge sees what the run was opened with: {ctx}"
+        );
+        assert_eq!(ctx["request"], "continue the work", "{ctx}");
+        assert_eq!(
+            context_with_task("continue the work", "  ", "done", &sshd_run()).get("task"),
+            None,
+            "an empty task adds no key — nothing to weigh, not a claim it was empty"
+        );
+        // A first turn whose request IS the task gains nothing from a duplicate, and the key's
+        // absence is what keeps the shipped context shape on an ordinary run.
+        let same = "serve hello.html on port 8080";
+        assert_eq!(
+            context_with_task(same, same, "done", &sshd_run()).get("task"),
+            None,
+            "an identical task is not repeated"
+        );
+        // Bounded like the rest of the context, so the judge call cannot grow with the transcript.
+        let long = "x".repeat(10_000);
+        let bounded = context_with_task("continue", &long, "done", &sshd_run());
+        assert!(
+            bounded["task"].as_str().unwrap().chars().count() <= TASK_CHARS,
+            "the task copy is capped"
+        );
+        assert_eq!(
+            context_with_task("continue", &long, "done", &sshd_run())["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            sshd_run().len(),
+            "and the rest of the context is the shipped one"
+        );
     }
 }

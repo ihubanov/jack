@@ -721,6 +721,17 @@ pub struct StopGateFacts {
     evaluations: u32,
     /// Refusals actually handed back to the model. This is the number no frame carried before.
     refusals: u32,
+    /// **#661 (B, item 4):** every evaluation this PROCESS made, across all of its prompts.
+    ///
+    /// `evaluations` above is one prompt's window: the loop resets it at each run's start. A
+    /// background-hold trial is several prompts in one process — the opening ask, then the relay
+    /// turn after the hold releases — so a frame carrying only the last prompt's numbers described
+    /// a trial that had been refused twice as one that was never refused. These two keys sit beside
+    /// the per-prompt block rather than replacing it: a reader who wants the trial takes the `run_`
+    /// pair, and one who wants the final prompt keeps the bare pair.
+    run_evaluations: u32,
+    /// **#661 (B, item 4):** every refusal this process handed back, across all of its prompts.
+    run_refusals: u32,
     /// One entry per evaluation, in the order they happened.
     verdicts: Vec<StopGateVerdict>,
     /// How the run ended, and why, on the gate's own terms.
@@ -732,11 +743,23 @@ pub struct StopGateFacts {
 
 impl StopGateFacts {
     /// Build the summary from the numbers the run tallied.
+    ///
+    /// `evaluations`/`refusals` are the LAST prompt's window; `run_evaluations`/`run_refusals` are
+    /// the whole process's totals (#661 B item 4). Both are passed rather than one derived from the
+    /// other: on a single-prompt run they are equal, and on a multi-prompt trial only the caller
+    /// knows the difference.
+    // The lint is allowed rather than the signature reshaped: every argument is a distinct fact the
+    // caller holds and nothing here can derive one from another, so bundling them into a parameter
+    // struct would only move the same eight fields behind a name. Same call as `ResultEvent::from_run`
+    // below.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         decided: bool,
         evaluations: u32,
         refusals: u32,
+        run_evaluations: u32,
+        run_refusals: u32,
         verdicts: Vec<StopGateVerdict>,
         ending: impl Into<String>,
         ending_reason: Option<String>,
@@ -745,6 +768,8 @@ impl StopGateFacts {
             decided,
             evaluations,
             refusals,
+            run_evaluations,
+            run_refusals,
             verdicts,
             ending: ending.into(),
             ending_reason,
@@ -758,6 +783,8 @@ impl StopGateFacts {
     pub fn undecided(
         evaluations: u32,
         refusals: u32,
+        run_evaluations: u32,
+        run_refusals: u32,
         verdicts: Vec<StopGateVerdict>,
         ending: impl Into<String>,
         ending_reason: Option<String>,
@@ -766,6 +793,8 @@ impl StopGateFacts {
             false,
             evaluations,
             refusals,
+            run_evaluations,
+            run_refusals,
             verdicts,
             ending,
             ending_reason,
