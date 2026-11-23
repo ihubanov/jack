@@ -1649,7 +1649,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                         if let Err(err) = session.record_message(message) {
                             // #661 item 5 (note 34806): close the marker as FAILED, not absent.
                             jack_core::exit_stage::log_failed(
-                                "held-session-write", held_session_write_start,
+                                "held-session-write",
+                                held_session_write_start,
                             );
                             eprintln!("error: session: {err}");
                             return ExitCode::from(1);
@@ -1657,7 +1658,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     }
                     if let Err(err) = session.record_last_prompt(&text) {
                         jack_core::exit_stage::log_failed(
-                            "held-session-write", held_session_write_start,
+                            "held-session-write",
+                            held_session_write_start,
                         );
                         eprintln!("error: session: {err}");
                         return ExitCode::from(1);

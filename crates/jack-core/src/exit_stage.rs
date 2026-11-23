@@ -146,7 +146,10 @@ pub fn log_exit(stage: &str, start: Instant) {
 /// judge line's shape.
 #[must_use]
 pub fn failed_line(stage: &str, elapsed: Duration) -> String {
-    format!("jack-exit: stage={stage} failed=1 ms={}", elapsed.as_millis())
+    format!(
+        "jack-exit: stage={stage} failed=1 ms={}",
+        elapsed.as_millis()
+    )
 }
 
 /// Emit the line for a stage that returned an error. See [`failed_line`] for why the shape exists.
@@ -734,7 +737,10 @@ mod tests {
         let failed = failed_line("session-write", Duration::from_millis(12));
         let started = start_line("session-write-start");
         assert!(failed.contains(" failed=1 "), "{failed}");
-        assert!(!ok.contains("failed="), "a clean close is not a failure: {ok}");
+        assert!(
+            !ok.contains("failed="),
+            "a clean close is not a failure: {ok}"
+        );
         assert!(ok.contains("stage=session-write ms=12"), "{ok}");
         assert!(
             !started.contains("failed="),
