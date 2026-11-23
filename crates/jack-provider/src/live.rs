@@ -411,7 +411,7 @@ impl ReqwestTransport {
                     };
                     // A connection-level status means the socket is suspect; a 429/5xx says the
                     // gateway answered, so the pool is left alone.
-                    if matches!(status.as_u16(), 502 | 503 | 504) {
+                    if matches!(status.as_u16(), 502..=504) {
                         evict_client(&slot);
                     }
                     let hint = retry_after.map_or_else(String::new, |secs| {
@@ -1390,7 +1390,7 @@ mod tests {
                     let _ = sock.shutdown(std::net::Shutdown::Both);
                     return;
                 }
-                let _ = std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(20));
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
